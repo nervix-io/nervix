@@ -721,34 +721,71 @@ fn completion_names_the_declared_locator_then_the_declared_options() {
 #[path = "alter_conformance_tests.rs"]
 mod alter;
 
-/// The clause a generated statement writes after its delivery mode where a test writes one.
-const RATE_LIMIT: &str = "RATE LIMIT 10 PER 1s BURST 10";
+/// The clauses a generated statement writes after its delivery mode where a test writes one.
+const COUNTING_PAUSE: &str = "RATE LIMIT 10 PER 1s BURST 10 PAUSE";
+const COUNTING_SKIP: &str = "RATE LIMIT 10 PER 1s BURST 10 SKIP";
+const MEASURED_PAUSE: &str = "RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 PAUSE";
+const MEASURED_SKIP: &str = "RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 SKIP";
+const CLIENT_MEASURED_PAUSE: &str = "RATE LIMIT 10 OF CAST::<U64>(1) PER 1s BURST 10 PAUSE";
+const CLIENT_MEASURED_SKIP: &str = "RATE LIMIT 10 OF CAST::<U64>(1) PER 1s BURST 10 SKIP";
+const MISSING_BEHAVIOR: &str = "RATE LIMIT 10 PER 1s BURST 10";
 
 #[test]
 fn every_declared_delivery_mode_takes_a_rate_limit_exactly_where_it_can_honor_one() {
+    use nervix_models::RateLimitBehavior;
+
     for kind in IngestorEntityKind::all() {
         let declared = IngestorEntityCapabilities::of(kind);
+        let is_client_producer =
+            kind == IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer);
+        let (measured_pause, measured_skip) = if is_client_producer {
+            (CLIENT_MEASURED_PAUSE, CLIENT_MEASURED_SKIP)
+        } else {
+            (MEASURED_PAUSE, MEASURED_SKIP)
+        };
         for delivery in declared.delivery {
-            let generated = Generated {
-                delivery: delivery.example,
-                rate_limit: Some(RATE_LIMIT),
-                ..Generated::of(kind)
+            for (clause_text, behavior, measured) in [
+                (COUNTING_PAUSE, RateLimitBehavior::Pause, false),
+                (COUNTING_SKIP, RateLimitBehavior::Skip, false),
+                (measured_pause, RateLimitBehavior::Pause, true),
+                (measured_skip, RateLimitBehavior::Skip, true),
+            ] {
+                let generated = Generated {
+                    delivery: delivery.example,
+                    rate_limit: Some(clause_text),
+                    ..Generated::of(kind)
+                }
+                .choosing(delivery.requires);
+                let Some(refusal) =
+                    declared
+                        .rate_limit
+                        .behavior_refusal(kind, delivery.kind, behavior, measured)
+                else {
+                    let ingestor = generated.parse();
+                    let text = generated.text();
+                    let clauses = ingestor.input.rate_limits().clauses();
+                    assert_eq!(clauses.len(), 1, "{text}");
+                    let clause = &clauses[0];
+                    assert_eq!(clause.count.as_str(), "10", "{text}");
+                    assert_eq!(clause.measure.is_some(), measured, "{text}");
+                    assert_eq!(clause.period, "1s", "{text}");
+                    assert_eq!(clause.burst.as_str(), "10", "{text}");
+                    assert_eq!(clause.behavior, behavior, "{text}");
+                    assert_eq!(ingestor.input.rate_limit_refusal(), None, "{text}");
+                    continue;
+                };
+                generated.assert_refused_with(&refusal.to_string());
             }
-            .choosing(delivery.requires);
-            let Some(refusal) = declared.rate_limit.refusal(kind, delivery.kind) else {
-                let ingestor = generated.parse();
-                let text = generated.text();
-                let clauses = ingestor.input.rate_limits().clauses();
-                assert_eq!(clauses.len(), 1, "{text}");
-                let clause = &clauses[0];
-                assert_eq!(clause.count.as_str(), "10", "{text}");
-                assert_eq!(clause.measure, None, "{text}");
-                assert_eq!(clause.period, "1s", "{text}");
-                assert_eq!(clause.burst.as_str(), "10", "{text}");
-                assert_eq!(ingestor.input.rate_limit_refusal(), None, "{text}");
-                continue;
-            };
-            generated.assert_refused_with(&refusal.to_string());
+
+            if declared.rate_limit.accepts_in_mode(delivery.kind) {
+                let missing = Generated {
+                    delivery: delivery.example,
+                    rate_limit: Some(MISSING_BEHAVIOR),
+                    ..Generated::of(kind)
+                }
+                .choosing(delivery.requires);
+                missing.assert_refused("RATE LIMIT without PAUSE or SKIP");
+            }
         }
     }
 }
@@ -765,11 +802,12 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
             .choosing(delivery.requires);
             let prefix = format!("{}{} ", generated.through_mode(), delivery.example);
             let suggestions = suggest_statement(&prefix, prefix.len());
+            let accepts = declared.rate_limit.accepts_in_mode(delivery.kind);
             assert_eq!(
                 suggestions
                     .iter()
                     .any(|suggestion| suggestion == "RATE LIMIT"),
-                declared.rate_limit.handling(delivery.kind).is_some(),
+                accepts,
                 "completion of `{prefix}` offers {suggestions:?}"
             );
             assert!(
@@ -777,6 +815,62 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
                     .iter()
                     .any(|suggestion| suggestion == "ON QUIESCE"),
                 "completion of `{prefix}` still offers the quiesce clause: {suggestions:?}"
+            );
+            if accepts {
+                let expected_counting: Vec<&str> = declared
+                    .rate_limit
+                    .allowed_behaviors(delivery.kind)
+                    .iter()
+                    .map(|behavior| behavior.keyword())
+                    .collect();
+                assert_offers_exactly(
+                    &format!("{prefix}RATE LIMIT 10 PER 1s BURST 10 "),
+                    &expected_counting,
+                );
+                let measure = if kind
+                    == IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer)
+                {
+                    "CAST::<U64>(1)"
+                } else {
+                    "payload.bytes"
+                };
+                let expected_measured: &[&str] =
+                    if declared.rate_limit.supports_return(delivery.kind) {
+                        &["PAUSE", "SKIP"]
+                    } else {
+                        &["SKIP"]
+                    };
+                assert_offers_exactly(
+                    &format!("{prefix}RATE LIMIT 10 OF {measure} PER 1s BURST 10 "),
+                    expected_measured,
+                );
+            }
+        }
+        if declared.rate_limit.accepts_in_some_mode() {
+            let expected_alter: Vec<&str> = declared
+                .rate_limit
+                .allowed_behaviors_in_any_mode()
+                .iter()
+                .map(|behavior| behavior.keyword())
+                .collect();
+            let alter_head = format!("ALTER {} INGESTOR generated SET RATE LIMIT ", kind.phrase());
+            assert_offers_exactly(&format!("{alter_head}10 PER 1s BURST 10 "), &expected_alter);
+            let measure = if kind
+                == IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer)
+            {
+                "CAST::<U64>(1)"
+            } else {
+                "payload.bytes"
+            };
+            let expected_alter_measured: &[&str] =
+                if declared.rate_limit.supports_return_in_some_mode() {
+                    &["PAUSE", "SKIP"]
+                } else {
+                    &["SKIP"]
+                };
+            assert_offers_exactly(
+                &format!("{alter_head}10 OF {measure} PER 1s BURST 10 "),
+                expected_alter_measured,
             );
         }
     }

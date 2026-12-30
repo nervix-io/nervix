@@ -182,6 +182,24 @@ impl MovingUnit {
         moving
     }
 
+    /// The unit's parts, over a partition of this node that no owner has published a table for.
+    fn parts(&self) -> ProcessorParts {
+        let runtime = &self.context.runtime_handle;
+        let domain = &self.context.domain;
+        if runtime
+            .branch_partition_changes(domain, &self.transition.parametrizer, self.transition.unit)
+            .is_some()
+        {
+            return ProcessorParts::over_named_partition(
+                runtime,
+                domain,
+                &self.transition.parametrizer,
+                &self.template.owner,
+            );
+        }
+        ProcessorParts::over_test_partition(runtime, domain, &self.template.owner)
+    }
+
     /// The unit, as its node's schedule names it.
     fn scheduled(&self) -> DomainNodeUnitRef {
         let owner = &self.template.owner;
@@ -233,7 +251,7 @@ impl MovingUnit {
     /// Begins the unit's moves with the branches `instances`, whose tasks report over `commands`.
     fn begin_moves(
         &self,
-        instances: &ProcessorBranches,
+        instances: &mut ProcessorParts,
         commands: mpsc::Sender<ProcessorNodeCommand>,
     ) -> ProcessorPartitionMoves {
         ProcessorPartitionMoves::begin(
@@ -252,7 +270,7 @@ impl MovingUnit {
 struct ClaimantUnit {
     context: ProcessorRuntimeContext,
     template: Arc<BranchTemplate>,
-    instances: ProcessorBranches,
+    instances: ProcessorParts,
     moves: ProcessorPartitionMoves,
     save: ClaimedLifecycleSave,
     /// The keys the lifecycle names that the running save stores.
@@ -271,8 +289,8 @@ impl ClaimantUnit {
 
     /// `moving` without a branch, whose claim tasks report over `commands`.
     fn of(moving: MovingUnit, commands: mpsc::Sender<ProcessorNodeCommand>) -> Self {
-        let instances = ProcessorBranches::new();
-        let moves = moving.begin_moves(&instances, commands);
+        let mut instances = moving.parts();
+        let moves = moving.begin_moves(&mut instances, commands);
         let MovingUnit {
             context, template, ..
         } = moving;
@@ -341,8 +359,9 @@ impl ClaimantUnit {
             &self.instances,
         );
         if self.save.runs() {
-            for (key, _) in self.instances.branches() {
-                let key = key.as_ref().assured("every model branch has a key");
+            let read = self.instances.read();
+            for held in read.held(self.instances.node()) {
+                let key = held.key.as_ref().assured("every model branch has a key");
                 self.saving.insert(key.fingerprint());
             }
         }
@@ -351,8 +370,12 @@ impl ClaimantUnit {
     fn saved(&mut self, saved: Option<LifecycleSaveEnd>) {
         assert!(matches!(saved, Some(LifecycleSaveEnd::Stored { .. })));
         self.stored = std::mem::take(&mut self.saving);
-        self.moves
-            .lifecycle_saved(&self.context.domain, saved, &self.instances);
+        self.moves.lifecycle_saved(
+            &self.context.runtime_handle,
+            &self.context.domain,
+            saved,
+            &self.instances,
+        );
     }
 
     async fn progress(&mut self, progress: ClaimProgress) {
@@ -430,7 +453,7 @@ impl ClaimantUnit {
 async fn join_branches(
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
-    instances: &mut ProcessorBranches,
+    instances: &mut ProcessorParts,
 ) {
     shutdown_all_processor_branches(
         &context.runtime_handle,
@@ -467,6 +490,7 @@ fn claims_racing_the_saves_of_their_lifecycle() {
                     .send(ProcessorNodeCommand::PartitionClaim(
                         ClaimProgress::Claimed {
                             key,
+                            copies: LocatedKey::only_in(HOLDER),
                             result: Ok(ClaimedKey::Installed {
                                 origin: ClaimOrigin {
                                     holder: HOLDER,
@@ -474,6 +498,7 @@ fn claims_racing_the_saves_of_their_lifecycle() {
                                 },
                                 incarnation,
                                 last_activity: Timestamp::from_unix_nanos(1_000),
+                                claimed_copy: None,
                                 checkpoint: None,
                             }),
                             offer: None,
@@ -622,11 +647,13 @@ fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
                 // The model answers the claim the unit's task sent to a holder it does not run.
                 Some(ProcessorNodeCommand::PartitionClaim(ClaimProgress::Claimed {
                     key,
+                    copies,
                     result: Err(_),
                     offer,
                 })) => {
                     unit.install(ClaimProgress::Claimed {
                         key,
+                        copies,
                         result: Ok(ClaimedKey::Installed {
                             origin: ClaimOrigin {
                                 holder: HOLDER,
@@ -634,6 +661,7 @@ fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
                             },
                             incarnation: 1,
                             last_activity: Timestamp::from_unix_nanos(1_000),
+                            claimed_copy: None,
                             checkpoint: None,
                         }),
                         offer,
@@ -687,6 +715,7 @@ fn a_claimed_branchs_build_racing_a_reset() {
                 .send(ProcessorNodeCommand::PartitionClaim(
                     ClaimProgress::Claimed {
                         key: claimed,
+                        copies: LocatedKey::only_in(HOLDER),
                         result: Ok(ClaimedKey::Installed {
                             origin: ClaimOrigin {
                                 holder: HOLDER,
@@ -694,6 +723,7 @@ fn a_claimed_branchs_build_racing_a_reset() {
                             },
                             incarnation: 1,
                             last_activity: Timestamp::from_unix_nanos(1_000),
+                            claimed_copy: None,
                             checkpoint: None,
                         }),
                         offer: None,
@@ -748,10 +778,12 @@ fn a_claimed_branchs_build_racing_a_reset() {
                 | ClaimProgress::Claimed { result: Err(_), .. }
                 | ClaimProgress::Forgotten { .. } => {}
                 progress if replaced.is_some() => {
-                    set_aside.extend(
-                        unit.moves
-                            .set_aside(&unit.context, &unit.template, progress),
-                    );
+                    set_aside.extend(unit.moves.set_aside(
+                        &unit.context,
+                        &unit.template,
+                        &unit.instances,
+                        progress,
+                    ));
                 }
                 progress => unit.install_later(progress),
             }
@@ -788,7 +820,7 @@ struct StoredLifecycle {
 /// The holding unit as its loop runs it, and what its node's store would hold after a crash.
 struct HoldingUnit {
     moving: MovingUnit,
-    instances: ProcessorBranches,
+    instances: ProcessorParts,
     steps: UnitSteps,
     clock: DomainClock,
     moves: ProcessorPartitionMoves,
@@ -823,10 +855,10 @@ impl HoldingUnit {
             .runtime_handle
             .bind_domain_clock(&moving.context.domain)
             .assured("the model's domain runs");
-        let mut instances = ProcessorBranches::new();
+        let mut instances = moving.parts();
         let mut version = 0;
         for (key, incarnation) in keys.into_iter().zip(1..) {
-            instances.insert_restored(
+            instances.restored(
                 Some(key),
                 Timestamp::from_unix_nanos(1_000),
                 incarnation,
@@ -835,7 +867,7 @@ impl HoldingUnit {
             version = incarnation;
         }
         instances.set_version(version);
-        let moves = moving.begin_moves(&instances, commands);
+        let moves = moving.begin_moves(&mut instances, commands);
         let restored = lifecycle_of(&instances);
         let snapshotted = restored.revision;
         let stored = Arc::new(Mutex::new(restored));
@@ -857,15 +889,19 @@ impl HoldingUnit {
         ProcessorBranchSlot::Released(ReleasedProcessorBranch {
             last_activity: Timestamp::from_unix_nanos(1_000),
             incarnation,
+            wasm_generation: None,
             checkpoints: Vec::new(),
+            claimed_copy: None,
             start: holder_start(1),
         })
     }
 
     /// Begins a WASM state reset that replaces the guest state of `key` in this unit.
     fn begin_reset(&mut self, key: &BranchKey) {
-        self.instances
-            .replace_state(&Some(key.clone()), ProcessorBranchSlot::Changing);
+        self.instances.replace_slot(
+            &Some(key.clone()),
+            Arc::new(ProcessorBranchSlot::Changing { claimed_copy: None }),
+        );
         self.moves
             .follow_reset(Some(WasmStateResetScope::AllBranches));
     }
@@ -874,7 +910,7 @@ impl HoldingUnit {
     /// gives the key's slot back as that release would.
     fn end_reset(&mut self, key: &BranchKey) {
         self.instances
-            .replace_state(&Some(key.clone()), Self::released_slot(1));
+            .replace_slot(&Some(key.clone()), Arc::new(Self::released_slot(1)));
         self.moves.follow_reset(None);
     }
 
@@ -1050,8 +1086,12 @@ impl HoldingUnit {
     /// What each pass of the unit's loop does before it waits.
     fn pass(&mut self) {
         self.moves.retain_held(&self.instances);
-        self.moves
-            .observe_stored_lifecycle(self.snapshotted, &self.instances);
+        self.moves.observe_stored_lifecycle(
+            &self.moving.context.runtime_handle,
+            &self.moving.context.domain,
+            self.snapshotted,
+            &self.instances,
+        );
         if self.save.runs() {
             return;
         }
@@ -1074,8 +1114,12 @@ impl HoldingUnit {
             .take()
             .assured("the pass that started the save noted its lifecycle");
         self.store(lifecycle).await;
-        self.moves
-            .lifecycle_saved(&self.moving.context.domain, saved, &self.instances);
+        self.moves.lifecycle_saved(
+            &self.moving.context.runtime_handle,
+            &self.moving.context.domain,
+            saved,
+            &self.instances,
+        );
     }
 
     /// Stores the unit's lifecycle as its own snapshot does.
@@ -1107,10 +1151,11 @@ impl HoldingUnit {
 }
 
 /// The lifecycle `instances` form now.
-fn lifecycle_of(instances: &ProcessorBranches) -> StoredLifecycle {
+fn lifecycle_of(instances: &ProcessorParts) -> StoredLifecycle {
     let mut keys = BTreeSet::new();
-    for (key, _) in instances.branches() {
-        let key = key.as_ref().assured("every model branch has a key");
+    let read = instances.read();
+    for held in read.held(instances.node()) {
+        let key = held.key.as_ref().assured("every model branch has a key");
         keys.insert(key.fingerprint());
     }
     StoredLifecycle {

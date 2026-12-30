@@ -6,23 +6,28 @@
 //! property compares what a node actually writes. A name that keys a stored record is drawn from
 //! the whole name rule, delimiter-only spellings included, because a stored key holds it as text.
 
-use std::convert::Infallible;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
-    ClusterStatus, CommandExecutionReference, DiscardedWork, DiscardedWorkKind,
+    BranchKeyFingerprint, BranchWasmStates, ClusterNodeIdentity, ClusterNodeIncarnation,
+    ClusterNodeName, ClusterStatus, CommandExecutionReference, DiscardedWork, DiscardedWorkKind,
     DomainClockAuthority, DomainClockAuthorityRevision, DomainClockState, DomainConfig, DomainName,
     DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainStop, DomainStopCause,
     DomainStopEnding, DomainStopReport, DomainStopping, DropReport, LicensingStopReason, Model,
     ModelName, NodeGraphs, NodeRef, NodeSchedule, NodeStopReport, NodeUnitRef, OperatorStopRequest,
     OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, PlacementGroup, RecordGeneration, RefusedGraphs,
-    RequestedResourceVersion, ResolvedParametrization, ResourceId, ResourceNodeState,
-    ResourceNodeStatus, ResourceReplicaKey, ResourceUpload, ResourceUploadIdentity,
-    ResourceUploadKey, ResourceUploadState, ResourceVersion, RestoreStateAuthority,
-    ScheduledDomain, SchemaFingerprint, StopCutKind, StopCuts, StopEnding, StopReport,
-    StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection, WasmStateRecoveryAdmission,
+    OwnershipStateResetCause, OwnershipTransition, PartitionSync, PartitionSyncOutcome,
+    PlacementGroup, RecordGeneration, RefusedGraphs, RequestedResourceVersion,
+    ResolvedParametrization, ResourceId, ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey,
+    ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
+    ResourceVersion, RestoreStateAuthority, ScheduledDomain, SchemaFingerprint, StopCutKind,
+    StopCuts, StopEnding, StopReport, StopRequestId, SyncCancellation, SyncDomain, SyncEnding,
+    SyncFailure, SyncLevel, SyncReplicas, SyncReport, SyncTarget, SyncWait, SyncedPartition,
+    Timestamp, WaitLimit, WasmSavedStateRejection, WasmStateGeneration, WasmStateRecoveryAdmission,
     WasmStateRecoveryOutcome, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
 };
 
@@ -153,6 +158,22 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// A complete current Data claim: Data and every extra positive, with the record's full positive
+    /// range.
+    pub fn node_data_memory_capabilities(&mut self) -> nervix_models::DataMemoryCapabilities {
+        let mut bytes = || {
+            std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=u64::MAX))
+                .assured("the generated size is positive")
+        };
+        nervix_models::DataMemoryCapabilities {
+            data: bytes(),
+            completion_extra: bytes(),
+            transfer_extra: bytes(),
+            emitting_extra: bytes(),
+            quiesce_extra: bytes(),
+        }
+    }
+
     pub fn node_membership_capabilities(&mut self) -> nervix_models::MembershipCapabilities {
         let queue = std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=65_536))
             .assured("the generated gossip queue is positive");
@@ -200,12 +221,6 @@ impl Arbitrary<'_> {
             http_refusal_drain_timeout: std::time::Duration::from_secs(
                 self.entropy.between(1..=120),
             ),
-            websocket_message_bytes: std::num::NonZeroU64::new(
-                self.entropy.between(8192..=67108864),
-            )
-            .assured("the listener generator restricts this quantity to a positive range"),
-            websocket_frame_bytes: std::num::NonZeroU64::new(self.entropy.between(8192..=67108864))
-                .assured("the listener generator restricts this quantity to a positive range"),
             websocket_write_buffer_bytes: std::num::NonZeroU64::new(
                 self.entropy.between(1..=67108864),
             )
@@ -438,15 +453,18 @@ impl Arbitrary<'_> {
                 connector_host: self.node_connector_host_capabilities(),
                 membership: self.node_membership_capabilities(),
                 cpu_permits: self.node_cpu_permit_capabilities(),
+                data_memory: self.node_data_memory_capabilities(),
                 cpu_count: cpu,
                 memory_bytes: memory,
                 receive,
                 listeners: self.listener_bounds(),
                 database_volume_bytes: self.entropy.boundary_biased(0..=u64::MAX),
+                host_memory_bytes: None,
             },
         };
         // Keep every earlier capacity in the same place in the input.
         record.capabilities.shutdown.fatal_shutdown_timeout = self.physical_duration();
+        record.capabilities.host_memory_bytes = self.entropy.flag().then(|| self.positive_u64());
         record
     }
 
@@ -507,15 +525,61 @@ impl Arbitrary<'_> {
             })
     }
 
-    /// What an inspection shows of a live node's held memory: its report, or why it has none.
-    pub fn node_held_memory(&mut self) -> nervix_models::NodeHeldMemory {
+    /// What an inspection shows of a live node's memory: a reading of its current run, or why there
+    /// is none.
+    pub fn inspected_node_memory(&mut self) -> nervix_models::InspectedNodeMemory {
         if self.entropy.flag() {
-            nervix_models::NodeHeldMemory::Reported(self.held_memory_report())
+            nervix_models::InspectedNodeMemory::Reported(self.node_memory_reading())
         } else {
-            nervix_models::NodeHeldMemory::Unavailable {
+            nervix_models::InspectedNodeMemory::Unavailable {
                 reason: self.string(),
             }
         }
+    }
+
+    /// One reading of a node's memory, with every figure across its full width and each missing
+    /// figure for any reason, whether or not the figures agree with one another.
+    pub fn node_memory_reading(&mut self) -> nervix_models::NodeMemoryReading {
+        let held = self.held_memory_report();
+        let data_limit_bytes = self.positive_u64();
+        let available_ram_bytes = self.measured(|arbitrary| arbitrary.entropy.any_u64());
+        let control_groups = self.measured(|arbitrary| {
+            let count = arbitrary.entropy.count(RECORDS);
+            let mut groups = Vec::new();
+            for _ in 0..count {
+                groups.push(arbitrary.control_group_memory());
+            }
+            groups
+        });
+        nervix_models::NodeMemoryReading {
+            incarnation: self.incarnation(),
+            observed_at: self.timestamp(),
+            held,
+            data_limit_bytes,
+            available_ram_bytes,
+            control_groups,
+        }
+    }
+
+    fn control_group_memory(&mut self) -> nervix_models::ControlGroupMemory {
+        nervix_models::ControlGroupMemory {
+            group: self.control_group(),
+            limit_bytes: self.measured(|arbitrary| arbitrary.entropy.any_u64()),
+            used_bytes: self.measured(|arbitrary| arbitrary.entropy.any_u64()),
+            file_cache_bytes: self.measured(|arbitrary| arbitrary.entropy.any_u64()),
+        }
+    }
+
+    fn measured<T>(&mut self, value: impl FnOnce(&mut Self) -> T) -> nervix_models::Measured<T> {
+        if self.entropy.flag() {
+            return nervix_models::Measured::Value(value(self));
+        }
+        nervix_models::Measured::Unmeasured(self.entropy.pick([
+            nervix_models::UnmeasuredReason::NotReported,
+            nervix_models::UnmeasuredReason::Unreadable,
+            nervix_models::UnmeasuredReason::NotUnderstood,
+            nervix_models::UnmeasuredReason::NotTaken,
+        ]))
     }
 
     /// Operator tags: none, a few, or as many as a node holds, with keys and values drawn up to
@@ -578,7 +642,8 @@ impl Arbitrary<'_> {
                 for _ in 0..count {
                     devices.push(nervix_models::GpuDevice {
                         model: self.detected(|arbitrary| arbitrary.property_text()),
-                        memory_bytes: self.detected(|arbitrary| arbitrary.positive_u64()),
+                        uuid: self.detected(Self::gpu_uuid),
+                        memory: self.gpu_memory(),
                     });
                 }
                 nervix_models::GpuInventory::Devices {
@@ -590,6 +655,53 @@ impl Arbitrary<'_> {
             1 => nervix_models::GpuInventory::NoDevice,
             _ => nervix_models::GpuInventory::Undetected(self.undetected_reason()),
         }
+    }
+
+    /// The identifier of a GPU: any UUID but the nil one.
+    pub(crate) fn gpu_uuid(&mut self) -> nervix_models::GpuUuid {
+        nervix_models::GpuUuid::from_bytes(self.identifier_bytes())
+            .verified("the generated bytes are not all zero")
+    }
+
+    fn gpu_memory(&mut self) -> nervix_models::GpuMemory {
+        match self.entropy.up_to(2) {
+            0 => nervix_models::GpuMemory::Dedicated {
+                bytes: self.detected(Self::positive_u64),
+            },
+            1 => nervix_models::GpuMemory::Partitioned {
+                bytes: self.detected(Self::positive_u64),
+                partitions: self.detected(Self::gpu_partitions),
+            },
+            _ => nervix_models::GpuMemory::HostRam,
+        }
+    }
+
+    /// The partitions of one GPU, from none through their bound, with GPU instances that several
+    /// partitions share.
+    fn gpu_partitions(&mut self) -> nervix_models::GpuPartitions {
+        let count = self.entropy.count(nervix_models::MAX_GPU_PARTITIONS);
+        let mut partitions = Vec::new();
+        for _ in 0..count {
+            partitions.push(nervix_models::GpuPartition {
+                uuid: self.detected(|arbitrary| {
+                    nervix_models::GpuPartitionUuid::from_bytes(arbitrary.identifier_bytes())
+                        .verified("the generated bytes are not all zero")
+                }),
+                instance: self.detected(|arbitrary| {
+                    u32::try_from(arbitrary.entropy.boundary_biased(0..=u64::from(u32::MAX)))
+                        .verified("the draw is at most the largest u32")
+                }),
+                memory_bytes: self.detected(Self::positive_u64),
+            });
+        }
+        nervix_models::GpuPartitions::try_from(partitions)
+            .verified("at most the partition bound of partitions")
+    }
+
+    /// Sixteen bytes of an identifier, not all zero.
+    fn identifier_bytes(&mut self) -> [u8; 16] {
+        let high = u128::from(self.positive_u64().get()) << 64;
+        (high | u128::from(self.entropy.any_u64())).to_be_bytes()
     }
 
     fn onnx_runtime(&mut self) -> nervix_models::OnnxRuntime {
@@ -875,6 +987,34 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// A request to save and copy a domain's state now, at any level the statement can spell.
+    pub fn sync_domain(&mut self) -> SyncDomain {
+        SyncDomain {
+            level: self.sync_level(),
+            cancel_after: self.wait_limit().map(WaitLimit::after),
+        }
+    }
+
+    /// The safety a `SYNC` asks for.
+    pub fn sync_level(&mut self) -> SyncLevel {
+        match self.entropy.byte() % 3 {
+            0 => SyncLevel::Durable(SyncTarget::Owner),
+            1 => SyncLevel::Durable(SyncTarget::Replicas(self.sync_replicas())),
+            _ => SyncLevel::InMemory(self.sync_replicas()),
+        }
+    }
+
+    fn sync_replicas(&mut self) -> SyncReplicas {
+        if self.entropy.flag() {
+            return SyncReplicas::All;
+        }
+        let count = self.entropy.boundary_biased(1..=u64::from(u32::MAX));
+        let count = u32::try_from(count).verified("the range above ends at the largest u32");
+        SyncReplicas::Count(
+            std::num::NonZeroU32::new(count).verified("the range above starts at one"),
+        )
+    }
+
     /// The mapping a running paced generation projects logical time through.
     pub fn domain_clock_state(&mut self) -> DomainClockState {
         let wall_started_at = self.timestamp();
@@ -1099,8 +1239,9 @@ impl Arbitrary<'_> {
         ])
     }
 
-    /// What a cluster status says of any node: any revision loaded or none, and any newer revision
-    /// refused for any domain and reason, or none.
+    /// What a cluster status says of any node: any revision loaded or none, any newer revision
+    /// refused for any domain and reason or none, and any sorted set of under-replicated stateful
+    /// units whose assigned replica counts stay strictly below their requested counts.
     pub fn cluster_status(&mut self) -> ClusterStatus {
         let node = self.cluster_node();
         let loaded_revision = if self.entropy.flag() {
@@ -1117,12 +1258,40 @@ impl Arbitrary<'_> {
         } else {
             None
         };
+        let count = usize::from(self.entropy.byte() % 5);
+        let mut units = std::collections::BTreeMap::new();
+        for _ in 0..count {
+            let domain: nervix_models::DomainName = self.name();
+            let node_ref = NodeRef::new(self.model_kind(), self.name::<nervix_models::ModelName>());
+            let unit = self.unit();
+            let requested_replicas =
+                u32::try_from(self.entropy.boundary_biased(1..=u64::from(u32::MAX)))
+                    .assured("the generated requested replica count fits in u32");
+            let max_replicas = u64::from(
+                requested_replicas
+                    .checked_sub(1)
+                    .assured("requested_replicas is at least 1"),
+            );
+            let replicas = u32::try_from(self.entropy.boundary_biased(0..=max_replicas))
+                .assured("the generated replica count fits in u32");
+            units.insert(
+                (domain.clone(), node_ref.clone(), unit),
+                nervix_models::UnderReplicatedUnit {
+                    domain,
+                    node: node_ref,
+                    unit,
+                    replicas,
+                    requested_replicas,
+                },
+            );
+        }
         ClusterStatus {
             node,
             graphs: NodeGraphs {
                 loaded_revision,
                 refused,
             },
+            under_replicated_units: units.into_values().collect(),
         }
     }
 
@@ -1142,6 +1311,135 @@ impl Arbitrary<'_> {
             ending,
             teardown: self.domain_stop_report(),
         }
+    }
+
+    /// How a `SYNC` of any domain ended, at any level: up to three partitions with every outcome,
+    /// and up to three graph nodes that keep states with no saved form.
+    ///
+    /// A partition after the first can be another unit of the graph node before it, or the same
+    /// unit on another server, so neighbours differ in each part of what tells two apart.
+    pub fn sync_report(&mut self) -> SyncReport {
+        let domain = self.name();
+        let level = self.sync_level();
+        let ending = self.sync_ending();
+        let mut partitions = BTreeMap::new();
+        let mut previous: Option<NodeUnitRef> = None;
+        for _ in 0..self.entropy.count(RECORDS) {
+            let unit = self.synced_unit(previous.as_ref());
+            previous = Some(unit.clone());
+            let owner = self.optional_cluster_node();
+            partitions.insert(SyncedPartition { unit, owner }, self.partition_sync());
+        }
+        let mut unsaved = BTreeMap::new();
+        for _ in 0..self.entropy.count(RECORDS) {
+            let entity = NodeRef::new(self.model_kind(), self.name::<ModelName>());
+            unsaved.insert(entity, self.kept_states());
+        }
+        SyncReport {
+            domain,
+            level,
+            ending,
+            partitions,
+            unsaved,
+        }
+    }
+
+    /// How a `SYNC` ended, called off for any reason and after any limit included.
+    fn sync_ending(&mut self) -> SyncEnding {
+        match self.entropy.byte() % 3 {
+            0 => SyncEnding::Reached,
+            1 => SyncEnding::Failed,
+            _ => SyncEnding::Cancelled(self.sync_cancellation()),
+        }
+    }
+
+    fn sync_cancellation(&mut self) -> SyncCancellation {
+        match self.entropy.byte() % 4 {
+            0 => SyncCancellation::Requested,
+            1 => SyncCancellation::Limit {
+                after: std::time::Duration::from_nanos(self.entropy.any_u64()),
+            },
+            2 => SyncCancellation::DomainStopped,
+            _ => SyncCancellation::LeadershipLost,
+        }
+    }
+
+    /// The unit of one partition a `SYNC` covered: `previous` again, another unit of its graph
+    /// node, or any unit of any graph node.
+    fn synced_unit(&mut self, previous: Option<&NodeUnitRef>) -> NodeUnitRef {
+        let choice = self.entropy.byte() % 3;
+        let entity = match previous {
+            Some(unit) if choice == 1 => return unit.clone(),
+            Some(unit) if choice == 2 => unit.node.clone(),
+            Some(_) | None => NodeRef::new(self.model_kind(), self.name::<ModelName>()),
+        };
+        NodeUnitRef::new(entity, self.unit())
+    }
+
+    /// How one partition ended with its `SYNC`, with any number of replicas asked and confirmed.
+    fn partition_sync(&mut self) -> PartitionSync {
+        let confirmed = self.replica_count();
+        let asked = self.replica_count();
+        let outcome = match self.entropy.byte() % 4 {
+            0 => PartitionSyncOutcome::Reached,
+            1 => PartitionSyncOutcome::Failed {
+                reason: self
+                    .entropy
+                    .pick([SyncFailure::OwnerLost, SyncFailure::SaveFailed]),
+            },
+            _ => PartitionSyncOutcome::Cancelled {
+                waiting_for: self.sync_wait(),
+            },
+        };
+        PartitionSync {
+            confirmed,
+            asked,
+            outcome,
+        }
+    }
+
+    /// Whatever a partition of a running `SYNC` can wait for. Each list holds one to three entries,
+    /// because a partition that waits for nothing does not wait.
+    fn sync_wait(&mut self) -> SyncWait {
+        match self.entropy.byte() % 6 {
+            0 => SyncWait::NoOwner,
+            1 => SyncWait::Owner,
+            2 => SyncWait::Save {
+                states: self.kept_states(),
+            },
+            3 => SyncWait::Capacity {
+                states: self.kept_states(),
+            },
+            4 => SyncWait::Servers {
+                assigned: self.replica_count(),
+            },
+            _ => {
+                let mut nodes = BTreeSet::from([self.cluster_node()]);
+                for _ in 1..RECORDS {
+                    if self.entropy.flag() {
+                        nodes.insert(self.cluster_node());
+                    }
+                }
+                SyncWait::Replicas { nodes }
+            }
+        }
+    }
+
+    /// One to three of the states a graph node keeps.
+    fn kept_states(&mut self) -> BTreeSet<OwnershipStateComponent> {
+        let mut states = BTreeSet::from([self.variant()]);
+        for _ in 1..RECORDS {
+            if self.entropy.flag() {
+                states.insert(self.variant());
+            }
+        }
+        states
+    }
+
+    /// A number of replicas, landing on none and the most a `u32` holds as often as elsewhere.
+    fn replica_count(&mut self) -> u32 {
+        let count = self.entropy.boundary_biased(0..=u64::from(u32::MAX));
+        u32::try_from(count).verified("the range above ends at u32::MAX")
     }
 
     /// The cause a stop records: an operator's stop, or the licensing stop gate at any instant.
@@ -1250,6 +1548,40 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// What one branch's entry records about WASM guest state: for a few processors, the generation
+    /// the branch started of its own, when it started one, and its recovery budget, spent or not.
+    pub fn branch_wasm_states(&mut self) -> BranchWasmStates {
+        let mut states = BranchWasmStates::none();
+        for _ in 0..self.entropy.count(RECORDS) {
+            let processor = self.name::<ModelName>();
+            if self.entropy.flag() {
+                let generation = WasmStateGeneration::try_from(self.positive_u64().get())
+                    .assured("a positive number is a generation");
+                states.begin_generation(processor.clone(), generation);
+            }
+            if self.entropy.flag() {
+                let generation = WasmStateGeneration::try_from(self.positive_u64().get())
+                    .assured("a positive number is a generation");
+                let rejection = self.entropy.pick([
+                    WasmSavedStateRejection::SnapshotEnvelope,
+                    WasmSavedStateRejection::ApplicationState,
+                ]);
+                let budget = states.recovery_of(processor);
+                let admission = budget.admit(generation, rejection, self.execution_reference());
+                if let WasmStateRecoveryAdmission::Admitted(request) = admission
+                    && self.entropy.flag()
+                {
+                    let outcome = self.entropy.pick([
+                        WasmStateRecoveryOutcome::Recovered,
+                        WasmStateRecoveryOutcome::Failed,
+                    ]);
+                    budget.settle(&request, outcome);
+                }
+            }
+        }
+        states
+    }
+
     /// The guest-state scope a coordinated reset or a recovery attempt selects.
     fn reset_scope(&mut self) -> WasmStateResetScope {
         match self.entropy.byte() % 3 {
@@ -1260,9 +1592,11 @@ impl Arbitrary<'_> {
     }
 
     /// Records what a scheduled WASM processor published about its guest state, through the same
-    /// transitions the control plane applies: new lifetimes for every branch or one branch,
-    /// coordinated resets begun and completed, and recovery attempts admitted and settled. Every
-    /// other kind of node holds no guest state and is left as it is.
+    /// transitions the control plane applies: new lifetimes for every branch, coordinated resets
+    /// begun and completed, which hand out one branch's generation too, and recovery attempts of
+    /// the unparametrized execution admitted and settled. A branch's own generation and recovery
+    /// attempt belong to its parametrizer partition, not to the schedule. Every other kind of node
+    /// holds no guest state and is left as it is.
     fn advance_wasm_state(&mut self, scheduled: &mut NodeSchedule) {
         if scheduled.node.wasm_processor().is_none() {
             return;
@@ -1271,15 +1605,9 @@ impl Arbitrary<'_> {
         let parametrization = parametrization.as_ref();
         let steps = self.entropy.count(RECORDS);
         for _ in 0..steps {
-            match self.entropy.byte() % 5 {
+            match self.entropy.byte() % 4 {
                 0 => scheduled.placement.begin_wasm_state_generation(),
                 1 => {
-                    let branch = self.branch_fingerprint();
-                    scheduled
-                        .placement
-                        .begin_wasm_branch_state_generation(branch, parametrization);
-                }
-                2 => {
                     let request = self.execution_reference();
                     let scope = self.reset_scope();
                     let reason = self.entropy.pick([
@@ -1295,7 +1623,7 @@ impl Arbitrary<'_> {
                         parametrization,
                     );
                 }
-                3 => {
+                2 => {
                     let Some(reset) = scheduled
                         .placement
                         .units
@@ -1313,55 +1641,26 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// Admits a recovery attempt for a refused lifetime of one scope of `scheduled`, and settles it
-    /// with an outcome when the admission recorded or resumed one.
+    /// Admits a recovery attempt for a refused lifetime of the unparametrized execution of
+    /// `scheduled`, and settles it with an outcome when the admission recorded or resumed one.
     fn attempt_wasm_state_recovery(&mut self, scheduled: &mut NodeSchedule) {
-        let scope = self.reset_scope();
-        let branch = match &scope {
-            WasmStateResetScope::Branch(branch) => Some(branch),
-            WasmStateResetScope::Unparametrized => None,
-            WasmStateResetScope::AllBranches => return,
-        };
-        let origin = match (
-            branch,
-            scheduled
-                .node
-                .resolved_parametrization
-                .as_ref()
-                .and_then(|parametrization| parametrization.partitions()),
-        ) {
-            (Some(_), Some(partitions)) if partitions.is_inherited() => {
-                let partition =
-                    nervix_models::ExternalPartition::new(u32::from(self.entropy.byte()));
-                Some(nervix_models::InheritedPartitionOrigin {
-                    partition,
-                    epoch: nervix_models::PartitionEpochNumber::FIRST,
-                    unit: partitions.unit_of(partition.seed()),
-                })
-            }
-            _ => None,
-        };
-        let unit = match origin {
-            Some(origin) => origin.unit,
-            None => match scheduled.placed().unit_of_branch(branch) {
-                Some(unit) => unit,
-                None => return,
-            },
+        let Some(unit) = scheduled.placed().unit_of_branch(None) else {
+            return;
         };
         let Some(generations) = scheduled
             .placed()
-            .wasm_state_generations_of_key(branch, Some(unit))
+            .wasm_state_generations_of_key(None, Some(unit))
         else {
             return;
         };
-        let generation = generations.of_reset_scope(&scope);
+        let generation = generations.default_generation();
         let rejection = self.entropy.pick([
             WasmSavedStateRejection::SnapshotEnvelope,
             WasmSavedStateRejection::ApplicationState,
         ]);
         let admission = scheduled
             .placement
-            .admit_wasm_state_recovery(scope, generation, rejection, unit);
+            .admit_wasm_state_recovery(generation, rejection, unit);
         let request = match admission {
             Some(
                 WasmStateRecoveryAdmission::Admitted(request)
@@ -1383,7 +1682,7 @@ impl Arbitrary<'_> {
         ]);
         scheduled
             .placement
-            .settle_wasm_state_recovery(&scope, &request, outcome, unit);
+            .settle_wasm_state_recovery(&request, outcome, unit);
     }
 
     /// One node of a domain, built the way the scheduler builds one: any Model with its resource

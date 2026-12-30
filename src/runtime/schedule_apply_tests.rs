@@ -67,6 +67,7 @@ async fn scheduled_relay_placement_does_not_create_metric_replication_state() {
             ),
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: relay.clone(),
                 schema,
                 buffer: nonzero!(2usize),
@@ -129,6 +130,7 @@ async fn paused_schedule_keeps_full_execution_without_rebuilding_unchanged_graph
             })),
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: relay.clone(),
                 schema,
                 buffer: nonzero!(2usize),
@@ -216,6 +218,7 @@ async fn stale_cluster_state_cannot_replace_a_newer_runtime_schedule() {
             schema_node,
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: relay.clone(),
                 schema,
                 buffer: nonzero!(2usize),
@@ -294,6 +297,7 @@ async fn the_largest_revision_still_suppresses_a_later_stale_cluster_state() {
             schema_node,
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: relay.clone(),
                 schema,
                 buffer: nonzero!(2usize),
@@ -353,6 +357,7 @@ async fn a_failed_application_leaves_its_revision_ready_to_apply_again() {
     let domains = BTreeMap::from([(domain.clone(), unpaced_domain_state(domain.as_str()))]);
     let relay_node = scheduled_model(nervix_models::Model::Relay(CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: relay.clone(),
         schema: schema.clone(),
         buffer: nonzero!(2usize),
@@ -445,6 +450,7 @@ async fn an_installed_owner_route_names_the_committed_revision_it_came_from() {
                 })),
                 scheduled_model(nervix_models::Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: relay.clone(),
                     schema: schema.clone(),
                     buffer: nonzero!(2usize),
@@ -512,6 +518,7 @@ async fn branch_preserving_processors_build_standalone_schedule_nodes() {
     let order_relay = |name: &str| {
         scheduled_model(nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             schema: order_schema.clone(),
             buffer: nonzero!(2usize),
@@ -547,6 +554,7 @@ async fn branch_preserving_processors_build_standalone_schedule_nodes() {
             order_relay("joined_orders"),
             scheduled_model(nervix_models::Model::Deduplicator(CreateDeduplicator {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("dedup_orders"),
                 from: ProcessorInputs::single(named("orders")),
                 output_routes: processor_routes("projected_orders"),
@@ -560,6 +568,7 @@ async fn branch_preserving_processors_build_standalone_schedule_nodes() {
             })),
             scheduled_model(nervix_models::Model::Junction(CreateJunction {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("join_orders"),
                 from: ProcessorInputs::new(
                     vec![named("left_orders"), named("right_orders")],
@@ -626,6 +635,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
             })),
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("events"),
                 schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
@@ -634,6 +644,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
             })),
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("unique_events"),
                 schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
@@ -642,6 +653,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
             })),
             scheduled_model(nervix_models::Model::Deduplicator(CreateDeduplicator {
                 labels: Default::default(),
+                memory_request: None,
                 name: processor.clone(),
                 from: ProcessorInputs::single(named("events")),
                 output_routes: with_inherit_all(ProcessorOutputs::single(named("unique_events")))
@@ -840,6 +852,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
             })),
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("events"),
                 schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
@@ -848,6 +861,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
             })),
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("unique_events"),
                 schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
@@ -856,6 +870,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
             })),
             scheduled_model(nervix_models::Model::Deduplicator(CreateDeduplicator {
                 labels: Default::default(),
+                memory_request: None,
                 name: processor.clone(),
                 from: ProcessorInputs::single(named("events")),
                 output_routes: with_inherit_all(ProcessorOutputs::single(named("unique_events")))

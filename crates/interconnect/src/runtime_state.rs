@@ -87,9 +87,9 @@ impl RuntimeStateKind {
             OwnershipStateComponent::WasmProcessor => Self::WasmProcessor,
             OwnershipStateComponent::WindowProcessor => Self::WindowProcessor,
             OwnershipStateComponent::Inferencer => Self::Inferencer,
+            OwnershipStateComponent::CorrelatorRecords => Self::Correlator,
             OwnershipStateComponent::ReordererRows => Self::Reorderer,
-            OwnershipStateComponent::CorrelatorRecords
-            | OwnershipStateComponent::RequiredWaitMessages
+            OwnershipStateComponent::RequiredWaitMessages
             | OwnershipStateComponent::EmitterUncommittedRecords
             | OwnershipStateComponent::IcebergStagedRows
             | OwnershipStateComponent::RateLimitAllowances => return None,
@@ -203,8 +203,8 @@ pub struct StatePlacementEnvelope {
     pub branch_key: nervix_models::RemoteBranchKey,
 }
 
-/// The exact checkpoint of the state a placement names. Its bytes travel through the bulk pool;
-/// the receiving node verifies their length and digest before installing them.
+/// The exact checkpoint of the state a placement names. Its bytes travel over a bulk stream.
+/// The receiving node verifies their length and digest before installing them.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateSnapshotEnvelope {
     pub lineage: nervix_models::CheckpointLineage,
@@ -247,8 +247,8 @@ pub struct FetchStateCheckpoint {
     pub read: StateCheckpointRead,
 }
 
-/// Kafka checkpoints may exceed either the replication message or bulk memory ceiling. The
-/// request selects a retained state handle once, and its response streams the current native
+/// Kafka checkpoints may exceed the replication message limit or the memory a transfer can use.
+/// The request selects a retained state handle once, and its response streams the current native
 /// checkpoint rather than carrying that checkpoint inside a control response.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct SyncKafkaOffsets {
@@ -449,6 +449,9 @@ pub struct BranchCheckpointRevision {
     pub state: RuntimeState,
     pub lineage: nervix_models::CheckpointLineage,
     pub lsm: u64,
+    /// Whether the owner waits until its replicas have told it that they hold this checkpoint. A
+    /// replica says so then even when it held the checkpoint already.
+    pub awaited: bool,
 }
 
 impl InterconnectRequest for BranchCheckpointListingRequest {

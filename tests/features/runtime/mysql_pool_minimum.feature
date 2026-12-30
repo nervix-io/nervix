@@ -18,7 +18,7 @@ Feature: MySQL pool minimum
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MYSQL CLIENT mysql_main POOL SIZE MIN <minimum> MAX 4 CONFIG {
-        'addr' = '{{mysql_counted}}'
+        addr = '{{mysql_counted}}'
       };
       CREATE MYSQL TABLE EMITTER to_mysql FROM notifications
         TO mysql_main TABLE 'nervix.Pool_minimum_{{test_id}}'

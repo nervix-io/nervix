@@ -40,7 +40,7 @@ use nervix_models::{
     ModelName, NodeRef, ParseAsType, ResourceId, ResourceName, SchemaField,
     StateTableBranchFailure, StateTableBranchFailureReason, StateTableBranchPosition,
     StateTableBranchRows, StateTableReach, StateTableRowPosition, StateTableRowPositions,
-    Timestamp, WasmProcessorLimits, WasmProcessorName, WasmRecoveryInspection, WasmStateResetScope,
+    Timestamp, Unit, WasmProcessorLimits, WasmProcessorName, WasmRecoveryInspection,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc},
@@ -122,7 +122,8 @@ impl Runtime {
             .clone()
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
         let checkpoints = self.unit_wasm_checkpoints(read.domain, &processor.identifier, read.unit);
-        let recoveries = unit_wasm_recoveries(read.placed)?;
+        let recoveries =
+            self.unit_wasm_recoveries(read.domain, &processor.identifier, read.unit, read.placed);
         let replica_count = u64::try_from(read.placed.replica_nodes().len())
             .assured("a unit's assigned replica count fits u64");
         let source = WasmHeaderTable {
@@ -322,32 +323,47 @@ impl Runtime {
             clock: execution.domain_clock.clone(),
         })
     }
-}
-
-fn unit_wasm_recoveries(
-    placed: &nervix_models::ScheduledUnit,
-) -> ReadResult<BTreeMap<Option<BranchKeyFingerprint>, WasmRecoveryInspection>> {
-    let mut recoveries = BTreeMap::new();
-    let Some(recorded) = placed.wasm_state_recoveries.as_ref() else {
-        return Ok(recoveries);
-    };
-    for (scope, recovery) in recorded.iter() {
-        let branch = match scope {
-            WasmStateResetScope::Unparametrized => None,
-            WasmStateResetScope::Branch(fp) => Some(*fp),
-            WasmStateResetScope::AllBranches => continue,
-        };
-        recoveries.insert(
-            branch,
-            WasmRecoveryInspection {
-                generation: recovery.generation(),
-                rejection: recovery.rejection(),
-                request: recovery.request().clone(),
-                outcome: recovery.outcome(),
-            },
-        );
+    fn unit_wasm_recoveries(
+        &self,
+        domain: &DomainName,
+        processor: &ModelName,
+        unit: Unit,
+        placed: &nervix_models::ScheduledUnit,
+    ) -> BTreeMap<Option<BranchKeyFingerprint>, WasmRecoveryInspection> {
+        let mut recoveries = BTreeMap::new();
+        if let Some(attempt) = placed
+            .wasm_state_recovery
+            .as_ref()
+            .and_then(nervix_models::WasmStateRecoveryBudget::attempt)
+        {
+            recoveries.insert(
+                None,
+                WasmRecoveryInspection {
+                    generation: attempt.generation(),
+                    rejection: attempt.rejection(),
+                    request: attempt.request().clone(),
+                    outcome: attempt.outcome(),
+                },
+            );
+        }
+        if let Some(branch_recoveries) = self
+            .wasm_branch_recoveries_by_unit(domain, processor)
+            .remove(&unit)
+        {
+            for recovery in branch_recoveries {
+                recoveries.insert(
+                    Some(recovery.branch),
+                    WasmRecoveryInspection {
+                        generation: recovery.recovery.generation(),
+                        rejection: recovery.recovery.rejection(),
+                        request: recovery.recovery.request().clone(),
+                        outcome: recovery.recovery.outcome(),
+                    },
+                );
+            }
+        }
+        recoveries
     }
-    Ok(recoveries)
 }
 
 /// Built-in read-only `header` table for a WASM processor unit.
@@ -472,7 +488,10 @@ impl StateTableSource for WasmHeaderTable {
         }
         let generation = match observed {
             Some(observed) => u64::from(observed.checkpoint.state.generation),
-            None => u64::from(self.generations.of_branch(fp.as_ref())),
+            None => match recovery {
+                Some(rec) => u64::from(rec.generation),
+                None => u64::from(self.generations.default_generation()),
+            },
         };
         let (
             published_revision,
@@ -495,7 +514,7 @@ impl StateTableSource for WasmHeaderTable {
                 let bytes = observed
                     .newest
                     .as_ref()
-                    .and_then(GuestSave::restorable)
+                    .and_then(GuestSave::saved_guest_bytes)
                     .map_or(0, |save| {
                         u64::try_from(save.bytes.len()).assured("a guest save in memory fits u64")
                     });
@@ -614,6 +633,7 @@ impl WasmScanPlan {
         WasmBranchModule {
             processor: self.processor.clone(),
             branch,
+            lifetime: nervix_branches::BranchLifetime::new(None),
             resource: ResourceId::new(
                 self.domain.clone(),
                 self.resource.clone(),
@@ -749,12 +769,12 @@ async fn scan_one_branch(
     let revision = observed
         .newest
         .as_ref()
-        .and_then(GuestSave::restorable)
+        .and_then(GuestSave::saved_guest_bytes)
         .map(|r| r.revision);
     let restored_bytes = observed
         .newest
         .as_ref()
-        .and_then(GuestSave::restorable)
+        .and_then(GuestSave::saved_guest_bytes)
         .map_or(1_u64, |r| {
             u64::try_from(r.bytes.len()).assured("saved state in memory fits u64")
         });
@@ -976,7 +996,7 @@ impl WasmScanJob {
 
     async fn scan(self, cancellation: &Cancellation) -> BranchScanOutcome {
         let context = WasmExecutionContext::new(self.execution_now);
-        let restored = self.save.as_ref().and_then(GuestSave::restorable);
+        let restored = self.save.as_ref().and_then(GuestSave::saved_guest_bytes);
         let mut guest = match self
             .compiled
             .instantiate_branch(&self.executor, self.limits, self.init, context, None)
@@ -1382,7 +1402,7 @@ async fn filter_guest_batch(
         )
         .change_context(GuestScanBatchError::FilterChunkAssembly)?;
     let memory = executor
-        .reserve(MemoryClass::Bulk, chunk.bytes().max(1))
+        .reserve(MemoryClass::Commands, chunk.bytes().max(1))
         .await
         .change_context(GuestScanBatchError::FilterMemoryReservation)?;
     let selection = chunk
@@ -1431,7 +1451,7 @@ async fn judge_branch_key(
         )
         .map_err(map_processor_filter_error)?;
     let memory = executor
-        .reserve(MemoryClass::Bulk, chunk.bytes().max(1))
+        .reserve(MemoryClass::Commands, chunk.bytes().max(1))
         .await
         .change_context(ProcessorStatePageError::Admission)?;
     let matched = chunk

@@ -26,7 +26,7 @@ use std::{convert::Infallible, num::NonZeroU64};
 use error_stack::ResultExt as _;
 use nervix_execution::Reservation;
 #[cfg(test)]
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{DataKind, Executor};
 use nervix_interconnect::RelayPartsHold;
 use nervix_models::RemoteAckTiming;
 use nervix_primitives::{
@@ -614,8 +614,8 @@ impl RemoteDispatchRegistry {
         }
     }
 
-    /// Stores the record of `acks` at once, charged to `executor`'s relay class, or refuses it when
-    /// the class has no room.
+    /// Stores the record of `acks` at once, charged to `executor`'s total as transfer work, or
+    /// refuses it when transfer work has no room.
     #[cfg(test)]
     pub(super) fn register_ack(
         &self,
@@ -642,8 +642,8 @@ impl RemoteDispatchRegistry {
             .assured("the fixture registers a nonempty record acknowledgement"))
     }
 
-    /// The relay memory the records of `acks` take while they wait for `receiver`, or `None` when
-    /// no row carries an acknowledgement to store.
+    /// The memory the records of `acks` take while they wait for `receiver`, or `None` when no row
+    /// carries an acknowledgement to store.
     pub(super) fn record_storage_bytes(
         receiver: &ClusterNodeName,
         acks: &[AckSet],
@@ -722,8 +722,8 @@ impl RemoteDispatchRegistry {
         self.register_charged_acks(receiver, acks, memory, in_parts, timing, Instant::now)
     }
 
-    /// Stores the records of `acks` at once, charged to `executor`'s relay class, or refuses them
-    /// when the class has no room.
+    /// Stores the records of `acks` at once, charged to `executor`'s total as transfer work, or
+    /// refuses them when transfer work has no room.
     #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
     pub(super) fn register_acks(
         &self,
@@ -746,7 +746,7 @@ impl RemoteDispatchRegistry {
             return Ok(vec![None; acks.len()]);
         };
         let memory = executor
-            .try_reserve(MemoryClass::Relay, bytes)
+            .try_reserve(DataKind::Transfer, bytes)
             .change_context(RemoteDispatchError::CorrelationMemory)?;
         self.register_charged_acks(receiver, acks, memory, None, self.timing(), now)
     }
@@ -912,6 +912,36 @@ impl RemoteDispatchRegistry {
         self.apply_progress(id, Some((sequence, parked)))
     }
 
+    /// Marks every still-pending row of the delivery named by `id`'s route as alive.
+    ///
+    /// One delivery-level keepalive refreshes every unresolved row of that delivery under one slot
+    /// lock, even after earlier rows (including row zero) have already resolved.
+    pub(super) fn report_delivery_alive(&self, id: u64) -> bool {
+        let position = self.position(id);
+        let mut slot = self.slots[position].lock();
+        let CorrelationSlot::Open {
+            correlation: entry, ..
+        } = &mut *slot
+        else {
+            return false;
+        };
+        let Some(correlation) = entry.as_mut() else {
+            return false;
+        };
+        if correlation.route != id / ROW_POSITIONS {
+            return false;
+        }
+        match &mut correlation.state {
+            RemoteCorrelationState::Records(records) => {
+                for pending in records.rows.iter_mut().flatten() {
+                    pending.report();
+                }
+                true
+            }
+            RemoteCorrelationState::Admission(_) => false,
+        }
+    }
+
     fn apply_progress(&self, id: u64, progress: Option<(u64, bool)>) -> bool {
         let position = self.position(id);
         let mut slot = self.slots[position].lock();
@@ -1008,11 +1038,15 @@ impl RemoteDispatchRegistry {
             RetiredCorrelation::Record(pending) => match outcome {
                 AckOutcome::Ack => pending.acknowledge(),
                 AckOutcome::NoAck(error) => pending.acks.no_ack(error),
+                AckOutcome::Stopped => pending.acks.stopped(),
             },
             RetiredCorrelation::Admission(admission) => {
                 admission.send_replace(match outcome {
                     AckOutcome::Ack => RelayAdmissionUpdate::Admitted,
                     AckOutcome::NoAck(error) => RelayAdmissionUpdate::Rejected(error),
+                    AckOutcome::Stopped => {
+                        RelayAdmissionUpdate::Rejected("domain stopped".to_string())
+                    }
                 });
             }
         }

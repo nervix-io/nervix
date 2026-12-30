@@ -1,8 +1,10 @@
-//! One selected stored branch checkpoint staged and admitted before archive conversion.
+//! One selected stored branch checkpoint copied into its own staging file and admitted before
+//! archive conversion.
 //!
 //! Layer: data plane.
 //! - **Owns.** A cut's unopened checkpoint selection, bounded cancellable staging and its revision.
-//! - **Depends on.** The checkpoint reader, staging quota, executor and typed capture failures.
+//! - **Depends on.** The checkpoint reader, the staging room its caller holds, the executor and
+//!   typed capture failures.
 //! - **Must not know.** Archive paths, configuration Models or restore installation.
 
 #![cfg_attr(
@@ -22,11 +24,11 @@ use std::io::Read as _;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, Executor, Reservation};
 
-use super::{BackupStateCaptureError, ListedCheckpoint, Runtime};
+use super::{BackupStateCaptureError, ListedCheckpoint};
 use crate::runtime::{
-    RESTORE_STATE_CHUNK_BYTES, SnapshotStagingError, StagedSnapshotWriter,
+    RESTORE_STATE_CHUNK_BYTES, SnapshotStagingError, StagedSnapshotWriter, StagingReservation,
     snapshot_staging::MappedArtifact, window_archive::CapturedWindowState,
 };
 
@@ -66,10 +68,12 @@ impl StoredBranchCheckpoint {
         let working = working
             .checked_add(output_bytes)
             .verified("the resolved output buffer fits in the validated u32 chunk bound");
-        executor.reserve(MemoryClass::Bulk, working).await
+        executor
+            .reserve(nervix_execution::DataKind::Quiesce, working)
+            .await
     }
 
-    pub(super) fn new(
+    pub(in crate::runtime) fn new(
         checkpoint: ListedCheckpoint,
     ) -> error_stack::Result<Self, BackupStateCaptureError> {
         let stored_bytes = checkpoint.stored_bytes().change_context_lazy(|| {
@@ -83,17 +87,23 @@ impl StoredBranchCheckpoint {
         })
     }
 
+    /// The length of the file the checkpoint is copied into before it is read. The caller holds
+    /// room for that much before it opens the checkpoint.
+    pub(crate) fn stored_bytes(&self) -> u64 {
+        self.stored_bytes
+    }
+
     /// The stored keyspace, read and charged through `executor`, which may draw from the
-    /// capture's allowances.
+    /// capture's allowances. Its file takes `room`.
     pub(crate) async fn open_keyspace(
         self,
-        runtime: &Runtime,
+        room: StagingReservation,
         executor: &Executor,
         schema: &arrow_schema::Schema,
     ) -> error_stack::Result<crate::runtime::CapturedDeduplicatorKeyspace, BackupStateCaptureError>
     {
         let entity = self.checkpoint.placement.identifier.clone();
-        let opened = self.open(runtime, executor).await?;
+        let opened = self.open(room, executor).await?;
         crate::runtime::CapturedDeduplicatorKeyspace::stored(
             executor,
             opened.revision,
@@ -105,16 +115,16 @@ impl StoredBranchCheckpoint {
     }
 
     /// The stored window, read and charged through `executor`, which may draw from the capture's
-    /// allowances.
+    /// allowances. Its file takes `room`.
     pub(crate) async fn open_window(
         self,
-        runtime: &Runtime,
+        room: StagingReservation,
         executor: &Executor,
         input: &nervix_primitives::sync::StdArc<arrow_schema::Schema>,
         arguments: &nervix_primitives::sync::StdArc<arrow_schema::Schema>,
     ) -> error_stack::Result<Option<CapturedWindowState>, BackupStateCaptureError> {
         let entity = self.checkpoint.placement.identifier.clone();
-        let opened = self.open(runtime, executor).await?;
+        let opened = self.open(room, executor).await?;
         CapturedWindowState::stored(executor, opened.revision, opened.view, input, arguments)
             .await
             .change_context(BackupStateCaptureError::Window { entity })
@@ -122,10 +132,11 @@ impl StoredBranchCheckpoint {
 
     /// The caller has selected the current scheduled owner and schema before calling this.
     /// Only this checkpoint is read. Its view, rather than decoded rows or keys, survives staging.
-    /// Every charge is taken through `executor`, which may draw from the capture's allowances.
+    /// Every charge is taken through `executor`, which may draw from the capture's allowances. The
+    /// view keeps its file, and `room` with it, until it is dropped.
     pub(in crate::runtime) async fn open(
         self,
-        runtime: &Runtime,
+        room: StagingReservation,
         executor: &Executor,
     ) -> error_stack::Result<OpenedBranchCheckpoint, BackupStateCaptureError> {
         let entity = self.checkpoint.placement.identifier.clone();
@@ -138,7 +149,7 @@ impl StoredBranchCheckpoint {
         // ListedCheckpoint also permits inline values. Admission precedes opening either form,
         // covering the Fjall value, aligned stored header and decoded inline payload together.
         let conversion = executor
-            .reserve(MemoryClass::RestoreMetadata, conversion_bytes.max(1))
+            .reserve(nervix_execution::DataKind::Quiesce, conversion_bytes.max(1))
             .await
             .change_context_lazy(|| BackupStateCaptureError::Admission {
                 entity: entity.clone(),
@@ -148,8 +159,8 @@ impl StoredBranchCheckpoint {
             .change_context_lazy(|| BackupStateCaptureError::Admission {
                 entity: entity.clone(),
             })?;
-        let writer = runtime
-            .try_stage_artifact(length)
+        let writer = room
+            .open()
             .await
             .change_context(BackupStateCaptureError::Storage)?;
         let (artifact, revision) = writer

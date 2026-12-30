@@ -13,7 +13,6 @@
 
 use std::time::Duration;
 
-use futures_util::FutureExt as _;
 use nervix_execution::{ADMISSION_TOKEN_BYTES, CapacityWaits, GrowingCharge};
 use nervix_models::StateInspectionCounts;
 use nervix_primitives::{
@@ -148,9 +147,9 @@ fn hold_all_but(executor: &Executor, class: MemoryClass, room: u64) -> Reservati
 }
 
 /// Takes the whole bulk class, as work beside the read does, and gives it back.
-async fn take_the_whole_bulk_class(executor: &Executor) {
-    let bulk = executor.memory(MemoryClass::Bulk).capacity_bytes;
-    let whole = timeout(PROGRESS, executor.reserve(MemoryClass::Bulk, bulk))
+async fn take_the_whole_commands_class(executor: &Executor) {
+    let bulk = executor.memory(MemoryClass::Commands).capacity_bytes;
+    let whole = timeout(PROGRESS, executor.reserve(MemoryClass::Commands, bulk))
         .await
         .assured("work beside the read gets the whole bulk class")
         .assured("the executor grants its whole bulk class");
@@ -166,7 +165,7 @@ async fn a_read_that_keeps_a_census_waits_for_a_pages_state_read_room_holding_no
     let held = hold_all_but(&executor, MemoryClass::StateRead, CENSUS);
     let read = TwoUnitRead::new(true, MemoryClass::StateRead);
     let waiting = read.until_it_waits(&executor).await;
-    take_the_whole_bulk_class(&executor).await;
+    take_the_whole_commands_class(&executor).await;
     drop(held);
     waiting.finished().await;
     assert_eq!(
@@ -175,60 +174,21 @@ async fn a_read_that_keeps_a_census_waits_for_a_pages_state_read_room_holding_no
         "the read ran until it found its census, until its page ran short, and to its end"
     );
     assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
 }
 
-/// A read that keeps a census keeps it while one of its pages waits for restore metadata, which is
-/// taken after the class the census is charged to, and holds no bulk memory meanwhile.
+/// Page buffers have a local bound, so an owner can serve them while Commands is full.
 #[nervix_primitives::test]
-async fn a_read_that_keeps_a_census_waits_for_restore_metadata_while_it_holds_no_bulk_memory() {
+async fn a_bounded_page_uses_no_commands_memory() {
     let executor = Executor::default();
-    let held = hold_all_but(&executor, MemoryClass::RestoreMetadata, 1);
-    let read = TwoUnitRead::new(true, MemoryClass::RestoreMetadata);
-    let waiting = read.until_it_waits(&executor).await;
-    assert_eq!(
-        executor.memory(MemoryClass::StateRead).reserved_bytes,
-        CENSUS,
-        "the read keeps its census while its page waits"
-    );
-    take_the_whole_bulk_class(&executor).await;
-    drop(held);
-    waiting.finished().await;
-    assert_eq!(
-        read.attempts(),
-        2,
-        "the read ran until it found its census, and to its end"
-    );
-    assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
-}
-
-/// A read that keeps a census keeps no bulk memory from one page to the next, so a charge of the
-/// whole bulk class that waits ahead of one of its pages never waits for the read.
-#[nervix_primitives::test]
-async fn a_charge_of_the_whole_bulk_class_never_waits_for_a_read_that_keeps_a_census() {
-    let executor = Executor::default();
-    let bulk = executor.memory(MemoryClass::Bulk).capacity_bytes;
-    let metadata = hold_all_but(&executor, MemoryClass::RestoreMetadata, 1);
-    // The read keeps its census while its first page waits for restore metadata.
-    let read = TwoUnitRead::new(true, MemoryClass::RestoreMetadata);
-    let waiting = read.until_it_waits(&executor).await;
-    let other = executor
-        .reserve(MemoryClass::Bulk, 1)
+    let held = hold_all_but(&executor, MemoryClass::Commands, 0);
+    let read = TwoUnitRead::new(true, MemoryClass::Commands);
+    timeout(PROGRESS, read.run(&executor))
         .await
-        .assured("an idle class grants one byte");
-    let mut queued = Box::pin(executor.reserve(MemoryClass::Bulk, bulk));
-    assert!(
-        (&mut queued).now_or_never().is_none(),
-        "a charge of the whole class waits while one byte of it is held"
-    );
-    drop(metadata);
-    drop(other);
-    let whole = timeout(PROGRESS, queued)
-        .await
-        .assured("the charge that waits ahead of the read's page never waits for the read")
-        .assured("the executor grants its whole bulk class");
-    drop(whole);
-    waiting.finished().await;
+        .assured("the commands reservation cannot hold back page buffers")
+        .assured("the read answers");
+    assert_eq!(executor.reserved(MemoryClass::Commands), held.bytes());
+    assert_eq!(executor.reserved(MemoryClass::StateRead), 0);
 }
 
 /// A census its class has no room for now ends the attempt, and the read waits for the room it
@@ -237,14 +197,14 @@ async fn a_charge_of_the_whole_bulk_class_never_waits_for_a_read_that_keeps_a_ce
 async fn a_census_without_room_is_taken_again_once_its_room_was_granted() {
     let executor = Executor::default();
     let held = hold_all_but(&executor, MemoryClass::StateRead, 1);
-    let read = TwoUnitRead::new(true, MemoryClass::RestoreMetadata);
+    let read = TwoUnitRead::new(true, MemoryClass::Commands);
     let waiting = read.until_it_waits(&executor).await;
     assert_eq!(
         read.attempts(),
         2,
         "the read ran until it found its census, and until the census ran short"
     );
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
     drop(held);
     waiting.finished().await;
     assert_eq!(read.attempts(), 3);
@@ -376,7 +336,7 @@ async fn a_read_without_a_census_runs_once_while_its_page_waits_for_its_own_shar
     let held = hold_all_but(&executor, MemoryClass::StateRead, 1);
     let read = TwoUnitRead::new(false, MemoryClass::StateRead);
     let waiting = read.until_it_waits(&executor).await;
-    take_the_whole_bulk_class(&executor).await;
+    take_the_whole_commands_class(&executor).await;
     drop(held);
     waiting.finished().await;
     assert_eq!(read.attempts(), 1, "the read ran once");
@@ -402,7 +362,7 @@ async fn appended_columns_remain_addressable_after_dense_name_collisions() {
     assert!(fields.len() > 1);
     let executor = Executor::default();
     let charge = executor
-        .try_reserve(MemoryClass::Bulk, 4096)
+        .try_reserve(MemoryClass::Commands, 4096)
         .assured("fixture admission");
     executor
         .run(
@@ -453,7 +413,7 @@ mod shuttle_checks {
                         .await
                         .assured("a class grants a charge of its whole capacity");
                     let bulk = executor
-                        .reserve(MemoryClass::Bulk, capacity(MemoryClass::Bulk))
+                        .reserve(MemoryClass::Commands, capacity(MemoryClass::Commands))
                         .await
                         .assured("a class grants a charge of its whole capacity");
                     drop(bulk);
@@ -468,7 +428,7 @@ mod shuttle_checks {
                 .assured("a failing model participant fails the entire execution")
                 .assured("the read answers");
             assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
-            assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+            assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
         });
     }
 

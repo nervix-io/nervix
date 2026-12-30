@@ -282,7 +282,7 @@ Every public method of a handle hands over one service:
 | --- | --- | --- | --- |
 | `status` | `record_transient_error`, `clear_transient_error`, `report_error`. Emitters can also report `record_misconfiguration` and withdraw their status with `clear_connector_error`. | Both | The failure status the entity shows and the error events it reports. A connector publishes beside the host task that drives it, and each withdraws only what it published. A successful read leaves a connector's separate connection failure visible. A connector that recovers withdraws its own status. |
 | `readiness` | `mark_ready`, `mark_unready` | Emitter | The readiness of the exact emitter instance. |
-| `executor` | `executor`, `held_buffer_line` | Both | The node's bounded executor and the line where a connector records the buffers it owns. See [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) and [Bounds and deadlines](#bounds-and-deadlines). |
+| `executor` | `executor`, `held_buffer_line` | Both | The node's bounded executor, through which what the connector reserves counts for its entity, and the line of a buffer the connector measures, which it takes by the buffer's name. See [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) and [Counting what a buffer holds](#counting-what-a-buffer-holds). |
 | `dns` | `dns` | Both | The node's resolver, through which a connector dials every host it names. |
 | `tls_policy` | `tls_policy` | Both | The node's committed outward TLS policy. The handle hands over the node's own publication, so a client built from it follows a later commit as [Live Outward TLS Algorithms](#live-outward-tls-algorithms) describes. |
 | `cancellation` | `cancellation` | Both | A token cancelled once the host has let the instance go, for work a connector started beside its reads or publishes. |
@@ -372,11 +372,11 @@ checkout the pool answers at once publishes nothing. `DESCRIBE EMITTER` shows th
 duration is recorded in the emitter's pool-wait family when it ends.
 
 Postgres, MySQL and Redis reserve a borrower place before starting the timed driver checkout. HTTP
-and ClickHouse use the same admission mechanism when their client declares `MAX REQUESTS`. The
-runtime leases one set of request places per domain and named client on each node. The connector
-holds its place through the outbound request. A dropped or cancelled operation releases its place
-for the next request in arrival order. The host excludes time waiting for places from the retry
-clock of buffered batches.
+and ClickHouse use the same admission mechanism when their client declares `MAX REQUESTS`, and
+Elasticsearch and Snowflake always do, because their clients must declare it. The runtime leases one
+set of request places per domain and named client on each node. The connector holds its place through
+the outbound request. A dropped or cancelled operation releases its place for the next request in
+arrival order. The host excludes time waiting for places from the retry clock of buffered batches.
 
 The MongoDB driver owns a pool per server inside the shared client. It reports checkout start,
 success and failure synchronously to the operation requesting the connection. The emitter scopes
@@ -555,8 +555,8 @@ and assert that the implementation's `ConnectorDeclarations::DEFINED_NAMES` equa
 declaration (`const_eq`).
 Registered Bolero properties hold the conversions to the values the operator declared: the plan a
 Kafka, Pulsar, RabbitMQ, MQTT, NATS stream, SQS, ZeroMQ, Iceberg, Postgres, MySQL, MongoDB,
-ClickHouse, OTEL, HTTP or Sentry connector opens with reads back as its declaration, with its
-windows, durations, byte counts, external names and ordered options unchanged.
+ClickHouse, Snowflake, OTEL, HTTP or Sentry connector opens with reads back as its declaration, with
+its windows, durations, byte counts, external names and ordered options unchanged.
 [Execution Plans](./execution-plans.md#typed-contents) describes how one revision carries the plans.
 
 ### Implementation declarations and composition
@@ -845,10 +845,12 @@ negotiates and bounds a connection.
 
 ### DNS for HTTP and Iceberg
 
-The HTTP polling and Prometheus ingestors and the HTTP request, Sentry, OTEL HTTP and Iceberg
-emitters take the resolver from their [host handle](#host-handles-and-declared-services). The shared `HttpClientConfig` installs
-it on the Reqwest 0.13 clients of HTTP polling, Prometheus, Sentry and OTEL HTTP. Their shared TLS
-trust and identity follow [HTTP client transport](#http-client-transport), as HTTP request emission does. The HTTP request
+The HTTP polling and Prometheus ingestors and the HTTP request, Sentry, OTEL HTTP, Elasticsearch,
+Snowflake and Iceberg emitters take the resolver from their
+[host handle](#host-handles-and-declared-services). The shared `HttpClientConfig` installs it on
+the Reqwest 0.13 clients of HTTP polling, Prometheus, Sentry, OTEL HTTP, Elasticsearch and
+Snowflake. Their shared TLS trust and identity follow
+[HTTP client transport](#http-client-transport), as HTTP request emission does. The HTTP request
 emitter resolves each request's target host, or its client's declared proxy's host, itself, as its
 [request transport](#emitter-boundary) describes. Iceberg REST uses a separate Reqwest 0.12 client with that same resolver. Iceberg object
 storage uses OpenDAL 0.58 with a Reqwest 0.13 client that the connector builds with the node
@@ -903,10 +905,16 @@ An `HTTP CLIENT` means the same transport whichever statement uses it, and three
 one contract:
 
 - The shared `HttpClientConfig` in `nervix-connector` builds every Reqwest client an HTTP-speaking
-  connector sends through: HTTP polling, Prometheus, Sentry and OTEL HTTP. Such a client resolves
-  names through the node resolver, never reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
-  `NO_PROXY` or their lowercase forms, follows no redirect by itself, bounds each request by the
-  client's `timeout_ms` where the client sets it, and presents the client's TLS trust and identity.
+  connector sends through: HTTP polling, Prometheus, Sentry, OTEL HTTP, Elasticsearch and
+  Snowflake. Such a client resolves names through the node resolver, never reads `HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` or their lowercase forms, follows no redirect by itself,
+  bounds each request by the client's `timeout_ms` where the client sets it, and presents the
+  client's TLS trust and identity. A connector whose wait does not end with one exchange takes the
+  client without that bound and applies the deadline itself: HTTP polling, whose response body may
+  go on arriving, and Snowflake, whose statement can take several requests. A connector that
+  declares `connect_timeout_ms`, as Elasticsearch and Snowflake do, hands that deadline over as
+  well. Name resolution, every address attempt and the TLS handshake of one new connection share
+  it.
   It sends each request once. Reqwest's own policy, which would send a request again after an
   HTTP/2 `REFUSED_STREAM` or graceful `GOAWAY`, is off, so the refusal fails the attempt and the
   connector's retry policy decides about the next one. The connection pool beneath still writes a
@@ -922,11 +930,13 @@ one contract:
   unifies across the server's build, make such a client ask for those encodings with
   `accept-encoding: gzip,deflate,br` unless its request writes that field, and decompress a
   response whose `content-encoding` is exactly one of them, removing that field and
-  `content-length`; a connector crate built on its own, as its unit tests are, does neither.
+  `content-length`. A connector crate built on its own, as its unit tests are, does neither unless
+  it selects such a feature itself. The Snowflake crate selects `gzip`, because Snowflake sends
+  the later parts of a result compressed.
   It also reads the one proxy a client declares with its `proxy` key, as a `DeclaredProxy`: a
   Reqwest client sends every request through it, and the HTTP request emitter's own transport reads
-  the same declaration. Prometheus, Sentry and OTEL HTTP declare neither `proxy` nor
-  `follow_redirects`, so their clients use no proxy and follow no redirect.
+  the same declaration. Prometheus, Sentry, OTEL HTTP, Elasticsearch and Snowflake declare neither
+  `proxy` nor `follow_redirects`, so their clients use no proxy and follow no redirect.
 - The HTTP connector's redirect rule decides, for polling and emitting alike, whether a redirect
   answer repeats its request: only when the client declares `follow_redirects = true`; only for a
   `301`, `302`, `307` or `308`, or a `303` to a `GET` or `HEAD`, which asks for the retrieval such a
@@ -1311,14 +1321,11 @@ work runs inline, cooperatively, behind a CPU semaphore or on the runtime's bloc
 memory it charges; the
 executor admits that work beside the rest of the node's, and a refusal is the connector's own typed
 failure. The Iceberg emitter appends to and reads its Arrow IPC staging files as blocking work, on
-the runtime's shared blocking threads. A staging write waits for its admission to the bulk memory
-class and for a blocking thread, and a write that fails there fails the publish, which the host
-retries as it retries any other. A commit charges the bulk memory class for every staged byte it
-reads back before it reads them, or the whole class for a single staged batch larger than the
-class. When the class has no room for that charge now, the commit waits for it in the class's
-queue, holding nothing of the class, and the emitter shows the wait as its transient status until
-the charge is granted. The charge fails the commit only when the class is closed because the node
-stops, and the commit then keeps its staged rows and acknowledgements while the host retries it.
+the runtime's shared blocking threads. A staging write waits for a blocking thread. If the write
+fails, the host retries the publish. A commit reserves memory against Data and the Emitting Extra
+for every staged byte it reads back in one group. The emitter reports the wait until the grant
+arrives. If the first staged batch alone exceeds that ceiling, the commit reports its size and
+keeps the staged rows and acknowledgements for a later attempt.
 The read itself waits for a blocking thread in the same way, because nothing could present again
 the rows the emitter already accepted.
 
@@ -1431,15 +1438,8 @@ read, which the host makes at a stop, a pause, a quiesce change or the instance'
 read of a Pulsar instance dealt no partition topic is such a wait: no peer can stall it, so no
 deadline bounds it.
 
-The node's held-memory report includes storage the connector itself keeps. A Syslog listener
-counts frame assembly and completed frames waiting for intake. `HTTP REQUEST` and `PROMETHEUS
-QUERY` ingestors count whole response bodies as their storage grows. OTLP emitters count the
-request storage they hold while preparing and sending an export.
-
-The host supplies the accounting handle when the connector opens. Ingestors report under
-`ingest` and emitters under `emitters`. The current owner's count follows its allocation until
-the owner releases the storage or hands it on. Each buffer's capacity and each wait still
-follow the entity's declaration.
+Each buffer also has a name and a mark that says whether the node knows how many bytes it holds, as
+[Counting what a buffer holds](#counting-what-a-buffer-holds) describes.
 
 A connector that reads an answer's body whole reads it into the contract's `BoundedBody`. The
 body takes chunks as they arrive and refuses one that would take it past its bound, which the
@@ -1456,9 +1456,11 @@ keeps serving its other peers and the disconnected client owns any new connectio
 admission, TLS, parser storage, keepalive and post-refusal teardown belong to the shared
 [listener transport](node-settings.md#listener-bounds).
 
-Prometheus endpoints use the same host and path routing and listener transport. They serve their
-route's measurement collection to `GET` requests. The endpoint is a read surface for Prometheus,
-with no connector intake or request acknowledgement.
+Prometheus endpoints use the same host and path routing and listener transport. Each installed
+route owns a lock-free `PrometheusExpositionRegistry` (`ArcSwap`-backed) shared across its
+hostnames and answers `GET` requests by encoding the gathered `MetricFamily`s with
+`prometheus::TextEncoder` (never hand-written exposition text). The endpoint is a read surface for
+Prometheus, with no connector intake or request acknowledgement.
 
 A buffer is bounded by a capacity Nervix fixes, a statement clause or client key sets, a node setting
 an operator chooses when the node starts, or a driver default declares. When it is full, a protocol
@@ -1507,7 +1509,7 @@ already holds reading; the declaration shows this as `RefuseRequest`. Each held 
 assembly buffer holds at most `max_message_size + 11` bytes, and each may also hold one completed
 frame of at most `max_message_size` bytes while its queue send waits, so the listener holds at most
 `max_connections` times both. An oversized stream frame closes only its connection; it neither fails
-the listener's ingestor read nor makes the host reconnect. A listening ZeroMQ client (`'bind' =
+the listener's ingestor read nor makes the host reconnect. A listening ZeroMQ client (`bind =
 'true'`) requires `max_connections` the same way and a connecting one refuses it: its socket, in the
 ZeroMQ driver fork, counts a connection from its accept until it closes and closes one beyond the
 ceiling at once, so a PULL socket holds at most `max_connections` messages of `max_message_size`
@@ -1525,8 +1527,8 @@ value, which Nervix writes into the driver's configuration so that no such optio
 an operator who wants another bound sets the key. The Kafka consumer's `max.partition.fetch.bytes`,
 `queued.max.messages.kbytes` and `queued.min.messages`, the Kafka producer's
 `queue.buffering.max.kbytes`, and the `http2_stream_window_bytes` and
-`http2_connection_window_bytes` receive windows of every HTTP-based client (`HTTP`, `PROMETHEUS`,
-`SENTRY` and `OTEL`) work this way, and an entity's declaration names the key that bounds each
+`http2_connection_window_bytes` receive windows of the `HTTP`, `PROMETHEUS`, `SENTRY`, `OTEL` and
+`SNOWFLAKE` clients work this way, and an entity's declaration names the key that bounds each
 buffer. A driver bound that drops or fails data at the limit, in place of holding the transport
 back, is not offered as a default. A byte bound Nervix fixes because the protocol requires the
 client to choose one is a declared constant instead, such as the largest packet an MQTT emitter's
@@ -1538,11 +1540,12 @@ A connector that refuses a request it cannot hold declares which refusal it give
 pool refuses the request for its sender to retry. A request above its size limit is refused as too
 large, and that refusal is final: the same request sent again is refused again. An `HTTP ENDPOINT`
 request passes the node's [Listener Bounds](node-settings.md#listener-bounds) before the endpoint
-dispatches it, so the endpoint's declaration names node settings. `endpoint-http-max-request-body-bytes` refuses a larger
-request body as too large. The `execution-intake-memory-bytes` pool, which every HTTP endpoint
-connection on the node shares, refuses request input it cannot back, for its sender to retry.
-`public-listener-http1-request-head-timeout` closes a connection whose request head is unfinished, without an answer,
-and `endpoint-http-request-body-timeout` refuses a request whose body does not arrive in time.
+dispatches it, so the endpoint's declaration names node settings.
+`endpoint-http-max-request-body-bytes` refuses a larger request body as too large. Data, which
+every HTTP endpoint connection on the node shares as a source, refuses request input it cannot
+back, for its sender to retry. `public-listener-http1-request-head-timeout` closes a connection
+whose request head is unfinished, without an answer, and `endpoint-http-request-body-timeout`
+refuses a request whose body does not arrive in time.
 
 A wait ends at a client deadline key, a statement clause such as `ACK TIMEOUT`, a protocol interval
 another client key sets, such as MQTT's `keep_alive_ms`, a node setting such as a listener's
@@ -1569,13 +1572,13 @@ A read that waits for whatever the peer sends next is bounded by the protocol's 
 number of milliseconds no longer than about 292 years, the vocabulary's `ClientDeadline` rule, and
 the connector contract's `ConfiguredDeadline` reads each key once, so no connector parses its own. A
 connector that dials for itself and reads `connect_timeout_ms` allows 30 seconds where the client
-leaves the key out. The keys split by direction: a connection the connector opens is bounded by
-`connect_timeout_ms`, and one a listener accepted by `handshake_timeout_ms`, which a listening
-ZeroMQ client requires with no default. The Syslog listener is the one exception: it still bounds
-the TLS handshake of a connection it accepted by `connect_timeout_ms`, 30 seconds where its client
-leaves the key out, until [its follow-up](https://app.clickup.com/t/1k5v1m77bp3) moves it to
-`handshake_timeout_ms`. A connection that runs out of its deadline is reported naming the key and
-its bound.
+leaves the key out, except that an Elasticsearch or Snowflake client must set it. The keys split by
+direction: a connection the connector opens is bounded by `connect_timeout_ms`, and one a listener
+accepted by `handshake_timeout_ms`, which a listening ZeroMQ client requires with no default. The
+Syslog listener is the one exception: it still bounds the TLS handshake of a connection it accepted
+by `connect_timeout_ms`, 30 seconds where its client leaves the key out, until [its
+follow-up](https://app.clickup.com/t/1k5v1m77bp3) moves it to `handshake_timeout_ms`. A connection
+that runs out of its deadline is reported naming the key and its bound.
 
 An entity reads exactly the deadline keys its waits name. A client declares each key's readers, so
 an entity none of whose waits ends at a key is left out of them, and the registry refuses, at
@@ -1596,6 +1599,45 @@ resolution order within an equal share of what is left when its attempt starts, 
 bounds the handshake and the request that follow. A connection the Redis command pool opens differs
 in both: its lookup takes at most the node's hook budget, and its answers are all tried at once
 within everything that is left, as [DNS for Redis](#dns-for-redis) describes.
+
+### Counting what a buffer holds
+
+An operator reads how much memory a graph holds in [`DESCRIBE
+DOMAIN`](memory-planning.md#read-what-a-graph-holds) and in the [node's
+metrics](metrics-and-observability.md#measured-memory-of-a-graph). A buffer whose size nobody knows must not
+look like an empty one there. So every `DeclaredBuffer` has a `BufferName` and a `BufferCounting`:
+
+| `BufferCounting` | Who counts the bytes | What an operator sees |
+| --- | --- | --- |
+| `Measured` | The connector, on a line of the buffer's own. | The buffer with its bytes, and zero while it is empty. |
+| `WithHolder` | The host, among everything the ingestor or emitter holds. What the connector reserves through its `executor` counts there too. | The bytes in that sum, and no line for the buffer. |
+| `Unknown` | Nobody. A driver keeps the bytes and does not say how many. | The buffer as not measured, with its declared capacity. Every sum it belongs to reads `at least`. |
+| `SharedListener` | The node's listener, which serves every domain. | Nothing in the domain. |
+| `NoData` | Nobody has to. It keeps connections, positions, receipts or commands, or records on disk. | Nothing. |
+
+The name is a short word such as `receive_queue`. It is a metric label and part of what `DESCRIBE DOMAIN`
+prints, so it names the buffer and never its size, a record or a branch. Declarations of one entity share a
+name, and then the mark too, only where they state one buffer under different settings: a test in
+`nervix-models` holds every entity to that. [Connector Capabilities](connector-capabilities.md) lists the
+name and the mark of each buffer.
+
+A connector takes the line of each buffer it measures once, when it opens, with
+`held_buffer_line(buffer)`. The bytes on it count for the entity, for its domain and in the node's held
+memory, under `ingest` for an ingestor and `emitters` for an emitter. The current owner of the storage
+raises the line with its allocation and holds the bytes until it releases the storage or hands it on. These
+buffers are measured today:
+
+- the frame assembly, the completed frames and the datagrams of a `SYSLOG LISTENER`;
+- the response bodies of `HTTP REQUEST` and `PROMETHEUS QUERY` ingestors, as their storage grows, and those
+  the `HTTP REQUEST` emitter reads for its `ON RESPONSE` arms;
+- the Export requests of the OTLP emitters while they prepare and send them, and the answers they read.
+
+A mark states what the code does, so changing how a buffer is counted changes its mark in the same change.
+`Measured` means that all the buffer holds is counted: a number of messages, a capacity or an estimate is no
+measurement, and a buffer that is counted in part stays `Unknown`. The connector's tests compare the lines
+it opened with its declaration's `measured_buffers`, so an entity can't declare a buffer as measured and
+leave it uncounted, or count one it does not declare. The capacity of a buffer and the end of each wait
+follow the declaration whatever the mark is.
 
 ### Stalled peers
 
@@ -1619,8 +1661,11 @@ read but not handled yet when its connection ends.
 
 A change that adds or alters a connector's buffers or network waits checks that:
 
-- every buffer between the transport and the host is declared with its capacity and overflow, and
-  only a buffer already declared unbounded stays so;
+- every buffer between the transport and the host is declared with its name, its capacity, its overflow
+  and [who counts its bytes](#counting-what-a-buffer-holds), and only a buffer already declared unbounded
+  stays so;
+- every buffer the connector fills itself is measured, or marked `Unknown` with its bound, and a test
+  compares the lines the connector opened with its declaration's `measured_buffers`;
 - every network wait is bounded by a declared deadline key, protocol interval key, clause, node
   setting, fixed bound or driver default, and only a wait already declared unbounded stays so;
 - every refusal it declares says whether its sender may retry the request or the request is too
@@ -1678,6 +1723,7 @@ The declaration crosses each boundary once, without becoming runtime graph polic
 | Registry and planner | Reference kinds, exact value and option requirements, legal modes, envelopes and batching; validation produces a typed plan before execution. |
 | Connector host | The validated plan, the declared [host policy](#ingestor-host-policy), metadata, payload facts, bounds and waits; the host owns routing, retry, quiesce, flush and acknowledgements. |
 | Console and inspection | Entity choices, confidential client keys, effective defaults and the canonical or descriptive presentation. |
+| Memory report and metrics | The name, the mark and the capacity of each buffer, so that one nobody measures is [named and not left out](#counting-what-a-buffer-holds). |
 | Manuals and checks | The generated capability matrix, conformance tests and scenario inventory described below. |
 
 Three evidence layers hold this boundary to its declaration. Generated Plexus conformance tests
@@ -1690,8 +1736,8 @@ or scenario registration, but neither substitutes for observing the transport.
 | Side | What the entity declares |
 | --- | --- |
 | Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; the [outcomes](#failure-and-observation) it declares for its outside system's answers; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; its instancing, with the option choices `INSTANCES PER TRANSPORT PARTITION` requires where the entity offers it and those a fixed count above one requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
-| Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; whether a transfer of several messages can break partway, and if so its transfer unit and the modes and client transports where it can, or that its emitters take no `ON LOST IN FLIGHT`; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, `MQTT TOPIC` declares `RETAIN` and its publish properties (every entity's `PROPERTIES` keys are written without quotes in lower case), and every entity refuses clauses and keys it does not declare. |
-| Client | Whether it is pooled and bounds its pool with `POOL SIZE` and which other options its statement accepts, such as a WebSocket client's signaling protocol. Every key declares its clause (`CONFIG`, `INGESTOR`, `EMITTER` or `QUERY`), readers, required or optional presence, default, value type, confidentiality, file role and Nervix or driver ownership. The client is validated at `CREATE` and `ALTER`. At a binding, the registry checks shared settings and the block for that entity's use. It refuses keys the entity cannot use and missing required keys, including on an alteration of an already-bound client. An entity can impose an additional rule on its own binding. For example, a SYSLOG LISTENER binds a literal socket address, needs a TLS identity over TLS and can use `connect_timeout_ms` for a TLS handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Validation, composed-grammar completion, public inspection and the generated key reference read this one schema. |
+| Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, a domain `PROMETHEUS ENDPOINT`, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes (or none when writes complete synchronously in process, in which case the execution plan carries `EmitterReopenPolicy::None` explicitly with no hidden default); whether a transfer of several messages can break partway, and if so its transfer unit and the modes and client transports where it can, or that its emitters take no `ON LOST IN FLIGHT`; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, `MQTT TOPIC` declares `RETAIN` and its publish properties (every entity's `PROPERTIES` keys are written without quotes in lower case), and every entity refuses clauses and keys it does not declare. |
+| Client | Whether it is pooled and bounds its pool with `POOL SIZE`, whether `MAX REQUESTS` is optional or required where it takes one, and which other options its statement accepts, such as a WebSocket client's signaling protocol. A client can be declared for exactly one use, so that it holds one use-specific block and never two. Every key declares its clause (`CONFIG`, `INGESTOR`, `EMITTER` or `QUERY`), readers, required or optional presence, default, value type, confidentiality, file role, whether its file must come from the client's own `MOUNT`, and Nervix or driver ownership, which also decides once how the key is written in Plexus: Nervix-owned Plexus-word names are written without quotes in exact lower case, while driver-owned keys, delegated namespaces, `HTTP` `'secret.<name>'` keys and non-word keys stay quoted. The parser checks key names, letter case, block placement, duplicate unquoted keys and allowed quoted forms at the key, and completion offers the block's remaining unquoted names and declared quoted driver keys. The client is validated at `CREATE` and `ALTER`. At a binding, the registry checks shared settings and the block for that entity's use. It refuses keys the entity cannot use and missing required keys, including on an alteration of an already-bound client. An entity can impose an additional rule on its own binding. For example, a SYSLOG LISTENER binds a literal socket address, needs a TLS identity over TLS and can use `connect_timeout_ms` for a TLS handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Parsing, canonical rendering, validation, composed-grammar completion, console previews, public inspection and the generated key reference read this one schema. |
 
 Plexus client definitions start with `CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>`. The
 composed head and canonical rendering use the vocabulary's connector kind; a console choice uses
@@ -1706,12 +1752,15 @@ complete relay list and its optional `COLLECT FOR`, before materialized-state de
 there. This input acknowledgement contract is separate from each entity's declared publishing
 `MODE`, and its Model field, plan interpretation and runtime completion point keep the same meaning.
 
-Client keys are lowercase and case-sensitive. The pure registry refuses unknown, repeated,
-missing-required or mistyped Nervix-owned keys, mutually exclusive keys and incomplete TLS
-identities before a candidate can become an active graph. It also refuses a key its driver reads as another name for a property
-the client accepts under one name, and a key written under a prefix the driver strips, since the
-driver would apply whichever of two entries for one property it was handed last. Kafka properties
-and object-store/catalog properties are explicitly
+Client keys are lowercase and case-sensitive; Nervix-owned Plexus-word keys are written without
+quotes in exact lower case, and the parser refuses unknown, wrong-case, misplaced-block, repeated
+unquoted, and disallowed quoted keys at the key. The pure registry still performs complete Model
+validation and refuses unknown, repeated, missing-required or mistyped Nervix-owned keys, mutually
+exclusive keys, incomplete TLS identities and, for a client written for one use, a missing or a
+second use-specific block before a candidate can become an active graph. It also refuses a key its
+driver reads as another name for a property the client accepts under one name, and a key written
+under a prefix the driver strips, since the driver would apply whichever of two entries for one
+property it was handed last. Kafka properties and object-store/catalog properties are explicitly
 driver-delegated; database, Redis, RabbitMQ and NATS address query options belong to their driver.
 Undeclared delegated values are confidential in public inspection. Drivers retain their existing
 trust policy: HTTPS without a custom CA uses their built-in roots, while MQTT's `mqtts` address
@@ -1723,6 +1772,10 @@ not disable verification or silently fall back when unavailable.
 The server composition root extends the existing changed-model binding boundary before standalone
 mutation or transaction commit. It renders mount templates using the resource resolver and checks
 the rendered schema and Nervix-owned file paths on the blocking runtime, charged to command memory.
+Where a key takes its file only from the client's mount, a client without a `MOUNT` is refused, and
+so is a path that leads out of the mounted version once links and parent components are resolved.
+The Elasticsearch key and certificate files and the Snowflake token and certificate files are such
+keys.
 A full command memory class or busy blocking threads hold the inspection back during request
 preflight exactly as when a model step applies under an accepted transaction or restore; lack of
 room has not judged the configuration. The service task's existing shutdown cancellation ends the
@@ -1737,7 +1790,8 @@ opens, because a client used only by emitters needs neither.
 MQTT's representative first instance uses the same instance-template renderer as execution.
 Connector-owned offline parsers check librdkafka property names and values, sqlx and mysql_async
 options, Redis connection information, lapin AMQP URIs, NATS server addresses, ZeroMQ endpoints,
-Sentry project DSNs and the certificate a WebSocket client's `tls_ca_file` holds.
+Sentry project DSNs, the certificate a WebSocket client's `tls_ca_file` holds, Elasticsearch's
+encoded API key and certificate file, and Snowflake's access token and certificate file.
 They create no connection, consumer, producer, DNS lookup or remote side effect. Checks requiring
 the remote service still belong to client initialization. The registry names no connector crate
 and runtime receives entries and pinned mounts rather than a Model.
@@ -2355,25 +2409,27 @@ guarantee.
 The registry refuses an impossible mapped type before the connector starts.
 
 The registry checks these declarations against the candidate graph before accepting `CREATE` or
-`ALTER`. It rejects duplicate `VALUES` keys, unsupported or wrongly typed mappings, and invalid
-transport-ingestor delivery durations before any ingestor or emitter opens. Expression inference
-precedes the mapped-type check. An expression that cannot infer a type, including a null-only
-mapping, is refused with its declared section and destination key and retains the typed VM cause.
-ACK timeouts and retry
-durations must be positive; a zero batch timeout gathers without waiting. Every duration must fit
-the shared schedulable deadline bound, and retry maximum must be at least its initial backoff.
-OTEL `RESOURCE` mappings remain literal-only. Required batching is established by validation, so
-planning consumes that guarantee rather than discovering a missing `BATCH` when an emitter starts.
-OTEL field declarations also own literal severity, identifier and enum-name constraints. The
-registry applies those constraints before storing CREATE or ALTER; values computed from records
-retain their per-record checks. Client declarations can restrict an optional key to one URL
-scheme. OTEL's TLS file keys require an HTTPS endpoint independently of the selected protocol,
-before file inspection. Its declared header-pair decoder validates configuration and supplies
-the decoded values to both OTLP transports; each export uses the same once-decoded values.
-An invalid alteration leaves the accepted graph intact, including when earlier operations in the
-same ordered `ALTER` change its client or locator before a later delivery or envelope check fails.
-Driver configuration checks and external availability retain their own boundaries; these
-declaration checks perform no transport I/O.
+`ALTER`. It rejects duplicate `VALUES` keys, keys the destination cannot hold as a name, unsupported
+or wrongly typed mappings, and invalid transport-ingestor delivery durations before any ingestor or
+emitter opens. Each emitter entity decides about its own names in
+`EmitterEntityBody::check_value_key`: MongoDB refuses a NUL byte in a field name, Elasticsearch the
+name of the document ID, and Snowflake a column name that a statement could not repeat exactly.
+Expression inference precedes the mapped-type check. An expression that cannot infer a type,
+including a null-only mapping, is refused with its declared section and destination key and retains
+the typed VM cause. ACK timeouts and retry durations must be positive; a zero batch timeout gathers
+without waiting. Every duration must fit the shared schedulable deadline bound, and retry maximum
+must be at least its initial backoff. OTEL `RESOURCE` mappings remain literal-only. Required
+batching is established by validation, so planning consumes that guarantee rather than discovering a
+missing `BATCH` when an emitter starts. OTEL field declarations also own literal severity,
+identifier and enum-name constraints. The registry applies those constraints before storing CREATE
+or ALTER; values computed from records retain their per-record checks. Client declarations can
+restrict an optional key to one URL scheme. OTEL's TLS file keys require an HTTPS endpoint
+independently of the selected protocol, before file inspection. Its declared header-pair decoder
+validates configuration and supplies the decoded values to both OTLP transports; each export uses
+the same once-decoded values. An invalid alteration leaves the accepted graph intact, including when
+earlier operations in the same ordered `ALTER` change its client or locator before a later delivery
+or envelope check fails. Driver configuration checks and external availability retain their own
+boundaries; these declaration checks perform no transport I/O.
 
 ### Row-store encodings
 
@@ -2385,12 +2441,14 @@ representation and the values that fit, or declares a refusal.
 The generated per-entity tables show the declaration.
 
 The registry refuses a mapping whose type exceeds the declaration at `CREATE` or `ALTER`. Decimal
-type limits apply to the declared precision, including the innermost element of a list. The host
-checks fixed value domains in its row projection, such as the whole milliseconds a BSON Date
-holds. ClickHouse, PostgreSQL and MySQL check decimal values at the connector because the
-destination column declares the precision and scale. A value outside its destination's
-representation rejects its row before the write with a `validation` error naming the field.
-Other rows keep their own outcomes.
+type limits apply to the declared precision, including the innermost element of a list. An entity
+can also declare the largest scale of a decimal and how many lists may lie inside one another.
+Snowflake declares both: 37 digits after the decimal point and 32 levels, the depth to which its
+statements are built and read back. The host checks fixed value domains in its row projection, such
+as the whole milliseconds a BSON Date holds. ClickHouse, PostgreSQL, MySQL and Snowflake check
+decimal values at the connector because the destination column declares the precision and scale. A
+value outside its destination's representation rejects its row before the write with a `validation`
+error naming the field. Other rows keep their own outcomes.
 
 PostgreSQL binds scalar and array elements through the driver's native numeric representation.
 Its insert guard compares the catalog's numeric precision and scale with the definitions used
@@ -2400,8 +2458,10 @@ storage, including MariaDB's text-backed JSON alias.
 
 MongoDB encodes the declared decimal scale in BSON `Decimal128`. Iceberg checks the exact precision
 and scale against its catalog table when the emitter opens. The staged Arrow schema, table
-projection and Parquet writer carry the decimal through to the file and its column bounds. The
-public [decimal column rules](emitters.md#decimal-columns) specify each store's limits.
+projection and Parquet writer carry the decimal through to the file and its column bounds. Snowflake
+binds a decimal as text with all its digits, at the scale of its column, and the same statement
+casts that text to the column's exact type. The public [decimal column
+rules](emitters.md#decimal-columns) specify each store's limits.
 
 ## Ingestor boundary
 
@@ -2625,13 +2685,13 @@ Remote delivery retains that host-owned ACK share in a bounded delivery owner, w
 row outcomes and an exact generation identity. Admission refusal or cancellation before admission
 returns the share negatively; admitted records remain pending through keepalives and required
 waits until their terminal outcome, or until the receiving node leaves the cluster or the run of it
-that admitted them ends. A delivery that finds no relay memory for
+that admitted them ends. A delivery that finds no room in the node's total for
 it, on the receiving node for its grant, or on the sending node for
 its acknowledgement records, is held back rather than refused, within one five-minute bound;
 [Ingestor loops while a delivery is held](#ingestor-loops-while-a-delivery-is-held) describes what that
 means for the ingestor. Relay construction retains the domain's
 ACK-root tracker, so intake does not resolve a mutable domain registry for each row. Receiver
-watchers retain the sender's full process identity and charge their memory to the relay budget;
+watchers retain the sender's full process identity and reserve their memory in the node's total;
 sender replacement or shutdown ends them. These correlations remain volatile and are never a
 connector position or persisted commit. [Cluster Interconnect](./interconnect.md) owns their
 capacity and deadline contracts.
@@ -2712,7 +2772,7 @@ for its ingestor to present again because every data-path permit is held. Only a
 body its sender still holds with a retryable refusal. A waiting payload holds the ingestor's loop,
 so the ingestor takes nothing further from its transport, and the host keeps driving the
 transport's `IngestorReadHold` session control, without a deadline, for as long as the payload
-waits; see [Read budgets and holds](#read-budgets-and-rate-limit-holds). The waiting payload counts
+waits; see [Read budgets, returning excess reads, and rate-limit holds](#read-budgets-returning-excess-reads-and-rate-limit-holds). The waiting payload counts
 as work its execution unit admitted, so a drain, an ownership handoff and a graceful stop wait for
 it. Once dispatched, an acknowledged batch stays outstanding through its ACK roots, while the rows
 of input nothing acknowledges stay counted until a flush of their ingest group handed them to their
@@ -2838,7 +2898,8 @@ misconfiguration follows the same growing waits. A successful connection alone d
 cadence: the next accepted batch, or a paced ingestor's next successful poll, resets it and clears
 the transient failure. This prevents a peer that accepts and immediately closes from keeping every reconnect at
 the shortest wait. Stop and quiesce changes interrupt the wait, including the change that cancelled
-the read the wait follows; see [Interrupted reads](#interrupted-reads). The host flushes the open
+the read the wait follows; see [Interrupted reads](#interrupted-reads). A loop that is told to stop
+before the wait ends makes no further attempt, whatever ended the wait. The host flushes the open
 ingest group before it waits, so rows already taken in never wait for their transport to recover.
 
 Each wait publishes its failure and its length as it starts, so `reconnect wait:` in
@@ -2871,12 +2932,12 @@ ZeroMQ entities state how often the driver retries a refused connection.
 
 ### Ingestor loops while a delivery is held
 
-A remote delivery waits, instead of failing, while relay memory has no room for it. The sending node
-holds a delivery back while the receiver refuses its grant for capacity, and it waits for room in
-its own relay memory to store the delivery's acknowledgement records. A delivery the receiver has
-granted holds all the relay memory it needs there. The host's dispatch waits through each of these
-within the delivery's five-minute bound, as [Held Deliveries](./interconnect.md#held-deliveries)
-describes.
+A remote delivery waits, instead of failing, while the node's total has no room for it. The sending
+node holds a delivery back while the receiver refuses its grant for capacity, and it waits for room
+in its own total (within Data and the Transfer Extra) to take the delivery's one charge. A delivery
+the receiver has granted holds all the memory it needs there. The host's dispatch waits through each
+of these within the delivery's five-minute bound, as
+[Held Deliveries](./interconnect.md#held-deliveries) describes.
 
 A held delivery is relay backpressure like any other. An ingestor in `MODE NO ACK` stops reading while
 its delivery is held, and its output is delivered once the room returns rather than lost; only a
@@ -2888,46 +2949,112 @@ hold comes close to the bound. In an acknowledged mode the sending node reports 
 for as long as their delivery waits, so a hold does not use up the ingestor's `ACK TIMEOUT`. Only a
 hold that outlasts the five-minute bound fails the rows, and the ingestor delivers them again.
 
-### Read budgets and rate-limit holds
+### Read budgets, returning excess reads, and rate-limit holds
 
-An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy. The entity declares
-whether each delivery mode can budget reads before taking payloads. The host owns the allowance
-of each execution unit and consumes each excess payload as a `THROTTLED` error once read. A
-connector learns of an allowance through the size of the reads it is asked for and the optional
-`IngestorReadHold` session-control hook, which the host also drives while a payload it took waits for a data-path
-permit.
+An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy. Each entity declares
+whether its delivery modes accept `PAUSE` and, when they do, whether the connector returns excess
+read messages (`RateLimitReturn::Return`) or still relies on a pre-read counting budget
+(`RateLimitReturn::BudgetedRead`). The host owns the allowance of each execution unit, splits read
+batches through the proved `nervix_rate_limit::split_read` decision, and consumes `SKIP` or
+never-admissible payloads as `THROTTLED` / `LIMIT` / `EVALUATION` errors without holding them. A
+connector learns of `PAUSE` through `BrokerIngestorConnector::return_positions` (when it declares
+return support), through `IngestorBatchRequest::max_messages` (while it still uses pre-read
+budgets), and through the optional `IngestorReadHold` session-control hook, which the host also
+drives while a payload it took waits for a data-path permit.
 
-Before every broker read the host asks its services for the read's budget,
-`IngestorLoopServices::read_budget`, given the window its delivery mode leaves: one message under
-`NO ACK` and `ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`. A host whose ingestor writes no
-`RATE LIMIT` returns the window. Otherwise the budget lowers `IngestorBatchRequest::max_messages`
-to how many one-unit payloads the clauses without `OF` admit now, or is `WaitUntil` an instant
-while any clause has no room for a single unit. A read takes no more than `max_messages`: an SQS
-receive and a NATS STREAM pull ask for no more, the gathering reads of Kafka, Pulsar, RabbitMQ and
-MQTT stop once they hold that many, and a ZeroMQ or Syslog read takes one message, so everything
-else stays with the transport in a source-holding mode. A source that cannot be held back reads
-within its delivery window; its excess payloads become `THROTTLED` errors without a hold. On
-`WaitUntil` in a source-holding mode, the loop holds before reading, on a deadline of the boundary's timer, servicing its ingest group's flush
-cadence; a quiesce change or a stop ends the hold, and every turn asks for the budget again.
-`IngestorLoopServices::record_rate_limit_hold_started` counts each hold as it starts and
-`record_rate_limit_hold_ended` adds its length once it ended.
+**Stop-and-return path (`KAFKA TOPIC`, `NATS STREAM`, `PULSAR TOPIC`, `SQS QUEUE`).** For a broker
+entity that declares `RateLimitReturn::Return`,
+the host does not ask for a pre-read `read_budget`: every read asks for the delivery mode's full
+window (one message under `NO ACK` and `ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`). At intake,
+the host costs the batch once, walks the messages in read order through `split_read`, accepts or
+skips the leading messages, and stops at the first message refused by a `PAUSE` clause. Nothing at
+or after the stop is judged, charged, decoded, accepted, or skipped. The host drops the returned
+messages and releases their held bytes immediately before waiting, settles only the accepted and
+skipped prefix (never acknowledging or rejecting returned positions), and hands the returned
+positions to `BrokerIngestorConnector::return_positions`. Returning is not `reject`: it reports no
+failure, does not advance `RETRY POLICY`, raises no error arm, and increments no
+transport-redelivery counter; instead it increments `nervix_ingestor_rate_limit_returned_total` and
+answers only once the transport has taken the positions back. For `IngestorSettlement::Batch`
+entities, if settling the prefix fails or the graph rejects the prefix, the host runs
+`return_positions` before `reject` on the prefix so any partition appearing in both ends rewound to
+the earlier prefix offset rather than overwritten forward. For `IngestorSettlement::Individual`
+entities in `ACK PARALLEL` (such as `NATS STREAM`), the host returns the paused suffix immediately
+after intake and settles each consumed prefix delivery independently through `IndividualBatch`, so
+one failed delivery never rejects a healthy sibling and only deliveries still in the graph remain
+pending on the broker. Once the return succeeds, the host waits on the refusing clause's declared
+pacing timer (`hold_for_allowance`), flushing its open ingest group on cadence and servicing
+`IngestorReadHold` maintenance; a quiesce change, `STOP`, move, or `ALTER` ends the wait
+immediately with no read underway. A failed `return_positions` call suspends the transport (for
+replayable transports) or invalidates the connector's pull so the loop resumes cleanly, and retries
+on the declared retry cadence before reading again, still without rejecting or charging
+redeliveries.
 
-The host drives that hook during a pre-read allowance wait and while admitted work waits for
-a data-path permit. A pre-read wait passes its allowance deadline. A wait for a data-path permit
-has no deadline, and the host stops polling the hook once the payload has its permit. The hook
-services transport control. A transport that must read to keep its session, such as a WebSocket
-client that answers pings, parks what it reads in a declared read-ahead that its next read hands
-over first. It reads nothing further once that read-ahead is full. A transport error before a
-read follows the broker loop's [retry cadence](#retry-cadence). During intake the host reports and
-retries transport maintenance on the same cadence while admitted work continues to settlement.
+**Pre-read budget path (`RABBITMQ QUEUE`).** Entities
+that have not yet implemented `return_positions` continue to use `IngestorLoopServices::read_budget`
+before each broker read, lowering `IngestorBatchRequest::max_messages` to how many one-unit
+payloads counting `PAUSE` clauses admit now or returning `WaitUntil` while any counting `PAUSE`
+clause has no room. On `WaitUntil`, the loop holds before reading on the same timer, flushing its
+open ingest group and servicing maintenance; a quiesce change or a stop ends the hold, and every
+turn asks for the budget again. A source that cannot hold back reads within its delivery window and
+consumes excess `SKIP` payloads as `THROTTLED` errors. In both paths,
+`IngestorLoopServices::record_rate_limit_hold_started` counts each pause as it starts and
+`record_rate_limit_hold_ended` adds its length once it ends.
 
-Every Kafka consumer group and every WebSocket client offers the hook. A Kafka consumer's
-maintenance is due half of librdkafka's configured `max.poll.interval.ms` after the last poll that
-handed a read its record, the cadence on which rust-rdkafka's stream wakes a reader waiting for
-records. The other half of the interval is left, as the driver leaves it to a woken reader, for the
-executor admission of the job that starts the maintenance. A read that waits out its batch deadline
-or ends at a failure records no poll, so it does not postpone maintenance. A hold that ends before
-maintenance is due takes no control job, so a short hold never pauses fetching.
+The host drives `IngestorReadHold` during any rate-limit wait (pre-read or post-return) and while
+admitted work waits for a data-path permit. A rate-limit wait passes its allowance deadline. A wait
+for a data-path permit has no deadline, and the host stops polling the hook once the payload has its
+permit. The hook services transport control. A transport that must read to keep its session, such
+as a WebSocket client that answers pings, parks what it reads in a declared read-ahead that its next
+read hands over first. It reads nothing further once that read-ahead is full. A transport error
+before a read follows the broker loop's [retry cadence](#retry-cadence). During intake the host
+reports and retries transport maintenance on the same cadence while admitted work continues to
+settlement.
+
+On Pulsar, `return_positions` pauses the consumer's flow permits so the driver sends no new
+`CommandFlow` permits while the host waits (including across reconnects) and sends one batched
+`CommandRedeliverUnacknowledgedMessages` per topic naming the returned message ids. Because the
+host settles and acknowledges any accepted or skipped prefix before calling `return_positions` (and
+in `MODE NO ACK` queues the unawaited `CommandAck` onto the same FIFO engine channel and broker
+connection before `return_positions` sends `Pause` and `Redeliver`), accepted messages are
+acknowledged before the redelivery request reaches the broker. On `FAILOVER` and `EXCLUSIVE`
+subscriptions, the forked `pulsar-rs` driver advances the consumer's PIP-84 `consumer_epoch`,
+clears its pending buffer and drains stale-epoch items from the local receiver queue, and discards
+in-flight deliveries carrying an older epoch so accepted messages are not repeated and the returned
+messages come back to the same consumer. On `SHARED` and `KEY_SHARED` subscriptions, the batched
+redelivery names only the returned message ids without disturbing unrelated prefetched messages;
+returned messages may reach another consumer or arrive out of order. The next `next_batch` resumes
+flow permits once the read is not already cancelled, and `close_consumer` or a closed consumer
+clears the paused state.
+
+On SQS, `return_positions` makes every returned message visible again at once with one
+`ChangeMessageVisibilityBatch` request (`VisibilityTimeout = 0`) per ten positions, waiting until
+the queue service has answered. As with `reject`, failed entries marked as sender faults (messages
+already visible or deleted) are ignored, while service faults or failed requests return
+`IngestorError::Return`. Because an SQS ingestor only sends `ReceiveMessage` inside `next_batch`,
+no receive is outstanding while the host waits out a pause, and the connector needs no
+`IngestorReadHold`.
+
+Every Kafka consumer group and every WebSocket client offers `IngestorReadHold`. On Kafka,
+`return_positions` first finishes any pending consumer-group rebalance, computes the earliest
+returned offset per partition, records consumer-group return floors in `RejectionFloors`, pauses
+fetching on the assigned returned partitions immediately (discarding librdkafka's prefetched copies
+past the stop), and seeks each assigned returned partition back to its earliest returned offset.
+The next read resumes those paused partitions (alongside any hold-paused partitions) while leaving
+inherited topology pauses untouched; revocation, reassignment, suspend, and close clear the
+return-pause state cleanly. For `OFFSET BY CONSUMER GROUP`, Kafka sets
+`enable.auto.offset.store = false` unconditionally and stores offsets only inside `acknowledge`, so
+`MODE NO ACK` and consumer-group rebalances never store or commit offsets at or past the stop.
+On `NATS STREAM`, `return_positions` retires any still-open pull inbox (opening a fresh inbox and
+draining any in-transit deliveries from the old one) so the server delivers nothing during the pause
+wait, and sends `-NAK` as a request for each in-transit and returned delivery, answering once the
+server has answered each one.
+During a long hold, a Kafka consumer's maintenance is due half of librdkafka's configured
+`max.poll.interval.ms` after the last poll that handed a read its record, the cadence on which
+rust-rdkafka's stream wakes a reader waiting for records. The other half of the interval is left, as
+the driver leaves it to a woken reader, for the executor admission of the job that starts the
+maintenance. A read that waits out its batch deadline or ends at a failure records no poll, so it
+does not postpone maintenance. A hold that ends before maintenance is due takes no extra maintenance
+control job beyond the immediate pause and seek that `return_positions` already performed.
 
 Maintenance starts with one control job, a blocking call behind the connector semaphore that pauses
 every assigned partition. From then on the connector waits on the driver's stream as a read does,
@@ -3679,7 +3806,7 @@ The node's client emitter endpoint owns competing consumer attempts and physical
 continues to own flush, branch routing, quiesce, ingestor ACK propagation and message errors. No
 connector crate reads the native output or chooses its graph semantics.
 
-The host prepares one write for one of four emitter contracts. A **record emitter** receives
+The host prepares one write for one of five emitter contracts. A **record emitter** receives
 keys, prepared payloads, headers, optional ordering groups, envelopes, timestamps, and the identity
 the host assigned each record of the write. For each new payload, the host calls
 `RecordEmitter::prepare_payload` with the codec's bytes and the payload's execution time.
@@ -3694,18 +3821,22 @@ acknowledgements; it encodes its external representation from those columns. A *
 emitter** receives the same projected columns one carrier at a time and prepares requests from them
 once: each prepared request is the exact bytes the connector will send and the source positions of
 the rows it carries. The host retains every prepared request and hands it back, under an identity
-it assigns for the write, until the connector answers for it. An **HTTP request emitter** opens
+it assigns for the write, until the connector answers for it. A **row write emitter** receives the
+same run of projected carriers as a row emitter and answers with the writes it would make of them;
+the host then hands each write over under a key, with the mapped columns of its rows, until the
+connector learns what became of it ([Row write emitters](#row-write-emitters)). An **HTTP request
+emitter** opens
 with the request head its statement fixes, the validated method, the target normalized on the
 client's origin and the declared headers, and receives prepared requests: each carries the identity
 the host assigned it, its admission time, and the exact body bytes the codec produced or no body at
 all, which the connector sends with that head. The host evaluates `VALUES` once per
-batch and excludes rows with mapping errors before calling a row emitter or a row request emitter. It
+batch and excludes rows with mapping errors before calling an emitter that takes mapped rows. It
 retains the ACKs of the source rows every record, mapped row or request carries, so no runtime ACK
 map enters the connector. Each publish is one call per write, never a virtual call per row. An HTTP
 request emitter's write is one request: the host resolves its record from the response before it
 hands over the next request.
 
-The host compiles a row or row request emitter's `VALUES` projection before opening that emitter. A failed VM
+The host compiles the `VALUES` projection of an emitter that takes mapped rows before opening that emitter. A failed VM
 inference or compilation retains its typed VM report beneath a `MappedValuesError` that names the
 connector and the emitter, then the emitter-initialization context. The emitter follows its existing
 initialization retry policy; the connector never receives a partially compiled mapping.
@@ -3875,6 +4006,7 @@ inventory read the same declaration. These entities declare a partial transfer:
 | `SYSLOG COLLECTOR` | `MODE NO ACK` | `tcp` and `tls`, the choices of the client's `protocol` key | The frames of the current batch written on one connection, a partly written frame included |
 | `NATS SUBJECT` | `MODE NO ACK` | Every client transport | The records one Core NATS write handed to its client before the same connection finished flushing them |
 | `RABBITMQ QUEUE`, `RABBITMQ EXCHANGE` | `MODE NO ACK` | Every client transport | The messages of one write whose round-trip answer was lost or late, a partly written message included |
+| `ELASTICSEARCH INDEX` | `MODE ACK` | HTTPS | Documents offered to the HTTP upload for which no trustworthy outcome arrived |
 | `CLICKHOUSE TABLE` | `MODE ACK` | Every client transport | The rows of one insert whose upload began before its connection broke or its `timeout_ms` expired without an answer |
 
 Every other entity declares that its emitters take no `ON LOST IN FLIGHT`, because none of its
@@ -3887,8 +4019,9 @@ transfers can leave several messages with no outcome:
   per transfer; a `BATCH` payload is one message. `ZEROMQ PUSH` belongs here too: ZeroMQ has no
   batch that streams, its peer receives each message whole or not at all and never learns where a
   publish begins or ends, so each message is its own transfer.
-- **Applied whole or not at all.** `POSTGRES TABLE`, `MYSQL TABLE`, `ICEBERG TABLE` and the three
-  `OTEL` emitters apply a write, a commit or an export request as a whole or not at all.
+- **Applied whole or not at all.** `POSTGRES TABLE`, `MYSQL TABLE`, `SNOWFLAKE TABLE`,
+  `ICEBERG TABLE` and the three `OTEL` emitters apply a write, a commit or an export request as a
+  whole or not at all.
   `MONGODB COLLECTION` belongs here too: the server reads a whole write command before it applies
   any of its documents and finishes a command that has arrived even after its client disconnected,
   so a broken connection leaves each command applied whole or not at all.
@@ -3999,7 +4132,8 @@ the emitter's transient error that `DESCRIBE EMITTER` shows and as an error even
 | NATS SUBJECT | Nothing after a write whose connection flushed; after a failed or timed-out write, its pending count and connection expectation until the client's buffer is settled | Drains and flushes the Core NATS client by the deadline, then verifies the pending write's connection. A connection change fails finish with the uncertain record count; a driver failure retains its typed cause; an expired deadline reports the pending count. Only a flush on the expected connection answers Flushed |
 | NATS STREAM | Nothing a completed publish reported delivered: JetStream answers each record | Nothing to send |
 | ZeroMQ | Nothing a publish reported delivered: a completed send has flushed its frame to a peer's socket, and a send that ran out of `timeout_ms` failed its record | Nothing to send |
-| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Postgres, MySQL, MongoDB, client emitters, Prometheus exposition | Nothing: a publish returns once its transport answered for or wrote each record (or updated the in-memory exposition series) | Nothing to send |
+| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Elasticsearch, Snowflake, Postgres, MySQL, MongoDB, client emitters | Nothing: a publish returns once its transport answered for or wrote each record | Nothing to send |
+| Prometheus exposition | Nothing: a publish updates the in-memory exposition series and republishes the snapshot before returning | Nothing to send (`NothingHeld`); `close` clears the snapshot and unregisters the collector from the endpoint's exposition registry before subsequent scrapes read it, removing its descriptor metadata so `ALTER` or `DROP`/`CREATE` can immediately re-register the metric name |
 | Iceberg | Rows it staged and has not committed, which only a commit publishes | Nothing to send: a stop commits the staged rows before it finishes, and teardown leaves them uncommitted, as [Shutdown And Recovery](./shutdown.md#emitters) describes |
 
 A drop destroys an emitter without a stop and without a finish. The host first removes the
@@ -4357,6 +4491,77 @@ the row, a `refused` error of the `publish` operation. Every request answers for
 rows and every later request's unresolved for the host to retry. The host retains per-row outcomes,
 while the connector divides the unresolved rows on the next attempt.
 
+### Row write emitters
+
+A store that recognizes a request it already took needs more than a row emitter's contract gives. A
+row emitter's rows are mapped and divided again on every attempt, so the request after a lost answer
+can carry other rows, or other values where `VALUES` calls a volatile function. A **row write
+emitter** implements `RowWriteEmitter` instead, and the host keeps each of its writes whole:
+
+1. `prepare(rows)` receives every run of successive carriers of one source relay and branch, plans
+   the writes and names the rows no write can carry. It measures candidates with the encoder it
+   sends with, under the shared division rule, and performs no external write. The host refuses a
+   plan that leaves a row out, names one twice, names one it was not given or changes their order.
+2. `publish(writes)` receives at most `outstanding_writes()` writes, each with an
+   `EmitterRowWriteKey`, its rows and their mapped columns. The host retains a write before it hands
+   it over, so an attempt cut short at any point still leaves the write to be repeated.
+3. The connector answers each write with one `RowWriteAnswer`, or leaves it without an answer.
+
+| What the connector learned | Answer | What the host does |
+| --- | --- | --- |
+| The destination applied the write | `Delivered` | Confirms its rows |
+| It applied nothing, and named the rows it refuses | `RowsRefused` | Rejects those rows and makes one new write of the others |
+| It applied nothing because of the write's rows, and named none | `Refused` | Divides the write into halves; rejects the row of a write that holds one |
+| The write was never made, or proved to have changed nothing for another reason | `NotWritten` | Returns its rows to the pending rows, to be planned again |
+| Nothing the connector can prove | no answer | Hands over the same write under the same key at the next attempt, alone, before it plans another |
+
+A key names one write and its exact content. The host never gives it to other rows, to other values
+or to the same rows in another order, and a write made from part of another one gets a key of its
+own. A connector whose store takes a request identity sends the key as that identity; one whose
+store has none ignores it and still gets the same rows again. What a connector must also keep to
+repeat a request, such as the statement's text, the values a guard compares or the handle of a
+request the store runs, it keeps in its own memory under the key, from before its first network
+call for that key until it answers for it. A key that arrives without such a record was never sent.
+The write stays with the connector instance that took it, across `suspend` and `resume` too, so
+settings that changed since never reach it.
+
+What the host keeps of a write [counts for the emitter](#counting-what-a-buffer-holds): its rows as
+buffered batches, and the columns `VALUES` computed for them, once for all the writes that share
+them.
+
+`RowsRefused` and `Refused` state that the destination applied no row of the write. A connector that
+cannot prove that leaves the write unanswered and reports the failure with
+`RowWriteOutcome::fail`. It never divides such a write and never sends its rows under another
+identity.
+
+Dividing a refused write into halves finds one refused row among a thousand in about twenty writes,
+where writing the rows one at a time takes a thousand. Every part is a write of its own, sent in
+source order ahead of the rows after it. With one outstanding write the destination therefore takes
+all rows in source order; with several, the parts of a refused write follow the writes that were
+already handed over beside it.
+
+An emitter whose entity takes a write whole declares no partial transfer, so this contract has no
+answer for a write that was partly applied.
+
+`SNOWFLAKE TABLE` implements this contract with one outstanding write. It sends the write's key as
+the request ID of the Snowflake SQL API. Beside the key it keeps the insert the write was made with
+and, once Snowflake has named it, the statement's handle. After a lost answer it asks for the
+statement by that handle, or sends the same body again under the same ID, marked as a repetition.
+A guarded insert that appended no row is `NotWritten`, and the table is checked again before its
+rows are planned anew. [Lost Snowflake answers](emitters.md#lost-snowflake-answers) describes the
+public behavior and what can still store a row twice.
+
+Two of its decisions are in a crate of their own, `nervix-connector-snowflake-writes`, where the
+registered [Kani proofs](./kani-proofs.md#the-registered-families), `just test-kani
+snowflake-write`, check them for every input. `Runs` cuts rows into the runs that one statement can
+carry, by the constants one `VALUES` takes and the memory the node has for one request. A row is in
+exactly one run unless it passes a limit alone. `WriteState` says what an attempt has shown about
+its write: that its rows are stored, that they are not, or neither. Only an answer about the insert
+settles a write, or the refusal of the only request that was ever sent for it. The refusal of a
+repeat leaves it open, because the first request may have stored the rows. A failure whose answer
+names no statement is such a refusal, not the failure of an insert: Snowflake names every statement
+it has taken.
+
 ### Database emitters
 
 The database emitters divide the whole run. ClickHouse measures the complete binary body,
@@ -4371,14 +4576,22 @@ value's binary-protocol encoding, and narrows the row limit to the rows whose pl
 65,535 one statement binds. MongoDB measures each inserted document with the `_id` the driver
 prepends, or each upsert's filter and update documents, and rejects a row whose document exceeds
 the server's 16 MiB document limit before any write, because the driver would refuse the whole write
-for it. A record-specific failure of a multi-row SQL write is isolated by writing its rows one at a
-time; a Postgres cardinality violation, which is how `ON CONFLICT DO UPDATE` refuses one insert that
-carries a key twice, is isolated the same way. Postgres and MySQL write the isolated rows on the
-connection the refused insert borrowed, so an insert borrows once and its per-record outcome never
-waits for the shared pool again during isolation. Postgres also runs a write's metadata lookup on
-its first insert's connection, and the lookup and the insert quote each declared table part as one
-identifier, so they name the same relation. Both release the connection before the next bounded
-insert or retry backoff. MongoDB answers per document, so it needs no isolation pass.
+for it. Snowflake measures the complete JSON body of a request before compression: the statement's
+text with its names and its guard, every bound value, and the database, schema, warehouse and role
+the statement runs under. The encoder that writes the body also measures it, into a writer that only
+counts. One `VALUES` takes at most 200,000 rows and every element of a list is one, so a write with
+more elements in one list column is divided, and a row that alone holds more is refused.
+
+A record-specific failure of a multi-row Postgres, MySQL or ClickHouse write is isolated by writing
+its rows one at a time, and one of a Snowflake write by halves, as
+[row write emitters](#row-write-emitters) describes; a Postgres cardinality violation, which is how
+`ON CONFLICT DO UPDATE` refuses one insert that carries a key twice, is isolated the same way.
+Postgres and MySQL write the isolated rows on the connection the refused insert borrowed, so an
+insert borrows once and its per-record outcome never waits for the shared pool again during
+isolation. Postgres also runs a write's metadata lookup on its first insert's connection, and the
+lookup and the insert quote each declared table part as one identifier, so they name the same
+relation. Both release the connection before the next bounded insert or retry backoff. MongoDB
+answers per document, so it needs no isolation pass.
 
 An infrastructure failure during SQL row isolation preserves the outcomes already returned for
 individual rows. The interrupted row and the unanswered suffix are divided again on retry, so an
@@ -4434,12 +4647,20 @@ shrink with a candidate: `connector-row-request-division` the division rule and 
 envelope grouping and the exact container bytes, `codec-bounded-encodings` and
 `bounded-write-limits` the exact sizes under `MAX SIZE`, `emitter-row-preparations` and
 `emitter-retained-payloads` the membership and byte-for-byte retry, text and typed headers
-included, `sqs-batch-requests`, `mqtt-publish-packets`, `postgres-insert-measures` and
-`mysql-insert-measures` the connector-specific measures. `prometheus-sample-encoding` checks the
+included, `emitter-row-writes` the writes a row write emitter makes whole, under one key and with
+one content each until they are answered for, `sqs-batch-requests`, `mqtt-publish-packets`,
+`postgres-insert-measures` and `mysql-insert-measures` the connector-specific measures.
+`prometheus-sample-encoding` checks the
 bytes of the object a query ingestor delivers for a sample against the vocabulary's declaration. The
 MySQL property compares the complete statement and bound parameters with the driver's binary
 serializer, including qualified table names, quoted column keys, nulls and nonempty slices of a
 rotated membership sequence.
+`snowflake-requests` runs the emitter's statements, text and bound values alike, in an independent
+interpreter and checks that every row is stored once and exactly or refused, within both limits.
+`snowflake-answers` and `snowflake-malformed-answers` check what each answer of the SQL API means,
+and `snowflake-error-outcomes` that each code and status reaches its declared outcome.
+`snowflake-statement-names`, `snowflake-column-types` and `snowflake-malformed-column-types` hold
+the names a statement writes and the column types a table shows.
 `mongodb-write-answers` checks the rows a failed MongoDB write delivers, rejects and leaves unresolved.
 `mongodb-bson-mapping` checks the complete native document encoding and stored-size measure:
 integer widths, floating-point bits (including non-finite values), native dates at millisecond
@@ -4825,8 +5046,9 @@ scheduled, so a capped hint reads shorter there.
   domain generation. The canonical start remains distinct from subsequent per-unit progress.
   A one-unit ingestor keeps the direct native reset and durability path; it encodes no distributed
   candidate and sends no coordination request. Cold startup admission shares a mutex with ownership capture and the final offset write; a
-  captured or stopped unit cannot admit a later initialization. The complete start-coordination
-  request, including its mutex wait, has a sixty-second deadline.
+  captured or stopped unit cannot admit a later initialization. A start-coordination request, its
+  mutex wait included, has no deadline of its own: the unit waits for the answer for as long as the
+  coordinator lives.
   After submitting an explicit start, the connector rereads the host's canonical positions and
   assigns from them before polling. A late initializer's independently resolved timestamp lookup
   cannot substitute its own positions for the start another instance already accepted.
@@ -4846,13 +5068,13 @@ scheduled, so a capped hint reads shorter there.
   earliest retained record. The instance records that start before it reads, so a reconnect resumes there
   instead of placing the partition again past records it has not acknowledged. Offset snapshots
   can lag a crash, so this mode remains at least once. Commits and start-point resets wait for the
-  assigned state replicas within the native checkpoint bulk operation's thirty-second budget. A
-  missing acknowledgement still fails the commit and follows the host's existing rejection and
-  retry policy. [Kafka ingestion](./ingestors.md#kafka) defines the recovery details.
+  assigned state replicas without a deadline of their own: a slow replica delays them and never
+  fails them, and one that leaves is replaced by one that catches up. [Kafka
+  ingestion](./ingestors.md#kafka) defines the recovery details.
   Replica ACKs reach that installed offset state through a resolved, retired-on-ending route and
   the existing assignment publication. The host's announcer retains its route and follows replica
   assignment changes without reading node-wide state or execution registries. The Kafka commit and
-  acknowledgement boundary remains the state's highest durable replica progress.
+  acknowledgement boundary remains the highest revision the assigned replicas reported holding.
   A change of the offsets' replicas rebinds them while the unit keeps running on its node. The unit
   holds the originator of the new binding before that rebinding ends, so a commit the change overtakes
   is recorded under it. The change itself refuses no commit and so has no record delivered again, as
@@ -5184,9 +5406,9 @@ scheduled, so a capped hint reads shorter there.
   A commit covers the batches staged when it begins and seals the staging file writes append to,
   so rows staged while it runs or waits for its retry start a file of their own and follow in a
   commit of their own instead of being acknowledged unwritten. It reads the covered batches back
-  in groups, each the run of consecutive staged batches the bulk memory class can hold together,
-  or a single staged batch larger than the class, charged with the whole class. It charges a group
-  before it reads it, as
+  in groups of consecutive staged batches sized to Data and the Emitting Extra. An individual
+  batch larger than that ceiling is reported before any of its bytes are read. It admits each
+  group before it reads it, as
   [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) describes, and
   returns the charge once the group's rows are in data files. Before it writes a group it reloads
   the table, refuses a table whose properties declare `encryption.key-id`, whatever its format
@@ -5531,20 +5753,30 @@ scheduled, so a capped hint reads shorter there.
   [Prometheus ingestion](./ingestors.md#prometheus) defines the public behavior.
 - **Prometheus exposition.** `PROMETHEUS EXPOSITION` is the emitter entity of the Prometheus crate.
   It implements `EmitterConnector` and `RowEmitter`, publishes onto a domain `PROMETHEUS ENDPOINT`
-  with no `MODE` clause, no client, no codec, no reopen policy, and single-instance execution
+  with no `MODE` clause (`publishing_modes: &[]`, because writes complete synchronously in
+  process), no client, no codec, no reopen policy (`EmitterReopenPolicy::None`, explicitly carried
+  by the start plan with no hidden retry default), and single-instance execution
   (`EmitterInstancingCapability::Single`). Its plan (`PrometheusEmitterPlan::Exposition`) carries
   the endpoint name, validated metric name, optional non-empty `HELP`, `COUNTER`, `GAUGE`, or
   `HISTOGRAM` (with validated strictly increasing finite `BUCKETS`) kind, `MAX SERIES` bound, and
-  lowered `VALUES` (`value`) plus optional `LABELS` projections (refusing Prometheus-reserved `le`
-  on histograms). At open it takes the endpoint's `prometheus::Registry` through
-  `EmitterHost::exposition_registry` (`host_service(listener)`) and registers one per-emitter
-  `Collector` backed by a drop guard so teardown or reopen unregisters cleanly without leaving a
-  stale family or hitting `AlreadyReg`. The emitter task owns a `HashMap` of single-series
-  `IntCounter`/`Counter`, `Gauge`, and `Histogram` handles carrying `domain`, `emitter`, and the
-  series' user labels as const labels; `publish` updates handles in source order and republishes
-  `Arc<Vec<SeriesHandle>>` through `nervix_primitives::publication::ArcSwap` only when a new series
-  is added. Invalid rows (negative counter increment, null or non-finite value, null label) and
-  `MAX SERIES` overflow are rejected per row without failing infrastructure; `finish` answers
+  lowered `VALUES` (unquoted lower-case `value` declared in `ConnectorDeclarations`) plus optional
+  `LABELS` projections (refusing `__`-prefixed names, `domain`, `emitter`, and Prometheus-reserved
+  `le` on histograms). At open it takes the endpoint's lock-free `PrometheusExpositionRegistry`
+  (`ArcSwap`-backed) through `EmitterHost::exposition_registry` (`host_service(listener)`), reports
+  its live active series count against `MAX SERIES` lock-free through
+  `EmitterHost::record_exposition_series` (`host_service(metrics)`, surfaced in `DESCRIBE EMITTER`
+  as `exposition_series: <active>/<max_series>`), and registers one per-emitter
+  `ExpositionCollector` backed by a drop guard so `close`, drop, `ALTER`, or reopen clears its
+  snapshot and removes its descriptor metadata cleanly without leaving a stale family or hitting
+  `AlreadyReg` while sibling emitters keep serving. The emitter task owns an ordinary `HashMap` of
+  single-series `IntCounter`/`Counter`, `Gauge`, and `Histogram` handles carrying `domain`,
+  `emitter`, and the series' user labels as const labels — never `prometheus::MetricVec`, whose
+  internal `RwLock<HashMap>` would introduce a hot-path lock. `publish` updates handles in source
+  order and republishes `StdArc<Vec<SeriesHandle>>` through `nervix_primitives::publication::ArcSwap`
+  only when a new series is added; scrapes gather `MetricFamily` values from
+  `PrometheusExpositionRegistry` and encode them with `prometheus::TextEncoder` (never hand-written
+  exposition text). Invalid rows (negative counter increment, null or non-finite value, null label)
+  and `MAX SERIES` overflow are rejected per row without failing infrastructure; `finish` answers
   `NothingHeld`. Declared bounds: one bounded series table capped by `MAX SERIES`
   (`RejectNewSeries`, `MAX SERIES × (buckets + 3)` samples for histograms), no network waits, and
   no driver limits. [Prometheus exposition](./emitters.md#prometheus) defines the public behavior.
@@ -5592,6 +5824,56 @@ scheduled, so a capped hint reads shorter there.
   it names, no buffer between its transport and the host, one wait, for a request, which the
   required `timeout_ms` bounds, and the 1,000,000-byte event limit.
   [Sentry emission](./emitters.md#sentry) defines the public behavior.
+- **Elasticsearch index.** `ELASTICSEARCH INDEX` accepts a host-projected Arrow batch.
+  The client declaration owns the verified origin, connection deadline, whole-request deadline
+  and file roles. The composition root supplies the named client's request places, DNS and TLS
+  policy. Client validation reads the mounted credential and trust anchor offline. The connector
+  sends the credential only in the authorization header. It resolves the target and checks mapping
+  and effective settings using read-only requests, with one place per exchange. No lookup creates
+  an index or writes a probe document.
+  The connector sizes the two JSON lines per document directly from the projected Arrow columns.
+  The shared row request divider enforces the declared limits before the connector acquires Emitting
+  Extra for the request. The connector admits the position buffers and the whole projected reply
+  through Data Completion Extra before opening the request. The reply asks for settlement fields
+  and error types. A synchronized prefix records documents offered to the HTTP client. The reply parser checks ordered items
+  against that request, keeping a trustworthy prefix across connection failures or invalid replies.
+  The host owns retry, the disposition of unanswered documents, and acknowledgement release.
+  The connector reports shard shortfall as a declared event on an otherwise successful create.
+  [Elasticsearch emission](./emitters.md#elasticsearch) describes the public behavior.
+- **Snowflake table.** `SNOWFLAKE TABLE` accepts host-projected Arrow batches as a
+  [row write emitter](#row-write-emitters). The client declaration owns the verified HTTPS origin,
+  the database, schema, warehouse and role, the two deadlines, the interval between status reads and
+  the file roles. The composition root supplies the named client's request places, DNS and TLS
+  policy. Client validation reads the mounted access token and trust root offline, and no refusal
+  shows what a file holds. `open` reads both files once, so a replaced token reaches the emitter only
+  with a new resource version. The connector sends the token only in the authorization header and
+  only to the declared origin.
+
+  One statement runner serves table lookups and inserts. It submits every statement as an
+  asynchronous one, asks for its outcome at the declared interval, reads every part of its result,
+  and cancels one that outlasts `timeout_ms`. Snowflake would hold the answer to a synchronous
+  submission back for up to 45 seconds, and until then nobody could cancel the statement, because
+  the answer is what names it. Only the statement's own status shows how a cancelled one ended. An
+  answer the SQL API does not document settles nothing, but the statement it names is asked about
+  next. All of this happens under one request place. The emitter waits for the place first and for
+  memory second, and neither wait counts against a deadline. The memory for a request and for its
+  answers is Emitting memory. Rows that wait for this emitter can fill Data and the Data Completion
+  Extra, so an answer that needed room there could wait for itself.
+
+  A check of the table first asks with `SHOW PARAMETERS` whether the user's statements commit
+  themselves, and stops there if they do not. It then reads the facts of the table and its columns
+  from `INFORMATION_SCHEMA`, and the whole column types with `DESCRIBE TABLE`. It creates and changes
+  nothing. The checked definition becomes the plan of every insert until an answer shows that the
+  table may have changed. Each insert compares the facts again in its own statement, so a table
+  altered after the check takes no row. A value that does not fit the remembered definition is
+  refused only after the definition was read again.
+
+  Statements are built as syntax trees and printed by the SQL library. Every row value, and every
+  name the guard compares, is a bound value and never part of the text. Such a tree takes several
+  times the memory of its text for a moment, which the division counts, so a write also stays
+  within the memory the node has for one request.
+  [Snowflake emission](./emitters.md#snowflake) describes the public behavior.
+
 - **ClickHouse table.** `CLICKHOUSE TABLE` is an emitter; the crate has no ingestor. It implements
   `EmitterConnector` and `RowEmitter`, and the composition root asserts at compile time that its
   `KIND` is the vocabulary's table entity. Its plan carries configuration only: its client's
@@ -6086,6 +6368,8 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
 | `MONGODB COLLECTION` | None. The emitter sends its first insert or upsert directly, allowing MongoDB to create a missing collection. A later `NamespaceNotFound` answer fails the write and is retried without a lookup. | Permission to insert, and to update under `ON CONFLICT`; server authorization determines whether the write may create a missing collection. |
+| `ELASTICSEARCH INDEX` | The emitter resolves one open concrete index and reads its mapping and effective settings. | `view_index_metadata` on the provisioned index. |
+| `SNOWFLAKE TABLE` | The emitter reads the user's `AUTOCOMMIT` with `SHOW PARAMETERS`, the facts of the table and its columns from `INFORMATION_SCHEMA` and the whole column types with `DESCRIBE TABLE`, before its first write and after an answer that shows the definition may have changed. Snowflake shows a role only the tables it has a privilege on, so a table without a grant is reported as missing. Each insert compares the facts again in its own statement. | `USAGE` on the database, schema and warehouse, and a privilege that shows the table's structure, such as `REFERENCES`. [Snowflake access control privileges](https://docs.snowflake.com/en/user-guide/security-access-control-privileges) |
 | `CLICKHOUSE TABLE` | The emitter reads the mapped column types with `DESCRIBE TABLE` before its first write and after an answer that invalidates the cached definition. | `SHOW COLUMNS` on the table, which the emitter’s `INSERT` privilege implies. [ClickHouse SHOW privileges](https://clickhouse.com/docs/sql-reference/statements/grant#show) |
 | `MYSQL TABLE` | The emitter prepares its insert for one row, which the server answers as it would the insert without storing anything, and keeps that until an insert's answer says the setup is wrong. When the answer is a missing column, it reads the table's columns from `information_schema.COLUMNS` to name it. | The insert's own privileges: `INSERT` on the table or on its mapped columns, and `UPDATE` under `ON CONFLICT`. Naming a missing column reads only the columns the client may see. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
@@ -6163,7 +6447,8 @@ boundaries and distinguishes preparation from delivery and driver attempts.
 
 The compiler failure-contract gate reads exact source-owned outcome classifications at the
 contract's payload preparation and Sentry's override of it, Kafka's `ACK TIMEOUT` conversion,
-Postgres's per-record array-shape refusal, and MongoDB's value and document refusals. A value BSON
+Postgres's per-record array-shape refusal, Snowflake's refusal of a value its column cannot hold,
+and MongoDB's value and document refusals. A value BSON
 cannot hold is rejected with its record position and safe field path, and an oversized document
 with its record position. A mapped column type that MySQL, Postgres or MongoDB cannot bind, and
 field names no MongoDB document can hold, fail the whole publish. Postgres detects an unsupported
@@ -6246,6 +6531,11 @@ The BSON construction check separately declares its exact semantic record/config
 it does not classify network or server failures as validation outcomes. HTTP response parsing
 retains its UTF-8 and numeric parsing causes beneath the response-head failure.
 
+A Snowflake failure retains the service's code and SQLSTATE and, for a request that was refused
+before a statement ran, the HTTP status. The message in such an answer can repeat a value of a row,
+so it is neither kept nor read. An answer that names its statement but does not say how it ended
+leaves the statement's handle in the report, where the runner finds it for the next attempt.
+
 A MySQL mapped column that the emitter cannot bind fails the whole publish with its exact column
 and Arrow type retained beneath the publish context. It is not a per-record rejection. A mapping
 one row of which needs more placeholders than one statement binds fails the write as
@@ -6310,8 +6600,9 @@ cadence context. Rendering keeps the ingestor's existing readiness, retry and ac
 decisions and includes only the non-sensitive details the typed errors own.
 
 For OTEL, each selected row's conversion report becomes that row's existing invalid-record
-outcome, with its signal key as the affected field. Postgres, MySQL, and ClickHouse inspect the
-typed insert error before deciding whether to isolate a rejected row or fail the whole attempt.
+outcome, with its signal key as the affected field. Postgres, MySQL, ClickHouse and Snowflake
+inspect the typed insert error before deciding whether to isolate a rejected row or fail the whole
+attempt.
 The whole-attempt report retains a transport driver or pool cause beneath `EmitterWriteError`; a row
 rejection keeps the destination's safe SQLSTATE, error code, or named rejection reason. These
 context changes do not alter request grouping, successful delivery, retries, or ACK ownership.
@@ -6346,7 +6637,10 @@ drain boundary. This chapter does not redefine those output formats.
    `nervix::connector(declaration)`, implementing `ConnectorDeclarations` (`ConnectorDefinedNames`)
    with its client `CONFIG` keys and driver pass-through, emitter `PROPERTIES` names and closed
    `VALUES` names (stating empty kinds explicitly as `&[]`), and wire it into
-   `ConnectorKind::defined_names` in `nervix-models`. Declare each entity it serves in the
+   `ConnectorKind::defined_names` in `nervix-models`. Add every new unquoted Nervix-owned client
+   setting key (and any new emitter `PROPERTIES` or closed `VALUES` key) to `Identifier` in
+   `crates/plexus/src/lexer.rs` and `nervix_arbitrary::KEYWORDS` in `crates/arbitrary/src/text.rs`,
+   and regenerate the connector capabilities manual (`just connector-matrix`). Declare each entity it serves in the
    vocabulary: one Model per entity with its [declaration](#entity-declarations), which states its
    modes, quiesce modes, locator, options, body, batching, connector events,
    [bounds](#bounds-and-deadlines), its [host policy](#declared-host-policy), its position class

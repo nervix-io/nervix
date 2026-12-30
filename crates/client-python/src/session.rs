@@ -738,6 +738,15 @@ impl Outcome {
     }
 
     #[getter]
+    fn user_inspection(&self) -> PyResult<Option<crate::user_inspection::UserInspection>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .user_inspection()
+                .map(crate::user_inspection::UserInspection::new)
+        })
+    }
+
+    #[getter]
     fn drop_report(&self) -> PyResult<Option<crate::command_reports::DropReport>> {
         crate::errors::guarded_value(None, || {
             self.outcome
@@ -755,12 +764,41 @@ impl Outcome {
         })
     }
 
+    /// How the `SYNC` the command ran ended and how far each partition came, whether it completed,
+    /// was cancelled or failed, or `None` for another command.
+    #[getter]
+    fn sync_report(&self) -> PyResult<Option<crate::sync_report::SyncReport>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .sync_report()
+                .map(crate::sync_report::SyncReport::new)
+        })
+    }
+
     #[getter]
     fn state_change(&self) -> PyResult<Option<crate::state_change::StateChangeReport>> {
         crate::errors::guarded_value(None, || {
             self.outcome
                 .state_change()
                 .map(crate::state_change::StateChangeReport::new)
+        })
+    }
+
+    #[getter]
+    fn memory_warnings(&self) -> PyResult<Option<crate::memory_warnings::MemoryWarnings>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .memory_warnings()
+                .map(crate::memory_warnings::MemoryWarnings::new)
+        })
+    }
+
+    #[getter]
+    fn domain_memory(&self) -> PyResult<Option<crate::domain_memory::DomainMemory>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .domain_memory()
+                .map(crate::domain_memory::DomainMemory::new)
         })
     }
 

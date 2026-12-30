@@ -14,18 +14,18 @@
 )]
 
 use nervix_models::{
-    BufferBound, BufferCapacity, BufferOverflow, ChoiceRequirement, ClientConfigEntity,
-    ClientConfigFile, ClientConfigKey, ClientConfigNamespace, ClientConfigOwner,
-    ClientConfigPresence, ClientConfigReaders, ClientConfigValue, ClientDeclaration, ClientPooling,
-    ConnectorKind, DeclaredBounds, DeclaredPolls, EmitterBatchLegality, EmitterBodyForm,
+    BufferBound, BufferOverflow, ChoiceRequirement, ClientConfigEntity, ClientConfigFile,
+    ClientConfigKey, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
+    ClientConfigReaders, ClientConfigValue, ClientDeclaration, ClientPooling, ConnectorKind,
+    DeclaredBounds, DeclaredPolls, EmitterBatchLegality, EmitterBodyForm,
     EmitterEntityCapabilities, EmitterEntityKind, EmitterInstancingCapability,
     EmitterReferenceKind, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
     HeaderModel, IngestorDrive, IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy,
     IngestorInstances, IngestorInstancingCapability, IngestorReferenceKind, LocatorDeclaration,
     LocatorName, LostInFlightAction, LostInFlightDeclaration, LostInFlightTransports,
     OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue, PollIntakeBatch,
-    RateLimitDeclaration, RateLimitHandling, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
-    defined_names,
+    RateLimitBehavior, RateLimitDeclaration, RateLimitReturn, SYSLOG_FRAME_LIMITS,
+    SyslogEmitterEntity, WaitBound, defined_names,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;
@@ -98,6 +98,8 @@ fn option_value(value: OptionValue) -> String {
         OptionValue::Text => "string literal".to_owned(),
         OptionValue::Name(name) => format!("string literal checked by {}", name.label),
         OptionValue::Expression => "expression".to_owned(),
+        OptionValue::DocumentId => "required STRING expression".to_owned(),
+        OptionValue::Marker => "required keyword".to_owned(),
         OptionValue::Mapping => "named expressions".to_owned(),
         OptionValue::RequestHeaders => "named string literals or client secrets".to_owned(),
         OptionValue::Client(connector) => format!("{connector} client"),
@@ -224,27 +226,47 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         .map(|field| format!("metadata.{}: {} OPTIONAL", field.name(), field.ty()))
         .collect();
     let options: Vec<_> = declared_options.iter().map(option).collect();
-    let mut held = Vec::new();
-    let mut throttled = Vec::new();
+    let mut pause = Vec::new();
+    let mut skip = Vec::new();
     let mut refused = Vec::new();
     for declared in delivery {
-        match rate_limit.handling(declared.kind) {
-            Some(RateLimitHandling::Hold) => held.push(declared.kind.phrase()),
-            Some(RateLimitHandling::Throttle) => throttled.push(declared.kind.phrase()),
-            None => refused.push(declared.kind.phrase()),
+        let behaviors = rate_limit.allowed_behaviors(declared.kind);
+        if behaviors.is_empty() {
+            refused.push(declared.kind.phrase());
+            continue;
+        }
+        if behaviors.contains(&RateLimitBehavior::Pause) {
+            pause.push(declared.kind.phrase());
+        }
+        if behaviors.contains(&RateLimitBehavior::Skip) {
+            skip.push(declared.kind.phrase());
         }
     }
     let rate_limit = json!({
         "class": match rate_limit {
-            RateLimitDeclaration::Held => "held",
-            RateLimitDeclaration::HeldIn(_) => "held_or_throttled",
-            RateLimitDeclaration::Throttled => "throttled",
+            RateLimitDeclaration::PauseAndSkip {
+                returns: RateLimitReturn::Return { .. },
+            } => "pause_and_skip_return",
+            RateLimitDeclaration::PauseAndSkip {
+                returns: RateLimitReturn::BudgetedRead,
+            } => "pause_and_skip",
+            RateLimitDeclaration::PauseIn {
+                returns: RateLimitReturn::Return { .. },
+                ..
+            } => "pause_in_return",
+            RateLimitDeclaration::PauseIn {
+                returns: RateLimitReturn::BudgetedRead,
+                ..
+            } => "pause_in",
+            RateLimitDeclaration::SkipOnly { .. } => "skip_only",
             RateLimitDeclaration::Unheld => "unheld",
             RateLimitDeclaration::Paced => "paced",
         },
-        "held": held,
-        "throttled": throttled,
+        "pause": pause,
+        "skip": skip,
         "refused": refused,
+        "pause_refusal": rate_limit.pause_refusal().map(|reason| reason.reason()),
+        "return_guarantee": rate_limit.return_guarantee_in_some_mode(),
     });
     let mut payload_facts = Vec::new();
     for field in payload.fields() {
@@ -366,7 +388,12 @@ fn bounds(declared: DeclaredBounds) -> Value {
     } = declared;
     let buffers: Vec<_> = buffers
         .iter()
-        .map(|buffer| json!({ "holds": buffer.holds, "bound": buffer_bound(buffer.bound) }))
+        .map(|buffer| {
+            json!({
+                "name": buffer.name.as_str(), "counting": buffer.counting.meaning(),
+                "holds": buffer.holds, "bound": buffer_bound(buffer.bound),
+            })
+        })
         .collect();
     let waits: Vec<_> = waits
         .iter()
@@ -384,16 +411,13 @@ fn bounds(declared: DeclaredBounds) -> Value {
 }
 
 fn buffer_bound(bound: BufferBound) -> String {
-    let (capacity, overflow) = match bound {
-        BufferBound::Bounded { capacity, overflow } => (capacity, overflow),
-        BufferBound::Unbounded => return "unbounded".to_owned(),
-    };
-    let capacity = match capacity {
-        BufferCapacity::Items { count, unit } => format!("at most {count} {unit}"),
-        BufferCapacity::Bytes(bytes) => format!("at most {bytes} bytes"),
-        BufferCapacity::Setting(setting) => format!("set by {setting}"),
-        BufferCapacity::NodeSetting(setting) => format!("set by node setting `--{setting}`"),
-        BufferCapacity::Driver(default) => format!("driver default, {default}"),
+    let capacity = bound.capacity_in_words();
+    let BufferBound::Bounded {
+        capacity: _,
+        overflow,
+    } = bound
+    else {
+        return capacity;
     };
     let overflow = match overflow {
         BufferOverflow::Backpressure => "when full, holds back what fills it",
@@ -469,7 +493,15 @@ fn option_template(options: &[OptionDeclaration]) -> String {
     let mut text = String::new();
     for declaration in options {
         let examples = declaration.examples().join(" | ");
-        if declaration.is_required() {
+        if matches!(
+            declaration.form,
+            OptionForm::Value {
+                value: OptionValue::Marker,
+                ..
+            }
+        ) {
+            text.push_str(&format!(" {examples}"));
+        } else if declaration.is_required() {
             text.push_str(&format!("\n  ({examples})"));
         } else {
             text.push_str(&format!("\n  [{examples}]"));
@@ -574,9 +606,16 @@ fn emitter(kind: EmitterEntityKind) -> Value {
 /// How a row store holds each mapped value: every scalar type at the top level and as a list
 /// element, successive types with the same encoding stated once.
 fn store_encodings(declaration: &'static nervix_models::StoreEncodings) -> Value {
+    let list = match declaration.maximum_list_levels() {
+        Some(levels) => format!(
+            "{}, with at most {levels} lists inside one another",
+            declaration.list()
+        ),
+        None => declaration.list().to_string(),
+    };
     json!({
         "top_level": scalar_encodings(declaration.top_levels()),
-        "list": declaration.list(),
+        "list": list,
         "elements": scalar_encodings(declaration.elements()),
     })
 }
@@ -728,10 +767,10 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
     let mut payload_options = Vec::new();
     let mut entity_options = Vec::new();
     for option in declared.options {
-        if declared.body == EmitterBodyForm::Values && !option.is_required() {
-            payload_options.push(*option);
-        } else {
+        if declared.option_precedes_mode(option) {
             entity_options.push(*option);
+        } else {
+            payload_options.push(*option);
         }
     }
     destination.push_str(&option_template(&entity_options));
@@ -832,6 +871,13 @@ fn client(kind: ConnectorKind) -> Option<Value> {
             keys.join(", ")
         ));
     }
+    if let Some(uses) = config.single_use() {
+        let uses: Vec<_> = uses.iter().map(|block| block.keyword()).collect();
+        constraints.push(format!(
+            "Written for one use, with exactly one of these blocks: {}.",
+            uses.join(", ")
+        ));
+    }
     Some(
         json!({ "kind": kind.keyword(), "pool": pool, "config_owner": config_owner, "options": options,
             "keys": keys, "namespaces": namespaces, "reserved": config.reserved(),
@@ -852,6 +898,7 @@ fn client_key(key: &ClientConfigKey) -> Value {
         block,
         readers,
         choice,
+        mounted,
     } = *key;
     let presence = match presence {
         ClientConfigPresence::Required => "required".to_owned(),
@@ -891,6 +938,9 @@ fn client_key(key: &ClientConfigKey) -> Value {
             "URL naming only a host and a port ({})",
             schemes.join(" or ")
         ),
+        ClientConfigValue::Origin(schemes) => {
+            format!("{} ({})", declared_value.label(), schemes.join(" or "))
+        }
         ClientConfigValue::DriverUrl(url) => {
             let mut owned_options = Vec::with_capacity(url.owned.len());
             for option in url.owned {
@@ -936,8 +986,17 @@ fn client_key(key: &ClientConfigKey) -> Value {
             "TLS private key; requires tls_cert_file"
         }
         ClientConfigValue::File(ClientConfigFile::MountedFile) => "driver file",
+        ClientConfigValue::File(ClientConfigFile::AccessToken) => {
+            "access token; one line and nothing else"
+        }
         _ => "none",
     };
-    json!({ "name": name, "presence": presence, "type": value, "owner": owner,
-        "confidential": confidential, "file": file, "block": block.keyword(), "readers": readers })
+    let file = if mounted {
+        format!("{file}; only from the resource the client mounts with MOUNT")
+    } else {
+        file.to_owned()
+    };
+    json!({ "name": name, "written": key.written_form().label(), "presence": presence,
+        "type": value, "owner": owner, "confidential": confidential, "file": file,
+        "block": block.keyword(), "readers": readers })
 }

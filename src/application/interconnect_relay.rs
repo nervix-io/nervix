@@ -310,7 +310,7 @@ impl fmt::Display for InterconnectRelayBranch {
 
 #[cfg(test)]
 mod tests {
-    use nervix_execution::MemoryClass;
+    use nervix_execution::DataKind;
     use nervix_interconnect::{ControlEnvelope, Envelope};
 
     use super::{super::test_fixtures::named, *};
@@ -360,10 +360,11 @@ mod tests {
             domain: DomainName::parse("default").expect("valid domain"),
             relay: named("incoming"),
             unit: nervix_models::Unit::SINGLE,
+            branch: None,
             key: nervix_models::RemoteBranchKey::Unparametrized,
             batch_ipc: nervix_execution::Executor::default()
-                .try_charge_owned(MemoryClass::Relay, Vec::new())
-                .expect("an empty test body always fits the relay class"),
+                .try_charge_owned(DataKind::Transfer, Vec::new())
+                .expect("an empty test body always fits the node's total"),
             metadata: Vec::new(),
             acks: Vec::new(),
             admission: None,

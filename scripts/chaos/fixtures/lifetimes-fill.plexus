@@ -1,0 +1,32 @@
+BEGIN;
+
+CREATE POSTGRES CLIENT chaos_life_fill_pg
+  POOL SIZE MIN 1 MAX 1
+  CONFIG {
+    addr = 'postgresql://postgres:nervix@postgres:5432/postgres?sslmode=disable&application_name=chaos_life_fill'
+  };
+
+CREATE RELAY chaos_life_filled SCHEMA chaos_life_record UNPARAMETRIZED CAPACITY 1;
+
+CREATE KAFKA TOPIC INGESTOR chaos_life_fill_ingestor
+  FROM chaos_kafka TOPIC 'chaos_life_fill_input' OFFSET BY CONSUMER GROUP 'chaos_life_fill' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 900s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
+  DECODE USING chaos_life_json
+  TO chaos_life_filled
+    INHERIT ALL
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+
+CREATE POSTGRES TABLE EMITTER chaos_life_fill_emitter
+  FROM chaos_life_filled
+  DETACHED
+  TO chaos_life_fill_pg TABLE 'chaos_life_fill'
+    MODE ACK RETRY POLICY BACKOFF 250ms MAX 5s
+    VALUES {
+      'event_id' = input.event_id,
+      'sequence' = input.sequence,
+      'content' = input.content
+    }
+  BATCH MAX MESSAGES 1 MAX SIZE 1MiB
+  FLUSH IMMEDIATE;
+
+COMMIT;

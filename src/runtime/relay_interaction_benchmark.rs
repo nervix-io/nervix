@@ -436,6 +436,8 @@ impl RelayOwnerBranchStep {
             ),
             orders,
             tenure,
+            executor: runtime.executor().clone(),
+            session_executor: runtime.executor().clone(),
         };
         let mut step = Self {
             runtime,

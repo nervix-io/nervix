@@ -29,6 +29,7 @@ impl CountingUnit {
             unit,
             generations,
             partition,
+            _others,
             input,
             processor,
             resets,
@@ -39,6 +40,7 @@ impl CountingUnit {
             unit,
             generations,
             partition,
+            _others,
             input,
             processor,
             resets,
@@ -65,7 +67,7 @@ fn a_unit_goes_on_from_what_it_saved_since_it_took_a_key_over_from_a_later_histo
         let mut holder = PlayedHolder::beside(&unit);
         let waiting = unit.claim(&beta).await;
         let released = holder.asked_to_release(&beta).await;
-        let kept = unit.released_from(LATER_HISTORY, &unit.generations.holder, &beta, 7);
+        let kept = unit.released_from(LATER_HISTORY, &unit.generations.holder, None, &beta, 7);
         released.answer(Ok(released_with(vec![kept])));
         unit.until_counted(&beta, 8, &mut [waiting]).await;
 
@@ -86,11 +88,11 @@ fn the_state_of_a_key_that_comes_back_is_newer_than_the_state_it_left() {
         let unit = CountingUnit::claimant().await;
         let beta = tenant("beta");
         let placement = unit.unit.guest_placement(&beta);
-        unit.unit.store_state(&placement, 50, &30_u64.to_le_bytes());
+        unit.unit.store_state(&placement, 50, &sealed_count(1, 30));
         let mut holder = PlayedHolder::beside(&unit);
         let waiting = unit.claim(&beta).await;
         let released = holder.asked_to_release(&beta).await;
-        let kept = unit.released_in(&unit.generations.holder, &beta, 7);
+        let kept = unit.released_in(&unit.generations.holder, None, &beta, 7);
 
         released.answer(Ok(released_with(vec![kept])));
 

@@ -164,7 +164,7 @@ async fn stream_without_bodies<R: RkyvMessage>(
         .checked_add(RemoteStateTableReply::DESCRIPTOR_LENGTH_BYTES)
         .assured("the bulk payload bound leaves room for its length");
     let share = executor
-        .reserve(MemoryClass::Bulk, framed)
+        .reserve(MemoryClass::Commands, framed)
         .await
         .map_err(StreamHandlerError::with_cause)?;
     let (prefix, charge) = share
@@ -242,7 +242,7 @@ async fn take_body_charge(
     let Some(held) = remaining.take() else {
         // Nothing is left of what the page set aside: all of the body is required now.
         return executor
-            .reserve(MemoryClass::Bulk, wanted)
+            .reserve(MemoryClass::Commands, wanted)
             .await
             .map_err(StreamHandlerError::with_cause);
     };
@@ -256,7 +256,7 @@ async fn take_body_charge(
         .checked_sub(available)
         .verified("the set-aside memory falls short of the body");
     let extra = executor
-        .reserve(MemoryClass::Bulk, lacking)
+        .reserve(MemoryClass::Commands, lacking)
         .await
         .map_err(StreamHandlerError::with_cause)?;
     held.merge(extra).map_err(StreamHandlerError::with_cause)
@@ -394,7 +394,7 @@ enum ReadAdmission {
     Refused(StateInspectionRejection),
 }
 
-/// Takes `bytes` of the bulk class for a read that holds nothing yet, so it may wait for room: the
+/// Takes `bytes` of Commands for a read that holds nothing yet, so it may wait for room: the
 /// room it waits for can free whatever the read does. It waits as long as `waits_for`, and a size
 /// even the whole class could never hold is refused at once rather than waited for.
 async fn admit_read(
@@ -405,7 +405,7 @@ async fn admit_read(
     let admitted = nervix_primitives::declare_timer!(
         deadline,
         "Bounds how long a read waits for the memory of a page that has arrived",
-        nervix_primitives::time::timeout(waits_for, executor.reserve(MemoryClass::Bulk, bytes))
+        nervix_primitives::time::timeout(waits_for, executor.reserve(MemoryClass::Commands, bytes))
     )
     .await;
     let Ok(admitted) = admitted else {

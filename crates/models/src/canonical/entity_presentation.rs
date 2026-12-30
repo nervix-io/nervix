@@ -22,21 +22,22 @@ use super::{
     ingest_quiesce_to_plexus, retry_policy_to_plexus, string_literal, value_mapping_items,
 };
 use crate::{
-    ClickHouseEmitter, ClientProducerIngestor, EmitterEntity, EmitterEntityKind, EmitterReference,
-    HttpEmitter, HttpEndpointIngestor, HttpIngestor, HttpRequestHeader, HttpRequestHeaderValue,
-    HttpRequestIngestor, IcebergCatalog, IcebergEmitter, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorEntity, IngestorEntityBody, IngestorEntityKind,
-    IngestorEntityModel, IngestorInput, KafkaEmitter, KafkaIngestor, KafkaOffsetMode,
-    KafkaTopicIngestor, LocatorDeclaration, MongoDbEmitter, MqttEmitter, MqttIngestor,
-    MqttTopicIngestor, MySqlEmitter, NatsEmitter, NatsIngestor, NatsStreamIngestor,
-    NatsSubjectIngestor, OptionDeclaration, OptionPresence, OtelEmitter, OtelMetric,
-    OtelMetricKind, OtelScope, PostgresEmitter, PrometheusEmitter, PrometheusExpositionEmitter,
-    PrometheusIngestor, PrometheusQueryIngestor, PulsarEmitter, PulsarIngestor, PulsarSubscription,
-    PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarTopicIngestor, RabbitMqEmitter,
-    RabbitMqIngestor, RabbitMqQueueIngestor, RateLimitHandling, RedisEmitter, RedisIngestor,
-    RedisPubSubIngestor, SentryEmitter, SqsEmitter, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
-    SyslogListenerIngestor, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor,
-    WebsocketsIngestor, WebsocketsUpgradeHeader, ZeroMqIngestor, ZeroMqPullIngestor,
+    ClickHouseEmitter, ClientProducerIngestor, ElasticsearchEmitter, ElasticsearchIndexEmitter,
+    EmitterEntity, EmitterEntityKind, EmitterReference, HttpEmitter, HttpEndpointIngestor,
+    HttpIngestor, HttpRequestHeader, HttpRequestHeaderValue, HttpRequestIngestor, IcebergCatalog,
+    IcebergEmitter, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntity,
+    IngestorEntityBody, IngestorEntityKind, IngestorEntityModel, IngestorInput, KafkaEmitter,
+    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, LocatorDeclaration, MongoDbEmitter,
+    MqttEmitter, MqttIngestor, MqttTopicIngestor, MySqlEmitter, NatsEmitter, NatsIngestor,
+    NatsStreamIngestor, NatsSubjectIngestor, OptionDeclaration, OptionPresence, OtelEmitter,
+    OtelMetric, OtelMetricKind, OtelScope, PostgresEmitter, PrometheusEmitter,
+    PrometheusExpositionEmitter, PrometheusIngestor, PrometheusQueryIngestor, PulsarEmitter,
+    PulsarIngestor, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
+    PulsarTopicIngestor, RabbitMqEmitter, RabbitMqIngestor, RabbitMqQueueIngestor, RedisEmitter,
+    RedisIngestor, RedisPubSubIngestor, SentryEmitter, SnowflakeEmitter, SqsEmitter, SqsIngestor,
+    SqsQueueIngestor, SyslogIngestor, SyslogListenerIngestor, WebsocketsConnectionIngestor,
+    WebsocketsEndpointIngestor, WebsocketsIngestor, WebsocketsUpgradeHeader, ZeroMqIngestor,
+    ZeroMqPullIngestor,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -153,7 +154,6 @@ pub struct EntityPresentation {
     /// The `RATE LIMIT` clauses an ingestor's body writes after its mode, in order. Rendering one
     /// can fail, so a presentation keeps the Models and renders them where it is written out.
     rate_limits: crate::RateLimits,
-    rate_limit_handling: Option<RateLimitHandling>,
     quiesce: Option<String>,
     conflict: Option<String>,
     /// The envelope section an emitter writes, as one line of canonical Plexus. Absent for an
@@ -172,9 +172,6 @@ impl EntityPresentation {
             options: BTreeMap::new(),
             mode: Some(entity.acknowledgement().to_canonical_plexus()),
             rate_limits: entity.rate_limits().clone(),
-            rate_limit_handling: crate::IngestorEntityCapabilities::of(T::KIND)
-                .rate_limit
-                .handling(entity.acknowledgement().kind()),
             quiesce: Some(ingest_quiesce_to_plexus(entity.quiesce())),
             conflict: None,
             envelope: None,
@@ -309,14 +306,7 @@ impl EntityPresentation {
             format!("mode: {}", self.mode.as_deref().unwrap_or("none")),
         ];
         for clause in self.rate_limits.clauses() {
-            let handling = self.rate_limit_handling.assured(
-                "creation validates each written rate limit against the entity's delivery mode",
-            );
-            lines.push(format!(
-                "rate limit: {} ({})",
-                clause.to_canonical_plexus()?,
-                handling.description()
-            ));
+            lines.push(format!("rate limit: {}", clause.to_canonical_plexus()?));
         }
         lines.push(format!("quiesce: {quiesce}"));
         lines.push(format!(
@@ -431,9 +421,6 @@ impl IngestorPresentationModel for ClientProducerIngestor {
             options: BTreeMap::new(),
             mode: Some(self.mode.to_canonical_plexus()),
             rate_limits: self.rate_limits.clone(),
-            rate_limit_handling: crate::IngestorEntityCapabilities::of(Self::KIND)
-                .rate_limit
-                .handling(self.mode.kind()),
             quiesce: Some(ingest_quiesce_to_plexus(&IngestQuiesceMode::Suspend)),
             conflict: None,
             envelope: None,
@@ -695,7 +682,6 @@ impl EmitterEntity {
             options: BTreeMap::new(),
             mode: self.publishing().to_canonical_plexus_opt(),
             rate_limits: crate::RateLimits::NONE,
-            rate_limit_handling: None,
             quiesce: None,
             conflict: None,
             envelope: None,
@@ -729,14 +715,7 @@ impl EmitterEntity {
             Self::Pulsar(PulsarEmitter::Topic(entity)) => {
                 presentation.external_locator(entity.topic.as_str())
             }
-            Self::RabbitMq(RabbitMqEmitter::Queue(entity)) => {
-                presentation.external_locator(entity.queue.as_str())
-            }
-            Self::RabbitMq(RabbitMqEmitter::Exchange(entity)) => {
-                presentation.external_locator(entity.exchange.as_str());
-                presentation
-                    .written_option("ROUTING KEY", expression_to_plexus(&entity.routing_key)?);
-            }
+            Self::RabbitMq(entity) => entity.present_options(presentation)?,
             Self::Redis(RedisEmitter::PubSub(entity)) => {
                 presentation.external_locator(entity.channel.as_str())
             }
@@ -761,6 +740,9 @@ impl EmitterEntity {
             Self::ClickHouse(ClickHouseEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str())
             }
+            Self::Elasticsearch(ElasticsearchEmitter::Index(entity)) => {
+                presentation.elasticsearch_index_options(entity)?;
+            }
             Self::Postgres(PostgresEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str());
                 presentation.conflict = entity.conflict_action.conflict_clause();
@@ -772,6 +754,9 @@ impl EmitterEntity {
             Self::MongoDb(MongoDbEmitter::Collection(entity)) => {
                 presentation.external_locator(entity.collection.as_str());
                 presentation.conflict = entity.conflict_action.conflict_clause();
+            }
+            Self::Snowflake(SnowflakeEmitter::Table(entity)) => {
+                presentation.external_locator(entity.table.as_str())
             }
             Self::Iceberg(IcebergEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str());
@@ -801,7 +786,42 @@ impl NatsEmitter {
     }
 }
 
+impl RabbitMqEmitter {
+    fn present_options(
+        &self,
+        presentation: &mut EntityPresentation,
+    ) -> error_stack::Result<(), CanonicalPlexusError> {
+        match self {
+            Self::Queue(entity) => presentation.external_locator(entity.queue.as_str()),
+            Self::Exchange(entity) => {
+                presentation.external_locator(entity.exchange.as_str());
+                presentation
+                    .written_option("ROUTING KEY", expression_to_plexus(&entity.routing_key)?);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl EntityPresentation {
+    fn elasticsearch_index_options(
+        &mut self,
+        entity: &ElasticsearchIndexEmitter,
+    ) -> error_stack::Result<(), CanonicalPlexusError> {
+        self.external_locator(entity.index.as_str());
+        let provisioned = self.declaration("PROVISIONED");
+        self.options.insert(
+            provisioned.keywords,
+            PresentedOption::WrittenInFull(provisioned.keywords.to_owned()),
+        );
+        let document_id = match &entity.document_id {
+            Some(id) => Some(expression_to_plexus(id.expression())?),
+            None => None,
+        };
+        self.optional_option("DOCUMENT ID", document_id);
+        Ok(())
+    }
+
     fn otel_options(
         &mut self,
         entity: &OtelEmitter,

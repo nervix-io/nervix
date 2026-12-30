@@ -87,7 +87,7 @@ impl HeldPermits {
             let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
             releases.push(release);
             let charge = executor
-                .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
+                .try_reserve(MemoryClass::Commands, ADMISSION_TOKEN_BYTES)
                 .expect("the test's bulk class has room for one byte per held job");
             let occupier = executor.clone();
             jobs.push(nervix_primitives::task::spawn(async move {
@@ -175,9 +175,10 @@ fn routed_delivery(channel: u8, registrar: &ClusterNodeName) -> RelayPayload {
         domain: DomainName::parse("test").expect("test domain should be valid"),
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
+        branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),

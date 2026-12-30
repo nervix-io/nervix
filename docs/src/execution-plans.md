@@ -219,7 +219,11 @@ record.
 
 Emitter planning reads the destination's own publishing enum. Broker, MQTT and SQS
 alternatives lower into typed vocabulary and parsed policy values. Request-only and unconfirmed-only
-entities need no mode-admission recheck. NATS SUBJECT lowers to a core-write leaf with no
+entities need no mode-admission recheck. An entity that declares no publishing modes because its
+write completes synchronously in process (`PROMETHEUS EXPOSITION`) lowers to
+`PrometheusEmitterPlan::Exposition` with `EmitterReopenPolicy::None` explicitly on its start plan
+(no client, no codec, and no hidden retry default), and the host accepts `EmitterReopenPolicy::None`
+only for such an entity. NATS SUBJECT lowers to a core-write leaf with no
 acknowledgement policy, while NATS STREAM lowers to a separate leaf carrying the named stream,
 literal publish subject and validated PubAck window. The runtime starts the matching connector
 implementation from that leaf; neither implementation selects a publishing mode from a Model.
@@ -245,12 +249,12 @@ acknowledgements, gathering batches and retry pacing. Composition receives those
 and the window count. RabbitMQ's count keeps its AMQP width through that conversion.
 
 An ingestor plan also carries its typed rate-limit plan: each `RATE LIMIT` clause converted once
-into the allowance's quota, within the engine's bounds, and the charge a payload pays in it, one
-unit, a payload fact read directly such as `payload.bytes`, or a measure lowered into the program
-the host compiles against the payload facts, metadata and headers the entity declares. The plan
-also states whether the ingestor's entity and delivery mode can use an empty allowance to hold
-the source before a read. Every payload the ingestor reads that exceeds its current allowance
-is consumed as a `THROTTLED` error. A clause
+into the allowance's quota, within the engine's bounds, its `PAUSE` or `SKIP` behavior, and the
+charge a payload pays in it, one unit, a payload fact read directly such as `payload.bytes`, or a
+measure lowered into the program the host compiles against the payload facts, metadata and headers
+the entity declares. The host reads each clause's behavior directly from the plan: `PAUSE` clauses
+size and pause reads before reading from the source, while `SKIP` clauses never size or delay reads
+and consume excess payloads as `THROTTLED` errors. A clause
 the conversion refuses fails the plan as `EntrypointPlanError::InvalidRateLimit`; `CREATE` and
 `ALTER` refuse it before through the same conversion. Binding compiles each measure once per node
 with the projection of what the measures read, and every execution unit's allowance starts from
@@ -749,10 +753,33 @@ queues the rollback stops:
 - every consumer registration a previous task had is restored, and the state identities and relay
   capacities the swap staged are discarded, so the domain keeps what it last published.
 
-Only the routes to a node that a forced recovery took relays from stay ended once the holds of a
-swap fail. That node is thought to be gone, and a delivery that went on waiting for it would stand
-in the way of the next try too ([Data-Plane
-Concurrency](data-plane-concurrency.md#the-holds-of-a-schedule-swap)).
+When a forced-recovery swap moves a relay unit off a remote owner that is gone, or a planned move's
+pre-commit `OwnershipHandoff` hold closed a relay that a stopping part can write into, the swap
+arms deferred handoff on that relay before stopping any graph node or engaging stage holds
+(`Runtime::begin_swap_handoffs`). Any unadmitted delivery destined for the departed owner or closed
+by the planned move's `Producers` gate — whether from a graph node the swap replaces (junction,
+reorderer, correlator, other processor, reingestor, or error arm) or from a staying graph node
+whose upstream relay would otherwise fill up behind it — is handed over to the relay's services on
+this node (`DeferredOwnerDeliveries`) with its acknowledgement share, transit admission, and
+held-memory accounting intact, so the producer unblocks immediately and the swap finishes on the
+first try without stalling on the move's own hold or waiting for `ENTITY_GATE_DEADLINE` or
+`REMOTE_RELAY_TOTAL_TIMEOUT`.
+
+Once the swap publishes the replacement owner routes and releases its holds (and, for a planned
+move, once the coordinated `OwnershipHandoff` hold ends across all participants), the relay's
+drainer delivers the deferred batches in per-branch FIFO order to the replacement owner (whether
+local on this server or remote on a third server), while post-swap producer batches for the same
+branch wait outside the relay's gates until the earlier deferred batches have been admitted. Each
+deferred batch counts in the relay's transit totals (`RelayTransit`) until admitted by the
+replacement owner (or settled on relay drop or teardown), so `STOP` and domain drains wait for it
+without the swap's own downstream-progress check mistaking it for a stuck relay.
+
+If a forced-recovery swap fails and rolls back after some deliveries were deferred or some stage
+routes were fenced, rollback keeps every deferred batch safely held (never refusing it), parks the
+drainer without any timer on route publication, peer return, drop/retirement, or node stop, and
+reopens fresh routing generations for any fenced units (`RelayBoundaryServices::reopen_fenced_routes`)
+before releasing its holds. The next swap try publishes the replacement owner and drains the held
+rows once ([Data-Plane Concurrency](data-plane-concurrency.md#the-holds-of-a-schedule-swap)).
 
 State that only the previous execution reads, a deduplicator keyspace whose key changed or the
 state of a relay that is no longer materialized, is deleted only once nothing else of the swap can
@@ -1048,8 +1075,11 @@ artifact, so it is not an independently persisted or user-editable graph.
 
 The endpoint plan resolves the domain's VHOST, path and declared kind. A running domain publishes
 its Prometheus routes on every node through the same revision as its HTTP and WebSockets routes.
-Each Prometheus endpoint has its own measurement registry on that node. Domain stop and endpoint
-removal withdraw its routes through ordinary endpoint publication.
+Each Prometheus endpoint owns one lock-free `PrometheusExpositionRegistry` on that node, shared
+across the endpoint's hostnames; composition hands that registry to bound `PROMETHEUS EXPOSITION`
+emitters running on the node through `EmitterHost::exposition_registry`, while non-owner nodes keep
+an empty registry and serve an empty `200` exposition. Domain stop and endpoint removal withdraw
+its routes through ordinary endpoint publication.
 
 Installation publishes the bound error arms inside the domain routing snapshot. A failed record
 retains that snapshot while the arms of its route handle it. Entity state identity and

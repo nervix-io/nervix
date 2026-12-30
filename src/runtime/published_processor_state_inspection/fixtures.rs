@@ -253,6 +253,7 @@ impl LatencyWindows {
         }
         WindowProcessorStateSnapshot {
             live_private_bytes: 0,
+            charge: None,
             retained: None,
             private: None,
             entries,
@@ -302,7 +303,7 @@ impl LatencyWindows {
     /// What the branch that retains `window` is charged for it.
     pub(super) fn charge(&self, window: &WindowProcessorStateSnapshot) -> u64 {
         let live = self.live(window);
-        let mut charge = WindowStateCharge::new(&self.plan);
+        let mut charge = WindowStateCharge::new(WindowChargeRule::of(&self.plan));
         for entry in &live.entries {
             charge.admit(&entry.key, &entry.record, &entry.row.arguments);
         }

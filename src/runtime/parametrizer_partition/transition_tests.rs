@@ -23,17 +23,17 @@
 use std::{collections::BTreeMap, num::NonZeroU16, pin::pin, time::Duration};
 
 use futures_util::FutureExt as _;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
     BranchPublicationResponse, PartitionCatalogKey, PartitionReleaseTime,
     PartitionTransitionAnswer, PartitionTransitionRequest, Transport,
 };
 use nervix_models::{
     AckMode, CheckpointLineage, ClusterSchedule, CreateParametrizer, CreateRelay, CreateSchema,
-    ExternalPartition, InheritedPartitionOrigin, Model, NodeEndpoint, NodeSchedule, NodeUnitRef,
-    ParametrizerPartitionEpoch, ParametrizerPartitions, ParseAsType, RelayParametrization,
-    ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain, SchemaField,
-    SchemaFingerprint,
+    ExternalPartition, InheritedPartitionOrigin, MaterializedRelayState, Model, NodeEndpoint,
+    NodeSchedule, NodeUnitRef, ParametrizerPartitionEpoch, ParametrizerPartitions, ParseAsType,
+    RelayParametrization, ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain,
+    SchemaField, SchemaFingerprint,
 };
 use nervix_primitives::{
     sync::{
@@ -51,11 +51,12 @@ use super::{
     *,
 };
 use crate::{
+    application::test_fixtures::test_interconnect,
     runtime::{
         branch_lru_state::decode_branch_lru_snapshot,
         test_fixtures::{
-            attach_loopback_cluster, branch_lifecycle_snapshot, domain, named, test_event_relays,
-            test_junction, unpaced_domain_state,
+            attach_loopback_cluster_over, branch_lifecycle_snapshot, domain, named,
+            test_event_relays, test_junction, unpaced_domain_state,
         },
     },
     runtime_schema::RuntimeValue,
@@ -65,7 +66,7 @@ use crate::{
 const TTL: Duration = Duration::from_secs(300);
 
 /// `lifetimes` whole idle lifetimes after `instant`.
-fn lifetimes_after(instant: Timestamp, lifetimes: u32) -> Timestamp {
+pub(super) fn lifetimes_after(instant: Timestamp, lifetimes: u32) -> Timestamp {
     let idle = TTL
         .checked_mul(lifetimes)
         .assured("a test counts a handful of lifetimes");
@@ -86,7 +87,7 @@ pub(super) fn elsewhere() -> ClusterNodeName {
     named("node-2")
 }
 
-fn by_tenant() -> ParametrizerName {
+pub(super) fn by_tenant() -> ParametrizerName {
     named("by_tenant")
 }
 
@@ -145,15 +146,17 @@ pub(super) fn begin_transition(
             holding: Default::default(),
             unit: subject.unit,
         },
+        Arc::default(),
         &owner.registry,
     ));
 }
 
-/// `default` in `epoch` of `by_tenant`, with every unit on the node under test: the parametrizer
-/// with the units its transition still holds keys in, a relay of its branches, and a junction
-/// outside them that a change can replace.
-pub(in crate::runtime) fn scheduled(epoch: &ParametrizerPartitionEpoch) -> ScheduledDomain {
-    let key = CreateSchema {
+/// The schema fingerprint of every node of the test domain that belongs to the parametrizer.
+const FINGERPRINT: SchemaFingerprint = SchemaFingerprint::from_digest([1; 32]);
+
+/// The key schema of the parametrizer's branches.
+fn tenant_key() -> CreateSchema {
+    CreateSchema {
         labels: Default::default(),
         name: named("tenant_key"),
         fields: vec![SchemaField {
@@ -162,15 +165,53 @@ pub(in crate::runtime) fn scheduled(epoch: &ParametrizerPartitionEpoch) -> Sched
             optional: false,
             sensitive: false,
         }],
-    };
-    let fingerprint = SchemaFingerprint::from_digest([1; 32]);
-    let parametrization = || {
-        Some(ResolvedParametrization::parametrized(
-            by_tenant(),
-            key.clone(),
-            epoch.partitions,
-        ))
-    };
+    }
+}
+
+/// How `epoch` divides the nodes of the parametrizer's branches.
+fn parametrization(epoch: &ParametrizerPartitionEpoch) -> Option<ResolvedParametrization> {
+    Some(ResolvedParametrization::parametrized(
+        by_tenant(),
+        tenant_key(),
+        epoch.partitions,
+    ))
+}
+
+/// The unplaced relay `name` of the parametrizer's branches in `epoch`, which keeps of each branch
+/// what `state` says.
+pub(super) fn tenant_relay(
+    name: &str,
+    epoch: &ParametrizerPartitionEpoch,
+    state: Option<MaterializedRelayState>,
+) -> NodeSchedule {
+    NodeSchedule::new(
+        Model::Relay(CreateRelay {
+            labels: Default::default(),
+            memory_request: None,
+            name: named(name),
+            schema: named("event"),
+            buffer: nonzero!(2usize),
+            parametrization: RelayParametrization::parametrized_by(by_tenant()),
+            materialized_state: state,
+        }),
+        FINGERPRINT,
+    )
+    .with_resolved_parametrization(parametrization(epoch))
+}
+
+/// `default` in `epoch` of `by_tenant`, with every unit on the node under test: the parametrizer
+/// with the units its transition still holds keys in, a relay of its branches, and a junction
+/// outside them that a change can replace.
+pub(in crate::runtime) fn scheduled(epoch: &ParametrizerPartitionEpoch) -> ScheduledDomain {
+    let events = tenant_relay("tenant_events", epoch, None).placed_on(Some(local()), vec![local()]);
+    scheduled_with(epoch, vec![events])
+}
+
+/// [`scheduled`] with `relays` in the place of its relay of the parametrizer's branches.
+pub(super) fn scheduled_with(
+    epoch: &ParametrizerPartitionEpoch,
+    relays: Vec<NodeSchedule>,
+) -> ScheduledDomain {
     let declared = match epoch.partitions {
         ResolvedParametrizerPartitions::Direct(count) => ParametrizerPartitions::Direct(count),
         ResolvedParametrizerPartitions::Inherited(_) => ParametrizerPartitions::Inherited,
@@ -181,33 +222,20 @@ pub(in crate::runtime) fn scheduled(epoch: &ParametrizerPartitionEpoch) -> Sched
         Model::Parametrizer(CreateParametrizer {
             labels: Default::default(),
             name: by_tenant(),
-            schema: key.name.clone(),
+            schema: tenant_key().name,
             ttl: format!("{}s", TTL.as_secs()),
             partitions: declared,
             max_branches: nonzero!(1024u64),
         }),
-        fingerprint,
+        FINGERPRINT,
     )
-    .with_resolved_parametrization(parametrization())
+    .with_resolved_parametrization(parametrization(epoch))
     .with_units(&units)
     .placed_on(Some(local()), vec![local()]);
-    let events = NodeSchedule::new(
-        Model::Relay(CreateRelay {
-            labels: Default::default(),
-            name: named("tenant_events"),
-            schema: named("event"),
-            buffer: nonzero!(2usize),
-            parametrization: RelayParametrization::parametrized_by(by_tenant()),
-            materialized_state: None,
-        }),
-        fingerprint,
-    )
-    .with_resolved_parametrization(parametrization())
-    .placed_on(Some(local()), vec![local()]);
     let mut nodes = test_event_relays(&["orders", "copies"]);
-    nodes.push(NodeSchedule::new(Model::Schema(key.clone()), fingerprint));
+    nodes.push(NodeSchedule::new(Model::Schema(tenant_key()), FINGERPRINT));
     nodes.push(parametrizer);
-    nodes.push(events);
+    nodes.extend(relays);
     nodes.push(test_junction("copy_orders", "orders", "copies"));
     ScheduledDomain::new(domain("default"), nodes, Vec::new())
         .with_partition_epochs(BTreeMap::from([(by_tenant(), epoch.clone())]))
@@ -330,33 +358,46 @@ impl Runtime {
         self.install_test_partition_service(subject, Some(registry), owner)
     }
 
-    /// Installs `partition` anew with the table of its owner that names `branches`, as a node does
-    /// once one plan gave the partition to another owner and the next one gave it back.
-    #[cfg(feature = "testing")]
-    pub(in crate::runtime) fn install_test_branch_partition_anew(
+    /// Installs the service of `parametrizer`'s partition `transition.unit` in `domain` with an
+    /// active partition count transition, matching how production `install.rs` constructs a
+    /// partition service while a partition count change is open.
+    pub(in crate::runtime) fn install_test_owned_branch_partition_in_transition(
         &self,
-        partition: &TestBranchPartition,
-        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+        domain: &DomainName,
+        transition: UnitPartitionTransition,
+        owner: ClusterNodeName,
     ) -> TestBranchPartition {
-        let former = &partition.service;
-        let generation = former
-            .generation
-            .checked_add(1)
-            .assured("a test installs a partition a handful of times");
-        let service = ParametrizerPartitionService::new(
-            former.subject.clone(),
-            None,
-            former.scheduled_owner.clone(),
-            former.partitioning,
+        let subject = BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: transition.parametrizer.clone(),
+            unit: transition.unit,
+            epoch: transition.epoch,
+        };
+        let registry = ParametrizerPartition::new(
+            subject.clone(),
+            Some(nonzero!(64usize)),
+            Duration::from_secs(3600),
+            Vec::new(),
             tenant_order(),
-            generation,
-            Default::default(),
-            self.parametrizer_branch_changes(&former.subject.domain, &former.subject.parametrizer),
+            CheckpointLineage::new(1).into(),
         );
-        let next = TestBranchPartition { service };
-        next.replace(1, branches);
-        self.install_partition_service(&next.service);
-        next
+        let former = self.views_before(&subject, Some(&transition));
+        let service = ParametrizerPartitionService::new(
+            subject.clone(),
+            Some(registry),
+            owner,
+            tenant_order(),
+            self.next_branch_place_request(),
+            self.test_partition_clock(&subject.domain),
+            ServiceOrigin {
+                partitioning: transition.current,
+                transition: Some(transition),
+                former,
+                ..ServiceOrigin::on(self, &subject)
+            },
+        );
+        self.install_partition_service(&service);
+        TestBranchPartition { service }
     }
 }
 
@@ -375,14 +416,42 @@ impl TestBranchPartition {
             .expect("the test partition is owned by this node");
         let mut version = owner.registry.version();
         for (key, incarnation) in branches {
-            owner.restore_entry(ordered(&key), at(0), incarnation);
+            owner.restore_entry(
+                ordered(&key),
+                at(0),
+                incarnation,
+                BranchWasmStates::none(),
+                None,
+            );
             // The decision that began a lifetime gave it its number, so the owner decided at least
             // that much.
             version = version.max(incarnation);
         }
         owner.registry.set_version(version);
         owner.table.version = version;
-        self.service.replace_from_owner(owner);
+        self.service
+            .replace_from_owner(owner, &FormerViews::default());
+    }
+
+    /// Has the owner on this node end each of its branches whose lifetime has passed by `now`, and
+    /// gives this node's view both the drain and the removal publications.
+    pub(in crate::runtime) async fn expire_at(&self, now: Timestamp) {
+        let mut owner = self.service.owner.lock().await;
+        let (draining, ended) = owner
+            .as_mut()
+            .expect("the unit's node owns the partition")
+            .expire_publications(now);
+        if let Some(draining) = draining {
+            assert!(
+                self.service.publish(&draining, &FormerViews::default()),
+                "the owner's drain decision applies to the table it published"
+            );
+        }
+        let ended = ended.expect("the partition has branches to end");
+        assert!(
+            self.service.publish(&ended, &FormerViews::default()),
+            "the owner's decision applies to the table it published"
+        );
     }
 }
 
@@ -393,8 +462,18 @@ pub(super) struct TestNode {
 
 impl TestNode {
     pub(super) async fn start() -> Self {
-        let runtime = Runtime::default();
-        attach_loopback_cluster(&runtime, &local()).await;
+        Self::start_over(test_interconnect("test", &local()).await).await
+    }
+
+    /// [`Self::start`] over `transport`, which a test gives this node when it also runs others of
+    /// the cluster. None of them is alive at first.
+    pub(super) async fn start_over(transport: Transport) -> Self {
+        Self::start_in(Runtime::default(), transport).await
+    }
+
+    /// [`Self::start_over`] in `runtime`, whose settings a test chose.
+    pub(super) async fn start_in(runtime: Runtime, transport: Transport) -> Self {
+        attach_loopback_cluster_over(&runtime, &local(), transport).await;
         runtime.sync_domains(&BTreeMap::from([(
             domain("default"),
             unpaced_domain_state("default"),
@@ -405,8 +484,9 @@ impl TestNode {
         node
     }
 
-    /// The transport of this node's cluster, in which no other node is alive.
-    fn transport(&self) -> Transport {
+    /// The transport of this node's cluster, in which no other node is alive unless a test has it
+    /// so.
+    pub(super) fn transport(&self) -> Transport {
         let dispatcher = self
             .runtime
             .inner
@@ -428,9 +508,121 @@ impl TestNode {
     /// or leaves only where a test has it do so.
     pub(super) async fn apply(&self, scheduled: &ScheduledDomain) {
         self.apply_and_maintain(scheduled).await;
-        for service in &self.runtime.inner.parametrizer_partitions {
+        self.end_maintenance();
+    }
+
+    /// Ends the scans and claims the installed partitions run by themselves.
+    pub(super) fn end_maintenance(&self) {
+        for service in self.runtime.inner.parametrizer_partitions.all().values() {
             drop(service.maintenance.lock().take());
         }
+    }
+
+    /// Starts partition `unit` again from the registry its owner stored, as this node does when it
+    /// runs again. Whatever else the owner knew is gone. No scan or claim of a partition runs by
+    /// itself afterwards.
+    pub(super) async fn restart_partition(&self, unit: Unit) {
+        self.end_partition(unit);
+        self.reschedule(|_| true).await;
+    }
+
+    /// [`Self::restart_partition`] while this node applies no schedule, so that no other partition
+    /// hears of it.
+    pub(super) async fn restart_partition_alone(&self, unit: Unit) {
+        self.end_partition(unit);
+        self.reschedule(|reached| reached == unit).await;
+    }
+
+    fn end_partition(&self, unit: Unit) {
+        self.runtime
+            .inner
+            .parametrizer_partitions
+            .remove(&partition_key(&self.service(unit).subject));
+    }
+
+    /// Applies the domain's schedule again to the partitions that `reaches` names. An installed one
+    /// goes on, as under a new schedule that leaves it here, and any other starts from what is stored
+    /// of it. No scan or claim of a partition runs by itself afterwards.
+    pub(super) async fn reschedule(&self, reaches: impl Fn(Unit) -> bool) {
+        let mut left_alone = BTreeSet::new();
+        for (key, service) in self.runtime.inner.parametrizer_partitions.all().iter() {
+            if !reaches(service.subject.unit) {
+                left_alone.insert(key.clone());
+            }
+        }
+        let revision = self
+            .runtime
+            .inner
+            .executions
+            .get(&domain("default"))
+            .assured("this node runs the domain")
+            .revision
+            .clone();
+        self.runtime
+            .install_parametrizer_partitions_except(
+                &domain("default"),
+                &revision,
+                &local(),
+                &left_alone,
+            )
+            .await
+            .assured("this node installs the partitions again");
+        self.end_maintenance();
+    }
+
+    /// A copy of the registry partition `unit` has now.
+    pub(super) async fn copy_registry(&self, unit: Unit) -> PersistedRuntimeStateEntry {
+        self.owner(unit, |owner| owner.registry_checkpoint())
+            .await
+            .assured("a registry of a few branches encodes")
+    }
+
+    /// Leaves this node `older` as all it has of partition `unit`'s registry, a copy from before the
+    /// partition's last changes. A node that takes a partition over can have such a copy, and so can
+    /// one whose host lost power.
+    pub(super) async fn keep_older_registry(&self, unit: Unit, older: PersistedRuntimeStateEntry) {
+        let version = self.owner(unit, |owner| owner.registry.version()).await;
+        keep_registry(
+            &self.runtime,
+            unit,
+            PersistedRuntimeStateEntry {
+                // An owner that starts from it is never behind what the partition published.
+                lsm: version
+                    .checked_add(1)
+                    .assured("a test changes a registry a handful of times"),
+                ..older
+            },
+        );
+    }
+
+    /// [`Self::restart_partition`] once the partition's regular save stored its registry. Before
+    /// that, no key is stored that was only placed.
+    pub(super) async fn save_and_restart_partition(&self, unit: Unit) {
+        let saved = self
+            .owner(unit, |owner| self.runtime.persist_partition_registry(owner))
+            .await
+            .assured("this node stores the registry");
+        assert_eq!(saved, RegistrySave::Stored);
+        self.restart_partition(unit).await;
+    }
+
+    /// Ends the owner of partition `unit`, as the end of this node's process does. The node keeps
+    /// the registry the owner stored.
+    pub(super) async fn stop_partition(&self, unit: Unit) {
+        let partition = partition_key(&self.service(unit).subject);
+        self.runtime
+            .retire_parametrizer_partition_service(&partition, true)
+            .await;
+    }
+
+    /// Starts the partitions of `scheduled` that this node does not run.
+    pub(super) async fn start_partitions(&self, scheduled: &ScheduledDomain) {
+        let revision = ExecutionRevision::from_scheduled(scheduled)
+            .assured("the test schedule forms a complete revision");
+        self.runtime
+            .install_parametrizer_partitions(&domain("default"), &revision, &local())
+            .await
+            .assured("the node installs its partitions");
     }
 
     /// Ends the services this node kept for nodes still running the revision before the applied one,
@@ -444,8 +636,8 @@ impl TestNode {
     /// The partitions of `by_tenant` this node has a service installed for.
     fn installed_partitions(&self) -> BTreeSet<Unit> {
         let mut units = BTreeSet::new();
-        for service in &self.runtime.inner.parametrizer_partitions {
-            units.insert(service.key().unit);
+        for key in self.runtime.inner.parametrizer_partitions.all().keys() {
+            units.insert(key.unit);
         }
         units
     }
@@ -453,8 +645,8 @@ impl TestNode {
     /// The partitions whose service this node set aside for requests of the previous revision.
     fn partitions_set_aside(&self) -> BTreeSet<Unit> {
         let mut units = BTreeSet::new();
-        for service in &self.runtime.inner.previous_parametrizer_partitions {
-            let (key, _) = service.key();
+        let set_aside = self.runtime.inner.previous_parametrizer_partitions.all();
+        for (key, _) in set_aside.keys() {
             units.insert(key.unit);
         }
         units
@@ -470,8 +662,6 @@ impl TestNode {
                 unit,
             ))
             .expect("this node has the partition's service installed")
-            .value()
-            .clone()
     }
 
     /// Runs `read` on the owner of partition `unit`, which this node installed.
@@ -516,7 +706,7 @@ impl TestNode {
 
     /// Reports a record of `key`, whose branch partition `unit` holds, as an entry point that
     /// already knows the branch does.
-    async fn report(&self, unit: Unit, key: &BranchKey, accepted_at: Timestamp) {
+    pub(super) async fn report(&self, unit: Unit, key: &BranchKey, accepted_at: Timestamp) {
         let incarnation = self
             .owner(unit, |owner| owner.registry.incarnation_of(key))
             .await
@@ -529,7 +719,6 @@ impl TestNode {
                     subject: self.service(unit).subject.clone(),
                     key: BranchKey::to_remote_key(&Some(key.clone())),
                     incarnation,
-                    source: BranchActivitySource::EntrypointInput,
                     accepted_at,
                 },
             )
@@ -543,8 +732,9 @@ impl TestNode {
         let service = self.service(unit);
         let mut guard = service.owner.lock().await;
         let owner = guard.as_mut().expect("this node owns the partition");
+        let former = self.runtime.former_views(&service);
         service
-            .publish_table(owner, None, &self.runtime)
+            .publish_table(owner, None, &former, &self.runtime)
             .await
             .expect("every follower takes the owner's table");
     }
@@ -594,23 +784,14 @@ impl TestNode {
     /// Leaves this node the registry that a later owner of partition `unit` formed, as the replica
     /// of that owner holds it. The partition's service here has yet to end.
     fn keep_later_owners_registry(&self, unit: Unit) {
-        let placement = self
-            .runtime
-            .owner_state_placement_for_unit(
-                &domain("default"),
-                RuntimeStateKind::BranchLru,
-                ModelKind::Parametrizer,
-                ModelName::from(&by_tenant()),
-                unit,
-                None,
-            )
-            .assured("the applied schedule places the partition's registry");
-        self.runtime
-            .replicated_branch_lifecycle(&placement)
-            .publish(PersistedRuntimeStateEntry {
+        keep_registry(
+            &self.runtime,
+            unit,
+            PersistedRuntimeStateEntry {
                 lineage: CheckpointLineage::new(11),
                 ..branch_lifecycle_snapshot(1, &[])
-            });
+            },
+        );
     }
 
     /// How many live branches of `by_tenant` this node reports.
@@ -645,11 +826,42 @@ impl TestNode {
         pending
     }
 
-    async fn ask(
+    /// Has this node answer what a claimant asks a former partition.
+    pub(super) async fn ask(
         &self,
         request: PartitionTransitionRequest,
     ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
         self.runtime.answer_partition_transition(request).await
+    }
+}
+
+/// Leaves the node of `runtime` `registry` as the newest one it has of partition `unit`.
+pub(super) fn keep_registry(runtime: &Runtime, unit: Unit, registry: PersistedRuntimeStateEntry) {
+    let placement = runtime
+        .owner_state_placement_for_unit(
+            &domain("default"),
+            RuntimeStateKind::BranchLru,
+            ModelKind::Parametrizer,
+            ModelName::from(&by_tenant()),
+            unit,
+            None,
+        )
+        .assured("the installed schedule places the partition's registry");
+    runtime
+        .replicated_branch_lifecycle(&placement)
+        .publish(registry);
+}
+
+/// What a follower answers that has the table `news` brings.
+pub(super) fn takes_the_table_of(news: &BranchPublicationRequest) -> BranchPublicationResponse {
+    let version = match news {
+        BranchPublicationRequest::Publish(change) => change.version,
+        BranchPublicationRequest::ReplaceTable { version, .. } => *version,
+    };
+    BranchPublicationResponse {
+        result: Ok(HeldBranchTable {
+            version: Some(version),
+        }),
     }
 }
 
@@ -667,15 +879,7 @@ impl SilentFollower {
             self.heard.notify_one();
             std::future::pending::<()>().await;
         }
-        let version = match news {
-            BranchPublicationRequest::Publish(change) => change.version,
-            BranchPublicationRequest::ReplaceTable { version, .. } => version,
-        };
-        BranchPublicationResponse {
-            result: Ok(HeldBranchTable {
-                version: Some(version),
-            }),
-        }
+        takes_the_table_of(&news)
     }
 
     /// From now on this follower takes whatever its partition's owner tells it.
@@ -710,54 +914,73 @@ impl KeyToMove {
     /// Starts a node whose partition 1 holds the key's branch, then grows the parametrizer from
     /// four partitions to eight, which gives the key to partition 5.
     pub(super) async fn start() -> (TestNode, Self) {
-        let (from, to) = (direct(4), direct(8));
-        let (holder, claimant) = (Unit::partition(1), Unit::partition(5));
-        let key = moved_tenant(from, holder, to, claimant);
-        let epoch = changed_epoch(from, to);
         let node = TestNode::start().await;
-        node.apply(&scheduled(&first_epoch(from))).await;
-        node.place(&key, at(1))
-            .await
-            .assured("the partition places a key of its own");
-        node.apply(&scheduled(&epoch)).await;
-        node.activate().await;
-        (
-            node,
+        let [moving] = Self::start_on(&node, [(1, 5)], scheduled).await;
+        (node, moving)
+    }
+
+    /// Has `node` hold the branch of one key for each of `moves`, in the first partition it names,
+    /// then grows the parametrizer from four partitions to eight, which gives the key to the
+    /// second one. `schedule` is the domain `node` runs in an epoch.
+    pub(super) async fn start_on<const KEYS: usize>(
+        node: &TestNode,
+        moves: [(u32, u32); KEYS],
+        schedule: impl Fn(&ParametrizerPartitionEpoch) -> ScheduledDomain,
+    ) -> [Self; KEYS] {
+        let (from, to) = (direct(4), direct(8));
+        let epoch = changed_epoch(from, to);
+        let moving = moves.map(|(holder, claimant)| {
+            let (holder, claimant) = (Unit::partition(holder), Unit::partition(claimant));
             Self {
-                key,
+                key: moved_tenant(from, holder, to, claimant),
                 holder,
                 claimant,
-                epoch,
-            },
-        )
+                epoch: epoch.clone(),
+            }
+        });
+        node.apply(&schedule(&first_epoch(from))).await;
+        for moved in &moving {
+            node.place(&moved.key, at(1))
+                .await
+                .assured("the partition places a key of its own");
+        }
+        node.apply(&schedule(&epoch)).await;
+        node.activate().await;
+        moving
     }
 
     /// Starts a node whose partition 1 holds the branch of `acme`, then grows the parametrizer's
     /// topic from four partitions to eight. The key's new records arrive in partition 5.
     pub(super) async fn start_inherited() -> (TestNode, Self) {
+        let node = TestNode::start().await;
+        let moving = Self::start_inherited_on(&node, scheduled).await;
+        (node, moving)
+    }
+
+    /// [`Self::start_inherited`] on `node`. `schedule` is the domain it runs in an epoch.
+    pub(super) async fn start_inherited_on(
+        node: &TestNode,
+        schedule: impl Fn(&ParametrizerPartitionEpoch) -> ScheduledDomain,
+    ) -> Self {
         let before = first_epoch(inherited(4));
         let epoch = changed_epoch(inherited(4), inherited(8));
-        let node = TestNode::start().await;
-        node.apply(&scheduled(&before)).await;
+        node.apply(&schedule(&before)).await;
         node.place(&inherited_tenant("acme", 1, &before), at(1))
             .await
             .assured("the partition places a key of its own");
-        node.apply(&scheduled(&epoch)).await;
+        node.apply(&schedule(&epoch)).await;
         node.activate().await;
-        (
-            node,
-            Self {
-                key: inherited_tenant("acme", 5, &epoch),
-                holder: Unit::partition(1),
-                claimant: Unit::partition(5),
-                epoch,
-            },
-        )
+        Self {
+            key: inherited_tenant("acme", 5, &epoch),
+            holder: Unit::partition(1),
+            claimant: Unit::partition(5),
+            epoch,
+        }
     }
 
     /// The key as an older record names it, which still arrives from the former partition of a
     /// grown topic.
-    fn named_by_an_older_record(&self) -> BranchKey {
+    pub(super) fn named_by_an_older_record(&self) -> BranchKey {
         inherited_tenant("acme", 1, &self.epoch)
     }
 
@@ -772,7 +995,7 @@ impl KeyToMove {
     }
 
     /// The claimant's request to release the key.
-    fn release(&self) -> PartitionTransitionRequest {
+    pub(super) fn release(&self) -> PartitionTransitionRequest {
         PartitionTransitionRequest::Release {
             subject: self.claim_subject(),
             key: BranchKey::to_remote_key(&Some(self.key.clone())),
@@ -790,7 +1013,7 @@ impl KeyToMove {
 
     /// Asserts that the former partition keeps the branch while the claimant, which took it over,
     /// has followers that may not know it there.
-    async fn stays_while_a_follower_may_not_know_it(&self, node: &TestNode) {
+    pub(super) async fn stays_while_a_follower_may_not_know_it(&self, node: &TestNode) {
         node.run_takeover(self.claimant).await;
         assert!(
             node.holds(self.holder, &self.key).await,
@@ -800,7 +1023,7 @@ impl KeyToMove {
 
     /// Asserts that the former partition forgets the branch once every follower of the claimant
     /// knows it there.
-    async fn moves_once_every_follower_knows_it(&self, node: &TestNode) {
+    pub(super) async fn moves_once_every_follower_knows_it(&self, node: &TestNode) {
         node.take_keys_over(self.claimant).await;
         assert!(
             !node.holds(self.holder, &self.key).await,
@@ -1076,8 +1299,8 @@ async fn an_owner_that_ended_its_transition_holds_nothing_for_a_late_claimant() 
                 owner
                     .table
                     .entry(&kept)
-                    .is_some_and(|entry| !entry.draining),
-                "a late claim drains nothing the owner placed"
+                    .is_some_and(|entry| entry.is_living()),
+                "a late claim takes nothing the owner placed"
             );
         })
         .await;
@@ -1359,6 +1582,322 @@ async fn a_key_that_input_confirmed_is_not_given_to_a_claimant_that_found_it_bef
     }
 }
 
+/// A branch in the former partition of a grown topic can still emit on its own timer, carrying its
+/// origin from before the topic grew. The downstream processor's activity report still keeps the
+/// branch active, but must neither confirm the key in the former partition nor keep the transition
+/// from retiring once the branch goes idle.
+#[nervix_primitives::test]
+async fn a_report_from_an_earlier_epoch_leaves_the_key_claimable_and_lets_the_change_end() {
+    let before = first_epoch(inherited(4));
+    let timer_row_key = inherited_tenant("acme", 1, &before);
+
+    // Part 1: an earlier-epoch report refreshes activity without confirming the key, so a claimant
+    // still finds and claims the branch.
+    let (node, moving) = KeyToMove::start_inherited().await;
+    node.report(moving.holder, &timer_row_key, at(2)).await;
+
+    let last_activity = node
+        .owner(moving.holder, |owner| {
+            owner.registry.last_activity_of(&moving.key)
+        })
+        .await;
+    assert_eq!(
+        last_activity,
+        Some(at(2)),
+        "an earlier-epoch timer row still counts as activity"
+    );
+    assert_eq!(
+        node.pending(&moving.epoch),
+        1,
+        "an earlier-epoch timer row must not confirm the key in its former partition"
+    );
+    let located = node
+        .ask(PartitionTransitionRequest::Locate {
+            subject: moving.claim_subject(),
+            fingerprint: moving.key.fingerprint(),
+        })
+        .await;
+    assert!(
+        matches!(located, Ok(PartitionTransitionAnswer::Located(Some(_)))),
+        "a claimant still finds the key after an earlier-epoch report: {located:?}"
+    );
+    let released = node.ask(moving.release()).await;
+    assert!(
+        matches!(
+            released,
+            Ok(PartitionTransitionAnswer::Claim(
+                PartitionClaimOutcome::Released { .. }
+            ))
+        ),
+        "a claimant still receives the branch after an earlier-epoch report: {released:?}"
+    );
+
+    // Part 2: if no record ever arrives after the timer output, the unconfirmed branch still
+    // expires once TTL passes and lets the partition transition end.
+    let (node, moving) = KeyToMove::start_inherited().await;
+    node.report(moving.holder, &timer_row_key, at(2)).await;
+    node.owner(moving.holder, |owner| {
+        assert!(
+            owner.expire(at(3)).is_none(),
+            "the branch stays alive during the first TTL window after the transition began"
+        );
+        let expired = owner.expire(lifetimes_after(at(3), 1));
+        assert!(
+            expired.is_some(),
+            "the branch expires once TTL passes after its last timer activity"
+        );
+    })
+    .await;
+    assert_eq!(
+        node.pending(&moving.epoch),
+        0,
+        "no pending key remains once the timer-only branch expires"
+    );
+}
+
+/// After a current-epoch record has confirmed a key in its former partition, a late timer row from
+/// before the topic grew may still report activity with a later timestamp. That report must not
+/// replace the stored current-epoch origin with the earlier epoch's origin.
+#[nervix_primitives::test]
+async fn a_report_from_an_earlier_epoch_does_not_downgrade_a_current_epoch_origin() {
+    let before = first_epoch(inherited(4));
+    let timer_row_key = inherited_tenant("acme", 1, &before);
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let current = moving.named_by_an_older_record();
+
+    node.report(moving.holder, &current, at(2)).await;
+    assert_eq!(node.pending(&moving.epoch), 0);
+
+    node.report(moving.holder, &timer_row_key, at(5)).await;
+    let table_origin = node
+        .service(moving.holder)
+        .view
+        .load()
+        .branches
+        .get_key_value(&moving.key)
+        .and_then(|(key, _)| key.inherited_origin());
+    let (stored_origin, last_activity) = node
+        .owner(moving.holder, |owner| {
+            let stored = owner
+                .registry
+                .stored_key(&moving.key)
+                .and_then(BranchKey::inherited_origin);
+            let activity = owner.registry.last_activity_of(&moving.key);
+            (stored, activity)
+        })
+        .await;
+    assert_eq!(
+        stored_origin,
+        current.inherited_origin(),
+        "the registry must keep the current-epoch origin"
+    );
+    assert_eq!(
+        table_origin,
+        current.inherited_origin(),
+        "the published table must keep the current-epoch origin"
+    );
+    assert_eq!(
+        last_activity,
+        Some(at(5)),
+        "the late earlier-epoch report still counts as activity"
+    );
+}
+
+/// A customer that moved to its new partition in the current epoch stays settled there when that
+/// partition restarts, moves or fails over: the restarted partition does not publish it as held
+/// outside its place, and an older record in the former partition starts its own branch instead of
+/// taking the customer back.
+#[nervix_primitives::test]
+async fn a_restarted_new_partition_keeps_its_moved_key_when_an_older_record_arrives() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let original = node.lifetime_of(moving.holder, &moving.key).await;
+    let moved = node
+        .place(&moving.key, at(2))
+        .await
+        .assured("the new partition claims the key");
+    assert_eq!(moved, original);
+    assert!(
+        !node.holds(moving.holder, &moving.key).await,
+        "the former partition forgot the moved key"
+    );
+
+    node.stop_partition(moving.claimant).await;
+    node.start_partitions(&scheduled(&moving.epoch)).await;
+
+    assert_eq!(
+        node.pending(&moving.epoch),
+        0,
+        "a restarted partition does not count an already-moved key as pending"
+    );
+
+    let late = moving.named_by_an_older_record();
+    let older = node
+        .place(&late, at(3))
+        .await
+        .assured("an older record starts its own branch in the former partition");
+    assert_ne!(
+        older, original,
+        "the older record must not steal the moved branch's lifetime back"
+    );
+    assert!(
+        node.holds(moving.claimant, &moving.key).await,
+        "the new partition keeps its moved key"
+    );
+    assert_eq!(
+        node.lifetime_of(moving.claimant, &moving.key).await,
+        original,
+        "the new partition preserves the moved key's lifetime"
+    );
+}
+
+/// A key that its own partition's input confirmed in the current epoch stays settled there across
+/// a restart: the restarted owner neither lists it as pending nor gives it away to another
+/// partition of the same epoch.
+#[nervix_primitives::test]
+async fn a_restarted_partition_keeps_a_key_that_its_own_input_confirmed() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let original = node.lifetime_of(moving.holder, &moving.key).await;
+    let late = moving.named_by_an_older_record();
+    let confirmed = node
+        .place(&late, at(2))
+        .await
+        .assured("an older record confirms the key in its former partition");
+    assert_eq!(confirmed, original);
+    // Persist the updated current-epoch origin before stopping the partition.
+    let saved = node
+        .owner(moving.holder, |owner| owner.registry_checkpoint())
+        .await
+        .assured("the confirmed registry encodes");
+    node.runtime
+        .persist_branch_lru_snapshot(node.registry_of(moving.holder), saved)
+        .assured("the node persists the confirmed registry");
+
+    node.stop_partition(moving.holder).await;
+    node.start_partitions(&scheduled(&moving.epoch)).await;
+
+    assert_eq!(
+        node.pending(&moving.epoch),
+        0,
+        "a restarted partition does not count a confirmed key as pending"
+    );
+    let located = node
+        .ask(PartitionTransitionRequest::Locate {
+            subject: moving.claim_subject(),
+            fingerprint: moving.key.fingerprint(),
+        })
+        .await;
+    assert_eq!(
+        located,
+        Ok(PartitionTransitionAnswer::Located(None)),
+        "a confirmed key is not published for other partitions after restart"
+    );
+    let released = node.ask(moving.release()).await;
+    assert_eq!(
+        released,
+        Ok(PartitionTransitionAnswer::Claim(
+            PartitionClaimOutcome::NotHeld
+        )),
+        "a restarted partition does not give away a confirmed key"
+    );
+}
+
+/// A former partition that gave a key away and restarted before the claimant had it forgotten keeps
+/// the key draining and given to that claimant: an older record cannot confirm the same lifetime in
+/// the former partition, and a restarted claimant still finds the key in the former partition's
+/// catalog and has it forgotten.
+#[nervix_primitives::test]
+async fn a_restarted_former_partition_keeps_a_given_key_draining_until_forgotten() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let original = node.lifetime_of(moving.holder, &moving.key).await;
+
+    // Hold the claimant's follower so the claimant stores the key before telling the former
+    // partition to forget it.
+    let follower = node.follow_silently(moving.claimant).await;
+    let placed = follower.cut_short(node.place(&moving.key, at(2))).await;
+    assert!(
+        placed.is_none(),
+        "the claim waits for its follower: {placed:?}"
+    );
+    assert!(
+        node.holds(moving.claimant, &moving.key).await,
+        "the claimant stored the key it took over"
+    );
+    assert!(
+        node.holds(moving.holder, &moving.key).await,
+        "the former partition still holds the released copy"
+    );
+
+    // Both partitions restart before the forget completes.
+    node.stop_partition(moving.holder).await;
+    node.stop_partition(moving.claimant).await;
+    node.start_partitions(&scheduled(&moving.epoch)).await;
+
+    node.owner(moving.holder, |owner| {
+        assert!(
+            owner.table.is_released(&moving.key),
+            "the restarted former partition keeps the given key released"
+        );
+        assert_eq!(
+            owner.given_to(&moving.key),
+            Some(moving.claimant),
+            "the restarted former partition remembers which claimant took the key"
+        );
+    })
+    .await;
+
+    // An older record arriving at the former partition drops the draining copy once the claimant
+    // confirms it has the key, and starts a distinct lifetime rather than reusing the moved one.
+    follower.answer_again();
+    let late = moving.named_by_an_older_record();
+    let older = timeout(HANG_GUARD, node.place(&late, at(3)))
+        .await
+        .assured("the older record completes once the claimant settles")
+        .assured("the former partition places the older record");
+    assert_ne!(
+        older, original,
+        "the former partition must not reuse the lifetime it already gave to the claimant"
+    );
+    assert_eq!(
+        node.lifetime_of(moving.claimant, &moving.key).await,
+        original,
+        "the claimant keeps the original lifetime"
+    );
+}
+
+/// A claim cut off by a restart of the new partition after it stored the key still ends with the
+/// former partition forgetting its copy, even when no further record of the key arrives.
+#[nervix_primitives::test]
+async fn a_restarted_new_partition_still_has_the_former_partition_forget_the_key() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let follower = node.follow_silently(moving.claimant).await;
+    let placed = follower.cut_short(node.place(&moving.key, at(2))).await;
+    assert!(
+        placed.is_none(),
+        "the claim waits for its follower: {placed:?}"
+    );
+    assert!(
+        node.holds(moving.claimant, &moving.key).await,
+        "the claimant stored the key it took over"
+    );
+    assert!(
+        node.holds(moving.holder, &moving.key).await,
+        "the former partition still holds its copy"
+    );
+
+    node.stop_partition(moving.claimant).await;
+    node.start_partitions(&scheduled(&moving.epoch)).await;
+    follower.answer_again();
+
+    // The claimant's catalog read still finds the key given to it on the former partition and
+    // forgets it, while the claimant itself reports no key pending.
+    node.take_keys_over(moving.claimant).await;
+    assert!(
+        !node.holds(moving.holder, &moving.key).await,
+        "the former partition forgets the key it gave away"
+    );
+    assert_eq!(node.pending(&moving.epoch), 0, "no key remains pending");
+}
+
 /// An older record keeps a key in the former partition of a grown topic, and the key's new partition
 /// then begins it anew for a newer one. Both branches run at the same time, and what one of them
 /// left behind can lie beside the other's. So the branch that began later has the higher lifetime,
@@ -1409,7 +1948,7 @@ async fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
             .as_ref()
             .expect("the partition is in the transition")
             .start();
-        let (released, draining) = owner.release(&moving.key);
+        let (released, release) = owner.release(&moving.key, moving.claimant);
         let PartitionClaimOutcome::Released {
             key: ReleasedKey::Branch(_),
             start: released_in,
@@ -1421,8 +1960,8 @@ async fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
             *released_in, start,
             "a release names the start that made it"
         );
-        let draining = draining.expect("the first release publishes a drain");
-        assert_eq!(draining.changes[0].kind, BranchDecisionKind::Drain);
+        let release = release.expect("the first release is published");
+        assert_eq!(release.changes[0].kind, BranchDecisionKind::Release);
         // The last scan passes over nothing but a released key: no other left since the one before,
         // and the change is long under way.
         for lifetimes in 1..=3 {
@@ -1433,7 +1972,7 @@ async fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
         }
         assert_eq!(owner.registry.incarnation_of(&moving.key), held);
         assert_eq!(
-            owner.release(&moving.key),
+            owner.release(&moving.key, moving.claimant),
             (released, None),
             "a repeated release gives the same branch"
         );
@@ -1446,14 +1985,17 @@ async fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
             owner.forget(&moving.key).is_none(),
             "a repeated forget changes nothing"
         );
-        let table = service.view.load();
-        assert!(table.entry(&moving.key).is_some());
-        let after = table
-            .apply(&draining)
-            .expect("the drain applies to the installed table")
-            .apply(&removed)
-            .expect("the removal applies after the drain");
-        assert!(after.entry(&moving.key).is_none());
+        assert!(service.view.load().entry(&moving.key).is_some());
+        let former = FormerViews::default();
+        assert!(
+            service.publish(&release, &former),
+            "the release applies to the installed table"
+        );
+        assert!(
+            service.publish(&removed, &former),
+            "the removal applies after the release"
+        );
+        assert!(service.view.load().entry(&moving.key).is_none());
     })
     .await;
 }
@@ -1679,6 +2221,46 @@ async fn a_full_partition_keeps_a_branch_until_its_former_partition_forgot_it() 
     }
 }
 
+/// A branch that stays beyond the partition's share is one of the others again as soon as a record of
+/// it arrives: the most recent one. So the least recent of the others makes room for it.
+#[nervix_primitives::test]
+async fn a_record_brings_a_branch_back_that_only_waited_to_be_forgotten() {
+    let (node, moving) = KeyToMove::start().await;
+    let follower = node.follow_silently(moving.claimant).await;
+    let placed = follower.cut_short(node.place(&moving.key, at(2))).await;
+    assert!(
+        placed.is_none(),
+        "the partition answers before its follower knows the branch: {placed:?}"
+    );
+
+    let (recent, next) = (tenant("recent"), tenant("next"));
+    node.owner(moving.claimant, |owner| {
+        owner.limit = Some(NonZeroUsize::MIN);
+        owner.place(ordered(&recent), at(3));
+        assert_eq!(
+            owner.registry.len(),
+            2,
+            "the former partition has yet to forget the branch"
+        );
+
+        let removal = owner
+            .place(ordered(&moving.key), at(4))
+            .publication
+            .expect("the other branch makes room");
+        assert_eq!(removal.changes.len(), 1);
+        assert!(!owner.registry.contains_key(&recent));
+        assert!(owner.registry.contains_key(&moving.key));
+
+        owner.place(ordered(&next), at(5));
+        assert!(
+            owner.registry.contains_key(&moving.key),
+            "the former partition still has to forget the branch"
+        );
+        assert!(owner.registry.contains_key(&next));
+    })
+    .await;
+}
+
 /// A record can have a branch taken over and get no answer, as when a follower fails right then. It
 /// asks again after a moment, and another key can need the room meanwhile. The record still finds
 /// the branch, rather than its key begun afresh.
@@ -1793,7 +2375,6 @@ async fn a_smaller_share_removes_a_branch_once_its_former_partition_forgot_it() 
     follower.answer_again();
     node.take_keys_over(moving.claimant).await;
     node.owner(moving.claimant, |owner| {
-        assert!(owner.limit_needs_trim, "the next pass goes on");
         owner
             .trim_to_limit(None)
             .expect("the branch leaves once nothing depends on it");
@@ -2152,6 +2733,7 @@ fn scheduled_with_kept(epoch: &ParametrizerPartitionEpoch, kept: &[Unit]) -> Sch
     let events = NodeSchedule::new(
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("tenant_events"),
             schema: named("event"),
             buffer: nonzero!(2usize),

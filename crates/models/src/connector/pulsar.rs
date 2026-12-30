@@ -32,8 +32,8 @@ pub use outcomes::{
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -387,6 +387,8 @@ impl PulsarIngestMode {
 /// The frame a Pulsar connection is reading, which every connection of a client bounds the same way:
 /// its consumers' messages, its producers' receipts and its lookups' answers.
 const PULSAR_CONNECTION_RECEIVE_BUFFER: DeclaredBuffer = DeclaredBuffer {
+    name: BufferName::new("receive_frame"),
+    counting: BufferCounting::Unknown,
     holds: "the frame the broker is sending, held whole once its length is read: a message of up \
             to max_message_size and 10 KiB of room for the frame's command and metadata",
     bound: BufferBound::Bounded {
@@ -408,16 +410,21 @@ const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         PULSAR_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
+            name: BufferName::new("flow_permit_window"),
+            counting: BufferCounting::Unknown,
             holds: "messages the broker sends each partition consumer under its flow-permit \
                     window, in the driver's channels before the receiver queue; the driver asks \
-                    for more once fewer than half its permits remain, and one batch entry can \
-                    exceed the window",
+                    for more once fewer than half its permits remain, stops sending flow permits \
+                    while paused for a rate limit (leaving at most permits already granted before \
+                    the pause in flight), and one batch entry can exceed the window",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Driver("a flow-permit window of 1000 messages"),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("receive_queue"),
+            counting: BufferCounting::Unknown,
             holds: "messages each partition consumer receives ahead of the host",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Driver("a receiver queue of 1000 messages"),
@@ -483,6 +490,8 @@ const PULSAR_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         PULSAR_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
+            name: BufferName::new("receipts"),
+            counting: BufferCounting::NoData,
             holds: "receipts held under NO ACK",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
@@ -493,6 +502,8 @@ const PULSAR_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("send_queue"),
+            counting: BufferCounting::Unknown,
             holds: "messages the driver queues for its broker connection, shared by the producers \
                     on that connection",
             bound: BufferBound::Bounded {
@@ -504,6 +515,8 @@ const PULSAR_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("unconfirmed_records"),
+            counting: BufferCounting::NoData,
             holds: "records awaiting confirmation under ACK",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("ACK PARALLEL MAX"),
@@ -612,9 +625,19 @@ impl IngestorDeclaration for PulsarTopicIngestor {
             DeclaredDelivery::ACK_PARALLEL,
         ],
         quiesce: &[DeclaredQuiesce::SUSPEND],
-        // The broker sends only what the consumer's permits ask for, so a receive the host does not
-        // make holds the topic back.
-        rate_limit: crate::RateLimitDeclaration::Held,
+        // The consumer pauses flow permits while waiting and asks the broker to redeliver the
+        // returned unacknowledged messages, advancing the consumer epoch on FAILOVER and EXCLUSIVE
+        // subscriptions so accepted messages acknowledged before the request are not repeated.
+        rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
+            returns: crate::RateLimitReturn::Return {
+                guarantee: "the consumer pauses flow permits so the broker sends no more messages \
+                            while waiting, asks the broker to redeliver the returned \
+                            unacknowledged message ids in one request per topic, and on FAILOVER \
+                            or EXCLUSIVE subscriptions advances the consumer epoch and discards \
+                            stale prefetched deliveries so accepted messages acknowledged before \
+                            the request are not repeated",
+            },
+        },
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",
             name: LocatorName::External(PulsarTopicName::DECLARATION),

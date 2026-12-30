@@ -185,6 +185,130 @@ impl SwapStops<'_> {
 }
 
 impl Runtime {
+    /// Arms deferred swap handoffs before the swap stops any source or engages any stage hold:
+    /// - Lost-owner handoff on every relay unit a forced recovery takes away from a remote owner,
+    ///   so producers flushing their last rows hand off immediately instead of stalling on a dead
+    ///   peer.
+    /// - Planned-move handoff on every relay unit held closed by a matching pre-commit
+    ///   `OwnershipHandoff` gate that a stopping part on this node (or a staying node downstream
+    ///   of one) can write into, so a stopping reorderer, correlator, or error arm whose held row
+    ///   falls due hands it off immediately instead of deadlocking on the move's own gate or
+    ///   contacting a former relay owner that already moved.
+    pub(super) fn begin_swap_handoffs(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: SwapStops<'_>,
+    ) -> Vec<SwapHandoffGuard> {
+        let mut guards = self.begin_lost_owner_handoffs(domain, revision, stops);
+        guards.extend(self.begin_planned_move_handoffs(domain, revision, stops));
+        guards
+    }
+
+    fn begin_lost_owner_handoffs(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: SwapStops<'_>,
+    ) -> Vec<SwapHandoffGuard> {
+        let Some(local_node_id) = stops.local_node_id else {
+            return Vec::new();
+        };
+        if stops.forced_recovery.relays.is_empty() {
+            return Vec::new();
+        }
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return Vec::new();
+        };
+        let mut guards = Vec::new();
+        for relay in &stops.forced_recovery.relays {
+            let Some(services) = execution.relay_services.get(relay) else {
+                continue;
+            };
+            let leaving =
+                Self::leaving_relay_owners(&execution, revision, relay, Some(local_node_id));
+            let repartitioned = revision
+                .activation
+                .relays
+                .get(relay)
+                .is_some_and(|desired| services.is_repartitioned_by(&desired.parametrization));
+            let moved_remote = if repartitioned {
+                let mut moved = Vec::new();
+                for unit in services.partitioning.units() {
+                    if leaving.contains(&unit) {
+                        continue;
+                    }
+                    if let Some(current_owner) = services.owner_of(unit)
+                        && current_owner.node != *local_node_id
+                    {
+                        moved.push((unit, current_owner.node));
+                    }
+                }
+                moved
+            } else {
+                let node = NodeRef::new(ModelKind::Relay, ModelName::from(relay));
+                let desired_owners = match revision.nodes.get(&node) {
+                    Some(node) => RelayOwnerRoutes::new(node.unit_execution_nodes()),
+                    None => RelayOwnerRoutes::default(),
+                };
+                services.moved_remote_owners(&desired_owners, &leaving, local_node_id)
+            };
+            if !moved_remote.is_empty() {
+                guards.push(RelayBoundaryServices::begin_lost_owner_handoff(
+                    services,
+                    &moved_remote,
+                ));
+            }
+        }
+        guards
+    }
+
+    fn begin_planned_move_handoffs(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: SwapStops<'_>,
+    ) -> Vec<SwapHandoffGuard> {
+        let held = self.planned_move_held_relay_units(domain, &stops.change.reassignments);
+        if held.is_empty() {
+            return Vec::new();
+        }
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return Vec::new();
+        };
+        // A relay in stage 0 of the decided stop order has no stopping processor, emitter,
+        // reingestor, or downstream staying node writing into it; only sources stopped before
+        // holds can write there. Leaving stage-0 relays unarmed when no source stops on this node
+        // keeps non-stopping upstream sources paused at the planned move's gate.
+        let has_stopping_sources = stops
+            .entities
+            .iter()
+            .any(|entity| entity.kind == ModelKind::Generator)
+            || !self
+                .ingestors_stopping_before_holds(domain, revision, stops)
+                .is_empty();
+        let mut skip_stage_zero = BTreeSet::new();
+        if !has_stopping_sources && let Some(stage) = stops.change.stop_order.stages().first() {
+            skip_stage_zero.extend(stage.holds.iter());
+        }
+        let mut guards = Vec::new();
+        for (relay, (units, hold_releases)) in held {
+            if skip_stage_zero.contains(&relay) {
+                continue;
+            }
+            let Some(services) = execution.relay_services.get(&relay) else {
+                continue;
+            };
+            let units = units.into_iter().collect::<Vec<_>>();
+            guards.push(RelayBoundaryServices::begin_planned_move_handoff(
+                services,
+                &units,
+                hold_releases,
+            ));
+        }
+        guards
+    }
+
     /// Tells the owners of relays that a forced recovery takes from this node that they leave it,
     /// before the swap stops or holds anything.
     ///
@@ -254,7 +378,13 @@ impl Runtime {
             for unit in ingestor.units {
                 nervix_primitives::task::consume_budget().await;
                 self.keep_ingestor_listener(revision, &ingestor.name, unit, stops.local_node_id);
-                self.stop_ingestor_unit(domain, &ingestor.name, unit, RouteStop::Finish)
+                let route_stop = Self::ingestor_swap_route_stop(
+                    revision,
+                    &ingestor.name,
+                    unit,
+                    stops.local_node_id,
+                );
+                self.stop_ingestor_unit(domain, &ingestor.name, unit, route_stop)
                     .await
                     .change_context_lazy(|| RuntimeError::build_domain_execution(domain))?;
                 journal.step(step).record_stopped(unit);
@@ -360,36 +490,23 @@ impl Runtime {
     /// where it stays engaged until the swap ends, also when a later hold cannot be fenced or a
     /// later stop fails.
     ///
-    /// A forced recovery takes relays from an owner that is gone, and a delivery to it waits for
-    /// that owner or for the change that names the next one. The pass gives such a route up as it
-    /// holds the relay, and the delivery goes to the next owner once the swap has ended. But the
-    /// part that delivers can also be what a pass fails on before it comes to that relay, because
-    /// it takes nothing more from a relay the pass holds, or never empties. So a pass that fails
-    /// gives up all of these routes. Those deliveries then end, a source that waits for their rows
-    /// sends them again, and the next try finds none of them in its way.
+    /// A forced recovery takes relays from an owner that is gone. Before this pass begins, the
+    /// swap arms lost-owner handoff on those relays so deliveries destined for the departed owner
+    /// are handed over to the relay's services on this node immediately instead of waiting for the
+    /// departed owner or stalling the swap. Every unit whose preceding routing generation is fenced
+    /// as a stage closes its hold is appended to `fenced_routes` so a rollback reopens fresh
+    /// generations before releasing holds.
     pub(super) async fn hold_and_stop_upstream_first(
         &self,
         domain: &DomainName,
         revision: &ExecutionRevision,
         stops: SwapStops<'_>,
         holds: &mut Vec<EntityGateHold>,
+        fenced_routes: &mut Vec<(RelayName, Vec<Unit>)>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
-        let passed =
-            Box::pin(self.go_through_stages(domain, revision, stops, holds, journal)).await;
-        if passed.is_err()
-            && let Some(local_node_id) = stops.local_node_id
-        {
-            let relays = stops.relays.iter().cloned().collect::<Vec<_>>();
-            self.fence_forced_recovery_routes(
-                domain,
-                revision,
-                &relays,
-                stops.forced_recovery,
-                local_node_id,
-            );
-        }
-        passed
+        Box::pin(self.go_through_stages(domain, revision, stops, holds, fenced_routes, journal))
+            .await
     }
 
     /// The holds and stops of [`Self::hold_and_stop_upstream_first`], up to the first that fails.
@@ -399,6 +516,7 @@ impl Runtime {
         revision: &ExecutionRevision,
         stops: SwapStops<'_>,
         holds: &mut Vec<EntityGateHold>,
+        fenced_routes: &mut Vec<(RelayName, Vec<Unit>)>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
         self.hold_state_reads_of_lost_owners(domain, stops, holds);
@@ -409,7 +527,7 @@ impl Runtime {
         while let Some((stage, further_down)) = ahead.split_first() {
             nervix_primitives::task::consume_budget().await;
             ahead = further_down;
-            self.hold_swapped_relays(domain, revision, stops, &stage.holds, holds)
+            self.hold_swapped_relays(domain, revision, stops, &stage.holds, holds, fenced_routes)
                 .await?;
             self.end_leaving_relay_owners(domain, revision, stops, &stage.holds, journal)
                 .await?;
@@ -518,7 +636,7 @@ impl Runtime {
         }
         match part.kind {
             ModelKind::Reingestor => {
-                self.stop_swapped_reingestor(domain, part, revision, journal)
+                self.stop_swapped_reingestor(domain, part, revision, stops.local_node_id, journal)
                     .await?;
                 // Where the reingestor does not run here, the swap reaches its fault once it starts
                 // the replacement.
@@ -724,6 +842,7 @@ impl Runtime {
         stops: SwapStops<'_>,
         relays: &[RelayName],
         holds: &mut Vec<EntityGateHold>,
+        fenced_routes: &mut Vec<(RelayName, Vec<Unit>)>,
     ) -> error_stack::Result<(), RuntimeError> {
         if relays.is_empty() {
             return Ok(());
@@ -736,13 +855,14 @@ impl Runtime {
             RelayDispatchGateHold::ProducersAndHandOn,
         );
         if let Some(local_node_id) = stops.local_node_id {
-            self.fence_forced_recovery_routes(
+            let fenced = self.fence_forced_recovery_routes(
                 domain,
                 revision,
                 relays,
                 stops.forced_recovery,
                 local_node_id,
             );
+            fenced_routes.extend(fenced);
         }
         Self::fence_swap_hold(domain, hold, holds).await
     }

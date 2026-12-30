@@ -40,6 +40,7 @@ fn deduplicating_schedule(domain: &DomainName, key: &str) -> ScheduledDomain {
     let relay = |name: &str| {
         scheduled_model(nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             schema: event_schema.clone(),
             buffer: nonzero!(2usize),
@@ -64,6 +65,7 @@ fn deduplicating_schedule(domain: &DomainName, key: &str) -> ScheduledDomain {
             relay("unique_events"),
             scheduled_model(nervix_models::Model::Deduplicator(CreateDeduplicator {
                 labels: Default::default(),
+                memory_request: None,
                 name: named::<DeduplicatorName>("unique"),
                 from: ProcessorInputs::single(named("events")),
                 output_routes: with_inherit_all(ProcessorOutputs::single(named("unique_events")))

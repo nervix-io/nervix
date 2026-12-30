@@ -19,10 +19,11 @@
 use async_trait::async_trait;
 use error_stack::ResultExt as _;
 use nervix_connector::{
-    EmitterFinish, EmitterFinishResult, EmitterLifecycle, EmitterRecordPosition,
+    AnsweredRowWrite, EmitterFinish, EmitterFinishResult, EmitterLifecycle, EmitterRecordPosition,
     EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, PerRecordOutcomeParts,
     RejectedEmitterMember, RowRequestOutcome, RowRequestOutcomeParts, RowRequestWriteEnd,
-    measure_client_capacity_wait, physical_time::PhysicalDeadline,
+    RowWriteOutcome, RowWriteOutcomeParts, measure_client_capacity_wait,
+    physical_time::PhysicalDeadline,
 };
 use nervix_models::{ConnectorKind, ConnectorOutcome, ExternalErrorCode};
 
@@ -1562,6 +1563,28 @@ impl EmitterConnectorContext {
         };
         stalled_row_requests_after_resolving(outcome, resolved, connector)
     }
+
+    /// A row write emitter's `outcome` for an attempt of `writes` writes, as
+    /// [`Self::received_outcome`] receives a record emitter's.
+    pub(super) fn received_row_write_outcome(
+        &self,
+        connector: ConnectorKind,
+        writes: usize,
+        outcome: RowWriteOutcome,
+    ) -> RowWriteOutcome {
+        if writes == 0 {
+            return outcome;
+        }
+        let Some(resolved) = self
+            .runtime
+            .inner
+            .fault_injection
+            .take_emitter_connector_stall(&self.emitter)
+        else {
+            return outcome;
+        };
+        stalled_row_writes_after_resolving(outcome, resolved, connector)
+    }
 }
 
 /// One answer an emitter gave for one record of a write.
@@ -1611,15 +1634,19 @@ fn stalled_after_resolving<Id: Copy + Ord>(
             EmitterAnswer::Rejected(rejected) => stalled.reject(rejected),
         }
     }
-    stalled.fail(
-        Report::new(EmitterWriteError::Publish {
-            connector: connector.keyword(),
-        })
-        .attach_printable(format!(
-            "fault injector stalled the emitter after it resolved {resolved} records"
-        )),
-    );
+    stalled.fail(injected_stall(resolved, connector));
     stalled
+}
+
+/// The failure of a write whose emitter of `connector` the fault injector stalled after it resolved
+/// `resolved` records.
+fn injected_stall(resolved: usize, connector: ConnectorKind) -> Report<EmitterWriteError> {
+    Report::new(EmitterWriteError::Publish {
+        connector: connector.keyword(),
+    })
+    .attach_printable(format!(
+        "fault injector stalled the emitter after it resolved {resolved} records"
+    ))
 }
 
 /// A row request emitter's `outcome` as it arrives from an emitter of `connector` that stalled after
@@ -1648,6 +1675,23 @@ fn stalled_row_requests_after_resolving(
             RowRequestWriteEnd::Unavailable(request) => stalled.unavailable(*request),
         }
     }
+    stalled
+}
+
+/// A row write emitter's `outcome` as it arrives from an emitter of `connector` that stalled after it
+/// answered for `resolved` writes, as [`stalled_after_resolving`] cuts a record emitter's.
+fn stalled_row_writes_after_resolving(
+    outcome: RowWriteOutcome,
+    resolved: usize,
+    connector: ConnectorKind,
+) -> RowWriteOutcome {
+    let RowWriteOutcomeParts { mut answers, .. } = outcome.into_parts();
+    answers.sort_by_key(|answered| answered.id);
+    let mut stalled = RowWriteOutcome::with_capacity(resolved);
+    for AnsweredRowWrite { id, answer } in answers.into_iter().take(resolved) {
+        stalled.answer(id, answer);
+    }
+    stalled.fail(injected_stall(resolved, connector));
     stalled
 }
 
@@ -1753,8 +1797,7 @@ pub(super) async fn route_row_error(
     let acks = batch
         .relay_batch()
         .acks
-        .get(row_index)
-        .cloned()
+        .copy_row(row_index)
         .ok_or_else(|| {
             Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
                 "record rejection row {row_index} has no acknowledgment set"
@@ -1772,25 +1815,29 @@ pub(super) async fn route_row_error(
         return Ok(newly_rejected);
     }
     batch
-        .mark_rejected_after_delivery(row_index, async {
-            // The arms resolve the row however they end, so every outcome rejects it here.
-            context
-                .runtime
-                .handle_structured_message_error(MessageErrorHandling {
-                    routing: Some(&context.routing.load()),
-                    domain: &context.domain,
-                    node_kind: ModelKind::Emitter,
-                    node: &ModelName::from(&context.emitter),
-                    arms: Some(ErrorArmsSite::Node),
-                    message: RelayMessage { key, record, acks },
-                    error,
-                    partial_output,
-                    materialized_state,
-                    ingest_metadata: None,
-                    execution_now,
-                })
-                .await;
-        })
+        .mark_rejected_after_delivery(
+            row_index,
+            std::pin::pin!(async {
+                // The arms resolve the row however they end, so every outcome rejects it here.
+                context
+                    .runtime
+                    .handle_structured_message_error(MessageErrorHandling {
+                        executor: &context.executor,
+                        routing: Some(&context.routing.load()),
+                        domain: &context.domain,
+                        node_kind: ModelKind::Emitter,
+                        node: &ModelName::from(&context.emitter),
+                        arms: Some(ErrorArmsSite::Node),
+                        message: RelayMessage { key, record, acks },
+                        error,
+                        partial_output,
+                        materialized_state,
+                        ingest_metadata: None,
+                        execution_now,
+                    })
+                    .await;
+            }),
+        )
         .await
 }
 

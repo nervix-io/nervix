@@ -56,6 +56,7 @@ fn address(address: &str) -> ConsoleAddress {
 /// A record in the shape the page's recorder reads it out.
 fn record(mut connections: Vec<Value>, losses: &[u64]) -> ConsoleConnectionRecord {
     let opening = SessionOpened {
+        credential_revision: nervix_models::CredentialRevision::at_revision(1),
         limits: LIMITS,
         pacing: nervix_client_wire::SessionPacing::default(),
     }
@@ -346,7 +347,11 @@ fn outcome(disposition: CommandDisposition) -> CommandOutcome {
         drop_report: None,
         stop_report: None,
         state_change: None,
+        memory_warnings: None,
+        domain_memory: None,
         cluster_status: None,
+        sync_report: None,
+        user_inspection: None,
     }
 }
 

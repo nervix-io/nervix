@@ -225,20 +225,20 @@ Feature: Bounded execution and transient memory
     And placeholder "leader_before" equals placeholder "leader_after"
     And within "180s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":1
-      key={"tenant":"beta"} | "tenant":"beta" | "seq":2
-      key={"tenant":"c"} | "tenant":"c" | "seq":3
-      key={"tenant":"d"} | "tenant":"d" | "seq":4
-      key={"tenant":"e"} | "tenant":"e" | "seq":5
-      key={"tenant":"f"} | "tenant":"f" | "seq":6
-      key={"tenant":"g"} | "tenant":"g" | "seq":7
-      key={"tenant":"h"} | "tenant":"h" | "seq":8
-      key={"tenant":"i"} | "tenant":"i" | "seq":9
-      key={"tenant":"j"} | "tenant":"j" | "seq":10
-      key={"tenant":"beta"} | "tenant":"beta" | "seq":12
-      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":11
-      key={"tenant":"beta"} | "tenant":"beta" | "seq":14
-      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":13
+      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":1,
+      key={"tenant":"beta"} | "tenant":"beta" | "seq":2,
+      key={"tenant":"c"} | "tenant":"c" | "seq":3,
+      key={"tenant":"d"} | "tenant":"d" | "seq":4,
+      key={"tenant":"e"} | "tenant":"e" | "seq":5,
+      key={"tenant":"f"} | "tenant":"f" | "seq":6,
+      key={"tenant":"g"} | "tenant":"g" | "seq":7,
+      key={"tenant":"h"} | "tenant":"h" | "seq":8,
+      key={"tenant":"i"} | "tenant":"i" | "seq":9,
+      key={"tenant":"j"} | "tenant":"j" | "seq":10,
+      key={"tenant":"beta"} | "tenant":"beta" | "seq":12,
+      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":11,
+      key={"tenant":"beta"} | "tenant":"beta" | "seq":14,
+      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":13,
       """
     And the relay subscription does not receive a payload within "2s"
 
@@ -456,9 +456,9 @@ Feature: Bounded execution and transient memory
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE RELAY polled_events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT polled_http CONFIG {
-        'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-        'timeout_ms' = 5000,
-        'idle_timeout_ms' = 5000
+        endpoint = '{{mock_http_addr}}/http/{{test_id}}',
+        timeout_ms = 5000,
+        idle_timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled_ingestor
         FROM polled_http METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -606,8 +606,8 @@ Feature: Bounded execution and transient memory
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE RELAY waiting_events SCHEMA waiting_event UNPARAMETRIZED;
       CREATE MQTT CLIENT waiting_client CONFIG {
-        'addr' = '{{mqtt_short_keepalive_addr}}',
-        'client_id' = 'nervix-cucumber-unfolding-keepalive-{{test_id}}'
+        addr = '{{mqtt_short_keepalive_addr}}',
+        client_id = 'nervix-cucumber-unfolding-keepalive-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR waiting_ingestor
         FROM waiting_client TOPIC 'unfolding_keepalive_{{test_id}}' SESSION CLEAN QOS 0
@@ -831,9 +831,9 @@ Feature: Bounded execution and transient memory
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
       CREATE RELAY polled_events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT polled_http CONFIG {
-        'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-        'timeout_ms' = 5000,
-        'idle_timeout_ms' = 5000
+        endpoint = '{{mock_http_addr}}/http/{{test_id}}',
+        timeout_ms = 5000,
+        idle_timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled_source
         FROM polled_http METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -892,7 +892,7 @@ Feature: Bounded execution and transient memory
       CREATE WIRE JSON CODEC delivery_codec FROM WIRE SCHEMA retained_wire TO SCHEMA retained_event;
       CREATE RELAY retained_events SCHEMA retained_event UNPARAMETRIZED;
       CREATE NATS CLIENT retained_client CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+        addr = '{{nats_addr}}', max_message_size = 1048576
       };
       CREATE NATS SUBJECT INGESTOR retained_source
         FROM retained_client SUBJECT 'retained_rows_{{test_id}}'

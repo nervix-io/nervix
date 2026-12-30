@@ -24,11 +24,12 @@ use nervix_recovery::NoReceiver as _;
 
 use super::moves::VisitedKeys;
 use crate::runtime::{
-    BranchKey, BranchTemplate, MaterializedRelayStateOriginator, Runtime, RuntimeStateKind,
+    BranchKey, BranchTemplate, MaterializedRelayStateOriginator, ProcessorParts, Runtime,
+    RuntimeStateKind,
     branch_listing::{ListConfirmation, ListedLifetime, UnitBranchLists},
     materialized_partition_moves::MaterializedPartitionMoves,
     materialized_state::{PublishedMaterializedRow, RecordMove},
-    processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves},
+    processor_partition_moves::{ProcessorBranchSlot, ProcessorPartitionMoves},
 };
 
 /// The task that keeps a unit's state, as a lookup reads it between two of the task's events.
@@ -199,7 +200,7 @@ pub(in crate::runtime) struct UnitBranches<'a> {
     pub(in crate::runtime) runtime: &'a Runtime,
     pub(in crate::runtime) domain: &'a DomainName,
     pub(in crate::runtime) template: &'a BranchTemplate,
-    pub(in crate::runtime) instances: &'a ProcessorBranches,
+    pub(in crate::runtime) parts: &'a ProcessorParts,
     /// Whether the unit has yet to restore its branches, so a branch it lacks may still appear.
     pub(in crate::runtime) restoring: bool,
     /// The key whose first branch the unit is building.
@@ -327,7 +328,7 @@ impl StateKeeper for UnitBranches<'_> {
         {
             return KeyHold::Moving;
         }
-        let Some(slot) = self.instances.get(key) else {
+        let Some(slot) = self.parts.get(key) else {
             if !self.left_state_behind(key) {
                 return KeyHold::NotHeld;
             }
@@ -342,12 +343,12 @@ impl StateKeeper for UnitBranches<'_> {
                 Some(claimed) => StateOrigin::Claimed(claimed),
                 None => self.unclaimed_origin(key),
             },
-            ProcessorBranchSlot::Changing => return KeyHold::Moving,
+            ProcessorBranchSlot::Changing { .. } => return KeyHold::Moving,
             ProcessorBranchSlot::Released(_) => return KeyHold::GivenAway,
         };
         // Unparametrized work has one branch, which no partition ends, and so no lifetime.
         let incarnation = if key.is_some() {
-            self.instances.incarnation_of(key)
+            self.parts.incarnation_of(key)
         } else {
             None
         };
@@ -412,15 +413,19 @@ impl StateKeeper for UnitRecords<'_> {
         let Some(record) = self.state.read().published_record(key) else {
             return KeyHold::NotHeld;
         };
-        if let Some(RecordMove::Claimed {
-            origin: claimed,
-            forgotten,
-        }) = self.state.record_move(key)
-        {
-            origin = StateOrigin::Claimed(claimed);
-            if forgotten {
-                copy = HolderCopy::Unread;
+        match self.state.record_move(key) {
+            Some(RecordMove::Claimed {
+                origin: claimed,
+                forgotten,
+            }) => {
+                origin = StateOrigin::Claimed(claimed);
+                if forgotten {
+                    copy = HolderCopy::Unread;
+                }
             }
+            // A change that removes the record here would bring an older one back to its readers.
+            Some(RecordMove::Newest { .. }) => return KeyHold::Moving,
+            Some(RecordMove::Released) | None => {}
         }
         KeyHold::Held {
             state: record,

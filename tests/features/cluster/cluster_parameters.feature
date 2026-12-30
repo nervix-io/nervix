@@ -139,6 +139,60 @@ Feature: Committed cluster parameters
       | 1            |
       | 3            |
 
+  @websocket_cluster_limits
+  Scenario Outline: WebSocket receive limits are shared and a live change must fit every node on a cluster of <cluster_size>
+    Given node-1 starts with endpoint-websocket-max-frame-bytes = 1MiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 2MiB
+    And node-1 starts with execution-data-memory-bytes = 5MiB
+    And node-1 starts with execution-relay-encoded-bytes = 1MiB
+    And node-1 starts with execution-relay-decoded-bytes = 1MiB
+    And node-1 starts with execution-relay-scratch-bytes = 512KiB
+    And node-1 starts with endpoint-http-max-request-body-bytes = 1MiB
+    And a <cluster_size> node nervix cluster is started
+    Then node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> endpoint-websocket-max-frame-bytes running=1048576B"
+    And node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> endpoint-websocket-max-message-bytes running=2097152B"
+    When these Plexus statements fail with "endpoint WebSocket limits require 7MiB of Data on node 'node-1', which has 5MiB"
+      """
+      ALTER CLUSTER SET ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES = 3MiB;
+      """
+    Then node "node-<cluster_size>" eventually reports status containing "endpoint-websocket-max-message-bytes committed=2097152B"
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET ENDPOINT_WEBSOCKET_MAX_FRAME_BYTES = 512KiB, ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES = 1MiB;
+      """
+    Then node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> endpoint-websocket-max-message-bytes running=1048576B"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @websocket_cluster_limits
+  Scenario: A returning node cannot override the cluster's WebSocket frame limit
+    Given a 3 node nervix cluster is started
+    And node "node-3" is stopped
+    And node-3 starts with endpoint-websocket-max-frame-bytes = 8MiB
+    When node "node-3" attempts to start
+    Then node "node-3" refused to start because "endpoint-websocket-max-frame-bytes is a first-bootstrap seed; use ALTER CLUSTER SET"
+    And node "node-1" eventually reports status containing "endpoint-websocket-max-frame-bytes committed=16777216B"
+
+  @websocket_cluster_limits
+  Scenario Outline: A returning server cannot start with too little Data for the cluster's WebSocket limits on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And node "node-<cluster_size>" is stopped
+    And node-<cluster_size> starts with execution-data-memory-bytes = 5MiB
+    And node-<cluster_size> starts with execution-relay-encoded-bytes = 1MiB
+    And node-<cluster_size> starts with execution-relay-decoded-bytes = 1MiB
+    And node-<cluster_size> starts with execution-relay-scratch-bytes = 512KiB
+    And node-<cluster_size> starts with endpoint-http-max-request-body-bytes = 1MiB
+    When node "node-<cluster_size>" attempts to start
+    Then node "node-<cluster_size>" refused to start because "endpoint WebSocket limits require 144MiB of Data on node 'node-<cluster_size>', which has 5MiB"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: A committed parameter survives a node restart on a cluster of <cluster_size>
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
@@ -437,6 +491,8 @@ Feature: Committed cluster parameters
       CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES
       CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS
       EMITTER_BATCH_MAX_MESSAGES
+      ENDPOINT_WEBSOCKET_MAX_FRAME_BYTES
+      ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES
       ENTITY_GATE_DEADLINE
       ENTITY_LABELS_MAX_BYTES
       ENTITY_LABELS_MAX_COUNT
@@ -541,7 +597,7 @@ Feature: Committed cluster parameters
       CREATE SCHEMA event_schema (id STRING);
       CREATE RELAY outgoing SCHEMA event_schema UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
+        endpoint = 'http://127.0.0.1:9', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER two_headers FROM outgoing
         TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1', 'x-second' = '2' }
@@ -617,7 +673,7 @@ Feature: Committed cluster parameters
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event_schema;
       CREATE RELAY incoming SCHEMA event_schema UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
+        endpoint = 'http://127.0.0.1:9', timeout_ms = 60000
       };
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
@@ -686,7 +742,7 @@ Feature: Committed cluster parameters
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event_schema;
       CREATE RELAY incoming SCHEMA event_schema UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT api CONFIG {
-        'endpoint' = 'ws://127.0.0.1:9', 'connect_timeout_ms' = 60000
+        endpoint = 'ws://127.0.0.1:9', connect_timeout_ms = 60000
       };
       CREATE WEBSOCKETS CONNECTION INGESTOR two_headers FROM api
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
@@ -736,7 +792,7 @@ Feature: Committed cluster parameters
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event_schema;
       CREATE RELAY incoming SCHEMA event_schema UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
+        endpoint = 'http://127.0.0.1:9', timeout_ms = 60000
       };
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }

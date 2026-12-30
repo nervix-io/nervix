@@ -24,6 +24,10 @@ use super::{
 
 /// A row an operation failed on, and whose arms the error is offered to.
 pub(super) struct MessageErrorHandling<'a> {
+    /// The executor of the unit whose operation failed. What the arms' programs and the records
+    /// they send take counts for that unit, and is admitted as the node's own work is, also while a
+    /// quiesce holds the unit.
+    pub(super) executor: &'a Executor,
     pub(super) routing: Option<&'a DomainRoutingSnapshot>,
     pub(super) domain: &'a DomainName,
     pub(super) node_kind: ModelKind,
@@ -89,6 +93,7 @@ pub(super) enum MessageErrorOutcome {
 
 /// One failure with every fact an arm reads of it.
 struct FailedMessage<'a> {
+    executor: &'a Executor,
     domain: &'a DomainName,
     input: MessageErrorProgramInput<'a>,
     error: StructuredMessageError,
@@ -97,11 +102,27 @@ struct FailedMessage<'a> {
     ending: UnfinishedErrorEnding,
 }
 
-impl FailedMessage<'_> {
-    fn scope(&self) -> MessageErrorProgramScope<'_> {
-        MessageErrorProgramScope::new(self.input, &self.error, self.remains)
-    }
+/// What the programs and the sends of the arms offered one failure work with. It is gathered for
+/// the first of them, so an arm that only logs, drops or rethrows gathers nothing.
+struct ArmWork<'a> {
+    scope: MessageErrorProgramScope<'a>,
+    /// Counts for the unit whose operation failed, outside whatever quiesce holds that unit.
+    executor: Executor,
+    now: Timestamp,
+    ack_timing: &'a SharedRemoteAckTiming,
+}
 
+impl ArmWork<'_> {
+    fn program_run(&self) -> ProgramRun<'_> {
+        ProgramRun {
+            executor: &self.executor,
+            now: self.now,
+            ack_timing: self.ack_timing,
+        }
+    }
+}
+
+impl FailedMessage<'_> {
     /// Ends the part of the work `acks` hold that no arm finished with `reason`: refused with it,
     /// or consumed where the work is never presented again.
     fn end_unfinished(&self, acks: &AckSet, reason: String) {
@@ -203,6 +224,7 @@ impl Runtime {
         node_drop: D,
     ) -> MessageErrorOutcome {
         let MessageErrorHandling {
+            executor,
             routing,
             domain,
             node_kind,
@@ -217,6 +239,7 @@ impl Runtime {
         } = handling;
         self.handle_raised_message_error(
             MessageErrorSourceContext {
+                executor,
                 routing,
                 domain,
                 node_kind,
@@ -318,6 +341,7 @@ impl Runtime {
             ending,
         } = failure;
         let MessageErrorSourceContext {
+            executor,
             routing,
             domain,
             node_kind,
@@ -339,6 +363,7 @@ impl Runtime {
             }
         }
         let failed = FailedMessage {
+            executor,
             domain,
             input,
             error,
@@ -355,17 +380,15 @@ impl Runtime {
         arms: &[BoundErrorArm],
         node_drop: D,
     ) -> MessageErrorOutcome {
-        // The scopes are gathered for the first program that reads them, so an arm that only logs,
-        // drops or rethrows reads none.
-        let mut scope = None;
+        let mut work = None;
         for arm in arms {
             nervix_primitives::task::consume_budget().await;
             if !arm.class.covers(failed.error.class) {
                 continue;
             }
             if let Some(condition) = &arm.condition {
-                let scope = scope.get_or_insert_with(|| failed.scope());
-                let holds = scope.holds(self.error_program_run(&failed), condition);
+                let work = work.get_or_insert_with(|| self.arm_work(&failed));
+                let holds = work.scope.holds(work.program_run(), condition);
                 let held = match node_drop.token() {
                     None => holds.await,
                     Some(dropped) => {
@@ -396,7 +419,7 @@ impl Runtime {
                     }
                 }
             }
-            return self.run_arm(&failed, arm, &mut scope, node_drop).await;
+            return self.run_arm(&failed, arm, &mut work, node_drop).await;
         }
         self.report_message_error(failed.domain, &failed.error);
         failed.refuse(failed.input.acks)
@@ -405,10 +428,10 @@ impl Runtime {
     /// Runs the actions of the arm that handles the row's error, in order, and resolves the row as
     /// the arm ends.
     async fn run_arm<'row, D: ArmDrop>(
-        &self,
+        &'row self,
         failed: &'row FailedMessage<'_>,
         arm: &BoundErrorArm,
-        scope: &mut Option<MessageErrorProgramScope<'row>>,
+        work: &mut Option<ArmWork<'row>>,
         node_drop: D,
     ) -> MessageErrorOutcome {
         // Each record the arm sends resolves a share of the row once its relay accepted it, and an
@@ -434,8 +457,8 @@ impl Runtime {
                     let share = shares
                         .pop_front()
                         .verified("the row was split into one share per record the arm sends");
-                    let scope = scope.get_or_insert_with(|| failed.scope());
-                    let sending = self.send_error_record(failed, scope, route, share.clone());
+                    let work = work.get_or_insert_with(|| self.arm_work(failed));
+                    let sending = self.send_error_record(failed, work, route, share.clone());
                     let sent = match node_drop.token() {
                         None => sending.await,
                         Some(dropped) => {
@@ -480,13 +503,14 @@ impl Runtime {
     async fn send_error_record(
         &self,
         failed: &FailedMessage<'_>,
-        scope: &MessageErrorProgramScope<'_>,
+        work: &ArmWork<'_>,
         route: &Arc<BoundMessageErrorRoute>,
         share: AckSet,
     ) -> error_stack::Result<(), MessageErrorHandlingError> {
         let relay = &route.key.error_relay;
-        let record = scope
-            .record(self.error_program_run(failed), &route.program)
+        let record = work
+            .scope
+            .record(work.program_run(), &route.program)
             .await
             .change_context_lazy(|| {
                 MessageErrorHandlingError::record_construction(&failed.error)
@@ -497,8 +521,16 @@ impl Runtime {
             relay,
             failed.error.reference,
         )?;
-        let batch = RelayRecordBatch::single(route.schema.clone(), key, record, AckSet::empty())
-            .map_err(|error| {
+        let mut acks = AckSet::empty();
+        if key.is_some() {
+            // A record that stays in its row's branch is counted there on its own, because the row
+            // is answered as soon as the relay accepted the record.
+            for hold in share.work().iter() {
+                acks.hold(hold.clone());
+            }
+        }
+        let batch =
+            RelayRecordBatch::single(route.schema.clone(), key, record, acks).map_err(|error| {
                 Report::new(MessageErrorHandlingError::BatchConstruction {
                     domain: failed.domain.clone(),
                     node: failed.error.node.clone(),
@@ -513,10 +545,13 @@ impl Runtime {
         };
         match &route.delivery {
             Some(worker) => {
-                self.buffer_message_error_delivery(route, worker, delivery)
+                self.buffer_message_error_delivery(&work.executor, route, worker, delivery)
                     .await
             }
-            None => self.publish_message_error_delivery(route, delivery).await,
+            None => {
+                self.publish_message_error_delivery(&work.executor, route, delivery)
+                    .await
+            }
         }
     }
 
@@ -590,9 +625,10 @@ impl Runtime {
         MessageErrorOutcome::ArmFailed
     }
 
-    fn error_program_run(&self, failed: &FailedMessage<'_>) -> ProgramRun<'_> {
-        ProgramRun {
-            executor: self.executor(),
+    fn arm_work<'a>(&'a self, failed: &'a FailedMessage<'_>) -> ArmWork<'a> {
+        ArmWork {
+            scope: MessageErrorProgramScope::new(failed.input, &failed.error, failed.remains),
+            executor: failed.executor.outside_quiesce(),
             now: failed.execution_now,
             ack_timing: self.remote_ack_timing(),
         }

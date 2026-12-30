@@ -46,6 +46,7 @@ pub(in crate::application) fn command_outcome(
         inspection,
         entity_labels,
         node_inspection,
+        domain_memory,
         state,
         resource,
         backup,
@@ -53,7 +54,10 @@ pub(in crate::application) fn command_outcome(
         drop_report,
         stop_report,
         state_change,
+        memory_warnings,
         cluster_status,
+        sync_report,
+        user_inspection,
     } = result;
     let origin = match origin {
         CommandOrigin::Executed => OutcomeOrigin::Executed,
@@ -71,6 +75,7 @@ pub(in crate::application) fn command_outcome(
         inspection,
         entity_labels,
         node_inspection,
+        domain_memory,
         state: state.map(|rendered| Box::new(rendered.inspection)),
         resource,
         backup,
@@ -78,7 +83,10 @@ pub(in crate::application) fn command_outcome(
         drop_report,
         stop_report,
         state_change,
+        memory_warnings,
         cluster_status,
+        sync_report,
+        user_inspection: user_inspection.map(|rendered| Box::new(rendered.inspection)),
     }
 }
 
@@ -87,7 +95,16 @@ fn command_disposition(disposition: CommandDisposition) -> WireCommandDispositio
         CommandDisposition::Completed { already_existed } => {
             WireCommandDisposition::Completed { already_existed }
         }
+        CommandDisposition::Unchanged => WireCommandDisposition::Unchanged,
         CommandDisposition::Failed => WireCommandDisposition::Failed,
+        CommandDisposition::UserNotFound(name) => WireCommandDisposition::UserNotFound(name),
+        CommandDisposition::PasswordProfileRefused(refusal) => {
+            WireCommandDisposition::PasswordProfileRefused(refusal)
+        }
+        CommandDisposition::UserAccessSelfTarget(name) => {
+            WireCommandDisposition::UserAccessSelfTarget(name)
+        }
+        CommandDisposition::LastEnabledUser => WireCommandDisposition::LastEnabledUser,
         CommandDisposition::NotLeader(redirect) => {
             WireCommandDisposition::NotLeader(leader_redirect(redirect))
         }
@@ -120,10 +137,17 @@ fn statement_outcome(result: CommandResult) -> StatementOutcome {
         CommandDisposition::Completed { already_existed } => {
             StatementDisposition::Completed { already_existed }
         }
+        CommandDisposition::Unchanged => StatementDisposition::Completed {
+            already_existed: false,
+        },
         CommandDisposition::NotLeader(redirect) => {
             StatementDisposition::NotLeader(leader_redirect(redirect))
         }
         CommandDisposition::Failed
+        | CommandDisposition::UserNotFound(_)
+        | CommandDisposition::PasswordProfileRefused(_)
+        | CommandDisposition::UserAccessSelfTarget(_)
+        | CommandDisposition::LastEnabledUser
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }
         | CommandDisposition::OutcomeUnknown(_)

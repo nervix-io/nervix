@@ -3,9 +3,11 @@
 *Plexus, the Nervix graph definition language.*
 
 A backup writes a whole cluster, or one domain, into one archive file on the
-machine of the client that ran it. The archive holds each domain's committed models as Plexus, each
-domain's lifecycle and clock, its resource catalog with the original bytes of every resource
-version, and, for a cluster backup, every user. The archive is a public format: a tar stream whose
+machine of the client that ran it. The archive holds each domain's committed models as canonical
+Plexus, each domain's lifecycle and clock, its resource catalog with the original bytes of every
+resource version, and, for a cluster backup, every user. Because client Nervix settings are now
+written without quotes, create a fresh backup archive rather than restoring an archive produced
+before that syntax change. The archive is a public format: a tar stream whose
 sections standard tools can list and extract, and whose records every reader validates before
 using them.
 
@@ -68,8 +70,8 @@ BACKUP CLUSTER TO './cluster-config.nvxb' WITHOUT STATE;
   that same budget, however long its state takes to stage; a stopped domain's remote owners stage
   within the budget too. A `WITHOUT PAUSE` capture has `DOMAIN_DRAIN_TIMEOUT` for all its attempts
   together. The leader's own share of those two captures is not cut off at the budget, but the
-  backup fails when it ends later. The command's total wait includes all cuts, admission and archive
-  assembly.
+  backup fails when it ends later. The command's total wait includes all cuts, admission, archive
+  assembly and any wait for [staging room](#staging-room).
 - The path names a file on the client's machine. A leading `~/` refers to the client user's home
   directory. In the web console it names the file the browser saves the archive as.
 
@@ -117,10 +119,16 @@ placements; with replicas, failover promotes one as soon as the failed cut has r
 
 The cut captures every kind of runtime state the archive holds: WASM guest saves, Kafka ingestor
 offsets, branch lifecycle, fresh materialized relay generations, deduplicator keyspaces, the rows
-every window retains and each inferencer branch's published tensors. Each owner stages its share one checkpoint at a time, so state larger than the
-node's bulk memory budget is archived within it. [The Quiesced
+every window retains and each inferencer branch's published tensors. Each owner stages its share
+one checkpoint at a time in bounded pieces. [The Quiesced
 Cut](./backup-and-restore-architecture.md#the-quiesced-cut) and [Capture On The
 Owners](./backup-and-restore-architecture.md#capture-on-the-owners) describe each step.
+
+The archive leaves out the records a correlator holds. A backup that pauses the domain waits until
+each of them has paired or timed out, so none is left to capture, and a `WITHOUT PAUSE` capture skips
+the copies their branches saved. A captured record would come back beside the one its source sends
+again after a restore. [Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22) adds these
+records to the archive.
 
 The rows a reorderer holds back are not in the archive yet, although its node and replicas save
 them. A quiesced cut waits until the reorderer has released them, as it waits for every message in
@@ -278,8 +286,9 @@ download is reported as a failure with its reference.
 
 ## Downloading The Archive
 
-The leader assembles the archive in its staging area and retains it under the backup's execution
-reference. The client then downloads it through the session service's `DownloadBackup` streaming
+The leader assembles the archive in its [staging area](#staging-room) and retains it under the
+backup's execution reference. The client then downloads it through the session service's
+`DownloadBackup` streaming
 call, which the web console reaches through a console WebSocket of its own;
 [Sessions](sessions.md#backup-downloads) describes the call.
 
@@ -324,7 +333,7 @@ engagement and release times and quiesce counters, and each resource version wit
 `root_checksum` and `manifest_checksum` that `DESCRIBE RESOURCE` prints for the same version.
 It inventories WASM guest saves by processor and branch fingerprint, Kafka offsets by ingestor with
 their partition count, branch lifecycle records by processor and branch count, and materialized
-relays by schema fingerprint, revision, fence, branch generation, row count and bounded Arrow
+relays by schema fingerprint, revision, branch generation, row count and bounded Arrow
 groups. `FORMAT JSON` also lists every Kafka position by topic and partition. Deduplicator keyspaces
 are listed by branch fingerprint with their key count, groups, branch incarnation, revision and
 schema fingerprint.
@@ -384,7 +393,16 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
   existing user and its password. `REPLACE` gives the existing user the archived credential.
   Every other archived user is created with its archived credential, so its original password
   authenticates.
+  Replacing a password ends the affected account's earlier sessions on each server as it applies
+  the import, even when the password is the same. The destination account keeps its work. If the
+  restoring account is replaced, sign in again and recover the restore with its original execution
+  reference. `FAIL`, `SKIP` and `DRY RUN` keep sessions for the unchanged accounts.
 - `DRY RUN` receives and verifies the archive and plans the whole restore, and changes nothing.
+- A restore and its dry run [plan the memory](memory-planning.md) of every domain they create and warn
+  about a domain whose servers lack the room for it. The warning refuses nothing. The domains are
+  planned one after the other: the first one finds the room the servers have when the restore starts,
+  and each later one finds what the domains before it are planned to leave. So two domains that would
+  each fit alone warn when they do not fit together.
 - `RESUME` makes each restored domain running after its complete state set is published on every
   assigned owner and replica. Its start generation and latest start point stay exactly as archived.
   Omit it to leave the restored domain stopped. It precedes `ON EXISTING USER` and `DRY RUN`.
@@ -398,7 +416,7 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
 - A state section whose entity is absent or whose schema fingerprint differs from the published
   schedule is skipped. The restore succeeds and reports a warning naming the skipped state in its
   command diagnostics and CLI output; that entity starts without the skipped checkpoint. A dry run
-  reports no such warnings, because they are derived from the schedule an applied restore
+  reports no warnings of skipped state, because they are derived from the schedule an applied restore
   publishes.
 - Every other archived branch key must be a key of the parametrization its restored entity declares:
   each branch lifecycle entry, the branch each WASM, deduplicator, window and inferencer descriptor names, and
@@ -436,8 +454,15 @@ source cluster never opens on it. Restoring into a fresh cluster is a clone with
 UUID and key. Recovering a licensed installation requires an administrative transfer to the rebuilt
 cluster.
 
-- **Users.** Each archived user, with its exact labels and complete credential. `ON EXISTING USER SKIP`
-  keeps both on the destination. `ON EXISTING USER REPLACE` imports both from the archive.
+- **Users.** Each archived user, with its access status (`enabled` or `disabled`), exact labels, and
+  complete credential. `ON EXISTING USER SKIP` keeps existing accounts untouched on the destination
+  and creates only absent archived users with their archived status. `ON EXISTING USER REPLACE`
+  imports the archived access status, labels, and credential without restoring any session, ending
+  active sessions for replaced accounts. Before mutating any user, restore planning (dry run and
+  apply) and consensus apply validate the complete candidate set: `REPLACE` rejects any archive that
+  would disable the initiating account (even if another account stays enabled) or leave zero enabled
+  accounts. An enabled credential-only self-replacement remains allowed and ends the initiating
+  session under the password-change session rule. A domain archive has no effect on accounts.
 - **Domains.** Each restored domain is initially created stopped, with its archived pace, labels,
   start generation and latest start point. Named placement rules are restored with the Models.
   Complete publication releases its installation
@@ -455,24 +480,23 @@ cluster.
   `SHOW CREATE` prints each restored model as it printed it in the source. `WITHOUT STATE` retains
   these labels; the target cluster's committed acceptance limits still apply to restore.
 
-A restore stages the archive's compatible branch lifecycle, WASM guest saves, Kafka
-positions, materialized relay checkpoints, deduplicator keyspaces, windows and inferencer tensors on
-every newly assigned owner and replica after its models are scheduled. Each node validates the complete staged
-set and durably selects it at once, so its readers see either the complete previous set or the
-complete restored one; nodes without assigned checkpoints publish an empty set. A replicated
-installation gate refuses `START` until every target node has published its complete
-set; it survives failure, lease release and node restart. [State
+A restore stages the archive's compatible branch lifecycle, WASM guest saves, Kafka positions,
+materialized relay checkpoints, deduplicator keyspaces, windows and inferencer tensors on every
+newly assigned owner and replica after its models are scheduled. Each node validates the complete
+staged set and durably selects it at once, so its readers see either the complete previous set or
+the complete restored one; nodes without assigned checkpoints publish an empty set. A replicated
+installation gate refuses `START` until every target node has published its complete set; it
+survives failure, lease release and node restart. [State
 Installation](./backup-and-restore-architecture.md#state-installation) describes the staging,
 publication and gate. An ingestor uses its restored next offset when it starts, clamped to the
 partitions its current ingestor assignment contains and clamped to their live low and high
 watermarks. Materialized state binds to the exact restored schema fingerprint and archived start
 generation before a branch or generator starts. Its rows, typed keys, watermarks, revision and
-branch generation are preserved. A new assignment establishes its own ownership fence.
-Materialized row watermarks are preserved event times, including explicit `TIMESTAMP AT` values.
-They do not decide how long a row lives: a row lives exactly as long as the parametrizer partition
-holds its branch, and the partition restores each branch's incarnation and last activity from its
-own archived registry. A preserved past or future event timestamp therefore cannot expire a
-restored branch early or extend its idle lifetime.
+branch generation are preserved. Materialized row watermarks are preserved event times, including
+explicit `TIMESTAMP AT` values. They do not decide how long a row lives: a row lives exactly as long
+as the parametrizer partition holds its branch, and the partition restores each branch's incarnation
+and last activity from its own archived registry. A preserved past or future event timestamp
+therefore cannot expire a restored branch early or extend its idle lifetime.
 
 A deduplicator branch restores every archived key under the restored schema fingerprint, with the
 time the key was first seen in the source cluster. Each key is normalized as the restored
@@ -551,8 +575,9 @@ storage no reader sees, then publishes the complete set on each node at once: a 
 the complete previous set or the complete restored one, never a mix. Restored state of any size
 installs within each node's fixed working memory. Guest saves stream from the staged archive, and
 materialized relays, deduplicator keyspaces, windows, branch lifecycle and Kafka offsets convert one
-bounded group or entry at a time into quota-owned files, so a single relay, keyspace or window may
-exceed the 32 MiB bulk budget. A conversion can briefly occupy twice its checkpoint's disk space.
+bounded group or entry at a time into a staged file on the leader, so a single relay, keyspace or
+window may exceed Data. Every node writes what it receives straight into its state
+store.
 [State Installation](./backup-and-restore-architecture.md#state-installation), [Converting Archived
 State](./backup-and-restore-architecture.md#converting-archived-state) and [Generation
 Storage](./backup-and-restore-architecture.md#generation-storage) describe each step.
@@ -567,12 +592,10 @@ A full memory class or held CPU permits never fail a restore: they hold the conv
 it has room and a permit. Each deduplicator, window or materialized relay conversion takes its memory as shares of
 the classes it uses, which it waits for while it holds nothing of them, so it never waits behind its
 own charges. A conversion that needs more than its share gives everything back and converts again
-from its first group within a share at least twice as large. A staging quota that cannot hold
-another piece judged nothing of the archive either, so the deduplicator or window conversion is
-tried again every 50 ms for up to 30 seconds after the quota first refused it; a refusal that
-outlasts that wait ends the conversion and is reported as the staging quota having had no room for
-it, since what the restore itself stages can be what fills the quota. A request larger than a whole
-memory class, and archived content that does not fit the restored shapes, end it at once.
+from its first group within a share at least twice as large. A full [staging area](#staging-room)
+never fails a conversion either: one that finds no room for its whole checkpoint writes it in
+pieces, at the cost of converting it again for each. A request larger than a whole memory class, and
+archived content that does not fit the restored shapes, end a restore at once.
 
 ### Restore Checkpoint Storage Quota And Metrics
 
@@ -581,13 +604,14 @@ memory class, and archived content that does not fit the restored shapes, end it
 node derives it at startup as the smaller of `128GiB` and the size of the volume that holds its
 database, and a given limit larger than that volume refuses the start, as
 [The Startup Preflight](./node-settings.md#the-startup-preflight) describes. This is separate from
-the quota for archive and transfer files. Admission counts the
+the [staging area](#staging-room) that holds archives and transfer files. Admission counts the
 current key and value bytes of every unpublished restored namespace across all domains, including
 partial chunks, headers, indices and receipts, reading each unpublished entry one chunk at a time
-without assembling a payload. The complete incoming checkpoint footprint must fit before the first
-chunk is written; the installation barrier prevents concurrent jobs from oversubscribing the
-allowance. Staging a checkpoint again first removes the earlier attempt at the same placement in
-that generation, complete or not, and reuses its allowance. A node keeps its measurement for as long
+without assembling a payload. The complete footprint of a checkpoint must fit before its first chunk
+is sent to the node, and it counts from then on, so restores of several domains cannot exceed the
+allowance together. Staging a checkpoint again first removes the earlier attempt at the same
+placement in that generation, complete or not, and reuses its allowance. A node keeps its
+measurement for as long
 as it stays exact, so admission and a sweep that deletes nothing read no staged entry; [Restore
 Staging Maintenance](./backup-and-restore-architecture.md#restore-staging-maintenance) describes
 when it measures again.
@@ -595,20 +619,16 @@ Published checkpoint data is outside this quota; leftover receipts remain stagin
 Lowering the allowance on restart preserves retained installations that already exceed it and
 refuses additional staging until usage fits or those attempts end.
 A quota refusal reports the limit, used bytes and requested bytes and leaves the target stopped
-with its installation gate closed. After terminal failure, maintenance reclaims the attempt. An
-uncertain applying restore is recovered by sending it again under its execution reference, as the
-Rust client's `restore_with_reference` does; `nervix-cli restore` starts every restore under a
-fresh reference. A terminal failed restore requires a fresh target domain for another restore.
+with its installation gate closed. After terminal failure, maintenance reclaims the attempt. To
+recover a restore whose outcome is uncertain, send it again under its execution reference with
+the Rust client's `restore_with_reference` or `nervix-cli restore --execution-reference`.
+A terminal failed restore requires a fresh target domain for another restore.
 
 Maintenance runs no sweep on a timer. A node sweeps once at startup, when a domain's committed
 restore installation changes or a restore that installs state stops applying, and when it stages or
 publishes restored state itself. It reclaims a chunk set on its own when the last hold on it is
 released, so a node where nothing changes scans nothing; [Restore Staging
-Maintenance](./backup-and-restore-architecture.md#restore-staging-maintenance) lists every input. A
-round runs only when the node's bulk memory has room for its 2 MiB working set; under bulk memory
-pressure it is skipped and runs again after `--control-plane-restore-staging-memory-retry-interval`,
-one second by default, rather than waiting for that room, so reclamation never holds up the node's
-other bulk work. The public `/metrics` endpoint reports these node-local series. The gauges and the
+Maintenance](./backup-and-restore-architecture.md#restore-staging-maintenance) lists every input. Each round removes one bounded database batch at a time and can run when Data is full. The public `/metrics` endpoint reports these node-local series. The gauges and the
 sweep count change when a sweep completes, and read zero until the first sweep completes:
 
 | Series | Meaning |
@@ -634,8 +654,9 @@ a sweep forgets the kept measurement before it removes anything it counts.
 A restore first receives the archive and plans everything it will do. Nothing changes before both
 have finished:
 
-1. **Receive.** The client streams the archive to the leader, which stages it in its staging area
-   and checks that it is exactly the size and BLAKE3 digest the client declared.
+1. **Receive.** The leader waits until its [staging area](#staging-room) has room for the archive.
+   The client then streams the archive to it, and the leader checks that it is exactly the size and
+   BLAKE3 digest the client declared.
 2. **Verify.** The leader reads the whole archive and verifies its manifest, every section's length
    and digest, and every record. It parses the `models.plexus` of every domain the archive holds,
    which must hold one `CREATE` of a model per statement.
@@ -644,8 +665,8 @@ have finished:
    version's root checksum, pins every model to the resource versions the restore imports, and
    plans each domain's models with the transaction planner against the domain as the restore will
    create it. Unless the restore is `WITHOUT STATE`, it also checks every archived branch key and
-   converts every materialized relay, deduplicator keyspace and window under the restored models.
-   A dry run ends here and reports the plan.
+   converts every materialized relay, deduplicator keyspace and window under the restored models,
+   without keeping the result. A dry run ends here and reports the plan.
 
 The restore then applies its steps in order, and records each step in the replicated state as it
 completes:
@@ -783,10 +804,15 @@ nervix-cli restore cluster --input cluster.nvxb --on-existing-user replace --for
 | `--resume` | Makes the complete restored domain running at its archived generation and clock mapping. |
 | `--without-state` | Installs configuration without runtime checkpoints. |
 | `--without-source-offsets` | Installs WASM, branch and materialized state, and leaves Kafka ingestor positions unset. |
+| `--execution-reference REFERENCE` | Recovers a restore the CLI previously reported as uncertain. Use the same archive and restore options. |
 | `--format text` or `--format json` | How the report is printed. Text is the default. |
 
 While the archive streams, the command shows how much of it was sent on standard error, when
-standard error is a terminal. It exits with a nonzero status whenever the restore did not complete.
+standard error is a terminal. Exit status 0 confirms completion. If Nervix may have applied the
+restore and the result did not arrive, the CLI exits with status 3 and prints its execution
+reference. If the restore replaced the signed-in account's password, sign in with the installed
+password and run the restore again with that reference, archive and options. The server recovers
+the existing result.
 With `--format json` the report is one JSON document:
 
 ```json
@@ -807,7 +833,8 @@ With `--format json` the report is one JSON document:
       "models": 9,
       "status": "STOPPED",
       "start_version": 2,
-      "planned_models": null
+      "planned_models": null,
+      "memory_warnings": null
     }
   ],
   "steps": [
@@ -822,16 +849,19 @@ With `--format json` the report is one JSON document:
 
 `mode` is `dry_run` for a dry run, whose steps are `planned` and whose domains carry their model
 run's transaction impact report in `planned_models`. A step's outcome is `applied`, `planned`,
-`failed` or `not_attempted`. `users` is `null` for a domain restore.
+`failed` or `not_attempted`. `users` is `null` for a domain restore. A domain's `memory_warnings` lists
+the servers that lack the room for it, what is planned for each of them and by how many bytes it is short,
+with the graph nodes that need the room. It is `null` when there is nothing to warn about.
 `warnings` lists state sections skipped because their record kind or version is unsupported, or
-their entity or schema no longer matches the restored schedule. Text output prints the same
-warnings after the steps.
+their entity or schema no longer matches the restored schedule, and the domains whose planned memory
+their servers lack the room for. Text output prints the same warnings after the steps.
 
 A failure prints `{"error": {"code": "...", "message": "..."}}` instead. The codes are
 `INVALID_ARGUMENTS`, `CONNECTION_FAILED`, `RESTORE_FAILED` for a failure between client and server,
-`RESTORE_REFUSED` for a restore refused before it changed anything, and `RESTORE_INCOMPLETE` for a
-restore that failed at a step. A `RESTORE_INCOMPLETE` error carries the restore's report as
-`report`, in the shape above.
+`RESTORE_REFUSED` for a restore refused before it changed anything, `RESTORE_INCOMPLETE` for a
+restore that failed at a step, and `RESTORE_OUTCOME_UNKNOWN` when the outcome could not be learned.
+A `RESTORE_INCOMPLETE` error carries the restore's report as `report`, in the shape above.
+A `RESTORE_OUTCOME_UNKNOWN` error carries the original `execution_reference` inside `error`.
 
 ## From The Web Console
 
@@ -862,7 +892,7 @@ describes the dialog itself.
   the `DRY RUN` form first: its report, and each domain's planned model run drawn as an impact
   report, must plan the current options and file before the restore itself can run. The restore's
   report lists each step as applied, failed, or not attempted, and the result lists the warnings
-  for the state the restore skipped.
+  for the state the restore skipped and the memory its domains are planned to need.
 - **Retries.** Every attempt of a restore sends the same execution reference, statement, and
   archive. A redirect streams it again to the leader, and a lost connection or an unknown outcome
   streams it again from its first byte, until the reference's retry validity ends: the committed
@@ -901,12 +931,12 @@ arrives.
 | `domains/<domain>/resources/<resource>/<version>/version.rkyv` | One resource version record | Every resource version |
 | `domains/<domain>/resources/<resource>/<version>/archive.tar` | The version's original upload | Published versions, unless `WITHOUT RESOURCES` |
 | `domains/<domain>/state/wasm_processor/<processor>/<unit>/<branch>/descriptor.rkyv` | Typed WASM checkpoint identity, schema fingerprint, generation and revision | Saved WASM branches unless `WITHOUT STATE` |
-| `domains/<domain>/state/wasm_processor/<processor>/<unit>/<branch>/guest.bin` | Raw guest save bytes | With each WASM descriptor |
+| `domains/<domain>/state/wasm_processor/<processor>/<unit>/<branch>/guest.bin` | The stored guest save: the guest's own bytes and the lifetime of the branch that saved them | With each WASM descriptor |
 | `domains/<domain>/state/inferencer/<processor>/<unit>/<branch>/descriptor.rkyv` | Inferencer identity, schema and model fingerprints, typed branch key and fingerprint, incarnation, revision, shapes, raw byte length and digest | Every captured inferencer branch unless `WITHOUT STATE` |
 | `domains/<domain>/state/inferencer/<processor>/<unit>/<branch>/state.bin` | Ordered little-endian F32 tensor bit patterns | With each inferencer descriptor |
 | `domains/<domain>/state/kafka_offset/<ingestor>/<unit>/offsets.rkyv` | Ingestor schema fingerprint and next offsets by topic and partition | Published Kafka domain offsets unless `WITHOUT STATE` |
 | `domains/<domain>/state/branch_lifecycle/<kind>/<processor>/<unit>/branches.rkyv` | Typed branch keys, incarnations and LRU order | Published branch lifecycle unless `WITHOUT STATE` |
-| `domains/<domain>/state/materialized_relay/<relay>/<unit>/descriptor.rkyv` | Domain/relay identity, raw schema fingerprint, revision, fence, branch generation, row and group counts | Every captured materialized relay unless `WITHOUT STATE` |
+| `domains/<domain>/state/materialized_relay/<relay>/<unit>/descriptor.rkyv` | Domain/relay identity, raw schema fingerprint, revision, branch generation, row and group counts | Every captured materialized relay unless `WITHOUT STATE` |
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/groups/<group>/identities.rkyv` | Typed branch keys and low/high watermarks for the group's rows | Every nonempty materialized group |
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/groups/<group>/columns.arrow` | Exact-schema Arrow IPC columns in identity order | With each identity group |
 | `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/descriptor.rkyv` | Deduplicator identity, schema fingerprint, typed branch key, revision, branch incarnation, key count and group count | Every captured deduplicator branch that published a key unless `WITHOUT STATE` |
@@ -982,8 +1012,8 @@ its format version, each a little-endian 16-bit integer. The rest is an
 | WASM guest state descriptor | 5 | 5 | The scheduled unit, saved branch key, schema fingerprint, guest state generation and the save's revision |
 | Kafka domain offsets | 6 | 5 | The scheduled unit, ingestor schema fingerprint, optional applied explicit-start generation, and ordered topic and partition positions, expressed as the next offset to consume |
 | Branch lifecycle | 7 | 5 | The scheduled unit, owner kind, schema fingerprint, branch keys, last ingestion times and incarnations in LRU order |
-| Materialized relay descriptor | 8 | 4 | Domain and relay names, scheduled unit, schema fingerprint, revision, ownership fence, branch generation, row count and group count |
-| Materialized record identities | 9 | 5 | The scheduled unit and ordered row identities: an unparametrized identity or typed branch fields, and low/high ingestion watermarks |
+| Materialized relay descriptor | 8 | 5 | Domain and relay names, scheduled unit, schema fingerprint, revision, branch generation, row count and group count |
+| Materialized record identities | 9 | 6 | The scheduled unit and ordered row identities: an unparametrized identity or typed branch fields, and low/high ingestion watermarks |
 | Deduplicator keyspace descriptor | 10 | 6 | Domain and deduplicator names, scheduled unit, schema fingerprint, branch fingerprint and typed branch fields, revision, branch incarnation, absent for unparametrized work, key count and group count |
 | Window state descriptor | 11 | 6 | Domain and window processor names, scheduled unit, schema fingerprint, window model digest, branch fingerprint and typed branch fields, revision, branch incarnation, first and next admission sequence, each retained row's low/high ingestion watermarks, group count, each aggregate's structure: rebuilt from the retained rows, or a linear histogram with its delayed removals as expiry time and bucket, and the copy kind: final, holding every row the window confirmed, or running, with the domain time it was published at |
 | Inferencer state descriptor | 12 | 2 | Domain and inferencer names, scheduled unit, schema and pinned model fingerprints, typed branch key and fingerprint, nonzero branch incarnation, revision, ordered shapes and the exact raw section byte length and BLAKE3 digest |
@@ -1011,35 +1041,72 @@ The [Qualification Evidence](./backup-and-restore-architecture.md#qualification-
 architecture chapter lists the properties that check archive fidelity and the public scenarios
 that compare restored and re-exported state.
 
+## Staging Room
+
+A node keeps archives, and state on its way to or from another node, in a staging area on disk. Its
+size is `nervix-server --runtime-snapshot-staging-bytes <bytes>` or
+`NERVIX_RUNTIME_SNAPSHOT_STAGING_BYTES`. Without them it is the smaller of `128GiB` and the size of
+the volume that holds the node's temporary directory. A full staging area makes a backup or a
+restore wait. It fails neither.
+
+Take a leader with a 10 GiB staging area that still retains yesterday's 7 GiB archive, because
+nobody downloaded it. A new backup of 5 GiB finds no room for its files. It gives up what it staged
+so far, counts what it needs on every node, and waits until each of them has promised that room.
+When the old archive is downloaded, or its retry validity ends, the new backup captures its domains
+again and completes. Its domains keep running while it waits.
+
+- **A backup** needs room for its archive on the leader, and for one domain's share of the state on
+  each node that owns state. A backup that finds the room at its first attempt waits for nobody. One
+  that had to wait captures every domain again, so a quiesced backup pauses each domain once more.
+  `TIMEOUT` bounds each of these cuts, never the wait between them.
+- **A restore** waits before the leader reads the archive. It needs room for the archive and, unless
+  it is `WITHOUT STATE` or a dry run, a little more to convert state in: 8 MiB, or what the area has
+  left beside the archive if that is less. After that it never waits for room again.
+- **A client that waits** is not told so. The client and the server still bound each call, so a long
+  wait can cut a restore's call. The Rust client, `nervix-cli` and the web console then send the
+  restore again under the same execution reference, and it takes a new place in the line. The leader
+  logs each wait with the room it is for.
+- **The wait ends** when the retry validity of the command's execution reference does, 15 minutes by
+  default. The command then fails and has changed nothing: send it again as a new one. It also ends
+  when another node takes over as leader, which the client follows.
+- **Only size is refused.** A backup that needs more than a node's whole staging area names the
+  node, what it needs and what the area holds. A restore is refused when its archive is larger than
+  the leader's whole area, or fills it completely while it holds state to convert. Give the node a
+  larger area and restart it.
+
+The state that nodes save in ordinary operation never waits for this room and never fails for want
+of it. A save that finds none writes straight into the node's database instead.
+
 ## Limits
 
 | Limit | Value |
 | --- | --- |
 | One record section | 64 MiB |
-| Archives and snapshot transfers a node stages at once, one archive included | 128 GiB |
+| Archives and transfer files a node stages at once, one archive included | The node's [staging area](#staging-room): the smaller of 128 GiB and the volume of its temporary directory by default |
 | Download chunk | 256 KiB |
 | Frames a download queues ahead of its client | 4 |
 | Retention | Until a download has queued all of it, or the retry validity of the execution reference ends, counted from when the reference was issued |
 | Restore chunk | The smaller of 256 KiB and half the session frame limit the leader announced, from the Rust client and the console alike: 256 KiB at the default 4 MiB frame. The leader accepts any nonempty chunk within one frame |
 | Restore frames the Rust client queues ahead of the transport | 8 |
 | Restore archive retention | Until the restore no longer applies, wherever it ended, or the retry validity of the execution reference ends, whichever comes first; a read in progress keeps the file until it ends |
-| State section staging on an owner | Charged to the same node staging quota until fetched or released when the coordinator's fetch of the domain's sections ends, and otherwise until the coordinator's run ends or `COMMAND_RETRY_VALIDITY` passes; a Kafka offset or branch lifecycle section reserves the 64 MiB record limit while it is written |
+| State section staging on an owner | In the same staging area, one file for each domain, until the leader received the domain's sections, and otherwise until the leader's run ends or `COMMAND_RETRY_VALIDITY` passes |
+| Wait for staging room | Until the retry validity of the command's execution reference ends |
 | One owner's capture inventory | One management reply of at most 68 KiB per owner and domain |
 | Inferencer tensors | One branch at a time, bounded by the declared snapshot-section footprint: live publications retain immutable native tensors; stored checkpoints decode under twice that bound, retain one bound and reuse that charge while staging. Capture reserves twice the footprint plus two 64 KiB blocks for projection and the staged writer's output buffer, one resolved bulk chunk of at least 64 KiB: 192 KiB beside the footprint at the default. Restore streams the raw archive slice through a 64 KiB reader, wrapping identical bits in the native frame under twice the footprint plus that reader and the same output buffer: 128 KiB beside the footprint at the default. |
-| WASM guest save capture | One selected save at a time: `restore_metadata` reserves three times its stored checkpoint size for the inline Fjall value and decoded reader; two 64 KiB bulk buffers cover segmented reads and transfer, and the staged writer's output buffer, one resolved bulk chunk (64 KiB at the default), covers staging. A save the owner's disk does not hold yet is read from the memory that already holds it and reserves no `restore_metadata`. A save up to the 64 MiB guest limit can exceed the 32 MiB default bulk budget. |
-| Kafka offset or branch lifecycle section capture | One checkpoint at a time per owner: `restore_metadata` holds twice the stored checkpoint plus 64 KiB for the whole section, beside serializer scratch of one resolver per entry; the staged writer's output buffer, one resolved bulk chunk charged to `bulk`, streams the record |
+| WASM guest save capture | One selected save at a time. The capture admits the inline Fjall value and decoded reader when it needs them. Two 64 KiB buffers cover segmented reads and transfer. The writer stages one configured bulk chunk at a time. A saved state still held by the running guest is read from its existing reservation. |
+| Kafka offset or branch lifecycle section capture | One checkpoint at a time per owner. The capture admits the native section and its serializer scratch. The writer stages one configured bulk chunk at a time. |
 | One Kafka offset or branch lifecycle section | The 64 MiB record limit |
-| Native conversion I/O, checkpoint installation, complete generation publication and each maintenance round | Fixed 2 MiB bulk working-memory reservation per job; native conversion I/O reserves the staged writer's output buffer instead when one resolved bulk chunk is larger. 64 KiB buffers and checkpoint chunks |
-| Retained archive metadata and preparation per node | 2 GiB default independent admission class; 16 times record bytes plus 64 times Plexus bytes plus 2 MiB |
+| Native conversion I/O, checkpoint installation and complete generation publication | A 2 MiB working set for local storage, or one configured output chunk when that is larger. Restore conversion uses Data and local saves may use the Quiesce Extra. Checkpoint segments are 64 KiB. |
+| Retained archive metadata and preparation per node | 16 times record bytes plus 64 times Plexus bytes plus 2 MiB, admitted in Data |
 | Native conversion serializer scratch | Fixed-capacity entry resolvers plus the largest entry's nested resolvers, covered by the retained preparation charge |
 | Materialized identity group / Arrow group | 1 MiB / 8 MiB |
 | Materialized capture metadata / typed uniqueness metadata / native row views | 8 MiB each, independently admitted |
 | Deduplicator key group / window input group / window argument group | 8 MiB each; capture fills a group to at most half that bound, and a single larger row takes a group of its own |
-| Selected stored branch checkpoint capture | One checkpoint per owner at a time. Before opening, `restore_metadata` admits three times its stored length to cover an inline value's copies. Three 64 KiB bulk blocks and 8 KiB of framing, beside the staged writer's output buffer of one resolved bulk chunk of at least 64 KiB, cover staging. The complete immutable mapping and its retained indexes remain admitted; selected key parts and decoded columns have separate temporary metadata charges. |
-| Stored window structure conversion | `restore_metadata` admits a conservative eight times the native length plus 256 KiB for typed removals, descriptor projection and header scratch, independently of the mapping and bounded column buffers. A checkpoint that cannot fit these reservations is refused with its entity named. |
-| One archived deduplicator keyspace or window | Not bounded by the bulk budget. A keyspace's keys are charged to `restore_metadata` while it converts, each with its entry, parts, values and encoding, beside the archive's metadata; a window conversion holds one archived section at a time |
+| Selected stored branch checkpoint capture | One checkpoint per owner at a time. Before opening, Data admits three times its stored length to cover an inline value's copies. Three 64 KiB bulk blocks and 8 KiB of framing, beside the staged writer's output buffer of one resolved bulk chunk of at least 64 KiB, cover staging. The complete immutable mapping and its retained indexes remain admitted; selected key parts and decoded columns have separate temporary metadata charges. |
+| Stored window structure conversion | Data admits a conservative eight times the native length plus 256 KiB for typed removals, descriptor projection and header scratch, independently of the mapping and bounded column buffers. A checkpoint that cannot fit these reservations is refused with its entity named. |
+| One archived deduplicator keyspace or window | The restore admits a keyspace's resident keys and the archive description together in Data. A window conversion holds one archived section at a time. |
 | Window checkpoint identity record | 1 MiB of row identities; a larger archived group splits into groups that fit |
-| Restore conversion staging wait | 30 seconds after the staging quota first refuses a deduplicator or window conversion for room. The conversion is tried again every 50 ms. A full memory class or held CPU permits hold a conversion back without limit and never end it |
+| Staging room a restore keeps beside its archive | 8 MiB, or what the area has beside the archive if that is less, and at least 1 MiB. A converted checkpoint that finds no more is written in pieces of that size |
 | Restored window rows a branch reopens | No row ceiling of their own; the rows and their views are charged to the independent state-read memory class while the branch reopens the window. The branch takes them as one charge, so the class holds at least the largest window |
 | Physical checkpoint placement encoding | 60 KiB, including domain and installation namespace |
 | Unpublished restore checkpoint keys and values per node | The smaller of 128 GiB and the size of the volume that holds the node database by default; configurable with `--restore-staging-max-bytes`, up to that size |
@@ -1066,27 +1133,20 @@ produced them, range from a tenth of a second for a few branches to about three 
 thousand branches on one node and seven on three, and stay under two seconds with 72 MiB of WASM
 guest state, all far inside the drain timeout.
 
-A backup larger than the staging quota fails. Owners stage their sections, and the leader fetches
-them, only while node staging has room, and either refuses when it is full; the final archive waits
-for room while the leader's staging area is full, until retained archives are downloaded or expire
-and snapshot transfers finish. The leader holds the fetched sections and the assembled archive
-together until assembly ends.
+The leader keeps the sections it captured or received as parts of the archive and copies none of
+them again, so a backup takes about its archive's size in the leader's staging area.
 
-A restore stages its archive under the same limits, and is refused rather than kept waiting when
-the archive is larger than one archive may be, or the leader's staging area cannot hold it now; send
-it again once retained archives are released and snapshot transfers finish. A restore's model batch
-is not bounded by the statement and source-byte limits of a transaction. Each node must admit the
-bounded installation or publication job within its bulk working-memory budget (32 MiB by default).
-A state set, and an individual materialized relay, deduplicator keyspace or window, may exceed that
-budget. An individual job that cannot be admitted fails with the start gate still closed.
+A restore's model batch is not bounded by the statement and source-byte limits of a transaction.
+Each node admits a fixed working set for installation and publication, using the Quiesce Extra when Data is full.
+A state set, and an individual materialized relay, deduplicator keyspace or window, may exceed Data. An individual job that cannot be admitted fails with the start gate still closed.
 
 A restored deduplicator keyspace, window or guest save larger than one 2 MiB replication message is
 installed on every assigned owner and replica, and its replicas follow the revisions the owner
 publishes after `RESUME` through a bulk checkpoint transfer, which has no size bound: the owner
 reads each chunk from its store and the replica writes it to its own as it arrives. The owner
-persists them: a window whose retained rows exceed one 8 MiB snapshot section is sealed in
-pieces on quota-owned disk and published as a segmented checkpoint, so it survives a restart at
-any size the node's snapshot staging quota holds rather than only within the bulk budget.
+persists them: a window whose retained rows exceed one 8 MiB snapshot section is written part by
+part and published as a segmented checkpoint, so it survives a restart at any size its database
+volume holds.
 
 ## Failures
 
@@ -1098,17 +1158,15 @@ contents. The reasons are:
   back to themselves
 - a domain's clock mapping cannot be read at the capture time
 - a resource version's bytes are not installed on the leader, or do not match their catalog entry
-- the archive could not be staged on this node, because it is larger than one archive may be or
-  staging failed, or a record does not encode
-- a materialized checkpoint's next read, request envelope, staging operation or group conversion
-  cannot fit beside the Bulk memory it retains; the additional allocation refuses immediately
-  and releases its retained memory. Release the contention and start a new backup; extending
-  `TIMEOUT` does not make the overlapping allocations fit
+- the backup needs more [staging room](#staging-room) than a node's whole staging area has, naming
+  the node, or its retry validity ended before a node had the room
+- the archive could not be written on this node, or a record does not encode
+  backup's deadline while waiting for room
 - a captured branch lifecycle or Kafka offset checkpoint does not decode, its record exceeds the
   64 MiB record limit, or its lifecycle keys or serializer scratch cannot be admitted to
-  `restore_metadata` now, naming the entity; the checkpoint's own conversion charge waits for room
+  Data now, naming the entity; the checkpoint's own conversion charge waits for room
 - a selected WASM guest save cannot be read or its staged write is interrupted; the failure names
-  the processor without guest bytes, and its `restore_metadata` conversion charge waits for room
+  the processor without guest bytes, and its Data conversion charge waits for room
 - a node that runs the domain's work is not reported live when a quiesced cut starts, naming the
   domain, an entity the node runs and the node; the domain was not paused
 - a placement's scheduled state owner is not reported live when the cut captures, naming the
@@ -1126,24 +1184,21 @@ contents. The reasons are:
   administrative logs described in [Backup And Restore Architecture](backup-and-restore-architecture.md#observability)
 - the backup coordinator lost its leader tenure while capturing a domain
 
-A capture that fails or is interrupted assembles no archive. The leader drops the sections it
-fetched and the failing owner drops its partial files. Once the leader holds the capture's
-inventories, it asks their owners to release what they staged for it when its fetch ends, whether
-or not the fetch completed; a section that request does not reach, such as one another owner staged
-before a capture failed, holds its staging quota until its owner finds the leader's run ended or
-`COMMAND_RETRY_VALIDITY` passed. The backup can be
-sent again, and takes a new cut. The same refusal applies to a selected stored keyspace or window
+A backup that fails or is interrupted assembles no archive. The leader drops its own files and asks
+every node the backup reached to release what it staged. What such a request does not reach holds
+its staging room until its node finds the leader's run ended or `COMMAND_RETRY_VALIDITY` passed. The
+backup can be sent again, and takes a new cut. The same refusal applies to a selected stored
+keyspace or window
 whose immutable view, native validation, typed metadata or bounded projection cannot be admitted.
 Cancellation is checked between stored chunks, identities and keys; refused or interrupted staging
-drops its private files and returns their quota. No partial branch checkpoint becomes an archive
-section.
+drops its files and returns their room. No partial branch checkpoint becomes an archive section.
 
 A restore stream the leader refuses reports `restore refused (<failure>):` and the reason, and
 changed nothing. The failures are `InvalidStream` and `InvalidStatement` for a stream that does not
 open with one `RESTORE` statement or continue with chunks, `SizeMismatch` and `DigestMismatch` for
 chunks that add up to another size or have another digest, `QuotaExceeded` for an archive larger
-than one archive may be or than the leader's staging area can hold now, and `StagingFailed` for an
-archive the leader could not stage.
+than the leader's whole staging area, or one that area had no [room](#staging-room) for before the
+restore's retry validity ended, and `StagingFailed` for an archive the leader could not write.
 
 A restore the leader refuses after it received the archive reports `restore refused:` and the
 reason, and changed nothing. The reasons are:
@@ -1173,8 +1228,9 @@ reason, and changed nothing. The reasons are:
   restored entity declares no parametrization its archived branch keys could belong to
 - an archived materialized relay, deduplicator keyspace or window does not convert under the shape
   its restored model gives it, or its conversion cannot be admitted, naming the entity; a dry run
-  runs the same conversion. A deduplicator or window conversion the node refuses only for room is
-  converted again first, and is refused only once that refusal has lasted its 30-second wait
+  runs the same conversion
+- the archive holds state to convert and fills the leader's whole [staging area](#staging-room), so
+  nothing is left beside it to convert the state in, naming both sizes
 - the archive's metadata exceeds the node's whole restore preparation budget, or the keys of one of
   its deduplicator keyspaces need more than the metadata leaves of it, naming the deduplicator, the
   bytes its keys need and the bytes the node has
@@ -1187,8 +1243,9 @@ models the restore did not apply, a model batch the leader refused, such as a co
 cap that its Models exceed, lookup data that does not load at its path or TLS material that does
 not load, and state that does not convert or install. A node that applies the installation
 revision slowly costs the step latency, never a failure. Installation converts
-each keyspace and window as planning did, with the same wait for room, so a momentarily busy node
-does not fail the step; a refusal for room that outlasts the wait does. A node whose restore
+each keyspace and window as planning did. A busy node or a full staging area does not fail the step;
+a checkpoint that a node's [restore checkpoint storage
+quota](#restore-checkpoint-storage-quota-and-metrics) cannot hold does. A node whose restore
 preparation budget has no room for a keyspace's keys now delays the step: the restore gives back all
 the memory it holds of that budget while it waits, and goes on from the step. An admitted restore
 that cannot reach its first step not recorded, because the leader no longer holds its archive or the

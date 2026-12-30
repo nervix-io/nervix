@@ -9,8 +9,7 @@ use nervix_primitives::sync::atomic::AtomicBool;
 
 use super::{
     ACK_SHARES_FIT_IN_MEMORY, AckHandle, AckHandoffRemoval, AckHandoffState, AckHandoffTracking,
-    AckOutcome, AckRootTracker, AckSet, AckSetStorage, AckShareResolution, Arc, AtomicUsize,
-    Ordering,
+    AckOutcome, AckRootTracker, AckSet, AckShareResolution, Arc, AtomicUsize, Ordering,
 };
 
 /// The state shared by the dispatched rows and the owner that answers the producer.
@@ -91,9 +90,7 @@ impl ClientBatchAcks {
     pub(crate) fn row_sets(&self) -> Vec<AckSet> {
         let batch = match &self.0 {
             BatchAcks::One(root) => {
-                return vec![AckSet {
-                    storage: AckSetStorage::Root(root.clone()),
-                }];
+                return vec![AckSet::of_handle(root.clone())];
             }
             BatchAcks::Many(batch) => batch,
         };
@@ -101,11 +98,11 @@ impl ClientBatchAcks {
             .rows
             .iter()
             .enumerate()
-            .map(|(row, _)| AckSet {
-                storage: AckSetStorage::ClientRow(ClientRowAck {
+            .map(|(row, _)| {
+                AckSet::of_client_row(ClientRowAck {
                     batch: batch.clone(),
                     row: u32::try_from(row).assured("the row index fits the admitted row count"),
-                }),
+                })
             })
             .collect()
     }
@@ -125,7 +122,7 @@ impl ClientBatchAcks {
     /// Reads the final result once the shared root reports every row has resolved.
     pub(crate) fn completed(&self) -> ClientSubmissionOutcome {
         match &self.0 {
-            BatchAcks::One(root) if root.0.pending.load(Ordering::Acquire) == 0 => {
+            BatchAcks::One(root) if root.root.pending.load(Ordering::Acquire) == 0 => {
                 ClientSubmissionOutcome::Completed
             }
             BatchAcks::Many(batch) if !batch.rejected.load(Ordering::Acquire) => {
@@ -140,7 +137,7 @@ impl ClientBatchAcks {
     pub(crate) fn snapshot(&self, unresolved: UnresolvedClientRow) -> ClientSubmissionOutcome {
         match &self.0 {
             BatchAcks::One(root) => ClientSubmissionOutcome::from_row_results(std::iter::once(
-                Self::row_result(root.0.pending.load(Ordering::Acquire), unresolved),
+                Self::row_result(root.root.pending.load(Ordering::Acquire), unresolved),
             )),
             BatchAcks::Many(batch) => {
                 ClientSubmissionOutcome::from_row_results(batch.rows.iter().map(|state| {
@@ -198,7 +195,7 @@ impl ClientRowAck {
     }
 
     pub(super) fn domain(&self) -> Option<&AckRootTracker> {
-        self.batch.root.0.counts.domain()
+        self.batch.root.root.counts.domain()
     }
 
     pub(super) fn attach(&self, shares: usize) -> Self {
@@ -289,6 +286,10 @@ impl ClientRowAck {
     }
 
     pub(super) fn no_ack(&self) {
+        self.batch.reject(self.state());
+    }
+
+    pub(super) fn stopped(&self) {
         self.batch.reject(self.state());
     }
 }
@@ -383,5 +384,43 @@ mod tests {
         assert_eq!(batch.completed(), expected(None));
         assert_eq!(tracker.outstanding(), 0);
         assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_stopped_domain_outcome_rejects_single_and_multi_row_client_batches() {
+        let rejected = ClientRowResult::failed(ClientProcessingFailure::Rejected);
+
+        // Single-row batch (`BatchAcks::One`).
+        let tracker = Arc::new(AckRootTracker::default());
+        let (root, completion) = AckSet::tracked_root(tracker.clone());
+        let batch = root.attach_client_batch(NonZeroU32::new(1).assured("one row"));
+        let [only]: [AckSet; 1] = batch
+            .row_sets()
+            .try_into()
+            .assured("one ACK set for one row");
+        root.ack_success();
+        only.stopped();
+        assert_eq!(completion.wait().await, AckOutcome::Stopped);
+        assert_eq!(
+            batch.completed(),
+            ClientSubmissionOutcome::from_row_results(std::iter::once(Some(rejected.clone())))
+        );
+        assert_eq!(tracker.outstanding(), 0);
+
+        // Multi-row batch (`BatchAcks::Many`).
+        let tracker = Arc::new(AckRootTracker::default());
+        let (root, completion) = AckSet::tracked_root(tracker.clone());
+        let batch = root.attach_client_batch(NonZeroU32::new(2).assured("two rows"));
+        let [first, second]: [AckSet; 2] =
+            batch.row_sets().try_into().assured("one ACK set per row");
+        root.ack_success();
+        first.ack_success();
+        second.stopped();
+        assert_eq!(completion.wait().await, AckOutcome::Ack);
+        assert_eq!(
+            batch.completed(),
+            ClientSubmissionOutcome::from_row_results([None, Some(rejected)].into_iter())
+        );
+        assert_eq!(tracker.outstanding(), 0);
     }
 }

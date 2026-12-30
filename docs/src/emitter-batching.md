@@ -22,7 +22,7 @@ An Arrow batch, an external payload, a driver request and a commit are different
 
 | Boundary | What it controls | What it measures |
 | --- | --- | --- |
-| `COLLECT FOR` | Optional input gathering before expression execution | A separate source relay and branch's incoming Arrow work |
+| `COLLECT FOR` | Optional input gathering before expression execution | One source relay's incoming Arrow work, every branch of it together |
 | `FLUSH EACH ... MAX BATCH SIZE ...` or `FLUSH IMMEDIATE` | Release of constructed output to publication | Logical cadence and Arrow memory; immediate flush has its documented physical 100 µs minimum window |
 | `BATCH MAX MESSAGES ... MAX SIZE ...` | One external container or the entity's declared native write/file | Eligible source records and exact encoded bytes at that entity's boundary |
 | Publishing `MODE` | The external completion point, confirmation window and retry policy | Payload confirmations or the entity's native per-record answers |
@@ -68,6 +68,8 @@ one payload.
 | `POSTGRES TABLE` | Required | One insert's statement text and encoded bound arrays |
 | `MYSQL TABLE` | Required | One insert's statement text and encoded bound values |
 | `MONGODB COLLECTION` | Required | The inserted documents or upsert filter/update documents of one write |
+| `ELASTICSEARCH INDEX` | Required | One bulk request's uncompressed JSON lines, two for each document |
+| `SNOWFLAKE TABLE` | Required | One insert's uncompressed JSON request, with the statement's text and every bound value |
 | `ICEBERG TABLE` | Optional | One complete Parquet data file |
 | `CLIENT CONSUMER` | Required | One Arrow IPC stream delivered to an application consumer |
 | `HTTP REQUEST` | Unavailable | One request per source record; collection and flush still apply |
@@ -200,7 +202,9 @@ Database, client, OTEL and Iceberg publications use their declared native repres
 than a codec array. The [database measurement table](./emitters.md#database-writes) defines the
 included statement, parameter and document bytes and the framing excluded from `MAX SIZE`.
 ClickHouse measures before LZ4 compression; Postgres includes encoded arrays; MySQL includes
-encoded values; MongoDB includes generated `_id` values where applicable. A value that is itself
+encoded values; MongoDB includes generated `_id` values where applicable. Snowflake measures the
+whole JSON body of a request before it is compressed, with the statement's names and its guard. A
+value that is itself
 an array remains one column or document field. No destination schema is rewritten for batching.
 
 Connector protocol limits apply in addition to the user's count and byte limits:
@@ -208,6 +212,9 @@ Connector protocol limits apply in addition to the user's count and byte limits:
 - MySQL narrows a write to at most 65,535 placeholders; Postgres refuses a declared size beyond
   its 1,073,741,822-byte protocol bound. MongoDB rejects a document beyond 16 MiB and its driver
   can divide a larger logical write into protocol commands.
+- Snowflake takes at most 200,000 rows in one `VALUES`, and every element of a list is one. A write
+  whose rows hold more elements than that in one list column is divided. A row that alone holds more
+  is rejected.
 - Kafka, MQTT, NATS, Pulsar and SQS count their documented metadata around the payload when checking
   destination limits. RabbitMQ's body limit is learned from the broker's refusal, which applies
   to every member. Syslog also checks transport framing constraints. The exact boundaries are in
@@ -249,6 +256,10 @@ members the transport actually identifies.
 | The destination definitively refuses a payload the emitter does not divide | Reject every included member with one shared `refused` / `publish` error reference |
 | The destination refuses a row request of several members as a whole, in an answer that names none of them, and the emitter divides it | Replace the request with the parts the emitter prepared from its bytes, each a run of its members with the request's execution time, and send them at once ahead of later requests; each part's answer settles only its own members |
 | A native row write reports row-specific refusal | Preserve identified successes; isolate rows where the native contract requires it and reject only refused members |
+| The destination proves that a row write under a key applied nothing, and names the rows it refuses | Reject those rows; put the write's other rows into one new write under a new key |
+| The destination proves that a row write under a key applied nothing, and names no row | Divide the write into two halves in source order, each under a new key, and send them ahead of later rows; reject the row of a write that holds one |
+| A row write under a key was never made, or proved to have changed nothing for a reason that is not its rows | Return its rows to the pending rows; the next attempt plans new writes for them, together with rows that arrived since |
+| No answer tells whether a row write under a key was applied | Keep the write whole: its key, its rows in their order and the values its `VALUES` gave them. The next attempt sends exactly that write again, alone, before it plans any other |
 | The answer is missing or an infrastructure attempt fails | Keep unresolved membership and prepared bytes; apply physical retry backoff |
 | An OTLP response, over gRPC or HTTP, exceeds Nervix's declared receive limit after the collector may have accepted the export | End that request without an automatic resend; report each member as `unavailable` / `publish` with one shared error reference and no collector code, keeping the members for error handling even if a drain is interrupted; send later requests after that handling finishes |
 | A transfer breaks after it wrote some payloads | Settle the payloads it wrote by the emitter's `ON LOST IN FLIGHT`: `RESEND` keeps their membership and prepared bytes, `ASSUME DELIVERED` delivers every member and releases the payload, `FAIL` releases the payload and fails each member as `unavailable` / `publish` with its outcome unknown; the payloads it never wrote stay unresolved, and the attempt is retried |
@@ -259,6 +270,35 @@ uses its original bytes and members. It does not rerun transforms, refresh obser
 regroup the payload, resend an already confirmed member or add later arrivals. Native row paths
 that reconstruct a request retain their unresolved row set and accepted execution snapshot;
 MongoDB's identified successes are excluded even when the write concern was not met.
+
+### Row writes that are repeated whole
+
+Some stores recognize a write they already took by an identity sent with it, and answer the second
+request with the outcome of the first. That helps only if the second request says exactly what the
+first one said. An emitter for such a store hands its rows over as **row writes**: the host gives
+each write a key, and keeps the write whole until its outcome is known. `SNOWFLAKE TABLE` is such
+an emitter, and the key is the request ID it sends with the insert.
+
+For example, three rows arrive and go out as one write under key `A`. The connection breaks before
+the store answers, and two more rows arrive meanwhile. The next attempt sends key `A` again with
+the same three rows, and nothing else. Once the store has answered for `A`, the two later rows go
+out in a write of their own, under key `B`.
+
+The host retains the mapped Arrow columns of the write, not only the source rows, because
+evaluating `VALUES` again can give other values: `uuid_v4()`, `uuid_v7()` and a UDF declared
+`VOLATILE` give a new value each time. A column that `VALUES` passes through shares its memory with
+the source carrier, and a computed column is the only copy of its values. Its bytes count in
+`nervix_held_memory_by_holder_bytes{holder="emitters"}` from the moment the rows are mapped until
+the last write that shares the column is settled. The host keeps no encoded request beside the
+columns: the connector encodes the same columns again.
+
+A key belongs to one write for as long as the write lives. A smaller write made from a refused one,
+and rows planned again, get new keys, so a key never stands for two different contents. A write
+that has no answer never moves to another connector instance: an alteration, a move and a stop
+finish it first, as they finish every prepared payload.
+
+Keys are volatile. A process loss forgets them, so the rows a source sends again after it go out
+under new keys, and the store cannot tell them from new rows.
 
 A transfer that breaks partway leaves the members of what it wrote with no outcome at all. Its
 connector names, in the order it wrote them, every payload or request the transfer had at least
@@ -305,12 +345,10 @@ behavior. A failed drain is not permission to discard retained work and apply a 
 
 Force flush and graceful drain publish retained prepared bytes unchanged and attempt pending
 commit work without waiting for a stopped domain clock. The host gives connector-held work its
-finish deadline and reports incomplete output. A branch's TTL never withdraws unresolved host work:
-a branch whose rows the emitter still holds stays until they are delivered
-([Branch Semantics](./emitters.md#branch-semantics)). Eviction withdraws the evicted source
-branch's unresolved host work without acknowledging it, and that work cannot revive when
-materialized state later becomes ready. Rows already owned by a staging connector keep that
-connector's commit lifecycle. Other branches retain their bytes and membership.
+finish deadline and reports incomplete output. The removal of a branch, by its TTL or by the branch
+limit, never withdraws unresolved host work: the emitter is not a part of the branch and delivers
+what it holds ([Branch Semantics](./emitters.md#branch-semantics)). A branch before an attached
+emitter does not even expire until the emitter has answered for its rows.
 
 Prepared payloads, ACK maps and pending attempts are volatile. A process or owner loss can require
 upstream replay and can duplicate a publication whose answer was lost. Model/execution snapshots
@@ -332,6 +370,9 @@ for exact family names, labels and observation units:
   include additional content, such as a Sentry envelope.
 - A retry of retained bytes adds attempts, not another payload preparation. A native row path
   that reconstructs its request observes its new preparation. Neither count alone proves delivery.
+- `nervix_emitter_records_unanswered_total` counts the source records of row writes whose attempt
+  ended without an answer. It separates an uncertain outcome from a retry, a confirmation and a
+  failure, and it is no count of duplicates: the store may not have applied any of them.
 - Retry record totals count unresolved source records presented again, including the first forced
   flush or live drain of an already pending retry. Confirmed, rejected and staged members stay
   outside that total.

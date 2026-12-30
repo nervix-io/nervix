@@ -77,9 +77,12 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
     let faults = ConfiguredFaultInjection::default();
     let (_owner_orders, orders) = watch::channel(RelayOwnerOrder::Serve);
     let tenure = staying_unit();
+    let executor = nervix_execution::Executor::default();
     let told = ToldOwner {
         orders: &orders,
         tenure: &tenure,
+        executor: &executor,
+        session_executor: &executor,
     };
 
     let first_of_a = RowsToHandOn::Batch(branch_batch("a"));

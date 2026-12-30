@@ -97,7 +97,7 @@ cat >"${restore_sampler_dir}/samples.txt" <<'EOF'
 1000 1 nervix-1 nervix_restore_staging_bytes 0
 1000 1 nervix-1 nervix_restore_staging_keys 0
 1000 1 nervix-1 nervix_restore_staging_sweeps_total 10
-1000 1 nervix-1 nervix_execution_memory_reserved_bytes{class="bulk"} 2097152
+1000 1 nervix-1 nervix_data_extra_used_bytes{extra="quiesce"} 2097152
 1000 1 nervix-2 nervix_restore_staging_bytes 4096
 1000 1 nervix-2 nervix_restore_staging_keys 3
 1000 1 nervix-2 nervix_restore_staging_sweeps_total 7
@@ -125,7 +125,7 @@ EOF
 restore_samples_json "${restore_sampler_dir}/samples.txt" >"${tmp_dir}/samples.ndjson"
 [[ "$(wc -l <"${tmp_dir}/samples.ndjson")" -eq 9 ]] \
     || fail "the sampler records hold $(wc -l <"${tmp_dir}/samples.ndjson") samples, expected 9"
-jq -se '.[0].series.nervix_execution_memory_reserved_bytes_bulk == 2097152
+jq -se '.[0].series.nervix_data_extra_used_bytes_quiesce == 2097152
         and .[2].series == {unavailable: 1}' "${tmp_dir}/samples.ndjson" >/dev/null \
     || fail "the sampler records do not name classed or unavailable series: $(head -n 3 "${tmp_dir}/samples.ndjson")"
 

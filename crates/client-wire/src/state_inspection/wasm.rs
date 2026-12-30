@@ -17,7 +17,7 @@ pub fn wasm_unit_summary_lines(state: &WasmUnitStateInspection) -> Vec<String> {
             "state reset: {}, {}, generation {}",
             reset.reset.phase().as_ref(),
             reset.reset.scope().kind(),
-            reset.generation
+            reset.generation()
         ));
         lines.push(format!(
             "state reset reason: {}",

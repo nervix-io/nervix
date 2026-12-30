@@ -50,7 +50,10 @@ impl OneProcessorBranch {
         shape(processor);
         if matches!(
             processor.kind,
-            ModelKind::Deduplicator | ModelKind::Reorderer | ModelKind::WasmProcessor
+            ModelKind::Deduplicator
+                | ModelKind::Reorderer
+                | ModelKind::Correlator
+                | ModelKind::WasmProcessor
         ) {
             publish_state_identity(
                 &runtime,
@@ -65,6 +68,7 @@ impl OneProcessorBranch {
                 &domain,
                 None,
                 1,
+                crate::runtime::BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await
@@ -841,7 +845,15 @@ fn correlator(left: &str, right: &str) -> RelayProcessorOperationTemplate {
         },
         compiled_key_programs: None,
         compiled_output_programs: Vec::new(),
+        state_layout: Some(value_state_layout()),
     }
+}
+
+/// The layout every correlator fixture saves its waiting records by: both sides and the key hold
+/// one `value`, and the records observe no materialized relay.
+fn value_state_layout() -> Arc<CorrelatorStateLayout> {
+    let value = test_schema(&[("value", ParseAsType::I64)]);
+    Arc::new(CorrelatorStateLayout::new(&value, &value, &value, []))
 }
 
 /// The key every correlator fixture pairs by: both sides inherit `value`.
@@ -1159,6 +1171,7 @@ async fn second_route_failure_answers_the_rows_already_handed_to_the_first_relay
             &domain,
             None,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -1271,6 +1284,7 @@ fn correlator_with_timeout_relays(
         timeout_policy,
         compiled_key_programs: Some(key_programs),
         compiled_output_programs: vec![None],
+        state_layout: Some(value_state_layout()),
     };
 }
 

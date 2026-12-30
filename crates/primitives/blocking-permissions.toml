@@ -47,6 +47,13 @@ path = "crates/rate-limit/src/shuttle_tests.rs"
 reason = "The contenders run the production store inside Shuttle, not node work admitted to the executor."
 
 [[permission]]
+bound = "One modeled sender per Shuttle execution offers at most three documents. The test closes the upload and joins the sender before the execution ends."
+items = ["thread::spawn"]
+owner = "The Elasticsearch upload closure model."
+path = "crates/connectors/elasticsearch/src/upload.rs"
+reason = "The sender races the caller closing the production upload boundary under Shuttle's scheduler. It runs only inside the bounded model."
+
+[[permission]]
 bound = "Three diagnostic contenders per disposable test process, each completing two synchronous keyed transactions and joined before state restoration and test completion."
 items = ["thread::spawn"]
 owner = "The rate-limit keyed-store diagnostic workload."
@@ -127,7 +134,7 @@ reason = "The CLI is not a node and has no executor; its printer blocks on the t
 bound = "One completion at a time, only while the operator waits at the prompt: each page of suggestions is one read-only request that ends by the client's retry deadline, and a continuation the server repeats ends the completion."
 items = ["task::block_in_place"]
 owner = "The CLI's completion prompt."
-path = "crates/nervix-cli/src/main.rs"
+path = "crates/nervix-cli/src/completion.rs"
 reason = "The CLI is not a node and has no executor. Its line editor asks for completions synchronously on the thread that runs the CLI's main task and reads the terminal, so the prompt leaves the runtime's context on that thread and waits there for one completion request while the runtime's workers keep the session running."
 
 [[permission]]
@@ -421,7 +428,7 @@ reason = "Test participants exercise this owner concurrently outside a node exec
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
 items = ["thread::spawn"]
 owner = "Ingestor quiesce and retained-payload Shuttle checks."
-path = "src/runtime/ingestor_quiesce.rs"
+path = "src/runtime/ingestor_quiesce_shuttle_tests.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
@@ -435,7 +442,7 @@ reason = "Test participants exercise this owner concurrently outside a node exec
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
 items = ["thread::spawn"]
 owner = "Kafka offset commit-barrier Shuttle checks."
-path = "src/runtime/kafka_offset_state.rs"
+path = "src/runtime/kafka_offset_state/tests/shuttle_checks.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
@@ -449,7 +456,7 @@ reason = "Test participants exercise this owner concurrently outside a node exec
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
 items = ["thread::spawn"]
 owner = "Materialized-state publication Shuttle checks."
-path = "src/runtime/materialized_state.rs"
+path = "src/runtime/materialized_state_tests.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
@@ -542,6 +549,13 @@ items = ["thread::spawn"]
 owner = "The storage key provider's replacement-versus-use Shuttle check."
 path = "crates/storage-keys/src/shuttle_tests.rs"
 reason = "The participants race the production publication owner inside Shuttle; they run no node work admitted to the executor."
+
+[[permission]]
+bound = "Four modeled participants hold an idle wait, end one wait, race one sign-in and apply two replacements and one replay. All four join before the final assertions."
+items = ["thread::spawn"]
+owner = "The consensus credential publication Shuttle check."
+path = "crates/consensus/src/credential_sessions.rs"
+reason = "The participants exercise the applied publication and the local authentication notification under Shuttle, outside the production executor."
 
 [[permission]]
 bound = "Two modeled threads per execution, one applied publication writer and one metadata reader, both joined before final assertions and execution completion."

@@ -18,10 +18,14 @@
 )]
 
 use error_stack::ResultExt as _;
+use nervix_branches::EpochLifetimes;
 
 use super::{
+    parametrizer_partition::copy_home::{HeldCopy, UsedBranch},
+    partition_claims::UnitPartitionTransition,
     state_snapshot_exchange::MaterializedSnapshotExchangeError,
-    state_snapshot_transfer::SealedSnapshotEnvelope, *,
+    state_snapshot_transfer::SealedSnapshotEnvelope,
+    *,
 };
 
 #[cfg(test)]
@@ -75,6 +79,7 @@ impl Iterator for MaterializedGenerationRead {
                     _identity: None,
                     branch: record.branch.clone(),
                     row: record.row.clone(),
+                    standing: record.standing,
                 })
             }
         }
@@ -105,10 +110,20 @@ impl MaterializedGenerationReadCache {
         {
             self.clear_unit(unit);
         }
-        let envelope = match runtime
-            .describe_materialized_snapshot_from(owner, &placement, None)
-            .await
-        {
+        let relay = RelayName::from(&placement.identifier);
+        let described = nervix_primitives::select! {
+            biased;
+            described = runtime.describe_materialized_snapshot_from(owner, &placement, None) => {
+                described
+            }
+            interrupt = runtime.wait_for_materialized_owner_change_or_stop(
+                &placement.domain,
+                &relay,
+                unit,
+                owner,
+            ) => Err(interrupt.into_exchange_error(owner, &placement)),
+        };
+        let envelope = match described {
             Ok(Some(envelope)) => envelope,
             Ok(None) => {
                 self.clear_unit(unit);
@@ -129,10 +144,23 @@ impl MaterializedGenerationReadCache {
         }
         // Return the previous cache admission before trying to retain its replacement.
         self.clear_unit(unit);
-        let (envelope, mut snapshot) = runtime
-            .fetch_described_materialized_snapshot(owner, &placement, schema, envelope)
-            .await
-            .change_context_lazy(|| MaterializedReadError::RemoteSnapshot {
+        let fetched = nervix_primitives::select! {
+            biased;
+            fetched = runtime.fetch_described_materialized_snapshot(
+                owner,
+                &placement,
+                schema,
+                envelope,
+            ) => fetched,
+            interrupt = runtime.wait_for_materialized_owner_change_or_stop(
+                &placement.domain,
+                &relay,
+                unit,
+                owner,
+            ) => Err(interrupt.into_exchange_error(owner, &placement)),
+        };
+        let (envelope, mut snapshot) =
+            fetched.change_context_lazy(|| MaterializedReadError::RemoteSnapshot {
                 target: owner.clone(),
                 placement: placement.clone(),
             })?;
@@ -161,6 +189,37 @@ impl CachedMaterializedGeneration {
         MaterializedGenerationRead::Snapshot {
             snapshot: self.snapshot.clone(),
             next: 0,
+        }
+    }
+}
+
+/// Why a remote materialized read stops waiting on its selected owner before that owner answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaterializedReadInterrupt {
+    /// An installed routing revision no longer names that owner for the relay unit.
+    OwnerChanged,
+    /// The domain stopped or left this node.
+    DomainStopped,
+}
+
+impl MaterializedReadInterrupt {
+    fn into_exchange_error(
+        self,
+        target: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+    ) -> Report<MaterializedSnapshotExchangeError> {
+        match self {
+            Self::OwnerChanged => Report::new(MaterializedSnapshotExchangeError::RemoteFailure {
+                target: target.clone(),
+                placement: placement.clone(),
+                failure: nervix_interconnect::RemoteOperationFailure::unavailable(
+                    nervix_interconnect::RemoteOperationSubject::state(&placement.to_remote()),
+                ),
+            }),
+            Self::DomainStopped => Report::new(MaterializedSnapshotExchangeError::DomainStopped {
+                target: target.clone(),
+                placement: placement.clone(),
+            }),
         }
     }
 }
@@ -523,6 +582,7 @@ impl Runtime {
                     _identity: None,
                     branch: record.branch,
                     row: record.row,
+                    standing: record.standing,
                 }));
             }
         }
@@ -565,10 +625,9 @@ impl Runtime {
     }
 
     /// Open the sealed snapshot this node persisted for `placement`, if it has one, within shares
-    /// of the state-read and bulk classes, which the read waits for while it holds nothing of
-    /// either. A share without room for the snapshot fails with the share it needs, and the open
-    /// runs again within it, so a full class holds the read back and never skips it. The shares
-    /// stay held for as long as the opened snapshot lives.
+    /// of state-read and Completion memory. An attempt that needs more room releases its shares
+    /// and runs again within the required size. The shares stay held for as long as the opened
+    /// snapshot lives.
     async fn open_stored_materialized_snapshot_within_shares(
         &self,
         routing: Option<&DomainRoutingSnapshot>,
@@ -585,7 +644,7 @@ impl Runtime {
                 |state_read| async move {
                     state_read
                         .within_allowance(
-                            nervix_execution::MemoryClass::Bulk,
+                            nervix_execution::DataKind::Completion,
                             RESTORE_STATE_WORKING_BYTES,
                             |bulk| async move {
                                 self.open_stored_materialized_snapshot(&bulk, routing, placement)
@@ -618,7 +677,7 @@ impl Runtime {
         let selected = placement.clone();
         let charge = executor
             .reserve(
-                nervix_execution::MemoryClass::Bulk,
+                nervix_execution::DataKind::Completion,
                 RESTORE_STATE_WORKING_BYTES,
             )
             .await
@@ -841,8 +900,9 @@ impl Runtime {
     }
 
     /// An external publisher supplies no field-hash contract. Cold lookups and transition reads
-    /// inspect the already bound unit publications and select the newest admitted origin. A key that
-    /// two partitions have since the same change reads the row of its own partition.
+    /// inspect the already bound unit publications. When the tables identify which branch a
+    /// row belongs to, the reader's branch takes precedence over copies of other branches.
+    /// The newest admitted origin still orders copies of the same branch.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -861,6 +921,8 @@ impl Runtime {
         /// decide.
         #[derive(PartialEq, Eq, PartialOrd, Ord)]
         struct Fit {
+            /// The partition tables identify this row as belonging to the reader's branch.
+            reader_branch: bool,
             /// The epoch whose record last showed where the row's branch goes on.
             epoch: Option<nervix_models::PartitionEpochNumber>,
             /// Whether the row lies in the unit of the reader's own partition. Older records of a key
@@ -869,6 +931,13 @@ impl Runtime {
             in_readers_unit: bool,
             /// Whether the row lies in the unit of the partition its record came from.
             own_unit: bool,
+            /// How the holding unit came to hold its copy in that epoch (`Claimed > Begun >
+            /// Retained`), matching [`Runtime::locate_partition_key`].
+            standing: nervix_models::InheritedCopyStanding,
+            /// Final deterministic tie-breaker when the reader itself names a partition. A read
+            /// that names no partition (`current.is_none()`) leaves equal-standing copies
+            /// ambiguous.
+            tie_break: Option<Unit>,
         }
         struct Candidate {
             record: MaterializedGenerationRecord,
@@ -876,9 +945,31 @@ impl Runtime {
         }
         let partitioning = routing.relay_partitioning(relay);
         let current = partitioning.unit_of(key).ok();
+        let reader_origin = key.as_ref().and_then(BranchKey::inherited_origin);
+        let parametrizer = routing
+            .relay_parametrizations
+            .get(relay)
+            .and_then(|parametrization| match parametrization {
+                nervix_models::ResolvedParametrization::Parametrized { parametrizer, .. } => {
+                    Some(parametrizer)
+                }
+                nervix_models::ResolvedParametrization::Unparametrized
+                | nervix_models::ResolvedParametrization::AwaitingTopology { .. } => None,
+            });
+        let mut transition = if partitioning.is_inherited()
+            && let Some(unit) = current
+            && let Some(plan) = routing.relay_transitions.get(relay)
+        {
+            Some(UnitPartitionTransition::for_unit(plan, partitioning, unit))
+        } else {
+            None
+        };
+        let continuing_branch = self.read_continues_branch(domain, transition.as_ref(), key);
         let units = routing.materialized_units(relay);
         let mut selected = None::<Candidate>;
         let mut ambiguous = false;
+        let mut several_rows = false;
+        let mut another_branch = false;
         for unit in units {
             nervix_primitives::task::consume_budget().await;
             if routing
@@ -913,10 +1004,42 @@ impl Runtime {
                 return Ok(Some(record));
             }
             let origin = record.branch.as_ref().and_then(BranchKey::inherited_origin);
+            if let (Some(branch_key), Some(reader_unit), Some(reader_origin), Some(parametrizer)) =
+                (key.as_ref(), current, reader_origin, parametrizer)
+                && self.row_belongs_to_another_branch(
+                    super::parametrizer_partition::copy_home::MaterializedRowCandidate {
+                        domain,
+                        parametrizer,
+                        reader_unit,
+                        reader_epoch: reader_origin.epoch,
+                        key: branch_key,
+                        candidate_unit: unit,
+                        candidate_origin: origin,
+                    },
+                )
+            {
+                continue;
+            }
+            let home = if let (Some(transition), Some(stored)) =
+                (transition.as_mut(), record.branch.as_ref())
+            {
+                transition.unit = unit;
+                let copy = HeldCopy::under(stored, transition);
+                self.partition_using(domain, transition, stored, copy)
+                    .map(|placed| placed.unit)
+            } else {
+                None
+            };
+            let reader_branch = home.is_some_and(|home| Some(home) == current);
+            another_branch |= home.is_some_and(|home| Some(home) != current);
+            several_rows |= selected.is_some();
             let fit = Fit {
+                reader_branch,
                 epoch: origin.map(|origin| origin.epoch),
                 in_readers_unit: current == Some(unit),
                 own_unit: partitioning.unit_of(&record.branch).ok() == Some(unit),
+                standing: record.standing,
+                tie_break: current.map(|_| unit),
             };
             match &selected {
                 Some(previous) if previous.fit > fit => {}
@@ -927,13 +1050,48 @@ impl Runtime {
                 }
             }
         }
-        if ambiguous {
+        // After successive expansions a row can outlive the table entry that named where its
+        // branch moved. When a continued branch has several rows to choose from, the row of
+        // another known branch provides no evidence of what the reader's own row contains.
+        let continues_without_a_match = continuing_branch
+            && several_rows
+            && another_branch
+            && selected
+                .as_ref()
+                .is_some_and(|candidate| !candidate.fit.reader_branch);
+        if ambiguous || continues_without_a_match {
             return Err(Report::new(MaterializedReadError::AmbiguousCopies {
                 domain: domain.clone(),
                 relay: relay.clone(),
             }));
         }
         Ok(selected.map(|candidate| candidate.record))
+    }
+
+    /// Whether the read's partition goes on with a branch that began before this change.
+    fn read_continues_branch(
+        &self,
+        domain: &DomainName,
+        transition: Option<&UnitPartitionTransition>,
+        key: &Option<BranchKey>,
+    ) -> bool {
+        let (Some(transition), Some(key)) = (transition, key) else {
+            return false;
+        };
+        let Ok(Some(incarnation)) = self.transition_branch_incarnation(domain, transition, key)
+        else {
+            return false;
+        };
+        !EpochLifetimes::of(transition.epoch).include(incarnation)
+            && self.goes_on(
+                domain,
+                transition,
+                key,
+                UsedBranch {
+                    unit: transition.unit,
+                    incarnation,
+                },
+            )
     }
 
     /// The values `read` asks for, from the row `unit` of the relay holds for its key: locally,
@@ -1107,6 +1265,69 @@ impl Runtime {
         Ok(records.into())
     }
 
+    /// Resolves once an installed routing revision of `domain` no longer names `owner` as the
+    /// owner of `unit` of `relay`, or once `domain` stops or leaves this node. Pends forever when
+    /// this runtime holds no installed routing publication for `domain` (as in isolated unit
+    /// fixtures).
+    async fn wait_for_materialized_owner_change_or_stop(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        owner: &ClusterNodeName,
+    ) -> MaterializedReadInterrupt {
+        let mut revisions = self.subscribe_installed_routing_revisions();
+        let mut domain_states = self.subscribe_domain_state();
+        let Some(initial_status) = self.published_domain_status(domain) else {
+            return std::future::pending().await;
+        };
+        if matches!(initial_status, nervix_models::DomainStatus::Stopped) {
+            return MaterializedReadInterrupt::DomainStopped;
+        }
+        let Some(published) = self.domain_routing(domain) else {
+            return std::future::pending().await;
+        };
+        let installed_revision = *revisions.borrow_and_update();
+        if installed_revision == 0
+            && published
+                .load()
+                .materialized_stream_owner_of(relay, unit)
+                .is_none()
+        {
+            return std::future::pending().await;
+        }
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            revisions.borrow_and_update();
+            domain_states.borrow_and_update();
+            let stopped = match self.published_domain_status(domain) {
+                Some(status) => matches!(status, nervix_models::DomainStatus::Stopped),
+                None => true,
+            };
+            if stopped {
+                return MaterializedReadInterrupt::DomainStopped;
+            }
+            let current_owner = self
+                .domain_routing(domain)
+                .and_then(|published| published.load().materialized_stream_owner_of(relay, unit));
+            if current_owner.as_ref() != Some(owner) {
+                return MaterializedReadInterrupt::OwnerChanged;
+            }
+            nervix_primitives::select! {
+                changed = revisions.changed() => {
+                    if changed.is_err() {
+                        return MaterializedReadInterrupt::DomainStopped;
+                    }
+                }
+                changed = domain_states.changed() => {
+                    if changed.is_err() {
+                        return MaterializedReadInterrupt::DomainStopped;
+                    }
+                }
+            }
+        }
+    }
+
     /// The record of exactly one branch of one relay, read from the node that owns the branch's
     /// unit.
     async fn remote_materialized_record(
@@ -1135,12 +1356,23 @@ impl Runtime {
                 relay: relay.clone(),
                 branch: branch_key.clone(),
             })?;
-        let restored = MaterializedReadError::from_remote_snapshot_result(
-            self.fetch_sealed_materialized_snapshot(target_node_id, &placement, schema, None)
-                .await,
-            target_node_id,
-            placement,
-        )?;
+        let fetched = nervix_primitives::select! {
+            biased;
+            fetched = self.fetch_sealed_materialized_snapshot(
+                target_node_id,
+                &placement,
+                schema,
+                None,
+            ) => fetched,
+            interrupt = self.wait_for_materialized_owner_change_or_stop(
+                domain,
+                relay,
+                unit,
+                target_node_id,
+            ) => Err(interrupt.into_exchange_error(target_node_id, &placement)),
+        };
+        let restored =
+            MaterializedReadError::from_remote_snapshot_result(fetched, target_node_id, placement)?;
         let Some(restored) = restored else {
             return Ok(None);
         };
@@ -1152,6 +1384,7 @@ impl Runtime {
                 _identity: None,
                 branch: record.branch,
                 row: record.row,
+                standing: record.standing,
             }))
     }
 
@@ -1382,7 +1615,7 @@ mod tests {
     };
 
     #[nervix_primitives::test]
-    async fn stored_materialized_reads_open_containers_larger_than_the_bulk_budget() {
+    async fn stored_materialized_reads_open_containers_larger_than_the_decode_budget() {
         use meticulous::ResultExt as _;
 
         use super::super::state_store::generation::CheckpointMetadata;
@@ -1392,9 +1625,29 @@ mod tests {
         let db = fjall::Database::builder(root.path())
             .open()
             .expect("database opens");
-        let runtime =
-            Runtime::with_persistence(Some(db), nervix_models::StateSnapshotInterval::DEFAULT)
-                .expect("persistent runtime opens");
+        let config = nervix_execution::ExecutionConfig::default();
+        let reader = nervix_execution::Executor::new(nervix_execution::ExecutionConfig {
+            data: nervix_execution::DataLimits {
+                data: ubyte::ByteUnit::Mebibyte(12),
+                ..config.data
+            },
+            limits: nervix_execution::OperationLimits {
+                relay_encoded_bytes: ubyte::ByteUnit::Mebibyte(1),
+                relay_decoded_bytes: ubyte::ByteUnit::Mebibyte(1),
+                relay_scratch_bytes: ubyte::ByteUnit::Mebibyte(1),
+                ..config.limits
+            },
+            ..config
+        })
+        .assured("the reader can admit a pair of relay batches");
+        let runtime = Runtime::with_environment(
+            crate::runtime::RuntimeEnvironment {
+                db: Some(db),
+                ..crate::runtime::RuntimeEnvironment::transient(reader)
+            },
+            crate::runtime::RuntimeSettings::default(),
+        )
+        .assured("the persistent reader opens");
         let rows = (0..80)
             .map(|index| MaterializedGenerationRecord {
                 _identity: None,
@@ -1403,32 +1656,22 @@ mod tests {
                     "payload".to_string(),
                     RuntimeValue::String("p".repeat(512 * 1024)),
                 )]),
+                standing: Default::default(),
             })
             .collect::<Vec<_>>();
         let schema = rows[0].row.arrow_schema();
-        let generation = MaterializedGeneration::new(80, 0, 80, schema.clone(), rows);
-        // Sealing a full section takes several times the section in bulk memory, which a node
-        // whose bulk class is this read's default does not have: the container is sealed by a
-        // node of a larger class, and read back here.
-        let sealing = nervix_execution::Executor::new(nervix_execution::ExecutionConfig {
-            budgets: nervix_execution::MemoryBudgets {
-                bulk: ubyte::ByteUnit::Mebibyte(128),
-                ..nervix_execution::MemoryBudgets::default()
-            },
-            ..nervix_execution::ExecutionConfig::default()
-        })
-        .assured("a larger bulk class is a valid configuration");
+        let generation = MaterializedGeneration::new(80, 80, schema.clone(), rows);
+        let sealing = nervix_execution::Executor::default();
         let sealed = generation
             .seal(&sealing, &runtime.inner.snapshot_staging)
             .await
             .assured("bounded groups seal");
-        let bulk = runtime
+        let decode_ceiling = runtime
             .executor()
-            .memory(nervix_execution::MemoryClass::Bulk)
-            .capacity_bytes;
+            .budget_capacity(nervix_execution::DataKind::Completion);
         assert!(
-            sealed.descriptor.length > bulk,
-            "the container is larger than the reading node's bulk class"
+            sealed.descriptor.length > decode_ceiling,
+            "the complete container could never fit in the reader's working set"
         );
         let placement = RuntimeStatePlacement {
             checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
@@ -1473,7 +1716,7 @@ mod tests {
         let restored = runtime
             .open_stored_materialized_snapshot(&runtime.inner.executor, Some(&routing), &placement)
             .await
-            .assured("stored read fits the default bulk budget")
+            .assured("the stored read fits in bounded pieces")
             .expect("the persisted generation exists");
         assert_eq!(restored.revision, 80);
         assert_eq!(restored.branch_generation, 80);

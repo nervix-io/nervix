@@ -13,10 +13,12 @@ use nervix_models::{
     ClusterNodeName, CommittedNodeRecord, DomainName, ModelKind, ModelName, NodePolicy, NodeRef,
     NodeRuleScope, NodeUnitRef, ScheduledDomain, Unit,
 };
+use nonzero_ext::nonzero;
 
 use super::*;
 use crate::registry::{
     graph::ActiveGraph,
+    memory_fixtures::{ShopServers, reported_topics, shop, shop_graph},
     scheduler::{committed_record, uniform_capabilities},
     test_fixtures::{example_graph_models, named, node_placement},
     view::Registry,
@@ -480,6 +482,73 @@ fn a_unit_no_node_admits_keeps_its_last_assignment_and_waits() {
     assert_eq!(
         judgement.state_of(&single("scorer")),
         Some(&UnitRuleState::Satisfied)
+    );
+}
+
+#[test]
+fn a_graph_node_names_the_rule_it_waits_for_before_its_partitions_are_known() {
+    let graph = shop_graph(
+        "
+        CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED
+          MAX BRANCHES 3000 EVICT LRU;
+        CREATE RELAY incoming SCHEMA orders PARAMETRIZED BY by_tenant;
+        CREATE RELAY elsewhere SCHEMA orders PARAMETRIZED BY by_tenant;
+        CREATE KAFKA TOPIC INGESTOR reader FROM broker TOPIC 'orders' OFFSET BY DOMAIN
+          INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND DECODE USING order_codec
+          TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+            FLUSH EACH 1s MAX BATCH SIZE 1MiB
+          TO elsewhere INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+            FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+        CREATE PLACEMENT eu_only FOR reader, incoming REQUIRE NODES WHERE tag('zone') = 'eu';
+        ",
+    );
+    let servers = ShopServers::with_room(&[None, None, None]);
+    let unobserved = servers.schedule(&graph, 0, None, None);
+    let untagged = records([&[], &[], &[]]);
+
+    let judgement = judge(&graph, &shop(), &unobserved, &untagged);
+    assert_eq!(
+        judgement.units,
+        [],
+        "no unit exists before the topic is observed"
+    );
+    let waiting = |kind, name: &str| AwaitingNodeReport {
+        node: NodeRef::new(kind, named::<ModelName>(name)),
+        rules: vec![named("eu_only")],
+    };
+    let mut awaiting = judgement.awaiting.clone();
+    awaiting.sort_by(|left, right| left.node.cmp(&right.node));
+    assert_eq!(
+        awaiting,
+        [
+            waiting(ModelKind::Ingestor, "reader"),
+            waiting(ModelKind::Relay, "incoming"),
+        ],
+        "only what the rule covers waits for it"
+    );
+    let tagged = judge(
+        &graph,
+        &shop(),
+        &unobserved,
+        &records([&[], &["zone=eu"], &[]]),
+    );
+    assert_eq!(
+        tagged.awaiting,
+        [],
+        "node-2 could run whatever the topic brings"
+    );
+
+    let observed = servers.place_observed(
+        &graph,
+        Some(&unobserved),
+        &reported_topics(&graph, nonzero!(3u32)),
+    );
+    let judgement = judge(&graph, &shop(), &observed, &untagged);
+    assert_eq!(judgement.awaiting, [], "from now on its units wait");
+    assert_eq!(
+        judgement.count().waiting,
+        6,
+        "three instances of the reader and three partitions of the relay"
     );
 }
 

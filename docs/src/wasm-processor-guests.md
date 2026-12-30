@@ -621,10 +621,10 @@ the instance it is handed to. The Rust SDK's snapshot envelope permits a restore
 change if the domain type, branch key, and input and output schemas match. Guests with their own
 snapshot format decide whether a domain name change is valid for their application state.
 
-A branch evicted for its `TTL` or the branch limit stops without a quiesce flush, but its
-state stays with its owner: when the same branch key appears again on that node, its new instance
-restores the newest save that branch made. A node that has taken the processor over since starts the
-key with a fresh guest.
+A branch evicted for its `TTL` or the branch limit stops without a quiesce flush, and its guest
+state ends with it: when the same branch key appears again, it begins a new branch whose instance
+starts without a `nervix_load_state` call, as a branch seen for the first time does. See [WASM State
+And Recovery](wasm-state.md).
 
 A zero-length `nervix_dump_state` result saves no state at all: the next instance is initialized
 without a `nervix_load_state` call. A guest whose computation state can be empty therefore wraps it
@@ -654,7 +654,9 @@ keeps the generation. When an owner is lost and its state is recovered without i
 recovery starts a new generation for every branch of the processor in the same schedule
 publication that names the new owner. The checkpoint the recovery selects for a branch continues in
 that generation; a branch with no surviving checkpoint of the generation being replaced starts
-fresh, and `SHOW CLUSTER STATUS` reports it as a `wasm_processor` reset. A recovery whose
+fresh, and `SHOW CLUSTER STATUS` reports it as a `wasm_processor` reset. A branch that is moving
+between partitions at that moment is the exception: it goes on with the state of the partition that
+[still holds it](./shutdown.md#when-the-former-owner-is-gone). A recovery whose
 preparation fails, including one whose new owner cannot restore a staged checkpoint, starts every
 branch fresh the same way, whatever `ON REJECTED STATE` declares. One that runs past its budget,
 `OWNERSHIP_FORCED_RECOVERY_BUDGET`, resets nothing: the recovery is not published, every checkpoint stays
@@ -812,14 +814,11 @@ handles one callback at a time, in this order:
 6. Only then does the branch run its next callback.
 
 Nothing here waits for a disk or for another node. The copies of the newest save follow on their
-own, as those of a window or a deduplicator do. Nervix offers the newest save to the processor's
-replicas at most once per `--runtime-state-publication-interval`, one second by default. It writes
-the newest save to the owner's disk every `RUNTIME_STATE_SNAPSHOT_INTERVAL`, thirty seconds by
-default, before it describes a save to a replica, and once more when the branch stops. A slow
-disk, or a replica that is slow, failing or gone, therefore holds up no input and refuses none, and
-its copy catches up once it can be made. `SHOW CLUSTER STATUS` lists the replicas the schedule
-assigns. [Recovery, Replay And Duplicates](#recovery-replay-and-duplicates) says what the time
-between two copies means when an owner is lost.
+own, [like those of every other state](shutdown.md#saving-state). A slow disk, or a replica that is
+slow, failing or gone, therefore holds up no input and refuses none, and its copy catches up once it
+can be made. `SHOW CLUSTER STATUS` lists the replicas the schedule assigns. [Recovery, Replay And
+Duplicates](#recovery-replay-and-duplicates) says what the time between two copies means when an
+owner is lost.
 
 Declare the optional input mode after `FROM` and its optional `COLLECT FOR`, before
 `USING RESOURCE`; see [Shared Input And Parametrization Contracts](processors.md#shared-input-and-parametrization-contracts).

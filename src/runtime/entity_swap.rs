@@ -29,7 +29,7 @@ use error_stack::ResultExt as _;
 use super::{
     entity_swap_restore::{
         EntitySwapJournal, EntitySwapStepIndex, GeneratorUnitSwap, IngestorSwap, PlacementSwap,
-        ProcessorUnitSwap, ReingestorSwap,
+        ProcessorUnitSwap, ReboundNodeSwap, ReingestorSwap,
     },
     ingestor_start::RetiringIngestorInput,
     partition_claims::UnitPartitionTransition,
@@ -45,6 +45,15 @@ pub(super) struct EntitySwapContext<'s, 'r> {
     pub(super) revision: &'s Arc<ExecutionRevision>,
     pub(super) registrations: &'s InstalledRegistrations<'r>,
     pub(super) local_node_id: Option<&'s ClusterNodeName>,
+}
+
+/// The task that copied the branches of a unit to this node, taken from the unit's placement to be
+/// replaced, with what its successor takes over from it.
+struct ReplacedBranchCopies {
+    task: JoinHandle<()>,
+    /// Where every task that copies the unit tells a sync that it finished a round.
+    copies: UnitCopies,
+    shutdown: watch::Sender<bool>,
 }
 
 /// What a swap's change does to one processor it replaces or moves.
@@ -78,11 +87,14 @@ impl ProcessorChange {
                 // each branch of the previous task releases them in that key's order as it hands
                 // over, before the replacement takes any input.
                 nervix_models::StatePurge::ReordererBuffer => ends_state = true,
-                // Window, correlator, inferencer and WASM state is carried through the branch
-                // handoff rather than persisted per keyspace, so their replacements start from the
-                // flushed snapshot instead of a purge.
+                // Each branch of the previous task cuts and reports the records that still wait in
+                // it as it hands over, and leaves a saved copy without any, so the replacement
+                // starts with none and there is nothing to purge.
+                nervix_models::StatePurge::CorrelationBuffer => {}
+                // Window, inferencer and WASM state is carried through the branch handoff rather
+                // than persisted per keyspace, so their replacements start from the flushed
+                // snapshot instead of a purge.
                 nervix_models::StatePurge::WindowAccumulator
-                | nervix_models::StatePurge::CorrelationBuffer
                 | nervix_models::StatePurge::InferencerWarmState
                 | nervix_models::StatePurge::WasmGuestState => {}
             }
@@ -127,11 +139,33 @@ impl ProcessorChange {
 }
 
 /// What a swap finishes only once nothing else of it can fail: deleting state that only the
-/// previous execution reads, then starting the replacements of the processor units it stopped.
+/// previous execution reads, committing staged parametrizer partitions, then starting the
+/// replacements of the processor units and materialized relay state tasks it stopped.
 #[derive(Default)]
 pub(super) struct DeferredSwapWork {
     purges: Vec<SwapStatePurge>,
     processor_units: Vec<ProcessorUnitAttach>,
+    relay_state_tasks: Vec<DeferredRelayStateTask>,
+}
+
+/// Which journal step recorded a deferred materialized relay state task's placement swap.
+pub(super) enum DeferredRelayStateStep {
+    Rebound(EntitySwapStepIndex<ReboundNodeSwap>),
+    RelayTransition(EntitySwapStepIndex<PlacementSwap>),
+}
+
+/// A materialized relay unit's replacement state task, deferred until the local swap can no longer
+/// fail so it neither overwrites published holdings nor claims and forgets remote rows before
+/// commit.
+pub(super) struct DeferredRelayStateTask {
+    pub(super) relay: RelayName,
+    pub(super) unit: Unit,
+    pub(super) services: Arc<RelayBoundaryServices>,
+    pub(super) holding: bool,
+    pub(super) state: MaterializedRelayStateOriginator,
+    pub(super) parametrizer: Option<ParametrizerName>,
+    pub(super) transition: Option<UnitPartitionTransition>,
+    pub(super) step: DeferredRelayStateStep,
 }
 
 /// State a swap deletes because only the previous execution reads it.
@@ -175,6 +209,10 @@ impl DeferredSwapWork {
 
     fn attach_later(&mut self, attach: ProcessorUnitAttach) {
         self.processor_units.push(attach);
+    }
+
+    pub(super) fn start_relay_state_later(&mut self, task: DeferredRelayStateTask) {
+        self.relay_state_tasks.push(task);
     }
 }
 
@@ -244,9 +282,10 @@ impl Runtime {
     }
 
     /// Finishes the deferred work of a swap once nothing else of it can fail. Every stored state
-    /// is deleted before any state held in memory is dropped, so a deletion that fails leaves each
-    /// deleted entity's state in memory, where its restored task reads it.
-    pub(super) fn complete_deferred_swap_work(
+    /// is deleted before any state held in memory is dropped, staged parametrizer partitions are
+    /// committed, and only then do deferred processor units and materialized relay state tasks
+    /// start their replacements.
+    pub(super) async fn complete_deferred_swap_work(
         &self,
         domain: &DomainName,
         registrations: &InstalledRegistrations<'_>,
@@ -257,6 +296,7 @@ impl Runtime {
         let DeferredSwapWork {
             purges,
             processor_units,
+            relay_state_tasks,
         } = deferred;
         for purge in &purges {
             match purge {
@@ -278,10 +318,75 @@ impl Runtime {
                 }
             }
         }
+        // Every fallible step of the swap has succeeded; activate staged parametrizer partitions
+        // before starting deferred processor and materialized relay units that read them.
+        self.commit_swapped_parametrizer_partitions(domain).await;
         for attach in processor_units {
             self.attach_processor_unit(domain, registrations, attach, journal)?;
         }
+        for relay_state in relay_state_tasks {
+            self.start_deferred_relay_state_task(domain, relay_state, journal);
+        }
         Ok(())
+    }
+
+    /// Starts one deferred materialized relay state task after the swap passed its point of no
+    /// return, registering its local consumer when the unit is not holding-only.
+    fn start_deferred_relay_state_task(
+        &self,
+        domain: &DomainName,
+        deferred: DeferredRelayStateTask,
+        journal: &mut EntitySwapJournal,
+    ) {
+        let DeferredRelayStateTask {
+            relay,
+            unit,
+            services,
+            holding,
+            state,
+            parametrizer,
+            transition,
+            step,
+        } = deferred;
+        let (receiver, registered) = if holding {
+            (services.dormant_unit_fan_in(AckMode::Detached, unit), None)
+        } else {
+            (
+                services.add_local_unit_runtime_consumer(AckMode::Detached, unit),
+                Some(services.clone()),
+            )
+        };
+        let task = self.spawn_relay_state_task(
+            domain,
+            RelayStateTaskSpec {
+                relay: relay.clone(),
+                unit,
+                partitioning: services.partitioning,
+                state,
+                parametrizer,
+                receiver,
+                transition,
+                parked_capacity: services.owner_capacity(),
+            },
+        );
+        if let Some(mut execution) = self.inner.executions.get_mut(domain) {
+            execution
+                .relay_state_tasks
+                .insert(RelayUnitRef::new(relay, unit), task);
+        }
+        match step {
+            DeferredRelayStateStep::Rebound(step) => {
+                journal
+                    .step(step)
+                    .placement()
+                    .record_state_task_started(unit, registered);
+            }
+            DeferredRelayStateStep::RelayTransition(step) => {
+                journal
+                    .step(step)
+                    .record_state_task_started(unit, registered);
+            }
+        }
     }
 
     /// Replaces the task that copies the branches of a unit to this node, for every unit of
@@ -302,8 +407,10 @@ impl Runtime {
         entities: &[NodeRef],
         installed: Option<&ExecutionRevision>,
         revision: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
     ) {
-        let Some(installed) = installed else {
+        // A node without a name in a cluster runs the whole graph itself and copies nothing.
+        let (Some(installed), Some(local_node_id)) = (installed, local_node_id) else {
             return;
         };
         for entity in entities {
@@ -321,23 +428,39 @@ impl Runtime {
             for unit in node.units.keys() {
                 nervix_primitives::task::consume_budget().await;
                 let owner = NodeUnitRef::new(entity.clone(), *unit);
-                let (copying, shutdown) = {
+                let replaced = {
                     let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                         return;
                     };
-                    let copying = match execution.placement_tasks.get_mut(&owner) {
-                        Some(tasks) => tasks.branch_copies.take(),
-                        None => None,
+                    let shutdown = execution.shutdown.clone();
+                    let Some(tasks) = execution.placement_tasks.get_mut(&owner) else {
+                        continue;
                     };
-                    (copying, execution.shutdown.clone())
+                    let Some(task) = tasks.branch_copies.take() else {
+                        continue;
+                    };
+                    ReplacedBranchCopies {
+                        task,
+                        copies: tasks.copies.clone(),
+                        shutdown,
+                    }
                 };
-                let Some(copying) = copying else {
-                    continue;
-                };
-                copying.abort();
-                copying.join_after_shutdown("replica branch copies").await;
+                replaced.task.abort();
+                replaced
+                    .task
+                    .join_after_shutdown("replica branch copies")
+                    .await;
+                // The unit's other tasks go on, and with them a sync that follows its copies.
+                replaced.copies.forget_branches();
                 let restarted = self
-                    .restart_branch_state_replica_poll_task(&shutdown, domain, node, *unit)
+                    .restart_branch_state_replica_poll_task(
+                        &replaced.shutdown,
+                        domain,
+                        node,
+                        *unit,
+                        local_node_id,
+                        replaced.copies,
+                    )
                     .assured(
                         "the swap published the unit's identity, and the task this replaces was \
                          placed in the unit's committed history",
@@ -543,31 +666,6 @@ impl Runtime {
                 .parametrization
                 .parametrizer()
                 .cloned();
-            let mut state_tasks = Vec::with_capacity(states.len());
-            for (unit, state) in states {
-                let (receiver, registered) = if desired_node.is_holding_unit(unit) {
-                    (services.dormant_unit_fan_in(AckMode::Detached, unit), None)
-                } else {
-                    (
-                        services.add_local_unit_runtime_consumer(AckMode::Detached, unit),
-                        Some(services.clone()),
-                    )
-                };
-                let task = self.spawn_relay_state_task(
-                    domain,
-                    RelayStateTaskSpec {
-                        relay: relay.clone(),
-                        unit,
-                        partitioning: services.partitioning,
-                        state,
-                        parametrizer: parametrizer.clone(),
-                        receiver,
-                        transition: UnitPartitionTransition::of(desired_node, unit),
-                        parked_capacity: services.owner_capacity(),
-                    },
-                );
-                state_tasks.push((unit, task, registered));
-            }
             if let Some(mut execution) = self.inner.executions.get_mut(domain) {
                 for (unit, tasks) in placement.tasks {
                     execution
@@ -575,14 +673,18 @@ impl Runtime {
                         .insert(NodeUnitRef::new(entity.clone(), unit), tasks);
                     journal.step(step).record_installed(unit);
                 }
-                for (unit, task, registered) in state_tasks {
-                    execution
-                        .relay_state_tasks
-                        .insert(RelayUnitRef::new(relay.clone(), unit), task);
-                    journal
-                        .step(step)
-                        .record_state_task_started(unit, registered);
-                }
+            }
+            for (unit, state) in states {
+                deferred.start_relay_state_later(DeferredRelayStateTask {
+                    relay: relay.clone(),
+                    unit,
+                    services: services.clone(),
+                    holding: desired_node.is_holding_unit(unit),
+                    state,
+                    parametrizer: parametrizer.clone(),
+                    transition: UnitPartitionTransition::of(desired_node, unit),
+                    step: DeferredRelayStateStep::RelayTransition(step),
+                });
             }
         }
         if was_materialized && !desired_materialized {
@@ -618,7 +720,13 @@ impl Runtime {
         for unit in self.running_ingestor_units(domain, &ingestor) {
             nervix_primitives::task::consume_budget().await;
             self.keep_ingestor_listener(context.revision, &ingestor, unit, context.local_node_id);
-            self.stop_ingestor_unit(domain, &ingestor, unit, RouteStop::Finish)
+            let route_stop = Self::ingestor_swap_route_stop(
+                context.revision,
+                &ingestor,
+                unit,
+                context.local_node_id,
+            );
+            self.stop_ingestor_unit(domain, &ingestor, unit, route_stop)
                 .await
                 .change_context_lazy(build)?;
             journal.step(step).record_stopped(unit);
@@ -645,6 +753,7 @@ impl Runtime {
         domain: &DomainName,
         entity: &NodeRef,
         revision: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
         let build = || RuntimeError::build_domain_execution(domain);
@@ -711,10 +820,11 @@ impl Runtime {
                 entrypoints: old_entrypoints,
             }
         };
+        let route_stop = Self::reingestor_swap_route_stop(revision, entity, local_node_id);
         // A route that waits for the owner of a branch's partition holds up the task that feeds it,
         // so each route learns of its stop first.
         for route in &old_entrypoints {
-            route.begin_stop(RouteStop::Finish);
+            route.begin_stop(route_stop);
         }
         // The tasks end first: what they flush goes to the routes, which finish it afterwards.
         for task in old_tasks {
@@ -723,7 +833,7 @@ impl Runtime {
         }
         for runtime in old_entrypoints {
             nervix_primitives::task::consume_budget().await;
-            runtime.stop(RouteStop::Finish).await;
+            runtime.stop(route_stop).await;
         }
         Ok(())
     }

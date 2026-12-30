@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{DataKind, Executor};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, RemoteAckRegistration,
 };
@@ -90,8 +90,12 @@ impl CorrelationCase {
         };
         let owners = RemoteDispatchRegistry::new(capacity);
         let executor = Executor::default();
-        let snapshot = executor.snapshot().relay_memory;
-        assert_eq!(snapshot.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().data.total_bytes, 0);
+        // Record storage is transfer work: it may take the total up to Data and the Transfer Extra.
+        let memory_capacity = executor
+            .data_limits()
+            .ceiling(DataKind::Transfer)
+            .assured("the default Data and Transfer Extra add up to a byte count");
         let mut case = Self {
             owners,
             executor,
@@ -106,7 +110,7 @@ impl CorrelationCase {
             // Captured sweep policy occupies one header in the same allocation. It stays charged
             // until the last attached record ends, independently of the number of empty rows.
             bytes_per_delivery: std::mem::size_of::<DeliveryRow>(),
-            memory_capacity: snapshot.capacity_bytes,
+            memory_capacity,
         };
         case.assert_matches();
         for chunk in bytes.get(1..).unwrap_or_default().chunks(STEP_BYTES) {
@@ -247,23 +251,23 @@ impl CorrelationCase {
         let available = self
             .memory_capacity
             .checked_sub(reserved)
-            .assured("bounded deliveries fit in the relay budget");
+            .assured("bounded deliveries fit in the room for transfer work");
         let reservation = self
             .executor
-            .try_reserve(MemoryClass::Relay, available)
-            .assured("this case is the executor's sole relay-memory owner");
+            .try_reserve(nervix_execution::DataKind::Transfer, available)
+            .assured("this case is the sole owner of the executor's total");
         let rows = self.rows(1 + usize::from(parameter % 4), mask | 1);
         self.model.refuse(&rows.records);
         let error = self
             .owners
             .register_acks(&self.executor, Self::node(parameter), rows.acks)
-            .expect_err("record storage cannot fit while the full relay budget is held");
+            .expect_err("record storage cannot fit while all of its room is held");
         assert_eq!(
             *error.current_context(),
             RemoteDispatchError::CorrelationMemory
         );
         assert_eq!(
-            self.executor.snapshot().relay_memory.reserved_bytes,
+            self.executor.snapshot().data.total_bytes,
             self.memory_capacity
         );
         drop(reservation);
@@ -343,10 +347,16 @@ impl CorrelationCase {
                 assert_eq!(self.owners.progress_ack(id, sequence, parked), expected);
             }
             9 => self.resolve(id, AckOutcome::Ack),
-            10 => self.resolve(
-                id,
-                AckOutcome::NoAck(format!("receiver refusal {parameter}")),
-            ),
+            10 => {
+                if mask & 1 != 0 {
+                    self.resolve(id, AckOutcome::Stopped);
+                } else {
+                    self.resolve(
+                        id,
+                        AckOutcome::NoAck(format!("receiver refusal {parameter}")),
+                    );
+                }
+            }
             11 => {
                 self.model.finish(id, None);
                 self.owners.clear_ack(id);
@@ -377,13 +387,11 @@ impl CorrelationCase {
         assert_eq!(self.owners.admissions.len(), self.model.free[1].len());
         assert_eq!(self.owners.deliveries.is_closed(), self.model.closed);
         assert_eq!(self.owners.admissions.is_closed(), self.model.closed);
-        let memory = self.executor.snapshot().relay_memory;
         assert_eq!(
-            memory.reserved_bytes,
+            self.executor.snapshot().data.total_bytes,
             self.model
                 .memory(self.bytes_per_row, self.bytes_per_delivery)
         );
-        assert_eq!(memory.capacity_bytes, self.memory_capacity);
         assert_eq!(self.records.len(), self.model.records.len());
         for (actual, expected) in self.records.iter_mut().zip(&self.model.records) {
             actual.assert_matches(expected);
@@ -453,7 +461,7 @@ impl CorrelationCase {
                 );
             }
         }
-        assert_eq!(self.executor.snapshot().relay_memory.reserved_bytes, 0);
+        assert_eq!(self.executor.snapshot().data.total_bytes, 0);
         self.shutdown();
         self.assert_matches();
         self.shutdown();

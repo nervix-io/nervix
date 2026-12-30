@@ -140,7 +140,8 @@ ownership. State the target contract and name any contradiction and the layer it
 - Define keywords and type literals as shared case-insensitive tokens. Original spelling may
   survive for diagnostics. Prohibit undeclared words and grammar-local string matches.
   Compose multi-word logical keywords as single parsing and completion units. Exception: names
-  Nervix defines inside option blocks (`CONFIG`, `PROPERTIES`, closed `VALUES`) are still
+  Nervix defines inside option blocks (client `CONFIG`/`INGESTOR`/`EMITTER`/`QUERY`, protobuf
+  `CONFIG`, emitter `PROPERTIES`, closed `VALUES`) are still
   declared tokens, but match and complete in lower case only, in their exact declared spelling;
   other letter cases are syntax errors at the word.
 - Use underscore grammar labels (`field_name`, `string_literal`) and space-separated,
@@ -235,10 +236,14 @@ ownership. State the target contract and name any contradiction and the layer it
 - Every public listener enforces its declared
   [listener bounds](docs/src/node-settings.md#listener-bounds), node capabilities logged at startup
   and shown in `DESCRIBE CLUSTER`: a connection ceiling, request-head, TLS-handshake and idle
-  deadlines, keepalive, and body and message caps charged to an executor memory class before the
-  bytes are held. Excess gets a typed refusal. An accept failure never stops an accept loop, the
-  interconnect's included, and a node-local one waits the declared pause. The replacement for
-  class-based buffer charges is specified in [Node memory and CPU](#node-memory-and-cpu).
+  deadlines, keepalive, and body and message caps. Graph endpoint WebSockets use the committed
+  cluster frame and message limits. HTTP body storage and endpoint WebSocket frame and message
+  allocations reserve in Data as new work from a source before they hold payload bytes.
+  A listener waiting for Data pauses its read and the deadline that
+  would expire while the client waits for the node. Protocol size limits still produce a typed
+  refusal. The listener bounds document the transport buffers covered by their own size and
+  concurrency limits. An accept failure never stops an accept loop, the interconnect's included,
+  and a node-local one waits the declared pause.
 - A consensus append-stream adapter consumes the caller's first request before attempting peer
   admission, so the caller's retry and cancellation gates also govern immediate failures. Leading
   empty probes use management capacity, where an unconfirmed first-data prefix is checked before
@@ -358,7 +363,11 @@ checklists.
   the registry names no connector driver crate
   ([Entity declarations](docs/src/connector-contract.md#entity-declarations) owns the checklist).
 - Plexus writes only the modes each entity declares, with `MODE NO ACK`, `MODE ACK SEQUENTIAL`,
-  `MODE ACK PARALLEL MAX <n>` or a request-response `MODE ACK` as appropriate. Transport levers
+  `MODE ACK PARALLEL MAX <n>` or a request-response `MODE ACK` as appropriate. An emitter entity
+  whose write completes synchronously in process (such as `PROMETHEUS EXPOSITION`) may declare no
+  publishing modes (`publishing_modes: &[]`) and omit `MODE`; its typed execution plan explicitly
+  carries no reopen policy (`EmitterReopenPolicy::None`), never a hidden retry default, and the
+  host accepts no reopen policy only for an entity that declares none. Transport levers
   are entity options, not mode variants. External locators are string literals validated by the
   entity and sent with their spelling intact; Nervix references stay typed identifiers.
 - Every connector client declares its `CONFIG` keys, types, presence/defaults, confidentiality,
@@ -411,13 +420,15 @@ checklists.
   `just validate-connector-capabilities`. The generated capability matrix is checked against the
   declarations by `just validate-connector-matrix`. Unit tests never replace required scenarios
   or concurrency evidence.
-- Every buffer between transport and host is declared in the entity's `DeclaredBounds` with capacity
-  and overflow, and every network wait with what ends it, unbounded ones included. A change adds no
-  unbounded buffer and no wait only the host's stop ends, and an existing one stays declared
-  unbounded until bounded. Client deadline keys (`timeout_ms`, `connect_timeout_ms`) keep their one
-  contract meaning and are read through `ConfiguredDeadline`, no thread-parking driver call runs on
-  an async worker, and every deadline key an entity's waits name has its `STALLED PEER` scenario in
-  the capability inventory ([Bounds and
+- Every buffer between transport and host is declared in the entity's `DeclaredBounds` with its name,
+  capacity and overflow and [who counts its
+  bytes](docs/src/connector-contract.md#counting-what-a-buffer-holds), and every network wait with
+  what ends it, unbounded ones included. A buffer nobody measures is declared so, and no report or
+  metric shows it as empty. A change adds no unbounded buffer and no wait only the host's stop ends,
+  and an existing one stays declared unbounded until bounded. Client deadline keys (`timeout_ms`,
+  `connect_timeout_ms`) keep their one contract meaning and are read through `ConfiguredDeadline`,
+  no thread-parking driver call runs on an async worker, and every deadline key an entity's waits
+  name has its `STALLED PEER` scenario in the capability inventory ([Bounds and
   deadlines](docs/src/connector-contract.md#bounds-and-deadlines)).
 - A connector loses, duplicates or stalls nothing beyond its declarations. An ingestor entity declares
   the position class and acknowledgement confirmation its transport gives, and `acknowledge` returns
@@ -508,8 +519,9 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   Only a cluster disruption may lose work.
   [Planned operations cost backpressure, never data](#planned-operations-cost-backpressure-never-data)
 - **Memory admission.** Admit the full working set before spending and while holding none of
-  that class. A queued charge takes each freed byte, so holding a partial charge while waiting
-  can deadlock. Wait for room until the owner's limit, such as the caller's deadline, and refuse
+  that budget. Work in motion reserves in the node's total by its kind (`DataKind`); other memory
+  is charged to a class. A queued charge of a class takes each freed byte, and a request of the
+  total waits for its whole size, so holding a partial charge while waiting can deadlock. Wait for room until the owner's limit, such as the caller's deadline, and refuse
   only an impossible size immediately (`AdmissionError::ExceedsBudget`). Use one charge or
   `Executor::within_allowance` for that class, with all steps drawing from it without waiting or
   failing for memory. `try_reserve` and `Reservation::try_grow_to` serve optional extras only,
@@ -517,8 +529,8 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   continuation for a short page) and never reruns an operation within an allowance. Release all
   holdings before admitting a larger or newly known size, such as from a descriptor naming
   bodies. Synchronous work that outgrows its charge reruns via `Executor::run_growing`.
-  Take state-read and restore metadata classes before bulk and before opening the bulk stream.
-  Charge what survives later waits to the first class taken. Derive sizes from actual work
+  Give the stream's Transfer charges back before waiting for Data to decode a staged copy.
+  Account for retained inputs when admitting the next working set. Derive sizes from actual work
   (such as lengths supplied before bytes) and the spending owner's charge rule. Keep derived
   invariants executable and use bounded units and backpressure when size is unknown.
   [Panics and recovery](#panics-and-recovery)
@@ -679,6 +691,12 @@ own contract.
 - Resource catalog, upload installation and replication, version resolution, binding validation,
   classification, pinning and loading, `REBIND RESOURCE` and HTTPS certificate installation.
   [Resource Versions And Bindings](docs/src/resource-versions.md)
+- What each graph node can hold by the limits its graph declares, `MEMORY REQUEST`, how branches and
+  units multiply both, their part in choosing a server, the warnings of a change that does not fit,
+  where the plan is shown, and what a graph holds now beside it: what counts for whom, and what
+  nobody measures. [Planning Memory For A Graph](docs/src/memory-planning.md) The order
+  of all placement inputs belongs in [Placement Policies](docs/src/placement.md#memory-for-new-units)
+  and the room of a server in [Sizing A Node](docs/src/sizing.md#how-much-room-a-server-has).
 - Guest save contents, the save that completes a callback and the acknowledgements it holds, the
   save's copies on disk and replicas, generations and what advances them, ownership fencing and
   forced recovery, coordinated, guest-requested and rejected-state resets, save/restore/reset ABI
@@ -693,9 +711,10 @@ own contract.
   [Backup And Restore Architecture](docs/src/backup-and-restore-architecture.md) Statements, CLI
   and console, archive section and record tables, operator limits and failure reports belong in
   [Backup And Restore](docs/src/backup-and-restore.md).
-- Shutdown phases and deadlines, signals, terminating placement eligibility, intake stop, graph
-  drain and force flush, terminal teardown and startup recovery. Extend the single canonical
-  [Shutdown And Recovery](docs/src/shutdown.md) chapter.
+- When runtime state is saved, copied and forced to disk, what each level of a `SYNC` protects
+  against and what survives a loss, plus shutdown phases and deadlines, signals, terminating
+  placement eligibility, intake stop, graph drain and force flush, terminal teardown and startup
+  recovery. Extend the single canonical [Shutdown And Recovery](docs/src/shutdown.md) chapter.
 - Modeling and validating missing values, state variants, required identities, conversion
   failures and boundary representations. [Typed States And Validation Boundaries](docs/src/typed-states.md)
 - Label vocabulary and owners, captured policy and checks, owner commit paths, inspection and
@@ -1130,8 +1149,9 @@ precedent.
   class holds back what feeds it rather than dropping or refusing what it was handed.
 - Backpressure is the one control of data-plane resources, and the data plane has no magic limits.
   What a data-plane path holds, the bookkeeping that keeps its processing correct included (channel
-  watermarks, acknowledgement and admission state, outcomes kept for reconciliation), is charged to
-  an executor memory class or to a bound declared with its capacity and overflow. A full bound holds
+  watermarks, acknowledgement and admission state, outcomes kept for reconciliation), is reserved
+  in the node's total, charged to an executor memory class or held within a bound declared with its
+  capacity and overflow. A full bound holds
   back the work that would fill it, as a capacity refusal its sender retries, a held delivery or a
   wait for a place, until room returns. No count, cap, budget, quota or eviction of its own drops,
   forgets, refuses or invalidates work or that bookkeeping when it fills, and work fails only when
@@ -1179,7 +1199,10 @@ in the same change.
 
 - **One total.** A node accounts for everything its graphs hold in one total. It includes work in
   motion, batches at rest and state, including inferencer sessions and WASM guest memory. Data is
-  a limit on that total. The embedded database stays outside it.
+  a limit on that total. The embedded database stays outside it. What a unit holds counts in the
+  unit's account too, so a new holder takes its executor or its line from its unit, and what serves
+  no single domain takes the node's ([What Counts For
+  Whom](docs/src/memory-planning.md#what-counts-for-whom)).
 - **Streaming and allocation.** Stream data wherever possible. When an operation needs a buffer,
   identify which bytes must coexist and derive the bound from the operation's contract or set it
   through an explicit operator control. Charge and allocate bytes only as arriving or running work
@@ -1190,9 +1213,11 @@ in the same change.
   external systems. The Quiesce Extra supports draining behind a closed gate when Data and the
   Data Completion Extra are full, and capturing and saving state and unprocessed input locally.
   Work can reserve above Data within the unused allowance of its kind. Every reservation counts
-  in the same total, and using one extra leaves the others' allowance available. As memory frees,
-  the use of the extra taken first shrinks first. An extra admits no work of its own and never
-  sets the size of a batch or buffer.
+  in the same total, and using one extra leaves the others' allowance available. A reservation
+  keeps how many of its bytes its extra let it take above Data and gives exactly those back to that
+  extra when it ends. Whenever memory frees and the extras' use adds up to more than the total
+  holds above Data, the use leaks back into Data, the extra taken first first. An extra admits no
+  work of its own and never sets the size of a batch or buffer.
 - **Admission order.** Work this node has accepted comes first, then a batch arriving from another
   node, then what a source brings in, including an ingestor's read or a generator's output. While
   the total is above Data, freed memory goes to no request without an extra. A query's input
@@ -1218,14 +1243,22 @@ in the same change.
   back on that stream while other streams, including messages that free memory, can progress. The
   node sets no limit of its own on the largest delivery.
 - **First placement.** The scheduler applies the placement rules to choose a physical server,
-  even before runtime measurements exist. Multiply each declared per-instance request by the
-  partition's share of the parametrizer's `MAX BRANCHES`, which is the parametrizer's total across
-  its partitions; the parametrizer's total request is the per-instance request times
-  `MAX BRANCHES`, whatever its partition count. Unparametrized work contributes
-  one instance, and a shared allocation counts once on its physical target. An omitted optional
-  request stays unspecified. The calculation is for placement only. Report the planning request
-  with the branch maximum used, alongside the live branch count and measured memory. If the known
-  requirements fit and the request alone exceeds available memory, report a request-shortfall warning.
+  even before runtime measurements exist. Plan memory for every graph node from what its graph
+  declares: each declared limit times the copies of what it limits, with the partition's share of
+  the parametrizer's `MAX BRANCHES`, which is the parametrizer's total across its partitions.
+  Unparametrized work contributes one instance, and a shared allocation counts once on its physical
+  target. Where nothing limits what a graph node holds, its figure is a lower bound that names what
+  has no limit, never an invented number. A written per-instance request replaces that maximum in
+  the plan, multiplied by the same share; the parametrizer's total request is the per-instance
+  request times `MAX BRANCHES`, whatever its partition count. An omitted request stays unspecified
+  and leaves the calculated maximum. The plan is for placement only: it reserves nothing and refuses
+  no change. A request may part a graph node from what it reads; a calculated maximum only decides
+  between servers that suit the graph node alike. Report the planned figure with its basis and the
+  branch maximum used, alongside the live branch count and measured memory. If the known
+  requirements fit and the planned figure alone exceeds the room of its server, report a shortfall
+  warning. One pure calculation owns every figure
+  ([Planning Memory For A Graph](docs/src/memory-planning.md#how-it-works)): a change that adds a
+  clause that limits memory, or something a graph node holds, gives it its case there.
 - **CPU and blocking calls.** There are no worker classes or CPU priorities. Work that can yield
   runs cooperatively on the async workers. Work that consumes CPU and cannot yield uses
   `spawn_blocking` behind the data-path semaphore, the password semaphore, or the control
@@ -1255,12 +1288,19 @@ apply throughout the transition.
 
 | Current mechanism | Removed by |
 | --- | --- |
-| The `relay` and `intake` memory pools | [Node Memory 05](https://app.clickup.com/t/86bd821rz) |
 | The `state_read` and `state_read_cache` pools | [Node Memory 06](https://app.clickup.com/t/86bd821t8) |
-| The `bulk`, `bulk_window` and `restore_metadata` pools | [Node Memory 07](https://app.clickup.com/t/86bd821tg) |
 | The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
 | The allocator watermarks and the memory-pressure pause | [Node Memory 12](https://app.clickup.com/t/86bd821vf) |
 | Relay grants, capacity refusals, held deliveries and `REMOTE_RELAY_TOTAL_TIMEOUT` | [Node Memory 16](https://app.clickup.com/t/86bd8220c) |
+
+### Saving state
+
+- Each kind of runtime state has one way to be saved and one way to be copied. The regular save,
+  `SYNC` and the last save of a stop all use them, and a new kind of state joins them in the change
+  that adds it, by [Adding A Kind Of State](docs/src/shutdown.md#adding-a-kind-of-state).
+- Nothing reports state as durable before it is forced to disk, and no replica confirms a copy it
+  does not hold.
+- A statement that waits for a save never holds up messages, transactions or a stop.
 
 ### Branch-local runtime state
 
@@ -1269,8 +1309,9 @@ apply throughout the transition.
   branch task publishes immutable generations there, and the shared writer persists, announces and
   replicates them. The change that adds the kind also ships its fingerprinted placement identity,
   its archive section, its typed inspection, its external chaos coverage and its qualification
-  ledger. The rows a reorderer holds are the one exception: they have no archive section until
-  [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) adds it together with their
+  ledger. The rows a reorderer holds and the records a correlator holds are the two exceptions: they
+  have no archive section until [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) and
+  [Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22) add it together with their
   acknowledgements, because a source sends a row it was never answered for again after a restore,
   and an archived copy would come out beside it. [Data-Plane
   Concurrency](docs/src/data-plane-concurrency.md#periodically-snapshotted-branch-state) owns the
@@ -1460,6 +1501,15 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
 - Hot-path logs and structured errors never expose sensitive payload values.
 - [Metrics And Observability](docs/src/metrics-and-observability.md#connector-interaction-metrics)
   owns the connector-interaction families, their labels, lifetimes and inspection format.
+- Server-served Prometheus exposition is encoded by the `prometheus` crate (`TextEncoder` over
+  `MetricFamily` values gathered from a route-owned registry); never concatenate or hand-write
+  Prometheus exposition text anywhere in product code.
+- A hot-path metric or exposition series owner keeps single-series handles in a task-owned
+  ordinary map and publishes immutable snapshots through `nervix_primitives::publication::ArcSwap`
+  (with lock-free collector registration and unregistration on the route's
+  `PrometheusExpositionRegistry` and lock-free series-count reporting for `DESCRIBE EMITTER`);
+  never use `prometheus::MetricVec` on a data-plane hot path, because its internal
+  `RwLock<HashMap>` is a hot-path lock.
 
 ## Node Settings
 
@@ -2287,6 +2337,8 @@ without being a fix itself, keeps that scenario green before and after.
   Playwright-facing steps and public browser flow.
 - Use explicit conditions with generous bounded timeouts and useful failure messages. Use short
   polling intervals only within these waits. A bound that works only on an idle host is a test defect.
+- A test that needs saved state calls `SYNC`. Only a test of the regular save waits for its
+  interval. [Saving State](docs/src/shutdown.md#saving-state)
 - Run all scenarios alongside the rest, with no isolation or blocking through tags, locks or
   harness modes such as `@exclusive`. Use only declared weights and retry shares. `@slots_N` on a
   feature, rule, scenario or examples block declares measured load. Use the largest inherited

@@ -15,22 +15,30 @@
     )
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use meticulous::ResultExt as _;
 use nervix_consensus::{GossipState, Observer};
-use nervix_models::{ClusterNodeName, ClusterStatus, ScheduledUnit};
+use nervix_models::{
+    ClusterNodeName, ClusterSchedule, ClusterStatus, DomainName, NodeUnitRef, ScheduledUnit,
+    UnderReplicatedUnit, domain_under_replicated_units,
+};
 
-use super::node_rule_observation::NodeRuleAnnotations;
+use super::{node_rule_observation::NodeRuleAnnotations, session_service::SessionServiceImpl};
 use crate::cluster;
 
-/// Renders the cluster's report; `status` is what the report says of this node, `stops` are the
-/// lines of every stopping domain, which only the stop's owner can complete with what each stop
-/// waits for, and `node_rules` names the units that break a node rule.
+/// Renders the cluster's report; `status` is what the report says of this node and its
+/// under-replicated stateful units, `schedule` is the committed schedule snapshot `status` was
+/// computed from, `stops` are the lines of every stopping domain, which only the stop's owner can
+/// complete with what each stop waits for, `syncs` are those of every running `SYNC`, which only
+/// the leader knows, and `node_rules` names the units that break a node rule.
 pub(in crate::application) async fn render_cluster_status(
     cluster: &cluster::ClusterHandle,
     consensus: &Observer,
+    schedule: &ClusterSchedule,
     status: &ClusterStatus,
     stops: Vec<String>,
+    syncs: Vec<String>,
     node_rules: &NodeRuleAnnotations,
 ) -> String {
     let gossip = cluster.gossip_state().await;
@@ -58,9 +66,17 @@ pub(in crate::application) async fn render_cluster_status(
         lines.extend(stops);
     }
     lines.push(String::new());
+    lines.push("[syncs]".to_string());
+    if syncs.is_empty() {
+        lines.push("- none".to_string());
+    } else {
+        lines.extend(syncs);
+    }
+    lines.push(String::new());
     lines.push("[schedule]".to_string());
     lines.extend(render_cluster_schedule_lines(
-        &consensus.current_schedule().await,
+        schedule,
+        &status.under_replicated_units,
         node_rules,
     ));
     lines.push(String::new());
@@ -165,11 +181,23 @@ fn membership_warnings(
 }
 
 fn render_cluster_schedule_lines(
-    schedule: &nervix_models::ClusterSchedule,
+    schedule: &ClusterSchedule,
+    under_replicated: &[UnderReplicatedUnit],
     node_rules: &NodeRuleAnnotations,
 ) -> Vec<String> {
     if schedule.domains.is_empty() {
         return vec!["- none".to_string()];
+    }
+
+    let mut requested_by_unit = BTreeMap::new();
+    for entry in under_replicated {
+        requested_by_unit.insert(
+            (
+                &entry.domain,
+                NodeUnitRef::new(entry.node.clone(), entry.unit),
+            ),
+            entry.requested_replicas,
+        );
     }
 
     let mut lines = Vec::new();
@@ -201,23 +229,64 @@ fn render_cluster_schedule_lines(
                     Some(owner) => owner.as_str(),
                     None => "-",
                 };
+                let unit_ref = NodeUnitRef::new(node.identity(), *unit);
+                let requested = match requested_by_unit.get(&(domain, unit_ref.clone())) {
+                    Some(count) => format!(" requested_replicas={count}"),
+                    None => String::new(),
+                };
                 lines.push(format!(
-                    "- domain={} kind={} name={}{} owner={owner} replicas={}{}{}",
+                    "- domain={} kind={} name={}{} owner={owner} replicas={}{}{}{}",
                     domain.as_str(),
                     node.kind().as_str(),
                     node.identifier.as_str(),
                     unit.status_field(),
                     format_schedule_status_replicas(placement),
+                    requested,
                     format_ownership_transition(placement),
-                    node_rules.fields(
-                        domain,
-                        &nervix_models::NodeUnitRef::new(node.identity(), *unit)
-                    )
+                    node_rules.fields(domain, &unit_ref)
                 ));
             }
         }
     }
     lines
+}
+
+/// Which domains currently export `nervix_placement_under_replicated_units`, so removed domains
+/// drop their series once they leave the committed schedule.
+#[derive(Debug, Default)]
+pub(in crate::application) struct UnderReplicatedObservation {
+    exported: BTreeSet<DomainName>,
+}
+
+impl SessionServiceImpl {
+    pub(in crate::application) fn requested_replicas(&self) -> u32 {
+        match self.inner.consensus.cluster_parameters() {
+            Some(record) => u32::try_from(record.values.replica_count())
+                .assured("the validated replica count fits in u32"),
+            None => 0,
+        }
+    }
+
+    /// Exports `nervix_placement_under_replicated_units{domain}` for every scheduled domain,
+    /// computed from the same source as `SHOW CLUSTER STATUS`.
+    pub(in crate::application) async fn observe_under_replicated_units(
+        &self,
+        observation: &mut UnderReplicatedObservation,
+    ) {
+        let schedule = self.inner.consensus.current_schedule().await;
+        let requested_replicas = self.requested_replicas();
+        let metrics = self.inner.runtime.metrics();
+        let mut exported = BTreeSet::new();
+        for (domain, scheduled) in &schedule.domains {
+            let count = domain_under_replicated_units(domain, scheduled, requested_replicas).len();
+            metrics.set_placement_under_replicated_units(domain, count);
+            exported.insert(domain.clone());
+        }
+        for domain in observation.exported.difference(&exported) {
+            metrics.remove_placement_under_replicated_units(domain);
+        }
+        observation.exported = exported;
+    }
 }
 
 fn format_schedule_status_replicas(unit: &ScheduledUnit) -> String {
@@ -258,7 +327,6 @@ fn format_ownership_transition(unit: &ScheduledUnit) -> String {
 
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
     use nervix_consensus::GossipNode;
     use nervix_models::{
         ClusterNodeIncarnation, DomainName, NodeEndpoint, NodeGraphs, RefusedGraphs,
@@ -361,6 +429,7 @@ mod tests {
                 loaded_revision,
                 refused,
             },
+            under_replicated_units: Vec::new(),
         }
     }
 
@@ -408,6 +477,112 @@ mod tests {
                 "- node 'node-3' still runs the graphs of runtime revision 7: at revision 9, \
                  domain 'orders' does not build: relay 'paid' names no schema"
             )
+        );
+    }
+
+    #[test]
+    fn schedule_lines_mark_only_under_replicated_stateful_units_beside_replicas() {
+        use nervix_models::{
+            AckMode, CreateDeduplicator, CreateRelay, DeduplicatorName, EntityLabels, ErrorArms,
+            MaterializedRelayState, Model, NodeParametrization, NodeSchedule, ProcessorInputs,
+            ProcessorKey, ProcessorOutputs, RelayName, RelayParametrization, ScheduledDomain,
+            SchemaFingerprint, SchemaName, Unit, under_replicated_units,
+        };
+        use nonzero_ext::nonzero;
+
+        let domain = DomainName::parse("orders").assured("fixture domain name is valid");
+        let n1 = ClusterNodeName::parse("node-1").assured("fixture node name is valid");
+        let n2 = ClusterNodeName::parse("node-2").assured("fixture node name is valid");
+        let fp = SchemaFingerprint::from_digest([1; 32]);
+
+        let mut raw = NodeSchedule::new(
+            Model::Relay(CreateRelay {
+                labels: EntityLabels::default(),
+                memory_request: None,
+                name: RelayName::parse("raw").assured("valid"),
+                schema: SchemaName::parse("row").assured("valid"),
+                buffer: nonzero!(64usize),
+                parametrization: RelayParametrization::Unparametrized,
+                materialized_state: None,
+            }),
+            fp,
+        );
+        raw.placement
+            .place_unit(Unit::SINGLE, Some(n1.clone()), vec![n1.clone()]);
+
+        let mut latest = NodeSchedule::new(
+            Model::Relay(CreateRelay {
+                labels: EntityLabels::default(),
+                memory_request: None,
+                name: RelayName::parse("latest").assured("valid"),
+                schema: SchemaName::parse("row").assured("valid"),
+                buffer: nonzero!(64usize),
+                parametrization: RelayParametrization::Unparametrized,
+                materialized_state: Some(MaterializedRelayState::LastByTimestamp),
+            }),
+            fp,
+        );
+        latest
+            .placement
+            .place_unit(Unit::SINGLE, Some(n1.clone()), vec![n1.clone()]);
+
+        let mut dedup = NodeSchedule::new(
+            Model::Deduplicator(CreateDeduplicator {
+                labels: EntityLabels::default(),
+                memory_request: None,
+                name: DeduplicatorName::parse("ledger").assured("valid"),
+                from: ProcessorInputs::new(
+                    vec![RelayName::parse("raw").assured("valid")],
+                    Vec::new(),
+                ),
+                output_routes: ProcessorOutputs::single(RelayName::parse("out").assured("valid")),
+                parametrized_by: NodeParametrization::Unparametrized,
+                deduplicate_on: ProcessorKey {
+                    schema: SchemaName::parse("key").assured("valid"),
+                    inherit: None,
+                    assignments: Vec::new(),
+                },
+                max_time: "1m".to_string(),
+                mode: AckMode::default(),
+                filter_where: None,
+                materialized_state: Vec::new(),
+                error_arms: ErrorArms::default(),
+            }),
+            fp,
+        );
+        dedup
+            .placement
+            .place_unit(Unit::SINGLE, Some(n1.clone()), vec![n1.clone(), n2]);
+
+        let scheduled = ScheduledDomain::new(domain.clone(), vec![raw, latest, dedup], Vec::new());
+        let mut schedule = ClusterSchedule::default();
+        schedule.domains.insert(domain, scheduled);
+
+        let under_one = under_replicated_units(&schedule, 1);
+        let lines_one =
+            render_cluster_schedule_lines(&schedule, &under_one, &NodeRuleAnnotations::default());
+        assert_eq!(
+            lines_one,
+            vec![
+                "- domain=orders kind=relay name=raw owner=node-1 replicas=-",
+                "- domain=orders kind=relay name=latest owner=node-1 replicas=- \
+                 requested_replicas=1",
+                "- domain=orders kind=deduplicator name=ledger owner=node-1 replicas=node-2",
+            ]
+        );
+
+        let under_two = under_replicated_units(&schedule, 2);
+        let lines_two =
+            render_cluster_schedule_lines(&schedule, &under_two, &NodeRuleAnnotations::default());
+        assert_eq!(
+            lines_two,
+            vec![
+                "- domain=orders kind=relay name=raw owner=node-1 replicas=-",
+                "- domain=orders kind=relay name=latest owner=node-1 replicas=- \
+                 requested_replicas=2",
+                "- domain=orders kind=deduplicator name=ledger owner=node-1 replicas=node-2 \
+                 requested_replicas=2",
+            ]
         );
     }
 }

@@ -46,13 +46,14 @@ async fn held_credit(
     let (commands, mut pump) = mpsc::unbounded_channel();
     let reserving = ReservingCredit {
         route: CreditRoute::Local,
+        executor: executor.clone(),
         ingest: executor.held_memory().line(HeldMemoryHolder::Ingest),
         commands,
         released: producer.released.clone(),
     };
     let node = ClusterNodeName::parse("node-1").assured("a literal node name is valid");
     let bytes = NonZeroU64::new(CREDIT_BYTES).assured("a literal non-zero size");
-    reserving.hold(executor.clone(), node, request, bytes).await;
+    reserving.hold(node, request, bytes).await;
     match pump.recv().await {
         Some(PumpCommand::CreditHeld { charge, .. }) => charge,
         _ => panic!("an intake pool with room holds the credit at once"),
@@ -111,5 +112,5 @@ async fn a_credit_shows_in_the_ingest_line_until_its_batch_has_an_outcome_or_it_
         "the producer's end gives back a credit no batch used"
     );
     assert_eq!(memory.report().total_bytes, 0);
-    assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
 }

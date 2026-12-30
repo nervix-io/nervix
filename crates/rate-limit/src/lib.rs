@@ -22,8 +22,11 @@
 mod cell;
 mod clock;
 mod generation;
+#[cfg(kani)]
+mod kani_proofs;
 mod keyed;
 mod quota;
+mod split;
 
 use std::{fmt, num::NonZeroU32, time::Duration};
 
@@ -39,6 +42,9 @@ use keyed::{KeyLease, KeyedStore};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::time::Instant;
 pub use quota::{KeyedOptions, Quota, QuotaError};
+pub use split::{
+    ReadMessageVerdict, ReturnedSuffix, SkippedMessage, SplitRead, split_read, split_read_into,
+};
 use thiserror::Error;
 
 /// A caller's already-fingerprinted key; the engine never inspects or renders its original values.
@@ -349,6 +355,82 @@ impl Limiter {
         }
         if let Some((clause, until)) = wait {
             return Ok(Admission::WaitUntil { clause, until });
+        }
+        for lease in leases {
+            lease.commit();
+        }
+        Ok(Admission::Admitted)
+    }
+
+    /// Injected-time admission that evaluates clauses strictly in written order and stops at the
+    /// first clause that cannot pay, refunding every earlier clause atomically.
+    ///
+    /// A cost above any clause's burst still fails first with [`Admission::NeverAdmissible`], in
+    /// written order, because no wait can ever admit such a payload.
+    pub fn admit_in_order_at(
+        &mut self,
+        charges: &[Charge],
+        now: Instant,
+    ) -> Result<Admission, Report<AdmissionError>> {
+        let offset = self.validate(charges, now)?;
+        for (index, (allowance, charge)) in self.clauses.iter().zip(charges).enumerate() {
+            let burst = allowance.clause.quota().burst();
+            if let Some(cost) = charge.cost()
+                && cost > burst
+            {
+                return Ok(Admission::NeverAdmissible {
+                    clause: index,
+                    cost,
+                    burst,
+                });
+            }
+        }
+        self.latest = now;
+        let mut leases = Vec::with_capacity(self.clauses.len());
+        for (index, (allowance, charge)) in self.clauses.iter().zip(charges).enumerate() {
+            let Some(cost) = charge.cost() else {
+                continue;
+            };
+            let kind = match (&allowance.store, *charge) {
+                (Store::Direct(cell), Charge::Direct(_)) => LeaseKind::Direct(cell),
+                (Store::Keyed(store), Charge::Keyed { key, .. }) => {
+                    let Some(lease) = store.prepare(key, Duration::from_nanos(offset))? else {
+                        let Clause::Keyed { keys, .. } = allowance.clause else {
+                            unreachable!("the store was built from its keyed declaration")
+                        };
+                        return Ok(Admission::KeyBudgetExhausted {
+                            clause: index,
+                            limit: keys.max_keys,
+                        });
+                    };
+                    LeaseKind::Keyed(lease)
+                }
+                _ => {
+                    unreachable!("validation checked every charge's key kind before changing state")
+                }
+            };
+            let lease = Lease::new(kind);
+            let store = RelativeStore {
+                cell: lease.cell(),
+                now: offset,
+            };
+            let limiter: RateLimiter<_, _, _, governor::middleware::NoOpMiddleware<ClockPoint>> =
+                RateLimiter::new(
+                    allowance.clause.quota().governor,
+                    store,
+                    AdmissionClock(now),
+                );
+            match limiter.check_n(cost) {
+                Ok(Ok(())) => {}
+                Ok(Err(not_until)) => {
+                    return Ok(Admission::WaitUntil {
+                        clause: index,
+                        until: not_until.earliest_possible().0,
+                    });
+                }
+                Err(_) => unreachable!("the burst precheck already refused every oversized charge"),
+            }
+            leases.push(lease);
         }
         for lease in leases {
             lease.commit();

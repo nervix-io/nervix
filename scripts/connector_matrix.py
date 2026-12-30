@@ -124,7 +124,9 @@ def mirror(surface, side, row, notes):
 
 def bounds_rows(bounds):
     """The rows that state what an entity's connector holds and how long it waits."""
-    buffers = "\n".join(f"{buffer['holds']}: {buffer['bound']}" for buffer in bounds["buffers"])
+    buffers = "\n".join(
+        f"`{buffer['name']}` ({buffer['counting']}): {buffer['holds']}: {buffer['bound']}"
+        for buffer in bounds["buffers"])
     waits = "\n".join(f"{wait['wait']}: {wait['bound']}" for wait in bounds["waits"])
     checks = "\n".join(f"`STALLED PEER {key}`" for key in bounds["deadline_keys"])
     return [
@@ -320,7 +322,7 @@ def render_matrix(surface, notes):
              "The tables describe the implemented surface. A connector Epic can extend a declaration and regenerate these tables in the same change. Modes below are complete bodies after `MODE`; options retain their declared order, exact value types, presence and defaults. Locator rule names identify the vocabulary's validator; see [External Names](ingestors.md#external-names).\n",
              "[Verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities) lists which resource each connector checks and the permission its lookup requires.\n",
              "Ingest and emit are separate contracts: consuming a broker position and publishing a record need different acknowledgements. Each mirror column compares every declared entity of the same connector on the other side and explains transport differences. An absent capability requires reviewed explanatory prose; stale or missing explanations fail validation.\n",
-             "Client CONFIG keys below come from the same declaration used by validation, completion and public inspection. Keys are lowercase and case-sensitive; every key occurs at most once. Required keys, Nervix-owned value types and TLS identity pairs validate before storage. Driver property namespaces and address query options remain intentional pass-through; undeclared driver properties are confidential in public inspection. Kafka properties and Postgres, MySQL, Redis, RabbitMQ and NATS addresses also pass network-free driver checks before commit. Authentication, connectivity and checks requiring a remote service wait for initialization. Nervix-owned file values accept resource mount templates and must resolve to readable files; driver-owned file properties retain their native interpretation. HTTPS retains the driver's built-in trust roots; MQTT requires tls_ca_file exactly for mqtts and refuses its TLS files with a plaintext address, as its keys' conditional presence declares. tls_ca_file follows the connector's documented augmentation or replacement policy, and a client certificate requires its private key.\n"]
+             "Client CONFIG keys below come from the same declaration used by validation, completion and public inspection. Nervix-owned keys whose names are Plexus words are written without quotes in exact lower case; driver-owned keys, delegated property namespaces, operator-named HTTP `secret.<name>` keys, and non-word keys (such as `oauth2-server-uri`) stay quoted. Every key occurs at most once; unknown, wrong-case, misplaced-block, repeated, and disallowed quoted keys are syntax errors at the key. Required keys, Nervix-owned value types and TLS identity pairs validate before storage. Driver property namespaces and address query options remain intentional pass-through; undeclared driver properties are confidential in public inspection. Kafka properties and Postgres, MySQL, Redis, RabbitMQ and NATS addresses also pass network-free driver checks before commit. Authentication, connectivity and checks requiring a remote service wait for initialization. Nervix-owned file values accept resource mount templates and must resolve to readable files; driver-owned file properties retain their native interpretation. HTTPS retains the driver's built-in trust roots; MQTT requires tls_ca_file exactly for mqtts and refuses its TLS files with a plaintext address, as its keys' conditional presence declares. tls_ca_file follows the connector's documented augmentation or replacement policy, and a client certificate requires its private key.\n"]
     for side, title in (("ingest", "Ingest"), ("emit", "Emit")):
         lines.append(f"## {title}\n")
         for row in surface[side]:
@@ -335,12 +337,13 @@ def render_matrix(surface, notes):
                             ("CONFIG owner class", client["config_owner"]),
                             ("Statement options", option_text(client["options"]))]))
         lines.append(table([
-            (f"`{key['name']}`", f"`{key['block']}`", client_key_readers(surface, client, key),
+            (f"`{key['name']}`", key["written"], f"`{key['block']}`",
+             client_key_readers(surface, client, key),
              key["presence"], key["type"], key["owner"],
              "yes" if key["confidential"] else "no",
              key["file"])
             for key in client["keys"]
-        ], ("Key", "Block", "Readers", "Presence", "Value", "Owner", "Confidential", "File role")))
+        ], ("Key", "Written", "Block", "Readers", "Presence", "Value", "Owner", "Confidential", "File role")))
         secret_keys = client["secret_keys"]
         only_declared = "none" if secret_keys else "none; only declared keys are accepted"
         namespaces = ", ".join(client["namespaces"]) or only_declared
@@ -389,14 +392,19 @@ def rate_limit_text(limit):
     if limit["class"] == "paced":
         return "Refused: the entity reads on its `EVERY` cadence."
     parts = []
-    for key, action in (("held", "holds its source in"),
-                        ("throttled", "raises THROTTLED in"),
-                        ("refused", "refuses RATE LIMIT in")):
+    for key, action in (("pause", "accepts `PAUSE` in"),
+                        ("skip", "accepts `SKIP` in"),
+                        ("refused", "refuses `RATE LIMIT` in")):
         if limit[key]:
             modes = ", ".join(f"`{mode}`" for mode in limit[key])
             parts.append(f"{action} {modes}")
     description = "; ".join(parts)
-    return description[0].upper() + description[1:] + "."
+    text = description[0].upper() + description[1:] + "."
+    if limit.get("return_guarantee"):
+        text += f" Returns read messages on `PAUSE`: {limit['return_guarantee']}."
+    if limit.get("pause_refusal"):
+        text += f" Refuses `PAUSE` elsewhere: {limit['pause_refusal']}."
+    return text
 
 
 def rate_limit_table(surface, explanations):
@@ -407,12 +415,12 @@ def rate_limit_table(surface, explanations):
     rows = []
     for row in surface["ingest"]:
         limit = row["rate_limit"]
-        held = ", ".join(f"`{mode}`" for mode in limit["held"]) or "None"
-        throttled = ", ".join(f"`{mode}`" for mode in limit["throttled"]) or "None"
+        pause = ", ".join(f"`{mode}`" for mode in limit["pause"]) or "Refused"
+        skip = ", ".join(f"`{mode}`" for mode in limit["skip"]) or "None"
         refused = ", ".join(f"`{mode}`" for mode in limit["refused"]) or "None"
-        rows.append((f"`{row['entity']}`", held, throttled, refused, explanations[limit["class"]]))
-    headers = ("Entity", "Budgets source reads in", "Uses ordinary read or submission window in",
-               "Refuses `RATE LIMIT` in", "Why")
+        reason = limit.get("pause_refusal") or explanations[limit["class"]]
+        rows.append((f"`{row['entity']}`", pause, skip, refused, reason))
+    headers = ("Entity", "`PAUSE` in", "`SKIP` in", "Refuses `RATE LIMIT` in", "Why / refusal reason")
     return table(rows, headers)
 
 

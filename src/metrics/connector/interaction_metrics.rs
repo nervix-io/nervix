@@ -8,6 +8,8 @@
     nervix::layer(harness, reason = "tests own metric witnesses")
 )]
 
+use meticulous::OptionExt as _;
+
 use super::*;
 
 #[test]
@@ -111,9 +113,10 @@ fn every_bounded_child_is_registered_at_zero_with_the_vocabulary_labels() {
     }
     assert_eq!(attempts, 8);
     assert_eq!(durations, 2);
-    // The rejection family holds one child for each of the six classes of the REJECTED group, and
-    // the lost-in-flight family one for each action beside the latest occurrence.
-    assert_eq!(handle.describe_lines().len(), 44);
+    // The rejection family holds one child for each of the six classes of the REJECTED group, the
+    // lost-in-flight family one for each action beside the latest occurrence, and the family of
+    // records without an answer a single one.
+    assert_eq!(handle.describe_lines().len(), 45);
 }
 
 #[test]
@@ -191,9 +194,10 @@ fn registration_keeps_process_totals_and_separates_nodes_entities_and_processes(
     );
     let lines = metrics.describe_emitter_interactions(&entity);
     assert_eq!(lines[0], "destination:");
-    // Three registrations, each with one rejection child for every class of the REJECTED group and
-    // one lost-in-flight child for every action beside the latest occurrence.
-    assert_eq!(lines.len(), 132);
+    // Three registrations, each with one rejection child for every class of the REJECTED group, one
+    // lost-in-flight child for every action beside the latest occurrence and one child for records
+    // without an answer.
+    assert_eq!(lines.len(), 135);
     let missing = DomainNodeRef::node_in(
         entity.domain,
         ModelKind::Emitter,
@@ -332,4 +336,51 @@ fn staged_work_keeps_the_unsigned_connector_count_range() {
     assert_count(2);
     drop(second);
     assert_count(0);
+}
+
+#[test]
+fn prometheus_exposition_series_count_is_reported_only_for_exposition_emitters() {
+    let metrics = RuntimeMetrics::default();
+    let non_prom = registered(&metrics, "node-1", redis());
+    non_prom.record_exposition_series(3, std::num::NonZeroU64::new(10).assured("non-zero"));
+    assert!(
+        !non_prom
+            .describe_lines()
+            .iter()
+            .any(|line| line.starts_with("exposition_series:")),
+        "non-exposition emitters must not report exposition_series"
+    );
+
+    let prom = registered(
+        &metrics,
+        "node-1",
+        EmitterEntityKind::Prometheus(nervix_models::PrometheusEmitterEntity::Exposition),
+    );
+    assert!(
+        !prom
+            .describe_lines()
+            .iter()
+            .any(|line| line.starts_with("exposition_series:")),
+        "unset max_series must not emit a bogus 0/0 line"
+    );
+    let max_10 = std::num::NonZeroU64::new(10).assured("non-zero");
+    prom.record_exposition_series(0, max_10);
+    assert!(
+        prom.describe_lines()
+            .iter()
+            .any(|line| line.starts_with("exposition_series: 0/10 {"))
+    );
+    prom.record_exposition_series(4, max_10);
+    assert!(
+        prom.describe_lines()
+            .iter()
+            .any(|line| line.starts_with("exposition_series: 4/10 {"))
+    );
+    let max_50 = std::num::NonZeroU64::new(50).assured("non-zero");
+    prom.record_exposition_series(0, max_50);
+    assert!(
+        prom.describe_lines()
+            .iter()
+            .any(|line| line.starts_with("exposition_series: 0/50 {"))
+    );
 }

@@ -240,11 +240,12 @@ impl Runtime {
             fanout.subscriptions().withdraw();
         }
 
-        let held = self.executor().held_memory();
+        // One fan-out holds the rows of all the relay's partitions on this node.
+        let held = self.unit_memory(&DomainNodeUnitRef::single(key.clone()));
         let fanout = if use_branch_collapse {
-            RelayBoundaryFanout::branch_collapse(capacity, held)
+            RelayBoundaryFanout::branch_collapse(capacity, &held)
         } else {
-            RelayBoundaryFanout::direct(capacity, held)
+            RelayBoundaryFanout::direct(capacity, &held)
         };
         fanout.subscriptions().declare(definition);
         self.inner
@@ -425,10 +426,16 @@ impl Runtime {
             }
         }
         Box::pin(self.stop_replaced_ingestor_layouts(domain, revision.as_deref())).await?;
-        Box::pin(self.stop_domain_ingestors(
+        let unit_stop = if revision.is_none() {
+            IngestorUnitStop::Dropped
+        } else {
+            IngestorUnitStop::Retained
+        };
+        Box::pin(self.stop_domain_ingestors_for(
             domain,
             self.domain_route_stop(domain),
             self.graceful_task_stop(),
+            unit_stop,
         ))
         .await;
         // What the replaced inputs leave at their brokers is retired here, best-effort: what an
@@ -500,6 +507,10 @@ impl Runtime {
         self.clear_parametrizer_partitions(domain).await;
         self.retire_previous_parametrizer_partitions(Some(domain))
             .await;
+        self.clear_carried_route_items_for_domain(
+            domain,
+            branch_runtime::UNNAMED_BRANCH_AT_ROUTE_STOP,
+        );
 
         let Some(revision) = revision else {
             self.withdraw_undeclared_relay_subscriptions(domain, |_| false);
@@ -887,7 +898,8 @@ impl Runtime {
                             relay.partitioning,
                             self.domain_ack_root_tracker(domain),
                         )
-                        .with_unit_runtime_consumer_counts(relay.unit_runtime_consumer_counts),
+                        .with_unit_runtime_consumer_counts(relay.unit_runtime_consumer_counts)
+                        .with_domain_clock(domain_clock.clone()),
                     ),
                 )
             })

@@ -3,9 +3,10 @@
 use error_stack::Report;
 use flatbuffers::WIPOffset;
 use nervix_models::{
-    BackupArchiveSummary, CommandExecutionReference, DropReport, ResourceDescription,
-    RestoreReport, StateChangeReport, StopReport, TransactionInspection,
-    TransactionOperationAdmission, TransactionPreviewIdentity, TransactionStatus,
+    BackupArchiveSummary, CommandExecutionReference, DropReport, MemoryWarnings,
+    ResourceDescription, RestoreReport, StateChangeReport, StopReport, SyncReport,
+    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
+    TransactionStatus,
 };
 
 use crate::{
@@ -57,6 +58,18 @@ wire_enum!(ALL_EXECUTION_REFERENCE_CONFLICTS: ExecutionReferenceConflict => wire
     Position,
 });
 
+/// How an entered password failed the shared profile, without including its value or size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordProfileRefusal {
+    TooShort,
+    TooLong,
+}
+
+wire_enum!(ALL_PASSWORD_PROFILE_REFUSALS: PasswordProfileRefusal => wire::PasswordProfileRefusal {
+    TooShort,
+    TooLong,
+});
+
 /// What became of a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandDisposition {
@@ -64,8 +77,14 @@ pub enum CommandDisposition {
         /// The statement found the entity it creates already present and changed nothing.
         already_existed: bool,
     },
+    /// The command was permitted and succeeded because the target already had the requested state.
+    Unchanged,
     /// The command failed definitively; the outcome's message and diagnostics say why.
     Failed,
+    UserNotFound(nervix_models::UserName),
+    PasswordProfileRefused(PasswordProfileRefusal),
+    UserAccessSelfTarget(nervix_models::UserName),
+    LastEnabledUser,
     NotLeader(LeaderRedirect),
     /// The serving leader holds no binding for the session's transaction. Attach it again and
     /// retry.
@@ -102,9 +121,42 @@ impl CommandDisposition {
                 wire::CommandDisposition::CommandCompleted,
                 encode_completed(encoder, *already_existed),
             ),
+            Self::Unchanged => EncodedUnion::new(
+                wire::CommandDisposition::CommandUnchanged,
+                wire::CommandUnchanged::create(encoder.fbb(), &wire::CommandUnchangedArgs {}),
+            ),
             Self::Failed => EncodedUnion::new(
                 wire::CommandDisposition::RequestFailed,
                 wire::RequestFailed::create(encoder.fbb(), &wire::RequestFailedArgs {}),
+            ),
+            Self::UserNotFound(user) => {
+                let name = encoder.text("UserNotFound.name", user.as_str())?;
+                let missing = wire::UserNotFound::create(
+                    encoder.fbb(),
+                    &wire::UserNotFoundArgs { name: Some(name) },
+                );
+                EncodedUnion::new(wire::CommandDisposition::UserNotFound, missing)
+            }
+            Self::PasswordProfileRefused(refusal) => {
+                let profile = wire::PasswordProfileRefused::create(
+                    encoder.fbb(),
+                    &wire::PasswordProfileRefusedArgs {
+                        reason: Some((*refusal).into()),
+                    },
+                );
+                EncodedUnion::new(wire::CommandDisposition::PasswordProfileRefused, profile)
+            }
+            Self::UserAccessSelfTarget(user) => {
+                let name = encoder.text("UserAccessSelfTarget.name", user.as_str())?;
+                let self_target = wire::UserAccessSelfTarget::create(
+                    encoder.fbb(),
+                    &wire::UserAccessSelfTargetArgs { name: Some(name) },
+                );
+                EncodedUnion::new(wire::CommandDisposition::UserAccessSelfTarget, self_target)
+            }
+            Self::LastEnabledUser => EncodedUnion::new(
+                wire::CommandDisposition::LastEnabledUser,
+                wire::LastEnabledUser::create(encoder.fbb(), &wire::LastEnabledUserArgs {}),
             ),
             Self::NotLeader(redirect) => EncodedUnion::new(
                 wire::CommandDisposition::LeaderRedirect,
@@ -217,8 +269,23 @@ impl CommandDisposition {
                 current: decode_preview_identity(decoder, stale.current())?,
             });
         }
+        if let Some(missing) = outcome.disposition_as_user_not_found() {
+            let name = decoder.name("UserNotFound.name", missing.name())?;
+            return Ok(Self::UserNotFound(name));
+        }
+        if let Some(profile) = outcome.disposition_as_password_profile_refused() {
+            let reason =
+                decoder.required_enumeration("PasswordProfileRefused.reason", profile.reason())?;
+            return Ok(Self::PasswordProfileRefused(reason));
+        }
+        if let Some(self_target) = outcome.disposition_as_user_access_self_target() {
+            let name = decoder.name("UserAccessSelfTarget.name", self_target.name())?;
+            return Ok(Self::UserAccessSelfTarget(name));
+        }
         match outcome.disposition_type() {
+            wire::CommandDisposition::CommandUnchanged => Ok(Self::Unchanged),
             wire::CommandDisposition::RequestFailed => Ok(Self::Failed),
+            wire::CommandDisposition::LastEnabledUser => Ok(Self::LastEnabledUser),
             wire::CommandDisposition::ExecutionReferenceExpired => {
                 Ok(Self::ExecutionReferenceExpired)
             }
@@ -339,6 +406,9 @@ pub struct CommandOutcome {
     pub inspection: Option<Box<TransactionInspection>>,
     pub entity_labels: Option<Box<nervix_models::EntityLabelsInspection>>,
     pub node_inspection: Option<Box<nervix_models::NodeInspection>>,
+    /// What is planned for the graph a DESCRIBE DOMAIN described and what every server holds for
+    /// it. The message renders it too.
+    pub domain_memory: Option<Box<nervix_models::DomainMemory>>,
     /// A bounded typed read of runtime state.
     pub state: Option<Box<crate::StateInspection>>,
     /// The versions, entries and bindings read by a description of every version of a resource,
@@ -357,8 +427,17 @@ pub struct CommandOutcome {
     pub stop_report: Option<Box<StopReport>>,
     /// What a statement that changes a state table changed, whether or not it finished.
     pub state_change: Option<Box<StateChangeReport>>,
+    /// Where the graph a command changed is planned to hold more memory than its servers have room
+    /// for, or not known to. The command succeeded all the same.
+    pub memory_warnings: Option<Box<MemoryWarnings>>,
     /// What `SHOW CLUSTER STATUS` says of the node that answered it.
     pub cluster_status: Option<Box<nervix_models::ClusterStatus>>,
+    /// How a SYNC that began ended, for each partition it covered, whether it reached its level,
+    /// was called off or failed.
+    pub sync_report: Option<Box<SyncReport>>,
+    /// Typed cluster user directory, current login, single-user description, redacted creation
+    /// declaration or refusal.
+    pub user_inspection: Option<Box<nervix_models::UserInspection>>,
 }
 
 impl CommandOutcome {
@@ -430,6 +509,7 @@ impl CommandOutcome {
                 inspection: reads.inspection,
                 entity_labels: reads.entity_labels,
                 node_inspection: reads.node_inspection,
+                domain_memory: reads.domain_memory,
                 state: reads.state,
                 resource: reads.resource,
                 backup,
@@ -437,7 +517,10 @@ impl CommandOutcome {
                 drop_report: reports.drop_report,
                 stop_report: reports.stop_report,
                 state_change: reports.state_change,
+                memory_warnings: reports.memory_warnings,
                 cluster_status: reads.cluster_status,
+                sync_report: reports.sync_report,
+                user_inspection: reads.user_inspection,
             },
         ))
     }
@@ -508,6 +591,7 @@ impl CommandOutcome {
             inspection: reads.inspection,
             entity_labels: reads.entity_labels,
             node_inspection: reads.node_inspection,
+            domain_memory: reads.domain_memory,
             state: reads.state,
             resource: reads.resource,
             backup,
@@ -515,7 +599,10 @@ impl CommandOutcome {
             drop_report: reports.drop_report,
             stop_report: reports.stop_report,
             state_change: reports.state_change,
+            memory_warnings: reports.memory_warnings,
             cluster_status: reads.cluster_status,
+            sync_report: reports.sync_report,
+            user_inspection: reads.user_inspection,
         })
     }
 }

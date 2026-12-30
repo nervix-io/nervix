@@ -284,7 +284,7 @@ impl<'a> TableReply<'a> {
         let round = executor
             .run(
                 form,
-                executor.charge_nothing(MemoryClass::Bulk),
+                executor.charge_nothing(MemoryClass::Commands),
                 move |_charge, cancellation| merged(pages, room, cancellation),
             )
             .await
@@ -321,7 +321,7 @@ impl<'a> TableReply<'a> {
         let written = executor
             .run(
                 CpuForm::Behind(CpuSemaphore::Control),
-                executor.charge_nothing(MemoryClass::Bulk),
+                executor.charge_nothing(MemoryClass::Commands),
                 move |_charge, cancellation| frame.written(page, source, &bounds, cancellation),
             )
             .await

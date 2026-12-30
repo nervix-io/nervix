@@ -18,7 +18,10 @@ use self::output::{
     build_window_output, capture_partial_window_columns, report_failed_window_output,
     window_output_with_partial,
 };
-use super::*;
+use super::{
+    window_state_charge::{WindowChargeRule, WindowStateCharge},
+    *,
+};
 
 mod output;
 
@@ -181,8 +184,14 @@ pub(super) struct WindowAdmission {
 pub(super) struct WindowProcessorState {
     pub(super) entries: VecDeque<WindowEntry>,
     pub(super) next_sequence: u64,
+    /// The sequence of the last row that came of what the branch accepted. Rows leave oldest
+    /// first, so such a row still rests here as long as this one does.
+    last_accepted: Option<u64>,
     pub(super) incarnation: u64,
     pub(super) accumulators: Vec<WindowAccumulator>,
+    /// How [`Self::check_admission`] counts the rows, which goes out with every copy of a window
+    /// that limits its state.
+    charge: Option<WindowChargeRule>,
     private: Option<nervix_execution::HeldBytes>,
     /// The copy this window lifetime published last, or the one it was restored from.
     pub(super) last_copy: LastWindowCopy,
@@ -259,6 +268,11 @@ pub(super) fn window_output_metadata(
     ))
 }
 
+/// Close every window that is due at `now`: send its results, and let go of the rows it steps over.
+///
+/// The live state says that it changed before the first result leaves. A result shows whoever sees
+/// it that the window has closed, so a save asked for from then on has to wait for the closed
+/// window.
 pub(super) async fn flush_ready_window_processor(
     context: WindowFlushContext<'_>,
     state: &mut WindowProcessorState,
@@ -266,7 +280,7 @@ pub(super) async fn flush_ready_window_processor(
     compiled_aggregates: &[CompiledWindowAggregateProgram],
     bounds: WindowBounds,
     now: Timestamp,
-) -> bool {
+) {
     let WindowFlushContext {
         node_kind,
         processor,
@@ -274,12 +288,15 @@ pub(super) async fn flush_ready_window_processor(
         output_routes,
         materialized_state,
         result_roots,
+        replicated_state,
+        closing,
         execution_now,
     } = context;
     // A window with no route emits nothing; its rows were confirmed as it took them in.
     if output_routes.routes.is_empty() {
+        replicated_state.generations.mark_live_dirty();
         state.clear(plan);
-        return true;
+        return;
     }
     // The rows were confirmed as the window took them in, so a window that cannot compute its
     // results keeps them, reports the failure, and tries again at its next emission.
@@ -294,13 +311,28 @@ pub(super) async fn flush_ready_window_processor(
                 aggregates: compiled_aggregates.len(),
             }),
         );
-        return false;
+        return;
     }
-    let mut changed = state.purge_timeouts(now);
+    if state.purge_timeouts(now) {
+        replicated_state.generations.mark_live_dirty();
+    }
+    if !window_width_met(state, bounds.width_messages, bounds.width_duration, now) {
+        return;
+    }
+    // The branch counts the results before the rows they are made of leave the window.
+    let _making = match closing {
+        WindowClosing::ByInput => None,
+        WindowClosing::ByTime => match result_roots.begin(state.results_origin()) {
+            OwnOutput::Begun(making) => making,
+            // The branch is ending: its rows stay in the window and go with it.
+            OwnOutput::Refused => return,
+        },
+    };
     while window_width_met(state, bounds.width_messages, bounds.width_duration, now) {
         if state.entries.is_empty() {
             break;
         }
+        replicated_state.generations.mark_live_dirty();
         let output_metadata = window_output_metadata(state, execution_now)
             .verified("a window with a first row has an ingestion watermark");
         for (output_index, compiled_aggregate) in compiled_aggregates.iter().enumerate() {
@@ -342,12 +374,10 @@ pub(super) async fn flush_ready_window_processor(
             }
         }
         advance_window(state, bounds.step_messages, bounds.step_duration, now);
-        changed = true;
         if state.entries.is_empty() {
             break;
         }
     }
-    changed
 }
 
 /// Publish the branch's live window as `publication`, for everything outside the branch task to
@@ -512,8 +542,10 @@ impl WindowProcessorState {
         Self {
             entries: VecDeque::new(),
             next_sequence: 0,
+            last_accepted: None,
             incarnation,
             accumulators: plan.empty_accumulators(),
+            charge: WindowChargeRule::limiting(plan),
             private: None,
             last_copy: LastWindowCopy::Unpublished,
         }
@@ -591,6 +623,7 @@ impl WindowProcessorState {
         }
         Ok(WindowProcessorStateSnapshot {
             live_private_bytes: private,
+            charge: self.charge,
             retained: None,
             private: None,
             entries,
@@ -699,10 +732,13 @@ impl WindowProcessorState {
         let state = Self {
             entries,
             next_sequence: snapshot.next_sequence,
+            // A copy names no row's origin, so every restored row counts as accepted.
+            last_accepted: previous_sequence,
             incarnation: snapshot.incarnation.verified(
                 "the restore caller checked this snapshot against the branch incarnation",
             ),
             accumulators,
+            charge: WindowChargeRule::limiting(plan),
             private: None,
             last_copy: match snapshot.copy {
                 WindowCopy::Final => LastWindowCopy::Final,
@@ -725,7 +761,7 @@ impl WindowProcessorState {
         let Some(limit) = plan.max_state_bytes else {
             return Ok(());
         };
-        let mut charge = super::window_state_charge::WindowStateCharge::new(plan);
+        let mut charge = WindowStateCharge::new(WindowChargeRule::of(plan));
         for entry in &self.entries {
             charge.admit(&entry.key, &entry.record, &entry.row.arguments);
         }
@@ -744,6 +780,16 @@ impl WindowProcessorState {
         Ok(())
     }
 
+    /// What the results of the window now are made of: of something the branch accepted, as long as
+    /// one such row rests here.
+    pub(super) fn results_origin(&self) -> WorkOrigin {
+        let first = self.entries.front().map(|entry| entry.row.sequence);
+        match (first, self.last_accepted) {
+            (Some(first), Some(last)) if last >= first => WorkOrigin::Accepted,
+            _ => WorkOrigin::Generated,
+        }
+    }
+
     /// Admit `run`, consecutive rows of one evaluated batch in arrival order, into the window and
     /// every accumulator, and answer each row's acknowledgement: the window has taken the row into
     /// its state, which every planned operation carries, so its source never sends it again.
@@ -760,6 +806,9 @@ impl WindowProcessorState {
         let mut accepted = Vec::with_capacity(run.len());
         for admission in run {
             let RelayMessage { key, record, acks } = admission.message;
+            if acks.origin() == WorkOrigin::Accepted {
+                self.last_accepted = Some(self.next_sequence);
+            }
             let timestamp = record_timestamp(&record);
             latest = match latest {
                 Some(latest) => Some(latest.max(timestamp)),
@@ -1302,12 +1351,15 @@ pub(super) async fn evaluate_window_aggregate(
         }
         // Qualify the complete emitted row before any route can publish it. The maintained IPC
         // writer owns the encoded limit; its typed error stays a window emission failure.
-        let encoded = batch.encode_arrow_ipc(executor).await.map_err(|error| {
-            window_output_with_partial(
-                error.change_context(WindowProcessorError::CollectionOutput),
-                super::message_error::finalized_partial_output(&batch, 0),
-            )
-        })?;
+        let encoded = batch
+            .encode_arrow_ipc_as(executor, nervix_execution::DataKind::Completion)
+            .await
+            .map_err(|error| {
+                window_output_with_partial(
+                    error.change_context(WindowProcessorError::CollectionOutput),
+                    super::message_error::finalized_partial_output(&batch, 0),
+                )
+            })?;
         drop(encoded);
     }
     Ok(batch)

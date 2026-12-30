@@ -19,12 +19,12 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientConfigSchema, ClientDeclaration,
     ClientName, ClientPoolBounds, ClientPoolBoundsError, ClientResourceMount, ConnectorKind,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientAzureBlob, CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
-    CreateClientWebsockets, CreateClientZeroMq, Model, ModelKind, NodeRef,
+    CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
+    CreateClientWebsockets, CreateClientZeroMq, Model, ModelKind, NodeRef, OptionPresence,
     RequestedResourceVersion, SignalingProtocolName, defined_names,
 };
 use strum::IntoEnumIterator as _;
@@ -40,12 +40,14 @@ macro_rules! declare_transports {
         unpooled { $($variant:ident => $model:ident($ty:ident),)+ }
         pooled { $($pooled:ident => $pooled_model:ident($pooled_ty:ident),)+ }
         request_limit { $($limited:ident => $limited_model:ident($limited_ty:ident),)+ }
+        required_request_limit { $($bounded:ident => $bounded_model:ident($bounded_ty:ident),)+ }
     ) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(super) enum ClientTransport {
             $($variant,)+
             $($pooled,)+
             $($limited,)+
+            $($bounded,)+
             Websockets,
         }
 
@@ -58,6 +60,7 @@ macro_rules! declare_transports {
                         $(ConnectorKind::$variant => Self::$variant,)+
                         $(ConnectorKind::$pooled => Self::$pooled,)+
                         $(ConnectorKind::$limited => Self::$limited,)+
+                        $(ConnectorKind::$bounded => Self::$bounded,)+
                         ConnectorKind::Websockets => Self::Websockets,
                         ConnectorKind::Client | ConnectorKind::Iceberg => return None,
                     })
@@ -74,6 +77,7 @@ macro_rules! declare_transports {
                     $(Self::$variant => ConnectorKind::$variant,)+
                     $(Self::$pooled => ConnectorKind::$pooled,)+
                     $(Self::$limited => ConnectorKind::$limited,)+
+                    $(Self::$bounded => ConnectorKind::$bounded,)+
                     Self::Websockets => ConnectorKind::Websockets,
                 }
             }
@@ -100,6 +104,23 @@ macro_rules! declare_transports {
                     .supports_request_limit()
             }
 
+            /// Whether the client always states how many requests it runs together on a node.
+            pub(super) fn requires_request_limit(self) -> bool {
+                ClientDeclaration::of(self.connector())
+                    .assured("a client transport has a declaration")
+                    .request_limit()
+                    == Some(OptionPresence::Required)
+            }
+
+            /// Whether the client always mounts a resource, because a setting it has to write names
+            /// a file that is taken only from there.
+            pub(super) fn requires_mount(self) -> bool {
+                ClientDeclaration::of(self.connector())
+                    .assured("a client transport has a declaration")
+                    .config
+                    .requires_mount()
+            }
+
             fn model(
                 self,
                 name: ClientName,
@@ -119,6 +140,13 @@ macro_rules! declare_transports {
                     }),)+
                     $(Self::$limited => Model::$limited_model($limited_ty { labels: Default::default(),
                         name, max_requests, mount, config,
+                    }),)+
+                    $(Self::$bounded => Model::$bounded_model($bounded_ty { labels: Default::default(),
+                        name,
+                        max_requests: max_requests
+                            .verified("the draft validated its required request limit"),
+                        mount,
+                        config,
                     }),)+
                     Self::Websockets => Model::ClientWebsockets(CreateClientWebsockets { labels: Default::default(),
                         name, mount, signaling_protocol, config,
@@ -156,6 +184,10 @@ declare_transports! {
     request_limit {
         Http => ClientHttp(CreateClientHttp),
         ClickHouse => ClientClickHouse(CreateClientClickHouse),
+    }
+    required_request_limit {
+        Snowflake => ClientSnowflake(CreateClientSnowflake),
+        Elasticsearch => ClientElasticsearch(CreateClientElasticsearch),
     }
 }
 
@@ -231,6 +263,9 @@ impl ClientDraft {
             return;
         }
         self.transport = Some(transport);
+        if transport.requires_mount() {
+            self.mount_enabled = true;
+        }
         self.config.clear();
         self.signaling_protocol = None;
         self.minimum.clear();
@@ -295,7 +330,9 @@ impl ClientDraft {
             None
         };
         let max_requests = self.max_requests.trim();
-        let max_requests = if transport.supports_request_limit() && !max_requests.is_empty() {
+        let max_requests = if transport.requires_request_limit()
+            || (transport.supports_request_limit() && !max_requests.is_empty())
+        {
             let count = max_requests.parse::<NonZeroU32>().map_err(|cause| {
                 Report::new(cause).change_context(ClientDraftError::MaxRequests)
             })?;
@@ -303,7 +340,7 @@ impl ClientDraft {
         } else {
             None
         };
-        let mount = if self.mount_enabled {
+        let mount = if self.mount_enabled || transport.requires_mount() {
             let pin = {
                 let mapping_input = self.mount.build();
                 match mapping_input {
@@ -418,6 +455,8 @@ pub(super) enum ClientDraftError {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use std::num::NonZeroU32;
+
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_arbitrary::{Arbitrary, Domain};
     use nervix_models::{
@@ -439,9 +478,29 @@ mod tests {
             draft.minimum = "1".to_string();
             draft.maximum = "4".to_string();
         }
+        if transport.requires_request_limit() {
+            draft.max_requests = "4".to_string();
+        }
+        if transport.requires_mount() {
+            draft
+                .mount
+                .select_resource(ResourceName::parse("identity").assured("valid resource"));
+            draft
+                .mount
+                .select_version(RequestedResourceVersion::Number(1));
+        }
+        let schema = draft
+            .config_schema()
+            .assured("every client transport declares its keys");
+        let first_key = schema
+            .keys()
+            .iter()
+            .find(|key| key.block == ClientConfigBlock::Global)
+            .assured("every client declares at least one CONFIG key")
+            .name;
         draft.config.push(ClientConfigDraft {
-            block: Default::default(),
-            key: "endpoint".to_string(),
+            block: ClientConfigBlock::Global,
+            key: first_key.to_string(),
             value: "http://example.com".to_string(),
             secret: false,
         });
@@ -498,23 +557,49 @@ mod tests {
                     {
                         draft.max_requests = count.to_string();
                     }
-                    draft.config[0].value = arbitrary.string();
-                    draft.config[0].secret = arbitrary.entropy().flag();
                     let schema = draft
                         .config_schema()
                         .assured("the transport declares its keys");
-                    for entry in 0..arbitrary.entropy().count(3) {
-                        let block = arbitrary.entropy().pick(ClientConfigBlock::ALL);
+                    draft.config.clear();
+                    let global = arbitrary.client_config_entries(schema, ClientConfigBlock::Global);
+                    for entry in global {
                         draft.config.push(ClientConfigDraft {
-                            block: if schema.supports_block(block) {
-                                block
-                            } else {
-                                ClientConfigBlock::Global
-                            },
-                            key: format!("option_{entry}"),
+                            block: ClientConfigBlock::Global,
+                            key: entry.key,
+                            value: entry.value,
+                            secret: arbitrary.entropy().flag(),
+                        });
+                    }
+                    if draft.config.is_empty() {
+                        let first_key = schema
+                            .keys()
+                            .iter()
+                            .find(|key| key.block == ClientConfigBlock::Global)
+                            .assured("every client declares at least one CONFIG key")
+                            .name;
+                        draft.config.push(ClientConfigDraft {
+                            block: ClientConfigBlock::Global,
+                            key: first_key.to_string(),
                             value: arbitrary.string(),
                             secret: arbitrary.entropy().flag(),
                         });
+                    }
+                    for block in [
+                        ClientConfigBlock::Ingestor,
+                        ClientConfigBlock::Emitter,
+                        ClientConfigBlock::Query,
+                    ] {
+                        if !schema.supports_block(block) || !arbitrary.entropy().flag() {
+                            continue;
+                        }
+                        for entry in arbitrary.client_config_entries(schema, block) {
+                            draft.config.push(ClientConfigDraft {
+                                block,
+                                key: entry.key,
+                                value: entry.value,
+                                secret: arbitrary.entropy().flag(),
+                            });
+                        }
                     }
                     if arbitrary.entropy().flag() {
                         draft.mount_enabled = true;
@@ -550,6 +635,24 @@ mod tests {
                     }
                 }
             });
+    }
+
+    #[test]
+    fn a_required_request_limit_is_a_positive_whole_number() {
+        let mut client = ready(ClientTransport::Snowflake);
+        for unusable in ["", "0", "four"] {
+            client.max_requests = unusable.to_string();
+            let refused = client
+                .build()
+                .err()
+                .assured("the client needs a limit it can run by");
+            assert_eq!(*refused.current_context(), ClientDraftError::MaxRequests);
+        }
+        client.max_requests = " 7 ".to_string();
+        let completed = client.build().assured("the limit is a positive number");
+        assert_eq!(completed.actual.client_max_requests(), NonZeroU32::new(7));
+        client.set_transport(ClientTransport::Http);
+        assert!(client.max_requests.is_empty());
     }
 
     #[test]

@@ -180,7 +180,7 @@ async fn runtime_report_chain_admitted_client_batch_log() {
     let domain = domain("tenant");
     let ingestor = named::<IngestorName>("orders_in");
     install_unpaced_test_domain(&runtime, &domain);
-    let intake = admission_worker(&runtime, &domain, &ingestor, HashMap::default());
+    let mut intake = admission_worker(&runtime, &domain, &ingestor, HashMap::default());
     let batch = submitted_row(&runtime).await;
     runtime
         .domain_clock_lifecycle(&domain)
@@ -188,7 +188,8 @@ async fn runtime_report_chain_admitted_client_batch_log() {
         .mark_missing();
     let (_running, mut stop) = watch::channel(false);
     let mut logs = ReportLogObserver::new();
-    let outcome = logs.observe(intake.admit(batch, &mut stop)).await;
+    let (outcome, pause) = logs.observe(intake.admit(batch, &mut stop)).await;
+    assert!(pause.is_none());
     let AdmissionResult::Admitted { completion, .. } = outcome else {
         panic!("a decoded batch that fails during dispatch was already admitted");
     };
@@ -219,7 +220,7 @@ async fn a_stop_ends_the_decoding_of_a_batch_and_refuses_it() {
     ] {
         let executor = single_worker_executor();
         let runtime = Runtime::with_executor(executor.clone());
-        let (worker, mut graph) = worker_feeding_a_graph(&runtime);
+        let (mut worker, mut graph) = worker_feeding_a_graph(&runtime);
         let batch = submitted_row(&runtime).await;
         let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
         if let Some(cause) = quiesced {
@@ -234,9 +235,10 @@ async fn a_stop_ends_the_decoding_of_a_batch_and_refuses_it() {
             );
             stopping.send_replace(true);
 
-            let outcome = timeout(WAIT, admission)
+            let (outcome, pause) = timeout(WAIT, admission)
                 .await
                 .assured("the stop ends the decoding while the permit is still held");
+            assert!(pause.is_none());
             let AdmissionResult::Refused { refusal, .. } = outcome else {
                 panic!("a batch whose decoding a stop ended was never admitted");
             };
@@ -320,9 +322,10 @@ async fn a_worker_stopped_while_it_decodes_refuses_what_it_has_and_ends() {
 #[nervix_primitives::test]
 async fn an_enforced_stop_cuts_an_admitted_batch_on_its_way_into_the_graph() {
     let runtime = Runtime::default();
-    let (worker, _graph) = worker_feeding_a_graph(&runtime);
+    let (mut worker, _graph) = worker_feeding_a_graph(&runtime);
     let (_running, mut stop) = watch::channel(false);
-    let taken = worker.admit(submitted_row(&runtime).await, &mut stop).await;
+    let (taken, pause) = worker.admit(submitted_row(&runtime).await, &mut stop).await;
+    assert!(pause.is_none());
     let AdmissionResult::Admitted { .. } = taken else {
         panic!("the graph has room for the first batch");
     };
@@ -341,10 +344,11 @@ async fn an_enforced_stop_cuts_an_admitted_batch_on_its_way_into_the_graph() {
     .assured("the second batch is admitted, and the graph has no room for it");
     cut.cancel();
 
-    let outcome = timeout(WAIT, admission)
+    let (outcome, pause) = timeout(WAIT, admission)
         .await
         .assured("the cut ends the batch's way into the full graph")
         .assured("the worker does not panic");
+    assert!(pause.is_none());
     let AdmissionResult::Decided(outcome) = outcome else {
         panic!("an enforced cut decides the remaining rows");
     };
@@ -368,6 +372,7 @@ async fn a_batch_cut_on_its_way_into_the_graph_reports_interruption_and_returns_
         attachment: cut.attachment,
         submission: cut.submission,
         result: AdmissionResult::Decided(row_outcome(ClientRowResult::Interrupted)),
+        pause: None,
     }));
     assert_eq!(
         producer.outcome().await,
@@ -445,7 +450,8 @@ impl Fixture {
             commands: receiver,
             acknowledgements: FuturesUnordered::new(),
             execution: None,
-            intake: ClientIntakeState::Suspended,
+            quiesce_intake: ClientIntakeState::Suspended,
+            rate_limit_pause: None,
             attachments: IndexMap::with_hasher(RandomState::default()),
             cursor: 0,
             window_used: 0,
@@ -612,9 +618,10 @@ impl Fixture {
             result: AdmissionResult::Admitted {
                 completion,
                 ack_timeout,
-                rows: Some(rows),
+                rows: Some(ClientBatchOutcome::all_admitted(NonZeroU32::MIN, rows)),
                 cut: CancellationToken::new(),
             },
+            pause: None,
         }));
         row
     }
@@ -865,6 +872,7 @@ async fn a_batch_beyond_the_credit_ends_its_producer() {
         attachment: job.attachment,
         submission: job.submission,
         result: AdmissionResult::Decided(row_outcome(ClientRowResult::Interrupted)),
+        pause: None,
     }));
     assert_eq!(
         producer.outcome().await,
@@ -1416,4 +1424,155 @@ async fn a_local_producer_takes_its_turn_while_the_worker_is_busy_with_a_forward
         "the local batch took its turn while the worker was busy"
     );
     assert_eq!(next_clearance(&mut clearances).await, 4);
+}
+
+#[nervix_primitives::test]
+async fn rate_limit_pause_suspends_all_producers_refuses_queued_batches_and_reopens_on_schedule() {
+    let mut fixture = Fixture::start();
+    fixture.install(2, 1, 1, WAIT);
+    let mut first = fixture
+        .attach(fields(&["id"]), limits(4, 4096))
+        .await
+        .assured("the first producer attaches");
+    let mut second = fixture
+        .attach(fields(&["id"]), limits(4, 4096))
+        .await
+        .assured("the second producer attaches");
+    assert_eq!(
+        *first.events.admission.borrow(),
+        ClientProducerAdmission::Open
+    );
+    assert_eq!(
+        *second.events.admission.borrow(),
+        ClientProducerAdmission::Open
+    );
+
+    first.submit(1);
+    second.submit(2);
+    let job1 = fixture.next_job().await;
+    assert_eq!(job1.submission, submission(1));
+
+    let metrics = RuntimeMetrics::default();
+    let domain = DomainName::parse("tenant").assured("a literal domain name");
+    let ingestor = IngestorName::parse("orders_in").assured("a literal ingestor name");
+    let counters = metrics.ingestor_rate_limit_counters(
+        &domain,
+        &ingestor,
+        nervix_models::Unit::SINGLE,
+        None,
+        nervix_models::IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer),
+    );
+    let pause_until = nervix_primitives::time::Instant::now() + Duration::from_millis(80);
+    fixture.send(EndpointCommand::Admission(AdmissionReport {
+        attachment: job1.attachment,
+        submission: job1.submission,
+        result: AdmissionResult::Decided(row_outcome(ClientRowResult::NotTaken)),
+        pause: Some(RateLimitPauseTrigger {
+            until: pause_until,
+            counters,
+        }),
+    }));
+
+    assert_eq!(
+        first.outcome().await,
+        (1, row_outcome(ClientRowResult::NotTaken)),
+    );
+    assert_eq!(
+        second.outcome().await,
+        (
+            2,
+            ClientSubmissionOutcome::NotAdmitted(ClientSubmissionRefusal::Suspended),
+        ),
+        "the queued batch from the second producer is refused while paused"
+    );
+    assert_eq!(
+        *first.events.admission.borrow(),
+        ClientProducerAdmission::Suspended
+    );
+    assert_eq!(
+        *second.events.admission.borrow(),
+        ClientProducerAdmission::Suspended
+    );
+
+    // Once the pause instant passes, both producers reopen and a fresh batch enters intake.
+    timeout(WAIT, async {
+        while *first.events.admission.borrow() != ClientProducerAdmission::Open
+            || *second.events.admission.borrow() != ClientProducerAdmission::Open
+        {
+            nervix_primitives::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .assured("admission reopens after the rate-limit pause elapses");
+    assert!(
+        nervix_primitives::time::Instant::now() >= pause_until,
+        "admission must not reopen before the limiter's instant"
+    );
+
+    second.submit(3);
+    let job3 = fixture.next_job().await;
+    assert_eq!(job3.submission, submission(3));
+    fixture.admit(&job3, WAIT).ack_success();
+    assert_eq!(
+        second.outcome().await,
+        (3, ClientSubmissionOutcome::Completed),
+    );
+}
+
+#[nervix_primitives::test]
+async fn quiesce_keeps_admission_suspended_when_rate_limit_pause_elapses() {
+    let mut fixture = Fixture::start();
+    fixture.install(1, 1, 1, WAIT);
+    let mut producer = fixture
+        .attach(fields(&["id"]), limits(4, 4096))
+        .await
+        .assured("producer attaches");
+
+    producer.submit(1);
+    let job1 = fixture.next_job().await;
+    let metrics = RuntimeMetrics::default();
+    let domain = DomainName::parse("tenant").assured("a literal domain name");
+    let ingestor = IngestorName::parse("orders_in").assured("a literal ingestor name");
+    let counters = metrics.ingestor_rate_limit_counters(
+        &domain,
+        &ingestor,
+        nervix_models::Unit::SINGLE,
+        None,
+        nervix_models::IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer),
+    );
+    fixture.send(EndpointCommand::Admission(AdmissionReport {
+        attachment: job1.attachment,
+        submission: job1.submission,
+        result: AdmissionResult::Decided(row_outcome(ClientRowResult::NotTaken)),
+        pause: Some(RateLimitPauseTrigger {
+            until: nervix_primitives::time::Instant::now() + Duration::from_millis(50),
+            counters,
+        }),
+    }));
+    assert_eq!(
+        producer.outcome().await,
+        (1, row_outcome(ClientRowResult::NotTaken)),
+    );
+    assert_eq!(
+        *producer.events.admission.borrow(),
+        ClientProducerAdmission::Suspended
+    );
+
+    // Quiesce engages before the rate-limit pause finishes; admission stays suspended after it.
+    fixture.send(EndpointCommand::Intake(ClientIntakeState::Suspended));
+    nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        *producer.events.admission.borrow(),
+        ClientProducerAdmission::Suspended
+    );
+
+    // Releasing quiesce opens admission now that the rate-limit pause has elapsed.
+    fixture.send(EndpointCommand::Intake(ClientIntakeState::Open));
+    timeout(WAIT, async {
+        while *producer.events.admission.borrow() != ClientProducerAdmission::Open {
+            nervix_primitives::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .assured("admission opens once both rate-limit pause and quiesce clear");
 }

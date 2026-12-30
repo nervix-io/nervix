@@ -21,7 +21,7 @@
 
 use async_trait::async_trait;
 use nervix_connector::{EmitterLifecycle, EmitterRecordPosition, RecordEmitter};
-use nervix_execution::{Cancellation, Cancelled, CpuSemaphore, ExecutionError, MemoryClass};
+use nervix_execution::{Cancellation, Cancelled, CpuSemaphore, DataKind, ExecutionError};
 use nervix_models::EmitterBatchPolicy;
 
 use super::{
@@ -207,8 +207,8 @@ impl EmitterConnector for EncodedRecordEmitter {
 }
 
 impl EmitterConnectorContext {
-    /// Run one encoding behind the node's data-path semaphore, under a relay charge of `bytes` of
-    /// input.
+    /// Run one encoding behind the node's data-path semaphore, under an emitting charge of `bytes`
+    /// of input.
     ///
     /// A codec whose transformations run a JAQ program can take any time per row, so its encoding
     /// never runs on the emitter's own task; it runs behind the data-path semaphore beside other
@@ -231,9 +231,15 @@ impl EmitterConnectorContext {
     where
         T: Send + 'static,
     {
-        let executor = self.runtime.executor();
+        let executor = &self.executor;
+        #[cfg(feature = "testing")]
+        self.runtime
+            .inner
+            .fault_injection
+            .pause_emitter_encoding_if_armed(&self.emitter)
+            .await;
         let charge = bytes.min(executor.limits().relay_encoded_bytes.as_u64());
-        let reservation = match executor.reserve(MemoryClass::Relay, charge).await {
+        let reservation = match executor.reserve(DataKind::Emitting, charge).await {
             Ok(reservation) => reservation,
             Err(error) => {
                 return Err(error
@@ -701,9 +707,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        runtime::test_fixtures::{
-            FilledCpuPlace, emitter_context, input_batch_with, input_schema, named,
-            node_worker_stack::on_a_node_worker_stack, single_worker_executor,
+        runtime::{
+            emitter_buffer::EmitterPreparedPayloads,
+            test_fixtures::{
+                FilledCpuPlace, emitter_context, input_batch_with, input_schema, named,
+                node_worker_stack::on_a_node_worker_stack, single_worker_executor,
+            },
         },
         runtime_schema::{RuntimeSchemaError, compile_codec, test_runtime_row},
     };
@@ -813,18 +822,9 @@ mod tests {
                 batch,
             };
             let mut batches = vec![one_row(1)];
-            let mut prepared = PreparedPayloads::observed(&context.interactions);
+            let mut retained = EmitterPreparedPayloads::observed(&context);
             let Err(stalled) = connector
-                .publish_batches(
-                    &context,
-                    EmitterPublication {
-                        batches: &mut batches,
-                        payloads: &mut prepared,
-                        client_payloads: &mut PreparedPayloads::default(),
-                        requests: &mut PreparedPayloads::default(),
-                        row_requests: &mut RowRequestStore::default(),
-                    },
-                )
+                .publish_batches(&context, retained.publication(&mut batches))
                 .await
             else {
                 panic!("the first scripted publish must leave its payload unresolved");
@@ -845,16 +845,7 @@ mod tests {
             );
             batches.push(one_row(2));
             connector
-                .publish_batches(
-                    &context,
-                    EmitterPublication {
-                        batches: &mut batches,
-                        payloads: &mut prepared,
-                        client_payloads: &mut PreparedPayloads::default(),
-                        requests: &mut PreparedPayloads::default(),
-                        row_requests: &mut RowRequestStore::default(),
-                    },
-                )
+                .publish_batches(&context, retained.publication(&mut batches))
                 .await
                 .assured("the second scripted publish confirms both payloads");
             let writes = writes.lock().payloads();
@@ -864,7 +855,7 @@ mod tests {
             assert_eq!(writes[1][0], writes[0][0]);
             assert!(writes[1][0].starts_with(b"prepared-1:"));
             assert!(writes[1][1].starts_with(b"prepared-2:"));
-            assert!(prepared.is_empty());
+            assert!(retained.records.is_empty());
             let expected = format!(
                 "payloads: 2 source_messages=2 encoded_bytes={} size_bound_bytes={} \
                  prepared_bytes={} ",
@@ -950,18 +941,9 @@ mod tests {
                 batch,
             };
             let mut batches = vec![enveloped_rows()];
-            let mut prepared = PreparedPayloads::default();
+            let mut retained = EmitterPreparedPayloads::default();
             let Err(stalled) = connector
-                .publish_batches(
-                    &context,
-                    EmitterPublication {
-                        batches: &mut batches,
-                        payloads: &mut prepared,
-                        client_payloads: &mut PreparedPayloads::default(),
-                        requests: &mut PreparedPayloads::default(),
-                        row_requests: &mut RowRequestStore::default(),
-                    },
-                )
+                .publish_batches(&context, retained.publication(&mut batches))
                 .await
             else {
                 panic!("the first scripted publish must leave its payloads unresolved");
@@ -977,16 +959,7 @@ mod tests {
                 "the row without an envelope is refused before any write, the rest stay retained"
             );
             connector
-                .publish_batches(
-                    &context,
-                    EmitterPublication {
-                        batches: &mut batches,
-                        payloads: &mut prepared,
-                        client_payloads: &mut PreparedPayloads::default(),
-                        requests: &mut PreparedPayloads::default(),
-                        row_requests: &mut RowRequestStore::default(),
-                    },
-                )
+                .publish_batches(&context, retained.publication(&mut batches))
                 .await
                 .assured("the second scripted publish confirms both payloads");
             let envelopes = writes.lock().envelopes();
@@ -997,7 +970,7 @@ mod tests {
                 "rows whose envelopes differ never share a payload, and a retry writes each \
                  envelope it first wrote"
             );
-            assert!(prepared.is_empty());
+            assert!(retained.records.is_empty());
         }
     }
 
@@ -1016,19 +989,10 @@ mod tests {
             }),
         };
         let mut batches = vec![two_rows(1, 2), one_row(3)];
-        let mut prepared = PreparedPayloads::default();
+        let mut retained = EmitterPreparedPayloads::default();
 
         let stalled = connector
-            .publish_batches(
-                &context,
-                EmitterPublication {
-                    batches: &mut batches,
-                    payloads: &mut prepared,
-                    client_payloads: &mut PreparedPayloads::default(),
-                    requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut RowRequestStore::default(),
-                },
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect_err("a stalled write leaves its payloads unresolved");
         assert!(emitter_publish_error_is_retryable(&stalled));
@@ -1042,16 +1006,7 @@ mod tests {
         // row 3 is written as it was, not regrouped with row 4.
         batches.push(one_row(4));
         connector
-            .publish_batches(
-                &context,
-                EmitterPublication {
-                    batches: &mut batches,
-                    payloads: &mut prepared,
-                    client_payloads: &mut PreparedPayloads::default(),
-                    requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut RowRequestStore::default(),
-                },
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect("the retry is confirmed");
 
@@ -1069,7 +1024,7 @@ mod tests {
                 ],
             ]
         );
-        assert!(prepared.is_empty());
+        assert!(retained.records.is_empty());
         assert!(
             batches
                 .iter()
@@ -1088,41 +1043,23 @@ mod tests {
             batch: None,
         };
         let mut batches = vec![two_rows(1, 2)];
-        let mut prepared = PreparedPayloads::default();
+        let mut retained = EmitterPreparedPayloads::default();
 
         let stalled = connector
-            .publish_batches(
-                &context,
-                EmitterPublication {
-                    batches: &mut batches,
-                    payloads: &mut prepared,
-                    client_payloads: &mut PreparedPayloads::default(),
-                    requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut RowRequestStore::default(),
-                },
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect_err("a stalled write leaves its rows unresolved");
         assert!(emitter_publish_error_is_retryable(&stalled));
-        assert_eq!(prepared.next_write().records.len(), 2);
+        assert_eq!(retained.records.next_write().records.len(), 2);
         assert_eq!(batches[0].resolved_rows(), vec![false, false]);
         connector
-            .publish_batches(
-                &context,
-                EmitterPublication {
-                    batches: &mut batches,
-                    payloads: &mut prepared,
-                    client_payloads: &mut PreparedPayloads::default(),
-                    requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut RowRequestStore::default(),
-                },
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect("the retry is confirmed");
 
         let expected = vec![br#"{"value":1}"#.to_vec(), br#"{"value":2}"#.to_vec()];
         assert_eq!(writes.lock().payloads(), vec![expected.clone(), expected]);
-        assert!(prepared.is_empty());
+        assert!(retained.records.is_empty());
         assert_eq!(batches[0].resolved_rows(), vec![true, true]);
     }
 
@@ -1166,6 +1103,7 @@ mod tests {
             nervix_models::EmitterEntityKind::Kafka(nervix_models::KafkaEmitterEntity::Topic),
         );
         EmitterConnectorContext {
+            executor: runtime.executor().clone(),
             runtime,
             interactions,
             ..context
@@ -1198,7 +1136,7 @@ mod tests {
         let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
         assert_eq!(data_path.admitted, 1);
         assert_eq!(data_path.completed, 1);
-        assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+        assert_eq!(snapshot.data.total_bytes, 0);
     }
 
     /// The emitter already accepted the rows it encodes, so a transformed encoding that finds every
@@ -1261,19 +1199,10 @@ mod tests {
             }),
         };
         let mut batches = vec![two_rows(1, 2)];
-        let mut prepared = PreparedPayloads::default();
+        let mut retained = EmitterPreparedPayloads::default();
 
         connector
-            .publish_batches(
-                &context,
-                EmitterPublication {
-                    batches: &mut batches,
-                    payloads: &mut prepared,
-                    client_payloads: &mut PreparedPayloads::default(),
-                    requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut RowRequestStore::default(),
-                },
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect("the packed write is confirmed");
 
@@ -1282,6 +1211,6 @@ mod tests {
         let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
         assert!(data_path.admitted >= 1);
         assert_eq!(data_path.admitted, data_path.completed);
-        assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+        assert_eq!(snapshot.data.total_bytes, 0);
     }
 }

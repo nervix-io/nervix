@@ -12,7 +12,7 @@ use std::num::NonZeroUsize;
 use arch_into::ArchInto as _;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    CreateSchema, FieldName, ModelName, ParseAsType, RelayName, SchemaName, Timestamp,
+    AckMode, CreateSchema, FieldName, ModelName, ParseAsType, RelayName, SchemaName, Timestamp,
 };
 use nervix_primitives::unmodeled::sync::OnceLock;
 
@@ -20,9 +20,9 @@ use super::*;
 use crate::{
     runtime::{
         BranchKey, DomainClockAccessError, DomainClockLifecycle, NodeQuiesceCounters,
-        RelayBroadcast, RelayRecordBatch, RelayRuntimeFanIn, RuntimeInputCollectPolicy, domain,
-        force_flush::DomainForceFlush, test_domain_clock, test_domain_clock_authority,
-        unpaced_domain_state,
+        RelayBroadcast, RelayRecordBatch, RelayRuntimeFanIn, RuntimeInputCollectPolicy,
+        branch_work::WorkOrigin, domain, force_flush::DomainForceFlush, test_domain_clock,
+        test_domain_clock_authority, test_fixtures::counted_branch, unpaced_domain_state,
     },
     runtime_ack::{AckOutcome, AckSet},
     runtime_schema::{CompiledSchema, RuntimeValue, compile_schema, test_runtime_row},
@@ -538,6 +538,55 @@ async fn collection_deadline_releases_every_row_for_its_branch() {
         panic!("collection timer must release input")
     };
     assert_eq!(batch.message_count(), 2);
+}
+
+/// An emitter and a reingestor read a branch from outside it. The branch waits for the answer of an
+/// attached one, however long that collects its input. A detached one never answers, so its input
+/// is in motion in the branch only until it has it.
+#[nervix_primitives::test]
+async fn a_batch_leaves_its_branch_once_a_detached_reader_outside_it_has_it() {
+    for (mode, counted) in [(AckMode::Attached, true), (AckMode::Detached, false)] {
+        nervix_primitives::task::consume_budget().await;
+        let policy = RuntimeInputCollectPolicy {
+            interval: std::time::Duration::from_secs(60),
+            max_batch_size: None,
+        };
+        let (input, broadcast) = source("events", 1, Some(policy));
+        let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
+        let mut interaction =
+            RelayInteraction::new(vec![input.outside_branches(mode)], shutdown_rx, None, None)
+                .expect("interaction must build");
+        let acme = counted_branch("acme");
+        let mut acks = AckSet::empty();
+        acks.hold(
+            acme.start(WorkOrigin::Accepted)
+                .expect("a living branch takes input"),
+        );
+        broadcast
+            .broadcast(batch_with(1, branch("acme"), acks))
+            .await
+            .expect("batch must queue");
+        assert!(
+            acme.read().accepted,
+            "a batch that no reader has taken yet is in motion"
+        );
+
+        let mut ready = interaction.inputs.pending_snapshot();
+        let ReadyInput::Batch(source, batch, _work) =
+            interaction.inputs.try_recv_snapshot(&mut ready)
+        else {
+            panic!("the queued batch must be ready")
+        };
+        assert!(
+            interaction
+                .inputs
+                .accept(source, batch)
+                .expect("the batch must enter its collection")
+                .is_none(),
+            "the batch waits for the end of its collection"
+        );
+        assert_eq!(acme.read().accepted, counted, "in an {mode:?} reader");
+    }
 }
 
 #[nervix_primitives::test]
@@ -1732,4 +1781,359 @@ async fn a_wake_its_clock_cannot_resolve_fails_as_wake_timing() {
     };
     assert!(failure.error.current_context().is_wake_timing());
     assert!(failure.error.contains::<DomainClockAccessError>());
+}
+
+/// A relay's collection over its own line of held memory, without quiesce counters.
+fn collection(
+    policy: RuntimeInputCollectPolicy,
+    held: nervix_execution::HeldLine,
+) -> RelayInputCollection {
+    RelayInputCollection::new(
+        RelayInputCollectionMode::Collect {
+            policy,
+            domain_clock: test_domain_clock(&domain("relay_interaction")),
+            held,
+        },
+        None,
+    )
+}
+
+/// The tenant a released batch belongs to and the values of its rows, in their order.
+fn released(batch: &RelayRecordBatch) -> (String, Vec<i64>) {
+    let Some(key) = batch.key.as_ref() else {
+        panic!("a collected parametrized batch keeps its branch");
+    };
+    let Some(RuntimeValue::String(tenant)) = key.field_value("tenant") else {
+        panic!("the test branch key holds a STRING tenant");
+    };
+    let rows = usize::try_from(batch.message_count()).expect("a test batch count fits usize");
+    let values = (0..rows)
+        .map(|row| {
+            let record = batch.runtime_row(row).expect("the counted row exists");
+            let Ok(Some(RuntimeValue::I64(value))) = record.value("value") else {
+                panic!("test value must be I64")
+            };
+            value
+        })
+        .collect();
+    (tenant.clone(), values)
+}
+
+fn tenant_batch(value: i64, tenant: &str) -> RelayRecordBatch {
+    batch_with(value, branch(tenant), AckSet::empty())
+}
+
+#[test]
+fn one_deadline_times_every_branch_of_a_relay() {
+    let memory = nervix_execution::HeldMemory::new();
+    let mut collection = collection(
+        RuntimeInputCollectPolicy {
+            interval: std::time::Duration::from_secs(60),
+            max_batch_size: None,
+        },
+        memory.line(nervix_models::HeldMemoryHolder::Buffers),
+    );
+    for (value, tenant) in [(1, "alpha"), (2, "beta"), (3, "gamma")] {
+        let collected = collection
+            .push(tenant_batch(value, tenant))
+            .expect("the running clock collects the batch");
+        assert!(collected.is_none(), "no size boundary is declared");
+    }
+
+    assert!(
+        collection.deadline().is_some(),
+        "the relay's input waits on one timer, started by its first batch"
+    );
+}
+
+#[test]
+fn a_size_boundary_reached_across_branches_releases_every_branch() {
+    let memory = nervix_execution::HeldMemory::new();
+    let one_batch = tenant_batch(1, "alpha").estimated_bytes();
+    let mut collection = collection(
+        RuntimeInputCollectPolicy {
+            interval: std::time::Duration::from_secs(60),
+            max_batch_size: Some(
+                one_batch
+                    .checked_add(1)
+                    .expect("a one-row batch is far below u64"),
+            ),
+        },
+        memory.line(nervix_models::HeldMemoryHolder::Buffers),
+    );
+    assert!(
+        collection
+            .push(tenant_batch(1, "alpha"))
+            .expect("the running clock collects the batch")
+            .is_none(),
+        "one branch's batch stays below the relay's boundary"
+    );
+    let first = collection
+        .push(tenant_batch(2, "beta"))
+        .expect("the running clock collects the batch")
+        .expect("two branches together reach the relay's boundary");
+    assert_eq!(released(&first), ("alpha".to_string(), vec![1]));
+
+    let second = collection
+        .take_due()
+        .expect("the running clock reads the release")
+        .expect("the other branch left with the same boundary, before its timer");
+    assert_eq!(released(&second.batch), ("beta".to_string(), vec![2]));
+    assert!(
+        collection
+            .take_due()
+            .expect("the running clock reads the release")
+            .is_none()
+    );
+    assert!(collection.deadline().is_none());
+}
+
+#[test]
+fn released_branches_leave_in_first_appearance_with_their_rows_in_order() {
+    let memory = nervix_execution::HeldMemory::new();
+    let mut collection = collection(
+        RuntimeInputCollectPolicy {
+            interval: std::time::Duration::from_secs(60),
+            max_batch_size: None,
+        },
+        memory.line(nervix_models::HeldMemoryHolder::Buffers),
+    );
+    for (value, tenant) in [
+        (1, "gamma"),
+        (2, "alpha"),
+        (3, "gamma"),
+        (4, "beta"),
+        (5, "alpha"),
+    ] {
+        collection
+            .push(tenant_batch(value, tenant))
+            .expect("the running clock collects the batch");
+    }
+    let take = |collection: &mut RelayInputCollection| {
+        collection
+            .take_any()
+            .expect("collected batches of one schema concatenate")
+            .map(|taken| released(&taken.batch))
+    };
+
+    assert_eq!(
+        take(&mut collection),
+        Some(("gamma".to_string(), vec![1, 3]))
+    );
+    // A batch arriving while the release goes out follows every batch released before it.
+    collection
+        .push(tenant_batch(6, "gamma"))
+        .expect("the running clock collects the batch");
+    assert_eq!(
+        take(&mut collection),
+        Some(("alpha".to_string(), vec![2, 5]))
+    );
+    assert_eq!(take(&mut collection), Some(("beta".to_string(), vec![4])));
+    assert_eq!(take(&mut collection), Some(("gamma".to_string(), vec![6])));
+    assert_eq!(take(&mut collection), None);
+}
+
+#[test]
+fn released_branches_count_as_held_until_each_leaves() {
+    let memory = nervix_execution::HeldMemory::new();
+    let holder = nervix_models::HeldMemoryHolder::Buffers;
+    let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
+    let mut collection = RelayInputCollection::new(
+        RelayInputCollectionMode::Collect {
+            policy: RuntimeInputCollectPolicy {
+                interval: std::time::Duration::from_secs(60),
+                max_batch_size: None,
+            },
+            domain_clock: test_domain_clock(&domain("relay_interaction")),
+            held: memory.line(holder),
+        },
+        Some(counters.clone()),
+    );
+    let alpha = tenant_batch(1, "alpha");
+    let beta = tenant_batch(2, "beta");
+    let beta_bytes = beta.held_bytes();
+    let carried = alpha
+        .held_bytes()
+        .checked_add(beta_bytes)
+        .expect("two one-row batches fit u64");
+    for batch in [alpha, beta] {
+        collection
+            .push(batch)
+            .expect("the running clock collects the batch");
+    }
+    let held = |memory: &nervix_execution::HeldMemory| {
+        memory
+            .report()
+            .bytes_of(holder)
+            .expect("a report lists every kind of holder")
+    };
+    assert_eq!(held(&memory), carried);
+    assert_eq!(counters.outstanding_work(), 2);
+
+    let first = collection
+        .take_any()
+        .expect("collected batches of one schema concatenate")
+        .expect("the collection holds two branches");
+    assert_eq!(released(&first.batch).0, "alpha");
+    assert_eq!(
+        held(&memory),
+        beta_bytes,
+        "the branch still waiting to leave stays on the collection's line"
+    );
+    assert_eq!(counters.outstanding_work(), 2);
+
+    drop(first);
+    assert_eq!(counters.outstanding_work(), 1);
+    let second = collection
+        .take_any()
+        .expect("collected batches of one schema concatenate")
+        .expect("the second branch is still released");
+    assert_eq!(released(&second.batch).0, "beta");
+    assert_eq!(held(&memory), 0);
+    assert_eq!(counters.outstanding_work(), 1);
+    drop(second);
+    assert_eq!(counters.outstanding_work(), 0);
+}
+
+#[nervix_primitives::test]
+async fn completing_a_force_flush_releases_quiesce_work_before_notifying_completion() {
+    use std::{
+        future::Future as _,
+        task::{Context, Wake, Waker},
+    };
+
+    use nervix_primitives::sync::{StdArc, blocking};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FlushCompletionSnapshot {
+        admitted_work: usize,
+        force_flush_obligations: usize,
+    }
+
+    struct ObserveFlushCompletion {
+        counters: nervix_primitives::sync::Arc<NodeQuiesceCounters>,
+        observed: blocking::Mutex<Vec<FlushCompletionSnapshot>>,
+    }
+
+    impl Wake for ObserveFlushCompletion {
+        fn wake(self: StdArc<Self>) {
+            self.observed.lock().push(FlushCompletionSnapshot {
+                admitted_work: self.counters.admitted_work(),
+                force_flush_obligations: self.counters.force_flush_obligations(),
+            });
+        }
+    }
+
+    let (input, _broadcast) = source("events", 1, None);
+    let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
+    let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
+    let (force_flush, force_participant) = force_flush_participant(Some(counters.clone()));
+    let mut interaction = RelayInteraction::<NoRelayInteractionCommand>::new(
+        vec![input],
+        shutdown_rx,
+        Some(force_participant),
+        Some(counters.clone()),
+    )
+    .assured("interaction must build");
+
+    force_flush.request();
+    let (event, work) = interaction
+        .next(RuntimeWake::never())
+        .await
+        .assured("interaction must deliver force flush")
+        .into_parts();
+    assert!(
+        work.is_none(),
+        "force flush carries its own quiesce guard so completion drops it first"
+    );
+    assert_eq!(counters.admitted_work(), 1);
+    assert_eq!(counters.force_flush_obligations(), 1);
+
+    let observer = force_flush.observe_completions();
+    let probe = StdArc::new(ObserveFlushCompletion {
+        counters: counters.clone(),
+        observed: blocking::Mutex::new(Vec::new()),
+    });
+    let waker = Waker::from(probe.clone());
+    let mut notified = std::pin::pin!(observer.signal().notified());
+    assert!(
+        notified
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending(),
+        "completion has not been notified yet"
+    );
+
+    let RelayInteractionEvent::ForceFlush(flush) = event else {
+        panic!("expected force-flush event");
+    };
+    assert!(flush.complete());
+    assert_eq!(
+        *probe.observed.lock(),
+        vec![FlushCompletionSnapshot {
+            admitted_work: 0,
+            force_flush_obligations: 0,
+        }],
+        "quiesce work must already be released when force-flush completion wakes observers"
+    );
+    drop(work);
+
+    // Dropping an uncompleted flush also releases its quiesce work guard.
+    force_flush.request();
+    let (event, _work) = interaction
+        .next(RuntimeWake::never())
+        .await
+        .assured("interaction must deliver second force flush")
+        .into_parts();
+    assert_eq!(counters.admitted_work(), 1);
+    drop(event);
+    assert_eq!(counters.admitted_work(), 0);
+}
+
+#[nervix_primitives::test]
+async fn polling_an_empty_relay_interaction_never_pulses_admitted_work() {
+    use std::task::{Context, Wake, Waker};
+
+    use nervix_primitives::sync::{
+        StdArc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountWakeups(AtomicUsize);
+    impl Wake for CountWakeups {
+        fn wake(self: StdArc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (input, _broadcast) = source("events", 1, None);
+    let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
+    let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
+    let mut interaction = RelayInteraction::<NoRelayInteractionCommand>::new(
+        vec![input],
+        shutdown_rx,
+        None,
+        Some(counters.clone()),
+    )
+    .assured("interaction must build");
+
+    let observer = counters.admitted_count().observe();
+    let wakeups = StdArc::new(CountWakeups(AtomicUsize::new(0)));
+    let waker = Waker::from(wakeups.clone());
+    let mut notified = std::pin::pin!(observer.signal().notified());
+    assert!(
+        std::future::Future::poll(notified.as_mut(), &mut Context::from_waker(&waker)).is_pending()
+    );
+
+    {
+        let pending = interaction.next(RuntimeWake::never());
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+    }
+    assert_eq!(counters.admitted_work(), 0);
+    assert_eq!(
+        wakeups.0.load(Ordering::Relaxed),
+        0,
+        "polling an empty interaction must not pulse admitted_work or wake drain observers"
+    );
 }

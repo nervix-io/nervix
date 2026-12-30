@@ -130,12 +130,14 @@ pub(crate) struct IngestorDescribe {
 /// The rate-limit counters of one ingestor unit on the node that executes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IngestorRateLimitTotals {
-    /// How many times the unit held its source back.
-    pub(crate) held_total: u64,
-    /// Payloads consumed because an allowance had no room at arrival.
+    /// How many times the unit paused its source.
+    pub(crate) paused_total: u64,
+    /// Messages returned unconsumed to their transport or answered not taken by a `PAUSE` clause.
+    pub(crate) returned_total: u64,
+    /// Payloads consumed because a `SKIP` allowance had no room at arrival.
     pub(crate) throttled_total: u64,
-    /// How long it held its source back, in milliseconds of the physical clock.
-    pub(crate) hold_millis_total: u64,
+    /// How long it paused its source, in milliseconds of the physical clock.
+    pub(crate) pause_millis_total: u64,
     /// Payloads consumed because they cost more than a clause's burst.
     pub(crate) rejected_total: u64,
     /// Payloads consumed because a clause's measure failed on them.
@@ -169,15 +171,16 @@ impl Runtime {
             dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
             kind,
         );
-        let hold_millis = counters.hold_seconds.get() * 1000.0;
-        let hold_millis_total = hold_millis.checked_approx_into::<u64>().assured(
-            "the counter sums the nonnegative, finite seconds of every hold, far below u64 \
+        let pause_millis = counters.pause_seconds.get() * 1000.0;
+        let pause_millis_total = pause_millis.checked_approx_into::<u64>().assured(
+            "the counter sums the nonnegative, finite seconds of every pause, far below u64 \
              milliseconds",
         );
         Some(IngestorRateLimitTotals {
-            held_total: counters.held.get(),
+            paused_total: counters.paused.get(),
+            returned_total: counters.returned.get(),
             throttled_total: counters.throttled.get(),
-            hold_millis_total,
+            pause_millis_total,
             rejected_total: counters.rejected.get(),
             program_rejections_total: counters.program_rejections.get(),
         })
@@ -241,6 +244,30 @@ impl Runtime {
         );
     }
 
+    /// Count `rows` rows that rested in `window` when the parametrizer partition removed their
+    /// branch.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a removed branch reports the rows of its window once"
+        )
+    )]
+    pub(super) fn observe_dropped_window_rows(
+        &self,
+        domain: &DomainName,
+        window: &ModelName,
+        rows: usize,
+    ) {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        self.inner.metrics.record_dropped_window_rows(
+            domain,
+            window,
+            dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+            rows,
+        );
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -299,10 +326,12 @@ impl Runtime {
             .install_entrypoint_branches(key, physical_node_id)
     }
 
+    /// Records a branch that the partition `unit` of `parametrizer` created or restored here.
     pub(super) fn observe_owned_branch_created(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
+        unit: Unit,
         key: &BranchKey,
     ) {
         let dispatcher = self.inner.remote_dispatcher.load();
@@ -312,6 +341,7 @@ impl Runtime {
             self.inner.metrics.observe_branch_created(
                 domain,
                 parametrizer,
+                unit,
                 dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
                 Some(key.fingerprint()),
             ),
@@ -665,13 +695,27 @@ impl Runtime {
                 processor: processor.clone(),
                 unit,
             };
-            let (guests, bytes) = match self.inner.wasm_guests.loaded(&key) {
-                Some(tally) => (tally.value().guests(), tally.value().bytes()),
-                None => (0, 0),
-            };
-            figures.insert(unit, nervix_models::WasmUnitGuests { guests, bytes });
+            let guests = self.live_wasm_guests(&key);
+            figures.insert(
+                unit,
+                nervix_models::WasmUnitGuests {
+                    guests: guests.guests,
+                    bytes: guests.bytes(),
+                },
+            );
         }
         figures
+    }
+
+    /// What the live guests of `unit` hold now, nothing while none of them lives.
+    pub(super) fn live_wasm_guests(
+        &self,
+        unit: &super::wasm_processor::WasmGuestUnit,
+    ) -> nervix_wasm::GuestFigures {
+        match self.inner.wasm_guests.loaded(unit) {
+            Some(tally) => tally.value().figures(),
+            None => nervix_wasm::GuestFigures::default(),
+        }
     }
 
     /// The checkpoints of the current lifetimes of `processor`'s branches on this node, by the unit
@@ -708,8 +752,14 @@ impl Runtime {
         let Some(scheduled) = execution.revision.nodes.get(&entity) else {
             return;
         };
+        /// One branch's guest state on this node, with the scheduled unit that holds it.
+        struct VisitedBranchState<'a> {
+            state: Arc<ReplicatedWasmProcessorState>,
+            unit: &'a crate::runtime::ExecutionUnit,
+        }
         let dispatcher = self.inner.remote_dispatcher.load_full();
         let local = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
+        let mut current = Vec::<VisitedBranchState<'_>>::new();
         for state in self.inner.replicated_wasm_processor_states.iter() {
             let placement = state.placement();
             if &placement.domain != domain
@@ -720,20 +770,45 @@ impl Runtime {
             {
                 continue;
             }
-            let branch = placement.branch_key.as_ref().map(BranchKey::fingerprint);
             let Some(unit) = scheduled.units.get(&placement.unit) else {
                 continue;
             };
             let Some(generations) = unit.wasm_state_generations.as_ref() else {
                 continue;
             };
-            if generations.of_branch(branch.as_ref()) != state.generation() {
+            if !generations.admits(state.generation()) {
                 continue;
             }
-            let Some(observed) = state.observe(&unit.replica_nodes()) else {
+            current.push(VisitedBranchState {
+                state: state.value().clone(),
+                unit,
+            });
+        }
+        // A reset of one branch holds the generation it replaces until its own commit ends it.
+        // Generations only move forward, so the newest one of each branch is the one it runs.
+        current.sort_by(|left, right| {
+            let (left_placement, right_placement) =
+                (left.state.placement(), right.state.placement());
+            left_placement
+                .unit
+                .cmp(&right_placement.unit)
+                .then_with(|| {
+                    BranchKey::canonical_order(
+                        &left_placement.branch_key,
+                        &right_placement.branch_key,
+                    )
+                })
+                .then_with(|| right.state.generation().cmp(&left.state.generation()))
+        });
+        current.dedup_by(|later, kept| {
+            let (later, kept) = (later.state.placement(), kept.state.placement());
+            later.unit == kept.unit && later.branch_key == kept.branch_key
+        });
+        for visited in &current {
+            let Some(observed) = visited.state.observe(&visited.unit.replica_nodes()) else {
                 continue;
             };
-            visit(placement, observed);
+            visit(visited.state.placement(), observed);
         }
     }
 

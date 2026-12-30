@@ -29,7 +29,10 @@ use nervix_models::ScheduledUnit;
 #[cfg(test)]
 use super::domain_rebuild::ActivatedDomainSurfaces;
 use super::{signaling_protocols::DomainSignalingProtocols, state_change::StateChangeCounters, *};
-use crate::runtime_schema::{ArrowBackings, HeldArrowPool};
+use crate::{
+    registry::NodePartitionTransition,
+    runtime_schema::{ArrowBackings, HeldArrowPool},
+};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum DomainRoutingError {
@@ -73,10 +76,9 @@ pub(crate) struct DomainRoutingSnapshot {
     /// Where the owner of each unit of every materialized relay runs, which materialized reads ask
     /// for the state of a key's unit.
     pub(super) materialized_stream_owner_nodes: HashMap<RelayName, RelayOwnerRoutes>,
-    /// How the previous partition count placed the keys of every relay whose parametrizer is in a
-    /// partition transition, which materialized reads consult for a key's row that its unit has
-    /// not claimed yet.
-    pub(super) relay_transitions: HashMap<RelayName, RelayPartitioning>,
+    /// The partition transitions of relays in this routing revision. A materialized read consults
+    /// the previous layout and the epoch of its branch tables when its unit has not claimed a row.
+    pub(super) relay_transitions: HashMap<RelayName, NodePartitionTransition>,
     pub(super) codecs: HashMap<CodecName, Arc<CompiledCodec>>,
     pub(super) signaling_protocols: DomainSignalingProtocols,
     pub(super) processor_plans: HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
@@ -140,7 +142,9 @@ impl DomainRoutingSnapshot {
         &self,
         relay: &RelayName,
     ) -> Option<RelayPartitioning> {
-        self.relay_transitions.get(relay).copied()
+        self.relay_transitions
+            .get(relay)
+            .map(|transition| RelayPartitioning::of_partitions(transition.previous))
     }
 
     /// Where the schedule places the owner of `unit` of the materialized relay `relay`, if it
@@ -227,6 +231,73 @@ impl DomainRoutings {
             }
             changed.await;
         }
+    }
+}
+
+type PublishedDomainStatuses =
+    GenericHashMap<DomainName, (u64, nervix_models::DomainStatus), RandomState, DefaultSharedPtr>;
+
+/// Lock-free table of each installed domain's committed lifecycle revision and status.
+/// `sync_committed_domains` publishes every addition, status update and removal here so recurring
+/// data-plane reads can detect a stopped or removed domain without acquiring `RuntimeInner::domains`.
+pub(super) struct DomainStatuses {
+    published: ArcSwap<PublishedDomainStatuses>,
+}
+
+impl Default for DomainStatuses {
+    fn default() -> Self {
+        Self {
+            published: ArcSwap::from_pointee(PublishedDomainStatuses::default()),
+        }
+    }
+}
+
+impl DomainStatuses {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "remote materialized readers inspect an immutable table of domain lifecycle \
+                      statuses without locking RuntimeInner::domains"
+        )
+    )]
+    pub(super) fn get(&self, domain: &DomainName) -> Option<nervix_models::DomainStatus> {
+        self.published
+            .load()
+            .get(domain)
+            .map(|(_, status)| status.clone())
+    }
+
+    pub(super) fn apply_revision(
+        &self,
+        revision: u64,
+        removed: &[DomainName],
+        updated: &[(DomainName, nervix_models::DomainStatus)],
+    ) {
+        if removed.is_empty() && updated.is_empty() {
+            return;
+        }
+        self.published.rcu(|current| {
+            let mut next = (**current).clone();
+            for domain in removed {
+                if next
+                    .get(domain)
+                    .is_some_and(|(current_revision, _)| *current_revision < revision)
+                {
+                    next.remove(domain);
+                }
+            }
+            for (domain, status) in updated {
+                if next
+                    .get(domain)
+                    .is_some_and(|(current_revision, _)| *current_revision > revision)
+                {
+                    continue;
+                }
+                next.insert(domain.clone(), (revision, status.clone()));
+            }
+            next
+        });
     }
 }
 
@@ -595,8 +666,44 @@ impl Runtime {
         self.domain_routing(domain).map(DomainRoutingCache::new)
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "remote materialized readers subscribe to domain lifecycle changes so a stop \
+                      ends retries on an unreachable owner"
+        )
+    )]
     pub(crate) fn subscribe_domain_state(&self) -> watch::Receiver<u64> {
         self.inner.domain_status_changed.subscribe()
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "remote materialized readers subscribe to installed routing revisions so a \
+                      move away from an unreachable owner ends the stale retry without locking \
+                      RuntimeInner::domains"
+        )
+    )]
+    pub(super) fn subscribe_installed_routing_revisions(&self) -> watch::Receiver<u64> {
+        self.inner.installed_routing_revisions.subscribe()
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "remote materialized readers read published domain lifecycle status without \
+                      locking RuntimeInner::domains"
+        )
+    )]
+    pub(super) fn published_domain_status(
+        &self,
+        domain: &DomainName,
+    ) -> Option<nervix_models::DomainStatus> {
+        self.inner.domain_statuses.get(domain)
     }
 
     /// Waits until this node has installed the cluster's committed domains since it started.
@@ -675,6 +782,7 @@ impl Runtime {
         domains: &BTreeMap<DomainName, DomainState>,
         authorities: &BTreeMap<DomainName, DomainClockAuthority>,
     ) {
+        let mut removed_domains = Vec::new();
         for domain in self
             .inner
             .domains
@@ -693,6 +801,7 @@ impl Runtime {
             else {
                 continue;
             };
+            removed_domains.push(domain.clone());
             removed.clock.mark_missing();
             self.inner.domain_routings.remove(&domain);
             self.inner.domain_instantiation_errors.remove(&domain);
@@ -712,6 +821,7 @@ impl Runtime {
         // Domains whose clock says something else of where they stop, whose client emitters look at
         // it again once the loop has released every domain entry.
         let mut stopping_changed = std::collections::BTreeSet::new();
+        let mut updated_statuses = Vec::new();
         for (domain, state) in domains {
             let authority = authorities
                 .get(domain)
@@ -769,7 +879,11 @@ impl Runtime {
             if generation_changed {
                 self.forget_stop_ledger(domain, state.start_version);
             }
+            updated_statuses.push((domain.clone(), state.status.clone()));
         }
+        self.inner
+            .domain_statuses
+            .apply_revision(revision, &removed_domains, &updated_statuses);
         if !stopping_changed.is_empty() {
             for endpoint in self.inner.client_emitters.iter() {
                 if stopping_changed.contains(&endpoint.key().domain) {
@@ -890,6 +1004,14 @@ impl Runtime {
                 .checked_add(1)
                 .assured("a node installs fewer than 2^64 revisions of one domain");
         });
+        drop(state);
+        self.inner
+            .installed_routing_revisions
+            .send_modify(|announced| {
+                *announced = announced
+                    .checked_add(1)
+                    .assured("a node installs fewer than 2^64 revisions");
+            });
     }
 
     /// The announcements of the execution revisions of `domain` this node installs, absent while
@@ -1119,7 +1241,8 @@ impl Runtime {
                             relay.partitioning,
                             self.domain_ack_root_tracker(domain),
                         )
-                        .with_unit_runtime_consumer_counts(relay.unit_runtime_consumer_counts),
+                        .with_unit_runtime_consumer_counts(relay.unit_runtime_consumer_counts)
+                        .with_domain_clock(domain_clock.clone()),
                     ),
                 )
             })
@@ -1832,6 +1955,7 @@ mod tests {
                 })),
                 scheduled_model(Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("events"),
                     schema: named("payload"),
                     buffer: nonzero!(7usize),
@@ -1942,6 +2066,7 @@ mod tests {
     fn tenant_relay(name: &str, parametrization: RelayParametrization) -> Model {
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             schema: named("payload"),
             buffer: nonzero!(4usize),
@@ -1954,6 +2079,7 @@ mod tests {
     fn repartitioning_reingestor() -> Model {
         Model::Reingestor(CreateReingestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("repartition"),
             from: ProcessorInputs::single(named("incoming")),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("outgoing")))
@@ -2041,6 +2167,7 @@ mod tests {
         source.materialized_state = Some(MaterializedRelayState::LastByTimestamp);
         let generator = Model::Generator(CreateGenerator {
             labels: Default::default(),
+            memory_request: None,
             name: named("synth"),
             materialized_relay: source.name.clone(),
             parametrized_by: NodeParametrization::unparametrized(),

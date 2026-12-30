@@ -994,7 +994,7 @@ impl EmitterPublishBatch {
                 let RelayRecordBatchFailure { error, preserved } = *failure;
                 Err(UnsplitFailedBatch {
                     error,
-                    owed: BufferedRow::owed(&rows, preserved.acks),
+                    owed: BufferedRow::owed(&rows, preserved.acks.into_rows()),
                 })
             }
         }
@@ -1082,6 +1082,7 @@ impl EmitterPublishBatch {
 
     /// Resolves `row` as delivered. A row resolves once, so delivering it again changes nothing
     /// and never resolves its acknowledgement a second time.
+    #[inline]
     pub(super) fn mark_delivered(
         &mut self,
         row: usize,
@@ -1112,6 +1113,7 @@ impl EmitterPublishBatch {
                 self.holding.stage_row();
             }
         }
+        self.batch.acks.let_go(row);
         Ok(())
     }
 
@@ -1127,11 +1129,13 @@ impl EmitterPublishBatch {
         }
         *state = BufferedRow::Rejected;
         self.holding.resolve_row();
+        self.batch.acks.let_go(row);
         Ok(true)
     }
 
     /// Records that a retained batch payload, HTTP request or prepared row request carries `row`,
     /// which only the emitter's answer for it resolves from now on.
+    #[inline]
     pub(super) fn mark_prepared(&mut self, row: usize) -> EmitterRuntimeResult<()> {
         let row_count = self.rows.len();
         let state = self.rows.get_mut(row).ok_or_else(|| {
@@ -1194,12 +1198,10 @@ impl EmitterPublishBatch {
         pending
     }
 
-    /// The acknowledgements of `rows`, for an emitter that takes them with the write.
+    /// The acknowledgements of `rows`, for an emitter that takes them with the write. They stay
+    /// counted in their branch until the emitter answers them.
     pub(super) fn acks_for_rows(&self, rows: &[usize]) -> AckSet {
-        AckSet::merged(
-            rows.iter()
-                .filter_map(|row| self.batch.acks.get(*row).cloned()),
-        )
+        self.batch.acks.merged_rows(rows.iter().copied())
     }
 }
 
@@ -1300,7 +1302,8 @@ impl Default for EmitterBatchBuffer {
     }
 }
 
-/// The emitter supplies ACK-bearing carriers and its existing four payload shapes.
+/// The emitter supplies ACK-bearing carriers and the store each of its adapters keeps between
+/// attempts.
 pub(super) struct EmitterBatchRole;
 
 impl BatchRole for EmitterBatchRole {
@@ -1310,19 +1313,19 @@ impl BatchRole for EmitterBatchRole {
 }
 
 /// One emitter writes through one adapter, so at most one store holds prepared payloads.
-#[derive(Default)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct EmitterPreparedPayloads {
-    records: PreparedPayloads<EncodedPayload>,
+    pub(super) records: PreparedPayloads<EncodedPayload>,
     client: PreparedPayloads<ClientPayload>,
-    http: PreparedPayloads<PreparedHttpRequest>,
-    row_requests: RowRequestStore,
+    pub(super) http: PreparedPayloads<PreparedHttpRequest>,
+    pub(super) row_requests: RowRequestStore,
+    row_writes: RowWriteStore,
 }
 
 impl EmitterPreparedPayloads {
-    fn observed(context: &EmitterConnectorContext) -> Self {
+    pub(super) fn observed(context: &EmitterConnectorContext) -> Self {
         let held = context
-            .runtime
-            .executor()
+            .executor
             .held_memory()
             .line(nervix_models::HeldMemoryHolder::Emitters);
         Self {
@@ -1330,6 +1333,22 @@ impl EmitterPreparedPayloads {
             client: PreparedPayloads::observed(&context.interactions).held_in(&held),
             http: PreparedPayloads::observed(&context.interactions).held_in(&held),
             row_requests: RowRequestStore::observed(context).held_in(&held),
+            row_writes: RowWriteStore::observed(context),
+        }
+    }
+
+    /// What one flush of `batches` hands the emitter's connector.
+    pub(super) fn publication<'a>(
+        &'a mut self,
+        batches: &'a mut [EmitterPublishBatch],
+    ) -> EmitterPublication<'a> {
+        EmitterPublication {
+            batches,
+            payloads: &mut self.records,
+            client_payloads: &mut self.client,
+            requests: &mut self.http,
+            row_requests: &mut self.row_requests,
+            row_writes: &mut self.row_writes,
         }
     }
 
@@ -1338,6 +1357,7 @@ impl EmitterPreparedPayloads {
         self.client.clear();
         self.http.clear();
         self.row_requests.clear();
+        self.row_writes.clear();
     }
 }
 
@@ -1347,6 +1367,7 @@ impl RetainedBatchPayloads for EmitterPreparedPayloads {
         spread |= self.client.spread_over_members(taken);
         spread |= self.http.spread_over_members(taken);
         spread |= self.row_requests.spread_over_members(taken);
+        spread |= self.row_writes.spread_over_members(taken);
         spread
     }
 
@@ -1355,17 +1376,19 @@ impl RetainedBatchPayloads for EmitterPreparedPayloads {
         self.client.remap_batches(positions).await;
         self.http.remap_batches(positions).await;
         self.row_requests.remap_batches(positions).await;
+        self.row_writes.remap_batches(positions).await;
     }
 }
 
 /// What one flush hands the emitter's connector: the buffered batches, and the batch payloads, HTTP
-/// requests or row requests earlier attempts prepared from their rows and retained.
+/// requests, row requests or row writes earlier attempts made from their rows and retained.
 pub(super) struct EmitterPublication<'a> {
     pub(super) batches: &'a mut [EmitterPublishBatch],
     pub(super) payloads: &'a mut PreparedPayloads<EncodedPayload>,
     pub(super) client_payloads: &'a mut PreparedPayloads<ClientPayload>,
     pub(super) requests: &'a mut PreparedPayloads<PreparedHttpRequest>,
     pub(super) row_requests: &'a mut RowRequestStore,
+    pub(super) row_writes: &'a mut RowWriteStore,
 }
 
 impl EmitterBatchBuffer {
@@ -1384,7 +1407,7 @@ impl EmitterBatchBuffer {
             buffered_messages,
             observations: Some(context.interactions.work()),
             held: super::held_batches::HeldBatchLine::of(
-                context.runtime.executor(),
+                &context.executor,
                 nervix_models::HeldMemoryHolder::Emitters,
             ),
         }
@@ -1455,13 +1478,9 @@ impl EmitterBatchBuffer {
     }
 
     pub(super) fn publication_mut(&mut self) -> EmitterPublication<'_> {
-        EmitterPublication {
-            batches: self.host.pending.as_mut_slice(),
-            payloads: &mut self.host.payloads.records,
-            client_payloads: &mut self.host.payloads.client,
-            requests: &mut self.host.payloads.http,
-            row_requests: &mut self.host.payloads.row_requests,
-        }
+        self.host
+            .payloads
+            .publication(self.host.pending.as_mut_slice())
     }
 
     #[cfg(test)]

@@ -119,6 +119,81 @@ Feature: Graceful shutdown
       kind=junction name=bystander_echo owner=node-1 replicas=- transition_from=node-3 state_recovery=complete
       """
 
+  @shutdown_replicated_group_handoff
+  Scenario: A stopping node hands over a replicated REQUIRE COLOCATION group and the window beside it with every row
+    Given graceful shutdown drain is enabled
+    And shutdown timeout is configured as "30s"
+    And runtime replication is configured with replica count 1 and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    When leadership is transferred to node "node-1"
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading ( tenant STRING, value I64 );
+      CREATE SCHEMA reading_total ( tenant STRING, counted_by STRING, samples I64, total I64 );
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, value integer );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY routed_readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY reading_totals SCHEMA reading_total PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge group-stop-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR reading_ingestor
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION reading_route FROM readings PARAMETRIZED BY by_tenant
+        TO routed_readings INHERIT ALL FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR grouped_window FROM routed_readings
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO reading_totals
+        SET tenant = FIRST(input.tenant), counted_by = 'grouped_window',
+            samples = COUNT(input.value), total = SUM(input.value);
+      CREATE WINDOW PROCESSOR side_window FROM readings
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO reading_totals
+        SET tenant = FIRST(input.tenant), counted_by = 'side_window',
+            samples = COUNT(input.value), total = SUM(input.value);
+      CREATE PLACEMENT keep_reading_route_local
+        FROM reading_route TO grouped_window REQUIRE COLOCATION;
+      START;
+      RELOCATE JUNCTION reading_route ONTO NODE node-3 IGNORE PREFERENCES;
+      RELOCATE WINDOW PROCESSOR side_window ONTO NODE node-3 IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION reading_totals_seen TO reading_totals;
+      """
+    Then node "node-1" eventually reports status containing "kind=window_processor name=grouped_window owner=node-3"
+    And node "node-1" eventually reports status containing "kind=window_processor name=side_window owner=node-3"
+    When http payloads are posted in order to node "node-1" with host "group-stop-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","value":10}
+      {"tenant":"globex","value":100}
+      """
+    And node "node-3" begins stopping
+    And http payloads are posted in order to node "node-1" with host "group-stop-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","value":20}
+      {"tenant":"globex","value":200}
+      """
+    And node "node-3" is stopped
+    Then the last shutdown of node "node-3" reports its moves "Moved"
+    When http payloads are posted in order to node "node-1" with host "group-stop-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","value":30}
+      {"tenant":"globex","value":300}
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "counted_by":"grouped_window" | "samples":3 | "total":60
+      key={"tenant":"acme"} | "counted_by":"side_window" | "samples":3 | "total":60
+      key={"tenant":"globex"} | "counted_by":"grouped_window" | "samples":3 | "total":600
+      key={"tenant":"globex"} | "counted_by":"side_window" | "samples":3 | "total":600
+      """
+
   @shutdown_handoff_busy_gossip
   Scenario: A stopping owner hands its work over within its drain budget while another task keeps taking the leader's gossip state
     Given graceful shutdown drain is enabled
@@ -536,9 +611,9 @@ Feature: Graceful shutdown
       CREATE JUNCTION shutdown_ack_route FROM shutdown_ack_input UNPARAMETRIZED
         TO shutdown_ack_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT shutdown_ack_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER shutdown_ack_output_emitter FROM shutdown_ack_output
         TO shutdown_ack_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -610,9 +685,9 @@ Feature: Graceful shutdown
       CREATE JUNCTION held_route FROM held_ingested UNPARAMETRIZED
         TO held_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT held_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER held_output FROM held_routed
         TO held_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -789,9 +864,9 @@ Feature: Graceful shutdown
           INHERIT ALL
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT shutdown_order_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER shutdown_order_output FROM shutdown_unique_orders
         TO shutdown_order_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1044,9 +1119,9 @@ Feature: Graceful shutdown
       CREATE JUNCTION handoff_route FROM handoff_input UNPARAMETRIZED
         TO handoff_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT eligible_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER eligible_output FROM eligible_routed
         TO eligible_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1118,9 +1193,9 @@ Feature: Graceful shutdown
       CREATE JUNCTION handoff_route FROM handoff_input UNPARAMETRIZED
         TO handoff_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT eligible_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER eligible_output FROM eligible_routed
         TO eligible_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1198,9 +1273,9 @@ Feature: Graceful shutdown
       CREATE JUNCTION everyone_route FROM everyone_ingested UNPARAMETRIZED
         TO everyone_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT everyone_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER everyone_output FROM everyone_routed
         TO everyone_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1502,9 +1577,9 @@ Feature: Graceful shutdown
               total = relay_state.tenant_amounts.amount
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT generated_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER generated_output FROM generated_totals
         TO generated_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1581,9 +1656,9 @@ Feature: Graceful shutdown
           SET source = relay_state.wait_state.source
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT wait_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER wait_output FROM waiting_output
         TO wait_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1649,9 +1724,9 @@ Feature: Graceful shutdown
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT stalled_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER stalled_output FROM stalled_events
         TO stalled_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -1943,9 +2018,9 @@ Feature: Graceful shutdown
       CREATE JUNCTION saved_route FROM saved_ingested UNPARAMETRIZED
         TO saved_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT saved_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER saved_output FROM saved_routed
         TO saved_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s

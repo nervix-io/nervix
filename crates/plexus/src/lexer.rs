@@ -116,6 +116,8 @@ pub enum Identifier {
     EntityLabelsMaxBytes,
     ConnectorHttpRequestMaxHeaderBytes,
     ConnectorHttpRequestMaxHeaderFields,
+    EndpointWebsocketMaxMessageBytes,
+    EndpointWebsocketMaxFrameBytes,
     ClientBatchRows,
     OutwardTlsCipherSuites,
     OutwardTlsKeyExchangeGroups,
@@ -142,6 +144,10 @@ pub enum Identifier {
     Begin,
     Start,
     Stop,
+    Sync,
+    Durable,
+    Owner,
+    Replicas,
     Enforce,
     Cancel,
     Describe,
@@ -193,6 +199,8 @@ pub enum Identifier {
     Neutral,
     Any,
     User,
+    Users,
+    Current,
     Password,
     Period,
     Skew,
@@ -311,6 +319,9 @@ pub enum Identifier {
     Ceil,
     Floor,
     File,
+    Files,
+    Include,
+    Includes,
     Working,
     Released,
     Retained,
@@ -327,9 +338,13 @@ pub enum Identifier {
     Kafka,
     Pulsar,
     Clickhouse,
+    Elasticsearch,
+    Index,
+    Document,
     Postgres,
     Mysql,
     Mongodb,
+    Snowflake,
     S3,
     Gcs,
     AzureBlob,
@@ -610,6 +625,76 @@ pub enum Identifier {
     Resend,
     Assume,
     Delivered,
+    // Client configuration setting keywords (lower-case only in client blocks).
+    AccessKeyId,
+    AccountKey,
+    AccountName,
+    Addr,
+    AllowAnonymous,
+    AuthToken,
+    AuthorityHost,
+    Bind,
+    ClientId,
+    ClientRegion,
+    ClientSecret,
+    Compression,
+    ConnectTimeoutMs,
+    CredentialsFile,
+    CredentialsJson,
+    Database,
+    Disable,
+    DisableConfigLoad,
+    DisableEc2Metadata,
+    DisableVmMetadata,
+    Dsn,
+    Enable,
+    FollowRedirects,
+    Framing,
+    HandshakeBufferCapacity,
+    HandshakeTimeoutMs,
+    Http2ConnectionWindowBytes,
+    Http2StreamWindowBytes,
+    IdleTimeoutMs,
+    KeepAliveMs,
+    MaxConnections,
+    MaxFrameSize,
+    MaxMessageSize,
+    MaxPacketSize,
+    MaxPullBytes,
+    NkeySeed,
+    NoAckBufferMessages,
+    NoAuth,
+    PathStyleAccess,
+    PingIntervalMs,
+    PoolAcquireTimeoutMs,
+    PoolIdleTimeoutMs,
+    PoolMaintenanceIntervalMs,
+    PoolMaxLifetimeMs,
+    PoolTestBeforeAcquire,
+    Proxy,
+    Region,
+    Role,
+    SasToken,
+    SecretAccessKey,
+    ServicePath,
+    SessionToken,
+    StatusIntervalMs,
+    TcpKeepaliveMs,
+    TenantId,
+    TimeoutMs,
+    TlsAllowInsecureConnection,
+    TlsCaFile,
+    ApiKeyFile,
+    TlsCertFile,
+    TlsClientCaFile,
+    TlsHostnameVerificationEnabled,
+    TlsKeyFile,
+    Token,
+    TokenFile,
+    Uri,
+    Username,
+    Warehouse,
+    WriteBufferSize,
 }
 
 impl Identifier {
@@ -854,6 +939,40 @@ pub fn lex(input: &str) -> Result<Vec<SpannedToken>, Vec<LexError<'_>>> {
         Err(out.into_errors())
     } else {
         Ok(out.into_output().unwrap_or_default())
+    }
+}
+
+/// The valid token prefix the shared lexer reads before any lexical error, together with the byte
+/// offset where lexing stopped if the input did not reach the end cleanly.
+pub(crate) struct LexPrefix {
+    pub(crate) tokens: Vec<SpannedToken>,
+    pub(crate) unlexed_from: Option<usize>,
+}
+
+/// Reads as many tokens as the shared lexer accepts from the start of `input`, stopping at the
+/// first lexical failure without duplicating any lexical rule.
+pub(crate) fn lex_prefix(input: &str) -> LexPrefix {
+    let ws = ws();
+    let parser = ws
+        .clone()
+        .ignore_then(token().then_ignore(ws).repeated().collect::<Vec<_>>())
+        .then(any().repeated().to_slice());
+    match parser.parse(input).into_output() {
+        Some((tokens, rest)) => {
+            let unlexed_from = if rest.is_empty() {
+                None
+            } else {
+                input.len().checked_sub(rest.len())
+            };
+            LexPrefix {
+                tokens,
+                unlexed_from,
+            }
+        }
+        None => LexPrefix {
+            tokens: Vec::new(),
+            unlexed_from: if input.is_empty() { None } else { Some(0) },
+        },
     }
 }
 

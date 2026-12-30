@@ -89,10 +89,8 @@ that HTTP connectors may use.
 | `--public-listener-http1-keepalive` | true | HTTP/1 connection reuse |
 | `--endpoint-http-max-request-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
 | `--endpoint-http-request-body-copy-unit-bytes` | 64 KiB | Body bytes one cooperative unit of a body move copies before it yields, at most 64 KiB |
-| `--endpoint-http-request-body-timeout` | 30 s | Complete HTTP input, including moving its body to a larger buffer |
+| `--endpoint-http-request-body-timeout` | 30 s | Time to read and assemble a complete HTTP body, excluding waits for Data |
 | `--public-listener-http1-refusal-drain-timeout` | 5 s | Drain after an endpoint refuses an HTTP body or a cleartext endpoint, console or observability listener refuses an excess connection |
-| `--endpoint-websocket-max-message-bytes` | 64 MiB | Ingest endpoint WebSocket message |
-| `--endpoint-websocket-max-frame-bytes` | 16 MiB | Ingest endpoint WebSocket frame |
 | `--public-listener-websocket-write-buffer-bytes` | 128 KiB | Outgoing bytes an endpoint or console WebSocket collects before writing |
 | `--client-session-grpc-server-max-header-list-bytes` | 16 KiB | HTTP/2 header list |
 | `--client-session-grpc-server-max-handlers-per-connection` | 128 | Concurrent request handlers per gRPC connection |
@@ -100,7 +98,7 @@ that HTTP connectors may use.
 | `--client-session-grpc-server-max-streams-per-connection` | 256 | HTTP/2 streams per gRPC connection |
 | `--client-session-grpc-server-stream-receive-window-bytes` | 1 MiB | HTTP/2 receive window of one gRPC stream |
 | `--client-session-grpc-server-connection-receive-window-bytes` | 1 MiB | HTTP/2 receive window of one gRPC connection |
-| `--client-session-grpc-server-stream-send-buffer-bytes` | 400 KiB | Response bytes one gRPC stream queues before it waits |
+| `--client-session-grpc-server-stream-send-buffer-bytes` | 400 KiB | HTTP/2 send queue threshold for one gRPC stream |
 | `--client-session-grpc-server-max-pending-reset-streams` | 20 | Client-reset gRPC streams that may wait unaccepted |
 | `--client-session-grpc-server-max-error-reset-streams` | 1,024 | gRPC streams the listener resets for a client's protocol errors |
 | `--client-session-grpc-server-remembered-reset-streams` | 50 | gRPC streams the listener reset that it remembers at once |
@@ -134,14 +132,39 @@ receive windows bound what clients send ahead of the listener's reading: one str
 `--client-session-grpc-server-stream-receive-window-bytes`, one connection across all of its streams at most
 `--client-session-grpc-server-connection-receive-window-bytes`. Both are at most 2,147,483,647 bytes, the largest window HTTP/2
 can advertise, and the connection window is at least 65,535 bytes, the window RFC 9113 gives every
-new connection, which a receiver can only raise. Clients of the gRPC listener therefore hold at
-most `--public-listener-max-connections` connection windows of input on a node, 1 GiB at the defaults. Each
-stream queues at most `--client-session-grpc-server-stream-send-buffer-bytes` of responses before it waits for its client, at
-most 4,294,967,295 bytes, so one connection queues at most `--client-session-grpc-server-max-streams-per-connection` times that. These
-bounds are declared rather than charged to the intake pool, and the startup memory check does not
-add them. The windows never adapt to measured bandwidth, which would grow them past their declared
-size. The listener accepts HTTP/2 frames of up to 16 KiB, the frame every HTTP/2 peer must accept;
-the windows, not the frame size, bound what a connection buffers. HTTP/2's rapid-reset protection
+new connection, which a receiver can only raise. At the defaults, up to 1 GiB of HTTP/2 data on a
+node can wait in the receive windows. The windows stay at their declared sizes.
+
+The gRPC decoder keeps bytes after it takes them out of the HTTP/2 receive window. Each open
+stream can hold one session frame of up to `--session-frame-bytes` (4 MiB by default), its
+five-byte gRPC header and up to one extra HTTP/2 DATA frame of 16 KiB. These are the live bytes.
+For allocation sizing, take four times the larger of that sum and the 8 KiB starting capacity.
+This covers growth by doubling and unused space before the decoder's read position. Allow two
+such allocations if a resize temporarily holds the old and new buffers. Use
+`--client-session-grpc-server-max-streams-per-connection` to bound how many of these decoders one
+connection can keep open. A streaming response can outlive the request handler that opened it,
+so the handler limit bounds concurrent handler futures.
+
+On output the HTTP/2 send queue stops taking chunks at
+`--client-session-grpc-server-stream-send-buffer-bytes`, a setting of at most 4,294,967,295 bytes.
+The chunk that crosses the threshold and one more chunk waiting for HTTP/2 send capacity can
+coexist. Each chunk holds up to 32 KiB of coalesced output plus one session frame and its gRPC
+header. Multiply the queue threshold plus those two chunks by the stream limit for one
+connection. The session's two queues before the transport together hold at most
+`--session-queue-memory-bytes` of encoded frame payloads, using the configured frame bound
+to limit the number of queued frames.
+
+A compliant client producer asks for credit before sending a batch. Nervix reserves the batch
+bytes in Data before granting that credit. The session envelope and the decoder's storage
+remain within the transport bounds above. An incoming frame is subject to those bounds before
+Nervix verifies its credit. A submitted batch can share the decoder's backing allocation until
+the producer finishes with it. Allow at most one such backing for each outstanding submitted
+batch, bounded by each producer's admitted batch window (at most 1,024) and up to 32 producers
+per session. Several batches can share one backing. A consumer's delivery stays charged at
+the emitter until settlement. The session and HTTP/2 output buffers can hold its encoded
+transport copy beside bounded control replies.
+
+HTTP/2's rapid-reset protection
 ends a connection with `ENHANCE_YOUR_CALM` when its client resets more than
 `--client-session-grpc-server-max-pending-reset-streams` streams the listener has not accepted yet, or makes the listener
 reset more than `--client-session-grpc-server-max-error-reset-streams` streams for its protocol errors. The listener
@@ -167,23 +190,70 @@ DATA frame, and a connection that sends more than `--client-session-grpc-server-
 life is disconnected with `ENHANCE_YOUR_CALM`. The defaults are the values hyper 1.12 and h2 0.4.20
 applied before Nervix declared them.
 
-An endpoint or console WebSocket collects up to `--public-listener-websocket-write-buffer-bytes` of outgoing frames
-before writing them to its connection. A peer that stops reading holds at most that buffer, one
-more message and its 14-byte frame header: an endpoint socket's messages are at most
-`--endpoint-websocket-max-message-bytes`, a console socket's one session frame. The socket refuses a message
-beyond that, and startup refuses a write buffer whose capacity does not fit the address space.
-Incoming frames are read in fixed 4 KiB chunks into storage that grows only to the frame being
-assembled, which the frame and message limits cap.
-The startup preflight requires the intake pool to hold two body limits plus the declared initial
-read scratch and collection metadata. An explicit inconsistent pair refuses startup before stores
+The cluster controls the WebSocket receive limits on graph endpoints.
+
+| Cluster parameter | Default | Applies to |
+| --- | --- | --- |
+| `ENDPOINT_WEBSOCKET_MAX_FRAME_BYTES` | 16 MiB | Payload bytes in one frame |
+| `ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES` | 64 MiB | Payload bytes in one complete message |
+
+The flags `--endpoint-websocket-max-frame-bytes` and `--endpoint-websocket-max-message-bytes`
+seed the record at first bootstrap. Change them on a running cluster with `ALTER CLUSTER SET`.
+A joining or returning node reads the active record and checks its own memory and write buffer
+before serving requests. Commits check every admitted node's capacities. A node needs Data for
+one frame plus twice the message limit, 144 MiB at the defaults. The two message buffers cover
+the moment an assembly moves from one allocation to another. A live connection keeps the
+limits it opened with. New upgrades take the current cluster values.
+
+```plexus
+ALTER CLUSTER SET ENDPOINT_WEBSOCKET_MAX_FRAME_BYTES = 256KiB,
+                  ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES = 1MiB;
+```
+
+The endpoint asks Data for room before it reads a frame's payload. For an unfragmented message
+it reserves the actual payload size. A fragmented receive reserves enough for the whole receive
+before reading its first nonempty fragment, so partial messages cannot wait on room each other
+holds. It gives back the unused share once the message is assembled and carries the remaining
+reservation until the message is handled. A socket may keep one message read ahead of the
+previous reply. Both messages stay charged. The WebSocket frame header is at most 14 bytes and
+the ping, pong and close payloads have a fixed 125-byte limit. The codec also keeps 8 KiB of
+fixed read storage per connection. The HTTP upgrade uses the declared HTTP/1 parser buffers.
+Socket and TLS buffers sit below the WebSocket payload reader.
+
+The console socket uses one `--session-frame-bytes` for both its frame and message limit.
+The console's receive storage is declared transport memory. It holds a 4 KiB read chunk and
+a frame read buffer with room for one frame, its header and a read chunk of overhang. The codec
+can hold a separate frame payload while moving the message it is assembling. For allocator
+growth and the overlap of old and new buffers, allow four times the frame read buffer's live
+bytes, five additional session-frame sizes and the 4 KiB read chunk per active socket.
+A submitted producer batch can retain the buffer of one decoded message, at up to twice the
+session-frame size per outstanding batch, with the same credit windows as gRPC.
+
+An endpoint or console WebSocket collects up to `--public-listener-websocket-write-buffer-bytes`
+of outgoing frames before writing to its connection. The total queue limit is that threshold
+plus the larger of the endpoint's message limit (or the console's session frame limit) and
+125 bytes, plus a 14-byte frame header. An outgoing reply can use any free space in the queue.
+The write queue holds copies of encoded frames outside Data. Its backing allocation can reach
+twice the queue's byte limit when it grows. A move can briefly have two such allocations.
+The codec can also hold one automatic control reply of at most 125 payload bytes.
+Endpoint acknowledgements and signaling
+replies are bounded control output. A console stream can also carry consumer deliveries whose
+payloads stay charged at their emitter.
+
+The startup preflight requires Data to hold two body limits plus the declared initial read scratch
+and collection metadata: an endpoint's request input is new work from a source, which reserves
+within Data. An explicit inconsistent pair refuses startup before stores
 or listeners open.
 
 Read and write byte progress both renew idle time. The idle deadline ends a connection whose client
 stopped talking, never one whose client waits for the node: from an HTTP endpoint request's complete
 body until its answer is ready, and from a WebSocket data frame's arrival until the endpoint's
 ingestors took or refused it, the deadline holds while the endpoint waits for the graph's
-acknowledgement or for a paused or restarting ingestor. The idle time starts again once the answer
-is ready. That wait ends as the ingestor's mode declares, at its `ACK TIMEOUT`, the client's
+acknowledgement or for a paused or restarting ingestor. Both HTTP and WebSocket input also
+hold the idle timer while waiting for Data. The idle time starts again when the node finishes
+its wait. A WebSocket ping that follows an unread data frame on the wire cannot overtake it.
+A client with a shorter ping or write deadline can end its own connection while the server is
+still waiting for memory. An ingestor's wait ends as its mode declares, at its `ACK TIMEOUT`, the client's
 disconnect or the intake's end ([endpoint manual](ingestors.md#http-endpoint)). A WebSocket upgrade
 retains the accepted socket's lease and deadline, so a silent peer eventually loses its connection
 while the node waits for its next frame. The frame size setting caps each frame's payload. The
@@ -199,14 +269,14 @@ that slot is occupied, further excess connections close without a protocol excha
 available admission capacity remains usable. A TLS or gRPC connection is closed before protocol
 admission.
 
-HTTP endpoint bodies use the independent `intake` executor memory class. It accounts the
-transport read buffers a request holds conservatively, and its body buffer exactly, including both
-allocations while a body moves to a larger buffer. Input contention holds a request back rather
-than refusing it: the request's read scratch, with the whole copy of a body whose length it
-declared, is charged up front, a read into an allocation the charge does not cover yet waits for
-room before it reads, and the growth of an undeclared body waits the same way, each within the
-body's deadline. A request that waits gives up its place when it ends. Waiting never holds relay
-decode capacity.
+HTTP endpoint bodies reserve in [Data](execution-primitives.md#data-admission), as new work from a
+source. The reservation counts the transport read buffers a request holds conservatively, and its
+body buffer. The request reserves its read scratch and body buffers up front. The reservation
+covers one copy of a declared length, or twice the body limit when the length is unknown.
+That extra room lets a streamed body grow without waiting on room another partial body holds.
+A read into an allocation the reservation does not cover yet waits for room before it reads.
+Time spent waiting for memory does not use the body's deadline. A request that waits gives up
+its place when it ends. Work the node accepted and batches from other nodes get room first.
 
 A body that arrives in a single data frame keeps the shared byte buffer it was read into, with no
 copy. From the second data frame on, the endpoint copies each frame into one body buffer as it
@@ -215,21 +285,19 @@ holding one per read: the charge follows the body's size, however the network sp
 buffer is sized to a declared `Content-Length`; without one it doubles as frames arrive, up to
 `--endpoint-http-max-request-body-bytes`. Every move runs on the connection's own task: a body of at most one read
 buffer moves at once, and a larger one moves in cooperative units of `--endpoint-http-request-body-copy-unit-bytes`, at
-most 64 KiB each, yielding between them. Both allocations stay charged while the bytes move, and the
-final body keeps the charge for its own allocation until dispatch ends.
+most 64 KiB each, yielding between them. Both allocations stay charged while the bytes move.
+Once the body is complete, the endpoint gives back any unused room and the body keeps the
+charge for its own allocation until dispatch ends.
 
 The endpoint's public input outcomes are:
 
 | Status | Reason | Meaning |
 | --- | --- | --- |
 | 413 | `http_body_capacity` | The declared length or accumulated chunked payload exceeds the cap |
-| 408 | `http_body_timeout` | The complete body did not arrive by its deadline |
+| 408 | `http_body_timeout` | The body used its receive and assembly time budget |
 | 431 | HTTP header capacity | Hyper refuses an oversized request head and closes the connection |
-| 503 | `http_input_memory_capacity` | The intake pool cannot back retained input before the body's deadline passes while the request waits for room, the input could never fit in the whole pool beside what its request already holds, or the node stops |
+| 503 | `http_input_memory_capacity` | The input could never fit in Data beside what its request already holds, or the node stops |
 | 400 | `http_body_invalid` | Malformed or interrupted HTTP body framing, including oversized chunked trailers |
-
-The HTTP input completion budget distinguishes phases: expiry while receiving bytes returns 408;
-expiry while the server waits for input memory returns 503.
 
 Input refusals admit no payload to the graph. Hyper completes the response and closes its write
 side before a bounded transport drain discards residual bytes, so an ongoing upload cannot reset
@@ -414,8 +482,9 @@ committed value. Its sweep passes at one tenth of the shortest retention it must
 installing a committed revision moves the owner and sweep values, and a delivery keeps the
 retention it captured. An idle sender rotates its channel at the smallest total admission budget
 its deliveries on that incarnation captured, before its receiver can forget the watermark. Channel
-watermarks and the retired-channel floors forgotten channels leave are charged to the relay memory
-class while they are retained, never counted against a budget of their own.
+watermarks and the retired-channel floors forgotten channels leave are reserved in the node's total
+while they are retained, a grant's watermark as part of the arriving batch and a cancellation's
+fence as transfer work, never counted against a budget of their own.
 
 ### Consensus Capacities
 
@@ -473,19 +542,13 @@ Each runs when an input it reads changes and at the exact instant something it k
 Retention](backup-and-restore-architecture.md#archive-retention) and [Restore Staging
 Maintenance](backup-and-restore-architecture.md#restore-staging-maintenance) describe, so none of
 them works on a node where nothing changes and nothing is due. A failure whose end nothing announces
-keeps a retry of its own, armed only while one is owed. A restore staging round is skipped while the
-executor's `bulk` memory class has no room for its fixed working set: it never waits in that class's
-queue, because a queued charge would hold every other bulk charge on the node behind it. Nothing
-announces that room returned, so the skipped round runs again after
-`--control-plane-restore-staging-memory-retry-interval`, one second by default. [Node Memory
-07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this setting with it.
+keeps a retry of its own, armed only while one is owed. Restore staging maintenance uses bounded deletion batches and does not wait for Data.
 
 | Capability | Default |
 | --- | --- |
 | Scheduling and application-health rounds | 1s |
 | Retry after a resource fetch or local installation failed | 1s |
 | Runtime-state admission, installation and capability-announcement retry | 500ms |
-| Restore staging retry after bulk memory had no room | 1s |
 | Leader's Kafka partition watch | 1s |
 | Inferencer model inspection deadline | 30s |
 | Concurrent transaction recoveries / resource replications | 8 / 4 |
@@ -545,12 +608,20 @@ again. The first scheduling pass delay derives from the gossip round. Failure de
 its first health round immediately. Membership starts its first pass as soon as its inputs are
 available. Derived values have no independent flag.
 
-Gate release and engagement retries and restore conversion admission have their own
-`--control-plane-*` capabilities. Their defaults are 100ms for gate release and engagement, and a
-30s restore conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
+A planned move's gate engagement, gate release, handoff confirmation and
+preparation discards, and a forced recovery's preparation discards, have no retry cadence: one that
+fails on the way is sent again as soon as a connection to its node can carry it, one addressed to a
+node the live set no longer lists once that node is live again, and none after committed membership
+drops the node ([Sending A Request Again](./interconnect.md#sending-a-request-again)). The barrier
+that settles a proposed move is recorded again only once its node can write ([Waiting To
+Write](./consensus-storage-and-replication.md#waiting-to-write)). A node whose own state store fails
+a discard stops at once, so its discard waits for it to be live again. A change to the Raft
+heartbeat changes none of them.
 Backups wait for the domain's lease and local alteration guard to become available within each
 cut's budget. After the cut, a section waits for a stream while its owner is live.
-[The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut)
+[The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut) A backup and a restore wait
+for room in a node's staging area. No setting limits that wait.
+[Staging Room](backup-and-restore.md#staging-room)
 A clock-progress delivery, a receiver's clock attachment, a subscription's interest check and a
 joining node's clock probe that fail on the way are sent again on the interconnect's retry back-off
 as soon as a connection can carry them. [Sending A Request Again](./interconnect.md#sending-a-request-again)
@@ -653,7 +724,8 @@ it.
 
 The capacity claim is one of three parts of the record Raft commits for every node run:
 
-- **Capabilities**, the sizing settings above, say what the node can carry.
+- **Capabilities**, the sizing settings above, say what the node can carry. All the RAM of the
+  node's server is among them, beside the memory limit the node sizes itself from.
 - **Properties** are facts the node detected about itself at startup: what the machine is. No
   option overrides them, and a value the node could not detect is recorded as undetected, with
   its reason.
@@ -677,7 +749,7 @@ no notice.
 | `cpu.model` | The CPU model the operating system reports, read through the maintained `sysinfo` crate | `undetected` with the reason |
 | `gpu.count` | The GPUs NVML reports. Nervix loads NVML dynamically from `libnvidia-ml.so.1`; no library or no device is `0` | `0`, with the reason when NVML did not answer |
 | `gpu.models` | The model of each GPU, in device order | `none` |
-| `gpu.memory` | The memory of the smallest GPU, in bytes | `none` |
+| `gpu.memory` | The memory of the smallest GPU that has memory of its own, in bytes | `none` |
 | `gpu.driver` | The driver version NVML reports for the node's GPUs | `none` without a GPU; otherwise `undetected` with the reason |
 | `onnx.version` | The version the ONNX Runtime library this process loaded reports | `undetected` with the reason |
 | `onnx.providers` | The execution providers that library reports, in its order | `undetected` with the reason |
@@ -736,6 +808,45 @@ leave `ORT_DYLIB_PATH` unset or specify that path. Nervix refuses a different pa
 the library, and since every node loads ONNX Runtime, the node does not start: the preflight's
 refusal names the packaged path. A node loads ONNX Runtime only at startup, so no later step can
 open another library.
+
+### Physical Memory
+
+The record also says which memories the server has. Each has one identity and a size, so work on
+different devices can be told to use one memory or two:
+
+| Memory | Class | Identity | Size |
+| --- | --- | --- | --- |
+| The server's RAM | `host` | `host` | All the RAM the operating system reports, whatever limit the node has. Without a figure the memory is listed and its size is not |
+| A GPU with memory of its own | `gpu` | The permanent identifier its driver reports: `GPU-` and a UUID | All of that memory |
+| One GPU instance of a GPU that NVIDIA's Multi-Instance GPU (MIG) divides | `gpu` | The GPU's identifier and the number of the instance, such as `GPU-5d5ba0d6-d33d-2b2c-524d-9e3d8d2b8a77/gi1` | All the memory of that instance |
+
+A memory counts once, however many devices work in it:
+
+- A GPU without memory of its own, as in a system on a chip, works in the server's RAM. It points to
+  `host` and adds no memory.
+- Partitions of a divided GPU, each with an identifier of its own (`MIG-` and a UUID), share the
+  memory of the GPU instance they belong to.
+- Work on a divided GPU runs in its partitions alone, so the memory of the whole GPU is no memory of
+  its own. The record still holds its size.
+
+A model name or a place in the driver's list identifies nothing. Two GPUs of one model have two
+identities. A GPU keeps its identity when the driver lists the GPUs in another order after a
+restart, and in a container that is shown only some of them. A GPU whose identifier the driver does
+not report is listed with the reason, and has no identity to be told apart by.
+
+NVML has no query that says a GPU has no memory of its own. For an integrated GPU, NVIDIA documents
+that the memory query answers [`NVML_ERROR_NOT_SUPPORTED`](https://docs.nvidia.com/deploy/nvml-api/api/group__nvmlDeviceQueries.html),
+and Nervix takes that answer for it. A driver that answered with a size there would have its GPU
+listed as one with memory of its own.
+
+Listing a GPU grants nothing: it says neither that a model can run on it nor how much of its memory
+is free. `node.gpu.memory` and the other [selector fields](filter-map-functions.md#node-selectors)
+read the properties above.
+
+The record holds what a server has, never how much of it is free. That is a reading the node takes
+when a command or a scrape asks for it, which names the run that took it and is stored nowhere.
+[How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains it to operators, and
+[Node Memory Observation](interconnect.md#node-memory-observation) says how one node asks another.
 
 ### Native Libraries
 
@@ -798,13 +909,17 @@ selector before using those values to choose nodes.
 ### In `DESCRIBE CLUSTER`
 
 `DESCRIBE CLUSTER` prints each node's committed record after its prerequisites: the revision that
-committed it and the incarnation it belongs to, or `record: not announced`, then one line per
-property, the undetected ones with their reason, and one `key=value` line per tag in key order, or
-`tags: none`. A departed node's retained record follows its committed capacity claim: the
-capability line and its interconnect, membership, DNS, database and consensus lines.
+committed it and the incarnation it belongs to, or `record: not announced`, then the server's
+[memories](#physical-memory), one line per property, the undetected ones with their reason, and one
+`key=value` line per tag in key order, or `tags: none`. A departed node's retained record follows its
+committed capacity claim: the capability line and its interconnect, membership, DNS, database and
+consensus lines.
 
 ```text
   record: revision 41 (incarnation 3)
+  physical memory:
+    host: 135089483776
+    GPU-5d5ba0d6-d33d-2b2c-524d-9e3d8d2b8a77 (NVIDIA L4): 24152899584, room not measured
   properties:
     architecture: x86_64
     cpu.model: AMD EPYC 7763 64-Core Processor
@@ -1259,12 +1374,12 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--connector-reconnect-initial-delay` | 250ms | First wait of host-owned retry: of an ingestor whose mode declares no `RETRY POLICY`, on its [retry cadence](ingestors.md#retry-cadence) |
 | `--connector-reconnect-max-delay` | 30s | Longest wait of host-owned retry, at least the first |
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
-| `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered |
+| `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered. The rows of a materialized relay and the positions of a Kafka ingestor [have a pace of their own](shutdown.md#how-copies-reach-the-replicas) |
 | `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
 | `--state-replica-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
-| `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round |
+| `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round; a catalog with more of them takes further rounds, one right after the other |
 | `--state-replica-retained-catalog-removals` | 1024 | Catalog removals retained for incremental replication |
-| `--runtime-snapshot-staging-bytes` | smaller of 128GiB and temporary volume capacity | Concurrent temporary snapshot staging quota |
+| `--runtime-snapshot-staging-bytes` | smaller of 128GiB and temporary volume capacity | Size of the node's [staging area](backup-and-restore.md#staging-room), which the temporary files of backups, restores and copied state share. An operation that needs room waits for it, and only one that needs more than the whole area is refused |
 | `--runtime-event-capacity` | 256 | Runtime events retained for a lagging observer |
 | `--runtime-wasm-recovery-capacity` | 32 | Guest-state recovery requests awaiting a decision |
 | `--runtime-immediate-flush-minimum` | 100us | Minimum timer interval for immediate branch flushes |
@@ -1279,14 +1394,16 @@ is sent once to each replica that takes offers. The publication interval is a de
 a change, a branch's next publication, an entity's next offer of its changed branches, a processor's
 or parametrizer partition's next offer of the lifecycle that names its new branches and the next
 offer of a node's changed metric totals follow no sooner than one interval after the previous one,
-and a state that is not changing holds no timer. A message that `REQUIRED WAIT` holds is released
-when the row it waits for arrives, and a branch restore or a partition claim step that failed waits
-for what ends its failure; none of them takes a cadence from the node's settings
+and a state that is not changing holds no timer. What a `SYNC` asks for is published and offered at
+once, whatever the interval. A message that `REQUIRED WAIT` holds is released when the row it waits
+for arrives, and a branch restore or a partition claim step that failed waits for what ends its
+failure; none of them takes a cadence from the node's settings
 ([Materialized relay entries](data-plane-concurrency.md#materialized-relay-entries)).
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
 and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum. A snapshot
-larger than the whole concurrent staging quota is refused at once, since it could never be staged.
+that another node sends and that is larger than the whole staging area is refused at once, since it
+could never be staged. A node's own saves never depend on that area.
 The snapshot staging quota must fit the volume holding the temporary directory, independently of
 the restore-staging quota on the database volume.
 Group size controls decoded grouping; sequential broker intake still requests exactly one message.
@@ -1294,11 +1411,10 @@ A connector's declared intake capacity also applies when it is smaller than the 
 Kafka partition watching follows `--control-plane-kafka-partition-watch-interval`, among the
 [control-plane capabilities](#control-plane-and-session-capabilities).
 
-Materialized row-view metadata derives its ceiling from the resolved relay memory budget at both
-capture and restore. Capture metadata retains its Bulk admission; reopened metadata retains its
-State Read admission, preserving isolation between those owners. Provision both the metadata
-reservation and its streaming working set in the relevant pools. Streaming snapshot and transfer
-chunks use the executor's `bulk_chunk_bytes`.
+Materialized row-view metadata derives its ceiling from Data at both capture and restore. Capture
+metadata uses Quiesce admission, and reopened metadata uses State Read. Provision room for the
+metadata reservation and one streaming working set. Streaming snapshot and transfer chunks use
+the executor's `bulk_chunk_bytes`.
 Catalog pages derive their entry and variable-key byte allowance from the replication frame limit;
 they preserve ordered cursor progress without materializing the entire catalog. No task has a stop
 limit of its own: a graceful stop waits for each task it ends until the task has finished the work
@@ -1322,7 +1438,7 @@ segment sizes remain fixed contracts, with their owning code and format chapters
 A sleep-forever sentinel is not a maintenance cadence. No setting bounds the size of a state
 checkpoint copy: a copy travels between nodes in `bulk_chunk_bytes` chunks, which each side reads
 from or writes to its state store one at a time, and only a node that decodes a copy reserves its
-exact size, once, from its `restore_metadata` pool (see [Cluster
+exact size, once, from its Data limit (see [Cluster
 Interconnect](interconnect.md#membership-consensus-and-bulk-transfer)).
 
 ## The Startup Preflight
@@ -1339,15 +1455,20 @@ It refuses to start at the first check that fails, exiting with status `1` and
    CPU capacity once before constructing its runtime; in-process starts resolve it during preflight.
 3. It resolves its memory limit: `--node-memory-limit` when given, otherwise the smallest memory limit
    of its control group and the groups above it, in the unified hierarchy or the version 1 memory
-   hierarchy, or its physical memory when no group limit is smaller. It derives the execution
-   settings, omitted receive limits and memory-pressure watermarks from these capacities, and
-   checks the listener body limits against the intake pool, the runtime threads against the CPU
-   claim, the consensus append window against the largest replication batch, and its relay encoded
-   limit and then its relay batch bound against the smallest relay bound that carries one frame of
-   a forwarded producer or consumer. Every memory pool counts once, including independent active
-   state reads and retained state-read cache. Their total plus the configured node and consensus
-   database caches must fit known memory. The databases' memtables are not part of this total.
-   A failed detector leaves capacity unknown and uses the declared capacity-independent defaults.
+   hierarchy, or its physical memory when no group limit is smaller. A node whose memory neither
+   names refuses to start and names `node-memory-limit`. A group whose limit cannot be read has no
+   part in the detected limit: the node starts, and `a control-group memory limit around this node
+   could not be read, so the detected memory limit may exceed what the node can use` says so at
+   `warn`, with the limit it detected and the reason. It derives the execution settings, Data
+   and the four extras included, omitted receive limits and memory-pressure watermarks from these
+   capacities, and checks the listener body limits against Data, the runtime threads against the
+   CPU claim, the consensus append window against the largest replication batch, and its relay
+   encoded limit and then its relay batch bound against the smallest relay bound that carries one
+   frame of a forwarded producer or consumer. Data, the four extras and the configured node and
+   consensus database caches must fit its memory. The memory pools that remain until their removal
+   keep their own budgets and are not counted, and the databases' memtables are not part of this
+   total. A failed CPU detector leaves the CPU count unknown and uses the declared
+   capacity-independent defaults.
 4. It creates its database directory and its temporary directory when they are absent, proves each
    writable with a probe file it removes again, and measures the total size of the volume each
    lives on.
@@ -1370,7 +1491,7 @@ Each refusal names the setting or directory it judged, with the values involved:
 | Check | Refusal |
 | --- | --- |
 | AWS-LC module, in a FIPS server | `the AWS-LC module of this FIPS server failed its start-up verification`, above `the linked AWS-LC module does not run in approved mode`, `the linked AWS-LC module failed its integrity test`, `the linked AWS-LC module failed a self-test` or `the linked AWS-LC module reports version "…", not "AWS-LC FIPS 4.2.0"` |
-| Memory budgets | `the execution memory budgets of 229.27MiB exceed node memory 32MiB`, for the executor pools alone, or `node-memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB`, for the complete total |
+| Memory | `the node's memory is unknown: the platform reports none, so node-memory-limit must name it`, or `node-memory-limit (200MiB) cannot hold Data, the four extras and the database caches, 204MiB` |
 | Memory watermark | `memory-high-watermark (4GiB) exceeds node-memory-limit (3GiB)` |
 | Client link frames | `interconnect-relay-batch-bytes (143B) cannot carry one client link frame; the smallest value that does is 144B`, or the same naming `execution-relay-encoded-bytes`, above `the relay bounds cannot carry the frames of a forwarded producer or consumer` |
 | Directories | `the database directory <path> cannot be created`, `the temporary directory <path> is not writable` |
@@ -1455,25 +1576,50 @@ control or password permit, and consensus traffic and every interconnect exchang
 state inspection's page, which answers a statement, never take a control permit, so they never
 queue behind a compile.
 
-Each pool has `--execution-<pool>-memory-bytes`. With known memory, defaults are:
+Work in motion reserves in one total, the memory the node's graphs hold, rather than in pools.
+Data is the limit on that total for sources and batches arriving from other nodes, and four extras
+let work the node has accepted go past Data, each kind within its own:
+
+| Setting | Default | What it limits |
+| --- | --- | --- |
+| `--execution-graph-memory-bytes` | 70% of the node's memory, `node-memory-limit`'s value; 320 MiB for a standalone executor | Data and the four extras together: the most the node's graphs can hold |
+| `--execution-data-memory-bytes` | 80% of `--execution-graph-memory-bytes` | The total for requests without an extra: a source's new work and a batch arriving from another node |
+| `--execution-completion-extra-bytes` | 5% of `--execution-graph-memory-bytes` | How far work finishing what the node accepted may take the total past Data |
+| `--execution-transfer-extra-bytes` | 5% of `--execution-graph-memory-bytes` | How far transfers between nodes, on either node, may take it |
+| `--execution-emitting-extra-bytes` | 5% of `--execution-graph-memory-bytes` | How far sends to external systems may take it |
+| `--execution-quiesce-extra-bytes` | 5% of `--execution-graph-memory-bytes` | How far the work a quiesce holds may take it, once its own extra is full |
+
+Explicit values must add up to no more than `--execution-graph-memory-bytes`, Data must hold a pair
+of the largest relay operations, and every extra must be positive; a value is refused, never
+reduced. The node announces Data and the four extras in its capability record, and `DESCRIBE
+CLUSTER` shows them on the node's capability line under these names. A request is granted whole or
+waits holding nothing, accepted work first, then batches arriving from other nodes, then sources; a
+request larger than everything its kind may use is refused at once. A reservation keeps how many of
+its bytes its extra let it take past Data and gives exactly those back to that extra when it ends;
+whenever memory frees and the extras' use adds up to more than the total holds above Data, the use
+leaks back into Data, the extra taken first first.
+[Execution Primitives](execution-primitives.md#data-admission) owns the admission.
+
+At startup the Transfer Extra must be able to hold an advertised bulk receive window, one
+incoming chunk, one 64 KiB checkpoint storage buffer, and one configured outgoing chunk at the
+same time. This gives a copy room to proceed when Data is full. A startup refusal names the
+settings and the sizes the node needs.
+
+Each remaining pool has `--execution-<pool>-memory-bytes`. With known memory, defaults are:
 
 | Pool | Memory fraction | Minimum working set |
 | --- | --- | --- |
-| `intake` | 1/16 | 128 MiB |
 | `management` | 1/128 | 272 KiB, one consensus vote or metadata write |
 | `commands` | 1/32 | 24 MiB |
-| `relay` | 1/16 | Enough for its two admitted operations |
-| `state-read` | Resolved relay capacity | Enough for its two admitted operations |
-| `state-read-cache` | Resolved relay capacity | Enough for its two admitted operations |
-| `bulk` | 1/32 | 32 MiB |
-| `bulk-window` | 1/64 | 16 MiB |
-| `restore-metadata` | 1/8 | Positive |
+| `state-read` | 1/16 | Enough for two relay operations |
+| `state-read-cache` | 1/16 | Enough for two relay operations |
 | `credentials` | 1/256 | 19 MiB |
 
 Derived pools are capped at the 32-bit byte-permit representation. Explicit values are never
-silently reduced. With unknown memory, defaults are respectively 128, 8, 24, 192, 192, 192, 32, 16,
-2,048 and 19 MiB. Credentials keeps room for mounted NATS files; PBKDF2's operation charge stays
-64 bytes and its creation policy remains the committed `USER_PASSWORD_PBKDF2_ITERATIONS` parameter.
+silently reduced. With unknown memory, which only a standalone executor runs with, defaults are
+respectively 8, 24, 192, 192 and 19 MiB. Credentials keeps room for mounted NATS
+files; PBKDF2's operation charge stays 64 bytes and its creation policy remains the committed
+`USER_PASSWORD_PBKDF2_ITERATIONS` parameter.
 
 The management pool must hold its largest operation, one consensus vote or metadata write. The
 consensus store reserves four management events for each, 272 KiB with the fixed 68 KiB event (see
@@ -1481,33 +1627,29 @@ consensus store reserves four management events for each, 272 KiB with the fixed
 A smaller explicit `--execution-management-memory-bytes` refuses startup before any store opens,
 and the refusal names both values. A derived management pool never falls below this working set.
 
-`--execution-relay-encoded-bytes` and `--execution-relay-decoded-bytes` default to one sixth of the
-relay pool, capped at 32 MiB each; `--execution-relay-scratch-bytes` defaults to one twelfth,
-capped at 16 MiB. All are positive. Validation requires two complete operations to fit relay,
-active read and cache pools independently. The encoded limit applies to a batch's body and, apart
-from it, to the request that describes the batch's rows to its receiver; a batch of several rows
-that exceeds either travels in parts
-([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
+`--execution-relay-encoded-bytes` and `--execution-relay-decoded-bytes` default to 1/96 of the
+node's memory, capped at 32 MiB each; `--execution-relay-scratch-bytes` defaults to 1/192, capped at
+16 MiB. All are positive. Validation requires two complete operations to fit Data, and the active
+read and cache pools, independently. The encoded limit applies to a batch's body and, apart from it,
+to the request that describes the batch's rows to its receiver; a batch of several rows that exceeds
+either travels in parts ([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
 `--execution-resident-replication-batches` defaults
 to at most four, retaining command-budget room for an answer. `--execution-bulk-chunk-bytes`
-defaults to one 512th of bulk memory, capped at 64 KiB. The resolved chunk sizes the staged
-snapshot encoder's output buffer. Stored branch captures and native restore conversions include
-that buffer in their bulk admission before encoding. Captured-section reads group sixteen
-bulk quanta, capped at half the immutable bulk pool so a preceding transport buffer and the next
-read can coexist; the default read remains 1 MiB. A hash map that reads its resource file line by
-line reads it through a buffer of one chunk, and counts a longer line in the relay pool while it
-holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
+defaults to 64 KiB. It sizes archive reads, snapshot staging and outgoing transfer chunks.
+Restores and uploads admit each piece in Data. State captures admit their working memory in
+Data or the Quiesce Extra. State transfers use Data or the Transfer Extra on both nodes. A hash map that reads its resource file line by
+line reads it through a buffer of one chunk, and reserves a longer line in Data, as a source's new
+work, while it holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
 limits derive from these final limits before transport construction.
 
 Client producers and consumers have no memory budget of their own. A producer's credit is reserved
-in the `intake` pool batch by batch, and a batch prepared for a consumer is charged to the `bulk`
-pool until the application settles it; committed per-session windows keep their own policy
-([Client Session Protocol](client-session-protocol.md#producers)). The full startup total counts
-all ten executor pools and both database caches. A 1 GiB node uses 555 MiB of executor ceilings
-and 64 MiB of database caches, 619 MiB in total. These are ceilings, not eagerly allocated
-buffers; graph state, engines and thread stacks need additional headroom. Explicit totals that
-exceed known memory refuse startup. [Sizing A Node](sizing.md#what-memory-sizes) shows how the
-totals scale with memory.
+in Data batch by batch, as new work from a source, and a batch prepared for a consumer counts in the emitter's held memory until the emitter takes
+the application's answer. Per-session windows keep their committed policy ([Client Session Protocol](client-session-protocol.md#producers)). The full startup total
+counts Data, the four extras and both database caches, and not the pools. A 1 GiB node uses
+716.8 MiB for Data and the extras and 64 MiB for the database caches, 780.8 MiB in total. These are
+ceilings, not eagerly allocated buffers; graph state, engines and thread stacks need additional
+headroom. Explicit totals that exceed known memory refuse startup. [Sizing A
+Node](sizing.md#what-memory-sizes) shows how the totals scale with memory.
 
 The native process uses `--execution-async-worker-threads` (default: resolved CPU count, or one) and
 `--execution-thread-stack-bytes` (default: 8 MiB). Async workers cannot exceed the CPU claim.
@@ -1731,12 +1873,12 @@ describes, defaults included.
 | `--dns-cache-entries`, `--dns-positive-max-ttl`, `--dns-negative-max-ttl`, `--dns-hook-lookup-budget`, `--dns-address-family-policy`, `--dns-trust-negative-answers`, `--dns-concurrent-lookups` | node capability | name resolution |
 | `--interconnect-concurrent-handshakes` and the other [transport capacities](#transport-resolver-and-database-capacities) | node capability | interconnect transport |
 | `--interconnect-relay-batch-bytes`, `--interconnect-relay-decoded-bytes`, `--interconnect-bulk-chunk-bytes`, `--interconnect-bulk-receive-window` | node capability | peer receive bounds |
-| `--public-listener-*`, `--listener-accept-retry-delay`, `--endpoint-http-max-request-body-bytes`, `--endpoint-http-request-body-copy-unit-bytes`, `--endpoint-http-request-body-timeout`, `--endpoint-websocket-max-message-bytes`, `--endpoint-websocket-max-frame-bytes`, `--client-session-grpc-server-max-header-list-bytes`, `--client-session-grpc-server-max-handlers-per-connection`, `--client-session-grpc-server-request-handler-timeout`, `--client-session-grpc-server-max-streams-per-connection`, `--client-session-grpc-server-keepalive-ping-interval`, `--client-session-grpc-server-keepalive-ping-timeout` | node capability | [listener bounds](#listener-bounds) |
+| `--public-listener-*`, `--listener-accept-retry-delay`, `--endpoint-http-max-request-body-bytes`, `--endpoint-http-request-body-copy-unit-bytes`, `--endpoint-http-request-body-timeout`, `--client-session-grpc-server-max-header-list-bytes`, `--client-session-grpc-server-max-handlers-per-connection`, `--client-session-grpc-server-request-handler-timeout`, `--client-session-grpc-server-max-streams-per-connection`, `--client-session-grpc-server-keepalive-ping-interval`, `--client-session-grpc-server-keepalive-ping-timeout` | node capability | [listener bounds](#listener-bounds) |
 | `--vm-*`, `--wasm-stack-bytes`, `--wasm-memory-reservation-bytes`, `--udf-watchdog`, `--connector-retry-multiplier`, `--connector-retry-jitter-percent`, `--connector-partition-topology-poll-interval`, `--syslog-intake-queue-capacity`, `--syslog-read-chunk-bytes` | node capability | [engine and connector host](#engine-and-connector-host-capabilities) |
 | `--state-inspection-max-rows`, `--state-inspection-max-sections`, `--state-inspection-read-timeout` | node capability | [state inspection](#state-inspection-capabilities) |
 | `--entity-labels-max-count`, `--entity-labels-max-key-bytes`, `--entity-labels-max-value-bytes`, `--entity-labels-max-bytes` | cluster parameter | [entity label limits](#entity-label-limits) |
 | `--node-unavailability-timeout` | cluster parameter | membership |
-| `--runtime-state-replica-count` | cluster parameter | scheduling |
+| `--runtime-state-replica-count` | cluster parameter | scheduling (first-bootstrap default `1`; `0` disables replicas; existing clusters keep their committed value) |
 | `--outward-tls-cipher-suites`, `--outward-tls-key-exchange-groups` | cluster parameter | outward TLS algorithm policy |
 | `--user-password-pbkdf2-iterations` | cluster parameter | password creation policy |
 | `--licensing-request-timeout`, `--licensing-retry-backoff-max`, `--licensing-stream-idle-timeout` | cluster parameter | licensing coordination |
@@ -1744,6 +1886,7 @@ describes, defaults included.
 | `--domain-drain-timeout`, `--entity-gate-deadline`, `--remote-ack-*`, `--remote-relay-*` | cluster parameter | cluster policy |
 | `--runtime-delivery-capacity` and the data-plane runtime options above | node capability | data-plane capacity |
 | `--ownership-forced-recovery-budget`, `--ownership-handoff-poll-interval`, `--runtime-readiness-propagation-bound` | cluster parameter | coordination guarantees |
+| `--endpoint-websocket-max-frame-bytes`, `--endpoint-websocket-max-message-bytes` | cluster parameter | [endpoint WebSocket limits](#listener-bounds) |
 | `--emitter-batch-max-messages`, `--client-producer-session-bytes`, `--client-consumer-session-bytes`, `--udf-code-bytes`, `--udf-compile-budget`, `--connector-http-request-max-header-bytes`, `--connector-http-request-max-header-fields`, `--client-batch-rows` | cluster parameter | model and session policy |
 | `--restore-staging-max-bytes` | node capability | runtime |
 | `--transaction-idle-timeout`, `--transaction-tombstone-retention`, `--transaction-max-statements`, `--transaction-max-source-bytes`, `--transaction-max-open` | cluster parameter | transaction limits |
@@ -2291,10 +2434,11 @@ transport construction. Its one default is 1 MiB, the HTTP/2 window each
 stream of a bulk connection grants its sender. `--interconnect-bulk-receive-window` overrides it.
 The value must be nonzero and at most the 2^31-1 bytes HTTP/2 can advertise for a window; the
 definition checks both. The connection's concurrent bulk transfer streams are derived directly from
-how many windows fit the executor's `bulk_window` memory budget (capped by HTTP/2's 2^31-1-byte
-connection window), and the bulk connection receive window is that derived transfer count times the
-stream window. A transport refuses to bind when the executor's `bulk_window` memory budget cannot
-back one window. The fixed constant for the HTTP/2 maximum names RFC 9113.
+how many windows fit Data and the Transfer Extra, up to HTTP/2's connection window limit.
+Before sending a request, Nervix admits the advertised window and the stream's working buffers
+together. The node refuses startup unless its Transfer Extra can hold one receive window, one
+incoming chunk and one 64 KiB storage segment while leaving room for one outgoing chunk. The
+refusal reports the extra, window and chunk settings to adjust.
 
 A Kafka consumer's single control-operation turn is an ordering invariant rather than an
 operator capacity. Its fixed constant states that a cancelled native mutation cannot be
@@ -2375,9 +2519,16 @@ default user's `--initial-user-password` must be inside the
 [password profile](cryptography.md#the-password-profile), at least 15 characters and at most 128
 bytes, or the node refuses to start.
 The value is cluster policy, because every node must honor the same creation promise.
-Existing users and admitted CREATE USER command executions retain their exact credential.
+The next `CREATE USER` or `ALTER USER … SET PASSWORD` uses the cost that its admission captures.
+Changing the policy preserves existing credentials and the evidence kept by already admitted
+commands. `ALTER USER … SET PASSWORD` replaces only the named account's credential. The account
+keeps its access status, labels and work, and each server ends earlier sign-ins when it applies the
+change. `ALTER USER <name> DISABLE` and `ALTER USER <name> ENABLE` change only the account's access
+status; disabling ends the account's sessions on each server that applies the change, and enabling
+requires a fresh sign-in.
 Verification uses a persisted common work count that never falls below any cost the cluster has
-admitted, preserving equal work for known and unknown names across changes, restart and restore.
+admitted, preserving equal work for enabled, disabled and unknown names across changes, restart and
+restore.
 Each node draws the salts used for the extra verification work when it starts. The stored salt
 and cost in each user's credential continue to determine the actual password check.
 [Cryptography](cryptography.md#password-credentials) owns the credential and workload contract.

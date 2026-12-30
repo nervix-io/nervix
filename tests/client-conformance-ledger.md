@@ -337,7 +337,7 @@ detail; it does not add a wire format or synchronization owner.
 (including `InspectionColumnScope` and the state-table refusal codes) for 32 cases with 8-byte
 inputs; deterministic vocabulary checks name every canonical code.
 
-## Drop and stop reports
+## Drop, stop and sync reports
 
 Every host suite's cluster tier drops a reorderer that holds two rows back and reads `HELD_ROWS`
 with the count two from the typed drop report, drops a relay that held nothing, and reads no report
@@ -352,15 +352,34 @@ execution reference. The tests are
 `test_stop_report_says_how_the_stop_ended_and_what_it_cut` (C and C++); the host guides include their
 `drop_report` and `stop_report` anchors, and each boundary tier checks the four enumerations.
 
-Go, Node.js and Bun read both reports in the shared corpus: a drop of every discarded kind with an
-entity that held nothing and two nodes that did not report, and a stop that completed, one an
-operator enforced and one the licensing stop enforced, each with a node that cut every kind, one that
-cut nothing and one that did not report.
+It also saves a domain of its own twice, while a reorderer holds two rows and an emitter waits for
+its consumer. `SYNC DURABLE TO OWNER;` completes: the typed sync report has the reached ending and
+the level without a number of replicas, one partition each for the emitter, the ingestor and the
+reorderer, in that order, on a named server with no replica asked for, and names
+`EMITTER_UNCOMMITTED_RECORDS` of that emitter as the one state no save covers. `SYNC IN MEMORY TO 8
+REPLICAS CANCEL AFTER 1s;` asks for as many replicas as the cluster keeps, and it has fewer servers,
+so the statement's own limit ends it: the outcome failed and still carries the report, whose ending
+keeps the limit's nanoseconds and whose partitions are cancelled, each waiting for more servers
+beside the ones that keep a copy. A `SHOW NODES` and a `STOP` carry no sync report. The tests are
+`test_a_sync_report_says_how_far_each_partition_came` (pytest and minitest),
+`aSyncReportSaysHowFarEachPartitionCame` (JUnit) and
+`test_sync_report_says_how_far_each_partition_came` (C and C++); the host guides include their
+`sync_report` and `sync_report_cancelled` anchors, and each boundary tier checks the enumerations of
+the report.
 
-`client-host-command-reports` rebuilds both complete reports from the shared host views for 256 cases
-with 512-byte inputs, `client-python-command-reports` and `client-jvm-command-reports` read them back
-through pyo3 and JNI for 128 cases each, and the C and Ruby owner tests read every kind, reason and
-ending.
+Go, Node.js and Bun read the three reports in the shared corpus: a drop of every discarded kind with
+an entity that held nothing and two nodes that did not report, and a stop that completed, one an
+operator enforced and one the licensing stop enforced, each with a node that cut every kind, one that
+cut nothing and one that did not report. Six frames carry a sync report, one for each ending and for
+each reason a statement is called off. Together they hold every level, a limit of nanoseconds,
+partitions of every kind of unit with an owner and without one, one unit on three servers, every wait,
+both failures and every state without a saved form.
+
+`client-host-command-reports` rebuilds the three complete reports from the shared host views for 256
+cases with 1024-byte inputs, `client-python-command-reports` and `client-jvm-command-reports` read them
+back through pyo3 and JNI for 128 cases each, and the C and Ruby owner tests read every kind, reason,
+ending, level, wait and failure. `client-wire-command-reports` carries them through the session codec,
+and `client-wire-sync-report-malformed` alters the sync report's tables before they are decoded.
 
 ## State change reports
 
@@ -393,6 +412,57 @@ without branches.
 and JNI for 128 cases each, and the C and Ruby owner tests read every operation, outcome, cause and
 reason.
 
+## Memory warnings
+
+Every host suite's cluster tier creates a schema, which warns of nothing, and then a relay that requests
+a pebibyte, which no server has room for. The command completes, and the test reads the one server the
+relay was planned for with its room, the relay with its one unit, its requested bytes and `REQUEST` as
+what the figure stands on, that no other server has the room, and a shortfall that is the request less
+the room. It then adds an ingestor for a Kafka topic whose broker never answers, with `MEMORY REQUEST
+2MiB` under `MAX BRANCHES 3000`, and reads 6,000 MiB pending for the ingestor and at least 1 MiB for its
+relay, whose figure stands on its declared limits, `MAXIMUM`. The tests are
+`test_memory_warnings_say_what_a_change_needs_that_its_servers_lack` (pytest, minitest, C and C++) and
+`memoryWarningsSayWhatAChangeNeedsThatItsServersLack` (JUnit); the host guides include their
+`memory_warnings` anchors, and each boundary tier checks the two enumerations.
+
+Go, Node.js and Bun read the warnings in the shared corpus: a server bounded by Data and one bounded by
+a control group that could not read five other figures, graph nodes planned by a request and by their
+limits, figures that are exact and figures that are lower bounds, a graph node another server has room
+for, two ingestors that await their partitions, and a parametrizer with more partitions than its `MAX
+BRANCHES`. The corpus frame of a restore carries the warnings of one of its domains, whose server is
+bounded by its available RAM.
+
+`client-host-memory-warnings` rebuilds the complete warnings from the shared host view for 256 cases with
+1,024-byte inputs, `client-python-memory-warnings` and `client-jvm-memory-warnings` read them back
+through pyo3 and JNI for 128 cases each, and the C and Ruby owner tests read every bound and basis.
+
+## Domain memory
+
+Every host suite's cluster tier creates a graph with a window processor, `MEMORY REQUEST 2MiB` and `MAX
+STATE SIZE 1MiB` under `MAX BRANCHES 3`, and an HTTP request emitter that no record reaches, and reads
+from `DESCRIBE DOMAIN` that the stopped domain has no live branches to count. It starts the domain, has
+a reorderer keep two rows, and reads the window's request, the 6 MiB planned for its three branches,
+`REQUEST` as what the plan stands on and its state limit with no copy using it; the bytes the reorderer
+keeps, as an exact figure; and the emitter's figure as a lower bound, with its unmeasured
+`request_body` told by what bounds it and its measured `response_body` at zero. The graph nodes, the
+servers and the graph's total add up to the same bytes, every one of them in the servers' RAM, no server
+is without an answer, and no branch of `by_customer` lives or was left uncounted. An outcome of any other
+statement carries no report. The tests are
+`test_a_memory_report_shows_what_a_graph_holds_beside_its_request_and_its_limit` (pytest and minitest),
+`test_memory_report_shows_what_a_graph_holds_beside_its_request_and_its_limit` (C and C++) and
+`aMemoryReportShowsWhatAGraphHoldsBesideItsRequestAndItsLimit` (JUnit); the host guides include their
+`domain_memory` anchors, and each boundary tier checks the three enumerations.
+
+Go, Node.js and Bun read the report in the shared corpus: a server that answered, with memory of its own,
+of a whole GPU and of one instance of a GPU, a server that did not answer, graph nodes with a plan and one
+that only holds, every limited resource, a measured buffer and one that names what bounds it, a
+parametrizer of a stopped domain and one of a running domain with every reason partitions went uncounted.
+
+`client-host-domain-memory` rebuilds the complete report from the shared host view, and
+`client-ffi-domain-memory`, `client-python-domain-memory` and `client-jvm-domain-memory` read the same
+facts back through the C ABI, pyo3 and JNI. The Ruby owner test reads them through magnus for 96
+generated reports that between them hold every kind of fact.
+
 ## Batch buffers
 
 What the binding copies on the way from a host's buffers to the session and back:
@@ -412,8 +482,8 @@ and that decoding them prints exactly the report; `just update-client-wire-corpu
 for review. The corpus covers what the live relay does not: fixed and variable lists, nested lists,
 a list of 76-digit decimals, a NaN with a payload, infinity, a nullable and a sensitive branch key
 field, command outcomes with
-diagnostics, a drop report and stop reports of every ending, a leader redirect with and without a
-known leader, an unknown outcome, a rejection, a
+diagnostics, a drop report and stop and sync reports of every ending, a leader redirect with and
+without a known leader, an unknown outcome, a rejection, a
 subscription refused with its typed refusal and diagnostic, a subscription ending, and client
 requests with a present-zero and an absent optional position, a preview fingerprint, a subscribe
 that restores a subscription under the parametrized schema it expects, and the largest request identity.
@@ -432,11 +502,19 @@ parameters, runtime, control plane and licensing) across the three levels, whose
 level and the kind beside the text. The two runtime frames also carry the error of a graph node, an
 ingestor's decode rejection and a record too large for an emitter's destination, and their reports
 print its class and the node's kind and name. The node inspection a `SHOW NODES` returns is covered
-by a node that reports its held memory, a node that gave no figures and a node that is lost; the
-report prints a line for every kind of holder, state included, by the holder's name.
+by nodes that gave a memory reading, a node without one and a node that is lost; the report prints a
+line for every kind of holder, state included, by the holder's name, and one for every control group,
+each figure as its bytes or the reason it is missing. The records there describe GPUs with memory of
+their own, a GPU divided into partitions and one that uses the server's RAM, each by its permanent
+identifier.
 The cluster status is covered by a node that runs the graphs of one revision and refused a newer
 one, and by a node that has loaded no graph; the report prints an absent revision as `none`, so a
 reader that takes it for zero fails.
+Memory warnings are covered by an outcome of a statement whose servers lack the room, with an exact
+figure and one that is a lower bound, an ingestor whose partitions are pending and a parametrizer with
+more partitions than branches, and by the warnings of one domain in the outcome of a restore. The
+report prints each server's bound, every figure missing from its reading and each graph node with its
+basis, so a reader that takes a lower bound for an exact figure fails.
 
 Streamed `DESCRIBE` replies are covered by four exchanges, each under its own request identity and
 ending with its one terminal outcome, whose message is the complete description. A deduplicator's

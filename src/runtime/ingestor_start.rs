@@ -90,7 +90,60 @@ pub(super) struct RetiringIngestorInput {
     pub(super) units: Vec<Unit>,
 }
 
+/// Why this node stops an ingestor unit's running copy, as far as its domain-offset replica waits
+/// are concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum IngestorUnitStop {
+    /// A planned stop, move, alteration, or node shutdown: live replicas still confirm for a unit
+    /// this node owns unless an enforced stop ended its domain.
+    Retained,
+    /// The ingestor or its domain was dropped, so nobody reads on from its position.
+    Dropped,
+}
+
 impl Runtime {
+    /// How an entity swap stops one local ingestor unit: if `desired` keeps the unit running on
+    /// this node, carry waiting batches across the in-place replacement; otherwise finish normally.
+    pub(super) fn ingestor_swap_route_stop(
+        desired: &ExecutionRevision,
+        ingestor: &IngestorName,
+        unit: Unit,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> RouteStop {
+        let Some(plan) = desired.entrypoints.ingestor(ingestor, unit) else {
+            return RouteStop::Finish;
+        };
+        let key = plan.ingestor.runtime_key();
+        if !plan.suspended
+            && !desired.released_ingestors.contains(&key.entity)
+            && desired.nodes.get(&key.entity.node).is_some_and(|node| {
+                Self::scheduled_unit_executes_locally(node, unit, local_node_id)
+            })
+        {
+            RouteStop::ReplaceInPlace
+        } else {
+            RouteStop::Finish
+        }
+    }
+
+    /// How an entity swap stops a local reingestor: if `desired` keeps it running on this node,
+    /// carry waiting batches across the in-place replacement; otherwise finish normally.
+    pub(super) fn reingestor_swap_route_stop(
+        desired: &ExecutionRevision,
+        entity: &NodeRef,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> RouteStop {
+        if desired
+            .nodes
+            .get(entity)
+            .is_some_and(|node| Self::scheduled_node_executes_locally(node, local_node_id))
+        {
+            RouteStop::ReplaceInPlace
+        } else {
+            RouteStop::Finish
+        }
+    }
+
     /// Keeps the original subscription when the next graph copy uses the same input here.
     /// A changed source is left to the normal stop and start of its two connectors.
     pub(super) fn keep_ingestor_listener(
@@ -117,18 +170,19 @@ impl Runtime {
             return;
         }
         let domain = &plan.ingestor.domain;
-        let reusable =
-            self.inner.executions.get(domain).is_some_and(|execution| {
-                execution.revision.entrypoints.ingestor(ingestor, unit).is_some_and(|before| {
+        let reusable = self.inner.executions.get(domain).is_some_and(|execution| {
+            execution.revision.entrypoints.ingestor(ingestor, unit).is_some_and(|before| {
                 // The original copy still owns its allowance and the error routes for a rejected
                 // payload. A stand-in that only takes input into the pause buffer cannot apply it.
                 before.ingestor.rate_limit.is_empty()
                     && matches!(
                         &before.input,
-                        IngestorInputPlan::Transport(input) if input.source == transport.source
+                        IngestorInputPlan::Transport(input)
+                            if input.source.listener_replacement_compatibility(&transport.source)
+                                != ingestors::ListenerReplacementCompatibility::Incompatible
                     )
             })
-            });
+        });
         if reusable
             && let Some(control) = self.ingestor_quiesce_control(domain, ingestor, unit)
             && let Some(mode) = control.listener_replacement_mode()
@@ -509,6 +563,28 @@ impl Runtime {
             unit,
             route_stop,
             self.graceful_task_stop(),
+            IngestorUnitStop::Retained,
+        )
+        .await
+    }
+
+    /// Stops one locally running unit of a dropped `ingestor`, ending any wait of its domain
+    /// offsets for state replicas so the drop completes even if a replica already withdrew its
+    /// copy.
+    pub(in crate::runtime) async fn stop_dropped_ingestor_unit(
+        &self,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+        unit: Unit,
+        route_stop: RouteStop,
+    ) -> error_stack::Result<(), RuntimeError> {
+        self.stop_ingestor_unit_waiting(
+            domain,
+            ingestor,
+            unit,
+            route_stop,
+            self.graceful_task_stop(),
+            IngestorUnitStop::Dropped,
         )
         .await
     }
@@ -523,6 +599,7 @@ impl Runtime {
         unit: Unit,
         route_stop: RouteStop,
         source_wait: TaskStopWait,
+        unit_stop: IngestorUnitStop,
     ) -> error_stack::Result<(), RuntimeError> {
         let key = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone()),
@@ -543,7 +620,7 @@ impl Runtime {
             parametrized,
             tasks,
             endpoint_intake,
-            domain_offsets: _,
+            domain_offsets,
         } = runtime;
         if route_stop == RouteStop::Now
             && let Some(intake) = &endpoint_intake
@@ -557,10 +634,30 @@ impl Runtime {
                 "ingestor shutdown signal had no receiver"
             );
         }
-        // The cut follows the stop, so a source whose work it ends finds the stop behind it.
         let enforced = self
             .stop_teardown(domain)
-            .is_some_and(|teardown| teardown.enforced);
+            .is_some_and(|teardown| teardown.enforced)
+            || self.stop_was_enforced(domain);
+        // Once the ingestor or its domain was dropped, the schedule took the unit from this node,
+        // or an enforced stop ended its domain, no replica confirmation may hold the stop back.
+        // The stop comes first here too: the source gives up the unconfirmed position, finds the
+        // stop and reads nothing again.
+        if let Some(offsets) = &domain_offsets {
+            let wait_end = if unit_stop == IngestorUnitStop::Dropped {
+                Some(OffsetReplicaWaitEnd::Dropped)
+            } else if self.run_lost_unit(&key) {
+                Some(OffsetReplicaWaitEnd::Superseded)
+            } else if enforced {
+                Some(OffsetReplicaWaitEnd::StopEnforced)
+            } else {
+                None
+            };
+            if let Some(reason) = wait_end {
+                offsets.end_waits_for_replicas(reason);
+            }
+        }
+        // The cut follows the stop and the offset wait ending, so a source whose work it ends
+        // finds the stop behind it.
         if enforced {
             cut.cancel();
         }
@@ -853,6 +950,7 @@ mod tests {
                     })),
                     scheduled_model(nervix_models::Model::Relay(CreateRelay {
                         labels: Default::default(),
+                        memory_request: None,
                         name: relay.clone(),
                         schema: schema.clone(),
                         buffer: nonzero!(2usize),
@@ -877,6 +975,7 @@ mod tests {
                     })),
                     scheduled_model(nervix_models::Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: self.ingestor.clone(),
                         output_routes: with_inherit_all(ProcessorOutputs::single(relay.clone()))
                             .with_flush_policy(FlushPolicy::Each {

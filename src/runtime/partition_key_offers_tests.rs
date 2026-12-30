@@ -76,10 +76,26 @@ fn loop_holding(
     transition: &UnitPartitionTransition,
     held: impl IntoIterator<Item = (BranchKey, u64)>,
 ) -> mpsc::Sender<ProcessorUnitRead> {
-    let mut instances = ProcessorBranches::new();
+    let owner = NodeUnitRef::new(
+        NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("payments_once")),
+        transition.unit,
+    );
+    let mut instances = if runtime
+        .branch_partition_changes(domain, &transition.parametrizer, transition.unit)
+        .is_some()
+    {
+        ProcessorParts::over_named_partition(runtime, domain, &transition.parametrizer, &owner)
+    } else {
+        ProcessorParts::over_test_partition(runtime, domain, &owner)
+    };
     for (key, lifetime) in held {
         // Which branch the unit holds, and not whether it runs, decides where it is offered.
-        drop(instances.insert_restored(Some(key), at(1), lifetime, ProcessorBranchSlot::Changing));
+        instances.restored(
+            Some(key),
+            at(1),
+            lifetime,
+            ProcessorBranchSlot::Changing { claimed_copy: None },
+        );
     }
     let (reads, mut questions) = mpsc::channel(1);
     let runtime = runtime.clone();
@@ -215,7 +231,7 @@ impl HoldersNode {
             &runtime,
             DomainNodeUnitRef::new(entity.clone().in_domain(&domain), HOLDER),
             &transition,
-            held_keys().map(Some),
+            held_keys().map(|key| (Some(key), nervix_models::InheritedCopyStanding::Retained)),
         );
         // Keys that never expire leave the unit nothing to wait for but one scan.
         let mut offers = PartitionKeyOffers::begin(&runtime, &domain, entity, transition, None);
@@ -366,7 +382,10 @@ async fn a_held_branch_is_offered_to_the_partition_that_took_it_over() {
         &runtime,
         DomainNodeUnitRef::new(entity.clone().in_domain(&domain), transition.unit),
         &transition,
-        [Some(held.clone())],
+        [(
+            Some(held.clone()),
+            nervix_models::InheritedCopyStanding::Retained,
+        )],
     );
 
     // Either unit answers that it takes no key now, and tells the test that it was asked.

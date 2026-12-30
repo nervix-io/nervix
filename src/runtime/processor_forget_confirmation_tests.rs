@@ -24,6 +24,8 @@ use nervix_interconnect::{
 
 use super::*;
 use crate::runtime::{
+    branch_lifecycle_state::{BranchLifecycleCheckpoint, LifecycleReach},
+    partition_claims::LocatedKey,
     partition_holdings::HolderReply,
     processor_partition_moves::{
         HolderKeyRequest, HolderStep, HolderStepStart, begin_holder_step, finish_forget,
@@ -62,7 +64,7 @@ impl RepartitionedUnit {
         };
         self.transition.current = inherited(PARTITIONS);
         self.transition.previous = inherited(FORMER_PARTITIONS);
-        self.divide_relays_by(self.transition.current);
+        self.fixture.divide_relays_by(self.transition.current);
         self.fixture.template.partition_transition = Some(self.transition.clone());
         self
     }
@@ -112,6 +114,7 @@ impl DrivenClaims<'_> {
             &clock,
             HolderKeyRequest {
                 epoch: self.unit.transition.epoch,
+                claimant: CLAIMANT,
                 key: Some(key.clone()),
                 step: HolderStep::Forget(reply),
             },
@@ -187,19 +190,7 @@ impl Holder {
     async fn run(unit: RepartitionedUnit) -> Self {
         let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
         let processor = unit.start(&input).await;
-        unit.runtime
-            .inner
-            .executions
-            .get_mut(&unit.domain)
-            .expect("the unit's node runs its domain")
-            .node_tasks
-            .insert(
-                unit.fixture.template.owner.clone(),
-                scheduled_unit_without_reads(
-                    processor.commands.clone(),
-                    nervix_primitives::task::spawn(async {}),
-                ),
-            );
+        unit.run_beside(HOLDER, processor.commands.clone());
         Self {
             unit,
             input,
@@ -247,8 +238,21 @@ impl Holder {
         })
     }
 
+    /// Keep the save waiting even when forgetting the branch releases its resident Data. Charge
+    /// Completion first so those bytes return there, leaving Quiesce full until the test releases it.
+    fn hold_save_room(&self) -> (nervix_execution::Reservation, HeldQuiesceMemory) {
+        use nervix_execution::DataKind;
+
+        let executor = &self.unit.executor;
+        let data = executor.data_memory().available_bytes(DataKind::Source);
+        let completion = executor
+            .try_reserve(DataKind::Completion, data + 1024 * 1024)
+            .expect("the holder can fill Data and one MiB of Completion Extra");
+        (completion, HeldQuiesceMemory::hold(executor))
+    }
+
     /// Waits until a save of the holder's list waits for room beside `memory`.
-    async fn until_a_save_waits(&self, memory: &HeldBulkMemory) {
+    async fn until_a_save_waits(&self, memory: &HeldQuiesceMemory) {
         timeout(WAIT, async {
             while !memory.has_waiter() {
                 sleep(Duration::from_millis(5)).await;
@@ -339,6 +343,7 @@ async fn a_forget_whose_save_failed_waits_for_the_units_own_snapshot() {
     // The save ends before it has begun to write, and the unit learns that it failed.
     holder.save = ClaimedLifecycleSave::default();
     let snapshot_due = holder.moves.lifecycle_saved(
+        &unit.runtime,
         &unit.domain,
         Some(LifecycleSaveEnd::Failed(Report::new(
             BranchLruSnapshotError::Persist { lsm: 1 },
@@ -360,9 +365,7 @@ async fn a_forget_whose_save_failed_waits_for_the_units_own_snapshot() {
         &mut persisted,
     )
     .expect("the unit's own snapshot stores the list");
-    holder
-        .moves
-        .observe_stored_lifecycle(persisted, &holder.instances);
+    holder.observe_stored(persisted);
     assert_eq!(unit.stored(), named_branches(&[&gamma]));
     assert_eq!(unit.counts(), holding(0));
     assert_eq!(forgotten.now_or_never(), Some(true));
@@ -381,7 +384,7 @@ async fn a_holder_confirms_a_forget_once_its_stored_list_leaves_the_key_out() {
             PartitionClaimOutcome::Released { .. }
         ))
     ));
-    let memory = HeldBulkMemory::hold(&holder.unit.executor);
+    let (completion, memory) = holder.hold_save_room();
     let forgotten = holder.forget(&[&beta]);
     holder.until_a_save_waits(&memory).await;
 
@@ -409,7 +412,7 @@ async fn a_holder_confirms_a_forget_once_its_stored_list_leaves_the_key_out() {
     );
     assert_eq!(holder.unit.counts(), holding(2));
 
-    memory.release();
+    drop((completion, memory));
     assert_eq!(
         answer_of(forgotten).await,
         Ok(PartitionTransitionAnswer::Forgotten)
@@ -435,7 +438,8 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
         epoch,
         named("node-1"),
     );
-    own_partition.replace(1, [(inherited_tenant_key("kept", 1, epoch), 4)]);
+    let kept_now = inherited_tenant_key("kept", 1, epoch);
+    own_partition.replace(1, [(kept_now.clone(), 4)]);
     let [given_away, kept] = ["given_away", "kept"]
         .map(|name| inherited_tenant_key(name, 1, PartitionEpochNumber::FIRST));
     let restored = unit
@@ -450,12 +454,12 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
     );
 
     assert!(
-        holder.admit(&kept, 20).is_none(),
+        holder.admit(&kept_now, 20).is_none(),
         "the record waits until the holder knows where its key lies"
     );
     let located = holder.progress(ClaimProgress::Located {
-        key: kept.clone(),
-        result: Ok(Some(HOLDER)),
+        key: kept_now,
+        result: Ok(Some(LocatedKey::only_in(HOLDER))),
         offer: None,
     });
     assert_eq!(
@@ -505,7 +509,7 @@ async fn a_holders_own_snapshot_confirms_a_forget_whose_save_finds_no_memory() {
     let holder = Holder::start(Duration::from_millis(200)).await;
     let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
     assert!(holder.release(&beta).await.is_ok());
-    let memory = HeldBulkMemory::hold(&holder.unit.executor);
+    let memory = HeldQuiesceMemory::hold(&holder.unit.executor);
     assert_eq!(
         answer_of(holder.forget(&[&beta])).await,
         Ok(PartitionTransitionAnswer::Forgotten)
@@ -523,7 +527,7 @@ async fn a_holder_that_crashes_before_its_save_brings_the_key_back_and_is_asked_
     let holder = Holder::start(SNAPSHOTS_LATER).await;
     let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
     assert!(holder.release(&beta).await.is_ok());
-    let memory = HeldBulkMemory::hold(&holder.unit.executor);
+    let (completion, memory) = holder.hold_save_room();
     let forgotten = holder.forget(&[&beta]);
     holder.until_a_save_waits(&memory).await;
 
@@ -532,7 +536,7 @@ async fn a_holder_that_crashes_before_its_save_brings_the_key_back_and_is_asked_
         answer_of(forgotten).await,
         Err(RemoteOperationFailure::NotReady { .. })
     ));
-    memory.release();
+    drop((completion, memory));
     assert_eq!(unit.stored(), named_branches(&[&beta, &zeta, &gamma]));
 
     let restarted = Holder::run(unit).await;
@@ -551,8 +555,10 @@ async fn a_holder_that_crashes_before_its_save_brings_the_key_back_and_is_asked_
 }
 
 /// A unit that starts again in the process it ran in goes on from the list its node holds in
-/// memory, and the stored one can be older and still name a key that list lacks. So the holder
-/// confirms a forget of a key it does not have only once a list stored since leaves the key out.
+/// memory, and the stored one can be older and still name a key that list lacks: a save for the
+/// unit's forgets puts its list into the node's memory first, and an enforced stop can end it before
+/// it has written. So the holder confirms a forget of a key it does not have only once a list stored
+/// since leaves the key out.
 #[nervix_primitives::test]
 async fn a_forget_of_a_key_the_holder_lacks_waits_for_a_stored_list_that_lacks_it_too() {
     let unit = holding_unit(SNAPSHOTS_LATER);
@@ -561,20 +567,32 @@ async fn a_forget_of_a_key_the_holder_lacks_waits_for_a_stored_list_that_lacks_i
     let held_in_memory = PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 6,
-        payload: encode_branch_lru_snapshot(&[BranchSnapshotEntry {
-            key: Some(gamma.clone()),
-            last_ingestion: Timestamp::from_unix_nanos(1_000),
-            incarnation: 4,
-        }])
+        payload: encode_branch_lru_snapshot(
+            &[BranchSnapshotEntry {
+                key: Some(gamma.clone()),
+                last_ingestion: Timestamp::from_unix_nanos(1_000),
+                incarnation: 4,
+                wasm: nervix_models::BranchWasmStates::none(),
+                claimed_in: None,
+            }],
+            None,
+        )
         .expect("the list encodes"),
     };
+    // Such a save tells the replicas nothing. A list they had been told of would be stored as the
+    // unit starts.
+    let placement = unit.lifecycle_placement();
     unit.runtime
-        .replicated_branch_lifecycle(&unit.lifecycle_placement())
-        .publish(held_in_memory);
+        .replicated_branch_lifecycle(&placement)
+        .install_own(
+            &StdArc::new(BranchLifecycleCheckpoint::new(held_in_memory)),
+            &placement.checkpoint_lineage,
+            LifecycleReach::Node,
+        );
     let holder = Holder::run(unit).await;
     assert_eq!(holder.runs().await, named_branches(&[&gamma]));
 
-    let memory = HeldBulkMemory::hold(&holder.unit.executor);
+    let memory = HeldQuiesceMemory::hold(&holder.unit.executor);
     let forgotten = holder.forget(&[&beta]);
     holder.until_a_save_waits(&memory).await;
     assert!(

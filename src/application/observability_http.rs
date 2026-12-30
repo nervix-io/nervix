@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** The observability HTTP listener, the three probe paths it answers, and when a node is
 //!   ready.
-//! - **Depends on.** The handles it reads a node's start, its Raft leader and its metrics from.
+//! - **Depends on.** The handles it reads a node's start, its Raft leader, its metrics, its memory
+//!   with what each graph holds of it, and the memory planned for it from.
 //! - **Must not know.** Session commands, transactions or cluster coordination.
 
 #![cfg_attr(
@@ -28,9 +29,13 @@ use nervix_primitives::{
 use tracing::warn;
 
 use super::{
-    http_endpoint::text_response, listener_io::http_service_fn,
-    node_initialization::NodeInitialization, public_listener::PublicListener,
-    runtime_admission::RuntimeAdmission,
+    domain_memory::ServerMemoryPlans, http_endpoint::text_response, listener_io::http_service_fn,
+    node_initialization::NodeInitialization, node_memory::NodeMemoryReader,
+    public_listener::PublicListener, runtime_admission::RuntimeAdmission,
+};
+use crate::{
+    metrics::{MeasuredMemorySeries, PhysicalMemorySeries},
+    runtime::SampledDomains,
 };
 
 const OBSERVABILITY_LIVEZ_PATH: &str = "/livez";
@@ -46,9 +51,32 @@ pub(in crate::application) struct ObservedNode {
     pub(in crate::application) initialization: Arc<NodeInitialization>,
     pub(in crate::application) runtime_admission: Arc<RuntimeAdmission>,
     pub(in crate::application) runtime: crate::runtime::Runtime,
+    pub(in crate::application) node_memory: NodeMemoryReader,
 }
 
 impl ObservedNode {
+    /// What a scrape shows: the series this node keeps, its memory and what each graph holds of it
+    /// as one reading for the scrape finds them, and the memory planned for the units it runs.
+    async fn exposition(&self) -> String {
+        let node = self.node_memory.node();
+        let plans = ServerMemoryPlans::read(&self.consensus, node).await;
+        let sample = self.node_memory.sample(SampledDomains::All).await;
+        let physical = PhysicalMemorySeries {
+            node,
+            physical_memory: self.node_memory.physical_memory(),
+            reading: &sample.reading,
+        };
+        let measured = MeasuredMemorySeries {
+            node,
+            held: &sample.reading.held,
+            states: &sample.states,
+            domains: &sample.domains,
+        };
+        self.runtime
+            .metrics()
+            .prometheus_text_with_memory(&physical, &measured, &plans.series())
+    }
+
     async fn readiness(&self) -> Readiness {
         StartProgress {
             initialized: self.initialization.is_ready(),
@@ -132,7 +160,7 @@ async fn handle_observability_request(
             text_response(readiness.status(), readiness.body())
         }
         (&Method::GET, OBSERVABILITY_METRICS_PATH) => {
-            text_response(StatusCode::OK, node.runtime.metrics().prometheus_text())
+            text_response(StatusCode::OK, node.exposition().await)
         }
         (&Method::GET, _) => text_response(StatusCode::NOT_FOUND, "not found"),
         _ => text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),

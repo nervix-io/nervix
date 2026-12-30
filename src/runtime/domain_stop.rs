@@ -68,6 +68,9 @@ pub(crate) struct StopLedgerEntry {
     /// The domain's start version when the stop that this teardown serves ended it.
     start_version: u64,
     progress: StopLedgerProgress,
+    /// The domain's units held for the stop's drain from its beginning until its teardown ends,
+    /// so the work the drain finishes may go on into the Quiesce Extra.
+    quiesce: Arc<Vec<nervix_execution::QuiesceEngagement>>,
 }
 
 /// How far one node's teardown of a stopped domain has come.
@@ -300,7 +303,7 @@ impl Runtime {
                         domain,
                         reach: DrainReach::Domain,
                         acknowledgements: Some(DomainAcknowledgements::OnTheirWay),
-                        flush: FlushDemand::WhileHolding,
+                        flush: FlushDemand::WhileMoving,
                         read: |runtime: &Self| runtime.observe_stopping_domain(domain),
                         settled: |_: &StopDrainStatus| false,
                     },
@@ -327,7 +330,9 @@ impl Runtime {
     /// The confirming step of a stop's drain: puts timed processor units (windows and WASM guests)
     /// to rest for the stop that began at `began_at_revision`, rests retrying emitters once this
     /// node has applied the stop, reads this node's view, and starts the force-flush generation
-    /// that confirms nothing is still moving.
+    /// that confirms nothing is still moving when that view is quiet (flushing only newly rested
+    /// WASM guests otherwise, since a moving answer starts another release round instead of a
+    /// settling step).
     ///
     /// A node that has not applied the stop yet still rests timed processor units (flushing only
     /// newly rested WASM guests) so due results stay in saved state, but leaves emitters untouched
@@ -353,7 +358,11 @@ impl Runtime {
         }
         self.note_stopping_emitters(domain, StoppingEmitters::Rest);
         let view = self.observe_stopping_domain(domain);
-        self.force_flush_domain(domain);
+        if !view.moving() {
+            self.force_flush_domain(domain);
+        } else if !guests.is_empty() {
+            self.flush_guests(domain, &guests);
+        }
         view
     }
 
@@ -704,6 +713,7 @@ impl Runtime {
             StopLedgerEntry {
                 start_version: teardown.start_version,
                 progress: StopLedgerProgress::Begun,
+                quiesce: Arc::new(self.engage_domain_quiesce(Some(domain))),
             },
         );
         self.inner.stop_ledgers_changed.notify_waiters();
@@ -757,11 +767,19 @@ impl Runtime {
     /// Records what the teardown of `domain` is about to cut, until the stop's owner collects it.
     pub(in crate::runtime) fn record_stop_cuts(&self, domain: &DomainName, teardown: StopTeardown) {
         let cuts = self.teardown_cuts(domain, teardown);
+        // The drain the stop began goes on until its teardown ends, so its units stay held.
+        let quiesce = match self.inner.stop_ledgers.get(domain) {
+            Some(entry) if entry.start_version == teardown.start_version => {
+                Arc::clone(&entry.quiesce)
+            }
+            _ => Arc::new(self.engage_domain_quiesce(Some(domain))),
+        };
         self.inner.stop_ledgers.insert(
             domain.clone(),
             StopLedgerEntry {
                 start_version: teardown.start_version,
                 progress: StopLedgerProgress::Recorded(cuts),
+                quiesce,
             },
         );
         self.inner.stop_ledgers_changed.notify_waiters();
@@ -796,6 +814,8 @@ impl Runtime {
             && entry.start_version == teardown.start_version
         {
             entry.progress.torn_down(held_by_emitters);
+            // The teardown ended, and with it the drain that held the domain's units.
+            entry.quiesce = Arc::new(Vec::new());
         }
         self.inner.stop_ledgers_changed.notify_waiters();
     }

@@ -143,7 +143,7 @@ impl FollowingRoute {
         .expect("a one-field row matches its one-field schema");
         self.route
             .sender()
-            .send(BranchHandOver::counted_apart(batch))
+            .send(Box::new(BranchHandOver::counted_apart(batch)))
             .await
             .expect("the route takes input while it runs");
         acks.ack_success();
@@ -655,24 +655,35 @@ async fn parametrizer_branch_changes_delivers_incremental_removals_and_rescan_on
     let feed = ParametrizerBranchChanges::new();
     let mut receiver = feed.subscribe();
 
-    // Non-removal changes do not wake subscribers.
-    assert!(!feed.announce_publication_removals(&[BranchDecisionChange {
-        key: BranchKey::to_remote_key(&Some(acme())),
-        incarnation: 1,
-        kind: BranchDecisionKind::Create,
-    }]));
-
-    // Individual removals arrive incrementally in order.
-    assert!(feed.announce_publication_removals(&[
+    // Non-removal changes (including TTL drains) do not wake subscribers.
+    assert!(!feed.announce_publication_removals(&[
         BranchDecisionChange {
             key: BranchKey::to_remote_key(&Some(acme())),
             incarnation: 1,
-            kind: BranchDecisionKind::Remove,
+            kind: BranchDecisionKind::Create,
+            wasm: nervix_models::BranchWasmStates::none(),
         },
         BranchDecisionChange {
             key: BranchKey::to_remote_key(&Some(beta())),
             incarnation: 2,
             kind: BranchDecisionKind::Drain,
+            wasm: nervix_models::BranchWasmStates::none(),
+        },
+    ]));
+
+    // Individual removals and releases arrive incrementally in order.
+    assert!(feed.announce_publication_removals(&[
+        BranchDecisionChange {
+            key: BranchKey::to_remote_key(&Some(acme())),
+            incarnation: 1,
+            kind: BranchDecisionKind::Remove,
+            wasm: nervix_models::BranchWasmStates::none(),
+        },
+        BranchDecisionChange {
+            key: BranchKey::to_remote_key(&Some(beta())),
+            incarnation: 2,
+            kind: BranchDecisionKind::Release,
+            wasm: nervix_models::BranchWasmStates::none(),
         },
     ]));
     assert_eq!(
@@ -692,6 +703,7 @@ async fn parametrizer_branch_changes_delivers_incremental_removals_and_rescan_on
             )),
             incarnation: u64::try_from(index + 1).expect("positive incarnation"),
             kind: BranchDecisionKind::Remove,
+            wasm: nervix_models::BranchWasmStates::none(),
         })
         .collect::<Vec<_>>();
     assert!(feed.announce_publication_removals(&overflow));
@@ -705,6 +717,7 @@ async fn parametrizer_branch_changes_delivers_incremental_removals_and_rescan_on
         key: BranchKey::to_remote_key(&Some(acme())),
         incarnation: 500,
         kind: BranchDecisionKind::Remove,
+        wasm: nervix_models::BranchWasmStates::none(),
     }]));
     assert_eq!(
         receiver.next_change().await,

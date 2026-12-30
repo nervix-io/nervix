@@ -59,7 +59,8 @@ selects `ATTACHED`; canonical Plexus and `SHOW CREATE` always write it explicitl
 position. The supported `ALTER ... SET ATTACHED | SET DETACHED` operations change the same mode.
 These operations are available on junctions, deduplicators, reorderers and reingestors. The
 `ALTER` of a window processor, correlator, inferencer or WASM processor changes only its
-[error arms](#altering-error-arms) and offers no `SET ATTACHED | SET DETACHED`. Their heads
+[error arms](#altering-error-arms) and, an inferencer excepted, its [memory request](#memory-request),
+and offers no `SET ATTACHED | SET DETACHED`. Their heads
 still select the node kind, and acknowledgement remains a body property; see the
 [statement-head contract](architecture.md#statement-heads-and-body-properties).
 
@@ -73,9 +74,17 @@ nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) lists which ea
 Without `COLLECT FOR`, each relay batch is executed immediately and Nervix creates no additional
 input buffer. With it, the duration starts when data enters an empty input collector. The node
 executes the accumulated batch when that timer expires or the optional maximum size is reached.
-Collection is independent for each source relay and branch, and occurs before
-source-specific `WHERE`, node-wide `FILTER WHERE`, and node-specific execution. The duration is a
-domain-logical wait that begins only when an empty collector receives data.
+Collection occurs before source-specific `WHERE`, node-wide `FILTER WHERE`, and node-specific
+execution. The duration is a domain-logical wait that begins only when an empty collector receives
+data.
+
+A processor that preserves the parametrization collects each source relay separately in each
+branch, because every branch holds its own part of the processor. A reingestor is an edge of the
+branch's subgraph and keeps nothing per branch: it collects all branches of a source relay together,
+under one timer and one size boundary, and each branch's rows enter execution as a batch of their
+own when the collection releases. The maximum size therefore bounds what the reingestor holds for
+the whole relay, and a relay with many active branches releases smaller, more frequent batches than
+one with few.
 
 This clause is available on junctions, deduplicators, reorderers, window processors, inferencers,
 WASM processors, and reingestors. Correlators configure it independently after each complete
@@ -86,7 +95,7 @@ Each accepted input batch receives one domain execution snapshot. Source predica
 filter, construction, keys, aggregate expressions, route predicates, message-error construction,
 and any Roto or WASM call made for that execution all see that same instant. A batch released from
 `COLLECT FOR` starts a new execution with a fresh snapshot; the collection deadline itself remains
-bound to the source relay, branch, domain, and `START` generation.
+bound to the source relay, domain and `START` generation, and in a processor to the branch.
 
 Parametrization-preserving processors declare one node-wide contract:
 
@@ -113,6 +122,24 @@ kind, and the processor's stored state, a deduplicator's keys or a window's rows
 removed on every node, so a processor created later under the same name starts empty. A window
 confirmed its rows as it admitted them, so a dropped window reports nothing it discarded.
 
+### Memory request
+
+Nervix [plans memory](memory-planning.md) for every processor, reingestor and generator from the
+limits its statement declares. The plan assumes the worst: every branch lives and every buffer is
+full. When you know what one branch normally uses, write it:
+
+```plexus,ignore
+MEMORY REQUEST <bytes>
+```
+
+The clause is the last one of the node itself, right before the node's own error arms and its first
+`TO`. The size is for one branch, or for the whole node when it is `UNPARAMETRIZED`, and must be
+greater than zero. It limits and reserves nothing. An inferencer takes no `MEMORY REQUEST`.
+
+`ALTER <kind> <name> SET MEMORY REQUEST <bytes>` writes or replaces it and `DROP MEMORY REQUEST`
+removes it, on every kind that takes one. Dropping one that is not written changes nothing. On its
+own the change is dynamic: it pauses, flushes, moves and rebuilds nothing.
+
 ### Partitioned processing
 
 A processor or generator whose parametrizer declares `PARTITIONS n` runs as one independently
@@ -121,7 +148,11 @@ owned unit per partition. A branch key selects the same partition index througho
 Each unit has its own supervisor, branch handles, collection and output buffers, retained state,
 and state replicas. The scheduled parametrizer partition owns the branch registry and makes the
 TTL and `MAX BRANCHES` decisions for its partition. A processor follows its published table and
-removes its local branch part when that owner removes or replaces the branch. Each partition's
+creates its local branch part as soon as that owner creates the branch, before any row of the branch
+arrives, and removes it when that owner removes or replaces the branch. A processor that a branch's
+rows never reach, because an earlier filter drops them, still lists that branch, empty, in its
+`STATE` and its `DESCRIBE` counts. The owner removes a branch by its `TTL` only once no node [has
+anything of it in motion](relay.md#ttl). Each partition's
 share of `MAX BRANCHES` bounds its live branches, and the shares add up to the parametrizer's total
 (see [The Branch Maximum](relay.md#the-branch-maximum)).
 
@@ -202,8 +233,9 @@ and share the processor's exact parametrization. Duplicate dependencies are inva
 Dependencies execute in written order. Real state binds immediately; `DEFAULT` binds a typed
 constant record; `REQUIRED SKIP` suppresses the input successfully; and `REQUIRED WAIT` retains the
 message in memory, keeps its acknowledgement open, and applies backpressure. When state arrives,
-resolution restarts at the first declaration. Whole-branch eviction drops both state and suspended
-work.
+resolution restarts at the first declaration. A suspended message keeps its branch from expiring by
+its [`TTL`](relay.md#ttl), however long the state takes. Eviction by `MAX BRANCHES` drops both state
+and suspended work.
 
 A normal processor runs each branch independently, so a `REQUIRED WAIT` in one branch does not
 hold up another branch. An emitter or a reingestor combines all branches from its relays in one
@@ -465,10 +497,12 @@ went. The statement waits while the domain is stopped and for a partition whose 
 the end of the session or `CANCEL AFTER <duration>` ends it early. The keys that went by then stay
 forgotten, and the reply names the partitions that did not finish.
 
-The keys go from memory at once and from the saved state with the next snapshot, so a key can come
-back when the node that ran the partition is lost before that. [Changing
-State](state-inspection.md#changing-state) describes this, alterations and moves that meet the
-statement, and the complete reply. The statement cannot be part of a `BEGIN ... COMMIT` transaction.
+The keys go from memory at once and from the [saved copies](shutdown.md#saving-state) a little
+later, so a key can come back when the node that ran the partition is lost before that. A
+[`SYNC`](domains-and-time.md#saving-a-domain-on-request) after the statement saves the change at
+once. [Changing State](state-inspection.md#changing-state) describes this, alterations and moves
+that meet the statement, and the complete reply. The statement cannot be part of a `BEGIN ...
+COMMIT` transaction.
 
 ### Altering Deduplicators
 
@@ -639,7 +673,7 @@ instead of reporting the branches it has not restored as empty.
 
 A continuation names the last row the read looked at by its route and its arrival number, which a
 row keeps for as long as it is held. The next reply goes on behind that row, whatever its branch has
-taken in or released since. The rows a reply returns are copied within the owner's bulk memory, and
+taken in or released since. The rows a reply returns are copied into the owner's bounded inspection page, and
 one that finds no room now is read next, as [Bounds And
 Memory](state-inspection.md#bounds-and-memory) describes for every table.
 
@@ -725,12 +759,11 @@ node is lost. With one replica, the node that takes over continues with the noti
 last copy and releases them in the order of their keys. Without a replica, only the disk of the lost
 node has the copy: the node continues from it when it comes back before another node has taken over.
 
-A branch whose held rows changed publishes a new copy at most once per
-`--runtime-state-publication-interval`, one second by default. A replica receives it as soon as the
-node has saved it, and a node without replicas saves the newest one on the runtime state snapshot
-interval. The branch copies no row to publish and waits for no disk and no replica, so the copies
-hold up neither its input nor its output. They cost no write and no message for each row either: a
-reorderer that releases every row before the next publication writes nothing.
+Nervix saves and copies the held rows of a branch [like every other
+state](shutdown.md#saving-state), and only when they changed. The branch copies no row for that and
+waits for no disk and no replica, so the copies hold up neither its input nor its output. They cost
+no write and no message for each row either: a reorderer that releases every row before the next
+copy is taken writes nothing.
 
 After the loss of a node, a crash of the whole cluster, a power loss, or a stop that was enforced,
 every branch continues from its newest surviving copy:
@@ -747,6 +780,10 @@ every branch continues from its newest surviving copy:
 - **Who hears of it.** A restored row carries an acknowledgement of its own, as a generated row
   does. Its source was answered already or sends the row again, so nothing about the restored one
   reaches it. A pause, a stop and a backup treat the row like any other held row.
+- **What keeps the branch alive.** A restored row is in motion like any other held row, so the
+  branch's [`TTL`](relay.md#ttl) counts from the moment the last one is through. If the cluster was
+  down for longer than the `TTL`, its branches are still there when it returns: none of them
+  expires before the reorderers have their rows back.
 
 A branch continues only while it still exists. Its parametrizer's partition keeps the list of
 branches, and that list reaches a replica apart from the copies, so either can be the older one. A
@@ -823,12 +860,14 @@ allocation size. The node keeps counting any input and argument allocations pinn
 until the last reference is released. See [Resident memory](state-inspection.md#resident-memory).
 
 `MAX STATE SIZE <bytes>` caps the live state of each branch. It charges retained Arrow
-input and argument allocations, row handles, branch keys, and the reserved capacity of every
-sketch in every active pane. A row that would exceed the cap, or a row whose aggregate arguments
-fail, is refused before it changes the window. The refusal, with operation `window`, is `LIMIT` for
-a row over the cap and `EVALUATION` for a failed argument, and goes to the window processor's own
-[error arms](#errors-before-the-routes), which read the refused row as `input`; a refusal they do
-not handle is reported and the row is not acknowledged. Sketches require this clause and duration
+input and argument allocations, with room to rebuild them after a restart or a move, row handles,
+branch keys, and the reserved capacity of every sketch in every active pane. `DESCRIBE DOMAIN` shows
+[what the fullest branch takes of the cap](memory-planning.md#read-what-a-graph-holds). A row that
+would exceed the cap, or a row whose aggregate arguments fail, is refused before it changes the
+window. The refusal, with operation `window`, is `LIMIT` for a row over the cap and `EVALUATION` for
+a failed argument, and goes to the window processor's own [error arms](#errors-before-the-routes),
+which read the refused row as `input`; a refusal they do not handle is reported and the row is not
+acknowledged. Sketches require this clause and duration
 `WIDTH` and `STEP`. The parametrizer's required `MAX BRANCHES` bounds live sketch state across all
 its partitions to `MAX STATE SIZE * MAX BRANCHES`, and each partition to `MAX STATE SIZE` times its
 share. An unparametrized window has one state.
@@ -839,9 +878,9 @@ Panes are merged only from rows still in the active window and are rebuilt after
 Published branch snapshots share the retained Arrow input and argument columns, seal them in bounded
 sections, and rebuild the same sketches from those columns when ownership moves, a node recovers or
 a [backup](backup-and-restore.md) is restored. A window whose retained rows exceed one 8 MiB
-snapshot section persists through bounded pieces on quota-owned disk rather than in memory, so the
-window a node persists is bounded by its own `WIDTH` and `MAX STATE SIZE` and by the node's snapshot
-staging quota rather than by the bulk memory budget. Histogram delayed removals travel in bounded
+snapshot section persists section by section, through one staged file or, while the node's [staging
+area](backup-and-restore-architecture.md#staging-room) has no room, straight into the node's state
+store. The window's own `WIDTH` and `MAX STATE SIZE` bound the state it persists. Histogram delayed removals travel in bounded
 typed sections beside the columns. A restored window continues only under the archived window model
 and branch lifetime; otherwise it starts empty and the restore reports a warning.
 
@@ -875,7 +914,10 @@ every row, is reported as an `INTERNAL` error that names no row, so no error rul
 tried again at the next publication. A single result that fails is handled by its route's error
 rules, as above, and the window steps as after any result. A window that cannot compute its
 results at all reports the failure the same way and keeps its rows. Only the eviction
-or expiry of a branch, and a window whose routes are all gone, clear rows the window accepted.
+or expiry of a branch, and a window whose routes are all gone, clear rows the window accepted. The
+rows that go with a removed branch are counted by
+[`nervix_window_dropped_rows_total`](metrics-and-observability.md#raw-metrics), and raise no error: a
+key that goes quiet is normal.
 
 A planned operation carries the window with every row it admitted: `STOP` and `START`, a restart in
 order, `RELOCATE`, `DRAIN NODE`, a [partition move](relay.md#changing-the-partition-count), and a
@@ -961,8 +1003,7 @@ Two additional tables describe the window each selected branch has published, al
 branch, or one row for each accumulator of a branch. A continuation names a retained row by its
 `sequence` and an accumulator by its `structure`. The next reply goes on behind it, whatever the
 window has taken in or evicted since. Each table is read by a statement of its own, so two of them
-can show the same window at different moments. A row that finds no room in the owner's bulk memory
-now is read next, as [Bounds And Memory](state-inspection.md#bounds-and-memory) describes for every
+can show the same window at different moments. A row that does not fit the current page is read next, as [Bounds And Memory](state-inspection.md#bounds-and-memory) describes for every
 table. Read through another node, a single row whose encoded columns exceed the owner's snapshot
 section bound, 8 MiB, is refused as `reply_too_large`. Conditions, formats, owner routing and
 refusals follow the [shared inspection contract](state-inspection.md). While a node restores the
@@ -1207,25 +1248,23 @@ preceding state intact as well, so each comes again and counts once. Route count
 decide whether the state advances.
 
 Each admitted batch that advances the state publishes an immutable generation of the record. Nervix
-persists the newest generation on the runtime state snapshot interval and once more during a
-graceful stop; replicas receive the same generation. A restart continues from the newest surviving
-snapshot for that model binding and branch incarnation. Recovery can skip updates made after that
-snapshot. Inference hands each input's acknowledgement share on with the output row it dispatches
-for it, so an input stays unacknowledged, and holds the ingestor's position, until that row and
-every other attached consumer of the input have finished. A redelivered input invokes the model
-again, including when the restored state already reflects it. A graceful stop persists the final
-generation before the branch ends. `STOP` followed by `START` retains it.
-A planned ownership handoff, by `RELOCATE`, a node drain or a placement change, carries the
-generation each branch published at the handoff's freeze, so the new owner continues every branch
-from every input the former owner admitted. An owner loss continues from the newest surviving
-snapshot, or reports the branches it reset; see
-[When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone).
-A [backup](backup-and-restore.md) also carries each active branch's published record with its
-shapes, pinned model identity and branch incarnation. Quiesced capture forces publication;
-`WITHOUT PAUSE` captures the latest published generation without a common quiesced boundary.
-Restore validates that identity and installs exact float bits on the scheduled owner and replicas.
-Both `RESUME` and a later normal `START` preserve the record; `WITHOUT STATE` on backup or restore
-starts branches from `INITIALIZE`.
+saves and copies the newest generation [like every other state](shutdown.md#saving-state). A restart
+continues from the newest surviving snapshot for that model binding and branch incarnation. Recovery
+can skip updates made after that snapshot. Inference hands each input's acknowledgement share on
+with the output row it dispatches for it, so an input stays unacknowledged, and holds the ingestor's
+position, until that row and every other attached consumer of the input have finished. A redelivered
+input invokes the model again, including when the restored state already reflects it. A graceful
+stop persists the final generation before the branch ends. `STOP` followed by `START` retains it. A
+planned ownership handoff, by `RELOCATE`, a node drain or a placement change, carries the generation
+each branch published at the handoff's freeze, so the new owner continues every branch from every
+input the former owner admitted. An owner loss continues from the newest surviving snapshot, or
+reports the branches it reset; see [When The Former Owner Is
+Gone](shutdown.md#when-the-former-owner-is-gone). A [backup](backup-and-restore.md) also carries
+each active branch's published record with its shapes, pinned model identity and branch incarnation.
+Quiesced capture forces publication; `WITHOUT PAUSE` captures the latest published generation
+without a common quiesced boundary. Restore validates that identity and installs exact float bits on
+the scheduled owner and replicas. Both `RESUME` and a later normal `START` preserve the record;
+`WITHOUT STATE` on backup or restore starts branches from `INITIALIZE`.
 
 Branch eviction by `TTL` or `MAX BRANCHES` discards the record and publishes an empty final
 generation, so a returning key starts from `INITIALIZE`. Dropping the inferencer removes its stored
@@ -1350,7 +1389,7 @@ read a redacted field. There is no implicit leakage exception.
 
 `LIMIT` counts the table's rows, one for each branch, and a continuation names the last branch the
 read looked at. The next reply goes on behind that branch, whatever the inferencer has carried
-since. A record that finds no room in the owner's bulk memory now is read next, as [Bounds And
+since. A record that does not fit the current page is read next, as [Bounds And
 Memory](state-inspection.md#bounds-and-memory) describes for every table. While a node restores the
 branches it kept, a read of them is refused as `not_ready`. During repartitioning, the installed
 claimant or its holder supplies each key exactly once. `SHOW INFERENCER <name> STATE` leaves inference, publication cadence,
@@ -1574,7 +1613,9 @@ stops halfway.
 
 The normal client and CLI command path returns success only after the new generation is committed
 and every fresh guest has started, with its first state saved in its owner's memory. It waits for no
-disk and no replica: a failover before the first copy starts the new lifetime empty too. Repeating
+disk and no replica: for an unparametrized or every-branch reset (and for a single-branch reset once
+its partition entry has reached a replica), a failover before the first copy starts the new lifetime
+empty too. Repeating
 the same command execution reference returns the retained outcome without creating another
 generation. A fresh command is a new reset. See [Command Completion](command-completion.md) for
 retry validity and expired references.
@@ -1662,6 +1703,74 @@ records that arrive after it. The failure comes before any route, so it goes to 
 only the arriving record's side set; a failure they do not handle is reported and the record is not
 acknowledged.
 
+### Held Records And Recovery
+
+A correlator saves copies of the records it holds, so a pair can still form after the loss of the
+server that held one of its records. For example, an order of `acme` and an order of `beta` wait for
+their payments when their server is lost. With `RUNTIME_STATE_REPLICA_COUNT` of at least 1, which is
+the default, another server has a copy and continues with both orders. Each payment pairs with its
+order when it arrives, and an order whose payment never comes gets its `ON CORRELATION TIMEOUT`
+action. Without a replica another server that takes over starts without the orders, while a single
+server that crashed and runs again continues from the copy on its own disk.
+
+Each branch is saved and copied on its own, [like every other state](shutdown.md#saving-state), and
+only when what it holds changed. A copy holds every waiting record of both sides, its place in the
+arrival order, the time it arrived, its key and the materialized values it read on arrival. `MATCH
+EARLIEST` and `MATCH LATEST` therefore choose the partner they would have chosen, `MAX TIME` still
+counts from the original arrival, and a pair's output reads the values the record saw then. A record
+whose time ran out while no server ran its branch gets its timeout action as soon as the branch
+continues. A domain can start again at an earlier time than the one it stopped at. A record that
+arrived later than that counts as arrived at the start, so it never waits longer than `MAX TIME`
+from there.
+
+What becomes of the records depends on how their branch stopped running:
+
+| What happens | The records the correlator holds |
+| --- | --- |
+| The server is lost and a replica takes over | Continue from the newest copy that survives |
+| The server is lost and no other server has a copy | Are lost unless their source sends them again. `SHOW CLUSTER STATUS` names the reset, as [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone) describes |
+| The server crashes and runs the correlator again | Continue from the newest copy on its disk |
+| `STOP ENFORCE AFTER` ends the domain at once, and `START` follows | Continue from the last copy taken before the stop, although the stop reported them as cut |
+| `STOP`, an orderly restart, `RELOCATE`, `DRAIN NODE`, or an `ALTER` that replaces the correlator | Are cut. Their source learns that they were not processed and sends them again; a `MODE NO ACK` source loses them. The copy is emptied too, so no record comes back beside the one its source sends again |
+| `ALTER PARAMETRIZER ... SET PARTITIONS`, or a backup that pauses the domain | Hold the operation up until each has paired or timed out. An operation that reaches its own limit first fails, and the records keep waiting |
+| The branch expires or is evicted | End with the branch, and the copy with them |
+
+[Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22) will let a planned operation and a
+backup carry the held records instead of cutting them or waiting for them.
+
+A branch continues only while it still exists. Its parametrizer's partition keeps the list of
+branches, and that list reaches a replica apart from the copies of their records. A branch that
+continues from a copy therefore delivers nothing, neither a pair nor a timed-out record, until its
+server has found it in that list. A branch the list does not name [has ended](#deduplicator), and
+the records in its copy are dropped. For example, `beta` was evicted just before its server was
+lost, and a replica still holds a copy with an order of `beta`. That order gets no timeout action,
+and the next record of `beta` starts a new branch that holds nothing.
+
+A restore that continues any branch with waiting records reports it once at `info`:
+`correlator branches continued with the waiting records of their last copies; a record a branch took in after its copy is lost unless its source sends it again`,
+with the `domain`, the `correlator` and the number of `branches`. Branches that ended because the
+list does not name them are reported the same way:
+`correlator branches ended because their parametrizer's list of branches does not name them; every waiting record their copies held is lost`.
+No branch key appears.
+
+A copy describes the moment it was taken, and a lost server cannot say what it did afterwards:
+
+- A record that arrived after the copy is lost, unless its source sends it again.
+- A record that the copy holds and that its source also sends again waits twice, so it can match
+  twice.
+- A pair that formed after the copy can form again, when its other record is sent again. Otherwise
+  the record the copy still holds waits on and gets its timeout action, although it was paired.
+- A timeout action that ran after the copy runs again.
+
+A copy is written in sections of at most 8 MiB, and the row, the key and the observed materialized
+values of one record must each fit a section. While a branch holds a record that does not fit, the
+branch keeps working, its older copy stays as it is, and the server warns that it could not save the
+branch.
+
+The [correlator state qualification
+ledger](https://github.com/nervix-io/nervix/blob/main/tests/correlator-state-qualification-ledger.md)
+names the executable evidence for each of these guarantees.
+
 ### Inspect Pending Records
 
 ```plexus
@@ -1689,11 +1798,11 @@ redaction, continuation and refusals are those of
 `DESCRIBE CORRELATOR` reports the same `branches:`, `rows:` and `state bytes:` lines as
 `DESCRIBE REORDERER`, counting the records of both sides. A pending record keeps the batch it
 arrived in alive, so the bytes are the logical Arrow bytes of the batches the held records belong
-to, each batch counted once however many of its records are pending. It also reports
-`persistent state: false` and `replicated state: false`: the records a correlator holds live only in
-its running branch tasks. No snapshot saves them and no replica copies them, so they are lost with
-their owner node, and a node's shutdown cuts them, as [Saving What The Node
-Holds](shutdown.md#saving-what-the-node-holds) describes.
+to, each batch counted once however many of its records are pending. It reports
+`persistent state: true` and `replicated state: true`, because [each branch saves a copy of the
+records it holds](#held-records-and-recovery). Both statements read the running branch tasks and
+never a copy, so a stopped correlator reports every count as unavailable, as a stopped reorderer
+does.
 
 #### End-to-End Example: Nullable, Sensitive, And Nested Keys With Scoped Inspection
 
@@ -1741,10 +1850,12 @@ CREATE CORRELATOR match_orders
   `'AbC'`) beside the evaluated key under `correlation_key.` (`correlation_key.order_id` holds
   `'abc'`). `correlation_key.account_ref` is redacted in returned cells while still readable in
   `WHERE`.
-- **Branch scope and recovery.** Correlation occurs strictly inside each `by_region` branch. On
-  this revision, waiting correlator records live only in running branch tasks (`persistent state:
-  false`, `replicated state: false`), so an owner loss or stopped domain clears unmatched records
-  while matched pairs already emitted keep their normal downstream delivery guarantees.
+- **Branch scope and recovery.** Correlation occurs strictly inside each `by_region` branch. Each
+  branch saves copies of its waiting records on its owner's disk and on its replicas (`persistent
+  state: true`, `replicated state: true`), so after an owner loss or a crash the next owner goes on
+  from the newest copy: records in it still pair with partners that arrive later, or time out. A
+  stopped domain and a planned move cut the records that still wait and report them. Matched pairs
+  already emitted keep their normal downstream delivery guarantees.
 
 ## Reingestor
 
@@ -1805,8 +1916,9 @@ its inputs' `FROM ... WHERE` and its `FILTER WHERE`. Parametrization is set on e
 and replaced routes declare `PARAMETRIZED BY <parametrizer> SET ...` or `UNPARAMETRIZED` for their
 destination.
 
-Every reingestor change uses entity pause because inputs, route construction, attachment, and
-dependency changes affect its relay consumers or branch-entrypoint wiring. Nervix gates both old
+Every reingestor change, one of its [memory request](#memory-request) alone excepted, uses entity
+pause because inputs, route construction, attachment, and dependency changes affect its relay
+consumers or branch-entrypoint wiring. Nervix gates both old
 and desired input relays, force-flushes collected input, drains node work, stops only the affected
 reingestor tasks, rebuilds their branch entrypoints, and reconnects their relay consumers. Other
 domain nodes continue to run. A node that applies the change without that drain, as when it
@@ -1839,9 +1951,9 @@ execution snapshot taken after the materialized-state read.
 ### Altering Generators
 
 `ALTER GENERATOR` supports `SET MATERIALIZED STATE <relay>`, `SET EACH <duration>`,
-`SET PARAMETRIZED BY <parametrizer>`, `SET UNPARAMETRIZED`, the ordered `ADD ROUTE`, `DROP ROUTE`,
-and `REPLACE ROUTE` operations, and the [error arm](#altering-error-arms) changes of `ALTER ROUTE
-TO`:
+`SET PARAMETRIZED BY <parametrizer>`, `SET UNPARAMETRIZED`, `SET|DROP MEMORY REQUEST`, the ordered
+`ADD ROUTE`, `DROP ROUTE`, and `REPLACE ROUTE` operations, and the [error arm](#altering-error-arms)
+changes of `ALTER ROUTE TO`:
 
 ```plexus
 ALTER GENERATOR synth_notifications
@@ -1856,8 +1968,8 @@ Generator route bodies remain set-only and must contain at least one `SET` assig
 replace require a unique target when duplicate target relays exist, and the generator must retain
 at least one route.
 
-Every generator change uses entity pause. Nervix gates its old and desired materialized source
-relays, lets the old timed task force-flush pending route output, waits until that task reports
+Every generator change, one of its [memory request](#memory-request) alone excepted, uses entity
+pause. Nervix gates its old and desired materialized source relays, lets the old timed task force-flush pending route output, waits until that task reports
 quiescent, then replaces only that generator task from the published schedule. The gate has a
 deadline expiry backstop, so a failed control-plane operation cannot leave generation wedged. A node
 that applies the change without that drain, as when it retries a change that failed there, still
@@ -2061,15 +2173,21 @@ ALTER JUNCTION total_orders
 ```
 
 A window processor, a correlator, an inferencer and a WASM processor change only their arms through
-`ALTER`, which accepts exactly these operations:
+`ALTER`, and all but the inferencer their [memory request](#memory-request). Their `ALTER` accepts
+exactly these operations:
 
 ```plexus,ignore
 ALTER WINDOW PROCESSOR <name> <operation> [, ...];
 ALTER CORRELATOR <name> <operation> [, ...];
-ALTER INFERENCER <name> <operation> [, ...];
+ALTER INFERENCER <name> <arm operation> [, ...];
 ALTER WASM PROCESSOR <name> <operation> [, ...];
 
 <operation> ::=
+    <arm operation>
+  | SET MEMORY REQUEST <bytes>
+  | DROP MEMORY REQUEST
+
+<arm operation> ::=
     <error arm change>
   | ALTER ROUTE TO <relay> <error arm change>
 

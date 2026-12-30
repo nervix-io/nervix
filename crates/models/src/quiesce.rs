@@ -210,6 +210,7 @@ macro_rules! declare_model_change_aspects {
 
 declare_model_change_aspects! {
     EntityLabels => Dynamic, None, true;
+    MemoryRequest => Dynamic, None, true;
     RelayCapacity => Dynamic, None, false;
     RelaySchema => DomainPause, None, false;
     RelayParametrization => DomainPause, None, false;
@@ -297,10 +298,13 @@ pub struct ModelChangeAspects {
 }
 
 impl ModelChangeAspect {
-    /// True for a change of a processor's named key, a deduplicator's keyspace or a reorderer's
-    /// ordering, which may name another key schema.
+    /// True for a change of a processor's named key, a deduplicator's keyspace, a reorderer's
+    /// ordering or a correlator's correlation, which may name another key schema.
     pub const fn replaces_processor_key(self) -> bool {
-        matches!(self, Self::DeduplicatorKeyspace | Self::ReordererOrdering)
+        matches!(
+            self,
+            Self::DeduplicatorKeyspace | Self::ReordererOrdering | Self::CorrelatorCorrelation
+        )
     }
 }
 
@@ -389,6 +393,9 @@ impl Model {
             base_configuration.configuration_change_aspects_against(&candidate_configuration);
         if self.labels() != candidate.labels() {
             changes.aspects.push(ModelChangeAspect::EntityLabels);
+        }
+        if self.memory_request() != candidate.memory_request() {
+            changes.aspects.push(ModelChangeAspect::MemoryRequest);
         }
         changes
     }
@@ -529,6 +536,7 @@ fn reingestor_change_aspects(
 ) -> ModelChangeAspects {
     let CreateReingestor {
         labels: _,
+        memory_request: _,
         name: base_name,
         from: base_from,
         output_routes: base_outputs,
@@ -539,6 +547,7 @@ fn reingestor_change_aspects(
     } = base;
     let CreateReingestor {
         labels: _,
+        memory_request: _,
         name: candidate_name,
         from: candidate_from,
         output_routes: candidate_outputs,
@@ -580,6 +589,7 @@ fn generator_change_aspects(
 ) -> ModelChangeAspects {
     let CreateGenerator {
         labels: _,
+        memory_request: _,
         name: base_name,
         materialized_relay: base_materialized_relay,
         parametrized_by: base_parametrization,
@@ -588,6 +598,7 @@ fn generator_change_aspects(
     } = base;
     let CreateGenerator {
         labels: _,
+        memory_request: _,
         name: candidate_name,
         materialized_relay: candidate_materialized_relay,
         parametrized_by: candidate_parametrization,
@@ -621,6 +632,7 @@ fn ingestor_change_aspects(
 ) -> ModelChangeAspects {
     let CreateIngestor {
         labels: _,
+        memory_request: _,
         name: base_name,
         output_routes: base_output_routes,
         input: base_input,
@@ -630,6 +642,7 @@ fn ingestor_change_aspects(
     } = base;
     let CreateIngestor {
         labels: _,
+        memory_request: _,
         name: candidate_name,
         output_routes: candidate_output_routes,
         input: candidate_input,
@@ -676,6 +689,7 @@ fn ingestor_change_aspects(
 fn relay_change_aspects(base: &CreateRelay, candidate: &CreateRelay) -> ModelChangeAspects {
     let CreateRelay {
         labels: _,
+        memory_request: _,
         name: base_name,
         schema: base_schema,
         buffer: base_buffer,
@@ -684,6 +698,7 @@ fn relay_change_aspects(base: &CreateRelay, candidate: &CreateRelay) -> ModelCha
     } = base;
     let CreateRelay {
         labels: _,
+        memory_request: _,
         name: candidate_name,
         schema: candidate_schema,
         buffer: candidate_buffer,
@@ -723,6 +738,7 @@ fn junction_change_aspects(
 ) -> ModelChangeAspects {
     let CreateJunction {
         labels: _,
+        memory_request: _,
         name: base_name,
         from: base_from,
         output_routes: base_outputs,
@@ -734,6 +750,7 @@ fn junction_change_aspects(
     } = base;
     let CreateJunction {
         labels: _,
+        memory_request: _,
         name: candidate_name,
         from: candidate_from,
         output_routes: candidate_outputs,
@@ -787,6 +804,7 @@ fn deduplicator_change_aspects(
 ) -> ModelChangeAspects {
     let CreateDeduplicator {
         labels: _,
+        memory_request: _,
         name: base_name,
         from: base_from,
         output_routes: base_outputs,
@@ -800,6 +818,7 @@ fn deduplicator_change_aspects(
     } = base;
     let CreateDeduplicator {
         labels: _,
+        memory_request: _,
         name: candidate_name,
         from: candidate_from,
         output_routes: candidate_outputs,
@@ -862,6 +881,7 @@ fn reorderer_change_aspects(
 ) -> ModelChangeAspects {
     let CreateReorderer {
         labels: _,
+        memory_request: _,
         name: base_name,
         from: base_from,
         output_routes: base_outputs,
@@ -875,6 +895,7 @@ fn reorderer_change_aspects(
     } = base;
     let CreateReorderer {
         labels: _,
+        memory_request: _,
         name: candidate_name,
         from: candidate_from,
         output_routes: candidate_outputs,
@@ -1391,6 +1412,7 @@ fn error_route_targets(routes: &[ProcessorOutput]) -> BTreeSet<&RelayName> {
 fn emitter_change_aspects(base: &CreateEmitter, candidate: &CreateEmitter) -> ModelChangeAspects {
     let CreateEmitter {
         labels: _,
+        memory_request: _,
         name: base_name,
         from: base_from,
         instances: base_instances,
@@ -1406,6 +1428,7 @@ fn emitter_change_aspects(base: &CreateEmitter, candidate: &CreateEmitter) -> Mo
     } = base;
     let CreateEmitter {
         labels: _,
+        memory_request: _,
         name: candidate_name,
         from: candidate_from,
         instances: candidate_instances,
@@ -1520,6 +1543,7 @@ mod tests {
     fn relay() -> CreateRelay {
         CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("events"),
             schema: named("event"),
             buffer: nonzero!(1usize),
@@ -1531,6 +1555,7 @@ mod tests {
     fn junction() -> CreateJunction {
         CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name: named("merge"),
             from: ProcessorInputs::single(named("input")),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput::with_flush_policy(
@@ -1551,6 +1576,7 @@ mod tests {
     fn deduplicator() -> CreateDeduplicator {
         CreateDeduplicator {
             labels: Default::default(),
+            memory_request: None,
             name: named("dedup"),
             from: ProcessorInputs::single(named("input")),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput::with_flush_policy(
@@ -1577,6 +1603,7 @@ mod tests {
     fn reorderer() -> CreateReorderer {
         CreateReorderer {
             labels: Default::default(),
+            memory_request: None,
             name: named("order"),
             from: ProcessorInputs::single(named("input")),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput::with_flush_policy(
@@ -1603,6 +1630,7 @@ mod tests {
     fn emitter() -> CreateEmitter {
         CreateEmitter {
             labels: Default::default(),
+            memory_request: None,
             instances: crate::EmitterInstances::ONE,
             name: named("emit"),
             from: ProcessorInputs::single(named("events")),
@@ -1640,6 +1668,7 @@ mod tests {
     fn reingestor() -> CreateReingestor {
         CreateReingestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("repartition"),
             from: ProcessorInputs::single(named("input")),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput::with_flush_policy(
@@ -1659,6 +1688,7 @@ mod tests {
     fn generator() -> CreateGenerator {
         CreateGenerator {
             labels: Default::default(),
+            memory_request: None,
             name: named("synth"),
             materialized_relay: named("state"),
             parametrized_by: NodeParametrization::unparametrized(),
@@ -1678,6 +1708,7 @@ mod tests {
     fn ingestor() -> CreateIngestor {
         CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("ingest"),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput::with_flush_policy(
                 named("events"),
@@ -2010,6 +2041,7 @@ mod tests {
                 .replaces_processor_key()
         );
         assert!(ModelChangeAspect::DeduplicatorKeyspace.replaces_processor_key());
+        assert!(ModelChangeAspect::CorrelatorCorrelation.replaces_processor_key());
         assert!(!ModelChangeAspect::ReordererMaxTime.replaces_processor_key());
         assert!(!ModelChangeAspect::DeduplicatorMaxTime.replaces_processor_key());
     }
@@ -2477,6 +2509,7 @@ mod catch_all_kind_tests {
     fn correlator() -> CreateCorrelator {
         CreateCorrelator {
             labels: Default::default(),
+            memory_request: None,
             name: named("correlate"),
             left: ProcessorInputs::single(named("left_input")),
             right: ProcessorInputs::single(named("right_input")),
@@ -2544,6 +2577,7 @@ mod catch_all_kind_tests {
     fn window_bound_changes_pause_only_the_entity() {
         let base = CreateWindowProcessor {
             labels: Default::default(),
+            memory_request: None,
             name: named("window"),
             from: ProcessorInputs::single(named("input")),
             output_routes: outputs(),
@@ -2579,6 +2613,7 @@ mod catch_all_kind_tests {
     fn wasm_binding_changes_pause_only_the_entity() {
         let base = CreateWasmProcessor {
             labels: Default::default(),
+            memory_request: None,
             name: named("guest"),
             from: ProcessorInputs::single(named("input")),
             output_routes: outputs(),
@@ -2611,6 +2646,7 @@ mod catch_all_kind_tests {
     fn wasm_limit_changes_pause_only_the_entity_without_purging_guest_state() {
         let base = CreateWasmProcessor {
             labels: Default::default(),
+            memory_request: None,
             name: named("guest"),
             from: ProcessorInputs::single(named("input")),
             output_routes: outputs(),

@@ -79,7 +79,7 @@ Feature: Shared request limits for outbound clients
     And HTTP receiver "destination" never had more than 1 request awaiting a response
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLIENT destination SET MAX REQUESTS 2;
+      ALTER <connector> CLIENT destination SET MAX REQUESTS 2;
       DESCRIBE CLIENT destination;
       """
     Then the last command output contains
@@ -120,8 +120,8 @@ Feature: Shared request limits for outbound clients
     And HTTP receiver "destination" never had more than 2 requests awaiting a response
 
     Examples:
-      | nodes | connector  | entity           | config                                                             | target                                                                  | encoding                                                                  | lookup_target                               | lookup_answer                           | lost_in_flight           |
-      | 1     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH '/events' ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED | WITHOUT BODY                                                              | /never-requested                            | respond 404                             |                          |
-      | 3     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH '/events' ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED | WITHOUT BODY                                                              | /never-requested                            | respond 404                             |                          |
-      | 1     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'                                                          | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_description_answer}} | ON LOST IN FLIGHT RESEND |
-      | 3     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'                                                          | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_description_answer}} | ON LOST IN FLIGHT RESEND |
+      | nodes | connector  | entity           | config                                                         | target                                                                  | encoding                                                                  | lookup_target                               | lookup_answer                           | lost_in_flight           |
+      | 1     | HTTP       | HTTP REQUEST     | endpoint = '{{http_receiver.destination}}', timeout_ms = 60000 | METHOD 'POST' PATH '/events' ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED | WITHOUT BODY                                                              | /never-requested                            | respond 404                             |                          |
+      | 3     | HTTP       | HTTP REQUEST     | endpoint = '{{http_receiver.destination}}', timeout_ms = 60000 | METHOD 'POST' PATH '/events' ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED | WITHOUT BODY                                                              | /never-requested                            | respond 404                             |                          |
+      | 1     | CLICKHOUSE | CLICKHOUSE TABLE | addr = '{{http_receiver.destination}}', timeout_ms = 60000     | TABLE 'events'                                                          | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_description_answer}} | ON LOST IN FLIGHT RESEND |
+      | 3     | CLICKHOUSE | CLICKHOUSE TABLE | addr = '{{http_receiver.destination}}', timeout_ms = 60000     | TABLE 'events'                                                          | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_description_answer}} | ON LOST IN FLIGHT RESEND |

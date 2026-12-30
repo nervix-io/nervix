@@ -102,10 +102,10 @@ literal and `<bytes>` is a byte-size literal in the form `MAX BATCH SIZE` alread
 | Kafka, Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS, Sentry, Syslog | Optional | One record per message, event or frame |
 | OTEL | Optional | One export request per buffered batch, with no membership bound |
 | Iceberg | Optional | Data files rolled at Iceberg's 512 MiB default target size |
-| ClickHouse, Postgres, MySQL, MongoDB | Required | The statement is rejected: a database write has no unbounded form |
+| ClickHouse, Postgres, MySQL, MongoDB, Snowflake | Required | The statement is rejected: a database write has no unbounded form |
 
-The four database emitters always write several rows in one statement or command, so the bound is not
-optional for them; it moves out of the emitter clause, where `WITH MAX BATCH <n>` used to sit, into
+A database emitter always writes several rows in one statement or command, so the bound is not
+optional for it; it moves out of the emitter clause, where `WITH MAX BATCH <n>` used to sit, into
 this clause, and gains the encoded-size bound every other emitter gets.
 
 ### Validation
@@ -117,7 +117,7 @@ A statement is rejected, naming the emitter and the offending value, when:
 - `MAX SIZE` is zero.
 - `MAX SIZE` exceeds a maximum the destination protocol itself fixes. The one such maximum today is
   the SQS message limit Nervix enforces, 1 MiB.
-- The clause is absent on a ClickHouse, Postgres, MySQL or MongoDB emitter.
+- The clause is absent on a ClickHouse, Postgres, MySQL, MongoDB or Snowflake emitter.
 - The clause is present on a Sentry emitter whose codec declares no `ON EMITTING BATCH`
   transformation. The Sentry envelope protocol admits at most one `event` item per envelope, so
   Nervix cannot derive a container for it and the codec must state one.
@@ -435,6 +435,7 @@ record rather than assumed.
 | Postgres | `ACK`; `DO UPDATE`, `DO NOTHING`, no conflict policy | One `INSERT ... SELECT ... FROM unnest(...)` statement with one array element per member per mapped column | One insert of the members as rows |
 | MySQL | `ACK`; `DO UPDATE`, `DO NOTHING`, no conflict policy | One multi-row `INSERT ... VALUES (...), (...)` statement | One insert of the members as rows |
 | MongoDB | `ACK`; insert, `DO UPDATE`, `DO NOTHING` | One insert or bulk write carrying one document per member | One write of the members as documents |
+| Snowflake | `ACK` | One guarded `INSERT ... SELECT` over bound `VALUES`, sent as one request of the Snowflake SQL API | One insert of the members as rows |
 | Iceberg | `ACK`; an `S3`, `GCS` or `AZURE_BLOB` storage client | One appended Parquet data file whose rows are the members | One data file in the table's next snapshot; the commit appends every data file it wrote |
 
 For every row emitter the relationship to the array is exact: the native repeated-record container
@@ -467,6 +468,7 @@ full set of encodings and restrictions.
 | Postgres | The statement text and every bound array as the extended-query protocol encodes it: a 20-byte array header, then a four-byte length and the value's text for each member | Each parameter's own length word and the protocol messages around them | 1 GB per value, and at most 1,073,741,822 bytes in one protocol message, which no measured write is smaller than |
 | MySQL | The statement text and every bound value as the binary protocol encodes it | The packet headers, and the parameter types and null bitmap of the execute packet | 65,535 placeholders in one prepared statement; the server's configured `max_allowed_packet` limits each packet, but Nervix does not learn it to narrow inserts |
 | MongoDB | The BSON document of every member: an inserted document with the `_id` the driver adds to a document that has none, or an upsert's filter and update documents | The command and operation fields around the documents, the fields the driver adds to every command, and the wire-protocol message header | 16 MiB per document, and the `maxWriteBatchSize` and `maxMessageSizeBytes` the server reports — 100,000 operations and 48 MB today |
+| Snowflake | The complete JSON body of the request before compression: the statement's text and every bound value | The HTTP request line and headers | 200,000 rows in one `VALUES`, where every element of a list is one. Snowflake recommends at most 1 MB of query text per statement and documents no limit for the request itself |
 | Iceberg | The Parquet data file as written to object storage | The manifest and snapshot metadata the commit writes | None fixed by Iceberg; without the clause Nervix rolls data files at 512 MiB |
 
 The broker and message connectors that can learn their destination's limit check every message
@@ -496,16 +498,18 @@ A row emitter divides its own writes, so the destination limits it knows bound t
 than reject a whole batch. A MySQL insert carries no more rows than fit the 65,535 placeholders one
 prepared statement binds, whatever `MAX MESSAGES` allows, and a Postgres write is kept within the
 largest protocol message the server reads, which bounds the message that carries its arrays. A
-single row within `MAX SIZE` that the destination could never take — a Postgres insert above that
-message, or a MongoDB document above the 16 MiB document limit — is rejected alone through
-the emitter's error arms as the destination's rejection before anything is written, and the rows
-around it are written. MongoDB takes 100,000 writes in one command, more than `MAX MESSAGES` allows,
-and its driver divides a write above the `maxMessageSizeBytes` the server reports into several
-commands whose documents it still answers for one by one. MySQL's `max_allowed_packet` limits
-packets, while the current connector measures statement text and binary bound values without packet
-headers, parameter types or the execute null bitmap. It does not learn that server setting to
-narrow writes. Operators must leave protocol headroom below it and keep individual values within
-it; a `MAX SIZE` equal to the packet limit does not guarantee that every insert fits.
+Snowflake insert holds at most 200,000 elements of one list column. A single row within `MAX SIZE`
+that the destination could never take — a Postgres insert above that message, a Snowflake row with
+more list elements than that, or a MongoDB document above the 16 MiB document limit — is rejected
+alone through the emitter's error arms as the destination's rejection before anything is written,
+and the rows around it are written. MongoDB takes 100,000 writes in one command, more than
+`MAX MESSAGES` allows, and its driver divides a write above the `maxMessageSizeBytes` the server
+reports into several commands whose documents it still answers for one by one. MySQL's
+`max_allowed_packet` limits packets, while the current connector measures statement text and binary
+bound values without packet headers, parameter types or the execute null bitmap. It does not learn
+that server setting to narrow writes. Operators must leave protocol headroom below it and keep
+individual values within it; a `MAX SIZE` equal to the packet limit does not guarantee that every
+insert fits.
 
 Iceberg is the one emitter with two byte bounds, and they measure different things on purpose:
 `BATCH ... MAX SIZE` bounds one written data file, while `COMMIT EACH ... MAX SIZE` bounds the
@@ -539,6 +543,7 @@ the writer uses a 512 MiB rollover target, which `DESCRIBE EMITTER` shows as
 | Postgres | The statement returns | Same record-specific isolation as today, which also writes an `ON CONFLICT DO UPDATE` insert carrying one key twice row by row |
 | MySQL | The statement returns | Same record-specific isolation as today |
 | MongoDB | The write returns | Per document: MongoDB identifies members, so healthy documents acknowledge and poison documents follow the emitter's error arms without an isolation pass |
+| Snowflake | The statement's result states as many appended rows as were sent | None: an insert is applied as a whole or not at all. A declared record refusal divides the insert into halves until each refused row stands alone |
 | Iceberg | The catalog commit succeeds | None: a commit publishes every data file it wrote or none of them |
 
 One successful external confirmation acknowledges every member of the batch it confirms. Native
@@ -737,7 +742,7 @@ message NotificationBatch { repeated Notification notifications = 1; }
 ```plexus,ignore
 CREATE PROTOBUF CODEC notification_proto
   USING RESOURCE proto_bundle VERSION 1
-  CONFIG {'file' = 'notification.proto', 'include' = '.'}
+  CONFIG {file = 'notification.proto', include = '.'}
   MESSAGE 'nervix.test.Notification'
   BATCH MESSAGE 'nervix.test.NotificationBatch'
   TO SCHEMA notification
@@ -839,7 +844,7 @@ existing emission scenarios already provision.
 | Membership through acknowledgements and retries | One confirmation acknowledging every member, a retained prepared payload across an ambiguous retry, a smaller retry where the contract names members, and upstream leases kept alive | Kafka with a stalled broker, and MongoDB with a poison document |
 | Broker and message emitters | One batch per message on Kafka, Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ and SQS, in every publishing mode, including SQS `SEND BATCH` with FIFO groups | Kafka, Pulsar, RabbitMQ, Redis, EMQX, NATS, a Nervix ZeroMQ ingestor, ElasticMQ |
 | Syslog, Sentry and OTEL | The syslog frame and its compatibility rule over UDP, TCP and TLS; a Sentry envelope accepted with the batch event; bounded OTLP export requests for logs, traces and metrics over both transports | A Nervix syslog ingestor, Bugsink, Quickwit and Jaeger |
-| SQL and MongoDB | Bounded inserts and bulk writes, the encoded-size bound, existing conflict policies, and record-specific isolation after a failed batch | ClickHouse, Postgres, MySQL, MongoDB |
+| SQL and MongoDB | Bounded inserts and bulk writes, the encoded-size bound, existing conflict policies, and record-specific isolation after a failed batch | ClickHouse, Postgres, MySQL, MongoDB, a local Snowflake SQL API service |
 | Iceberg staging and commit | Data files bounded by rows and written bytes, several files in one commit, and the commit cadence unchanged | An Iceberg REST catalog over object storage |
 | ALTER, drain and shutdown | `SET BATCH` and `DROP BATCH` as entity-pause changes, pending output drained under the old limits, force flush and drain publishing partial batches, and branch eviction dropping a prepared payload | `ALTER <CONNECTOR> <ENTITY> EMITTER` with a live emitter, and node drain |
 | Configuration, size bounds and metrics | The `batch:` line, the four payload metric families with and without the clause, and the subdivision counter rising when the two limits disagree | `DESCRIBE EMITTER` and the metrics endpoint |
@@ -895,7 +900,9 @@ The fixed external contracts in this document were read from their primary sourc
 - Database limits: PostgreSQL's 1 GB per-value limit and 32-bit protocol message length, MySQL's
   `max_allowed_packet`, ClickHouse's `RowBinaryWithNamesAndTypes` input format and `max_query_size`, and
   MongoDB's 16 MiB document limit with the server-reported `maxWriteBatchSize` and
-  `maxMessageSizeBytes`.
+  `maxMessageSizeBytes`. Snowflake's 200,000 rows in one
+  [`VALUES`](https://docs.snowflake.com/en/sql-reference/constructs/values) and its
+  [query size guidance](https://docs.snowflake.com/en/user-guide/query-size-limits).
 - Format containers: [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949) for definite-length CBOR
   arrays, the [Avro specification](https://avro.apache.org/docs/current/specification/) for array
   block encoding, [TOML](https://toml.io/en/v1.0.0) for arrays of tables,

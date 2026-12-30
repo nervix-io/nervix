@@ -38,7 +38,7 @@ Nodes](./processors.md#wasm-processor) owns the Plexus statements.
 
 | Layer | Owner | What it owns |
 | --- | --- | --- |
-| Vocabulary | WASM state models | The guest-state generation of every branch, a reset's scope, phase, and reason, the recovery attempts refused lifetimes have spent, and the typed state inspection. The processor's entry in the committed domain schedule carries all of them. |
+| Vocabulary | WASM state models | The guest-state generations of each unit, a reset's scope, phase, reason and generation, the recovery attempt a refused lifetime spends, what a branch records of each processor's guest state, and the typed state inspection. The processor's entry in the committed domain schedule carries each unit's generations, latest reset and the unparametrized execution's attempt; a branch's own generation and attempt are its partition entry's. |
 | Language | Plexus | `ON REJECTED STATE`, `RESET WASM PROCESSOR ... STATE`, `DESCRIBE WASM PROCESSOR` and `SHOW WASM PROCESSOR ... STATE`, lowered into Models. |
 | Engines and infrastructure | The WASM host | Compiling a pinned module, instantiating a branch store, the fuel and memory limits of every guest operation, the domain snapshot each operation reads, and answering a guest's reset request. |
 | Engines and infrastructure | The guest SDK | The guest side of the ABI: the snapshot envelope, strict restore verdicts, and keeping its own execution state out of every save. |
@@ -47,9 +47,10 @@ Nodes](./processors.md#wasm-processor) owns the Plexus statements.
 | Decisions | Registry and scheduling | Planning a reset as a transaction step, deciding which schedule publication starts a new generation, and binding the pinned module and generation identity to that scheduled processor revision. |
 | Data plane | The branch task | Running guest callbacks one at a time, holding back the acknowledgements each callback decides, saving the guest's state in memory, and then releasing them. |
 | Data plane | The branch's snapshot task | Offering the newest save to the replicas and writing it to the disk, each at its own pace, and the last write of a branch that stops. It is the task every other branch state has. |
-| Data plane | The processor supervisor | Fencing the scope of an unfinished reset, and preparing, aborting, and committing a reset on the owner. |
+| Data plane | The processor supervisor | Fencing the scope of an unfinished reset, preparing, aborting, and committing a reset on the owner, and running each branch in the generation it runs. |
+| Data plane | The parametrizer partition | Recording, saving and publishing in each branch's entry the generation a reset of the branch began and the recovery attempt its refused lifetime spends, which end with the branch's lifetime. |
 | Control plane | The reset coordinator on the leader | Validating a reset, gating its scope, preparing it, and publishing it through its `Publishing` and `Ready` phases. |
-| Control plane | The recovery coordinator on the leader | Deciding whether a refused lifetime still has its one recovery attempt, recording the decision, and driving the reset it admits. |
+| Control plane | The recovery coordinator | Deciding whether a refused lifetime still has its one recovery attempt, recording the decision in the schedule on the leader for the unparametrized execution or in the branch's partition entry for a branch, and driving the reset it admits. |
 | Edges | The session service and clients | Admitting a Plexus reset as a transaction step, and returning a state read's typed envelope beside its text or JSON. |
 
 During normal execution, guest bytes stay in the data plane and state store. A backup is an
@@ -81,12 +82,13 @@ newest save the same way while the domain goes on, with crash-consistent semanti
 guests after its offsets, so a restored source can repeat an input a guest of that node had saved,
 and skips none it had not. `WITHOUT STATE` omits them. Capture filters the current scheduled
 identity and the live branches: those the active lifecycle names, and those whose guest is in memory
-before a lifecycle names them. The saves of TTL or LRU evicted branches are omitted; they remain
-available for local branch reappearance without preventing a backup of the current lifecycle. The
-owner checks the committed generation before it selects a save, and stages one save at a time. It
-reads a stored one from the cut's database view under an admitted `restore_metadata` charge
-for the inline checkpoint and a bulk charge of two 64 KiB buffers beside the staged writer's output
-buffer of one resolved bulk chunk, so an accepted guest save can exceed the node's bulk budget. A
+before a lifecycle names them. A branch evicted for its `TTL` or the branch limit takes its guest
+state with it, so a backup never meets the save of an evicted branch. The owner checks the committed
+generation before it selects a save, and stages one save at a time. It reads a stored one from the
+cut's database view under an admitted Data charge
+for the inline checkpoint and Quiesce working memory for two 64 KiB buffers beside the staged
+writer's output buffer of one configured chunk. A staged guest save can be larger than those
+buffers. A
 save taken from memory needs no charge to read, because the node's state memory already counts it;
 the cut keeps it until its section is staged, so a branch can hold that one save more while its
 backup is written. The raw section and its descriptor take their bytes and revision from the same
@@ -147,13 +149,17 @@ values.
 
 A branch evicted for its `TTL` or the branch limit stops without a quiesce flush,
 and its live instance and the work it buffered are dropped with it, as for every evicted processor
-branch. Its guest state stays with its owner. Guest state is addressed by branch key and generation,
-not by the incarnation of the branch, so the same key appearing again on that node restores the
-newest save that branch made: the branch writes it to the disk as it stops, and the owner then drops
-it from memory. A node that takes the processor over starts an evicted key with a fresh guest,
-because replicas and ownership changes carry only the branches the branch lifecycle names. The other
-kinds of branch state differ: an evicted window, deduplicator or inferencer branch publishes an
-empty final copy.
+branch. Its guest state ends with it, as an evicted window's, deduplicator's or inferencer's state
+does: the owner removes the branch's save from its storage, and each replica removes its copy once
+the branch lifecycle it holds no longer names the branch. The same key appearing again begins a new
+lifetime of the branch, whose guest starts empty.
+
+Every save names the lifetime of the branch that made it, the incarnation its parametrizer
+partition gave the branch, and a guest continues only from a save its own lifetime made. A copy of
+an ended lifetime that a node kept, because it was down when the branch ended, is never restored
+into a later lifetime of the key: that lifetime starts empty, and its first save replaces the copy.
+A save a later lifetime of the key made is left alone when an earlier branch of the key ends.
+Unparametrized work names no lifetime and is never evicted.
 
 ## What Is Saved
 
@@ -163,8 +169,9 @@ instance uses to execute belongs to that instance.
 
 | State | Where it lives | Survives |
 | --- | --- | --- |
-| Guest computation state, the bytes `nervix_dump_state` returns | The owner's memory after every callback, and then the state store of the owner and of every replica | What [What Survives A Failure](#what-survives-a-failure) says |
-| Generations, the latest reset, and the recovery attempts refused lifetimes spent | The committed record of each of the processor's units | Everything consensus survives |
+| Guest computation state, the bytes `nervix_dump_state` returns, with the lifetime of the branch that saved them | The owner's memory after every callback, and then the state store of the owner and of every replica | What [What Survives A Failure](#what-survives-a-failure) says; not the branch's eviction |
+| Each unit's generations, the latest reset, and the unparametrized execution's recovery attempt | The committed record of each of the processor's units | Everything consensus survives |
+| A branch's own generation and its recovery attempt | Its entry in its parametrizer partition's registry, saved and replicated with it and published in its branch table; the generation also in the branch lifecycle of the processor's unit | A restart and an owner change; not the branch's eviction |
 | Save revisions | With each save and each checkpoint; the owner's next revision is derived from the one it restored | With the save |
 | Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing; the branch's end answers each such input as not processed |
 | Output groups the guest has not emitted, and output already dispatched to relays | The instance and the relays | Nothing |
@@ -278,15 +285,26 @@ Transfer](./interconnect.md#membership-consensus-and-bulk-transfer).
 ### Generations
 
 A generation is one lifetime of a branch's guest state. Each execution unit counts generations for
-itself. Its entry in the schedule holds a default generation for every branch and a generation of its
-own for each branch reset separately since the default last advanced. A new generation number is
-always the successor of the highest one the unit has handed out, so within a unit a branch's
-generation only moves forward.
+itself. Its entry in the schedule holds the generation of every branch that has not started one of
+its own, the newest generation the unit has handed out, and the latest coordinated reset, which
+names the generation it begins. A new generation number is always the successor of the newest one
+the unit has handed out, so within a unit a branch's generation only moves forward.
 
-Each execution unit retains its own generations, reset and recovery attempts when it is
+A branch that a reset of that branch alone started a generation of its own keeps it in its entry in
+its [parametrizer partition](./branch-owned-runtime.md): the partition's owner records it, saves
+it with the registry and publishes it in the branch table before the reset becomes ready, and the
+record ends with the branch's lifetime. The schedule names no branch. A branch runs the newer of
+its own generation and every branch's, so a transition of every branch supersedes every branch's
+own without touching the partition, and a returning key starts in every branch's generation. The
+unit's branch lifecycle lists the generation each running branch is in, which is what a replica
+holds that branch's checkpoints against.
+
+Each execution unit retains its own generations, reset and recovery attempt when it is
 rescheduled. A changed module binding starts new lifetimes in every retained unit and clears the
-attempts spent on its preceding lifetimes. A newly declared unit starts with its own initial
-generations; it never borrows another partition's state.
+attempt spent on its preceding lifetimes. A newly declared unit starts with its own initial
+generations; it never borrows another partition's state. A key that moves to another partition
+keeps its lifetime and runs the new unit's generation of every branch, as its state is placed
+under that unit.
 
 The numbers of two units say nothing next to each other. When four partitions are reset once and then
 become eight, the first four are in generation 2 and the new ones in generation 1. A branch that
@@ -296,17 +314,18 @@ its new partition.
 | Event | Generation effect |
 | --- | --- |
 | The processor is created | Every branch starts in generation 1 |
-| A reset of one branch | That branch moves to the next generation; every other branch keeps its own |
-| A reset of every branch, or of the unparametrized instance | The default moves to the next generation and every per-branch generation is cleared, which also covers branches that exist only as stored checkpoints |
+| A reset of one branch | That branch moves to the next generation, recorded in its partition entry; every other branch keeps its own |
+| A reset of every branch, or of the unparametrized instance | Every branch's generation moves to the next one, which supersedes each branch's own and also covers branches that exist only as stored checkpoints |
 | A forced recovery after owner loss | Every branch moves to the next generation, in the publication that names the new owner |
 | A binding change: another resource, version, or module file | Every branch moves to the next generation, in the publication that commits the change |
 | A change of the partition count | No change; a partition that it adds starts in generation 1 |
 | A change of the schemas the processor's records are laid out by | No change; the state moves to a placement under the new fingerprint, which starts without a checkpoint |
 | A planned ownership handoff, a limits or policy change, a no-op rebinding | No change |
 
-Only a committed schedule publishes a generation, so every transition is serialized with every other
-mutation of the domain through the same alteration lease or automatic-decision fence as the schedule
-itself. Reapplying a committed schedule, after a restart or a domain rebuild, publishes nothing new.
+Only a committed schedule hands out a generation, so every transition is serialized with every
+other mutation of the domain through the same alteration lease or automatic-decision fence as the
+schedule itself; a partition records only a generation a committed reset handed out. Reapplying a
+committed schedule, after a restart or a domain rebuild, publishes nothing new.
 
 ### Revisions
 
@@ -365,9 +384,10 @@ held for a save and is not reported alive.
 
 ### Copies
 
-A snapshot task of the branch copies its newest save outward. It is the task a window, a
-deduplicator and a stateful inferencer have, with the same settings, and it runs under the runtime,
-so it still makes the last write of a branch whose own task is gone.
+A snapshot task of the branch copies its newest save outward. Every kind of branch state has this
+task, and [Saving State](./shutdown.md#saving-state) describes what it does for all of them. It runs
+under the runtime, so it still makes the last write of a branch whose own task is gone. For a guest
+it works like this:
 
 - **To the replicas.** The first save after an offer wakes the task, which offers the newest save to
   the replicas no sooner than `--runtime-state-publication-interval`, one second by default, after
@@ -375,6 +395,9 @@ so it still makes the last write of a branch whose own task is gone.
   covered by the next offer, and a branch that saves nothing holds no timer.
 - **To the disk.** The task writes the newest save when `RUNTIME_STATE_SNAPSHOT_INTERVAL`, thirty
   seconds by default, has passed since its previous write and the disk lacks a save it offered.
+- **When a [`SYNC`](./domains-and-time.md#saving-a-domain-on-request) asks for it** the task offers
+  and writes the newest save at once. A callback that runs at that moment may have dispatched its
+  output already, so the task waits until it has ended and writes its save as well.
 - **When the branch stops** the task writes the newest save once more, whether or not it was
   offered, and a graceful stop of the domain waits for that write. An enforced stop leaves the last
   write as it was.
@@ -394,7 +417,7 @@ at most 64 KiB and then selects it with its header, removes the revision-index e
 checkpoint it supersedes and adds its own in the same batch, so a branch's stored state stays one
 checkpoint and one index entry however often it is saved. A write that is cut short leaves the
 previous checkpoint selected. The writes are not synchronized to the disk one by one, as no periodic
-checkpoint is; see [What Survives](./shutdown.md#what-survives). [Generation
+checkpoint is; see [What Is Forced To Disk](./shutdown.md#what-is-forced-to-disk). [Generation
 Storage](./backup-and-restore-architecture.md#generation-storage) describes the index the store
 keeps.
 
@@ -414,7 +437,7 @@ for the checkpoint in its next round. The owner stores its newest save before it
 disk already holds what it offered last, so a replica never learns of a save the owner could lose,
 and describes the stored checkpoint by its revision, length and digest.
 
-The replica then fetches exactly that revision through the bulk pool in configured bulk chunks, 64
+The replica then fetches exactly that revision over a Bulk stream in configured transfer chunks, 64
 KiB by default, and writes each chunk to its own store as it arrives. The checkpoint is installed
 once its byte count and digest match. A save up to the host's 64 MiB guest buffer can therefore
 cross the 2 MiB replication-message limit, and no side reserves memory for all of it. The owner
@@ -455,7 +478,9 @@ as its node has installed the schedule. The branch needs no further message for 
 Each round synchronizes the owner's branch lifecycle before it installs a branch checkpoint, and a
 replica installs a checkpoint only while that lifecycle names the branch. The checkpoint of a branch
 that just appeared waits for the lifecycle that names it, and that of an evicted branch is not
-fetched any more.
+fetched any more. A unit that brings its branches back names them to its replicas as well
+([Naming a new branch to its replicas](data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)),
+so a replica assigned since then takes their checkpoints too, although none of them is new.
 
 ### Acknowledgement Holds
 
@@ -554,7 +579,9 @@ from every other node the new schedule assigns the processor, and stages the new
 node that liveness ended is passed over; one that lives but has not answered when the budget passes
 fails the attempt instead, because it may hold the newest checkpoint. Two different checkpoints at the
 same highest revision are a conflict, and the branch is reset. A branch with no surviving checkpoint
-is reset. The destination restores every staged checkpoint into a guest before the schedule is
+is reset, unless it is moving between partitions: the unit it comes from [still holds
+it](./shutdown.md#when-the-former-owner-is-gone), and the new owner takes it over from there.
+The destination restores every staged checkpoint into a guest before the schedule is
 published, a promoted replica from the module it compiled while it was a replica, and activation
 publishes the staged checkpoints in the new generation. `SHOW CLUSTER STATUS` reports the transition
 with `state_recovery=reset` and `resets=wasm_processor:<cause>` when it reset branches.
@@ -604,21 +631,25 @@ Ownership](./shutdown.md#whole-cluster-restart-keeps-ownership).
 
 A node that was away installs the committed schedule before it accepts any runtime state, and then
 synchronizes only the placements that schedule names. Applying the committed schedule of a running
-domain removes every stored checkpoint whose placement is no longer current: state of a replaced
-generation, state laid out by a replaced schema fingerprint, and state of a node the schedule
+domain removes every stored checkpoint whose placement is no longer current: state of a generation
+every branch left, state laid out by a replaced schema fingerprint, and state of a node the schedule
 dropped. A reset or a forced recovery therefore never sweeps the cluster to delete old bytes:
 addressing by generation makes them unreachable at once, and each node removes them locally when it
-applies the schedule.
+applies the schedule. The generation a reset of one branch replaced ends on the owner once the
+reset's initial checkpoint is committed, and on each replica once it installs the branch lifecycle
+that lists the new one.
 
 ### Why State Does Not Resurrect
 
 A lifetime that a reset, a forced recovery, or a binding change replaced cannot become current
 again:
 
-- a generation only moves forward, and only a committed schedule publishes one;
+- a generation only moves forward, and only a committed schedule hands one out;
 - every checkpoint is written, served, installed, transferred, staged, and restored under the
-  generation the committed schedule names for its branch, so a snapshot of an earlier generation is
-  never current, whatever revision it carries;
+  generation its branch runs: the one the branch's partition records as its own while the unit's
+  generations still admit it, every branch's otherwise. A snapshot of a generation every branch left
+  is never current, whatever revision it carries, and a replica refuses and removes a snapshot of a
+  generation older than the one its branch lifecycle lists for the branch;
 - a branch that moves to another partition takes only state of the lifetime that the new partition's
   node knows as the current one in both partitions, so state from before a transition of both never
   goes on in a lifetime the transition began. A reset of one branch leaves [one
@@ -629,11 +660,14 @@ again:
   ownership, which covers every generation the unit's record names, so a preparation staged before a
   transition cannot activate after it;
 - a restarted former owner is inert until it has applied the committed schedule, and a save of a
-  branch whose generation moved on is refused before the guest is asked for it.
+  branch whose generation moved on is refused before the guest is asked for it;
+- every save names the lifetime of the branch that made it, and a guest continues only from a save of
+  its own branch lifetime, so a copy of a branch that ended never becomes a later branch's state.
 
-These fences compare generations and schema fingerprints, and they order checkpoints within one
-placement by revision. A schema change keeps the generation and moves the state to a placement with
-the new fingerprint, and each node removes the replaced placement's checkpoints when it applies the
+These fences compare generations, branch lifetimes and schema fingerprints, and they order
+checkpoints within one placement by revision. A schema change keeps the generation and moves the
+state to a placement with the new fingerprint, and each node removes the replaced placement's
+checkpoints when it applies the
 committed schedule of the running domain. A node that did not apply that schedule while the domain
 ran, because it was down or the domain was stopped, keeps them. When the processor's schemas later
 return to the earlier fingerprint, that placement is current again, and so is every checkpoint kept
@@ -712,8 +746,8 @@ request reference with a different scope or reason is rejected.
    processor's unit, so the unit keeps taking the input of the branches outside the scope and
    answering its other commands while it runs ([Control Commands Beside Data
    Work](./data-plane-concurrency.md#control-commands-beside-data-work)).
-3. **Publishing.** The leader commits the schedule that advances the selected generation and records
-   the reset with its request, scope, reason, and the `Publishing` phase. Only the runs that hold the
+3. **Publishing.** The leader commits the schedule that hands out the next generation and records
+   the reset with its request, scope, reason, the generation it begins and the `Publishing` phase. Only the runs that hold the
    gate can activate it, so the commit is refused once one of them ended or the record of a unit of
    the processor changed, and the reset then fails like one that could not prepare. Once this schedule
    is applied the old checkpoints are unreachable and the reset cannot roll back. The coordinator asks
@@ -724,17 +758,26 @@ request reference with a different scope or reason is rejected.
    that cannot start its fresh guests is the node that would keep that barrier incomplete. Each node
    also installs the committed schedule on its own as soon as it can, so an owner may begin the new
    lifetime before a slower replica knows it ([Replicas](#replicas)).
-4. **Start.** For each selected branch the owner makes the fresh instance's first save the newest
-   save of the new generation, in memory, and then starts the branch's new task. It waits for no
-   replica and for no disk. The new lifetime's lifecycle and first saves reach the replicas and the
-   disk afterwards, as those of any branch that appears. An owner lost before the first copy leaves
-   the new lifetime empty, which is the same state: the next owner initializes a fresh guest in it.
-   Only the guest is new: the branch keeps its place in its partition, with its idle time and its
-   share of the branch limit.
+4. **Start.** For a reset of one branch, the owner of the branch's partition first records the
+   generation the reset began in the branch's entry, saves it with its registry and publishes it in
+   its branch table before it answers; the reset is final once that owner has saved it, and waits
+   for no replica of it. The unit asks for the record on a task of its own and keeps answering its
+   other commands meanwhile. Then, for each selected branch, the owner makes the fresh instance's
+   first save, which names the branch's lifetime, the newest save of the new generation, in memory,
+   and starts the branch's new task in that generation. It waits for no replica and for no disk. The
+   new lifetime's lifecycle and first saves reach the replicas and the disk afterwards, as those of
+   any branch that appears. For an every-branch or unparametrized reset, or once a one-branch
+   reset's partition entry has reached a surviving node, an owner lost before the first copy leaves
+   the new lifetime empty, which is the same state: the next owner initializes a fresh guest in it;
+   if the partition owner's node is also lost before its replicas hold a one-branch reset's entry,
+   the promoted replica still lists the branch's earlier generation and can continue from its last
+   save of that generation. Only the guest is new: the branch keeps its place in its partition, with
+   its idle time and its share of the branch limit. Once the branches run, the owner ends the guest
+   state of the generation a reset of one branch replaced.
 5. **Ready.** The leader commits the same reset as `Ready` and activates it in the same order while
-   the scope is still gated. It releases the gate only after the owner has carried the phase out, so an
-   owner that learns of the commit late still finds its gate closed and keeps [the input that waits
-   there](#input-during-a-reset).
+   the scope is still gated. It releases the gate only after the owner has carried the phase out, so
+   an owner that learns of the commit late still finds its gate closed and keeps [the input that
+   waits there](#input-during-a-reset).
 
 The coordinator waits for an owner that is behind until the gate opens at `ENTITY_GATE_DEADLINE`. The
 reset ends all the same: the leader commits `Ready` without that owner, and the owner carries both
@@ -858,8 +901,8 @@ callback then succeeds or fails:
 The branch then fences itself: it refuses, and negatively acknowledges, every input until the reset
 stops its task, so it can never instantiate the guest again from the lifetime being replaced. The
 owner holds at most one request per branch in memory and hands it to the leader, and drops it
-instead when the committed schedule shows the branch has already left the generation it was made
-from. The request reference is derived from the domain, processor, branch, and generation, so every
+instead when the committed schedule, or for a branch its partition's record, shows the branch has
+already left the generation it was made from. The request reference is derived from the domain, processor, branch, and generation, so every
 request the guests of one lifetime make is the same reset, and the first request from the next
 lifetime is a new one.
 
@@ -881,16 +924,25 @@ RESET` replaces the refused lifetime once. No other failure reaches the policy, 
 initialization, fuel, memory, trap, storage, replication, and authority failures never discard state
 through it.
 
-The owner raises a refused lifetime once per placement and holds the raise until the leader answers;
-at most 32 distinct refused lifetimes wait on one node, and a refusal beyond that is raised when the
-branch is refused again. A node that is not the leader forwards the raise. The leader then:
+The owner raises a refused lifetime once per placement and holds the raise until it is answered; at
+most 32 distinct refused lifetimes wait on one node, and a refusal beyond that is raised when the
+branch is refused again. A branch's attempt is its partition's record, kept in the entry of the
+branch's lifetime, so the owner of the branch's unit:
 
 1. refuses the recovery when the processor's policy is not `RESET` or the domain is not running, and
-   does nothing when the branch has already left the refused generation;
-2. records in the committed schedule that this refused lifetime is spending its one attempt, before
-   anything is reset, or finds the attempt already recorded;
-3. runs the coordinated reset under the reference derived from the scope and the refused generation;
-4. records what the attempt achieved.
+   does nothing when every branch has already left the refused generation;
+2. asks the owner of the branch's partition to record that this refused lifetime is spending its
+   one attempt, before anything is reset. The partition's owner finds the attempt already recorded,
+   or answers that there is nothing left to discard when the branch began a later generation of its
+   own or its lifetime ended, and saves and publishes the record before it answers;
+3. has the leader run the coordinated reset under the reference derived from the branch's
+   fingerprint and the refused generation;
+4. asks the partition's owner to record what the attempt achieved.
+
+The unparametrized execution's attempt is the schedule's: a node that is not the leader forwards the
+raise, and the leader records the attempt in the committed schedule, runs the reset and records what
+it achieved. The attempt of a branch ends with the branch's lifetime, as a returning key starts with
+its budget unspent.
 
 A refusal or failure is reported as a runtime error naming the processor and domain.
 
@@ -912,7 +964,8 @@ Snapshot](./wasm-processor-guests.md#recovering-a-rejected-snapshot).
 
 A generation belongs to the module binding it was published for: the resource, its pinned version,
 and the module file. A model change that binds another one starts a new generation for every branch
-in the publication that commits it, clears the processor's latest reset and its recovery attempts,
+in the publication that commits it, which supersedes every branch's own, clears the processor's
+latest reset and its recovery attempt, starts every branch's budget again,
 and the replacement instances initialize from the new module without guest state. No state is
 migrated between module versions. A change of the execution limits, the error arms, or the
 rejected-state policy, and a rebinding that leaves the version unchanged, keep every generation.
@@ -939,7 +992,7 @@ Runtime teardown waits for each processor task, and each processor task for each
 tasks, until it has finished the work in its hands, with no limit of its own. A branch task never
 outlives its processor task: one still in its callback when an enforced stop or a forced exit ends
 its processor is ended with it, its unreleased acknowledgements are negatively acknowledged, and a
-restart finds the last periodic write. See [Saving What The Node
+restart finds the newest save that was written before that. See [Saving What The Node
 Holds](./shutdown.md#saving-what-the-node-holds).
 
 A restarted node reopens each branch at the newest checkpoint on its own storage under the identity
@@ -995,8 +1048,8 @@ returns:
   [`nervix_state_tables`](./wasm-processor-guests.md#state-tables). A guest that declares no table
   offers only `header`, and naming any other table is refused with the available tables.
 
-An evicted branch runs in no unit, so nothing but a recovery recorded for it appears in `header`.
-Its newest save stays on the owner's disk for the key's return.
+An evicted branch runs in no unit, so nothing is listed for it. Its guest state ends with the
+branch.
 
 For a guest-declared table, each unit's owner restores each selected branch's newest save in memory
 onto a scratch instance from the pinned module, initializes it with the branch's `BranchInit`,
@@ -1025,15 +1078,16 @@ totals without reading rows.
 | `DESCRIBE TRANSACTION` | The planned and actual effect of a transaction's `RESET WASM PROCESSOR` step |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `wasm_processor` component it reset with the cause |
 | Runtime errors | Every failure in the [diagnostic shape](./wasm-processor-guests.md#failure-diagnostics), a reset that could not replace a guest-requested lifetime, and a rejected-state recovery that failed or was refused; delivered to the sessions attached to any node |
-| Server log | At `info`: `WASM guest-state reset generation published` and `WASM guest-state reset became usable` on the leader, `wasm guest requested a new branch state lifetime` and `raised a refused WASM guest-state lifetime for recovery` on the owner, and `WASM rejected-state recovery admitted` and `WASM rejected-state recovery settled` on the leader |
+| Server log | At `info`: `WASM guest-state reset generation published` and `WASM guest-state reset became usable` on the leader, `wasm guest requested a new branch state lifetime` and `raised a refused WASM guest-state lifetime for recovery` on the owner, and `WASM rejected-state recovery admitted` and `WASM rejected-state recovery settled` on the leader for the unparametrized execution and on the branch's owner for a branch |
 
 Both reads are read-only. The owner of each unit answers a state read from the committed schedule at
 the read's control revision and what it publishes of each branch: its newest save, the revision on
 its disk, and what each replica reported. It takes no branch's execution lane, makes no save, and
 has none offered or written, and it applies the selection, the entry limit and the description
-bounds before anything crosses the interconnect. Only saves of the generation the
-committed schedule names for their branch count, so a lagging owner or an in-flight rebind is fenced
-out of the read.
+bounds before anything crosses the interconnect. Only saves of a generation the committed schedule
+still admits for their unit count, the newest of each branch, so a lagging owner or an in-flight
+rebind is fenced out of the read. Each branch's recovery attempt comes from the owner's view of the
+branch's partition.
 
 A continuation holds for the processor, the selection and the pinned module it was issued under, and
 names the last entry returned. The next read goes on with the entries after it, in the order of the
@@ -1131,14 +1185,6 @@ Nervix does not provide, and these limits apply:
   scheduling pass instead.
 - **A whole-cluster restart keeps ownership** only for owners that answer the new leader's health
   probes before those have failed for the whole node-unavailability timeout, ten seconds by default.
-- **Evicted branches keep their state on their owner only.** A branch key that returns to the node
-  that ran it restores the newest save it made. A node that took the processor over since, through a
-  planned move, a change of the partition count or a forced recovery, starts that key with a fresh
-  guest.
-- **An eviction to the branch limit waits for a write.** The processor's unit takes its next input
-  once the branch it evicts has stopped and its last save is written, as for every other kind of
-  processor; see [Control Commands Beside Data
-  Work](./data-plane-concurrency.md#control-commands-beside-data-work).
 - **A schema that returns to an earlier fingerprint** can make a checkpoint kept by a node that
   missed the intermediate schedule current again; see [Why State Does Not
   Resurrect](#why-state-does-not-resurrect).
@@ -1161,15 +1207,15 @@ every write back and a replica that declines every offer are harness-only faults
 | No message waits for a copy | `wasm_checkpoint_durability.feature`: a replica and a disk that take no copies hold up no answer and catch up afterwards, and losing the only replica refuses no message of a source that cannot send again; `branch_replica_catch_up.feature`: a replica that declines a guest's saves; the [simulation](./interconnect-simulation.md#whole-node-scenarios) `whole_nodes_count_on_through_a_partition_of_a_guests_replica`: the only replica is partitioned while two branches count; the external chaos scenario [`wasm-replica-loss`](./cluster-chaos.md): the only replica's container is killed under load, with a strict verdict |
 | A failure undoes nothing answered | `wasm_state_qualification.feature`: a guest that traps continues from the state after its last successful callback; `wasm_processor.feature`: failed callbacks, failed saves, guest errors and refused output |
 | Planned operations lose nothing | `wasm_state_qualification.feature`: an orderly restart, `STOP` and `START`, a stopped cut taken while last writes are slow, and a planned move; `backup_guest_saves.feature`: a save the disk has not taken is in the archive; `full_queue_waits.feature`: a `STOP` waits for the memory its last write needs |
-| What a lost owner leaves | `wasm_state_qualification.feature`: a promoted replica continues each branch from the last copy it holds; `wasm_state_reset.feature`: it continues a reset branch from the saves of its new lifetime, and a replica that installs a reset later than its owner still copies the new lifetime; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): the owner's container is killed after a reset under load, and no count goes back; `process_crash_recovery.feature`: a killed process continues each branch from its last periodic write |
-| An evicted branch's save outlives it on its owner | `wasm_state_qualification.feature`: two branches are evicted at the branch limit, and each key that returns continues from the last save of its branch |
-| Saves, copies and answers in any order | The Shuttle checks of `ReplicatedWasmProcessorState`, `WasmCallbackHolds` and `PublishedGenerations`: writes reach the disk whole and in order, a replica fetches the save it was described, a branch holds at most two saves, a reset never shows an ended lifetime's save, and a held input is answered once |
+| What a lost owner leaves | `wasm_state_qualification.feature`: a promoted replica continues each branch from the last copy it holds; `wasm_state_reset.feature`: it continues a reset branch from the saves of its new lifetime, and a replica that installs a reset later than its owner still copies the new lifetime; `forced_recovery_schedule.feature`: an unrelated change committed while the owner is lost and before failover publishes leaves the processor's guest-state generation untouched so the promoted replica continues each branch without resetting; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md#wasm-reset-owner-loss): the owner's container is killed after a reset under load, and no count goes back; the external chaos scenario [`wasm-change-before-failover`](./cluster-chaos.md#wasm-change-before-failover): the owner's container is killed while unrelated schema changes commit before failover, and no count goes back; `process_crash_recovery.feature`: a killed process continues each branch from its last periodic write |
+| Eviction deletes guest state | `wasm_state_qualification.feature`: two branches are evicted at the branch limit, and each key that returns starts empty; the Shuttle check `shuttle_an_evicted_branch_ends_its_save_and_returns_empty` |
+| Saves, copies and answers in any order | The Shuttle checks of `ReplicatedWasmProcessorState`, `WasmCallbackHolds` and `PublishedGenerations`: writes reach the disk whole and in order, a replica fetches the save it was described, a branch holds at most two saves, a reset never shows an ended lifetime's save, a `SYNC` leaves the save of every callback whose output had left on the disk, and a held input is answered once |
 | No resurrection, no double reset | `wasm_state_reset.feature`: failover, retry, a lost reply across a leader change, an expired identity, rebinding, a reset that becomes ready while no copy can be made, an owner lost right after `READY`, and a reset branch that keeps running when another branch leaves its partition; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): no count of the ended lifetime comes back |
 | A reset covers moving branches and keeps accepted input | `wasm_state_reset.feature`: a branch whose move ends while the reset is prepared, a branch that is still moving when the reset ends, a record its relay accepted before the reset, and such a record on a node that learns of the reset late, each beside a sibling branch, and a reset whose gate opens before the owner's node knows of it; the external chaos scenario [`reset-moving-keys`](./cluster-chaos.md#reset-moving-keys): resets of every branch while a partition count goes up and down under load, with a strict verdict; the Shuttle checks of `ProcessorPartitionMoves` and of a claim step: a branch's build gives way to a reset, a release refused during a reset is answered after it, and a step waits for its own node to apply a reset; the Bolero target `wasm-reset-backlog`: whatever sequence of resets, claims and input reaches a unit, each row ends once and in order |
 | Recovery budget | `wasm_state_recovery.feature`: preserve, recover once, and a failed fresh initialization that spends the attempt across a restart |
 | Restart | `wasm_processor.feature`: guest state restored after a cluster restart and not resurrected by a returning former owner; `wasm_state_qualification.feature`: a reset committed but not usable across a cluster restart |
 | Large backup and restore | `backup_guest_saves.feature`: two 40 MiB branch saves on one and three nodes, bounded bulk capture, interrupted capture cleanup, exact restored bytes and the next guest callback |
-| Large saves reach their replicas | `large_wasm_state_replication.feature`: 40 MiB saves of interleaved branches reach the replica on three nodes with one replica; the interconnect check that a bulk response puts one whole bulk receive window in flight before its reader reads, backed by exactly one `bulk_window` reservation |
+| Large saves reach their replicas | `large_wasm_state_replication.feature`: 40 MiB saves of interleaved branches reach the replica on three nodes with one replica; the interconnect check that a bulk response puts one whole bulk receive window in flight before its reader reads, backed by exactly one Transfer reservation |
 
 The [WASM state qualification ledger](https://github.com/nervix-io/nervix/blob/main/tests/wasm-state-qualification-ledger.md)
 names the executable evidence for every guarantee and what each failure leaves of a branch's state.

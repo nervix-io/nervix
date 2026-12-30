@@ -2,8 +2,10 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Where a read stands among the branches of the tables it was given.
-//! - **Depends on.** The published views of branch tables and the places between two keys.
+//! - **Owns.** Where a read stands among the branches of the tables it was given, and whether it
+//!   also passes the ones that left a table's partition.
+//! - **Depends on.** The published views of branch tables, what they note of the branches that left
+//!   while the partition count changes, and the places between two keys.
 //! - **Must not know.** What state a branch has, which of its rows a condition selects or who
 //!   reads them.
 
@@ -41,6 +43,16 @@ pub(in crate::runtime) struct WalkedBranch {
 pub(in crate::runtime) struct BranchWalk {
     tables: Vec<WalkedTable>,
     keys: KeyRange,
+    passed: PassedBranches,
+}
+
+/// Which of the branches that its tables tell of a walk passes.
+#[derive(Clone, Copy)]
+enum PassedBranches {
+    /// The ones a table names.
+    Named,
+    /// Also the ones that left a table's partition and may go on in another one.
+    NamedOrLeft,
 }
 
 #[derive(Clone)]
@@ -51,16 +63,40 @@ struct WalkedTable {
 }
 
 impl BranchWalk {
+    /// The branches that `views` name.
     pub(in crate::runtime) fn over(
+        views: impl IntoIterator<Item = StdArc<BranchTableView>>,
+        keys: KeyRange,
+    ) -> Self {
+        Self::passing(PassedBranches::Named, views, keys)
+    }
+
+    /// The branches that `views` tell of while the partition count changes: the ones they name, and
+    /// the ones that left one of these partitions and may go on in another one. A node can hear
+    /// that a branch left before it hears where the branch went. No table on the node names the
+    /// branch then, although the node can still have its state.
+    pub(in crate::runtime) fn across_change(
+        views: impl IntoIterator<Item = StdArc<BranchTableView>>,
+        keys: KeyRange,
+    ) -> Self {
+        Self::passing(PassedBranches::NamedOrLeft, views, keys)
+    }
+
+    fn passing(
+        passed: PassedBranches,
         views: impl IntoIterator<Item = StdArc<BranchTableView>>,
         keys: KeyRange,
     ) -> Self {
         let mut tables = Vec::new();
         for view in views {
-            let next = view.following(keys.start(), &keys);
+            let next = view.branch_following(keys.start(), &keys, passed);
             tables.push(WalkedTable { view, next });
         }
-        Self { tables, keys }
+        Self {
+            tables,
+            keys,
+            passed,
+        }
     }
 }
 
@@ -80,7 +116,11 @@ impl Iterator for BranchWalk {
                 .as_ref()
                 .is_some_and(|next| next.sort_key == first.sort_key);
             if stands_there {
-                table.next = table.view.following(&AfterKey(&first.sort_key), &self.keys);
+                table.next = table.view.branch_following(
+                    &AfterKey(&first.sort_key),
+                    &self.keys,
+                    self.passed,
+                );
             }
         }
         Some(first)
@@ -88,13 +128,25 @@ impl Iterator for BranchWalk {
 }
 
 impl BranchTableView {
-    /// This table's first branch after `place`, when it still lies in `keys`.
-    fn following(
+    /// The first branch after `place` of those this table tells of and a walk passes, when it still
+    /// lies in `keys`.
+    fn branch_following(
         &self,
         place: &impl Comparable<BranchSortKey>,
         keys: &KeyRange,
+        passed: PassedBranches,
     ) -> Option<WalkedBranch> {
-        let (sort_key, key) = self.branches.following(place)?;
+        let named = self.branches.following(place);
+        let left = match (passed, &self.departures) {
+            (PassedBranches::NamedOrLeft, Some(departures)) => departures.following(place),
+            (PassedBranches::NamedOrLeft, None) | (PassedBranches::Named, _) => None,
+        };
+        // A table can name a later branch of a key whose earlier one left. The key is passed once.
+        let (sort_key, key) = match (named, left) {
+            (Some(named), Some(left)) if left.0 < named.0 => left,
+            (Some(named), _) => named,
+            (None, left) => left?,
+        };
         if !keys.reaches(sort_key) {
             return None;
         }
@@ -113,12 +165,22 @@ impl BranchTableView {
 mod tests {
     use std::ops::Bound;
 
-    use nervix_interconnect::BranchTableEntryWire;
-    use nervix_models::{ClusterNodeName, FieldName, ParseAsType, SchemaField};
+    use nervix_interconnect::{BranchDecisionKind, BranchTableEntryWire, BranchTableStanding};
+    use nervix_models::{
+        ClusterNodeName, FieldName, ParseAsType, PartitionEpochNumber, SchemaField, Unit,
+    };
 
-    use super::*;
+    use super::{
+        super::{tenant_order, tests::tenant, transition_tests::inherited},
+        *,
+    };
     use crate::{
-        runtime::branch_key_order::{BranchKeyOrder, KeyEdge},
+        runtime::{
+            RelayPartitioning, Runtime,
+            branch_key_order::{BranchKeyOrder, KeyEdge},
+            partition_claims::UnitPartitionTransition,
+            test_fixtures::{domain, named},
+        },
         runtime_schema::RuntimeValue,
     };
 
@@ -151,12 +213,16 @@ mod tests {
             .map(|fields| BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(key(fields))),
                 incarnation: 1,
-                draining: false,
+                standing: BranchTableStanding::Living,
+                wasm: nervix_models::BranchWasmStates::none(),
             })
             .collect();
         let owner = ClusterNodeName::parse("node-1").expect("a valid test node");
-        let view = BranchTableView::replace_from_wire(order(), owner, 1, entries);
-        StdArc::new(view.expect("the test table holds keys of its schema"))
+        StdArc::new(BranchTableView::of_ordered_test_table(
+            order(),
+            owner,
+            entries,
+        ))
     }
 
     fn whole() -> KeyRange {
@@ -169,11 +235,8 @@ mod tests {
     fn a_walk_passes_the_keys_of_all_its_tables_once_in_their_order() {
         let first = table([("beta", 1), ("acme", 2), ("acme", 10)]);
         let second = table([("acme", 9), ("acme", 10), ("carol", 1)]);
-        let walked = BranchWalk::over([first, second, table([])], whole())
-            .map(|branch| branch.key)
-            .collect::<Vec<_>>();
         assert_eq!(
-            walked,
+            passed(BranchWalk::over([first, second, table([])], whole())),
             [
                 ("acme", 2),
                 ("acme", 9),
@@ -200,9 +263,8 @@ mod tests {
         let range = order()
             .range(&[acme], Bound::Included(&low), Bound::Included(&high))
             .expect("the values are of the key's fields");
-        let walk = BranchWalk::over([view.clone()], range.clone());
         assert_eq!(
-            walk.map(|branch| branch.key).collect::<Vec<_>>(),
+            passed(BranchWalk::over([view.clone()], range.clone())),
             [("acme", 2), ("acme", 3)].map(key)
         );
         // A place inside the range, whether or not the table still holds a key there.
@@ -224,20 +286,92 @@ mod tests {
         ] {
             let walk = BranchWalk::over([table.clone()], range.clone().starting_at(edge));
             let left = left.into_iter().map(key).collect::<Vec<_>>();
-            assert_eq!(walk.map(|branch| branch.key).collect::<Vec<_>>(), left);
+            assert_eq!(passed(walk), left);
         }
+    }
+
+    /// The keys that `walk` passes.
+    fn passed(walk: BranchWalk) -> Vec<BranchKey> {
+        walk.map(|branch| branch.key).collect()
+    }
+
+    /// While the partition count changes, a node can hear that a branch left its partition before
+    /// it hears where the branch went. A walk that covers the change passes such a branch in its
+    /// place, and once, whatever else tells of its key: another partition's table, or a later branch
+    /// that the same partition began for it. A walk of the branches the tables name leaves it out.
+    #[nervix_primitives::test]
+    async fn a_walk_across_a_change_also_passes_the_branches_that_left() {
+        let runtime = Runtime::default();
+        let transition = UnitPartitionTransition {
+            parametrizer: named("by_tenant"),
+            epoch: PartitionEpochNumber::FIRST,
+            current: RelayPartitioning::of_partitions(inherited(4)),
+            previous: RelayPartitioning::of_partitions(inherited(2)),
+            holding: Default::default(),
+            unit: Unit::partition(0),
+        };
+        let install = |unit, names: &[&str]| {
+            let partition = runtime.install_test_branch_partition(
+                &domain("default"),
+                &named("by_tenant"),
+                unit,
+                named("node-2"),
+                names.iter().map(|name| (tenant(name), 1)),
+            );
+            partition.enter_transition(&runtime, &transition);
+            partition
+        };
+        let former = install(Unit::partition(0), &["acme", "beta", "carol", "delta"]);
+        let next = install(Unit::partition(2), &["beta", "ceta"]);
+        for (version, name) in [(2, "beta"), (3, "carol"), (4, "delta")] {
+            former.give_away(version, &tenant(name), 1);
+        }
+        former.publish(5, [(tenant("carol"), 2, BranchDecisionKind::Create)]);
+        let views = [&former, &next].map(|partition| partition.service.view.load_full());
+        let every_key = || {
+            tenant_order()
+                .range(&[], Bound::Unbounded, Bound::Unbounded)
+                .expect("a range without values names every key")
+        };
+        let keys = |names: &[&str]| names.iter().copied().map(tenant).collect::<Vec<_>>();
+
+        assert_eq!(
+            passed(BranchWalk::over(views.clone(), every_key())),
+            keys(&["acme", "beta", "carol", "ceta"])
+        );
+        assert_eq!(
+            passed(BranchWalk::across_change(views.clone(), every_key())),
+            keys(&["acme", "beta", "carol", "ceta", "delta"])
+        );
+        let position = tenant_order()
+            .position(&tenant("beta"))
+            .expect("a tenant is the whole key");
+        let behind = every_key().starting_at(KeyEdge::after(&position));
+        assert_eq!(
+            passed(BranchWalk::across_change(views.clone(), behind)),
+            keys(&["carol", "ceta", "delta"])
+        );
+
+        former.leave_transition();
+        next.leave_transition();
+        let views = [&former, &next].map(|partition| partition.service.view.load_full());
+        assert_eq!(
+            passed(BranchWalk::across_change(views, every_key())),
+            keys(&["acme", "beta", "carol", "ceta"]),
+            "after the change a branch that left its partition has ended"
+        );
     }
 
     #[test]
     fn a_walk_reads_its_tables_as_they_were_when_it_began() {
         let view = table([("acme", 1), ("acme", 2)]);
         let mut walk = BranchWalk::over([view.clone()], whole());
-        let passed = walk.next().expect("the table holds two branches");
-        assert_eq!(passed.key, key(("acme", 1)));
+        let first = walk.next().expect("the table holds two branches");
+        assert_eq!(first.key, key(("acme", 1)));
         // A copy of a walk goes on by itself from where the walk stood.
         let copy = walk.clone();
         assert_eq!(walk.next().map(|branch| branch.key), Some(key(("acme", 2))));
         assert!(walk.next().is_none());
-        assert_eq!(copy.map(|branch| branch.key).collect::<Vec<_>>().len(), 1);
+        assert_eq!(passed(copy).len(), 1);
     }
 }

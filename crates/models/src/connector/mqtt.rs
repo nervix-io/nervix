@@ -25,8 +25,8 @@ use strum::AsRefStr;
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -262,6 +262,8 @@ const INGESTOR_SILENT_CONNECTION: WaitBound = WaitBound::ClientKey {
 const MQTT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("receive_frame"),
+            counting: BufferCounting::Unknown,
             holds: "each raw MQTT frame, bounded by the Maximum Packet Size advertised at CONNECT",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Bytes(MQTT_MAXIMUM_PACKET_BYTES),
@@ -269,6 +271,8 @@ const MQTT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("decoded_packet"),
+            counting: BufferCounting::Unknown,
             holds: "one decoded incoming packet, whose publish is taken only for an active read",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
@@ -279,6 +283,8 @@ const MQTT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("read_reply"),
+            counting: BufferCounting::Unknown,
             holds: "the ingestor read's single reply, with admitted topic, payload and headers",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("max_packet_size, 10240 bytes when omitted"),
@@ -286,6 +292,8 @@ const MQTT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("unanswered_outcomes"),
+            counting: BufferCounting::NoData,
             holds: "QoS 1 and QoS 2 outcomes the broker can have in flight; the driver tracks \
                     these by MQTT packet identifier without retaining their payloads",
             bound: BufferBound::Bounded {
@@ -297,6 +305,8 @@ const MQTT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("discarded_packet"),
+            counting: BufferCounting::NoData,
             holds: "a deferred or in-progress size rejection retained across reads",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
@@ -307,6 +317,8 @@ const MQTT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("acknowledgement_requests"),
+            counting: BufferCounting::NoData,
             holds: "SUBSCRIBE, PUBACK and PUBREC requests for the connection",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("the Receive Maximum, or 1 under NO ACK"),
@@ -371,6 +383,8 @@ pub const MQTT_EMITTER_INCOMING_PACKET_BYTES: u64 = 10_240;
 const MQTT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("publish_queue"),
+            counting: BufferCounting::Unknown,
             holds: "publishes queued for the driver",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(
@@ -380,6 +394,8 @@ const MQTT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("unanswered_publishes"),
+            counting: BufferCounting::Unknown,
             holds: "QOS 1 and 2 publishes the driver keeps, whole, until the broker answers them, \
                     also after ACK TIMEOUT ended the emitter's wait",
             bound: BufferBound::Bounded {
@@ -390,6 +406,8 @@ const MQTT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("receive_packet"),
+            counting: BufferCounting::Unknown,
             holds: "each packet the broker sends the emitter, decoded whole: an acknowledgement, \
                     ping or disconnect, within the Maximum Packet Size its CONNECT advertises",
             bound: BufferBound::Bounded {
@@ -493,10 +511,9 @@ impl IngestorDeclaration for MqttTopicIngestor {
         ],
         // The broker keeps what an acknowledging session has not acknowledged and sends no more
         // than its window; without acknowledgements it sends every message the moment it arrives.
-        rate_limit: crate::RateLimitDeclaration::HeldIn(&[
-            crate::IngestDeliveryKind::AckSequential,
-            crate::IngestDeliveryKind::AckParallel,
-        ]),
+        rate_limit: crate::RateLimitDeclaration::SkipOnly {
+            pause_refusal: crate::RateLimitPauseRefusal::ReadCannotReturn,
+        },
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",
             name: LocatorName::External(MqttTopicFilter::DECLARATION),

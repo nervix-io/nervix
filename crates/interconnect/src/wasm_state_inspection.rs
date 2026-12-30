@@ -165,15 +165,12 @@ mod tests {
                 .assured("generated name is a valid command reference"),
             scope,
             reason,
+            generation(arbitrary),
         );
         if phase == WasmStateResetPhase::Ready {
             reset.mark_ready();
         }
-        Some(WasmStateResetInspection {
-            reset,
-            generation: generation(arbitrary),
-            readiness,
-        })
+        Some(WasmStateResetInspection { reset, readiness })
     }
 
     fn unit_state(arbitrary: &mut Arbitrary<'_>) -> WasmUnitStateInspection {
@@ -384,7 +381,7 @@ mod tests {
                             .await;
                     }
                     assert_eq!(
-                        executor.snapshot().bulk_memory.reserved_bytes,
+                        executor.snapshot().commands_memory.reserved_bytes,
                         0,
                         "neither a refused nor an accepted message stays charged"
                     );

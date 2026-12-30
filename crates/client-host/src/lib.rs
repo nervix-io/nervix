@@ -52,21 +52,29 @@ mod consumer;
 mod decimal;
 mod delivery;
 mod domain_clock;
+mod domain_memory;
 mod endpoint;
 mod entity_labels;
 mod event;
 mod failure;
 mod fields;
 mod inspection;
+mod memory_warnings;
 mod node_inspection;
 mod notice;
-pub use cluster_status::ClusterStatus;
+mod user_inspection;
+pub use cluster_status::{ClusterStatus, UnderReplicatedUnit};
 pub use command_reports::{
-    DiscardedWork, DiscardedWorkKind, DropReport, DroppedEntity, StopCut, StopCutKind,
-    StopCutReason, StopEnding, StopNode, StopReport,
+    DiscardedWork, DiscardedWorkKind, DropReport, DroppedEntity, OwnershipStateComponent,
+    PartitionSync, PartitionSyncOutcome, StopCut, StopCutKind, StopCutReason, StopEnding, StopNode,
+    StopReport, SyncEnding, SyncFailure, SyncLevel, SyncReport, SyncWait, SyncWaitKind,
+    UnsavedStates,
 };
 pub use entity_labels::{EntityLabelViewKind, EntityLabelsInspection};
 pub use node_inspection::NodeInspection;
+pub use user_inspection::{
+    UserAccessStatus, UserInspection, UserInspectionKind, UserInspectionRefusal,
+};
 mod outcome;
 mod producer;
 mod schema;
@@ -85,6 +93,12 @@ pub use consumer::Consumer;
 pub use decimal::HostDecimal;
 pub use delivery::{Delivery, Settlement};
 pub use domain_clock::DomainClock;
+pub use domain_memory::{
+    ConnectorBuffer, DomainMemory, GraphNodeHoldings, GraphNodeMemory, GraphNodeOnServer,
+    GraphNodePlan, HeldInMemory, LimitedResource, LimitedUse, LiveBranches, MeasuredMemory,
+    MemoryTotal, PhysicalMemory, PhysicalMemoryClass, ServerMemory, ServerReading,
+    UncountedPartitions, UncountedReason,
+};
 pub use endpoint::{
     EndpointState, OpenRefusal, Reopen, ReopenReason, Window, WindowKind, credit, nanos,
 };
@@ -93,6 +107,10 @@ pub use event::{
 };
 pub use failure::{Failure, FailureKind};
 pub use fields::Fields;
+pub use memory_warnings::{
+    AwaitingMemory, CrowdedParametrizer, MemoryRoom, MemoryRoomBound, MemoryWarnings,
+    NodeShortfall, PlanBasis, PlannedMemory, ServerShortfall,
+};
 pub use notice::{Notice, NoticeKind, NoticeLevel};
 pub use outcome::{Disposition, Outcome, RestoreSummary, UploadFailure};
 pub use producer::{Admission, Producer};

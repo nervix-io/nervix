@@ -16,7 +16,7 @@
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{DataKind, Executor};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{ClusterNodeName, RemoteAckTiming};
 use nervix_primitives::{sync::Arc, thread, time::Instant};
@@ -71,7 +71,7 @@ fn shuttle_a_new_registrar_keeps_its_terminal_ack_while_its_live_view_publicatio
                 let live = reading.load().as_deref().copied();
                 assert!(
                     matches!(
-                        watch.next_report(Some(progress), live, true, Instant::now()),
+                        watch.next_report(Some(progress), live, true, false, Instant::now()),
                         RemoteAckWatchReport::Send(RemoteAckOutcome::Ack)
                     ),
                     "a delayed preceding incarnation never retires the admitted registrar's \
@@ -83,6 +83,81 @@ fn shuttle_a_new_registrar_keeps_its_terminal_ack_while_its_live_view_publicatio
         },
         Some(1000),
     );
+}
+
+/// Installing `DomainStatus::Stopped` before tearing down a held `AckSet` happens-before the
+/// remote acknowledgement watcher receives that teardown outcome, so every interleaving sees
+/// `generation_stopped()` and emits `RemoteAckOutcome::Stopped` rather than a spurious `NoAck`.
+#[test]
+fn shuttle_a_stopped_domain_teardown_reports_stopped_never_no_ack() {
+    use nervix_models::{
+        ClusterNodeIdentity, ClusterNodeIncarnation, DomainClockAuthority, DomainName,
+        DomainStatus, RemoteAckOutcome, RemoteAckRegistration,
+    };
+
+    use super::{RemoteAckWatch, RemoteAckWatchReport};
+    use crate::runtime::{
+        DomainClockLifecycle,
+        test_fixtures::{named, unpaced_domain_state},
+    };
+
+    for drop_share in [false, true] {
+        nervix_model_harness::shuttle::check_dfs(
+            move || {
+                let domain = named::<DomainName>("default");
+                let authority = DomainClockAuthority::initial();
+                let lifecycle = DomainClockLifecycle::new(domain.clone());
+                let mut state = unpaced_domain_state(domain.as_str());
+                state.status = DomainStatus::Running;
+                lifecycle.synchronize(&state, &authority);
+                let clock = lifecycle.bind().assured("running domain binds its clock");
+
+                let (acks, completion) = AckSet::root();
+                let registration = RemoteAckRegistration {
+                    ack_id: 1,
+                    registrar: ClusterNodeIdentity::new(receiver(), ClusterNodeIncarnation::new(1)),
+                };
+
+                let teardown = thread::spawn(move || {
+                    state.status = DomainStatus::Stopped;
+                    lifecycle.synchronize(&state, &authority);
+                    if drop_share {
+                        drop(acks);
+                    } else {
+                        acks.no_ack("emitter dropped buffered batch");
+                    }
+                });
+
+                let watcher = thread::spawn(move || {
+                    let mut watch = RemoteAckWatch::new(
+                        completion,
+                        registration,
+                        nervix_models::RemoteAckTiming::default(),
+                    );
+                    let progress = shuttle::future::block_on(watch.completion.wait_for_progress());
+                    let domain_stopped = clock.generation_stopped();
+                    let report = watch.next_report(
+                        Some(progress),
+                        Some(ClusterNodeIncarnation::new(1)),
+                        true,
+                        domain_stopped,
+                        Instant::now(),
+                    );
+                    assert!(
+                        matches!(
+                            report,
+                            RemoteAckWatchReport::Send(RemoteAckOutcome::Stopped)
+                        ),
+                        "teardown after installing DomainStatus::Stopped must report Stopped"
+                    );
+                });
+
+                teardown.join().assured(JOINED);
+                watcher.join().assured(JOINED);
+            },
+            Some(1000),
+        );
+    }
 }
 
 fn receiver() -> ClusterNodeName {
@@ -160,6 +235,9 @@ fn shuttle_a_terminal_outcome_racing_the_final_sweep_resolves_the_share_once() {
             ),
             Some(AckOutcome::NoAck(_)) => {
                 assert!(failed_by_sweep, "the root may fail only through the sweep")
+            }
+            Some(AckOutcome::Stopped) => {
+                panic!("neither the sweep nor an Ack resolution produces Stopped")
             }
             None => panic!("a share taken out of the registry must resolve its root"),
         }
@@ -470,8 +548,8 @@ impl TwoRecords {
             .assured("one delivery numbers two rows")
             .assured("both rows wait for their acknowledgement");
         let memory = executor
-            .try_reserve(MemoryClass::Relay, bytes)
-            .assured("an idle relay class holds two records");
+            .try_reserve(DataKind::Transfer, bytes)
+            .assured("an idle transfer budget holds two records");
         let ids: Vec<_> = registry
             .store_charged_acks(receiver(), acks, memory, None, RemoteAckTiming::default())
             .assured("the fixture has a free delivery position")
@@ -540,8 +618,8 @@ fn shuttle_a_delivery_learns_that_its_records_returned_however_the_last_one_ends
             answer.join().assured(JOINED);
             end.join().assured(JOINED);
             delivery.join().assured(JOINED);
-            let memory = records.executor.memory(MemoryClass::Relay);
-            assert_eq!(memory.reserved_bytes, 0, "the records gave back their room");
+            let memory = records.executor.data_memory();
+            assert_eq!(memory.total_bytes, 0, "the records gave back their room");
         });
     }
 }

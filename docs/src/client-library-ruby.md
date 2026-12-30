@@ -136,19 +136,37 @@ describe the acceptance policy used by the read. `domain` is `nil` for a cluster
 `outcome.node_inspection` holds a `NodeInspection` for either presentation of `SHOW NODES`.
 It returns `nil` when the outcome has no node inspection. The report outlives the outcome
 and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node,
-each live node's held memory and committed records.
+committed records with the memories of each server, and how much memory each live node's graphs hold
+and how much room is left, as the node read it when it was asked. [Node
+Inspection](client-session-protocol.md#node-inspection) describes the projection.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:node_inspection}}
 ```
 
+### Inspect Cluster Users
+
+`outcome.user_inspection` holds a `UserInspection` for `SHOW USERS`, `SHOW CURRENT USER`,
+`DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals (`UserInspectionRefusal`). It returns
+`nil` for unrelated commands. The object outlives the outcome and exposes `kind`, lossless `json`,
+ordered directory `users` and `next_after`, distinct `current_user` vs inspected `name`, `status`,
+exact `labels` with captured policy limits, password-redacted `declaration`, and refusal details.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:user_inspection}}
+```
+
 ### Read The Cluster Status
 
 `outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `nil`
-otherwise. It describes the `node` that answered. `loaded_revision` is `nil` while that node has
-loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs` while a
-newer revision does not build on the node, with its `revision`, the `domain` and the `reason`.
-`json` is one lossless document of the same facts. The status outlives the outcome.
+otherwise. It describes the `node` that answered and any scheduled stateful units that currently
+have fewer assigned replicas than the cluster asks for. `loaded_revision` is `nil` while that node
+has loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs`
+while a newer revision does not build on the node, with its `revision`, the `domain` and the
+`reason`. `under_replicated_units` lists each `UnderReplicatedUnit` in domain, entity and unit
+order, with its `domain`, `entity_kind`, `entity`, `unit_kind`, `unit_index`, `replicas` and
+`requested_replicas`. `json` is one lossless document of the same facts. The status outlives the
+outcome.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:cluster_status}}
@@ -206,6 +224,95 @@ gem never sends one again by itself, and an `UPDATE` whose session was lost rais
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:state_change}}
+```
+
+### Read Sync Reports
+
+`outcome.sync_report` holds a `SyncReport` after a `SYNC` that began, whether its outcome completed
+or failed, and is `nil` otherwise. `level` is a `SyncLevel` constant, and `level_replicas` the
+number of replicas of a level that names one. Each `PartitionSync` in `partitions` has its entity's
+kind as Plexus names it, its name, its unit as an `InspectionUnitKind` constant with an index, the
+`owner` that ran it, or `nil` while no server did, how many replicas `confirmed` it and how many the
+level `asked` for, and its `outcome`. An ingestor that runs on every server has one partition for
+each of them. `unsaved` lists, as `UnsavedStates`, the graph nodes that keep a state with no saved
+form, which no `SYNC` covers. The report outlives the outcome.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:sync_report}}
+```
+
+A `SYNC` that was called off, or that a partition can no longer fulfil, is a `FAILED` outcome whose
+report says how far each partition came. `ending` is a `SyncEnding` constant that says what ended
+it, and `cancel_after_nanos` is its own `CANCEL AFTER` when that did. A `CANCELLED` partition has a
+`SyncWait` in `waiting_for`: its `kind` says what the partition still waited for, with the `states`
+its server had yet to save, the number of servers `assigned` to keep a copy, or the `nodes` that had
+not confirmed theirs. The ones its kind does not name are `nil`. A `FAILED` partition has a
+`SyncFailure` constant in `failure`. [Sync Reports](client-session-protocol.md#sync-reports)
+describes every ending and every wait.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:sync_report_cancelled}}
+```
+
+### Read Memory Warnings
+
+`outcome.memory_warnings` holds a `MemoryWarnings` after a change that Nervix made although the memory
+it is planned to need does not fit, or cannot be told yet, and is `nil` otherwise. The disposition is
+`COMPLETED` in both cases, so a program that ignores the warnings loses nothing but the advice
+([When Nervix Warns](memory-planning.md#when-nervix-warns)).
+
+Each `ServerShortfall` names a `server`, its `room`, what the change is `planned` to add to it and what
+it is `short_by`. Its `nodes` are the graph nodes the change adds there: each `NodeShortfall` has the
+`entity_kind` as Plexus names it, the `entity`, the `units` the server gets, what they are `planned` to
+hold together, a `PlanBasis` constant as the `basis` of that figure, and `elsewhere`, another server
+that has the room, or `nil`. A `PlannedMemory` counts `bytes`; with `at_least` true, something it counts
+has no size limit and the figure is a lower bound. A `MemoryRoom` says what `bound` the room, a
+`MemoryRoomBound` constant, with the `control_group` when it was one, and is not `complete` when the
+server could not read a figure its room depends on.
+
+`awaiting` lists the graph nodes whose input has not reported how many partitions it has, with what is
+planned for all of them together. `crowded` lists each `CrowdedParametrizer` whose input has more
+`partitions` than its `max_branches`. The object outlives the outcome.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:memory_warnings}}
+```
+
+### Read A Domain's Memory
+
+`outcome.domain_memory` holds a `DomainMemory` after `DESCRIBE DOMAIN`: what the domain's graph asks for,
+what limits it and what it holds now, on every server at once ([Read What A Graph
+Holds](memory-planning.md#read-what-a-graph-holds)). It is `nil` for every other statement, and when the
+plan could not be calculated, which the message then says.
+
+A measured figure is a `MeasuredMemory`: its `bytes`, and `at_least` when something it stands for was not
+measured. `nil` and `0` are different answers. A buffer whose `held_bytes` is `nil` was not measured,
+and one with `0` was measured and is empty.
+
+`graph_nodes` lists every graph node that has a plan or holds something. Each `GraphNodeMemory` has its
+`entity_kind` as Plexus names it, its `entity`, its `plan` and its `totals`, one `MemoryTotal` for each
+`PhysicalMemoryClass`. A `GraphNodePlan` has the `request_bytes` of one running copy, or `nil` where the
+statement writes no `MEMORY REQUEST`, what is `planned` for all copies with the `basis` of that figure,
+and the `maximum` they can hold. `servers` shows the same graph node on each server: what is `planned`
+there, or `nil` where nothing is, as on a server that keeps a replica, and its `holdings`, which are
+`nil` when the server gave no answer.
+
+One `GraphNodeHoldings` is what the graph node holds in one memory of the server. `own_bytes` are its
+alone. `shared_bytes` are data it keeps by reference, which other graph nodes can keep too. Each
+`LimitedUse` in `limits` has the `limit_bytes` of one running copy beside the `copies` that run, the
+`used_bytes` of all of them and the `fullest_bytes` of the fullest one. Each `ConnectorBuffer` in
+`buffers` has its `held_bytes`, or says in `bounded_by` what bounds it where nobody measures it.
+
+`servers` lists each server with a `reading`, or with the reason it is `unavailable`. A `ServerReading`
+has the `held_bytes` of all domains, the `data_limit_bytes`, the `room` that is left and, in `memories`,
+what this domain holds in each memory of the server. Data that several graph nodes keep counts for each
+of them and once for the server, so a server can hold less than its graph nodes add up to. `totals` adds
+the servers up. `branches` has the live branches of each parametrizer beside its `max_branches`, and the
+partitions nobody `counted`, and `crowded` is the list the memory warnings have. The object outlives the
+outcome.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:domain_memory}}
 ```
 
 ### Inspect Materialized State
@@ -475,9 +582,12 @@ for and takes their outcome. A batch beyond the grant waits for credit, so suppl
 ```
 
 An outcome with result `ROW_OUTCOMES` gives the submitted `row_count` and the `incomplete` rows.
-Each entry carries a zero-based row index, a typed result and a message. Rows absent from the list
-completed. An interrupted row may have effects, so use the row results when deciding what to submit
-again.
+Each entry carries a zero-based row index, a typed result (`ACK_TIMED_OUT`, `REJECTED`,
+`INTERRUPTED`, `THROTTLED`, or `NOT_TAKEN`), a message, and `retry_after_nanos` (an integer for
+`THROTTLED`, `nil` otherwise). Under `RATE LIMIT … PAUSE`, the producer keeps `NOT_TAKEN` rows and
+resends them ahead of later batches once admission opens, exposing `NOT_TAKEN` if the producer ends
+first. Rows absent from the list completed. An interrupted row may have effects, so use the row
+results when deciding what to submit again.
 
 `release` gives up interest in a submission, returning an outcome only if it is already known.
 
@@ -547,6 +657,8 @@ cancelled backup or restore with the same `Execution`; see [Backup And Restore](
 ```
 
 ## Errors
+
+`AuthenticationRevokedError` means the credential that opened the session was superseded or the account was disabled. Open a fresh session with the current password once the account is enabled before using it again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `USER_NOT_FOUND`, `PASSWORD_TOO_SHORT`, `PASSWORD_TOO_LONG`, `USER_ACCESS_SELF_TARGET`, and `LAST_ENABLED_USER` describe definitive user-management refusals, while `UNCHANGED` reports a permitted access-status request that already matched the account's current status. `UserAccessStatus` reports `ENABLED` or `DISABLED`.
 
 All host failures inherit `ClientError`. Branch on their subclass or `kind`, never the display
 message. `execution_reference` identifies a command interrupted before its outcome was learned;

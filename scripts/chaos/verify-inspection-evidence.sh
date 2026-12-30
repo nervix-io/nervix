@@ -215,14 +215,18 @@ jq -n \
 
     # What a page must report of the graph`s state. At the milestone the state is known exactly; after
     # the fault, what the milestone made durable must remain and the held rows must come from the input.
-    # The one state replica follows what the reorderer holds, so the server that took it over still
-    # holds every row of the milestone. A planned move after that cuts them, so they are required
-    # after recovery only while the owners stay as the failover left them. Nothing copies the
-    # correlator`s records.
-    def content_failures($context; $milestone_reads; $stage):
+    # The one state replica follows what the reorderer and the correlator hold, so the server that
+    # took either over still holds every row of the milestone. A planned move after that cuts them, so
+    # they are required after recovery only while the owners stay as the failover left them.
+    def held_batch_failures($family; $section; $context; $stage):
         ($context.batches.held) as $held
-        | ($context.batches.held + $context.batches.recovered) as $carried
-        | if (is_answered | not) then []
+        | ($held + $context.batches.recovered) as $carried
+        | if $stage != "recovered" then held_failures($section; $held; $held)
+          elif placed_owners($failover_placement[0]; $family) == placed_owners($recovered_placement[0]; $family)
+          then held_failures($section; $carried; $carried)
+          else held_failures($section; $context.batches.recovered; $carried) end;
+    def content_failures($context; $milestone_reads; $stage):
+        if (is_answered | not) then []
           elif .family == "relay" then profile_failures($context.profile_milestone)
           elif .family == "deduplicator" then
               if $stage == "milestone" then branch_failures("keys"; "remembered key")
@@ -230,14 +234,9 @@ jq -n \
           elif .family == "window" then
               if $stage == "milestone" then branch_failures("rows"; "retained row") else [] end
           elif .family == "reorderer" then
-              if $stage != "recovered" then held_failures("pending"; $held; $held)
-              elif placed_owners($failover_placement[0]; "reorderer") == placed_owners($recovered_placement[0]; "reorderer")
-              then held_failures("pending"; $carried; $carried)
-              else held_failures("pending"; $context.batches.recovered; $carried) end
+              held_batch_failures("reorderer"; "pending"; $context; $stage)
           elif .family == "correlator" then
-              (if $stage == "milestone" then held_failures("left"; $held; $held)
-               elif $stage == "failover" then held_failures("left"; []; $held)
-               else held_failures("left"; $context.batches.recovered; $carried) end)
+              held_batch_failures("correlator"; "left"; $context; $stage)
               + (if any(.rows[]; .section == "right") then ["the \(read_label) holds a right side that was never sent"] else [] end)
           elif .family == "wasm" then guest_failures
           elif .family == "inferencer" then

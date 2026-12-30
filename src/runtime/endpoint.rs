@@ -58,7 +58,9 @@ impl EndpointRoute {
     pub(super) fn declared(
         planned: &PlannedEndpoint,
         protocols: &DomainSignalingProtocols,
-        exposition_registry: Option<StdArc<prometheus::Registry>>,
+        exposition_registry: Option<
+            StdArc<nervix_connector_prometheus::PrometheusExpositionRegistry>,
+        >,
     ) -> Option<Self> {
         let kind = match &planned.kind {
             EndpointKind::Http => RoutedEndpoint::Http,
@@ -101,7 +103,7 @@ pub(super) enum RoutedEndpoint {
     Websockets {
         signaling_protocol: Option<InstalledSignalingProtocol>,
     },
-    Prometheus(StdArc<prometheus::Registry>),
+    Prometheus(StdArc<nervix_connector_prometheus::PrometheusExpositionRegistry>),
 }
 
 impl RoutedEndpoint {
@@ -120,7 +122,9 @@ impl RoutedEndpoint {
         }
     }
 
-    pub(super) fn prometheus_registry(&self) -> Option<&StdArc<prometheus::Registry>> {
+    pub(super) fn prometheus_registry(
+        &self,
+    ) -> Option<&StdArc<nervix_connector_prometheus::PrometheusExpositionRegistry>> {
         match self {
             Self::Prometheus(registry) => Some(registry),
             Self::Http | Self::Websockets { .. } => None,
@@ -161,6 +165,9 @@ pub(crate) struct EndpointIngestBinding {
     pub(super) header_values_dropped: prometheus::IntCounter,
     /// Counts every request and WebSocket frame this ingestor answers once, under its outcome.
     pub(super) requests: IngestorEndpointMetrics,
+    /// What the listener reserves and counts a request's body or a WebSocket frame through for this
+    /// ingestor, whichever copy of it takes the payload.
+    pub(super) executor: Executor,
     /// What a running copy of the ingestor hands a request's records to its graph with. A stand-in
     /// has none.
     pub(super) graph: Option<EndpointGraphIntake>,
@@ -194,6 +201,7 @@ impl EndpointIngestBinding {
             quiesce: self.quiesce.clone(),
             header_values_dropped: self.header_values_dropped.clone(),
             requests: self.requests.clone(),
+            executor: self.executor.clone(),
             graph: None,
         }
     }
@@ -571,6 +579,19 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
         false
     }
 
+    /// What a request's body or a WebSocket frame is reserved and counted through until the route's
+    /// ingestors have answered it, or `None` once all of them ended. They all read one and the same
+    /// payload, so it counts once, for the first of them.
+    pub(crate) fn intake_executor(&self) -> Option<Executor> {
+        let client = self.endpoint_type();
+        for seat in self.seats() {
+            if let SeatAdmission::Through(lease) = seat.lease(client) {
+                return Some(lease.intake().executor.clone());
+            }
+        }
+        None
+    }
+
     /// Refuses unavailable intake before HTTP reads a body or upgrades a WebSocket. Actual
     /// dispatch still acquires its own permit, so racing requests cannot exceed the window.
     ///
@@ -878,29 +899,24 @@ impl Runtime {
             });
         }
         let observed_at = actual_utc_now();
-        let intake = match endpoint_pause_intake(
-            binding,
-            payload,
-            metadata,
-            observed_at,
-            None,
-            pause,
-        ) {
+        let admission = endpoint_pause_intake(binding, payload, metadata, observed_at, None, pause);
+        let intake = match admission {
             EndpointPauseIntake::Live(work) => {
                 let _admitted = AdmittedRequest {
                     _work: work,
                     _handoff: handoff,
                 };
                 let graph = binding.graph.as_ref().assured(LIVE_INTAKE_HAS_A_GRAPH);
-                let payload = BufferedIngestPayload::new(
-                    payload,
-                    BufferedIngestMetadata::retain(&metadata),
-                    observed_at,
-                );
                 nervix_primitives::select! {
                     biased;
                     () = lease.interrupted() => EndpointNoAckIntake::Interrupted,
-                    outcome = self.dispatch_endpoint_binding(graph, payload, protocol) => outcome,
+                    outcome = self.dispatch_endpoint_binding(
+                        graph,
+                        payload,
+                        metadata,
+                        observed_at,
+                        protocol,
+                    ) => outcome,
                 }
             }
             EndpointPauseIntake::Waiting(wait) => {
@@ -974,18 +990,24 @@ impl Runtime {
         let mut collector = intake.collector(self, context.output_routes.metadata.clone(), 1);
         let (root, completion) = context.handles.tracked_root();
         let mut root = PayloadRoot::new(root);
+        // The listener reserved the body as new work from a source before it read it, and holds
+        // that room until the request ends: its decoding is accepted work.
         let mut decoding = BatchDecoding::new(
             &graph.codec,
             [BatchPayload::Lent(payload)],
             self.ingest_group_row_bound(),
             graph.decode_rejections.refused_bytes(&context.ingestor),
-        );
+        )
+        .reserving_as(nervix_execution::DataKind::Completion);
         let mut runs = Vec::new();
         let mut refused = None;
         let mut dispatched = Ok(());
         loop {
             nervix_primitives::task::consume_budget().await;
-            let event = match decoding.next(self, &mut collector).await {
+            let event = match decoding
+                .next(self, context.handles.executor(), &mut collector)
+                .await
+            {
                 Ok(event) => event,
                 Err(report) => {
                     graph.unfolding_refused.inc();
@@ -1080,13 +1102,16 @@ impl Runtime {
     /// Decodes and dispatches the body of one unacknowledged request, its messages in groups of
     /// the normal size while the rest of it is decoded.
     ///
-    /// A message waits when decoding needs a data-path permit or room for its next piece. The
-    /// caller holds the [`AdmittedRequest`] while this runs, so a drain waits for it and a graceful
-    /// stop keeps the routes alive. A body its codec refuses is consumed as a decode rejection.
+    /// A message waits when decoding needs a data-path permit or room in Data and the Completion
+    /// Extra for its next piece. The caller holds the [`AdmittedRequest`] while this runs, so a
+    /// drain waits for it and a graceful stop keeps the routes alive. A body its codec refuses is
+    /// consumed as a decode rejection.
     async fn dispatch_endpoint_binding(
         &self,
         graph: &EndpointGraphIntake,
-        payload: BufferedIngestPayload,
+        payload: &[u8],
+        metadata: IngestMetadataRow<'_>,
+        observed_at: Timestamp,
         protocol: ConnectorKind,
     ) -> EndpointNoAckIntake {
         let intake = &graph.intake;
@@ -1094,18 +1119,23 @@ impl Runtime {
         // One request's builders are sized for the single payload this intake decodes; a payload
         // that unfolds into several messages grows them.
         let mut collector = intake.collector(self, context.output_routes.metadata.clone(), 1);
-        let metadata = payload.first_metadata_row();
+        // The listener reserved the message as new work from a source before it read it, and
+        // holds that room until the message is answered: its decoding is accepted work.
         let mut decoding = BatchDecoding::new(
             &graph.codec,
-            [BatchPayload::Lent(payload.payload())],
+            [BatchPayload::Lent(payload)],
             self.ingest_group_row_bound(),
             graph.decode_rejections.refused_bytes(&context.ingestor),
-        );
+        )
+        .reserving_as(nervix_execution::DataKind::Completion);
         let mut runs = Vec::new();
         let mut rejected = false;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let event = match decoding.next(self, &mut collector).await {
+            let event = match decoding
+                .next(self, context.handles.executor(), &mut collector)
+                .await
+            {
                 Ok(event) => event,
                 Err(error) => {
                     graph.unfolding_refused.inc();
@@ -1131,12 +1161,8 @@ impl Runtime {
                 DecodeEvent::Failed { report, bytes, .. } => {
                     // Sending the body again would only repeat the refusal, so the endpoint accepts
                     // it and consumes it as a decode rejection.
-                    let rejection = DecodeRejection::new(
-                        &graph.codec,
-                        &metadata,
-                        &report,
-                        payload.observed_at(),
-                    );
+                    let rejection =
+                        DecodeRejection::new(&graph.codec, &metadata, &report, observed_at);
                     graph
                         .decode_rejections
                         .consume(
@@ -1156,12 +1182,7 @@ impl Runtime {
                 DecodeEvent::GroupFull | DecodeEvent::Finished => {
                     let finished = matches!(event, DecodeEvent::Finished);
                     let dispatched = intake
-                        .dispatch_runs(
-                            self,
-                            &mut collector,
-                            std::mem::take(&mut runs),
-                            payload.observed_at(),
-                        )
+                        .dispatch_runs(self, &mut collector, std::mem::take(&mut runs), observed_at)
                         .await;
                     if let Err(error) = dispatched {
                         let reason = format!("{error:#}");

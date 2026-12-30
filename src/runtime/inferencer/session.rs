@@ -36,7 +36,7 @@ use ahash::{HashMap, HashMapExt};
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, DataKind, Executor, MemoryClass};
 use nervix_models::{
     HeldMemoryHolder, InferencerExecutionMode, InferencerTensorDeclaration, InferencerWorkingMemory,
 };
@@ -351,7 +351,7 @@ impl InferenceSession {
     /// declaration it serves. The first branch on the node to need the session loads the model at
     /// `path` behind the node's data-path semaphore; a branch that needs it while that load runs
     /// waits for the load rather than loading a second session, and every later branch runs the
-    /// same session. A held permit or a full bulk memory class waits, because the branch already
+    /// same session. A held permit or a full Commands memory class waits, because the branch already
     /// holds the batch that needs the session.
     pub(in crate::runtime) async fn load(
         &mut self,
@@ -367,13 +367,13 @@ impl InferenceSession {
             Acquired::Load(loading) => {
                 let path = path.to_path_buf();
                 let working_memory = prepared.working_memory;
-                let sessions = models.sessions().clone();
+                let held = models.held().clone();
                 // ONNX Runtime allocates a session's memory itself and keeps it for as long as a
                 // branch runs the session, which no transient budget can stand for, so the load
                 // takes only the admission token behind the data-path semaphore. The session counts
                 // what it holds once it is loaded.
                 let reservation = executor
-                    .reserve_admission(MemoryClass::Bulk)
+                    .reserve_admission(MemoryClass::Commands)
                     .await
                     .change_context(InferencerError::LoadExecution)?;
                 let loaded = executor
@@ -381,7 +381,7 @@ impl InferenceSession {
                         CpuForm::Behind(CpuSemaphore::DataPath),
                         reservation,
                         move |_charge, cancellation| {
-                            LoadedModel::load(&path, working_memory, &sessions, cancellation)
+                            LoadedModel::load(&path, working_memory, &held, cancellation)
                         },
                     )
                     .await
@@ -439,9 +439,6 @@ impl InferenceSession {
                             .state
                             .as_ref()
                             .verified("only a run that carries state returns a successor");
-                        let held = executor
-                            .held_memory()
-                            .line(nervix_models::HeldMemoryHolder::State);
                         let bytes = state.plan.bytes_per_branch;
                         // The job handed the branch's use back with its outcome.
                         let pool = match &self.bound {
@@ -449,8 +446,13 @@ impl InferenceSession {
                             None => None,
                         };
                         let next = match pool {
-                            Some(pool) => next.account_in_pool(&held, bytes, pool),
-                            None => next.account(&held, bytes),
+                            Some(pool) => next.account_in_pool(bytes, pool),
+                            None => {
+                                let held = executor
+                                    .held_memory()
+                                    .line(nervix_models::HeldMemoryHolder::State);
+                                next.account(&held, bytes)
+                            }
                         };
                         successor = Some(Arc::new(next));
                     }
@@ -606,7 +608,7 @@ impl InferenceSession {
         // The run's working memory counts in the node's held memory and in its unit's figures for
         // as long as the job that runs it lives.
         let charge = executor
-            .reserve(MemoryClass::Relay, chunk.charge.max(1))
+            .reserve(DataKind::Completion, chunk.charge.max(1))
             .await
             .change_context(InferencerError::RunExecution)?
             .held_as(&executor.held_memory().line(HeldMemoryHolder::Runs));

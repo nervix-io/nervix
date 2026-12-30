@@ -126,7 +126,12 @@ impl BackupCommand {
                  expired",
                 self.reference
             )),
-            CommandDisposition::Failed
+            CommandDisposition::Unchanged
+            | CommandDisposition::Failed
+            | CommandDisposition::UserNotFound(_)
+            | CommandDisposition::PasswordProfileRefused(_)
+            | CommandDisposition::UserAccessSelfTarget(_)
+            | CommandDisposition::LastEnabledUser
             | CommandDisposition::NotLeader(_)
             | CommandDisposition::TransactionDetached { .. }
             | CommandDisposition::TransactionTakenOver { .. }
@@ -275,6 +280,8 @@ pub(crate) enum RestoreProgress {
     /// The archive is read and streamed in `mode`, or its outcome is awaited.
     Streaming {
         mode: RestoreMode,
+        reference: CommandExecutionReference,
+        archive_handed_over: bool,
     },
     /// A dry run planned the restore of the draft revision it names. `warnings` name the archived
     /// state the restore would skip.
@@ -319,9 +326,11 @@ impl RestoreProgress {
             }
             Self::Streaming {
                 mode: RestoreMode::DryRun,
+                ..
             } => "dry run: streaming the archive to the leader".to_string(),
             Self::Streaming {
                 mode: RestoreMode::Apply,
+                ..
             } => "restoring: streaming the archive to the leader".to_string(),
             Self::Planned { .. } => "dry run planned".to_string(),
             Self::Restored { .. } => "restored".to_string(),
@@ -399,7 +408,7 @@ pub(crate) struct ConsoleHandles {
     /// What the session learned about the leader, and the console it currently talks to: the
     /// leader's, once the session followed it.
     pub(crate) leader: LeaderWatch,
-    pub(crate) auth_token: ReadSignal<Option<String>>,
+    pub(crate) credentials: crate::credentials::Credentials,
     pub(crate) terminal_lines: RwSignal<TermLineHistory>,
     pub(crate) transaction_status: RwSignal<Option<TransactionStatus>>,
     /// The pacing the session's last opening announced, which a download or a restore starts
@@ -528,6 +537,19 @@ impl BackupSignals {
         self.download_abort.set(None);
         self.restore_abort.set(None);
         self.edit_restore();
+    }
+
+    /// The original reference of a restore that could have applied before sign-out.
+    pub(crate) fn unanswered_restore(self) -> Option<CommandExecutionReference> {
+        self.restore.with_untracked(|progress| match progress {
+            RestoreProgress::Streaming {
+                reference,
+                archive_handed_over: true,
+                ..
+            }
+            | RestoreProgress::Unknown { reference, .. } => Some(reference.clone()),
+            _ => None,
+        })
     }
 
     /// Forgets the backup this tab recorded for a reload to resume: it belongs to an identity that
@@ -691,7 +713,7 @@ impl BackupSignals {
             summary: Box::new(summary.clone()),
             received: 0,
         });
-        let Some(auth_token) = self.console.auth_token.get_untracked() else {
+        let Some(auth_token) = self.console.credentials.token().get_untracked() else {
             self.backup.set(BackupProgress::NotDownloaded {
                 summary: Box::new(summary),
                 reason: "the console holds no credentials to download the archive with".to_string(),
@@ -706,6 +728,7 @@ impl BackupSignals {
             base_url: leader.console(),
             leader,
             auth_token,
+            credential_revision: self.console.credentials.revision().get_untracked(),
             file_name: command.file_name.clone(),
             pacing: self.console.pacing.get_untracked(),
         };
@@ -871,7 +894,7 @@ impl BackupSignals {
         let Some(file) = self.archive.get_value() else {
             return;
         };
-        let Some(auth_token) = self.console.auth_token.get_untracked() else {
+        let Some(auth_token) = self.console.credentials.token().get_untracked() else {
             self.restore.set(RestoreProgress::Refused {
                 reason: "the console holds no credentials to restore with".to_string(),
             });
@@ -882,7 +905,11 @@ impl BackupSignals {
         let attempt = advance(self.restore_attempt);
         let revision = self.restore_revision.get_untracked();
         self.line(TermLine::prompt(statement.clone(), None));
-        self.restore.set(RestoreProgress::Streaming { mode });
+        self.restore.set(RestoreProgress::Streaming {
+            mode,
+            reference: reference.clone(),
+            archive_handed_over: false,
+        });
         self.plan_domain.set(None);
         self.restore_transfer.set(None);
         let leader = self.console.leader.follow();
@@ -894,6 +921,7 @@ impl BackupSignals {
         self.restore_abort.set(Some(abort));
         let upload_reference = reference.clone();
         let upload_statement = statement.clone();
+        let credential_revision = self.console.credentials.revision().get_untracked();
         let streamed = async move {
             let reading = move |done: u64, total: u64| {
                 self.transfer(attempt, TransferPhase::Reading, done, total)
@@ -907,6 +935,7 @@ impl BackupSignals {
                 base_url: leader.console(),
                 leader,
                 auth_token,
+                credential_revision,
                 pacing,
             };
             let uploading = move |done: u64, total: u64| {
@@ -951,6 +980,17 @@ impl BackupSignals {
     fn transfer(self, attempt: u64, phase: TransferPhase, done: u64, total: u64) {
         if self.restore_attempt.get_untracked() != attempt {
             return;
+        }
+        if phase == TransferPhase::Uploading && done == total && total > 0 {
+            self.restore.update(|progress| {
+                if let RestoreProgress::Streaming {
+                    archive_handed_over,
+                    ..
+                } = progress
+                {
+                    *archive_handed_over = true;
+                }
+            });
         }
         self.restore_transfer
             .set(Some(TransferProgress { phase, done, total }));

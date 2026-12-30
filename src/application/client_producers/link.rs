@@ -53,7 +53,7 @@ use bytes::Bytes;
 use error_stack::Report;
 use futures_util::StreamExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, HeldLine, MemoryClass, Reservation};
+use nervix_execution::{DataKind, Executor, HeldLine, Reservation};
 use nervix_interconnect::{
     ChargedItem, DuplexItems, DuplexResponses, DuplexSender, ForwardedProducerRows,
     ForwardedProducerRowsPart, HandlerRegistrationError, InterconnectDuplexRequest, PoolClass,
@@ -63,7 +63,8 @@ use nervix_models::{
     AnnouncedLinkHeartbeat, ClientBatchDefect, ClientLinkCapabilities, ClientProducerAdmission,
     ClientProducerDescription, ClientProducerEndReason, ClientProducerLimits,
     ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterNodeName,
-    DomainName, HeldMemoryHolder, IngestorName, SchemaField, UserName,
+    DomainName, DomainNodeRef, DomainNodeUnitRef, HeldMemoryHolder, IngestorName, ModelKind,
+    SchemaField, UserName,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -203,7 +204,7 @@ pub(super) enum ClientProducerLinkEvent {
         credit: NonZeroU64,
     },
     /// The owning node holds nothing for the credit: it could not reserve the bytes, because it is
-    /// stopping or the bytes exceed its whole intake pool.
+    /// stopping or the bytes exceed its Data.
     CreditNotGranted {
         key: u64,
         credit: NonZeroU64,
@@ -1161,10 +1162,6 @@ pub(super) fn serve_owner_links(
                 }
                 let (answers, answered) = owner_answer_channel(settings);
                 let (held, held_shares) = mpsc::unbounded_channel();
-                let ingest = runtime
-                    .executor()
-                    .held_memory()
-                    .line(HeldMemoryHolder::Ingest);
                 let link = OwnerLink {
                     settings,
                     peer_heartbeat: request.heartbeat,
@@ -1173,7 +1170,6 @@ pub(super) fn serve_owner_links(
                     answers,
                     producers: HashMap::default(),
                     held,
-                    ingest,
                     largest_batch: bounds.largest_received_batch(),
                     row_payload_bytes: ClientProducerLinkEvent::row_payload_bytes(
                         bounds.sent_frame_bytes().min(request.receive_frame_bytes),
@@ -1216,8 +1212,6 @@ struct OwnerLink {
     /// Where a credit's reservation, which runs on a task of its own so that a wait for memory
     /// never holds up the link's other frames, returns to the link.
     held: mpsc::UnboundedSender<HeldShare>,
-    /// The node's `ingest` line, which shows this node's share of each credit while it is held.
-    ingest: HeldLine,
     /// The largest batch a `Submit` frame within this node's committed relay batch bound carries.
     largest_batch: NonZeroU64,
     row_payload_bytes: u64,
@@ -1227,6 +1221,10 @@ struct OwnerLink {
 /// producer's credits until their batches take it.
 struct OwnerProducer {
     handle: ClientProducerHandle,
+    /// Reserves this node's share of each credit, which counts for the ingestor the producer feeds.
+    executor: Executor,
+    /// The ingestor's `ingest` line, which shows this node's share of each credit while it is held.
+    ingest: HeldLine,
     /// The credits this node holds memory for that no batch has used yet.
     shares: HashMap<NonZeroU64, Reservation>,
     /// Hands a forwarded batch's share to the task that answers the batch, which releases the share
@@ -1241,8 +1239,7 @@ struct OwnerProducer {
 struct HeldShare {
     key: u64,
     credit: NonZeroU64,
-    /// `None` when this node could not reserve the bytes: it is stopping, or they exceed its whole
-    /// intake pool.
+    /// `None` when this node could not reserve the bytes: it is stopping, or they exceed its Data.
     reservation: Option<Reservation>,
 }
 
@@ -1255,8 +1252,9 @@ struct SubmittedShare {
 /// What reserving this node's share of one credit needs, on a task of its own so that a wait for
 /// memory never holds up the link's other frames.
 struct ReservingShare {
+    /// Reserves the share for the ingestor the producer feeds.
     executor: Executor,
-    /// Shows the share in the node's held memory while it is held.
+    /// Shows the share in the ingestor's held memory while it is held.
     ingest: HeldLine,
     /// Ends the wait once the producer is released.
     released: CancellationToken,
@@ -1265,9 +1263,9 @@ struct ReservingShare {
 }
 
 impl ReservingShare {
-    /// Reserves `bytes` for `credit` of the producer `key`, waiting for room in the intake pool
-    /// while holding nothing, and returns the share to the link. A producer released meanwhile
-    /// gets nothing reserved and nothing returned.
+    /// Reserves `bytes` for `credit` of the producer `key`, waiting for room in Data as new work
+    /// from a source while holding nothing, and returns the share to the link. A producer released
+    /// meanwhile gets nothing reserved and nothing returned.
     async fn hold(self, key: u64, credit: NonZeroU64, bytes: NonZeroU64) {
         let ReservingShare {
             executor,
@@ -1276,7 +1274,7 @@ impl ReservingShare {
             held,
         } = self;
         let reserved = nervix_primitives::select! {
-            reserved = executor.reserve(MemoryClass::Intake, bytes.get()) => reserved,
+            reserved = executor.reserve(DataKind::Source, bytes.get()) => reserved,
             () = released.cancelled() => return,
         };
         let reservation = match reserved {
@@ -1386,16 +1384,18 @@ impl OwnerLink {
                 max_batch_bytes,
             } => {
                 let (clearance_requests, clearances) = mpsc::unbounded_channel();
-                // One credit carries one batch, and a credit larger than this node's whole intake
-                // pool could never be held here.
-                let intake = self
+                // One credit carries one batch, and a credit larger than this node's Data, all
+                // that new work from a source may take, could never be held here.
+                let data = self
                     .runtime
                     .executor()
-                    .memory(MemoryClass::Intake)
-                    .capacity_bytes;
+                    .data_limits()
+                    .ceiling(DataKind::Source)
+                    .assured("a source may take Data alone, which is a byte count");
                 let max_batch_bytes = max_batch_bytes.min(self.largest_batch);
-                let max_batch_bytes = NonZeroU64::new(max_batch_bytes.get().min(intake))
-                    .assured("both bounds are non-zero, and the intake pool is never empty");
+                let max_batch_bytes = NonZeroU64::new(max_batch_bytes.get().min(data))
+                    .assured("both bounds are non-zero, and Data is never empty");
+                let fed = DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, &ingestor);
                 let request = ClientProducerOpenRequest {
                     user,
                     domain,
@@ -1436,8 +1436,13 @@ impl OwnerLink {
                     self.answers.clone(),
                     self.row_payload_bytes,
                 ));
+                let executor = self
+                    .runtime
+                    .executor_for_unit(&DomainNodeUnitRef::single(fed));
                 let producer = OwnerProducer {
                     handle,
+                    ingest: executor.held_memory().line(HeldMemoryHolder::Ingest),
+                    executor,
                     shares: HashMap::default(),
                     charges,
                     released: CancellationToken::new(),
@@ -1504,16 +1509,16 @@ impl OwnerLink {
         true
     }
 
-    /// Reserves this node's share of one credit on a task of its own, waiting for room in the
-    /// intake pool while holding nothing, and returns it to the link. A producer this node no
+    /// Reserves this node's share of one credit on a task of its own, waiting for room in Data, as
+    /// new work from a source, while holding nothing, and returns it to the link. A producer this node no
     /// longer holds has nothing to reserve for.
     fn reserve(&self, key: u64, credit: NonZeroU64, bytes: NonZeroU64) {
         let Some(producer) = self.producers.get(&key) else {
             return;
         };
         let reserving = ReservingShare {
-            executor: self.runtime.executor().clone(),
-            ingest: self.ingest.clone(),
+            executor: producer.executor.clone(),
+            ingest: producer.ingest.clone(),
             released: producer.released.clone(),
             held: self.held.clone(),
         };

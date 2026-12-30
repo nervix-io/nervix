@@ -1,0 +1,24 @@
+[package]
+description = "The room of a node's staging area: who holds it, who was promised it and whom it is given next"
+edition.workspace = true
+license-file.workspace = true
+name = "nervix-staging-room"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+shuttle = ["nervix-model-harness/shuttle", "nervix-primitives/shuttle"]
+
+[dependencies]
+error-stack = { workspace = true }
+meticulous = { workspace = true }
+nervix-primitives = { workspace = true, features = ["native"] }
+nervix-recovery = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+bolero = { workspace = true }
+nervix-model-harness = { workspace = true }

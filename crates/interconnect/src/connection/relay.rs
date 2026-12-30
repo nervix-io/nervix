@@ -26,7 +26,9 @@
 
 use error_stack::ResultExt as _;
 use futures_util::StreamExt as _;
-use nervix_execution::{AdmissionError, ChargeReturn, CpuForm, CpuSemaphore, INLINE_JOB_BYTES};
+use nervix_execution::{
+    AdmissionError, Charge, ChargeReturn, CpuForm, CpuSemaphore, INLINE_JOB_BYTES,
+};
 use nervix_primitives::time::timeout_at;
 
 use super::{
@@ -366,7 +368,7 @@ impl TransportState {
             CpuForm::Inline
         };
         // Counting writes into nothing, so it holds no charge of its own.
-        let nothing = self.executor.charge_nothing(MemoryClass::Relay);
+        let nothing = self.executor.charge_nothing(DataKind::Transfer);
         self.executor
             .run(form, nothing, move |_, _| wire::encoded_len(&grant))
             .await
@@ -388,7 +390,7 @@ impl TransportState {
         }
         let room = self
             .executor
-            .reserve(MemoryClass::Relay, len)
+            .reserve(DataKind::Transfer, len)
             .await
             .map_err(|error| TransportError::with_cause(error, TransportError::Encode))?;
         match self.relay_question(payload, room).await? {
@@ -398,7 +400,7 @@ impl TransportState {
             }
             RelayQuestionWrite::Short { needed, .. } => {
                 let exhausted = AdmissionError::BudgetExhausted {
-                    class: MemoryClass::Relay.as_str(),
+                    class: Charge::Data(DataKind::Transfer).as_str(),
                     requested: needed,
                 };
                 Err(TransportError::with_cause(
@@ -530,9 +532,10 @@ impl TransportState {
                 return Err(error);
             }
         };
-        // The receiver has already decided the grant, and a grant it issued holds its relay memory
-        // until this delivery uses or cancels it, so a full class holds the answer back rather than
-        // leaving the grant to be reconciled. It was read with the room its decoding takes.
+        // The receiver has already decided the grant, and a grant it issued holds its room in the
+        // node's total until this delivery uses or cancels it, so a full total holds the answer
+        // back rather than leaving the grant to be reconciled. It was read with the room its
+        // decoding takes.
         let grant = wire::decode_rkyv_within::<RelayGrantResponse>(
             &self.executor,
             grant_response.bytes,
@@ -914,7 +917,7 @@ impl TransportState {
         // is then reconciled exactly as one whose answer was lost.
         let response = wire::encode_answer(
             &self.executor,
-            MemoryClass::Management,
+            MemoryClass::Management.into(),
             self.executor.limits().management_event_bytes.as_u64(),
             RelayGrantResponse {
                 receiver_epoch: self.process_epoch,
@@ -966,13 +969,13 @@ impl TransportState {
         request: Request<RecvStream>,
         mut respond: server::SendResponse<Bytes>,
     ) -> Result<(), Report<TransportError>> {
-        // A full relay class holds a grant back, as it holds back every charge: the request is read
-        // and decoded under one charge, and once it is known the operation's whole charge is waited
-        // for. Between the two, live membership holds back the grant of a sender it does not list
-        // yet. The grant holds nothing of the class while it waits for any of the three. The sender
-        // declares how long the grant may be held, the longest it waits between asks. A grant that
-        // still waits by then is answered so that its sender holds the delivery back and asks
-        // again: with a capacity refusal where the class has no room, and without a verdict where
+        // A full Data holds a grant back, as it holds back every arriving batch: the request is
+        // read and decoded under one charge, and once it is known the operation's whole charge is
+        // waited for. Between the two, live membership holds back the grant of a sender it does not
+        // list yet. The grant holds nothing of the total while it waits for any of the three. The
+        // sender declares how long the grant may be held, the longest it waits between asks. A
+        // grant that still waits by then is answered so that its sender holds the delivery back and
+        // asks again: with a capacity refusal where Data has no room, and without a verdict where
         // membership has not listed the sender. The hold therefore never outlasts the wait its
         // sender declared. The sender's reset also ends every wait.
         let held_for = Duration::from_nanos(header_u64(&request, GRANT_WAIT_HEADER)?);
@@ -1002,7 +1005,7 @@ impl TransportState {
                 held_until,
                 read_body_to_decode(
                     &self.executor,
-                    MemoryClass::Relay,
+                    DataKind::Arriving.into(),
                     declared,
                     request.into_body(),
                 ),
@@ -1186,9 +1189,10 @@ impl TransportState {
         let delivery_charge =
             RelayDeliveryCharge::of(&grant, metadata_bytes, self.executor.limits())?;
         drop(metadata_memory);
-        let capacity = self.executor.memory(MemoryClass::Relay).capacity_bytes;
+        let capacity = self.executor.data_limits().data.as_u64();
         let in_parts = self.relay_parts_memory.held_bytes();
-        if delivery_charge.has_too_many_rows(capacity, in_parts) {
+        let held_bytes = self.executor.data_memory().total_bytes;
+        if delivery_charge.has_too_many_rows(capacity, in_parts, held_bytes) {
             // Waiting brings no room for all of these rows, so the grant does not wait. The delivery
             // leaves no attempt here, so the batch's first part takes its position.
             debug!(
@@ -1201,7 +1205,8 @@ impl TransportState {
                 bytes = delivery_charge.bytes(),
                 capacity,
                 in_parts,
-                "relay grant refused: the delivery has too many rows for this node's relay memory"
+                held_bytes,
+                "relay grant refused: the delivery has too many rows for this node's Data limit"
             );
             return self
                 .refuse_relay_grant(respond, RelayGrantRefusal::RowDescriptions)
@@ -1708,9 +1713,10 @@ mod interrupted_body_tests {
             domain: DomainName::parse("interrupted").expect("valid domain"),
             relay: RelayName::parse("records").expect("valid relay"),
             unit: nervix_models::Unit::SINGLE,
+            branch: None,
             key: nervix_models::RemoteBranchKey::Unparametrized,
             batch_ipc: Executor::default()
-                .try_charge_owned(MemoryClass::Relay, vec![7; 8])
+                .try_charge_owned(DataKind::Arriving, vec![7; 8])
                 .expect("body fits the fixture budget"),
             metadata: Vec::new(),
             acks: Vec::new(),
@@ -1745,7 +1751,7 @@ mod interrupted_body_tests {
         };
         let encoded = wire::encode_rkyv(
             &state.executor,
-            MemoryClass::Relay,
+            DataKind::Transfer.into(),
             state.executor.limits().relay_encoded_bytes.as_u64(),
             request,
         )

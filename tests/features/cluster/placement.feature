@@ -144,6 +144,54 @@ Feature: Placement policies
       host: {{corridor_owner}}
       """
 
+  # The group got both of its servers while a third one took no work. Later that one runs the least,
+  # so by load the copy of a new member would go there. A failover would then find no server that has
+  # a copy of every member.
+  Scenario: A graph node that joins a running REQUIRE COLOCATION group has its copy where the group has its copies
+    Given the production sticky scheduler is configured
+    And runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And a 3 node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      CORDON NODE node-1;
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA purchase ( purchase_id STRING );
+      CREATE RELAY incoming SCHEMA purchase UNPARAMETRIZED;
+      CREATE RELAY first_seen SCHEMA purchase UNPARAMETRIZED;
+      BEGIN;
+      CREATE DEDUPLICATOR first_check FROM incoming
+        DEDUPLICATE ON SCHEMA purchase INHERIT purchase_id MAX TIME 10m
+        UNPARAMETRIZED
+        TO first_seen INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT first_together FROM incoming TO first_seen REQUIRE COLOCATION;
+      COMMIT;
+      START;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "deduplicator" "first_check" is saved as placeholder "owner"
+    And the first replica for scheduled "deduplicator" "first_check" in the last cluster status is saved as placeholder "copy"
+    When these Plexus commands are executed on the leader node
+      """
+      UNCORDON NODE node-1;
+      BEGIN;
+      CREATE RELAY kept SCHEMA purchase UNPARAMETRIZED;
+      CREATE DEDUPLICATOR second_check FROM first_seen
+        DEDUPLICATE ON SCHEMA purchase INHERIT purchase_id MAX TIME 10m
+        UNPARAMETRIZED
+        TO kept INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT second_together FROM first_seen TO second_check REQUIRE COLOCATION;
+      COMMIT;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      kind=deduplicator name=first_check owner={{owner}} replicas={{copy}}
+      """
+    And the last command output contains
+      """
+      kind=deduplicator name=second_check owner={{owner}} replicas={{copy}}
+      """
+
   Scenario: A materialized-state dependency forms a placement corridor
     Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -810,9 +858,9 @@ Feature: Placement policies
       CREATE JUNCTION placement_timeout_junction FROM placement_timeout_input UNPARAMETRIZED
         TO placement_timeout_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT placement_timeout_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER placement_timeout_emitter FROM placement_timeout_output
         TO placement_timeout_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms

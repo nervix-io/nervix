@@ -240,9 +240,6 @@ impl ArchiveValues {
                     }
                     let target_path =
                         SectionPath::materialized_descriptor(target, &record.entity, record.unit);
-                    // RESTORE clears source-process authority. A stopped domain re-exports
-                    // the stored checkpoint, whose fence is explicitly reset to zero.
-                    record.fence = 0;
                     record.domain = target.clone();
                     (
                         target_path,

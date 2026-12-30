@@ -160,8 +160,8 @@ fn a_leaving_partition_answers_its_claimant(
                 owner
                     .table
                     .entry(&tenant(kept))
-                    .is_some_and(|entry| !entry.draining),
-                "a late claim drained a branch the partition keeps"
+                    .is_some_and(|entry| entry.is_living()),
+                "a late claim took a branch the partition keeps"
             );
         }
     });
@@ -223,6 +223,7 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
                 let owner = guard.as_mut().assured(OWNED);
                 let acme = inherited_tenant("acme", 1, &first_epoch(inherited(4)));
                 owner.place(ordered(&acme), at(1));
+                owner.subject.epoch = epoch.number;
                 begin_transition(&runtime, owner, inherited(4), inherited(8));
             }
 
@@ -239,7 +240,7 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
                         let owner = guard.as_mut().assured(OWNED);
                         match step {
                             PartitionClaimStep::Release => {
-                                owner.release(&claimed);
+                                owner.release(&claimed, Unit::partition(5));
                             }
                             PartitionClaimStep::Forget => {
                                 owner.forget(&claimed);
@@ -252,7 +253,7 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
             let placed = {
                 let mut guard = service.owner.lock().await;
                 let owner = guard.as_mut().assured(OWNED);
-                if owner.table.is_draining(&named_by_an_older_record) {
+                if owner.table.is_released(&named_by_an_older_record) {
                     None
                 } else {
                     let placed = owner.place(ordered(&named_by_an_older_record), at(2));
@@ -268,7 +269,7 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
                 placed,
                 "the partition keeps exactly the branch the record got"
             );
-            assert!(!owner.table.is_draining(&named_by_an_older_record));
+            assert!(!owner.table.is_released(&named_by_an_older_record));
         });
     });
 }
@@ -352,11 +353,7 @@ fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
                 .assured(RELEASED);
             let mut guard = current.owner.lock().await;
             let owner = guard.as_mut().assured(OWNED);
-            assert!(
-                owner.table.awaits_forget(&beta),
-                "the second partition took the key over"
-            );
-            owner.table.confirm_forgotten(&beta, Unit::SINGLE);
+            owner.table.owe_forget(&beta, None);
         }
         let clock = runtime
             .domain_clock_lifecycle(&domain)
@@ -373,13 +370,13 @@ fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
                     Takeover::Maintenance => runtime.claim_moved_keys(&current, &clock).await,
                     Takeover::Demand => {
                         let turn = current.claims.lock().await;
-                        let former = runtime
+                        let owed = runtime
                             .claim_partition_key(&current, &turn, &ordered(&gamma), Some(at(2)))
                             .await
                             .assured(RELEASED)
                             .assured(RELEASED);
                         runtime
-                            .forget_claimed_partition_key(&current, &turn, &gamma, former)
+                            .forget_claimed_partition_key(&current, &turn, &gamma, &owed)
                             .await
                             .assured("the former partition answers");
                     }

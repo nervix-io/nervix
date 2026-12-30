@@ -37,14 +37,15 @@ use super::{
 };
 use crate::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayMessagePosition,
-    RelayPayload, RelayPayloadKind, RelayPayloadRoute, TransportError,
+    RelayPayload, RelayPayloadBranch, RelayPayloadKind, RelayPayloadRoute, RelayRowsOrigin,
+    TransportError,
 };
 
 /// Decode `bytes` as a receiver does: within room for the decoded value as large as the body,
 /// taken beside the charge the body already holds.
 async fn decode_rkyv<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: impl Into<nervix_execution::Charge>,
     bytes: ChargedBytes,
 ) -> Result<Decoded<T>, error_stack::Report<TransportError>>
 where
@@ -87,9 +88,14 @@ async fn every_relay_grant_refusal_round_trips_through_the_bounded_codec() {
             receiver_epoch: 41,
             disposition: RelayGrantDisposition::Refused(refusal),
         };
-        let bytes = encode_rkyv(&executor, MemoryClass::Management, 4096, response.clone())
-            .await
-            .assured("a bounded grant refusal encodes");
+        let bytes = encode_rkyv(
+            &executor,
+            MemoryClass::Management.into(),
+            4096,
+            response.clone(),
+        )
+        .await
+        .assured("a bounded grant refusal encodes");
         let decoded = decode_rkyv::<RelayGrantResponse>(&executor, MemoryClass::Management, bytes)
             .await
             .assured("a bounded grant refusal decodes");
@@ -106,9 +112,9 @@ async fn a_stream_request_envelope_waits_for_room_while_its_caller_holds_nothing
     use futures_util::FutureExt as _;
 
     let executor = Executor::default();
-    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let capacity = executor.memory(MemoryClass::Commands).capacity_bytes;
     let held = executor
-        .try_reserve(MemoryClass::Bulk, capacity - 1024)
+        .try_reserve(MemoryClass::Commands, capacity - 1024)
         .assured("the fixture leaves less room than the encoding's first charge");
     let request = crate::request::StreamRequestEnvelope {
         receive: crate::PeerReceiveSettings::default().bounds(),
@@ -127,15 +133,18 @@ async fn a_stream_request_envelope_waits_for_room_while_its_caller_holds_nothing
     let encoded = encoding
         .await
         .assured("the envelope encodes once its class has room");
-    let (decoded, charge) =
-        decode_rkyv::<crate::request::StreamRequestEnvelope>(&executor, MemoryClass::Bulk, encoded)
-            .await
-            .assured("the encoded envelope decodes")
-            .into_parts();
+    let (decoded, charge) = decode_rkyv::<crate::request::StreamRequestEnvelope>(
+        &executor,
+        MemoryClass::Commands,
+        encoded,
+    )
+    .await
+    .assured("the encoded envelope decodes")
+    .into_parts();
     assert_eq!(decoded, request);
     drop(decoded);
     drop(charge);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
 }
 
 /// The complete current envelope reaches the receiver through the stream's production encoding
@@ -162,7 +171,7 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
             let payload_bytes = u64::try_from(request.request.payload.len())
                 .assured("the bounded property input fits the byte budget");
             let charge = executor
-                .try_reserve(MemoryClass::Bulk, payload_bytes)
+                .try_reserve(MemoryClass::Commands, payload_bytes)
                 .assured("the bounded payload fits the untouched class");
             runtime.block_on(async {
                 // The caller gives the payload's charge back before the envelope's encoding.
@@ -171,13 +180,13 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
                     .await
                     .assured("the bounded envelope encodes");
                 assert_eq!(
-                    executor.memory(MemoryClass::Bulk).reserved_bytes,
+                    executor.memory(MemoryClass::Commands).reserved_bytes,
                     u64::try_from(encoded.len()).assured("the bounded envelope length fits"),
                     "the encoded envelope keeps only its own charge"
                 );
                 let (decoded, charge) = decode_rkyv::<crate::request::StreamRequestEnvelope>(
                     &executor,
-                    MemoryClass::Bulk,
+                    MemoryClass::Commands,
                     encoded,
                 )
                 .await
@@ -186,7 +195,7 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
                 assert_eq!(decoded, request);
                 drop(decoded);
                 drop(charge);
-                assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+                assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
             });
         });
 }
@@ -314,6 +323,10 @@ fn assert_same_metadata(actual: &RelayMetadata, expected: &RelayMetadata) {
         "the concrete relay unit is kept"
     );
     assert_eq!(
+        actual.branch, expected.branch,
+        "the lifetime and the origin of the rows are kept"
+    );
+    assert_eq!(
         ExactValue::key(&actual.key),
         ExactValue::key(&expected.key),
         "the branch key is kept to the bit"
@@ -369,7 +382,7 @@ impl WireCase {
         let disposition_choice = arbitrary.entropy().byte() % 8;
         let refusal_choice = arbitrary.entropy().byte();
         let status_choice = arbitrary.entropy().byte() % 8;
-        let outcome_choice = arbitrary.entropy().byte() % 4;
+        let outcome_choice = arbitrary.entropy().byte() % 6;
         let answer_accepts = arbitrary.entropy().flag();
         let kind = arbitrary.entropy().pick([
             RelayPayloadKind::Routed,
@@ -379,6 +392,7 @@ impl WireCase {
         let class = arbitrary.entropy().pick(PoolClass::ALL);
         let slot = usize::from(arbitrary.entropy().byte()) % class.connections_per_peer();
         let binding_sequence = arbitrary.entropy().any_u64();
+        let branch = payload_branch(arbitrary.entropy());
         let key = branch_key(arbitrary);
         let rows = arbitrary.entropy().count(ROWS);
         let mut metadata = Vec::with_capacity(rows);
@@ -430,48 +444,20 @@ impl WireCase {
             domain: arbitrary.rule_name::<DomainName>(),
             relay: arbitrary.rule_name::<RelayName>(),
             unit: arbitrary.unit(),
+            branch,
             key,
             batch_ipc: executor
-                .try_charge_owned(MemoryClass::Relay, body)
-                .assured("a bounded body fits the relay budget"),
+                .try_charge_owned(nervix_execution::DataKind::Transfer, body)
+                .assured("a bounded body fits the node's total"),
             metadata,
             acks,
             admission,
         };
         let reason = arbitrary.string();
-        let disposition = match disposition_choice {
-            0 => RelayGrantDisposition::SendBody {
-                grant_id: arbitrary.entropy().any_u64(),
-            },
-            1 => RelayGrantDisposition::BodyReceived,
-            2 => RelayGrantDisposition::Admitted,
-            3 => RelayGrantDisposition::Rejected(reason.clone()),
-            4 => RelayGrantDisposition::Cancelled,
-            5 => RelayGrantDisposition::Retired,
-            6 => RelayGrantDisposition::Resize(
-                arbitrary.node_capability_record().capabilities.receive,
-            ),
-            _ => RelayGrantDisposition::Refused(refusal(refusal_choice)),
-        };
-        let status = match status_choice {
-            0 => RelayAdmissionStatus::Reserved,
-            1 => RelayAdmissionStatus::BodyReceived,
-            2 => RelayAdmissionStatus::Admitted,
-            3 => RelayAdmissionStatus::Rejected(reason.clone()),
-            4 => RelayAdmissionStatus::Cancelled,
-            5 => RelayAdmissionStatus::Retired,
-            6 => RelayAdmissionStatus::Unknown,
-            _ => RelayAdmissionStatus::Indeterminate,
-        };
-        let outcome = match outcome_choice {
-            0 => RemoteAckOutcome::Alive,
-            1 => RemoteAckOutcome::Progress {
-                sequence: arbitrary.entropy().any_u64(),
-                parked: arbitrary.entropy().flag(),
-            },
-            2 => RemoteAckOutcome::Ack,
-            _ => RemoteAckOutcome::NoAck(reason),
-        };
+        let disposition =
+            relay_grant_disposition(disposition_choice, refusal_choice, arbitrary, &reason);
+        let status = relay_admission_status(status_choice, &reason);
+        let outcome = remote_ack_outcome(outcome_choice, arbitrary, reason);
         let resolution = registration(arbitrary).resolution(outcome);
         let receipt = AcknowledgementReceipt {
             applied: arbitrary.entropy().any_u64(),
@@ -520,6 +506,60 @@ impl WireCase {
     }
 }
 
+/// The grant disposition a generated choice names.
+fn relay_grant_disposition(
+    choice: u8,
+    refusal_choice: u8,
+    arbitrary: &mut Arbitrary<'_>,
+    reason: &str,
+) -> RelayGrantDisposition {
+    match choice {
+        0 => RelayGrantDisposition::SendBody {
+            grant_id: arbitrary.entropy().any_u64(),
+        },
+        1 => RelayGrantDisposition::BodyReceived,
+        2 => RelayGrantDisposition::Admitted,
+        3 => RelayGrantDisposition::Rejected(reason.to_owned()),
+        4 => RelayGrantDisposition::Cancelled,
+        5 => RelayGrantDisposition::Retired,
+        6 => RelayGrantDisposition::Resize(arbitrary.node_capability_record().capabilities.receive),
+        _ => RelayGrantDisposition::Refused(refusal(refusal_choice)),
+    }
+}
+
+/// The admission status a generated choice names.
+fn relay_admission_status(choice: u8, reason: &str) -> RelayAdmissionStatus {
+    match choice {
+        0 => RelayAdmissionStatus::Reserved,
+        1 => RelayAdmissionStatus::BodyReceived,
+        2 => RelayAdmissionStatus::Admitted,
+        3 => RelayAdmissionStatus::Rejected(reason.to_owned()),
+        4 => RelayAdmissionStatus::Cancelled,
+        5 => RelayAdmissionStatus::Retired,
+        6 => RelayAdmissionStatus::Unknown,
+        _ => RelayAdmissionStatus::Indeterminate,
+    }
+}
+
+/// The remote acknowledgement outcome a generated choice names.
+fn remote_ack_outcome(
+    choice: u8,
+    arbitrary: &mut Arbitrary<'_>,
+    reason: String,
+) -> RemoteAckOutcome {
+    match choice {
+        0 => RemoteAckOutcome::Alive,
+        1 => RemoteAckOutcome::Progress {
+            sequence: arbitrary.entropy().any_u64(),
+            parked: arbitrary.entropy().flag(),
+        },
+        2 => RemoteAckOutcome::DeliveryAlive,
+        3 => RemoteAckOutcome::Ack,
+        4 => RemoteAckOutcome::Stopped,
+        _ => RemoteAckOutcome::NoAck(reason),
+    }
+}
+
 /// The grant refusal a generated choice names, every refusal reachable.
 fn refusal(choice: u8) -> RelayGrantRefusal {
     let index = usize::from(choice) % RelayGrantRefusal::COUNT;
@@ -544,6 +584,19 @@ fn registration(arbitrary: &mut Arbitrary<'_>) -> RemoteAckRegistration {
         ack_id: arbitrary.entropy().any_u64(),
         registrar: arbitrary.node_identity(),
     }
+}
+
+/// The lifetime of the branch a payload's rows count in and where they come from, or none.
+fn payload_branch(entropy: &mut Entropy<'_>) -> Option<RelayPayloadBranch> {
+    let origin = match entropy.byte() % 3 {
+        0 => return None,
+        1 => RelayRowsOrigin::Accepted,
+        _ => RelayRowsOrigin::Generated,
+    };
+    Some(RelayPayloadBranch {
+        incarnation: entropy.any_u64(),
+        origin,
+    })
 }
 
 /// A branch key as the wire carries it, or none. The wire carries whatever a peer wrote, so a
@@ -677,15 +730,22 @@ fn bolero_relay_messages_reach_the_receiver_whole() {
                 let relay_limit = executor.limits().relay_encoded_bytes.as_u64();
                 let management_limit = executor.limits().management_event_bytes.as_u64();
                 let grant = case.grant();
-                let encoded =
-                    encode_rkyv(&executor, MemoryClass::Relay, relay_limit, grant.clone())
-                        .await
-                        .assured("a bounded grant request encodes");
-                let decoded =
-                    decode_rkyv::<RelayGrantRequest>(&executor, MemoryClass::Relay, encoded)
-                        .await
-                        .assured("an encoded grant request decodes")
-                        .into_value();
+                let encoded = encode_rkyv(
+                    &executor,
+                    nervix_execution::DataKind::Transfer.into(),
+                    relay_limit,
+                    grant.clone(),
+                )
+                .await
+                .assured("a bounded grant request encodes");
+                let decoded = decode_rkyv::<RelayGrantRequest>(
+                    &executor,
+                    nervix_execution::DataKind::Transfer,
+                    encoded,
+                )
+                .await
+                .assured("an encoded grant request decodes")
+                .into_value();
                 assert_eq!(decoded.sender_epoch, grant.sender_epoch);
                 assert_eq!(decoded.delivery, grant.delivery);
                 assert_eq!(decoded.body_bytes, grant.body_bytes);
@@ -744,8 +804,8 @@ fn bolero_relay_messages_reach_the_receiver_whole() {
             drop(case);
             let snapshot = executor.snapshot();
             assert_eq!(
-                snapshot.relay_memory.reserved_bytes, 0,
-                "no relay charge outlives its message"
+                snapshot.data.total_bytes, 0,
+                "no transfer charge outlives its message"
             );
             assert_eq!(
                 snapshot.management_memory.reserved_bytes, 0,
@@ -763,7 +823,7 @@ where
     T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
         + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
-    let encoded = encode_rkyv(executor, MemoryClass::Management, limit, value)
+    let encoded = encode_rkyv(executor, MemoryClass::Management.into(), limit, value)
         .await
         .assured("a bounded management message encodes");
     decode_rkyv::<T>(executor, MemoryClass::Management, encoded)
@@ -946,6 +1006,7 @@ fn a_grant_request_refused_for_a_registrar_frees_the_registrations_read_before_i
             domain: DomainName::parse("orders").assured("a literal domain name"),
             relay: RelayName::parse("accepted").assured("a literal relay name"),
             unit: nervix_models::Unit::SINGLE,
+            branch: None,
             key: nervix_models::RemoteBranchKey::Unparametrized,
             metadata: Vec::new(),
             acks: vec![
@@ -1085,14 +1146,26 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                 let limit = executor.limits().relay_encoded_bytes.as_u64();
                 let valid = match read_as {
                     ReadAs::GrantRequest => {
-                        encode_rkyv(&executor, MemoryClass::Relay, limit, case.grant()).await
+                        encode_rkyv(
+                            &executor,
+                            nervix_execution::DataKind::Transfer.into(),
+                            limit,
+                            case.grant(),
+                        )
+                        .await
                     }
                     ReadAs::GrantResponse => {
                         let response = RelayGrantResponse {
                             receiver_epoch: case.receiver_epoch,
                             disposition: case.disposition.clone(),
                         };
-                        encode_rkyv(&executor, MemoryClass::Relay, limit, response).await
+                        encode_rkyv(
+                            &executor,
+                            nervix_execution::DataKind::Transfer.into(),
+                            limit,
+                            response,
+                        )
+                        .await
                     }
                     ReadAs::AdmissionRequest => {
                         let request = RelayAdmissionRequest {
@@ -1101,40 +1174,70 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                             delivery: case.payload.delivery,
                             ack_timing: case.payload.ack_timing,
                         };
-                        encode_rkyv(&executor, MemoryClass::Relay, limit, request).await
+                        encode_rkyv(
+                            &executor,
+                            nervix_execution::DataKind::Transfer.into(),
+                            limit,
+                            request,
+                        )
+                        .await
                     }
                     ReadAs::AdmissionResponse => {
                         let response = RelayAdmissionResponse {
                             receiver_epoch: case.receiver_epoch,
                             status: case.status.clone(),
                         };
-                        encode_rkyv(&executor, MemoryClass::Relay, limit, response).await
+                        encode_rkyv(
+                            &executor,
+                            nervix_execution::DataKind::Transfer.into(),
+                            limit,
+                            response,
+                        )
+                        .await
                     }
                     ReadAs::Resolution => {
                         encode_rkyv(
                             &executor,
-                            MemoryClass::Relay,
+                            nervix_execution::DataKind::Transfer.into(),
                             limit,
                             case.resolution.clone(),
                         )
                         .await
                     }
                     ReadAs::Receipt => {
-                        encode_rkyv(&executor, MemoryClass::Relay, limit, case.receipt).await
+                        encode_rkyv(
+                            &executor,
+                            nervix_execution::DataKind::Transfer.into(),
+                            limit,
+                            case.receipt,
+                        )
+                        .await
                     }
                     ReadAs::Hello => {
-                        encode_rkyv(&executor, MemoryClass::Relay, limit, case.hello.clone()).await
+                        encode_rkyv(
+                            &executor,
+                            nervix_execution::DataKind::Transfer.into(),
+                            limit,
+                            case.hello.clone(),
+                        )
+                        .await
                     }
                     ReadAs::Answer => {
-                        encode_rkyv(&executor, MemoryClass::Relay, limit, case.answer.clone()).await
+                        encode_rkyv(
+                            &executor,
+                            nervix_execution::DataKind::Transfer.into(),
+                            limit,
+                            case.answer.clone(),
+                        )
+                        .await
                     }
                 }
                 .assured("a bounded message encodes");
                 let damaged_bytes = damage.apply(valid.to_vec());
                 drop(valid);
                 let damaged = executor
-                    .try_charge_owned(MemoryClass::Relay, damaged_bytes)
-                    .assured("a bounded message fits the relay budget");
+                    .try_charge_owned(nervix_execution::DataKind::Transfer, damaged_bytes)
+                    .assured("a bounded message fits the node's total");
                 match read_as {
                     ReadAs::GrantRequest => {
                         check_damaged::<RelayGrantRequest>(&executor, damaged, |decoded, again| {
@@ -1213,8 +1316,8 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
             drop(case);
             let snapshot = executor.snapshot();
             assert_eq!(
-                snapshot.relay_memory.reserved_bytes, 0,
-                "no relay charge outlives its bytes"
+                snapshot.data.total_bytes, 0,
+                "no transfer charge outlives its bytes"
             );
         });
 }
@@ -1234,21 +1337,27 @@ pub(super) async fn check_damaged<T>(
 {
     let max_depth = validation_depth(executor).assured("a positive decoder depth");
     assert_decoding_frees_its_allocations::<T>(damaged.as_ref(), max_depth);
-    let decoded = match decode_rkyv::<T>(executor, MemoryClass::Relay, damaged).await {
-        Ok(decoded) => decoded.into_value(),
-        Err(refused) => {
-            assert!(
-                matches!(refused.current_context(), crate::TransportError::Decode(_)),
-                "damaged bytes fail with the codec's decode failure: {refused:?}"
-            );
-            return;
-        }
-    };
+    let decoded =
+        match decode_rkyv::<T>(executor, nervix_execution::DataKind::Transfer, damaged).await {
+            Ok(decoded) => decoded.into_value(),
+            Err(refused) => {
+                assert!(
+                    matches!(refused.current_context(), crate::TransportError::Decode(_)),
+                    "damaged bytes fail with the codec's decode failure: {refused:?}"
+                );
+                return;
+            }
+        };
     let limit = executor.limits().relay_encoded_bytes.as_u64();
-    let encoded = encode_rkyv(executor, MemoryClass::Relay, limit, decoded.clone())
-        .await
-        .assured("a decoded message encodes again");
-    let again = decode_rkyv::<T>(executor, MemoryClass::Relay, encoded)
+    let encoded = encode_rkyv(
+        executor,
+        nervix_execution::DataKind::Transfer.into(),
+        limit,
+        decoded.clone(),
+    )
+    .await
+    .assured("a decoded message encodes again");
+    let again = decode_rkyv::<T>(executor, nervix_execution::DataKind::Transfer, encoded)
         .await
         .assured("a re-encoded message decodes")
         .into_value();

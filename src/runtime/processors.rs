@@ -15,7 +15,8 @@ use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
     CorrelatorMatchPolicy, FieldName, InferencerExecutionMode, InferencerTensorDeclaration,
     MessageErrorClass, MessageErrorOperation, ModelKind, ModelName, NodeUnitRef, ParametrizerName,
-    RaisedMessageError, RelayName, ResourceName, RouteConstruction, Timestamp, UnitKind, i256,
+    PartitionEpochNumber, RaisedMessageError, RelayName, ResourceName, RouteConstruction,
+    Timestamp, UnitKind, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -31,14 +32,16 @@ use nervix_wasm::CompiledWasmProcessor;
 use ordered_float::OrderedFloat;
 
 use super::{
-    BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchKey, BranchRuntime,
-    BranchScope, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
-    CorrelatorBranchState, DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot,
-    HeldReordererBatch, HeldRowSchemas, HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot,
-    KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
-    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
-    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming, UnitCourse,
-    WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
+    BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchHold, BranchKey,
+    BranchRuntime, BranchScope, BranchWork, CompiledDeduplicatorKeyProgram,
+    CompiledProgramWithMaterializedInterest, CorrelatorBranchState, CorrelatorStateLayout,
+    DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererBatch, HeldRowSchemas,
+    HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
+    RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
+    ReplicatedWindowProcessorState, RowAcks, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
+    RuntimeInputCollector, SharedRemoteAckTiming, StoredTransition, UnitCourse,
+    WaitingRecordsPublisher, WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan,
+    WindowProcessorState, WorkOrigin,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -137,21 +140,75 @@ pub(super) struct WasmAckContext {
 /// A new row carries no share of the rows it was computed from, as a window's result carries none
 /// of the rows the window answered as it took them in. Its root counts on the domain's tracker
 /// while the row is in motion, so a drain waits for it, and nobody waits for its outcome, as
-/// nobody waits for a generator's row.
+/// nobody waits for a generator's row. Its branch counts it too, until it is answered.
 #[derive(Debug, Clone)]
 pub(super) struct NewRowRoots {
     tracker: Arc<AckRootTracker>,
+    /// What the branch has in motion on this node. A branch no parametrizer made has no count.
+    work: Option<BranchWork>,
+    /// Counts a result that is due and has to wait, because the unit rests or a move holds it, or
+    /// because the branch has only just come back with it. Such a result is in motion like a
+    /// message: the branch isn't drained before it left, and sends it even if it drains meanwhile.
+    owed: Option<BranchHold>,
 }
 
 impl NewRowRoots {
-    pub(super) fn new(tracker: Arc<AckRootTracker>) -> Self {
-        Self { tracker }
+    pub(super) fn new(tracker: Arc<AckRootTracker>, work: Option<BranchWork>) -> Self {
+        Self {
+            tracker,
+            work,
+            owed: None,
+        }
     }
 
-    /// The acknowledgement set of one new row.
-    pub(super) fn start(&self) -> AckSet {
-        AckSet::new_row(&self.tracker)
+    /// Count what the branch is about to make at a time of its own, with no input at hand, for as
+    /// long as it is at it.
+    pub(super) fn begin(&self, origin: WorkOrigin) -> OwnOutput {
+        let Some(work) = &self.work else {
+            return OwnOutput::Begun(None);
+        };
+        if self.owed.is_some() {
+            return OwnOutput::Begun(None);
+        }
+        match work.start(origin) {
+            Some(making) => OwnOutput::Begun(Some(making)),
+            None => OwnOutput::Refused,
+        }
     }
+
+    /// Whether [`Self::begin`] would let the branch make something now.
+    pub(super) fn may_begin(&self) -> bool {
+        self.owed.is_some() || self.work.as_ref().is_none_or(BranchWork::is_living)
+    }
+
+    /// Counts a result the branch owes, made of what `result` names, until it owes none any more.
+    /// A branch that drains already makes nothing new, so it owes nothing either.
+    pub(super) fn owe(&mut self, result: Option<WorkOrigin>) {
+        match (result, &self.work) {
+            (Some(origin), Some(work)) if self.owed.is_none() => self.owed = work.start(origin),
+            (Some(_), _) => {}
+            (None, _) => self.owed = None,
+        }
+    }
+
+    /// The acknowledgement set of one new row, made of what `origin` names.
+    pub(super) fn start(&self, origin: WorkOrigin) -> AckSet {
+        let mut acks = AckSet::new_row(&self.tracker);
+        if let Some(work) = &self.work {
+            acks.hold(work.carry_on(origin));
+        }
+        acks
+    }
+}
+
+/// Whether a branch may make something new at a time of its own: a window that closes by its
+/// duration, or a guest that asked for a timeout.
+pub(super) enum OwnOutput {
+    /// It may, and is counted for as long as this hold exists. A branch no parametrizer made has
+    /// no count.
+    Begun(Option<BranchHold>),
+    /// The branch is draining or removed, so it makes nothing new.
+    Refused,
 }
 
 /// Why a WASM branch answered an input its guest still held as not processed: the branch ended,
@@ -244,26 +301,50 @@ pub(super) struct BranchTemplate {
 }
 
 impl BranchTemplate {
-    /// Whether `key` left this processor unit for good, so that a stored lifecycle which still
-    /// names it is outdated.
+    /// What the lifecycle that names the branches of `instances`, the unit's own, says about the
+    /// partition transition the unit takes part in.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "reads the claimed copy of each branch in one unit's \
+                                   lifecycle once per stored lifecycle; it waits for nothing")
+    )]
+    pub(super) fn stored_transition(
+        &self,
+        instances: &impl super::branch_lru_state::BranchLifecycle,
+    ) -> Option<StoredTransition> {
+        let transition = self.partition_transition.as_ref()?;
+        Some(instances.stored_transition(transition.epoch))
+    }
+
+    /// Whether another unit has the newest state of `key`, so that a lifecycle this processor unit
+    /// stored which names the key is outdated. `stored_during` is the partition transition the unit
+    /// took part in as it stored that lifecycle.
     ///
     /// The unit stored a lifecycle without a moved key before it confirmed that it forgot the key,
     /// but it can start from an older one: the copy of a replica that was promoted before it had
     /// fetched the newest, or the one a host kept that lost power. A partition transition ends only
     /// once no unit holds a key its partition count places in another one. Outside a transition
-    /// such a key therefore goes on in that unit, or has ended there. An inherited parametrizer's
-    /// keys are placed by their external producer, so its partition count tells nothing about them.
-    pub(super) fn has_moved_away(&self, key: &Option<BranchKey>) -> bool {
-        if self.partition_transition.is_some() {
-            return false;
+    /// such a key therefore goes on in that unit, or has ended there. During a transition that
+    /// moves the key back to this unit, it lies in the unit that has to give it up, unless this one
+    /// has claimed it by then. An inherited parametrizer's keys are placed by their external
+    /// producer, so its partition count tells nothing about them.
+    pub(super) fn has_moved_away(
+        &self,
+        key: &Option<BranchKey>,
+        stored_during: Option<PartitionEpochNumber>,
+    ) -> bool {
+        if let Some(transition) = &self.partition_transition {
+            return transition.is_listed_before_its_claim(key, stored_during);
         }
         // Every relay the processor feeds has its exact parametrizer, and the unit's plan binds the
         // services of those relays under the partition count the unit runs with.
         let Some(relay) = self.relays.values().next() else {
             return false;
         };
-        let partitioning = relay.services.partitioning;
-        !partitioning.is_inherited() && partitioning.places_outside(self.owner.unit, key)
+        relay
+            .services
+            .partitioning
+            .declares_outside(self.owner.unit, key)
     }
 
     /// Whether other units of the processor may have had this one forget keys, during the partition
@@ -349,6 +430,8 @@ pub(super) enum RelayProcessorOperationTemplate {
         timeout_policy: CorrelationTimeoutPolicy,
         compiled_key_programs: Option<CompiledCorrelatorKeyPrograms>,
         compiled_output_programs: Vec<Option<CompiledCorrelatorOutputProgram>>,
+        /// The tables every branch saves its waiting records in.
+        state_layout: Option<Arc<CorrelatorStateLayout>>,
     },
     Junction {
         output_routes: RelayProcessorOutputsTemplate,
@@ -471,6 +554,8 @@ pub(super) enum RelayProcessorOperationNode {
         /// Behind its own allocation, as the index of waiting records by key is much larger than
         /// what any other kind keeps inline.
         state: Box<CorrelatorBranchState>,
+        /// Publishes the waiting records for the branch's saved copies.
+        publisher: WaitingRecordsPublisher,
     },
     Junction {
         output_routes: RelayProcessorOutputsNode,
@@ -496,6 +581,9 @@ pub(super) enum RelayProcessorOperationNode {
         compiled: Option<WasmCompiledBranchProcessor>,
         instance: Option<Box<WasmLiveInstance>>,
         replicated_state: Arc<ReplicatedWasmProcessorState>,
+        /// The lifetime of this branch, which every save of its guest names. Unparametrized work
+        /// names none.
+        lifetime: nervix_branches::BranchLifetime,
         /// The inputs the guest holds undecided, which the branch's end answers as not processed.
         ack_map: WasmHeldInputs,
         next_ack_token: u64,
@@ -1492,7 +1580,19 @@ pub(super) struct WindowFlushContext<'a> {
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
     pub(super) result_roots: &'a NewRowRoots,
+    /// Where the window says that it changed.
+    pub(super) replicated_state: &'a ReplicatedWindowProcessorState,
+    pub(super) closing: WindowClosing,
     pub(super) execution_now: Timestamp,
+}
+
+/// What makes a window look at whether it is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowClosing {
+    /// A row the branch counts, which the window has just taken in.
+    ByInput,
+    /// Time alone, so an ending branch leaves the window as it is.
+    ByTime,
 }
 
 pub(super) struct JunctionFlushContext<'a> {
@@ -1518,6 +1618,7 @@ pub(super) struct WasmFlushContext<'a> {
     pub(super) limits: nervix_models::WasmProcessorLimits,
     pub(super) rejected_state_policy: nervix_models::WasmRejectedStatePolicy,
     pub(super) replicated_state: &'a ReplicatedWasmProcessorState,
+    pub(super) lifetime: nervix_branches::BranchLifetime,
     pub(super) result_roots: &'a NewRowRoots,
     pub(super) execution_now: Timestamp,
 }
@@ -1701,12 +1802,19 @@ impl std::fmt::Display for ProgramName {
 /// held. Whoever reports the failure resolves them through the node's error policy.
 pub(super) struct PlannedGeneralFailure {
     pub(super) error: Report<PlannedGeneralError>,
-    pub(super) acks: Vec<AckSet>,
+    pub(super) acks: RowAcks,
 }
 
 impl PlannedGeneralFailure {
-    pub(super) fn new(error: Report<PlannedGeneralError>, acks: Vec<AckSet>) -> Self {
-        Self { error, acks }
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the batch's acknowledgements become its rows' without waiting")
+    )]
+    pub(super) fn new(error: Report<PlannedGeneralError>, acks: impl Into<RowAcks>) -> Self {
+        Self {
+            error,
+            acks: acks.into(),
+        }
     }
 
     /// The class of the failure, from the planning step it names.
@@ -1739,15 +1847,60 @@ mod tests {
     use nervix_models::{
         Expression, FieldName, FieldReference, FieldScope, ParseAsType, UnaryOperator,
     };
+    use nervix_primitives::sync::{Arc, Notify};
     use nervix_vm::SchemaSensitivity as VmSchemaSensitivity;
 
-    use crate::runtime::expression_reads_sensitive_source;
+    use super::{NewRowRoots, OwnOutput};
+    use crate::{
+        runtime::{
+            branch_work::{BranchStanding, ViewGeneration, WorkOrigin},
+            expression_reads_sensitive_source,
+            test_fixtures::counted_branch,
+        },
+        runtime_ack::AckRootTracker,
+    };
 
     fn input_field(name: &str) -> Expression {
         Expression::Field(FieldReference::scoped(
             FieldScope::Input,
             FieldName::parse(name).assured("the test field names use the language name alphabet"),
         ))
+    }
+
+    /// A result a branch owes is in motion, so the branch isn't drained before it left. It leaves
+    /// even if the branch drains meanwhile. After that the branch makes nothing new.
+    #[test]
+    fn a_draining_branch_makes_only_the_result_it_owed_before() {
+        let branch = counted_branch("acme");
+        let tracker = Arc::new(AckRootTracker::default());
+        let mut roots = NewRowRoots::new(Arc::clone(&tracker), Some(branch.clone()));
+        let drain = || {
+            branch.decide(
+                ViewGeneration(1),
+                BranchStanding::Draining(Arc::new(Notify::new())),
+            );
+        };
+
+        roots.owe(Some(WorkOrigin::Accepted));
+        roots.owe(Some(WorkOrigin::Accepted));
+        assert_eq!(branch.read().taken, 1, "the branch owes one result once");
+        assert!(branch.read().accepted);
+        drain();
+        assert!(roots.may_begin());
+        assert!(matches!(
+            roots.begin(WorkOrigin::Accepted),
+            OwnOutput::Begun(None)
+        ));
+
+        roots.owe(None);
+        assert!(!branch.read().accepted, "the result has left");
+        roots.owe(Some(WorkOrigin::Accepted));
+        assert!(!roots.may_begin());
+        assert!(matches!(
+            roots.begin(WorkOrigin::Accepted),
+            OwnOutput::Refused
+        ));
+        assert_eq!(branch.read().taken, 1, "a branch that drains owes nothing");
     }
 
     /// An inferencer tensor mapped through a negation or a conversion is as sensitive as the

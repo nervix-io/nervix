@@ -25,23 +25,26 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ClusterNodeName, CreateWasmProcessor, DomainName, ModelKind, ModelName, NodeRef, NodeSchedule,
-    PlacedNode, ScheduledUnit, StateInspectionBranchSelection, Unit, WasmCheckpointInspection,
-    WasmProcessorName, WasmStateInspectionError, WasmUnitDescription, WasmUnitGuests,
-    WasmUnitStateInspection, WasmUnitStateSelection,
+    PlacedNode, ScheduledUnit, StateInspectionBranchSelection, Unit, WasmBranchRecovery,
+    WasmCheckpointInspection, WasmProcessorName, WasmStateInspectionError, WasmUnitDescription,
+    WasmUnitGuests, WasmUnitStateInspection, WasmUnitStateSelection,
 };
 
 use super::ObservationError;
 use crate::application::{AppError, session_service::SessionServiceImpl};
 
-/// The lifetimes of one unit and its counts over all of the branches `checkpoints` name, without
-/// branch entries.
+/// The lifetimes of one unit and its counts over all of the branches `checkpoints` name, with the
+/// recovery attempts `branch_recoveries` its branches' partition entries record, without branch
+/// entries.
 fn unit_state(
     scheduled: &ScheduledUnit,
     checkpoints: Vec<WasmCheckpointInspection>,
+    branch_recoveries: Vec<WasmBranchRecovery>,
 ) -> Result<WasmUnitStateInspection, WasmStateInspectionError> {
     let selection = WasmUnitStateSelection::of_unit(
         scheduled,
         checkpoints,
+        branch_recoveries,
         StateInspectionBranchSelection::All,
     )?;
     Ok(selection.page(None, 0).state)
@@ -56,13 +59,20 @@ struct WasmOwnerReport {
 
 impl WasmOwnerReport {
     /// What `owner` reports of `placed`: the lines of its `metrics`, and for each unit it executes
-    /// the unit's lifetimes, its counts over the branches whose `checkpoints` the unit holds, and
-    /// what its live `guests` hold.
+    /// the unit's lifetimes, its counts over the branches whose `checkpoints` the unit holds and the
+    /// `recoveries` its branches' partition entries record, and what its live `guests` hold.
+    ///
+    /// A branch counts in the unit that holds its state, whichever unit its key belongs to. While
+    /// a partition count changes, a key's state stays in its former unit until its new one claims
+    /// it, and the owners of the two units can be different nodes: only the former one knows the
+    /// branch. The owner counts, so what it reports of a unit is as large for one branch as for all
+    /// of them.
     fn of(
         placed: PlacedNode<'_>,
         owner: &ClusterNodeName,
         metrics: Vec<String>,
         mut checkpoints: BTreeMap<Unit, Vec<WasmCheckpointInspection>>,
+        mut recoveries: BTreeMap<Unit, Vec<WasmBranchRecovery>>,
         mut guests: BTreeMap<Unit, WasmUnitGuests>,
     ) -> Result<Self, WasmStateInspectionError> {
         let mut units = Vec::new();
@@ -72,10 +82,11 @@ impl WasmOwnerReport {
             }
             // A unit whose execution does not run holds no branch and no guest.
             let held = checkpoints.remove(unit).unwrap_or_default();
+            let branch_recoveries = recoveries.remove(unit).unwrap_or_default();
             let guests = guests.remove(unit).unwrap_or_default();
             units.push(WasmUnitDescription {
                 unit: *unit,
-                state: unit_state(scheduled, held)?,
+                state: unit_state(scheduled, held, branch_recoveries)?,
                 guests,
             });
         }
@@ -129,7 +140,7 @@ impl<'a> WasmReports<'a> {
                 Some(reported) => reported,
                 None => WasmUnitDescription {
                     unit: *unit,
-                    state: unit_state(scheduled, Vec::new())?,
+                    state: unit_state(scheduled, Vec::new(), Vec::new())?,
                     guests: WasmUnitGuests::default(),
                 },
             };
@@ -212,6 +223,7 @@ impl SessionServiceImpl {
             self.inner.consensus.local_node_id(),
             self.local_metrics(domain, ModelKind::WasmProcessor, processor),
             runtime.wasm_checkpoints_by_unit(domain, processor),
+            runtime.wasm_branch_recoveries_by_unit(domain, processor),
             runtime.wasm_unit_guests_for(domain, processor),
         )
     }

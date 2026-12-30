@@ -33,7 +33,7 @@ use std::{
 
 use arrow_array::{cast::AsArray as _, types::Int64Type};
 use futures_util::FutureExt as _;
-use nervix_execution::{ExecutionConfig, Executor, MemoryBudgets, MemoryClass, OperationLimits};
+use nervix_execution::{DataLimits, ExecutionConfig, Executor, OperationLimits};
 use nervix_interconnect::{
     Envelope, RelayAdmissionDecision, RelayMessagePosition, RelayMessageSpan,
 };
@@ -109,20 +109,22 @@ pub(super) const NO_ROW: ByteUnit = ByteUnit::Byte(1);
 /// A node whose relay memory has no room for the records of [`ROWS`] rows, and which sends such a
 /// batch to one destination in several parts. One question describes the rows of a part.
 pub(super) fn small_node() -> Executor {
+    let defaults = ExecutionConfig::default();
     Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            relay: ByteUnit::Kibibyte(110),
-            ..MemoryBudgets::default()
+        data: DataLimits {
+            data: ByteUnit::Kibibyte(109),
+            transfer_extra: ByteUnit::Kibibyte(1),
+            ..defaults.data
         },
         limits: OperationLimits {
             relay_encoded_bytes: ByteUnit::Kibibyte(16),
             relay_decoded_bytes: ByteUnit::Kibibyte(15),
             relay_scratch_bytes: ByteUnit::Kibibyte(13),
-            ..OperationLimits::default()
+            ..defaults.limits
         },
-        ..ExecutionConfig::default()
+        ..defaults
     })
-    .expect("the smaller relay memory holds two of the smaller relay operations")
+    .expect("Data holds two of the smaller relay operations")
 }
 
 /// The dispatcher with which `runtime` reaches the other node.
@@ -604,7 +606,7 @@ pub(super) async fn assert_relay_memory_is_back(runtime: &Runtime) {
         for_parts: 0,
     };
     assert_relay_memory_comes_to(runtime, nothing).await;
-    assert_eq!(runtime.executor().memory(MemoryClass::Relay).refused, 0);
+    assert_eq!(runtime.executor().data_memory().refused, 0);
 }
 
 /// The relay memory a node holds, and how much of it the node counts as held for batches in parts.
@@ -618,7 +620,7 @@ impl HeldRelayMemory {
     /// What the node of `runtime` holds now.
     fn of(runtime: &Runtime) -> Self {
         Self {
-            all: runtime.executor().memory(MemoryClass::Relay).reserved_bytes,
+            all: runtime.executor().data_memory().total_bytes,
             for_parts: dispatcher_of(runtime)
                 .interconnect
                 .relay_parts_memory()
@@ -691,7 +693,10 @@ pub(super) fn spawn_hand_on(
 }
 
 /// Starts the owner of relay `orders`, whose boundary on `runtime` is `services`.
-fn start_owner(runtime: &Runtime, services: &Arc<RelayBoundaryServices>) -> RelayOwnerTask {
+pub(super) fn start_owner(
+    runtime: &Runtime,
+    services: &Arc<RelayBoundaryServices>,
+) -> RelayOwnerTask {
     runtime
         .spawn_relay_owner_task(
             &domain("default"),
@@ -704,7 +709,7 @@ fn start_owner(runtime: &Runtime, services: &Arc<RelayBoundaryServices>) -> Rela
 }
 
 /// Hands `batch` to the relay's owner on its own node, as a producer there does.
-async fn enqueue(services: &RelayBoundaryServices, batch: &RelayRecordBatch) {
+pub(super) async fn enqueue(services: &RelayBoundaryServices, batch: &RelayRecordBatch) {
     timeout(
         HANG_GUARD,
         services.enqueue_owner_batch(batch, Unit::SINGLE),
@@ -716,7 +721,7 @@ async fn enqueue(services: &RelayBoundaryServices, batch: &RelayRecordBatch) {
 
 /// Stops the relay's owner as a planned stop does, which waits for the owner to hand on what it
 /// holds.
-async fn stop_gracefully(owner: RelayOwnerTask) {
+pub(super) async fn stop_gracefully(owner: RelayOwnerTask) {
     let stopped = owner.stop(crate::runtime::TaskStopWait::Finish {
         report_after: HANG_GUARD,
     });
@@ -790,7 +795,9 @@ fn branch_ingesting_orders(
     let producer = relay_producer(runtime, services, &CancellationToken::new());
     BranchRuntime {
         key: None,
+        work: None,
         runtime: runtime.clone(),
+        executor: runtime.executor().clone(),
         domain_clock: test_domain_clock(&ingested),
         domain: ingested,
         routing: None,
@@ -804,12 +811,13 @@ fn branch_ingesting_orders(
         metrics: BranchRuntimeMetrics {
             source_dirty: BranchMetricsMark::default(),
             processor_dirty: ahash::HashMap::default(),
-            source,
+            source: Some(source),
             source_input: None,
             processor_inputs: ahash::HashMap::default(),
             processor_outputs: ahash::HashMap::default(),
         },
         remote_ack_timing: runtime.remote_ack_timing().clone(),
+        _held: None,
         unit_tenure: None,
     }
 }
@@ -1893,7 +1901,7 @@ async fn an_error_route_fails_only_the_messages_whose_records_the_owner_did_not_
             work: None,
         };
         runtime
-            .buffer_message_error_delivery(&route, &worker, delivery)
+            .buffer_message_error_delivery(runtime.executor(), &route, &worker, delivery)
             .await
             .expect("the route takes the record");
     }

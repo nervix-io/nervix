@@ -3,9 +3,15 @@ Feature: Declared public listener bounds
   stopping the listener or consuming the input as a record.
 
   Scenario Outline: Ordinary fragmented HTTP input within its bounds is admitted on <cluster_size> nodes
-    Given node-1 starts with execution-intake-memory-bytes = 4MiB
+    Given node-1 starts with execution-data-memory-bytes = 5MiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
+    # Data holds two relay operations of 2.5 MiB each.
+    And node-1 starts with execution-relay-encoded-bytes = 1MiB
+    And node-1 starts with execution-relay-decoded-bytes = 1MiB
+    And node-1 starts with execution-relay-scratch-bytes = 512KiB
     And node-1 starts with endpoint-http-max-request-body-bytes = 1MiB
-    # Small read buffers keep the up-front read scratch, four read buffers, small beside the pool.
+    # Small read buffers keep the up-front read scratch, four read buffers, small beside Data.
     And node-1 starts with public-listener-http1-buffer-bytes = 8KiB
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -31,7 +37,13 @@ Feature: Declared public listener bounds
       | 3            |
 
   Scenario Outline: HTTP input arriving in small network pieces within its bounds is admitted on <cluster_size> nodes with <framing> framing
-    Given node-1 starts with execution-intake-memory-bytes = 4MiB
+    Given node-1 starts with execution-data-memory-bytes = 5MiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
+    # Data holds two relay operations of 2.5 MiB each.
+    And node-1 starts with execution-relay-encoded-bytes = 1MiB
+    And node-1 starts with execution-relay-decoded-bytes = 1MiB
+    And node-1 starts with execution-relay-scratch-bytes = 512KiB
     And node-1 starts with endpoint-http-max-request-body-bytes = 1MiB
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -581,8 +593,14 @@ Feature: Declared public listener bounds
       | 1            |
       | 3            |
 
-  Scenario Outline: Retained HTTP input growth waits for room another request holds and completes once it frees on <cluster_size> nodes
-    Given node-1 starts with execution-intake-memory-bytes = 5MiB
+  Scenario Outline: A streamed HTTP body waits for room another request holds and completes once it frees on <cluster_size> nodes
+    Given node-1 starts with execution-data-memory-bytes = 5MiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
+    # Data holds two relay operations of 2.5 MiB each.
+    And node-1 starts with execution-relay-encoded-bytes = 1MiB
+    And node-1 starts with execution-relay-decoded-bytes = 1MiB
+    And node-1 starts with execution-relay-scratch-bytes = 512KiB
     And node-1 starts with endpoint-http-max-request-body-bytes = 1MiB
     And node-1 starts with endpoint-http-request-body-timeout = 120s
     And node-1 starts with public-listener-io-idle-timeout = 120s
@@ -603,11 +621,11 @@ Feature: Declared public listener bounds
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"
-    And node "node-1" observability metric "nervix_execution_memory_capacity_bytes" with labels eventually equals 5242880
+    And node "node-1" observability metric "nervix_data_limit_bytes" with labels eventually equals 5242880
       """
-      nervix_execution_memory_capacity_bytes{class="intake"}
+      nervix_data_limit_bytes
       """
-    And node "node-1" holds retained HTTP input growth for host "bounded-{{test_id}}.example.com" until other input frees room
+    And node "node-1" holds back a streamed HTTP body for host "bounded-{{test_id}}.example.com" until other input frees room
     When http payload is posted to node "node-1" with host "bounded-{{test_id}}.example.com" path "/ingest"
       """
       {"value":"after-capacity-wait"}
@@ -621,6 +639,172 @@ Feature: Declared public listener bounds
       | cluster_size |
       | 1            |
       | 3            |
+
+  @listener_data_admission
+  Scenario Outline: Time waiting for Data does not expire an HTTP body on <cluster_size> nodes
+    Given node-1 starts with endpoint-http-request-body-timeout = 1s
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge bounded-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
+      CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION received_events TO events;
+      START;
+      """
+    Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"
+    When node "node-1" fills its Data
+    And endpoint request "waiting" is posted on node "node-1" host "bounded-{{test_id}}.example.com" path "/ingest"
+      """
+      {"value":"after-memory-wait"}
+      """
+    Then within "5s" node "node-1" observability metric "nervix_data_requests_waiting" with labels eventually reaches at least 1
+      """
+      kind="source"
+      """
+    And endpoint request "waiting" has not answered within "2s"
+    When node "node-1" releases the room it filled
+    Then endpoint request "waiting" answers HTTP 202
+    And within "15s" the relay subscription receives a payload
+      """
+      "value":"after-memory-wait"
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @listener_data_admission @websocket_data_admission
+  Scenario Outline: A full node waits before reading WebSocket fragments on <cluster_size> nodes in <mode> mode
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge bounded-{{test_id}}.example.com;
+      CREATE SIGNALING PROTOCOL ready_frames FORMAT JSON
+        ON CONNECT SEND JAQ '{"ready":true}' WAIT JAQ '.ready == true' TIMEOUT 30s;
+      CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/ws' WITH SIGNALING PROTOCOL ready_frames;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR intake_ingestor FROM intake <mode>
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION received_events TO events;
+      START;
+      """
+    Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"
+    When endpoint websocket "first" is opened on node "node-1" host "bounded-{{test_id}}.example.com" path "/ws"
+    And endpoint websocket "second" is opened on node "node-1" host "bounded-{{test_id}}.example.com" path "/ws"
+    And endpoint websocket "third" is opened on node "node-1" host "bounded-{{test_id}}.example.com" path "/ws"
+    And endpoint websocket "fourth" is opened on node "node-1" host "bounded-{{test_id}}.example.com" path "/ws"
+    Then endpoint websocket "first" receives a JSON frame
+      """
+      {"ready":true}
+      """
+    And endpoint websocket "second" receives a JSON frame
+      """
+      {"ready":true}
+      """
+    And endpoint websocket "third" receives a JSON frame
+      """
+      {"ready":true}
+      """
+    And endpoint websocket "fourth" receives a JSON frame
+      """
+      {"ready":true}
+      """
+    When a payload is sent on endpoint websocket "first"
+      """
+      {"ready":true}
+      """
+    And a payload is sent on endpoint websocket "second"
+      """
+      {"ready":true}
+      """
+    And a payload is sent on endpoint websocket "third"
+      """
+      {"ready":true}
+      """
+    And a payload is sent on endpoint websocket "fourth"
+      """
+      {"ready":true}
+      """
+    Then endpoint websocket "first" answers a ping within "5s"
+    And endpoint websocket "second" answers a ping within "5s"
+    And endpoint websocket "third" answers a ping within "5s"
+    And endpoint websocket "fourth" answers a ping within "5s"
+    When node "node-1" fills its Data
+    And endpoint websocket "first" sends the first text fragment with 32768 padding bytes
+      """
+      {"value":"first-message"
+      """
+    And endpoint websocket "second" sends the first text fragment with 32768 padding bytes
+      """
+      {"value":"second-message"
+      """
+    And endpoint websocket "third" sends the first text fragment with 32768 padding bytes
+      """
+      {"value":"third-message"
+      """
+    And endpoint websocket "fourth" sends the first text fragment with 32768 padding bytes
+      """
+      {"value":"fourth-message"
+      """
+    Then within "10s" node "node-1" observability metric "nervix_data_requests_waiting" with labels eventually reaches at least 4
+      """
+      kind="source"
+      """
+    When endpoint websocket "first" sends the final text fragment with 32768 padding bytes
+      """
+      }
+      """
+    And endpoint websocket "second" sends the final text fragment with 32768 padding bytes
+      """
+      }
+      """
+    And endpoint websocket "third" sends the final text fragment with 32768 padding bytes
+      """
+      }
+      """
+    And endpoint websocket "fourth" sends the final text fragment with 32768 padding bytes
+      """
+      }
+      """
+    Then the relay subscription does not receive a payload within "1s"
+    When node "node-1" releases the room it filled
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "value":"first-message"
+      "value":"second-message"
+      "value":"third-message"
+      "value":"fourth-message"
+      """
+    And the relay subscription does not receive a payload within "1s"
+    And endpoint websocket "first" <reply>
+    And endpoint websocket "second" <reply>
+    And endpoint websocket "third" <reply>
+    And endpoint websocket "fourth" <reply>
+    And within "10s" node "node-1" observability metric "nervix_data_requests_waiting" with labels eventually equals 0
+      """
+      kind="source"
+      """
+
+    Examples:
+      | cluster_size | mode                          | reply                                      |
+      | 1            | MODE NO ACK                   | answers a ping within "10s"                |
+      | 3            | MODE NO ACK                   | answers a ping within "10s"                |
+      | 1            | MODE ACK MAX 8 ACK TIMEOUT 5m | acknowledges with "completed" cause "none" |
+      | 3            | MODE ACK MAX 8 ACK TIMEOUT 5m | acknowledges with "completed" cause "none" |
 
   Scenario Outline: A WebSocket endpoint closes only the session that exceeds its <limit> bound on <cluster_size> nodes
     Given node-1 starts with endpoint-websocket-max-frame-bytes = 16B

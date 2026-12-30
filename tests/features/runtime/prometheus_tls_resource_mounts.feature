@@ -32,9 +32,9 @@ Feature: Prometheus TLS resource mounts
         CREATE PROMETHEUS CLIENT prom_tls
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'addr' = '{{prometheus_tls_addr}}',
-          'timeout_ms' = 5000,
-          'tls_ca_file' = '{{dev_tls}}/ca.pem'
+          addr = '{{prometheus_tls_addr}}',
+          timeout_ms = 5000,
+          tls_ca_file = '{{dev_tls}}/ca.pem'
         };
         CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_tls QUERY 'label_replace(vector(42.5), "source", "prometheus", "", "")' EVERY 200ms

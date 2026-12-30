@@ -155,6 +155,29 @@ impl Runtime {
             .verified("the None persistence path has no fallible step")
     }
 
+    /// A runtime that stages at most `mebibytes` at once and keeps its state in `db`, so a test can
+    /// fill the area every staged file shares.
+    #[cfg(test)]
+    pub(crate) fn with_staging_area(mebibytes: u64, db: Option<Database>) -> Self {
+        let mut settings = RuntimeSettings::resolve(Some(Duration::from_secs(3_600)), None)
+            .assured("an hour is a valid snapshot interval");
+        settings.data_plane =
+            nervix_models::DataPlaneSettings::resolve(nervix_models::DataPlaneSettingOverrides {
+                snapshot_staging_bytes: Some(
+                    mebibytes
+                        .checked_mul(1024 * 1024)
+                        .assured("a test names a small staging area"),
+                ),
+                ..Default::default()
+            })
+            .assured("any positive staging area resolves");
+        let environment = RuntimeEnvironment {
+            db,
+            ..RuntimeEnvironment::transient(Executor::default())
+        };
+        Self::with_environment(environment, settings).assured("a fresh test database opens")
+    }
+
     pub(in crate::runtime) fn with_persistence(
         db: Option<Database>,
         state_snapshot_interval: Duration,
@@ -189,6 +212,7 @@ impl Runtime {
         let restore_staging_max_bytes = restore_staging_max_bytes.as_u64();
         let events = RuntimeEvents::new(settings.data_plane.event_capacity().arch_into());
         let (domain_status_changed, _) = watch::channel(0);
+        let (installed_routing_revisions, _) = watch::channel(0);
         let state_store = db
             .map(|db| {
                 RuntimeStateStore::from_database(
@@ -246,6 +270,7 @@ impl Runtime {
             <nervix_models::EntityGateDeadline as nervix_models::SettingDefinition>::default_value(
                 &(),
             );
+        let memory_accounts = MemoryAccounts::of_node(executor.held_memory());
         Ok(Self {
             inner: StdArc::new(RuntimeInner {
                 data_plane: settings.data_plane,
@@ -270,9 +295,11 @@ impl Runtime {
                 emitter_confirmation_waits: DashMap::default(),
                 emitter_registrations: Notify::new(),
                 executions: DashMap::default(),
-                parametrizer_partitions: DashMap::default(),
+                parametrizer_partitions: parametrizer_partition::InstalledPartitions::default(),
                 parametrizer_branch_changes: DashMap::default(),
-                previous_parametrizer_partitions: DashMap::default(),
+                previous_parametrizer_partitions:
+                    parametrizer_partition::InstalledPartitions::default(),
+                carried_route_items: DashMap::default(),
                 branch_place_sequence: AtomicU64::new(1),
                 domain_routings: domain_execution::DomainRoutings::default(),
                 message_error_routes: DashMap::default(),
@@ -283,8 +310,11 @@ impl Runtime {
                 test_installed_schedule: Mutex::new(crate::registry::InstalledSchedule::default()),
                 domain_instantiation_errors: DashMap::default(),
                 domains: DashMap::default(),
+                domain_statuses: domain_execution::DomainStatuses::default(),
                 domain_status_changed,
+                installed_routing_revisions,
                 local_intake: watch::channel(LocalIntake::Open).0,
+                local_drain_quiesce: nervix_primitives::sync::blocking::OnceLock::new(),
                 node_save: watch::channel(NodeSave::Serving).0,
                 in_flight_by_domain: DashMap::default(),
                 in_flight_by_ingestor: DashMap::default(),
@@ -311,6 +341,7 @@ impl Runtime {
                 client_ingestors: DashMap::default(),
                 client_emitters: DashMap::default(),
                 client_endpoint_starts: watch::channel(()).0,
+                ingestor_starts: watch::channel(()).0,
                 endpoint_intake_routes: EndpointIntakeRoutes::default(),
                 relay_boundary_fanouts: DashMap::default(),
                 events,
@@ -349,7 +380,6 @@ impl Runtime {
                 replicated_window_processor_states: DashMap::default(),
                 replicated_wasm_processor_states: DashMap::default(),
                 wasm_state_recovery_requests: ArcSwapOption::empty(),
-                raised_wasm_state_recoveries: RaisedWasmStateRecoveries::default(),
                 replicated_branch_aggregated_states: DashMap::default(),
                 wasm_runtime: WasmRuntime::new(WasmRuntimeConfig {
                     engine: settings.wasm_engine,
@@ -393,8 +423,9 @@ impl Runtime {
                 replica_readiness: Default::default(),
                 stop_report_after: settings.data_plane.stop_report_after,
                 temp_dir,
+                metrics: RuntimeMetrics::counting_in(memory_accounts.clone()),
+                memory_accounts,
                 executor,
-                metrics: RuntimeMetrics::default(),
             }),
         })
     }
@@ -416,22 +447,9 @@ impl Runtime {
         &self.inner.executor
     }
 
-    /// Reserve staging space for an artifact of exactly `length` bytes this node assembles, under
-    /// the same quota incoming snapshot transfers share.
-    pub(crate) async fn stage_artifact(
-        &self,
-        length: u64,
-    ) -> Result<StagedSnapshotWriter, Report<SnapshotStagingError>> {
-        self.inner.snapshot_staging.stage(length).await
-    }
-
-    /// Stages an artifact of `length` bytes, refusing rather than waiting when the node's staging
-    /// quota cannot hold it now.
-    pub(crate) async fn try_stage_artifact(
-        &self,
-        length: u64,
-    ) -> Result<StagedSnapshotWriter, Report<SnapshotStagingError>> {
-        self.inner.snapshot_staging.try_stage(length).await
+    /// The node's staging area, whose room every file the node assembles or receives shares.
+    pub(crate) fn snapshot_staging(&self) -> &SnapshotStaging {
+        &self.inner.snapshot_staging
     }
 
     pub(crate) fn dns(&self) -> Option<&DnsResolver> {
@@ -951,7 +969,10 @@ impl Runtime {
     }
 
     #[cfg(feature = "testing")]
-    pub(crate) fn take_relocation_commit_refusal(&self, domain: &DomainName) -> bool {
+    pub(crate) fn take_relocation_commit_refusal(
+        &self,
+        domain: &DomainName,
+    ) -> Option<crate::fault_injection::relocation_commit::RelocationCommitFailure> {
         self.inner
             .fault_injection
             .take_relocation_commit_refusal(domain)
@@ -1272,12 +1293,19 @@ impl Runtime {
                 );
             }
         }
+        let carried_reason = if ending.parametrized == RouteStop::Now {
+            branch_runtime::ENFORCED_ROUTE_STOP
+        } else {
+            branch_runtime::UNNAMED_BRANCH_AT_ROUTE_STOP
+        };
+        self.clear_carried_route_items_for_domain(domain, carried_reason);
         let mut checkpoint_writers = Vec::new();
         for (entity, tasks) in execution.placement_tasks {
             let PlacementTasks {
                 replication,
                 branch_copies,
                 checkpoints,
+                copies: _,
             } = tasks;
             for task in replication.into_iter().chain(branch_copies) {
                 Self::await_shutdown_task(
@@ -1324,6 +1352,7 @@ impl Runtime {
         for key in quiesce_keys {
             self.inner.node_quiesce_counters.remove(&key);
         }
+        self.inner.memory_accounts.end_unused();
         let cut_in_error_routes = self.stop_message_error_routes_for_domain(domain).await;
         if ending.asks_emitters {
             held_by_emitters.extend(cut_in_error_routes.list());
@@ -1331,6 +1360,7 @@ impl Runtime {
         for services in execution.routing.relay_services.values() {
             services.retire_channels();
         }
+        self.inner.metrics.remove_domain_branch_series(domain);
         // The teardown of a stopped domain ended: every task ended, each emitter finished what its
         // client held and the final snapshot is written. Only now does this node report what the
         // stop cut, so the stop answers after every node's teardown.
@@ -1362,6 +1392,19 @@ impl Runtime {
         route_stop: RouteStop,
         source_wait: TaskStopWait,
     ) {
+        self.stop_domain_ingestors_for(domain, route_stop, source_wait, IngestorUnitStop::Retained)
+            .await;
+    }
+
+    /// Stops every unit of `domain`'s ingestors on this node with an explicit [`IngestorUnitStop`]
+    /// disposition for domain-offset replica waits.
+    pub(in crate::runtime) async fn stop_domain_ingestors_for(
+        &self,
+        domain: &DomainName,
+        route_stop: RouteStop,
+        source_wait: TaskStopWait,
+        unit_stop: IngestorUnitStop,
+    ) {
         let ingestors = self
             .inner
             .ingestors
@@ -1376,7 +1419,14 @@ impl Runtime {
         let stops = ingestors.into_iter().map(|key| async move {
             let ingestor = IngestorName::from(key.entity.identifier());
             if let Err(error) = self
-                .stop_ingestor_unit_waiting(domain, &ingestor, key.unit, route_stop, source_wait)
+                .stop_ingestor_unit_waiting(
+                    domain,
+                    &ingestor,
+                    key.unit,
+                    route_stop,
+                    source_wait,
+                    unit_stop,
+                )
                 .await
             {
                 warn!(

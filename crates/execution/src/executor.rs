@@ -12,10 +12,14 @@ use thiserror::Error;
 
 use crate::{
     AdmissionError, BlockingCapacity, BlockingIoSnapshot, BlockingRuntime, COOPERATIVE_UNIT_ITEMS,
-    Cancellation, CapacityWaits, ChargedBytes, ConnectorBlockingPermit, ConnectorBlockingSnapshot,
-    CpuSemaphore, CpuSemaphoreSnapshot, ExecutionConfig, ExecutionConfigError, ExecutionError,
-    HeldMemory, MemoryBudgetSnapshot, MemoryClass, OperationLimits, Reservation, blocking,
-    cpu_semaphore::CpuPermits, limits::ValidatedConfig, memory::MemoryBudget,
+    Cancellation, CapacityWaits, Charge, ChargedBytes, ConnectorBlockingPermit,
+    ConnectorBlockingSnapshot, CpuSemaphore, CpuSemaphoreSnapshot, DataKind, DataLimits,
+    DataSnapshot, ExecutionConfig, ExecutionConfigError, ExecutionError, HeldMemory,
+    MemoryBudgetSnapshot, MemoryClass, OperationLimits, QuiesceScope, Reservation, blocking,
+    cpu_semaphore::CpuPermits,
+    data::DataRequest,
+    limits::ValidatedConfig,
+    memory::{Allowance, DataAllowance, MemoryBudget},
 };
 
 /// What admits a job whose memory its caller cannot charge up front, such as code a library
@@ -103,8 +107,12 @@ impl CpuForm {
 ///
 /// Cloning it is one refcount: every class, semaphore, budget and counter lives behind the single
 /// inner allocation. An executor within an allowance ([`Executor::reserve_allowance`]) also carries the
-/// allowances it draws from, and a handle from [`Self::reporting_waits_to`] holds its owner's
-/// [`CapacityWaits`], a second refcount, because that owner keeps the count to watch it.
+/// allowances it draws from, a handle from [`Self::reporting_waits_to`] holds its owner's
+/// [`CapacityWaits`], a second refcount, because that owner keeps the count to watch it, and a
+/// handle from [`Self::within_quiesce_scope`] holds the quiesce scope of the work it runs, another,
+/// because the scope's owner engages it. A charge against the node's total keeps one refcount, on
+/// the quiesce scope it was taken within, which also leads to the held memory the charge counts in:
+/// the node's, or an account of it for the part of the node the scope was made for.
 #[derive(Clone, Debug)]
 pub struct Executor {
     inner: Arc<ExecutorInner>,
@@ -112,13 +120,17 @@ pub struct Executor {
     /// The owner told while work submitted through this handle waits for capacity. Only a handle
     /// from [`Self::reporting_waits_to`], and the handles drawn from it, have one.
     waits: Option<CapacityWaits>,
+    /// The quiesce scope of the work this handle runs: while a quiesce holds it, that work's
+    /// charges against the node's total may go on into the Quiesce Extra. Only a handle from
+    /// [`Self::within_quiesce_scope`], and the handles drawn from it, have one, and it belongs to
+    /// this node.
+    quiesce: Option<QuiesceScope>,
 }
 
-/// The allowances an executor draws from, innermost first: each is the budget of its class for
-/// every charge taken through that executor.
+/// The allowances an executor draws from, innermost first.
 #[derive(Debug)]
 struct AllowanceScope {
-    budget: MemoryBudget,
+    allowance: Allowance,
     outer: Option<StdArc<AllowanceScope>>,
 }
 
@@ -134,16 +146,14 @@ struct ExecutorInner {
     blocking_cleanups: TaskTracker,
     management_memory: MemoryBudget,
     commands_memory: MemoryBudget,
-    relay_memory: MemoryBudget,
     state_read_memory: MemoryBudget,
     state_read_cache_memory: MemoryBudget,
-    bulk_memory: MemoryBudget,
-    bulk_window_memory: MemoryBudget,
-    restore_metadata_memory: MemoryBudget,
     credentials_memory: MemoryBudget,
-    intake_memory: MemoryBudget,
-    /// What the node's graphs hold, which no class bounds.
+    /// What the node's graphs hold, and its limit, Data, with the four extras beyond it.
     held: HeldMemory,
+    /// The quiesce scope of work that belongs to no unit's, which no quiesce engages: a charge
+    /// taken through a handle without a scope of its own keeps it, and through it `held`.
+    node_scope: QuiesceScope,
 }
 
 /// A blocking resource registered before it can outlive the task that created it.
@@ -175,8 +185,8 @@ impl DeferredBlockingCleanup {
     }
 }
 
-/// Everything the executor's semaphores and memory classes are currently doing, for metrics and for
-/// tests that need a progress guarantee rather than a sleep.
+/// Everything the executor's semaphores, memory classes and the node's total are currently doing,
+/// for metrics and for tests that need a progress guarantee rather than a sleep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutorSnapshot {
     pub limits: OperationLimits,
@@ -185,14 +195,11 @@ pub struct ExecutorSnapshot {
     pub control: CpuSemaphoreSnapshot,
     pub management_memory: MemoryBudgetSnapshot,
     pub commands_memory: MemoryBudgetSnapshot,
-    pub relay_memory: MemoryBudgetSnapshot,
     pub state_read_memory: MemoryBudgetSnapshot,
     pub state_read_cache_memory: MemoryBudgetSnapshot,
-    pub bulk_memory: MemoryBudgetSnapshot,
-    pub bulk_window_memory: MemoryBudgetSnapshot,
-    pub restore_metadata_memory: MemoryBudgetSnapshot,
     pub credentials_memory: MemoryBudgetSnapshot,
-    pub intake_memory: MemoryBudgetSnapshot,
+    /// The node's total against Data and the extras, and the requests that wait for room in it.
+    pub data: DataSnapshot,
 }
 
 impl ExecutorSnapshot {
@@ -215,17 +222,12 @@ impl ExecutorSnapshot {
     }
 
     /// All independent memory pools, including active and retained materialized reads.
-    pub fn memory_classes(&self) -> [(MemoryClass, MemoryBudgetSnapshot); 10] {
+    pub fn memory_classes(&self) -> [(MemoryClass, MemoryBudgetSnapshot); 5] {
         [
             (MemoryClass::Management, self.management_memory),
-            (MemoryClass::Intake, self.intake_memory),
             (MemoryClass::Commands, self.commands_memory),
-            (MemoryClass::Relay, self.relay_memory),
             (MemoryClass::StateRead, self.state_read_memory),
             (MemoryClass::StateReadCache, self.state_read_cache_memory),
-            (MemoryClass::Bulk, self.bulk_memory),
-            (MemoryClass::BulkWindow, self.bulk_window_memory),
-            (MemoryClass::RestoreMetadata, self.restore_metadata_memory),
             (MemoryClass::Credentials, self.credentials_memory),
         ]
     }
@@ -249,6 +251,54 @@ impl Executor {
             inner: Arc::clone(&self.inner),
             scope: self.scope.clone(),
             waits: Some(waits.clone()),
+            quiesce: self.quiesce.clone(),
+        }
+    }
+
+    /// A new quiesce scope of this node, for the work of one unit. Its owner engages it while a
+    /// quiesce holds the unit, and the unit's work runs through [`Self::within_quiesce_scope`],
+    /// which counts what the work holds where this handle counts it.
+    pub fn quiesce_scope(&self) -> QuiesceScope {
+        QuiesceScope::of(self.held_memory().clone())
+    }
+
+    /// A handle on the same semaphores, budgets and allowances whose charges against the node's
+    /// total, and the holders that resolve their line through it, count for `memory`, an account of
+    /// this node. It admits as the node's own work is admitted: no quiesce engages it. A held memory
+    /// of another node leaves what the handle counts for as it is.
+    pub fn counting_for(&self, memory: &HeldMemory) -> Self {
+        self.within_quiesce_scope(&QuiesceScope::of(memory.clone()))
+    }
+
+    /// This handle for work its unit does beside what a quiesce of the unit holds: it is admitted
+    /// as the node's own work is, also while the scope this handle runs within is engaged. What it
+    /// holds counts where this handle counts it.
+    pub fn outside_quiesce(&self) -> Self {
+        self.counting_for(self.held_memory())
+    }
+
+    /// The scope a charge taken through this handle keeps: its own, or the node's.
+    pub(crate) fn charge_scope(&self) -> &QuiesceScope {
+        self.quiesce.as_ref().unwrap_or(&self.inner.node_scope)
+    }
+
+    /// A handle on the same semaphores, budgets and allowances whose charges against the node's
+    /// total belong to the work `scope` stands for: while a quiesce holds the scope, a charge of
+    /// accepted work whose own extra is full may go on into the Quiesce Extra. It admits exactly as
+    /// this handle does otherwise, and counts what its work holds where the scope was made to count
+    /// it. A scope of no executor, or of another node, leaves the handle's own scope: engaging it
+    /// lets nothing through here.
+    pub fn within_quiesce_scope(&self, scope: &QuiesceScope) -> Self {
+        let quiesce = if scope.belongs_to(&self.inner.held) {
+            Some(scope.clone())
+        } else {
+            self.quiesce.clone()
+        };
+        Self {
+            inner: Arc::clone(&self.inner),
+            scope: self.scope.clone(),
+            waits: self.waits.clone(),
+            quiesce,
         }
     }
 
@@ -274,8 +324,11 @@ impl Executor {
     }
 
     fn from_validated(validated: ValidatedConfig, blocking_runtime: BlockingRuntime) -> Self {
+        let held = HeldMemory::limited(validated.data);
+        let node_scope = QuiesceScope::of(held.clone());
         Self {
             scope: None,
+            quiesce: None,
             inner: Arc::new(ExecutorInner {
                 data_path: CpuPermits::new(CpuSemaphore::DataPath, validated.permits.data_path),
                 password: CpuPermits::new(CpuSemaphore::Password, validated.permits.password),
@@ -294,8 +347,6 @@ impl Executor {
                     MemoryClass::Commands,
                     validated.budgets.commands,
                 ),
-                intake_memory: MemoryBudget::new(MemoryClass::Intake, validated.budgets.intake),
-                relay_memory: MemoryBudget::new(MemoryClass::Relay, validated.budgets.relay),
                 state_read_memory: MemoryBudget::new(
                     MemoryClass::StateRead,
                     validated.budgets.state_read,
@@ -304,30 +355,24 @@ impl Executor {
                     MemoryClass::StateReadCache,
                     validated.budgets.state_read_cache,
                 ),
-                bulk_memory: MemoryBudget::new(MemoryClass::Bulk, validated.budgets.bulk),
-                bulk_window_memory: MemoryBudget::new(
-                    MemoryClass::BulkWindow,
-                    validated.budgets.bulk_window,
-                ),
-                restore_metadata_memory: MemoryBudget::new(
-                    MemoryClass::RestoreMetadata,
-                    validated.budgets.restore_metadata,
-                ),
                 credentials_memory: MemoryBudget::new(
                     MemoryClass::Credentials,
                     validated.budgets.credentials,
                 ),
                 limits: validated.limits,
-                held: HeldMemory::new(),
+                held,
+                node_scope,
             }),
             waits: None,
         }
     }
 
-    /// The node's total of the memory its graphs hold, and its line for each kind of holder. A
-    /// holder resolves its line here when it is bound.
+    /// The memory the node's graphs hold, with a line for each kind of holder, as this handle counts
+    /// it: for the account its quiesce scope was made for, or for the node alone. A holder resolves
+    /// its line here when it is bound.
     pub fn held_memory(&self) -> &HeldMemory {
-        &self.inner.held
+        let of_scope = self.quiesce.as_ref().and_then(QuiesceScope::memory);
+        of_scope.unwrap_or(&self.inner.held)
     }
 
     /// The per-operation maxima every decoder and writer bounds itself by.
@@ -335,77 +380,171 @@ impl Executor {
         &self.inner.limits
     }
 
-    /// Groups bulk quanta for one read while leaving room for a preceding batch still in flight.
-    /// The capacity is immutable; deriving this bound reads no admission counters or locks.
-    pub fn bulk_read_batch_bytes(&self, chunks: std::num::NonZeroU32) -> u64 {
-        let pair_capacity = self.budget(MemoryClass::Bulk).capacity_bytes() / 2;
-        self.limits()
-            .bulk_chunk_bytes
-            .as_u64()
-            .checked_mul(u64::from(chunks.get()))
-            .assured("the validated bulk quantum and batch count each fit u32")
-            .min(pair_capacity)
-    }
-
-    /// Charge `bytes` to `class` only if the class has room for them now, without waiting.
+    /// Charge `bytes` to `charge` only if its budget has room for them now, without waiting.
     ///
     /// This is for an optional extra that proceeds without its charge, such as a read cache that
     /// retains a snapshot only when room is free. Work that needs its charge waits for it with
-    /// [`Self::reserve`]: a full class is backpressure, never a reason to refuse work.
+    /// [`Self::reserve`]: a full budget is backpressure, never a reason to refuse work.
     pub fn try_reserve(
         &self,
-        class: MemoryClass,
+        charge: impl Into<Charge>,
         bytes: u64,
     ) -> Result<Reservation, Report<AdmissionError>> {
-        self.budget(class).try_reserve(bytes)
+        match charge.into() {
+            Charge::Class(class) => self.budget(class).try_reserve(bytes),
+            Charge::Data(kind) => {
+                if let Some(allowance) = self.data_allowance(kind) {
+                    return allowance.reserve(bytes, false);
+                }
+                let above = self
+                    .inner
+                    .held
+                    .total()
+                    .try_take(bytes, self.request(kind))?;
+                Ok(self.data_reservation(kind, bytes, above))
+            }
+        }
     }
 
-    /// A charge of no bytes in `class`, for a job that allocates nothing beyond input that carries
-    /// its own charge. It is granted at once whatever the class holds, so an owner that holds part
-    /// of the class never waits for it.
-    pub fn charge_nothing(&self, class: MemoryClass) -> Reservation {
-        self.budget(class).nothing()
+    /// A charge of no bytes to `charge`, for a job that allocates nothing beyond input that carries
+    /// its own charge. It is granted at once whatever the budget holds, so an owner that holds part
+    /// of the budget never waits for it.
+    pub fn charge_nothing(&self, charge: impl Into<Charge>) -> Reservation {
+        match charge.into() {
+            Charge::Class(class) => self.budget(class).nothing(),
+            Charge::Data(kind) => match self.data_allowance(kind) {
+                Some(allowance) => allowance.nothing(),
+                None => self.data_reservation(kind, 0, Default::default()),
+            },
+        }
     }
 
-    /// Charge `bytes` to `class`, waiting behind the operations already holding it. The caller's
-    /// own deadline bounds the wait: dropping this future releases the place in line.
+    /// Charge `bytes` to `charge`, waiting for room behind the requests that come first. The
+    /// caller's own deadline bounds the wait: dropping this future releases the place in line.
     pub async fn reserve(
         &self,
-        class: MemoryClass,
+        charge: impl Into<Charge>,
         bytes: u64,
     ) -> Result<Reservation, Report<AdmissionError>> {
-        self.budget(class).reserve(bytes, self.waits.as_ref()).await
+        match charge.into() {
+            Charge::Class(class) => self.budget(class).reserve(bytes, self.waits.as_ref()).await,
+            Charge::Data(kind) => {
+                if let Some(allowance) = self.data_allowance(kind) {
+                    return allowance.reserve(bytes, true);
+                }
+                let above = self
+                    .inner
+                    .held
+                    .total()
+                    .take(bytes, self.request(kind), self.waits.as_ref())
+                    .await?;
+                Ok(self.data_reservation(kind, bytes, above))
+            }
+        }
     }
 
-    /// Charge `class` the admission token, [`ADMISSION_TOKEN_BYTES`], for a job whose memory the
-    /// caller cannot charge up front, waiting behind the operations already holding the class as
-    /// [`Self::reserve`] does.
+    /// Charge `charge` the admission token, [`ADMISSION_TOKEN_BYTES`], for a job whose memory the
+    /// caller cannot charge up front, waiting for room as [`Self::reserve`] does.
     pub async fn reserve_admission(
         &self,
-        class: MemoryClass,
+        charge: impl Into<Charge>,
     ) -> Result<Reservation, Report<AdmissionError>> {
-        self.reserve(class, ADMISSION_TOKEN_BYTES).await
+        self.reserve(charge, ADMISSION_TOKEN_BYTES).await
     }
 
-    /// Charge `class` for an allocation the caller already holds, and take ownership of it. The
+    /// Back an incoming transfer before opening it. If it uses the Transfer Extra,
+    /// leave room for a response to an already backed stream in the other direction.
+    /// The fixed charge uses the node's normal transfer accounting and can be split into
+    /// the window and the receive buffers it covers.
+    pub async fn reserve_transfer_receive(
+        &self,
+        bytes: u64,
+        send_headroom: u64,
+    ) -> Result<Reservation, Report<AdmissionError>> {
+        let kind = DataKind::Transfer;
+        let limits = self.data_limits();
+        let capacity = limits
+            .ceiling(kind)
+            .verified("the executor validated the transfer ceiling")
+            .checked_sub(send_headroom.min(limits.transfer_extra.as_u64()))
+            .verified("transfer capacity includes the transfer extra");
+        if bytes > capacity {
+            return Err(Report::new(AdmissionError::ExceedsBudget {
+                class: Charge::Data(kind).as_str(),
+                requested: bytes,
+                capacity,
+            }));
+        }
+        let request = DataRequest {
+            kind,
+            quiesce: None,
+            receive_headroom: Some(send_headroom),
+        };
+        let above = self
+            .inner
+            .held
+            .total()
+            .take(bytes, request, self.waits.as_ref())
+            .await?;
+        Ok(self.data_reservation(kind, bytes, above))
+    }
+
+    /// Charge `charge` for an allocation the caller already holds, and take ownership of it. The
     /// bytes are not copied: the charge simply starts covering them.
     pub async fn charge_owned(
         &self,
-        class: MemoryClass,
+        charge: impl Into<Charge>,
         bytes: Vec<u8>,
     ) -> Result<ChargedBytes, Report<AdmissionError>> {
-        let reservation = self.reserve(class, bytes.len().arch_into()).await?;
+        let reservation = self.reserve(charge, bytes.len().arch_into()).await?;
         Ok(ChargedBytes::from_owned(bytes, reservation))
     }
 
-    /// The same, refusing rather than waiting when the class is full.
+    /// The same, refusing rather than waiting when the budget is full.
     pub fn try_charge_owned(
         &self,
-        class: MemoryClass,
+        charge: impl Into<Charge>,
         bytes: Vec<u8>,
     ) -> Result<ChargedBytes, Report<AdmissionError>> {
-        let reservation = self.try_reserve(class, bytes.len().arch_into())?;
+        let reservation = self.try_reserve(charge, bytes.len().arch_into())?;
         Ok(ChargedBytes::from_owned(bytes, reservation))
+    }
+
+    /// What a request of `kind` through this handle asks the node's total for.
+    fn request(&self, kind: DataKind) -> DataRequest<'_> {
+        DataRequest {
+            kind,
+            quiesce: self.quiesce.as_ref(),
+            receive_headroom: None,
+        }
+    }
+
+    /// A charge of `bytes` of `kind` the node's total granted with `above` past Data.
+    fn data_reservation(
+        &self,
+        kind: DataKind,
+        bytes: u64,
+        above: crate::data::DataAbove,
+    ) -> Reservation {
+        Reservation::data(kind, bytes, above, self.charge_scope().clone())
+    }
+
+    /// The node's Data and extras.
+    pub fn data_limits(&self) -> DataLimits {
+        self.inner
+            .held
+            .total()
+            .limits()
+            .assured("an executor's total is always limited")
+    }
+
+    /// What the node's total holds against Data and the extras now, and what waits for room in it.
+    pub fn data_memory(&self) -> DataSnapshot {
+        self.inner
+            .held
+            .total()
+            .snapshot()
+            .assured("an executor's total is always limited")
     }
 
     /// Run one CPU job that cannot yield in `form`, holding `reservation` until the work exits. An
@@ -503,6 +642,23 @@ impl Executor {
         .await
     }
 
+    /// Run synchronous file work as [`Self::run_blocking`] does, but only while a shared thread is
+    /// free. With every thread taken the job never starts and the caller learns so at once, so work
+    /// that only observes the node waits behind no call that already holds a thread. The count of
+    /// jobs keeps no place: a job handed over at the same moment can take the last free thread, and
+    /// this one then waits for a thread as any other does.
+    pub async fn run_blocking_if_free<T: Send + 'static>(
+        &self,
+        reservation: Reservation,
+        job: impl FnOnce(Reservation, &Cancellation) -> T + Send + 'static,
+    ) -> Result<Option<T>, Report<ExecutionError>> {
+        if !self.inner.blocking_runtime.has_free_shared_thread() {
+            return Ok(None);
+        }
+        let outcome = self.run_blocking(reservation, job).await?;
+        Ok(Some(outcome))
+    }
+
     /// Register cleanup on the submitting runtime before creating a resource that needs blocking
     /// cleanup. The resource can be released from any thread, including an executor worker.
     pub fn defer_blocking_cleanup(&self) -> DeferredBlockingCleanup {
@@ -553,14 +709,10 @@ impl Executor {
             control: self.inner.control.snapshot(),
             management_memory: self.inner.management_memory.snapshot(),
             commands_memory: self.inner.commands_memory.snapshot(),
-            relay_memory: self.inner.relay_memory.snapshot(),
             state_read_memory: self.inner.state_read_memory.snapshot(),
             state_read_cache_memory: self.inner.state_read_cache_memory.snapshot(),
-            bulk_memory: self.inner.bulk_memory.snapshot(),
-            bulk_window_memory: self.inner.bulk_window_memory.snapshot(),
-            restore_metadata_memory: self.inner.restore_metadata_memory.snapshot(),
             credentials_memory: self.inner.credentials_memory.snapshot(),
-            intake_memory: self.inner.intake_memory.snapshot(),
+            data: self.data_memory(),
         }
     }
 
@@ -576,39 +728,63 @@ impl Executor {
         self.class_budget(class).snapshot()
     }
 
-    /// Wait for a share of `bytes` of `class` for one operation's whole working set, and return
-    /// an executor through which every charge of that class the operation takes is drawn from the
+    /// What the budget of `charge` holds now: what its class reserves, or the node's total, which
+    /// holds every charge of work in motion and the bytes its holders keep.
+    pub fn reserved(&self, charge: impl Into<Charge>) -> u64 {
+        match charge.into() {
+            Charge::Class(class) => self.memory(class).reserved_bytes,
+            Charge::Data(_) => self.inner.held.total().bytes(),
+        }
+    }
+
+    /// Wait for `bytes` against `charge` for one operation's whole working set, and return
+    /// an executor through which every reservation of that kind the operation takes is drawn from the
     /// share.
     ///
     /// Nothing waits within the share: a charge it has no room for fails with the
     /// [`Shortfall`](crate::Shortfall)
     /// the operation needs, everything it holds included, and the operation's owner gives
     /// everything back and waits for a share that large. So the operation waits for room once,
-    /// while it holds nothing of the class, and never behind its own charges. Other classes, the
+    /// while it holds none of the share, and never behind its own charges. Other budgets, the
     /// workers and the limits are this executor's. The share is held until the returned executor
     /// and everything drawn through it are gone.
     pub async fn reserve_allowance(
         &self,
-        class: MemoryClass,
+        charge: impl Into<Charge>,
         bytes: u64,
     ) -> Result<Executor, Report<AdmissionError>> {
-        let share = self.reserve(class, bytes).await?;
+        let share = self.reserve(charge, bytes).await?;
         Ok(self.allowance_of(share))
     }
 
-    /// An executor through which every charge of `share`'s class is drawn from `share`, as through
-    /// one [`Self::reserve_allowance`] returns, for an operation that took its share together with
-    /// another charge of the class and split the two.
+    /// An executor through which reservations of the same kind as `share` are drawn from it.
+    /// Use this when an operation admits a working set and another allocation together.
     pub fn allowance_of(&self, share: Reservation) -> Executor {
         Self {
             inner: Arc::clone(&self.inner),
             scope: Some(StdArc::new(AllowanceScope {
-                budget: MemoryBudget::allowance(share),
+                allowance: Allowance::new(share),
                 outer: self.scope.clone(),
             })),
-            // Work drawn from the allowance still tells this handle's owner while it waits.
+            // Work drawn from the allowance still tells this handle's owner while it waits, and
+            // still belongs to its quiesce scope.
             waits: self.waits.clone(),
+            quiesce: self.quiesce.clone(),
         }
+    }
+
+    /// Give one bounded operation its own scratch limit. Its buffers never wait on a node
+    /// memory class. Use only where the operation itself bounds what it can retain.
+    pub fn within_bounded_scratch(&self, class: MemoryClass, max_bytes: u32) -> Executor {
+        let max_bytes = max_bytes.min(
+            u32::try_from(nervix_primitives::sync::Semaphore::MAX_PERMITS).unwrap_or(u32::MAX),
+        );
+        let mut executor = self.clone();
+        executor.scope = Some(StdArc::new(AllowanceScope {
+            allowance: Allowance::Class(MemoryBudget::bounded_scratch(class, max_bytes)),
+            outer: self.scope.clone(),
+        }));
+        executor
     }
 
     /// The budget a charge of `class` taken through this executor comes from: the innermost
@@ -616,42 +792,77 @@ impl Executor {
     fn budget(&self, class: MemoryClass) -> &MemoryBudget {
         let mut scope = self.scope.as_deref();
         while let Some(allowance) = scope {
-            if allowance.budget.class() == class {
-                return &allowance.budget;
+            if let Allowance::Class(budget) = &allowance.allowance
+                && budget.class() == class
+            {
+                return budget;
             }
             scope = allowance.outer.as_deref();
         }
         self.class_budget(class)
     }
 
-    /// The most a charge of `class` taken through this executor can ever be: the share of the
-    /// innermost allowance of that class it draws from, or the whole class.
-    pub(crate) fn budget_capacity(&self, class: MemoryClass) -> u64 {
-        self.budget(class).capacity_bytes()
+    fn data_allowance(&self, kind: DataKind) -> Option<&StdArc<DataAllowance>> {
+        let mut scope = self.scope.as_deref();
+        while let Some(allowance) = scope {
+            if let Allowance::Data(data) = &allowance.allowance
+                && data.kind() == kind
+            {
+                return Some(data);
+            }
+            scope = allowance.outer.as_deref();
+        }
+        None
     }
 
-    /// The largest share a required charge of `class` taken through this executor found missing,
-    /// when this executor is within an allowance of that class and one did.
+    /// The kind already admitted for the operation calling a shared codec or storage helper.
+    /// A helper called on its own uses its usual kind.
+    pub fn working_data_kind(&self, default: DataKind) -> DataKind {
+        let mut scope = self.scope.as_deref();
+        while let Some(allowance) = scope {
+            if let Allowance::Data(data) = &allowance.allowance {
+                return data.kind();
+            }
+            scope = allowance.outer.as_deref();
+        }
+        default
+    }
+
+    /// The most a charge of `charge` taken through this executor can ever be: the share of the
+    /// innermost allowance of its class it draws from, or the whole class, or the most its kind may
+    /// ever hold of the node's total.
+    pub fn budget_capacity(&self, charge: impl Into<Charge>) -> u64 {
+        match charge.into() {
+            Charge::Class(class) => self.budget(class).capacity_bytes(),
+            Charge::Data(kind) => match self.data_allowance(kind) {
+                Some(allowance) => allowance.capacity_bytes(),
+                None => self
+                    .data_limits()
+                    .ceiling(kind)
+                    .assured("an executor's limits were validated to add up to a byte count"),
+            },
+        }
+    }
+
+    /// The largest share that a required reservation against `charge` could not draw
+    /// from this executor's allowance.
     ///
     /// The operation the allowance belongs to runs again within a larger share, whatever it made of
     /// the refusal. An operation of independent steps reads this to stop at the step that ran short,
     /// rather than take steps whose outcome is dropped.
-    pub fn allowance_shortfall(&self, class: MemoryClass) -> Option<u64> {
-        let budget = self.budget(class);
-        budget.allowance_hold()?.shortfall()
+    pub fn allowance_shortfall(&self, charge: impl Into<Charge>) -> Option<u64> {
+        match charge.into() {
+            Charge::Class(class) => self.budget(class).allowance_hold()?.shortfall(),
+            Charge::Data(kind) => self.data_allowance(kind)?.shortfall(),
+        }
     }
 
     fn class_budget(&self, class: MemoryClass) -> &MemoryBudget {
         match class {
             MemoryClass::Management => &self.inner.management_memory,
-            MemoryClass::Intake => &self.inner.intake_memory,
             MemoryClass::Commands => &self.inner.commands_memory,
-            MemoryClass::Relay => &self.inner.relay_memory,
             MemoryClass::StateRead => &self.inner.state_read_memory,
             MemoryClass::StateReadCache => &self.inner.state_read_cache_memory,
-            MemoryClass::Bulk => &self.inner.bulk_memory,
-            MemoryClass::BulkWindow => &self.inner.bulk_window_memory,
-            MemoryClass::RestoreMetadata => &self.inner.restore_metadata_memory,
             MemoryClass::Credentials => &self.inner.credentials_memory,
         }
     }

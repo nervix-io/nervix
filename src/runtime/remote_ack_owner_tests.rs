@@ -13,6 +13,7 @@
 use futures_util::FutureExt as _;
 
 use super::*;
+use crate::runtime::fill_room_for;
 
 /// The process epoch of the receiver run that admits the fixtures' records.
 const RECEIVER_RUN: u64 = 11;
@@ -42,7 +43,7 @@ fn remote_ack_owner_cost() {
                 let registrations = owners
                     .register_acks(&executor, receiver(), acks)
                     .assured("completed deliveries return their routing positions");
-                peak_bytes = peak_bytes.max(executor.snapshot().relay_memory.reserved_bytes);
+                peak_bytes = peak_bytes.max(executor.snapshot().data.total_bytes);
                 for id in registrations.into_iter().flatten() {
                     owners.admit_ack(id, RECEIVER_RUN);
                     assert!(owners.report_ack(id));
@@ -53,15 +54,15 @@ fn remote_ack_owner_cost() {
                 for completion in completions {
                     assert_eq!(completion.wait().now_or_never(), Some(AckOutcome::Ack));
                 }
-                assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+                assert_eq!(executor.snapshot().data.total_bytes, 0);
                 timings.push(delivery_start.elapsed().as_nanos());
             }
             let elapsed = start.elapsed();
             let timings = SortedVec::from_unsorted(timings);
             println!(
                 "remote-ack-owner rows={rows} sample={sample} deliveries={} ns_per_ack={} \
-                 p50_delivery_ns={} p95_delivery_ns={} p99_delivery_ns={} peak_relay_bytes={} \
-                 retained_relay_bytes=0",
+                 p50_delivery_ns={} p95_delivery_ns={} p99_delivery_ns={} peak_total_bytes={} \
+                 retained_total_bytes=0",
                 timings.len(),
                 elapsed.as_nanos()
                     / u128::try_from(rows * timings.len()).assured("bounded sample size"),
@@ -151,14 +152,11 @@ fn a_sweep_visits_only_the_positions_a_side_has_claimed() {
 fn a_wide_delivery_uses_row_positions_and_refusal_returns_its_memory() {
     let owners = RemoteDispatchRegistry::new(1);
     let executor = Executor::default();
-    let capacity = executor.snapshot().relay_memory.capacity_bytes;
-    let occupied = executor
-        .try_reserve(MemoryClass::Relay, capacity)
-        .assured("the fixture reserves exactly its relay budget");
+    let occupied = fill_room_for(&executor, nervix_execution::DataKind::Transfer);
     let (first, completion) = AckSet::root();
     let refused = owners
         .register_acks(&executor, receiver(), vec![first.clone()])
-        .expect_err("charged record state cannot exceed the relay budget");
+        .expect_err("charged record state cannot exceed the room for transfer work");
     assert_eq!(
         *refused.current_context(),
         RemoteDispatchError::CorrelationMemory
@@ -186,11 +184,11 @@ fn a_wide_delivery_uses_row_positions_and_refusal_returns_its_memory() {
     assert!(owners.register_ack(&executor, receiver(), refused).is_err());
     drop(refused_completion);
     assert!(owners.resolve_ack(last, AckOutcome::Ack));
-    assert!(executor.snapshot().relay_memory.reserved_bytes > 0);
+    assert!(executor.snapshot().data.total_bytes > 0);
     assert!(owners.resolve_ack(first, AckOutcome::Ack));
     assert_eq!(completion.wait().now_or_never(), Some(AckOutcome::Ack));
     assert_eq!(last_completion.wait().now_or_never(), Some(AckOutcome::Ack));
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(executor.snapshot().data.total_bytes, 0);
     assert_eq!(owners.deliveries.len(), 1);
     assert_eq!(
         owners
@@ -291,7 +289,7 @@ fn record_outcomes_are_independent_and_the_delivery_releases_its_memory_last() {
     let first = ids[0].assured("the first row carries a record acknowledgement");
     let second = ids[2].assured("the third row carries a record acknowledgement");
     assert_eq!(ids[1], None);
-    assert!(executor.snapshot().relay_memory.reserved_bytes > 0);
+    assert!(executor.snapshot().data.total_bytes > 0);
     let (admission, updates) = owners
         .register_admission()
         .assured("record capacity leaves independent admission room");
@@ -309,7 +307,7 @@ fn record_outcomes_are_independent_and_the_delivery_releases_its_memory_last() {
         second_wait.as_mut().now_or_never(),
         Some(AckOutcome::NoAck("emitter refused".to_string()))
     );
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(executor.snapshot().data.total_bytes, 0);
     assert!(owners.resolve_ack(admission, AckOutcome::Ack));
     assert!(matches!(*updates.borrow(), RelayAdmissionUpdate::Admitted));
 }
@@ -349,7 +347,7 @@ fn ended_admissions_and_unadmitted_deliveries_return_their_capacity() {
         RelayAdmissionUpdate::Rejected(_)
     ));
     assert!(owners.register_admission().is_err());
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(executor.snapshot().data.total_bytes, 0);
 }
 
 #[test]
@@ -385,6 +383,52 @@ fn shutdown_resolves_live_records_and_exhaustion_seals_a_generation() {
         CorrelationSlot::Closed
     ));
     drop(completion);
+}
+
+#[test]
+fn report_delivery_alive_refreshes_every_remaining_row_even_after_row_zero_resolves() {
+    let owners = RemoteDispatchRegistry::new(2);
+    let executor = Executor::default();
+    let (acks, mut completions): (Vec<_>, Vec<_>) = (0..4).map(|_| AckSet::root()).unzip();
+    let registrations = owners
+        .register_acks(&executor, receiver(), acks)
+        .assured("the fixture has free delivery positions");
+    let ids: Vec<u64> = registrations
+        .into_iter()
+        .map(|id| id.assured("every row is registered"))
+        .collect();
+    for &id in &ids {
+        owners.admit_ack(id, RECEIVER_RUN);
+    }
+
+    // Resolve row zero first; row zero's id still names the delivery's route for the remaining rows.
+    assert!(owners.resolve_ack(ids[0], AckOutcome::Ack));
+    assert_eq!(
+        completions[0].wait_for_progress().now_or_never(),
+        Some(AckProgress::Complete(AckOutcome::Ack))
+    );
+
+    assert!(owners.report_delivery_alive(ids[0]));
+    for completion in &mut completions[1..] {
+        assert_eq!(
+            completion.wait_for_progress().now_or_never(),
+            Some(AckProgress::Alive),
+            "every still-pending row receives the delivery-level keepalive"
+        );
+    }
+
+    // Resolve remaining rows; a late DeliveryAlive for the retired delivery is ignored cleanly.
+    for &id in &ids[1..] {
+        assert!(owners.resolve_ack(id, AckOutcome::Ack));
+    }
+    assert!(!owners.report_delivery_alive(ids[0]));
+
+    // Admission slots are not record deliveries.
+    let (admission_id, _updates) = owners
+        .register_admission()
+        .assured("the fixture has admission room");
+    assert!(!owners.report_delivery_alive(admission_id));
+    assert!(owners.resolve_ack(admission_id, AckOutcome::Ack));
 }
 
 #[test]

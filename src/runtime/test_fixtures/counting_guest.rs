@@ -99,6 +99,7 @@ impl CountingGuest {
             module: WasmBranchModule {
                 processor: named("counting_guest"),
                 branch: None,
+                lifetime: nervix_branches::BranchLifetime::new(None),
                 resource: nervix_models::ResourceId::new(
                     named("events"),
                     named("counting_guest"),

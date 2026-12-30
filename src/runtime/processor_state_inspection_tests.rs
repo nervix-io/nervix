@@ -50,7 +50,30 @@ impl ProcessorBranchTask {
     }
 }
 
+impl SelectedStateBranch {
+    /// What the branch answers an inspection with.
+    pub(in crate::runtime) async fn inspected(
+        &self,
+    ) -> error_stack::Result<HeldRowsView, BranchStateReadError> {
+        self.task().inspected().await
+    }
+}
+
 impl HeldRowsView {
+    /// The records a correlator branch keeps waiting, or nothing for a branch of another kind.
+    pub(in crate::runtime) fn waiting_records(&self) -> Option<Vec<RuntimeRow>> {
+        let Self::Correlator(_) = self else {
+            return None;
+        };
+        let mut records = Vec::new();
+        self.visit(|held| {
+            if let HeldRows::Record(record) = held {
+                records.push(record.row.clone());
+            }
+        });
+        Some(records)
+    }
+
     /// How many rows the view shows.
     pub(in crate::runtime) fn rows(&self) -> usize {
         let mut rows = 0;
@@ -373,18 +396,21 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
         task: Mutex::new(None),
         continued_copy: None,
         claimed: None,
+        wasm_generation: None,
+        claim_rest: None,
+        claimed_copy: None,
     };
     (branch, received)
 }
 
 /// What a test unit runs. A branch that ends changes it before its task goes away, as the unit
 /// that ends it does.
-type Running = Arc<Mutex<ProcessorBranches>>;
+type Running = Arc<Mutex<ProcessorParts>>;
 
 fn list(running: &Running, key: Option<BranchKey>) -> mpsc::Receiver<ProcessorBranchCommand> {
     let (branch, commands) = branch_channels();
     let slot = ProcessorBranchSlot::Live(branch);
-    running.lock().insert_restored(key, at(0), 1, slot);
+    running.lock().restored(key, at(0), 1, slot);
     commands
 }
 
@@ -413,7 +439,12 @@ impl HoldingUnit {
     fn of_tenants<'a>(kind: ModelKind, tenants: impl IntoIterator<Item = &'a str>) -> Self {
         let runtime = Runtime::default();
         let mut node = TableNode::of_tenants(runtime, kind, "held_notifications", tenants);
-        let running: Running = Arc::new(Mutex::new(ProcessorBranches::new()));
+        let running: Running = Arc::new(Mutex::new(ProcessorParts::over_named_partition(
+            &node.runtime,
+            &node.domain,
+            &named("test_branch"),
+            &NodeUnitRef::new(node.node.clone(), Unit::SINGLE),
+        )));
         let mut asked = node.take_reads();
         let restore = node.restore.subscribe();
         let instances = running.clone();
@@ -431,6 +462,9 @@ impl HoldingUnit {
                     }
                     ProcessorUnitRead::LocateBranches(_) => {
                         panic!("no statement changes the state of this unit")
+                    }
+                    ProcessorUnitRead::CheckTakenOver { .. } => {
+                        panic!("no partition transition checks takeover on this unit")
                     }
                     ProcessorUnitRead::PartitionOfBranch(_) => {
                         panic!("this unit offers no branch to another partition")
@@ -1042,7 +1076,7 @@ async fn rows_beyond_the_bulk_memory_arrive_page_after_page() {
     const WIDTH: usize = 1024 * 1024;
     let unit = HoldingUnit::of_tenants(ModelKind::Reorderer, ["acme"]);
     let executor = unit.node.runtime.inspection_executor();
-    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let capacity = executor.memory(MemoryClass::Commands).capacity_bytes;
     let width = u64::try_from(WIDTH).assured("a note's length fits u64");
     let held = capacity / width + 8;
     let batches = (0..held).map(|sequence| sequence..sequence + 1);

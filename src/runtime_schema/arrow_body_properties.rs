@@ -20,7 +20,7 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain};
-use nervix_execution::{ChargedBytes, ExecutionConfig, Executor, MemoryClass, OperationLimits};
+use nervix_execution::{ChargedBytes, DataKind, ExecutionConfig, Executor, OperationLimits};
 use nervix_primitives::sync::StdArc;
 use rstest::rstest;
 use ubyte::ByteUnit;
@@ -89,8 +89,8 @@ fn property_runtime() -> nervix_primitives::runtime::Runtime {
 
 fn charged(executor: &Executor, bytes: Vec<u8>) -> ChargedBytes {
     executor
-        .try_charge_owned(MemoryClass::Relay, bytes)
-        .assured("a bounded test body fits the relay budget")
+        .try_charge_owned(DataKind::Arriving, bytes)
+        .assured("a bounded test body fits Data")
 }
 
 /// The batch `sections` copies of `rows` decode into when a decoder concatenates them.
@@ -125,11 +125,15 @@ async fn encode_in_counted_room(executor: &Executor, batch: &RuntimeRecordBatch)
         .arrow_ipc_bound(executor)
         .assured("the rows of a generated batch are counted");
     let room = executor
-        .try_reserve(MemoryClass::Relay, counted)
-        .assured("a bounded test body fits the relay budget");
-    let free = executor.memory(MemoryClass::Relay).available_bytes();
+        .try_reserve(DataKind::Transfer, counted)
+        .assured("a bounded test body fits the transfer budget");
+    let free = executor
+        .data_limits()
+        .ceiling(DataKind::Transfer)
+        .assured("Data and the Transfer Extra fit in u64")
+        .saturating_sub(executor.data_memory().total_bytes);
     let _others = executor
-        .try_reserve(MemoryClass::Relay, free)
+        .try_reserve(DataKind::Transfer, free)
         .assured("other work takes what is free");
     let written = batch
         .encode_arrow_ipc_within(executor, room, RelayRoom::Exact)
@@ -275,11 +279,11 @@ fn bolero_arrow_bodies_restore_every_column_value_and_null() {
             });
             let snapshot = executor.snapshot();
             assert_eq!(
-                snapshot.relay_memory.reserved_bytes, 0,
-                "no relay charge outlives its body"
+                snapshot.data.total_bytes, 0,
+                "no charge in the node's total outlives its body"
             );
             assert_eq!(
-                snapshot.bulk_memory.reserved_bytes, 0,
+                snapshot.data.total_bytes, 0,
                 "no section charge outlives it"
             );
         });
@@ -326,11 +330,11 @@ fn bolero_damaged_arrow_bodies_are_refused_typed_or_decode_canonically() {
             });
             let snapshot = executor.snapshot();
             assert_eq!(
-                snapshot.relay_memory.reserved_bytes, 0,
-                "no relay charge outlives its body"
+                snapshot.data.total_bytes, 0,
+                "no charge in the node's total outlives its body"
             );
             assert_eq!(
-                snapshot.bulk_memory.reserved_bytes, 0,
+                snapshot.data.total_bytes, 0,
                 "no section charge outlives it"
             );
         });

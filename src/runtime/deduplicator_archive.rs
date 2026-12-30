@@ -21,9 +21,11 @@ use arrow_array::{
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, ChargedBytes, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, ChargedBytes, Executor, Reservation};
 use nervix_expiry_map::ExpiryMap;
-use nervix_models::{DecimalType, Timestamp, i256};
+use nervix_models::Timestamp;
+#[cfg(test)]
+use nervix_models::{DecimalType, i256};
 use nervix_primitives::sync::StdArc;
 
 use super::{
@@ -374,7 +376,8 @@ fn restored_key_fixed_bytes() -> u64 {
 /// groups do not cover it. Its text and byte values are copied out of the Arrow groups that hold
 /// them, so all of them together never exceed the groups, and one key's never exceed the largest of
 /// them.
-pub(crate) fn restored_keyspace_bytes(
+#[cfg(test)]
+fn restored_keyspace_bytes(
     keys: u64,
     schema: &ArrowSchema,
     groups: impl IntoIterator<Item = u64>,
@@ -456,7 +459,7 @@ impl ArchivedDeduplicatorKeys {
     pub(crate) fn new(executor: &Executor) -> Self {
         Self {
             recent_keys: ExpiryMap::new(),
-            charge: executor.charge_nothing(MemoryClass::RestoreMetadata),
+            charge: executor.charge_nothing(nervix_execution::DataKind::Source),
             charged_bytes: 0,
             largest_parts: 0,
             largest_key_bytes: 0,
@@ -473,9 +476,22 @@ impl ArchivedDeduplicatorKeys {
         self.encoded_bound
     }
 
-    /// Charge `bytes` more to the restore metadata budget before they are allocated. Growth the
-    /// budget has no room for now fails rather than waits: the keys already held cannot free it, so
-    /// the restore gives back everything it holds, keys included, before it waits for room.
+    /// Returns the optional growth headroom before the conversion opens another group or needs
+    /// its encoding buffer. The keys keep precisely what they occupy beside those allocations.
+    pub(crate) fn release_spare(&mut self, executor: &Executor) {
+        let charge = std::mem::replace(
+            &mut self.charge,
+            executor.charge_nothing(nervix_execution::DataKind::Source),
+        );
+        let (used, spare) = charge
+            .split(self.charged_bytes)
+            .verified("the admitted charge covers all the keys");
+        self.charge = used;
+        drop(spare);
+    }
+
+    /// Grow the keyspace's Data reservation by `bytes` before allocating. If it cannot grow now,
+    /// the restore releases the keys and its other reservations before waiting for room.
     fn charge_more(&mut self, bytes: u64) -> error_stack::Result<(), DeduplicatorArchiveError> {
         let target = self
             .charged_bytes
@@ -926,10 +942,8 @@ mod tests {
         ArchivedDeduplicatorKeys,
         error_stack::Result<(), DeduplicatorArchiveError>,
     ) {
-        let charge = executor
-            .reserve_admission(MemoryClass::Bulk)
-            .await
-            .assured("a one-byte test charge is admitted");
+        // The input is already built by the fixture. Only the admitted keys draw on Data.
+        let charge = executor.charge_nothing(nervix_execution::DataKind::Source);
         executor
             .run(
                 nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),
@@ -959,7 +973,7 @@ mod tests {
         keys.admit_encoding()
             .assured("a bounded keyspace's conversion is admitted");
         let charge = executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(nervix_execution::DataKind::Source)
             .await
             .assured("a one-byte test charge is admitted");
         executor
@@ -1034,11 +1048,11 @@ mod tests {
         let native = super::super::deduplicator::encode_deduplicator_snapshot(keys)
             .assured("bounded current keys encode");
         let mut writer = staging
-            .try_stage(u64::try_from(native.len()).assured("bounded native bytes fit"))
+            .stage(u64::try_from(native.len()).assured("bounded native bytes fit"))
             .await
             .assured("the native view has disk quota");
         let native = executor
-            .charge_owned(MemoryClass::Bulk, native)
+            .charge_owned(nervix_execution::DataKind::Source, native)
             .await
             .assured("bounded fixture bytes are admitted");
         writer
@@ -1217,7 +1231,7 @@ mod tests {
                     .build()
                     .assured("property runtime opens");
                 runtime.block_on(async {
-                    let before = executor.memory(MemoryClass::Bulk).reserved_bytes;
+                    let before = executor.reserved(nervix_execution::DataKind::Source);
                     let payload = keyspace
                         .encode_group(&executor, &schema, 0..1)
                         .await
@@ -1233,7 +1247,10 @@ mod tests {
                             .to_string()
                             .contains("schema does not match")
                     );
-                    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, before);
+                    assert_eq!(
+                        executor.reserved(nervix_execution::DataKind::Source),
+                        before
+                    );
                 });
             });
     }
@@ -1365,7 +1382,7 @@ mod tests {
                      {charged_bytes} of {most} bytes"
                 );
                 assert_eq!(
-                    executor.snapshot().restore_metadata_memory.reserved_bytes,
+                    executor.data_memory().total_bytes,
                     0,
                     "the resident keyspace's charge ends with its conversion"
                 );
@@ -1483,7 +1500,7 @@ mod tests {
         .assured("the key section has an addressable charge");
         let executor = executor();
         let section = executor
-            .try_reserve(MemoryClass::Bulk, charge.encoded)
+            .try_reserve(nervix_execution::DataKind::Source, charge.encoded)
             .assured("the idle bulk pool admits the encoded section");
         let (peak, written) = peak_of(|| {
             let (projection_peak, batch) = peak_of(|| {
@@ -1663,9 +1680,9 @@ mod tests {
     /// budget has no room for now are refused at once with what the conversion needs, rather than
     /// waited for beside the keys already held or grown uncharged.
     #[nervix_primitives::test]
-    async fn the_resident_keyspace_is_charged_to_restore_metadata_and_refused_when_full() {
+    async fn the_resident_keyspace_reports_the_data_it_needs() {
         let config = ExecutionConfig::default();
-        let budget = config.budgets.restore_metadata.as_u64();
+        let budget = config.data.data.as_u64();
         let executor = Executor::new(config).assured("default bounds are valid");
         let keys: ArrayRef = StdArc::new(StringArray::from(vec![
             Some("a".repeat(3 * 1024 * 1024)),
@@ -1677,7 +1694,7 @@ mod tests {
         let batch = archived_batch(keys, seen_at);
         let restored = ArchivedDeduplicatorKeys::new(&executor);
         assert_eq!(
-            executor.snapshot().restore_metadata_memory.reserved_bytes,
+            executor.data_memory().total_bytes,
             0,
             "a keyspace without keys holds nothing"
         );
@@ -1688,20 +1705,17 @@ mod tests {
             needed > 3 * 1024 * 1024 + 1024,
             "the resident keys' entries, parts and values are charged: {needed}"
         );
-        let charged = executor.snapshot().restore_metadata_memory.reserved_bytes;
+        let charged = executor.data_memory().total_bytes;
         assert!(
             (needed..=needed + RESIDENT_GROWTH_BYTES).contains(&charged),
             "the keys are charged, and at most one growth step ahead of them: {charged}"
         );
         drop(restored);
-        assert_eq!(
-            executor.snapshot().restore_metadata_memory.reserved_bytes,
-            0
-        );
+        assert_eq!(executor.data_memory().total_bytes, 0);
 
         // Room for exactly the keys holds them: growing ahead of them is optional.
         let occupied = executor
-            .try_reserve(MemoryClass::RestoreMetadata, budget - needed)
+            .try_reserve(nervix_execution::DataKind::Source, budget - needed)
             .assured("the test occupies the restore metadata budget but for the keys");
         let fits = ArchivedDeduplicatorKeys::new(&executor);
         let (fits, admitted) = admit_into(&executor, fits, batch.clone()).await;
@@ -1709,7 +1723,7 @@ mod tests {
         drop((occupied, fits));
 
         let occupied = executor
-            .try_reserve(MemoryClass::RestoreMetadata, budget - needed + 1)
+            .try_reserve(nervix_execution::DataKind::Source, budget - needed + 1)
             .assured("the test occupies one byte of the keys' room");
         let restored = ArchivedDeduplicatorKeys::new(&executor);
         let (restored, admitted) = admit_into(&executor, restored, batch).await;
@@ -1721,15 +1735,12 @@ mod tests {
         assert_eq!(
             nervix_execution::Shortfall::beneath(&error),
             Some(nervix_execution::Shortfall {
-                class: MemoryClass::RestoreMetadata,
+                charge: nervix_execution::DataKind::Source.into(),
                 needed,
             }),
             "the refusal names what the keys need"
         );
         drop((occupied, restored));
-        assert_eq!(
-            executor.snapshot().restore_metadata_memory.reserved_bytes,
-            0
-        );
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 }

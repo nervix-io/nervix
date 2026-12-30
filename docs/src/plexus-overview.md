@@ -23,6 +23,7 @@ connects the native endpoint grammar to a complete graph and its execution contr
 The current top-level surface includes:
 
 - domain lifecycle statements
+- saving a running domain on request, with `SYNC`
 - user statements
 - create/alter/drop model statements
 - reingestor lifecycle statements
@@ -36,6 +37,10 @@ The current top-level surface includes:
 restart. It runs outside domain transactions and needs no selected domain. See
 [Node Settings](node-settings.md#committed-parameter-changes) for the parameter names, value types,
 transition checks and bootstrap seed rules.
+
+`SYNC` has the state of the active domain saved, and copied to its replicas, while the domain runs
+on, and answers once all of it is as safe as the statement asks, such as `SYNC DURABLE TO OWNER;`.
+See [Saving A Domain On Request](domains-and-time.md#saving-a-domain-on-request).
 
 Creation selects the kind in one composed head, such as `HTTP ENDPOINT`, `WIRE JSON CODEC` or
 `KAFKA TOPIC INGESTOR`, followed by its name and that kind's body. Supported kinded alterations
@@ -71,8 +76,50 @@ The `<avro_type>` in a declared AVRO wire schema is one of `boolean`, `int`, `lo
 or CBOR `array` is bare; the codec's `ENCODE <field> AS ...` rule on a list field governs its
 innermost elements.
 
-A `CREATE USER` password needs at least 15 characters, each Unicode code point counted once, and at
-most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+A `CREATE USER` or `ALTER USER … SET PASSWORD` password needs at least 15 characters, each Unicode
+code point counted once, and at most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+Submit a password or access change on its own, outside a domain transaction. Any signed-in user can
+change their own password or reset one for another existing account. Another signed-in user can
+suspend (`ALTER USER <name> DISABLE;`) or restore (`ALTER USER <name> ENABLE;`) an existing account
+without changing its password, ownership, or labels; a user cannot disable themselves, and no
+operation may leave zero enabled accounts. Requesting the account's current access state succeeds
+with an unchanged outcome without ending sessions. The account keeps its labels and work.
+Each server ends the account's earlier sessions when it applies a password change or suspension, so
+a person or program using the account must sign in again after re-enablement or rotation. Repeating
+the same password still ends earlier sessions. Changing a disabled user's password or labels leaves
+it disabled.
+
+To inspect committed cluster accounts without exposing password material, Plexus provides four
+cluster-scoped read statements that work without `USE`, including beside an attached transaction:
+
+```plexus,ignore
+SHOW USERS [LIMIT <n> [AFTER <name>]] [FORMAT TEXT | JSON];
+SHOW CURRENT USER [FORMAT TEXT | JSON];
+DESCRIBE USER <name> [FORMAT TEXT | JSON];
+SHOW CREATE USER <name> [FORMAT TEXT | JSON];
+```
+
+- `SHOW USERS` returns one keyset-paged slice of the committed user directory at one applied
+  revision, ordered by canonical lower-case login name, with each account's effective access status
+  (`enabled` or `disabled`). When omitted, `LIMIT` defaults to the session collection limit; a positive `LIMIT`
+  above that bound is refused. `AFTER <name>` starts strictly after the canonical name. When more
+  entries remain or the session byte bound is reached, the page returns `next_after` to resume the
+  walk.
+- `SHOW CURRENT USER` returns the authenticated login name of the current session, kept distinct
+  from any account name being inspected.
+- `DESCRIBE USER <name>` returns the account's canonical name, effective access status, applied
+  revision, and complete labels under the captured committed label policy. A missing account is
+  refused distinctly from an existing account with no labels; an oversized single-user reply is
+  refused whole rather than truncated.
+- `SHOW CREATE USER <name>` renders the typed public `CREATE USER` declaration with exact labels
+  and the unquoted password placeholder `<redacted>` beside the account's access status. `<redacted>`
+  is not a valid password literal, so a copied template must be given a new password before it can
+  execute.
+- Completion derives existing user names from the same committed directory for `ALTER USER`,
+  `DESCRIBE USER`, `SHOW CREATE USER`, `SHOW USERS ... AFTER`, `SET LABELS ON USER`, and
+  `SHOW LABELS ON USER`.
+- Every read defaults to `FORMAT TEXT` and never exposes password hashes, salts, PBKDF2 iteration
+  counts, or authentication history.
 
 The `<cbor_type>` in a declared CBOR wire schema is one of `integer`, `float`, `boolean`, `text`,
 `bytes`, or `array`. `DATETIME` uses `text` with an `RFC3339` codec rule, and `BYTES` uses native
@@ -81,6 +128,8 @@ unit rule.
 
 ```plexus,ignore
 CREATE [IF NOT EXISTS] USER <name> WITH PASSWORD '<password>';
+ALTER USER <name> SET PASSWORD '<new password>';
+ALTER USER <name> DISABLE | ENABLE;
 
 CREATE [IF NOT EXISTS] SCHEMA <name> (<field> <type> [OPTIONAL], ...);
 CREATE [IF NOT EXISTS] WIRE JSON SCHEMA <name> MODE STRICT|LOOSE (<field> <json_type> [OPTIONAL], ...);
@@ -111,7 +160,7 @@ CREATE [IF NOT EXISTS] JAQ JSON|YAML|TOML|XML|CBOR CODEC <name>
 
 CREATE [IF NOT EXISTS] PROTOBUF CODEC <name>
   USING RESOURCE <resource> VERSION <n> | LATEST
-  CONFIG {'file' = '<path.proto>', 'include' = '.'}
+  CONFIG {file = '<path.proto>', include = '.'}
   MESSAGE '<package.Message>'
   [BATCH MESSAGE '<package.BatchMessage>']
   TO SCHEMA <schema>
@@ -130,7 +179,8 @@ CREATE [IF NOT EXISTS] PARAMETRIZER <name> SCHEMA <schema> TTL <duration>
 CREATE [IF NOT EXISTS] RELAY <name> SCHEMA <schema>
   (PARAMETRIZED BY <parametrizer> | UNPARAMETRIZED)
   [CAPACITY <n>]
-  [WITH MATERIALIZED STATE LAST BY TIMESTAMP];
+  [WITH MATERIALIZED STATE LAST BY TIMESTAMP]
+  [MEMORY REQUEST <bytes>];
 
 CREATE [IF NOT EXISTS] PLACEMENT <name>
   FROM <runtime_node> [, <runtime_node> ...]
@@ -162,7 +212,8 @@ ALTER RELAY <name>
   SET PARAMETRIZED BY <parametrizer> |
   SET UNPARAMETRIZED |
   SET MATERIALIZED STATE LAST BY TIMESTAMP |
-  DROP MATERIALIZED STATE
+  DROP MATERIALIZED STATE |
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST
   [, ...];
 
 ALTER JUNCTION <name>
@@ -176,6 +227,7 @@ ALTER JUNCTION <name>
   DROP FILTER WHERE |
   SET ATTACHED | SET DETACHED |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <error arm change> |
@@ -190,6 +242,7 @@ ALTER DEDUPLICATOR <name>
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
+  SET|DROP MEMORY REQUEST ... |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <error arm change> |
@@ -204,6 +257,7 @@ ALTER REORDERER <name>
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
+  SET|DROP MEMORY REQUEST ... |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <error arm change> |
@@ -211,11 +265,13 @@ ALTER REORDERER <name>
   [, ...];
 
 ALTER WINDOW PROCESSOR <name>
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   ALTER ROUTE TO <relay> <error arm change> |
   <error arm change>
   [, ...];
 
 ALTER CORRELATOR <name>
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   ALTER ROUTE TO <relay> <error arm change> |
   <error arm change>
   [, ...];
@@ -226,6 +282,7 @@ ALTER INFERENCER <name>
   [, ...];
 
 ALTER WASM PROCESSOR <name>
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   ALTER ROUTE TO <relay> <error arm change> |
   <error arm change>
   [, ...];
@@ -249,6 +306,7 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <name>
   SET COLLECT FOR <duration> [MAX BATCH SIZE <bytes>] | DROP COLLECT |
   SET ATTACHED | SET DETACHED |
   SET INSTANCES <count> | SET INSTANCES PER PARTITION |
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   SET BATCH MAX MESSAGES <n> MAX SIZE <bytes> | DROP BATCH |
   SET FLUSH EACH <duration> MAX BATCH SIZE <bytes> | SET FLUSH IMMEDIATE |
   <error arm change>
@@ -265,6 +323,7 @@ ALTER <CONNECTOR> <ENTITY> INGESTOR <name>
   SET DECODE USING <codec> |
   SET TIMESTAMP NOW | SET TIMESTAMP AT <field> | DROP TIMESTAMP |
   SET FILTER WHERE <expr> | DROP FILTER WHERE |
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <construction change> |
   ALTER ROUTE TO <relay> <error arm change> |
@@ -276,6 +335,7 @@ ALTER REINGESTOR <name>
   SET|DROP COLLECT ... |
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
+  SET|DROP MEMORY REQUEST ... |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE TO <relay> <construction> PARAMETRIZED BY <parametrizer>|UNPARAMETRIZED ... |
   ALTER ROUTE TO <relay> <error arm change> |
@@ -286,6 +346,7 @@ ALTER GENERATOR <name>
   SET MATERIALIZED STATE <relay> |
   SET EACH <duration> |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
+  SET MEMORY REQUEST <bytes> | DROP MEMORY REQUEST |
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <error arm change>
   [, ...];
@@ -323,7 +384,8 @@ Operations in one `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`, `ALTER 
 `ALTER <CONNECTOR> <ENTITY> EMITTER`, `ALTER <CONNECTOR> <ENTITY> INGESTOR`, `ALTER REINGESTOR`,
 `ALTER GENERATOR`, or `ALTER PLACEMENT` execute in written order. `ALTER WINDOW PROCESSOR`,
 `ALTER CORRELATOR`, `ALTER INFERENCER` and `ALTER WASM PROCESSOR` change only error arms: the
-processor's own list directly, and a route's inside `ALTER ROUTE TO <relay>`. An ingestor or emitter
+processor's own list directly, and a route's inside `ALTER ROUTE TO <relay>`. All of them but
+`ALTER INFERENCER` also change the [memory request](processors.md#memory-request). An ingestor or emitter
 `ALTER` repeats its stored connector and entity, such as `ALTER KAFKA TOPIC INGESTOR` or `ALTER OTEL
 METRICS EMITTER`, and preserves that pair. Its replacement body uses the same entity's grammar. See
 [Relays And State](relay.md#altering-relays) for relay operations and [Relay
@@ -342,7 +404,7 @@ The rest of the graph is built with:
 
 - `CREATE DOMAIN`, `CREATE UNPACED DOMAIN`, `CREATE PACED DOMAIN`
 - `CREATE USER`
-- `CREATE <CONNECTOR> CLIENT`, such as `CREATE KAFKA CLIENT`, and `ALTER CLIENT`
+- `CREATE <CONNECTOR> CLIENT`, such as `CREATE KAFKA CLIENT`, and `ALTER <CONNECTOR> CLIENT`
 - `CREATE VHOST`
 - `CREATE HTTP ENDPOINT`
 - `CREATE WEBSOCKETS ENDPOINT`
@@ -364,10 +426,9 @@ reference, locator and options; for example a `KAFKA TOPIC` body names its clien
 The generated [Connector Capabilities](./connector-capabilities.md) catalog lists the current pairs,
 and the [Ingestors](./ingestors.md) and [Emitters](./emitters.md) manuals give each complete body.
 Completion offers each composed head as one item. Inspection and addressing use the named Model
-kind: `DESCRIBE INGESTOR`, `SHOW CREATE EMITTER` and `DROP CLIENT`. An ingestor body whose entity
-holds its source back or throttles excess payloads may write repeatable
-`RATE LIMIT <count> [OF <measure>] PER <duration> BURST <count>` clauses between its `MODE` and `ON QUIESCE`; see
-[Rate Limits](./ingestors.md#rate-limits).
+kind: `DESCRIBE INGESTOR`, `SHOW CREATE EMITTER` and `DROP CLIENT`. An ingestor body whose entity accepts rate limits may write repeatable
+`RATE LIMIT <count> [OF <measure>] PER <duration> BURST <count> PAUSE | SKIP` clauses between its
+`MODE` and `ON QUIESCE`; see [Rate Limits](./ingestors.md#rate-limits).
 
 An endpoint ingestor's pause buffer writes when to respond after its size, using
 `RESPOND IMMEDIATE` or `RESPOND AFTER RESUME` where its delivery mode supports that choice.
@@ -416,20 +477,21 @@ active transaction is an error. `COMMIT` and `REVERT` also require an active
 transaction. Queueable content is limited to that domain's model mutations,
 including `REBIND RESOURCE`, domain configuration, and `CREATE RESOURCE`. A `SET LABELS` on a
 Model or a logical resource queues with them. `CREATE DOMAIN`,
-`CREATE USER`, a `SET LABELS` on a domain or a user, `START`, `STOP`, `CANCEL`, `ENFORCE`, most
-read-only statements,
+`CREATE USER`, a `SET LABELS` on a domain or a user, `START`, `STOP`, `SYNC`, `CANCEL`, `ENFORCE`,
+most read-only statements,
 subscriptions, resource uploads, and
 node administration are not valid inside a transaction and must be sent separately. `START` and
 `STOP` switch the domain's processing on and off rather than change its configuration; queuing one
 is refused at once and the transaction keeps what it holds, so run them after `COMMIT`.
-A statement that waits with no time limit, such as `STOP`, is ended by its id from any session:
-`CANCEL '<id>';` calls it off and `ENFORCE '<id>';` forces it through. `SHOW OPERATIONS;` lists every
-operation that waits, with its id and what it waits for. See [Ending A Waiting Operation By
-Hand](domains-and-time.md#ending-a-waiting-operation-by-hand). A `DELETE ... STATE` or `UPDATE ...
-STATE` can wait too, but it has no id: it ends with Ctrl-C in the command line client, with the session
-that sent it, or after the `CANCEL AFTER <duration>` it was written with ([Ending A Change
-Early](state-inspection.md#ending-a-change-early)).
-`SHOW TRANSACTIONS;` and `DESCRIBE TRANSACTION` run separately beside an attached
+A `STOP` or a `SYNC` waits with no time limit and is ended by its id from any session:
+`CANCEL '<id>';` calls it off, and `ENFORCE '<id>';` forces a `STOP` through. `SHOW OPERATIONS;`
+lists every operation that waits, with its id and what it waits for. See [Ending A Waiting
+Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand). A `DELETE ... STATE` or
+`UPDATE ... STATE` can wait too, but it has no id: it ends with Ctrl-C in the command line client,
+with the session that sent it, or after the `CANCEL AFTER <duration>` it was written with ([Ending A
+Change Early](state-inspection.md#ending-a-change-early)).
+`SHOW TRANSACTIONS;`, `DESCRIBE TRANSACTION`, `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER`,
+and `SHOW CREATE USER` run separately beside an attached
 transaction without entering its queue or changing its binding. Use `SHOW TRANSACTIONS;`
 to inspect live transactions and retained outcomes. See
 [Control Plane](control-plane.md#replicated-plexus-transactions) for attach,
@@ -529,15 +591,17 @@ TO <relay>
 
 `COLLECT FOR` is optional on graph nodes that consume relay input through `FROM`. It is unavailable
 to ingestors, which read external systems rather than relays. When omitted, each incoming Arrow
-batch proceeds directly to node execution. When present, Nervix maintains an input batch
-independently for each source relay and branch, then executes the node when the duration
-expires or the optional size boundary is reached. Correlators configure the clause independently
-after each `LEFT FROM` and `RIGHT FROM` relay list. Emitters place it after their complete
-`FROM <relay> [WHERE ...] [, ...]` list. All emitter inputs declare the same payload schema, but
-they may belong to different parametrizers; collection remains independent for each source
-relay and branch. Generators do not read a `FROM` relay and therefore have no input
-collection clause. The duration is measured on the domain clock and starts when the source and
-branch collector changes from empty to non-empty. A paced domain's `TIME RATE` scales that wait.
+batch proceeds directly to node execution. When present, Nervix maintains an input batch for each
+source relay, then executes the node when the duration expires or the optional size boundary is
+reached. A processor that preserves the parametrization keeps that batch in each branch's part of
+the processor; a reingestor or an emitter, an edge of the branch's subgraph, keeps one for all
+branches of the relay and executes each branch's rows as a batch of their own when it releases.
+Correlators configure the clause independently after each `LEFT FROM` and `RIGHT FROM` relay list.
+Emitters place it after their complete `FROM <relay> [WHERE ...] [, ...]` list. All emitter inputs
+declare the same payload schema, but they may belong to different parametrizers; each source relay
+still collects on its own. Generators do not read a `FROM` relay and therefore have no input
+collection clause. The duration is measured on the domain clock and starts when the source's
+collector changes from empty to non-empty. A paced domain's `TIME RATE` scales that wait.
 
 Relay-consuming processors and emitters may write `ATTACHED | DETACHED` after their complete
 input list and optional `COLLECT FOR`; correlators place it after `RIGHT FROM` and that side's
@@ -901,11 +965,19 @@ read files, such as TLS material.
 ```plexus,ignore
 CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>
   [MOUNT <resource> VERSION <n>|LATEST]
-  CONFIG { '<key>' = '<value>' [, ...] }
-  [INGESTOR { '<key>' = '<value>' [, ...] }]
-  [EMITTER { '<key>' = '<value>' [, ...] }]
-  [QUERY { '<key>' = '<value>' [, ...] }];
+  CONFIG { <key> = '<value>' [, ...] }
+  [INGESTOR { <key> = '<value>' [, ...] }]
+  [EMITTER { <key> = '<value>' [, ...] }]
+  [QUERY { <key> = '<value>' [, ...] }];
 ```
+
+Nervix-owned setting names that are Plexus words are written without quotes in exact lower case
+(for example `endpoint = 'https://api.example.com'`, `timeout_ms = 5000`). Driver-owned
+properties, delegated driver namespaces (every `KAFKA` key; `s3.*`, `client.*`, `gcs.*`,
+`adls.*`, `header.*`), `HTTP` `'secret.<name>'` keys, and non-word keys (`'oauth2-server-uri'`)
+stay quoted. Writing an unknown name, another letter case, a key in the wrong block, a repeated
+unquoted name, or a disallowed quoted key (including a quoted Nervix key) is a syntax error at
+that key.
 
 A Kafka client can give an ingestor a fetch size and an emitter a queue limit while both use
 the same broker address and reply size limit.
@@ -926,19 +998,25 @@ namespace goes to the driver for the block that contains it.
 `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS` clients require `POOL SIZE MIN <n> MAX <n>` after the
 name and before the optional mount. See [Database Client Connection Pools](database-client-pools.md).
 `HTTP` and `CLICKHOUSE` clients accept `MAX REQUESTS <n>` in that position to limit simultaneous
-requests per node. See [Limiting active requests](database-client-pools.md#limiting-active-requests).
-`ALTER CLIENT`, `DROP CLIENT`, `SHOW CREATE CLIENT`, and `DESCRIBE CLIENT` address the client's name
-without a connector in their head. `DESCRIBE CLIENT <name>` reports the connector and the effective
-settings by block, marking declared defaults supplied for omitted keys. `SHOW CREATE CLIENT <name>`
-preserves the blocks and their authored settings. Both inspection commands redact confidential values.
+requests per node. An [Elasticsearch client](emitters.md#elasticsearch) or a
+[Snowflake client](emitters.md#snowflake) requires that limit, a
+mounted resource, and an `EMITTER` configuration block. See [Limiting active
+requests](database-client-pools.md#limiting-active-requests). `DROP CLIENT`, `SHOW CREATE CLIENT`,
+and `DESCRIBE CLIENT` address the client's name without a connector in their head;
+`ALTER <CONNECTOR> CLIENT` repeats the client's connector. `DESCRIBE CLIENT <name>` reports the
+connector and the effective settings by block, marking declared defaults supplied for omitted keys.
+`SHOW CREATE CLIENT <name>` preserves the blocks and their authored settings. Both inspection
+commands redact confidential values.
 
 ### Altering client settings
 
-Use `ALTER CLIENT` to change individual settings in one or more blocks. After `SET`, write the
-blocks in the same order as in `CREATE CLIENT`. Include only the blocks you need to change.
+Use `ALTER <CONNECTOR> CLIENT` to change individual settings in one or more blocks. The statement
+repeats the client's connector kind, as `CREATE` does; applying it to a client of another connector
+is refused before anything is saved. After `SET`, write the blocks in the same order as in
+`CREATE <CONNECTOR> CLIENT`. Include only the blocks you need to change.
 
 ```plexus
-ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-client' }
+ALTER KAFKA CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-client' }
   INGESTOR { 'fetch.max.bytes' = '20971520' };
 ```
 
@@ -948,10 +1026,11 @@ key at most once in the settings any single use receives. Nervix checks the resu
 and the entities that already use it before saving. A rejected change leaves the stored client
 definition in effect.
 
-Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP` or `CLICKHOUSE` client.
+Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP`, `CLICKHOUSE`,
+`ELASTICSEARCH` or `SNOWFLAKE` client.
 
 ```plexus
-ALTER CLIENT partner SET MAX REQUESTS 4;
+ALTER HTTP CLIENT partner SET MAX REQUESTS 4;
 ```
 
 A committed alteration of a running client's settings follows the
@@ -963,7 +1042,7 @@ WebSocket clients and endpoints may also reference a signaling protocol:
 CREATE [IF NOT EXISTS] SIGNALING PROTOCOL <name>
   FORMAT JSON | YAML | TOML | XML | CBOR | RAW
        | PROTOBUF USING RESOURCE <resource> VERSION <n> | LATEST
-         CONFIG { '<key>' = '<value>' }
+         CONFIG { file = '<path.proto>', include = '.' }
          SEND MESSAGE '<message_type>' WAIT MESSAGE '<message_type>'
   ON CONNECT
   ( SEND JAQ '<program>'[, '<program>'...]
@@ -975,7 +1054,7 @@ CREATE [IF NOT EXISTS] SIGNALING PROTOCOL <name>
 CREATE [IF NOT EXISTS] WEBSOCKETS CLIENT <name>
   WITH SIGNALING PROTOCOL <name>
   CONFIG {
-    'endpoint' = 'wss://example.com/ws'
+    endpoint = 'wss://example.com/ws'
   };
 ```
 
@@ -1014,9 +1093,11 @@ Current built-in client transport kinds include:
 - `GCS`
 - `AZURE_BLOB`
 - `CLICKHOUSE`
+- `ELASTICSEARCH`
 - `POSTGRES`
 - `MYSQL`
 - `MONGODB`
+- `SNOWFLAKE`
 - `ICEBERG_REST`
 
 Resource management commands:
@@ -1266,8 +1347,11 @@ that publishes its running cluster parameters shows its interconnect liveness ti
 every prerequisite follows in the order nodes compare them. A timing that differs from the leader's
 carries the leader's value beside it, and a node that has not published a record this node can
 read shows `prerequisites: not published`. The node's committed
-[node record](node-settings.md#the-node-record) follows: the revision that committed it, its
-detected properties and its tags, or `record: not announced`:
+[node record](node-settings.md#the-node-record) follows: the revision that committed it, the
+[memories](node-settings.md#physical-memory) of its server, its detected properties and its tags, or
+`record: not announced`. Beneath its incarnation, each live node also shows what its graphs hold and
+[how much room its server has](sizing.md#how-much-room-a-server-has) for more, as the node reads it
+when the command asks:
 
 ```text
 leader: node-1
@@ -1277,7 +1361,13 @@ cluster created: 2026-11-08T12:00:00Z
 timing drift: node-2
 node: node-1 (leader)
   incarnation: 3
-  capabilities: committed node-1#3 node-cpu-count=8 memory-bytes=17179869184 database-volume-bytes=536870912000 relay-batch-bytes=33554432 relay-decoded-bytes=33554432 bulk-chunk-bytes=65536 bulk-window-bytes=1048576 vm-inline-row-limit=1024 vm-regex-search-cache-bytes=2097152 vm-dynamic-pattern-cache-capacity=64 vm-pattern-sets-per-batch=64 wasm-stack-bytes=524288 wasm-memory-reservation-bytes=4294967296 wasm-memory-guard-bytes=33554432 wasm-memory-growth-reservation-bytes=2147483648 wasm-parallel-compilation=false udf-watchdog=5s connector-retry-multiplier=2 connector-retry-jitter-percent=0 syslog-intake-queue-capacity=64 syslog-read-chunk-bytes=8192 listeners=ListenerBounds { max_connections: 1024, buffer_bytes: 417792, header_bytes: 16384, header_timeout: 30s, tls_timeout: 10s, idle_timeout: 60s, accept_retry_delay: 100ms, http_keepalive: true, http_body_bytes: 33554432, http_body_copy_bytes: 65536, http_body_timeout: 30s, http_refusal_drain_timeout: 5s, websocket_message_bytes: 67108864, websocket_frame_bytes: 16777216, grpc_header_bytes: 16384, grpc_concurrency: 128, grpc_request_timeout: 120s, grpc_max_streams: 256, grpc_keepalive_interval: 30s, grpc_keepalive_timeout: 20s, tcp_keepalive_time: 60s, tcp_keepalive_interval: 10s, tcp_keepalive_retries: 3 } <control-plane, session and client-link capabilities as name=value pairs>
+  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0 branches=0
+  memory room: 9620726742 limited by data
+    read: incarnation 3 at 2026-12-27T18:08:58.153Z
+    data: room=9620726742 limit=9620726742 (counted by Nervix)
+    available RAM: room=52613349376 (reported by the operating system)
+    control group "/": room=16642998272 limit=17179869184 used=805306368 file-cache=268435456 (reported by cgroup v2)
+  capabilities: committed node-1#3 node-cpu-count=8 memory-bytes=17179869184 database-volume-bytes=536870912000 relay-batch-bytes=33554432 relay-decoded-bytes=33554432 bulk-chunk-bytes=65536 bulk-window-bytes=1048576 vm-inline-row-limit=1024 vm-regex-search-cache-bytes=2097152 vm-dynamic-pattern-cache-capacity=64 vm-pattern-sets-per-batch=64 wasm-stack-bytes=524288 wasm-memory-reservation-bytes=4294967296 wasm-memory-guard-bytes=33554432 wasm-memory-growth-reservation-bytes=2147483648 wasm-parallel-compilation=false udf-watchdog=5s connector-retry-multiplier=2 connector-retry-jitter-percent=0 syslog-intake-queue-capacity=64 syslog-read-chunk-bytes=8192 listeners=ListenerBounds { max_connections: 1024, buffer_bytes: 417792, header_bytes: 16384, header_timeout: 30s, tls_timeout: 10s, idle_timeout: 60s, accept_retry_delay: 100ms, http_keepalive: true, http_body_bytes: 33554432, http_body_copy_bytes: 65536, http_body_timeout: 30s, http_refusal_drain_timeout: 5s, grpc_header_bytes: 16384, grpc_concurrency: 128, grpc_request_timeout: 120s, grpc_max_streams: 256, grpc_keepalive_interval: 30s, grpc_keepalive_timeout: 20s, tcp_keepalive_time: 60s, tcp_keepalive_interval: 10s, tcp_keepalive_retries: 3 } <control-plane, session and client-link capabilities as name=value pairs>
   interconnect: handshakes=32 queue=1024 stream-window=65536 connection-window=262144 setup=5s request=10s progress=5s backoff=200ms max-backoff=5s jitter-permille=0
   membership: gossip-receive-queue-capacity=1024 gossip-tombstone-grace-period=1m
   dns: cache-entries=4096 positive-max-ttl=1h negative-max-ttl=30s hook-budget=30s families=dual-stack trust-negative=true concurrent-lookups=64
@@ -1296,6 +1386,8 @@ node: node-1 (leader)
   gossip-interval: 500ms
   clock-skew-tolerance: 500ms
   record: revision 41 (incarnation 3)
+  physical memory:
+    host: 67419930624
   properties:
     architecture: x86_64
     cpu.model: AMD EPYC 7763 64-Core Processor
@@ -1312,6 +1404,12 @@ node: node-1 (leader)
     zone=eu
 node: node-2
   incarnation: 7
+  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0 branches=0
+  memory room: 9620726742 limited by data
+    read: incarnation 7 at 2026-12-27T18:08:58.161Z
+    data: room=9620726742 limit=9620726742 (counted by Nervix)
+    available RAM: room=51539607552 (reported by the operating system)
+    control group "/": room=16911433728 limit=17179869184 used=536870912 file-cache=268435456 (reported by cgroup v2)
   capabilities: awaiting committed claim
   cluster identity: production
   trust root: <64 hexadecimal digits>
@@ -1334,7 +1432,7 @@ General notes:
 
 - keywords are case-insensitive
 - autocomplete is derived from the parser surface
-- client CONFIG is a declared, lowercase, case-sensitive string key/value surface; [Connector Capabilities](connector-capabilities.md#clients) generates every current key, type, owner and confidentiality rule. Only explicitly delegated driver namespaces accept other property names. CREATE validates keys before storage, including network-free driver parsing; public inspection masks secrets while complete configuration remains available to backup serialization
+- client `CONFIG`, `INGESTOR`, `EMITTER`, and `QUERY` blocks write Nervix-owned Plexus-word keys without quotes in exact lower case, while driver-owned keys, delegated driver namespaces, `HTTP` `'secret.<name>'` keys, and non-word keys stay quoted; [Connector Capabilities](connector-capabilities.md#clients) generates every current key, written form, type, owner and confidentiality rule. Unknown, wrong-case, misplaced-block, repeated unquoted, and disallowed quoted keys are syntax errors at the key; CREATE and ALTER also validate values before storage, including network-free driver parsing; public inspection masks secrets while complete configuration remains available to backup serialization
 - native schema fields may use the `SENSITIVE` modifier; session subscription output masks those values as `<masked>`, while emitters may send sensitive values to their configured external emitter
 - `CREATE SUBSCRIPTION` and `DELETE SUBSCRIPTION` are not persisted in the registry
 - `ATTACH DOMAIN CLOCK` and `DETACH DOMAIN CLOCK` follow and stop following the active domain's

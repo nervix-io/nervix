@@ -43,7 +43,7 @@ mod native_metadata;
 pub(crate) mod restore;
 pub(crate) mod restore_codec;
 pub(crate) mod restore_reply_validation;
-mod snapshot_receive;
+pub(crate) mod snapshot_receive;
 mod staging;
 mod wait;
 
@@ -158,6 +158,22 @@ fn cli_command(
     node: &str,
     arguments: Vec<String>,
 ) -> tokio::process::Command {
+    cli_command_as(
+        world,
+        node,
+        arguments,
+        TEST_AUTH_USERNAME,
+        TEST_AUTH_PASSWORD,
+    )
+}
+
+fn cli_command_as(
+    world: &mut ScenarioWorld,
+    node: &str,
+    arguments: Vec<String>,
+    user: &str,
+    password: &str,
+) -> tokio::process::Command {
     let node = expand_placeholders(world, node);
     let grpc_uri = world
         .cluster()
@@ -170,9 +186,9 @@ fn cli_command(
         "--domain",
         &world.domain,
         "--username",
-        TEST_AUTH_USERNAME,
+        user,
         "--password",
-        TEST_AUTH_PASSWORD,
+        password,
     ]);
     command.args(arguments);
     command.kill_on_drop(true);
@@ -181,7 +197,24 @@ fn cli_command(
 
 /// Runs the CLI with `arguments` after the connection arguments for `node`.
 async fn run_cli(world: &mut ScenarioWorld, node: &str, arguments: Vec<String>) {
-    let mut command = cli_command(world, node, arguments);
+    run_cli_as(
+        world,
+        node,
+        arguments,
+        TEST_AUTH_USERNAME,
+        TEST_AUTH_PASSWORD,
+    )
+    .await;
+}
+
+async fn run_cli_as(
+    world: &mut ScenarioWorld,
+    node: &str,
+    arguments: Vec<String>,
+    user: &str,
+    password: &str,
+) {
+    let mut command = cli_command_as(world, node, arguments, user, password);
     let output = nervix_primitives::time::timeout(CLI_BACKUP_TIMEOUT, command.output())
         .await
         .expect("the CLI finishes within its budget")
@@ -1067,21 +1100,32 @@ async fn backup_command_outcome(
 
 #[when(expr = "the session backs up the cluster on node {string} without downloading its archive")]
 async fn when_session_backs_up_the_cluster(world: &mut ScenarioWorld, node: String) {
-    let node = expand_placeholders(world, &node);
+    back_up_without_downloading(world, &node, "BACKUP CLUSTER TO 'unused.nvxb';").await;
+}
+
+/// The archive holds the cluster's models and resources, and no owner is asked for state.
+#[when(
+    expr = "the session backs up the cluster's configuration on node {string} without downloading \
+            its archive"
+)]
+async fn when_session_backs_up_the_configuration(world: &mut ScenarioWorld, node: String) {
+    let statement = "BACKUP CLUSTER TO 'unused.nvxb' WITHOUT STATE;";
+    back_up_without_downloading(world, &node, statement).await;
+}
+
+/// Runs the backup `statement` names through a session on `node`, and leaves its archive with the
+/// node that assembled it.
+async fn back_up_without_downloading(world: &mut ScenarioWorld, node: &str, statement: &str) {
+    let node = expand_placeholders(world, node);
     let mut session = world
         .cluster()
         .open_session(&node, &world.domain)
         .await
         .expect("the scenario's session opens");
     let reference = fresh_execution_reference();
-    let outcome = backup_command_outcome(
-        world,
-        &mut session,
-        "BACKUP CLUSTER TO 'unused.nvxb';",
-        &reference,
-    )
-    .await
-    .expect("the backup is answered");
+    let outcome = backup_command_outcome(world, &mut session, statement, &reference)
+        .await
+        .expect("the backup is answered");
     let summary = outcome
         .backup
         .as_deref()

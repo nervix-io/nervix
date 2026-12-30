@@ -11,8 +11,8 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, alter_op_separator, if_not_exists_clause,
-        into_parse_error, kw, lex_input, named_parametrizer_clause, relay_name, relay_ref,
-        schema_ref, suggest_from, tok, word_raw,
+        into_parse_error, kw, lex_input, memory_request, memory_request_alteration,
+        named_parametrizer_clause, relay_name, relay_ref, schema_ref, suggest_from, tok, word_raw,
     },
 };
 
@@ -66,14 +66,19 @@ pub fn create_relay_parser<'src>()
             .then(schema_ref())
             .then(tail)
             .then(materialized_state.or_not())
+            .then(memory_request())
             .map(
                 |(
-                    (((if_not_exists, name), schema), (parametrization, buffer)),
-                    materialized_state,
+                    (
+                        (((if_not_exists, name), schema), (parametrization, buffer)),
+                        materialized_state,
+                    ),
+                    memory_request,
                 )| {
                     CreateStatement::new(
                         CreateRelay {
                             labels: Default::default(),
+                            memory_request,
                             name,
                             schema,
                             buffer: buffer.unwrap_or_else(default_relay_buffer),
@@ -119,6 +124,8 @@ pub fn alter_relay_parser<'src>()
             .ignore_then(kw(Identifier::Materialized))
             .ignore_then(kw(Identifier::State))
             .to(AlterRelayOperation::DropMaterializedState),
+        memory_request_alteration()
+            .map(|alteration| AlterRelayOperation::AlterMemoryRequest { alteration }),
     ))
     .boxed();
 

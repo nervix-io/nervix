@@ -28,7 +28,7 @@ async fn report_of_dispatched_input(
     runtime: &Runtime,
     domain: &DomainName,
     domain_clock: &DomainClock,
-    instances: &mut ProcessorBranches,
+    instances: &mut ProcessorParts,
 ) -> (String, AckOutcome) {
     let processor = named::<ModelName>("route_orders");
     let input_relay = named::<RelayName>("orders");
@@ -56,6 +56,7 @@ async fn report_of_dispatched_input(
             template: &template,
             domain_clock,
             course: &course_that_runs_on(),
+            saves: &UnitSaves::default(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -85,7 +86,11 @@ async fn processor_input_accepted_after_its_clock_stopped_fails_as_an_internal_e
         .domain_clock_lifecycle(&domain)
         .expect("the fixture installs the domain's clock")
         .stop(0);
-    let mut instances = ProcessorBranches::new();
+    let mut instances = ProcessorParts::new(
+        &runtime,
+        &domain,
+        &junction_branch_template("route_orders", "orders"),
+    );
 
     let (message, outcome) =
         report_of_dispatched_input(&runtime, &domain, &domain_clock, &mut instances).await;
@@ -111,8 +116,12 @@ async fn processor_input_for_a_branch_task_that_stopped_fails_as_an_internal_err
     // A branch task holds its input until it ends, so a branch whose input closed has ended, and
     // the dispatch that finds it waits for nothing more of it.
     let task = nervix_primitives::task::spawn(async {});
-    let mut instances = ProcessorBranches::new();
-    instances.insert_restored(
+    let mut instances = ProcessorParts::new(
+        &runtime,
+        &domain,
+        &junction_branch_template("route_orders", "orders"),
+    );
+    instances.restored(
         None,
         Timestamp::from_unix_nanos(1_000_000_000),
         1,
@@ -122,7 +131,10 @@ async fn processor_input_for_a_branch_task_that_stopped_fails_as_an_internal_err
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
+            wasm_generation: None,
             claimed: None,
+            claim_rest: None,
+            claimed_copy: None,
         }),
     );
 

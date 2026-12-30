@@ -199,6 +199,17 @@ mod tests {
 
     use super::*;
 
+    fn capability_record() -> nervix_models::NodeCapabilityRecord {
+        let mut record =
+            nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
+                .node_capability_record();
+        record.capabilities.data_memory.data = std::num::NonZeroU64::new(
+            ClusterParameterValues::default().endpoint_websocket_receive_bytes(),
+        )
+        .assured("the fixture supports the default cluster receive limits");
+        record
+    }
+
     fn seeded() -> StateMachineData {
         let mut state = StateMachineData::default();
         assert_eq!(
@@ -227,9 +238,7 @@ mod tests {
         let current = ClusterNodeName::parse("current").assured("fixture node");
         let departed = ClusterNodeName::parse("departed").assured("fixture node");
         let incarnation = ClusterNodeIncarnation::new(7);
-        let mut record =
-            nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
-                .node_capability_record();
+        let mut record = capability_record();
         record.identity = nervix_models::ClusterNodeIdentity::new(current.clone(), incarnation);
         record.capabilities.shutdown = nervix_models::ShutdownSettings::default().capabilities();
         record.capabilities.database_volume_bytes = u64::MAX;
@@ -269,9 +278,7 @@ mod tests {
     fn runtime_capabilities_name_the_first_admitted_node_whose_volume_is_too_small() {
         const GIB: u64 = 1 << 30;
         let claim = |node: &str, database_volume_bytes: u64| {
-            let mut record =
-                nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
-                    .node_capability_record();
+            let mut record = capability_record();
             record.identity = nervix_models::ClusterNodeIdentity::new(
                 ClusterNodeName::parse(node).assured("fixture node"),
                 ClusterNodeIncarnation::new(1),
@@ -418,9 +425,7 @@ mod tests {
     fn a_quota_beyond_an_admitted_node_volume_refuses_the_entire_parameter_publication() {
         let mut state = seeded();
         let node = ClusterNodeName::parse("small").assured("fixture node");
-        let mut record =
-            nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
-                .node_capability_record();
+        let mut record = capability_record();
         record.identity =
             nervix_models::ClusterNodeIdentity::new(node.clone(), ClusterNodeIncarnation::new(3));
         record.capabilities.shutdown = nervix_models::ShutdownSettings::default().capabilities();
@@ -504,12 +509,49 @@ mod tests {
     }
 
     #[test]
+    fn websocket_limits_that_exceed_an_admitted_nodes_data_leave_the_policy_intact() {
+        let mut state = seeded();
+        let node = ClusterNodeName::parse("websocket-worker").assured("fixture node");
+        let mut record = capability_record();
+        record.identity =
+            nervix_models::ClusterNodeIdentity::new(node.clone(), ClusterNodeIncarnation::new(3));
+        record.capabilities.database_volume_bytes = u64::MAX;
+        let available = record.capabilities.data_memory.data.get();
+        state
+            .node_records
+            .insert(node.clone(), committed_capability(record));
+        let nodes = BTreeMap::from([(node.clone(), BasicNode::new("localhost:9000"))]);
+        let membership = openraft::Membership::new(vec![nodes.keys().cloned().collect()], nodes)
+            .assured("one admitted member");
+        state.last_membership = Arc::new(StoredMembership::new(None, membership));
+
+        let current = state.parameters.assured("the cluster is seeded");
+        let above = admit_changes(
+            &mut state,
+            "ws.1",
+            vec![ClusterParameterChange::EndpointWebsocketMaxMessageBytes(
+                current.values.endpoint_websocket_max_message_bytes() + 1,
+            )],
+        );
+        let captured = inputs(&state).assured("the cluster is seeded");
+        assert_eq!(
+            apply(&mut state, &above, &captured).response,
+            ConsensusResponse::Conflict(ConsensusConflict::InvalidClusterParameter {
+                issue: nervix_models::ClusterParameterError::EndpointWebsocketReceiveCapacity {
+                    node,
+                    required: available + 2,
+                    available,
+                },
+            })
+        );
+        assert_eq!(state.parameters, Some(current));
+    }
+
+    #[test]
     fn a_timeout_an_admitted_node_cannot_probe_within_refuses_the_entire_parameter_publication() {
         let mut state = seeded();
         let node = ClusterNodeName::parse("slow-probes").assured("fixture node");
-        let mut record =
-            nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
-                .node_capability_record();
+        let mut record = capability_record();
         record.identity =
             nervix_models::ClusterNodeIdentity::new(node.clone(), ClusterNodeIncarnation::new(3));
         record.capabilities.shutdown = nervix_models::ShutdownSettings::default().capabilities();
@@ -570,9 +612,7 @@ mod tests {
     #[test]
     fn runtime_capabilities_name_the_first_admitted_node_whose_health_probes_cannot_fit() {
         let claim = |node: &str, interval: Duration| {
-            let mut record =
-                nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
-                    .node_capability_record();
+            let mut record = capability_record();
             record.identity = nervix_models::ClusterNodeIdentity::new(
                 ClusterNodeName::parse(node).assured("fixture node"),
                 ClusterNodeIncarnation::new(1),

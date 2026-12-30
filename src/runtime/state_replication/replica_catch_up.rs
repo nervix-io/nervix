@@ -16,7 +16,9 @@
     nervix::context(
         recurring,
         reason = "a replica task's catch-up round runs when the task starts, on every offer of \
-                  the owner that wakes it, and on a schedule one of its branches waits for"
+                  the owner that wakes it, when a sync finds this node's copy behind, on a \
+                  schedule one of its branches waits for, and while the owner's catalog has more \
+                  for it to read"
     )
 )]
 
@@ -43,6 +45,9 @@ use crate::runtime::branch_lifecycle_state::NamedBranches;
 pub(in crate::runtime) trait StateOwner: Send + Sync {
     /// The node that owns the state.
     fn node(&self) -> &ClusterNodeName;
+
+    /// The node that asks, which keeps a copy of the state.
+    fn replica(&self) -> &ClusterNodeName;
 
     /// The owner's checkpoint of `placement` when it holds one newer than `after_lsm`, received
     /// into this replica's store one chunk at a time.
@@ -84,6 +89,7 @@ pub(in crate::runtime) trait StateOwner: Send + Sync {
 pub(in crate::runtime) struct RemoteStateOwner {
     runtime: Runtime,
     node: ClusterNodeName,
+    replica: ClusterNodeName,
     /// What this replica holds of the entity, read once more when the owner missed an
     /// acknowledgement.
     lifecycle: Arc<ReplicatedBranchLifecycle>,
@@ -95,15 +101,19 @@ pub(in crate::runtime) struct RemoteStateOwner {
 }
 
 impl RemoteStateOwner {
+    /// The owner `node`, which `runtime` asks as the node `replica` for the entity it keeps in
+    /// `lifecycle`.
     pub(in crate::runtime) fn new(
         runtime: Runtime,
         node: ClusterNodeName,
+        replica: ClusterNodeName,
         lifecycle: Arc<ReplicatedBranchLifecycle>,
         stop: watch::Receiver<bool>,
     ) -> Self {
         Self {
             runtime,
             node,
+            replica,
             lifecycle,
             stop,
             replica_ended: CancellationToken::new(),
@@ -120,6 +130,10 @@ impl Drop for RemoteStateOwner {
 impl StateOwner for RemoteStateOwner {
     fn node(&self) -> &ClusterNodeName {
         &self.node
+    }
+
+    fn replica(&self) -> &ClusterNodeName {
+        &self.replica
     }
 
     async fn checkpoint_after(
@@ -230,10 +244,23 @@ impl StateOwner for RemoteStateOwner {
 pub(in crate::runtime) enum CatchUpRound {
     /// The task's first round, which learns everything the owner holds.
     First,
-    /// The owner's offer of a checkpoint or of what changed among the entity's branches.
+    /// The owner's offer of a checkpoint or of what changed among the entity's branches, or a sync
+    /// that finds this node's copy behind.
     Offered,
     /// The schedule this node installed while a branch waited for the one that names its state.
     Scheduled,
+    /// What the round before left unread of the owner's catalog.
+    Unread,
+}
+
+/// How far a round read the owner's catalog of the entity's branch checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum CatalogRead {
+    /// As far as it gets without another offer of the owner: to its newest change, or up to a page
+    /// that could not be read.
+    Finished,
+    /// As many pages as one round reads. The owner has more.
+    Interrupted,
 }
 
 /// One planned step of a round, and what happened to it.
@@ -252,6 +279,9 @@ impl Runtime {
     /// failed, or that wait for this node's next schedule are looked at, so a round in which no
     /// branch changed sends two requests however many branches the entity has, and reaches no
     /// shared map for any branch.
+    ///
+    /// Returns whether the owner's catalog has more to read. The owner offers nothing for that
+    /// again, so the task goes on with another round.
     pub(super) async fn catch_up_replica_branches(
         &self,
         owner: &impl StateOwner,
@@ -260,38 +290,52 @@ impl Runtime {
         checkpoints: &mut ReplicaBranchCheckpoints,
         branch_states: Option<RuntimeStateKind>,
         round: CatchUpRound,
-    ) {
+    ) -> CatalogRead {
         let announced = lifecycle.take_announcements();
         // An owner's offer of what changed among the entity's branches names the lifecycle its
         // replicas are to hold and how far its catalog reached, so a round it alone starts asks only
-        // for what this replica lacks of either. Every other round asks for both.
+        // for what this replica lacks of either, unless a sync wants the newest of both. Every other
+        // round asks for both.
         let offered = match round {
-            CatchUpRound::First | CatchUpRound::Scheduled => None,
-            CatchUpRound::Offered if announced.lifecycle.is_some() => None,
+            CatchUpRound::First | CatchUpRound::Scheduled | CatchUpRound::Unread => None,
+            CatchUpRound::Offered if announced.lifecycle.is_some() || announced.newest_wanted => {
+                None
+            }
             CatchUpRound::Offered => announced.changed,
         };
         let held_lifecycle = lifecycle.latest().map(|held| held.revision());
         let lifecycle_is_current =
             offered.is_some_and(|offered| held_lifecycle >= offered.lifecycle);
         if !lifecycle_is_current {
+            // The first round tells the owner which lifecycle this node holds even when the owner
+            // announced none: the acknowledgement of an earlier replica task can have ended with
+            // that task, and the owner may still wait for it.
+            let acknowledged_from = match round {
+                CatchUpRound::First => held_lifecycle,
+                CatchUpRound::Offered | CatchUpRound::Scheduled | CatchUpRound::Unread => {
+                    announced.lifecycle
+                }
+            };
             self.catch_up_replica_lifecycle(
                 owner,
                 branch_lru,
                 lifecycle,
                 checkpoints,
-                announced.lifecycle,
+                acknowledged_from,
             )
             .await;
         }
         if branch_states.is_none() {
-            return;
+            return CatalogRead::Finished;
         }
         let catalog_is_read =
             offered.is_some_and(|offered| checkpoints.cursor() == Some(offered.catalog));
-        if !catalog_is_read {
+        let catalog = if catalog_is_read {
+            CatalogRead::Finished
+        } else {
             self.read_owner_checkpoint_catalog(owner, branch_lru, checkpoints)
-                .await;
-        }
+                .await
+        };
         checkpoints.take_announced(announced.branches);
         // Before this node holds a lifecycle, it names no branch: only unparametrized work is caught
         // up then.
@@ -305,7 +349,7 @@ impl Runtime {
                         error = %format_args!("{error:#}"),
                         "failed to decode replicated branch lifecycle checkpoint"
                     );
-                    return;
+                    return catalog;
                 }
             },
             None => &unnamed,
@@ -329,7 +373,7 @@ impl Runtime {
                 });
             }
             let Some(settled) = running.next().await else {
-                return;
+                return catalog;
             };
             let history = settled.step.target.lineage;
             if let StepOutcome::NotKept(_) = settled.outcome
@@ -342,16 +386,16 @@ impl Runtime {
         }
     }
 
-    /// Synchronize the entity's branch lifecycle this replica keeps in `lifecycle` from `owner`,
-    /// and acknowledge `announced`, the newest lifecycle revision the owner announced, when this
-    /// replica already holds it.
+    /// Synchronize the entity's branch lifecycle this replica keeps in `lifecycle` from `owner`.
+    /// When the owner has none newer than the one held here, acknowledge that one if it reaches
+    /// `acknowledged_from`.
     async fn catch_up_replica_lifecycle(
         &self,
         owner: &impl StateOwner,
         branch_lru: &RuntimeStatePlacement,
         lifecycle: &ReplicatedBranchLifecycle,
         checkpoints: &mut ReplicaBranchCheckpoints,
-        announced: Option<CheckpointRevision>,
+        acknowledged_from: Option<CheckpointRevision>,
     ) {
         let previous = lifecycle.latest();
         let after = previous.as_ref().map(|previous| previous.revision());
@@ -363,17 +407,17 @@ impl Runtime {
             }
         };
         let Some((snapshot, _charge)) = fetched else {
-            let Some(announced) = announced else {
+            let Some(acknowledged_from) = acknowledged_from else {
                 return;
             };
             let Some(held) = previous else {
                 return;
             };
-            if held.revision() < announced {
+            if held.revision() < acknowledged_from {
                 return;
             }
-            // The owner does not know yet that this node holds the revision it announced: an
-            // earlier acknowledgement can have ended with the replica task that was to repeat it.
+            // The owner may not know yet that this node holds the revision: an earlier
+            // acknowledgement can have ended with the replica task that was to repeat it.
             if let Err(error) = self
                 .acknowledge_durable_state_replica(owner, branch_lru, held.revision())
                 .await
@@ -422,7 +466,7 @@ impl Runtime {
         owner: &impl StateOwner,
         branch_lru: &RuntimeStatePlacement,
         checkpoints: &mut ReplicaBranchCheckpoints,
-    ) {
+    ) -> CatalogRead {
         for _ in 0..self.inner.data_plane.catch_up_pages() {
             nervix_primitives::task::consume_budget().await;
             let listing = match owner
@@ -432,17 +476,18 @@ impl Runtime {
                 Ok(listing) => listing,
                 Err(error) => {
                     warn!(error = %format_args!("{error:#}"), "failed to read the owner's branch checkpoint catalog");
-                    return;
+                    return CatalogRead::Finished;
                 }
             };
             let OwnerCheckpointListing::Listed(listing) = listing else {
                 checkpoints.forget_owner();
-                return;
+                return CatalogRead::Finished;
             };
             if !checkpoints.apply(listing) {
-                return;
+                return CatalogRead::Finished;
             }
         }
+        CatalogRead::Interrupted
     }
 
     /// Carry out `step` for one branch: read what this node holds when the step does not know it
@@ -507,9 +552,17 @@ impl Runtime {
             .await
         {
             Ok(Some(received)) => received,
+            // A state begins at revision zero, and a guest that has not saved yet has no copy to
+            // give. Its first save comes with a later revision, which this node then asks for.
+            Ok(None) if step.target.lsm == 0 => {
+                return StepOutcome::Settled(Held::NothingSaved(step.target));
+            }
             Ok(None) => return StepOutcome::Settled(held),
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to sync replicated branch state");
+                // No offer has this node fetch a copy again that arrived damaged or that its store
+                // failed to take: the replica refuses later offers in this history. A sync that
+                // waits for the copy still asks for it again.
                 if StateReplicationError::declines_later_offers(&error) {
                     return StepOutcome::NotKept(held);
                 }
@@ -552,6 +605,10 @@ impl Runtime {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "in_process_owner.rs"]
+pub(super) mod in_process_owner;
 
 #[cfg(test)]
 #[path = "replica_catch_up_tests.rs"]

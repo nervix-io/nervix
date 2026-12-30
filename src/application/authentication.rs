@@ -26,7 +26,7 @@ use hyper::{
     header::{AUTHORIZATION, WWW_AUTHENTICATE},
 };
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::UserRecord;
+use nervix_consensus::{UserAuthentication, UserRecord};
 use nervix_crypto::password::{Iterations, Password, Salt};
 use nervix_execution::{AdmissionError, CpuSemaphore, ExecutionError, Executor, MemoryClass};
 use nervix_models::{
@@ -129,6 +129,12 @@ pub(in crate::application) fn busy_authentication_response() -> HyperResponse<Fu
 pub(in crate::application) struct BasicAuthCredentials {
     pub(in crate::application) username: String,
     pub(in crate::application) password: String,
+}
+
+impl Drop for BasicAuthCredentials {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
 }
 
 impl fmt::Debug for BasicAuthCredentials {
@@ -248,7 +254,7 @@ impl GrpcAuthenticationError {
 }
 
 /// Derive a credential behind the password semaphore, under the fixed workspace charge.
-async fn hash_password(
+pub(in crate::application) async fn hash_password(
     executor: &Executor,
     password: UserPassword,
     cost: PasswordCost,
@@ -433,6 +439,7 @@ pub(in crate::application) async fn prepare_user_record(
         name,
         password_credential,
         labels,
+        status: nervix_models::UserAccessStatus::Enabled,
     })
 }
 
@@ -455,7 +462,7 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn authenticate(
         &self,
         credentials: Option<&BasicAuthCredentials>,
-    ) -> Result<UserName, AuthenticationRefusal> {
+    ) -> Result<UserAuthentication, AuthenticationRefusal> {
         let Some(credentials) = credentials else {
             return Err(AuthenticationRefusal::Missing);
         };
@@ -470,7 +477,7 @@ impl SessionServiceImpl {
     async fn authenticate_basic_credentials(
         &self,
         credentials: &BasicAuthCredentials,
-    ) -> Result<UserName, AuthenticationRefusal> {
+    ) -> Result<UserAuthentication, AuthenticationRefusal> {
         let user_name = UserName::parse(&credentials.username).ok();
         let name = match &user_name {
             Some(name) => name.as_str().to_owned(),
@@ -492,7 +499,11 @@ impl SessionServiceImpl {
             }
             Err(AuthenticationRefusal::Missing | AuthenticationRefusal::Unavailable) => {}
         }
-        outcome
+        let authenticated = outcome?;
+        if authenticated.revocation().is_some() {
+            return Err(AuthenticationRefusal::Rejected);
+        }
+        Ok(authenticated)
     }
 
     /// Verifies credentials only after their presented name's quota has admitted the attempt.
@@ -500,7 +511,7 @@ impl SessionServiceImpl {
         &self,
         credentials: &BasicAuthCredentials,
         user_name: Option<UserName>,
-    ) -> Result<UserName, AuthenticationRefusal> {
+    ) -> Result<UserAuthentication, AuthenticationRefusal> {
         // No account holds a password outside the profile, so such a password is wrong for every
         // name. It is refused before any password work: the module approves no calculation over it.
         let password = match UserPassword::try_from(credentials.password.clone()) {
@@ -517,6 +528,7 @@ impl SessionServiceImpl {
         else {
             return Err(AuthenticationRefusal::Unavailable);
         };
+        let revision = input.revision();
         let verified = verify_password(
             self.inner.runtime.executor(),
             PasswordVerification::Authentication {
@@ -539,8 +551,14 @@ impl SessionServiceImpl {
                 return Err(AuthenticationRefusal::Unavailable);
             }
         };
-        if matched {
-            return Ok(user_name.assured("only a captured user can match a password"));
+        if matched
+            && let (Some(name), Some(revision)) = (user_name, revision)
+            && let Some(authenticated) = self
+                .inner
+                .consensus
+                .authenticate_current_credential(name, revision)
+        {
+            return Ok(authenticated);
         }
         Err(AuthenticationRefusal::Rejected)
     }
@@ -550,8 +568,8 @@ impl SessionServiceImpl {
         create: CreateStatement<CreateUser>,
     ) -> CommandResult {
         let if_not_exists = create.if_not_exists;
-        let create = create.body;
-        let password = match UserPassword::try_from(create.password) {
+        let mut create = create.body;
+        let password = match UserPassword::try_from(std::mem::take(&mut create.password)) {
             Ok(password) => password,
             Err(error) => {
                 return command_error(format!(
@@ -585,7 +603,7 @@ impl SessionServiceImpl {
             self.inner.runtime.executor(),
             create.name.clone(),
             password,
-            create.labels,
+            std::mem::take(&mut create.labels),
             self.password_creation_cost(),
         )
         .await
@@ -936,9 +954,12 @@ mod tests {
         );
 
         filled.release().await;
+        let authenticated = waiting
+            .await
+            .assured("the waiting valid credentials authenticate once the password permit returns");
         assert_eq!(
-            waiting.await,
-            Ok(UserName::parse("busy_user").assured("the name parsed above"))
+            authenticated.user(),
+            &UserName::parse("busy_user").assured("the name parsed above")
         );
         let _ = std::fs::remove_dir_all(&path);
     }
@@ -1045,7 +1066,7 @@ mod tests {
             };
             let before = CredentialsWork::of(&executor);
             assert_eq!(
-                service.authenticate(Some(&presented)).await,
+                service.authenticate(Some(&presented)).await.map(|_| ()),
                 Err(AuthenticationRefusal::Rejected),
                 "{username:?} does not authenticate"
             );
@@ -1132,7 +1153,7 @@ mod tests {
             let before = CredentialsWork::of(&executor);
             let refused = service.authenticate(Some(&presented)).await;
             assert_eq!(
-                refused,
+                refused.map(|_| ()),
                 Err(AuthenticationRefusal::Rejected),
                 "{:?} does not authenticate",
                 presented.username
@@ -1147,7 +1168,7 @@ mod tests {
 
         let before = CredentialsWork::of(&executor);
         let missing = service.authenticate(None).await;
-        assert_eq!(missing, Err(AuthenticationRefusal::Missing));
+        assert_eq!(missing.map(|_| ()), Err(AuthenticationRefusal::Missing));
         assert_eq!(
             CredentialsWork::of(&executor),
             before,
@@ -1169,14 +1190,14 @@ mod tests {
                 password: "any-user-secret".to_string(),
             };
             assert_eq!(
-                service.authenticate(Some(&credentials)).await,
+                service.authenticate(Some(&credentials)).await.map(|_| ()),
                 Err(AuthenticationRefusal::Rejected)
             );
             let started = nervix_primitives::time::Instant::now();
             for _ in 0..21 {
                 nervix_primitives::task::consume_budget().await;
                 assert_eq!(
-                    service.authenticate(Some(&credentials)).await,
+                    service.authenticate(Some(&credentials)).await.map(|_| ()),
                     Err(AuthenticationRefusal::Rejected)
                 );
             }

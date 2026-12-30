@@ -19,8 +19,8 @@ Feature: HTTP REQUEST emitter
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://127.0.0.1:19080',
-        'timeout_ms' = 5000,
+        endpoint = 'http://127.0.0.1:19080',
+        timeout_ms = 5000,
         'secret.api_token' = 'Bearer s3cr3t'
       };
       CREATE HTTP REQUEST EMITTER encoded FROM outgoing TO api
@@ -199,7 +199,7 @@ Feature: HTTP REQUEST emitter
       """
     When these Plexus commands fail with "missing required client config key 'timeout_ms'"
       """
-      CREATE HTTP CLIENT api CONFIG {'endpoint' = 'https://api.example.com'};
+      CREATE HTTP CLIENT api CONFIG {endpoint = 'https://api.example.com'};
       """
 
     Examples:
@@ -224,10 +224,10 @@ Feature: HTTP REQUEST emitter
       CREATE WIRE JSON CODEC sensitive_body_codec
         FROM WIRE SCHEMA sensitive_body_wire TO SCHEMA sensitive_body;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'https://api.example.com', 'timeout_ms' = 5000
+        endpoint = 'https://api.example.com', timeout_ms = 5000
       };
       CREATE SENTRY CLIENT other CONFIG {
-        'dsn' = 'http://public@127.0.0.1:8000/1', 'timeout_ms' = 5000
+        dsn = 'http://public@127.0.0.1:8000/1', timeout_ms = 5000
       };
       """
     When these Plexus commands fail with "requires a HTTP client"
@@ -379,7 +379,7 @@ Feature: HTTP REQUEST emitter
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT unsafe_endpoint CONFIG {
-        'endpoint' = 'http://key@api.example.com', 'timeout_ms' = 5000
+        endpoint = 'http://key@api.example.com', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER leaked_body FROM outgoing TO api
         METHOD 'POST' PATH '/events'
@@ -412,26 +412,26 @@ Feature: HTTP REQUEST emitter
     When these Plexus commands fail with "invalid client config key 'timeout_ms'"
       """
       CREATE HTTP CLIENT zero_timeout CONFIG {
-        'endpoint' = 'http://api.example.com', 'timeout_ms' = 0
+        endpoint = 'http://api.example.com', timeout_ms = 0
       };
       """
     When these Plexus commands fail with "invalid client config key 'timeout_ms'"
       """
       CREATE HTTP CLIENT text_timeout CONFIG {
-        'endpoint' = 'http://api.example.com', 'timeout_ms' = 'invalid'
+        endpoint = 'http://api.example.com', timeout_ms = 'invalid'
       };
       """
     When these Plexus commands fail with "invalid client config key 'timeout_ms'"
       """
       CREATE HTTP CLIENT overflow_timeout CONFIG {
-        'endpoint' = 'http://api.example.com', 'timeout_ms' = '18446744073709551616'
+        endpoint = 'http://api.example.com', timeout_ms = '18446744073709551616'
       };
       """
     When these Plexus commands fail with "client config key 'tls_cert_file' requires 'tls_key_file'"
       """
       CREATE HTTP CLIENT incomplete_tls CONFIG {
-        'endpoint' = 'https://api.example.com', 'timeout_ms' = 5000,
-        'tls_cert_file' = '/tmp/client.pem'
+        endpoint = 'https://api.example.com', timeout_ms = 5000,
+        tls_cert_file = '/tmp/client.pem'
       };
       """
     Then SHOW CREATE EMITTER on the leader node renders these clauses
@@ -456,7 +456,7 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA event (id STRING);
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'https://api.example.com', 'timeout_ms' = 5000,
+        endpoint = 'https://api.example.com', timeout_ms = 5000,
         'secret.api_token' = 'Bearer s3cr3t',
         'secret.padded' = ' padded value'
       };
@@ -565,7 +565,7 @@ Feature: HTTP REQUEST emitter
     # The client a stored emitter reads its secret from is held to that emitter's HEADERS too.
     When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: client secret 'secret.api_token' of header 'authorization' is not a valid header value"
       """
-      ALTER CLIENT api SET CONFIG { 'secret.api_token' = 'Bearer s3cr3t ' };
+      ALTER HTTP CLIENT api SET CONFIG { 'secret.api_token' = 'Bearer s3cr3t ' };
       """
     Then SHOW CREATE EMITTER on the leader node renders these clauses
       | emitter | clause                                                         |
@@ -617,8 +617,8 @@ Feature: HTTP REQUEST emitter
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api
         CONFIG {
-          'endpoint' = '{{http_receiver.api}}',
-          'timeout_ms' = 5000,
+          endpoint = '{{http_receiver.api}}',
+          timeout_ms = 5000,
           'secret.api_token' = 'Bearer s3cr3t'
         };
       CREATE HTTP REQUEST EMITTER deliver_event
@@ -733,8 +733,8 @@ Feature: HTTP REQUEST emitter
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api
         CONFIG {
-          'endpoint' = '{{http_receiver.api}}',
-          'timeout_ms' = 5000
+          endpoint = '{{http_receiver.api}}',
+          timeout_ms = 5000
         };
       CREATE HTTP REQUEST EMITTER delete_event
         FROM outgoing WHERE input.request_method = 'DELETE'
@@ -804,10 +804,10 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP CLIENT deletes_api CONFIG {
-        'endpoint' = '{{http_receiver.deletes}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.deletes}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER post_event FROM outgoing
         TO api METHOD 'POST' PATH '/post'
@@ -913,10 +913,10 @@ Feature: HTTP REQUEST emitter
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT posted_api CONFIG {
-        'endpoint' = '{{http_receiver.posted}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.posted}}', timeout_ms = 5000
       };
       CREATE HTTP CLIENT probed_api CONFIG {
-        'endpoint' = '{{http_receiver.probed}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.probed}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER post_event FROM outgoing
         TO posted_api
@@ -1046,7 +1046,7 @@ Feature: HTTP REQUEST emitter
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER guarded FROM outgoing
         USING MATERIALIZED STATE routes REQUIRED WAIT
@@ -1138,7 +1138,7 @@ Feature: HTTP REQUEST emitter
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       """
     # A target that leaves the origin, normalizes to a path beginning with //, holds an invalid
@@ -1361,7 +1361,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000,
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000,
         'secret.api_token' = 'Bearer s3cr3t'
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
@@ -1473,7 +1473,7 @@ Feature: HTTP REQUEST emitter
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER tenant_events FROM outgoing
         TO api
@@ -1532,7 +1532,7 @@ Feature: HTTP REQUEST emitter
       | 3            |
 
   @http_emitter_requests
-  Scenario Outline: Interleaved branches of two source relays keep their own collection, records and error routes, with one request awaiting a response at a time
+  Scenario Outline: Interleaved branches of two source relays, each relay collected on its own, keep their own records and error routes, with one request awaiting a response at a time
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers requests whose body contains '"event_id":"n2"' with "respond 404; after 100ms"
     And HTTP receiver "api" answers requests whose body contains '"event_id":"s3"' with "respond 409; after 100ms"
@@ -1577,7 +1577,7 @@ Feature: HTTP REQUEST emitter
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER tenant_events
         FROM source_a, source_b
@@ -1694,7 +1694,7 @@ Feature: HTTP REQUEST emitter
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER stamped FROM outgoing
         TO api
@@ -1758,7 +1758,7 @@ Feature: HTTP REQUEST emitter
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER leaked FROM accounts
         TO api

@@ -22,7 +22,7 @@ Feature: Typed bytes and native encoding functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING binary_event_codec
         TO binary_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT binary_api CONFIG {
-        'endpoint' = '{{http_receiver.binary_api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.binary_api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER binary_emitter FROM binary_events
         TO binary_api METHOD 'POST' PATH '/bytes'

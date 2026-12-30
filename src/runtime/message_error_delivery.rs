@@ -93,6 +93,10 @@ enum MessageErrorRouteState {
 
 struct MessageErrorRouteTask {
     runtime: Runtime,
+    /// What the worker's flushes reserve through: it counts for the graph node whose messages
+    /// failed, and is admitted as the node's own work is, also while a quiesce holds that graph
+    /// node.
+    executor: Executor,
     route: MessageErrorRouteKey,
     target: MessageErrorRouteTarget,
     flush_policy: RuntimeFlushPolicy,
@@ -172,6 +176,7 @@ impl MessageErrorRouteRuntime {
         let task = nervix_primitives::task::spawn(
             MessageErrorRouteTask {
                 remote_ack_timing: runtime.remote_ack_timing().clone(),
+                executor: runtime.unit_executor(&quiesce).outside_quiesce(),
                 runtime,
                 route: plan.key.clone(),
                 target: plan.target.clone(),
@@ -277,13 +282,14 @@ impl MessageErrorRouteTask {
             .remote_ack_timing
             .keep_alive_while(
                 &pending_acks,
-                self.runtime.ingest_stream_boundary_message(
+                std::pin::pin!(self.runtime.ingest_stream_boundary_message(
                     &self.route.domain,
                     &self.route.error_relay,
                     &self.target.services,
                     &batch,
+                    &self.executor,
                     OwnerEntry::Produced,
-                ),
+                )),
             )
             .await;
         if let Err(rejected) = flushed {
@@ -641,6 +647,7 @@ impl Runtime {
     )]
     pub(super) async fn buffer_message_error_delivery(
         &self,
+        executor: &Executor,
         route: &BoundMessageErrorRoute,
         worker: &MessageErrorRouteRuntime,
         mut delivery: MessageErrorDelivery,
@@ -671,11 +678,12 @@ impl Runtime {
             }
             Err(mpsc::error::TrySendError::Closed(delivery)) => delivery,
         };
-        self.publish_message_error_delivery(route, delivery).await
+        self.publish_message_error_delivery(executor, route, delivery)
+            .await
     }
 
-    /// Publishes `delivery` to its relay now and resolves the rows it handles once the relay
-    /// accepted it.
+    /// Publishes `delivery` to its relay now, through `executor` of the unit whose message failed,
+    /// and resolves the rows it handles once the relay accepted it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -686,6 +694,7 @@ impl Runtime {
     )]
     pub(super) async fn publish_message_error_delivery(
         &self,
+        executor: &Executor,
         route: &BoundMessageErrorRoute,
         delivery: MessageErrorDelivery,
     ) -> error_stack::Result<(), MessageErrorHandlingError> {
@@ -694,13 +703,14 @@ impl Runtime {
             .remote_ack_timing
             .keep_alive_while_pending(
                 delivery.source_acks.as_slice(),
-                self.ingest_stream_boundary_message(
+                std::pin::pin!(self.ingest_stream_boundary_message(
                     &route.key.domain,
                     &route.key.error_relay,
                     services,
                     &delivery.batch,
+                    executor,
                     OwnerEntry::Produced,
-                ),
+                )),
             )
             .await;
         if published.is_err() {
@@ -876,9 +886,11 @@ pub(super) mod tests {
             unpaced_domain_state(domain.as_str()),
         )]));
         let node = NodeRef::new(ModelKind::Emitter, named::<ModelName>("notifications"));
+        let quiesce = runtime.node_quiesce_counters(&domain, node.clone());
         let task = MessageErrorRouteTask {
             remote_ack_timing: runtime.remote_ack_timing().clone(),
-            quiesce: runtime.node_quiesce_counters(&domain, node.clone()),
+            executor: runtime.unit_executor(&quiesce).outside_quiesce(),
+            quiesce,
             runtime,
             route: MessageErrorRouteKey {
                 domain,
@@ -971,6 +983,58 @@ pub(super) mod tests {
         worker.shutdown().await;
         assert!(matches!(*worker.task.lock(), MessageErrorRouteState::Ended));
         assert!(!worker.activate(task.runtime, &plan));
+        owner_task
+            .stop(crate::runtime::TaskStopWait::Finish {
+                report_after: Duration::from_secs(1),
+            })
+            .await
+            .expect("relay owner stops");
+    }
+
+    /// Every task that can fail a row holds the way of that row's record to its relay, so keeping
+    /// the row's sources alive on that way takes no room for a second copy of it.
+    #[nervix_primitives::test]
+    async fn a_failed_rows_record_is_stored_once_on_its_way_to_its_relay() {
+        let immediate = RuntimeFlushPolicy::Immediate {
+            minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
+        };
+        let (mut task, owner_task) = test_task(
+            immediate,
+            RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
+        );
+        let runtime = task.runtime.clone();
+        let services = task.target.services.clone();
+        let plan = test_plan(
+            task.route.clone(),
+            MessageErrorRouteTarget {
+                services: services.clone(),
+            },
+            immediate,
+        );
+        let (delivery, _completion) = test_delivery();
+
+        let handed_on = size_of_val(&runtime.ingest_stream_boundary_message(
+            &plan.key.domain,
+            &plan.key.error_relay,
+            &services,
+            &delivery.batch,
+            runtime.executor(),
+            OwnerEntry::Produced,
+        ));
+        let published = size_of_val(&runtime.publish_message_error_delivery(
+            runtime.executor(),
+            &plan,
+            delivery,
+        ));
+        assert!(
+            published < 2 * handed_on,
+            "a record whose way to its relay takes {handed_on} bytes is published in {published}"
+        );
+        let flushed = size_of_val(&task.flush_key(&None));
+        assert!(
+            flushed < 2 * handed_on,
+            "a record whose way to its relay takes {handed_on} bytes is flushed in {flushed}"
+        );
         owner_task
             .stop(crate::runtime::TaskStopWait::Finish {
                 report_after: Duration::from_secs(1),
@@ -1243,7 +1307,7 @@ pub(super) mod tests {
 
         let (first, first_row) = test_delivery();
         runtime
-            .buffer_message_error_delivery(&plan, &worker, first)
+            .buffer_message_error_delivery(runtime.executor(), &plan, &worker, first)
             .await
             .expect("the route buffers the record");
         assert_eq!(
@@ -1255,7 +1319,7 @@ pub(super) mod tests {
         let drain = counters.admitted_count().observe();
         let (second, second_row) = test_delivery();
         runtime
-            .buffer_message_error_delivery(&plan, &worker, second)
+            .buffer_message_error_delivery(runtime.executor(), &plan, &worker, second)
             .await
             .expect("the route takes the second record");
         for row in [first_row, second_row] {
@@ -1295,7 +1359,7 @@ pub(super) mod tests {
         let worker = runtime.install_message_error_route(&plan);
         let (delivery, completion) = test_delivery();
         runtime
-            .buffer_message_error_delivery(&plan, &worker, delivery)
+            .buffer_message_error_delivery(runtime.executor(), &plan, &worker, delivery)
             .await
             .expect("the route buffers the record");
         owner_task
@@ -1371,13 +1435,13 @@ pub(super) mod tests {
         let worker = runtime.install_message_error_route(&previous);
         let (first, first_completion) = test_delivery();
         runtime
-            .buffer_message_error_delivery(&previous, &worker, first)
+            .buffer_message_error_delivery(runtime.executor(), &previous, &worker, first)
             .await
             .expect("the preceding route accepts its error");
         let worker = runtime.install_message_error_route(&replacement);
         let (second, second_completion) = test_delivery();
         runtime
-            .buffer_message_error_delivery(&replacement, &worker, second)
+            .buffer_message_error_delivery(runtime.executor(), &replacement, &worker, second)
             .await
             .expect("the replacement route accepts its error");
 
@@ -1523,7 +1587,7 @@ pub(super) mod tests {
         let (delivery, completion) = test_delivery();
 
         runtime
-            .buffer_message_error_delivery(&plan, &worker, delivery)
+            .buffer_message_error_delivery(runtime.executor(), &plan, &worker, delivery)
             .await
             .expect("a retired worker's record is published");
 

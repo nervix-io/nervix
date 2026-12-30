@@ -1,7 +1,7 @@
 use meticulous::ResultExt as _;
 use nervix_models::FieldName;
 
-use super::*;
+use super::{test_fixtures::test_table, *};
 use crate::runtime_schema::RuntimeValue;
 
 pub(super) fn tenant(name: &str) -> BranchKey {
@@ -32,6 +32,38 @@ pub(super) fn subject() -> BranchPartitionSubject {
     }
 }
 
+/// The clock of a domain that runs, reading `instant`.
+pub(super) fn clock_at(instant: Timestamp) -> DomainClockLifecycle {
+    let clock = DomainClockLifecycle::new(subject().domain);
+    clock.install_held(instant);
+    clock
+}
+
+/// The view of a follower of `view` after the owner's `publication` reached it.
+fn after(view: &BranchTableView, publication: &BranchTablePublication) -> BranchTableView {
+    let former = FormerViews::default();
+    let clock = clock_at(at(0));
+    let counts = ViewCounts {
+        view: ViewGeneration(1),
+        clock: &clock,
+        former: &former,
+        unnamed: counted_view::UnnamedLifetimes::OverOncePassed,
+    };
+    view.apply(publication, &counts)
+        .expect("the owner's next publication applies")
+        .view
+}
+
+/// The view of a follower that heard the owner's `publications` from the first one on.
+fn followed_after<'a>(
+    publications: impl IntoIterator<Item = &'a BranchTablePublication>,
+) -> BranchTableView {
+    publications.into_iter().fold(
+        BranchTableView::empty(tenant_order()),
+        |view, publication| after(&view, publication),
+    )
+}
+
 #[test]
 fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
     let lost_owner = ClusterNodeName::parse("node-3").expect("valid node");
@@ -40,29 +72,38 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
         subject(),
         None,
         lost_owner.clone(),
-        RelayPartitioning::Whole,
         tenant_order(),
         1,
-        Default::default(),
-        Arc::default(),
+        clock_at(at(0)),
+        ServiceOrigin::default(),
     );
+    let former = FormerViews::default();
     assert!(
         follower.view.load().owner.is_none(),
         "an empty follower view cannot claim to be the owner's table"
     );
-    let old = test_table_view(lost_owner, 100, [(tenant("old"), 100)]);
-    follower.replace_view(old);
+    let old = OwnersTable {
+        owner: lost_owner,
+        table: test_table(100, [(tenant("old"), 100)]),
+    };
+    follower.replace_view(old, &former);
 
-    let recovered = test_table_view(promoted_owner.clone(), 80, [(tenant("recovered"), 80)]);
+    let recovered = OwnersTable {
+        owner: promoted_owner.clone(),
+        table: test_table(80, [(tenant("recovered"), 80)]),
+    };
     // A follower may query the promoted owner before its first full publication arrives.
-    follower.replace_view(recovered);
+    follower.replace_view(recovered, &former);
     assert_eq!(follower.view.load().owner.as_ref(), Some(&promoted_owner));
     assert!(follower.view.load().entry(&tenant("old")).is_none());
     assert!(follower.view.load().entry(&tenant("recovered")).is_some());
 
     // A delayed query from that same owner must not roll back its newer publication.
-    let delayed = test_table_view(promoted_owner, 79, [(tenant("obsolete"), 79)]);
-    follower.replace_view(delayed);
+    let delayed = OwnersTable {
+        owner: promoted_owner,
+        table: test_table(79, [(tenant("obsolete"), 79)]),
+    };
+    follower.replace_view(delayed, &former);
     assert!(follower.view.load().entry(&tenant("recovered")).is_some());
     assert!(follower.view.load().entry(&tenant("obsolete")).is_none());
 }
@@ -93,12 +134,11 @@ fn capacity_eviction_and_creation_are_one_partition_table_revision() {
     assert_eq!(publication.changes[0].kind, BranchDecisionKind::Remove);
     assert_eq!(publication.changes[1].kind, BranchDecisionKind::Create);
 
-    let first = BranchTableView::empty(tenant_order())
-        .apply(&created_a.publication.expect("first creation"))
-        .expect("valid first publication")
-        .apply(&created_b.publication.expect("second creation"))
-        .expect("valid second publication");
-    let after = first.apply(&publication).expect("valid atomic publication");
+    let first = followed_after([
+        &created_a.publication.expect("first creation"),
+        &created_b.publication.expect("second creation"),
+    ]);
+    let after = after(&first, &publication);
     assert!(after.entry(&a).is_some());
     assert!(after.entry(&b).is_none());
     assert!(after.entry(&c).is_some());
@@ -133,7 +173,6 @@ fn lowering_a_partition_share_removes_its_oldest_branches_without_another_record
             .expect("C is new"),
     ];
     owner.limit = Some(NonZeroUsize::new(1).expect("positive share"));
-    owner.limit_needs_trim = true;
     let removed = owner
         .trim_to_limit(None)
         .expect("the lower share removes two branches");
@@ -150,12 +189,7 @@ fn lowering_a_partition_share_removes_its_oldest_branches_without_another_record
     );
     assert_eq!(owner.registry.len(), 1);
     assert!(owner.registry.contains_key(&c));
-    let before = created
-        .iter()
-        .fold(BranchTableView::empty(tenant_order()), |view, change| {
-            view.apply(change).expect("each creation applies")
-        });
-    let after = before.apply(&removed).expect("the removal applies");
+    let after = after(&followed_after(&created), &removed);
     assert!(after.entry(&a).is_none());
     assert!(after.entry(&b).is_none());
     assert!(after.entry(&c).is_some());
@@ -178,7 +212,6 @@ fn a_record_at_a_lowered_share_keeps_its_branch_and_removes_older_branches() {
     owner.place(ordered(&b), at(2));
     owner.place(ordered(&c), at(3));
     owner.limit = Some(NonZeroUsize::new(1).expect("positive share"));
-    owner.limit_needs_trim = true;
     let kept = owner.place(ordered(&a), at(4));
     let changes = kept.publication.expect("the older branches are removed");
     assert_eq!(changes.changes.len(), 2);
@@ -260,11 +293,10 @@ fn an_inherited_key_keeps_its_lifetime_when_its_external_shard_changes() {
     );
     let publication = publication.expect("the new origin reaches followers");
     assert_eq!(publication.changes[0].kind, BranchDecisionKind::Keep);
-    let follower = BranchTableView::empty(tenant_order())
-        .apply(&created.publication.expect("creation was published"))
-        .expect("create")
-        .apply(&publication)
-        .expect("keep");
+    let follower = followed_after([
+        &created.publication.expect("creation was published"),
+        &publication,
+    ]);
     let kept = follower.branches.checked();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].0.inherited_origin(), new.inherited_origin());
@@ -290,6 +322,54 @@ fn a_delayed_older_report_does_not_change_lru_order() {
     assert!(owner.registry.contains_key(&b));
 }
 
+/// A generator makes output without input, so it hears at once that its branch drains. Everything
+/// else keeps what it holds until the branch goes, so an expired branch wakes it once and not twice.
+#[test]
+fn a_draining_branch_wakes_only_what_makes_output_by_itself() {
+    let partition = TestBranchPartition {
+        service: ParametrizerPartitionService::new(
+            subject(),
+            None,
+            ClusterNodeName::parse("node-1").expect("valid node"),
+            tenant_order(),
+            1,
+            clock_at(at(0)),
+            ServiceOrigin::default(),
+        ),
+    };
+    let (acme, beta) = (tenant("acme"), tenant("beta"));
+    partition.replace(1, [(acme.clone(), 1), (beta.clone(), 2)]);
+    let mut followers = partition.service.changes();
+    let mut generators = partition.service.drains();
+    // Whether one decision wakes whoever follows the table, and whether it wakes the generators.
+    let mut woken_by = |version, key: &BranchKey, incarnation, kind| {
+        partition.publish(version, [(key.clone(), incarnation, kind)]);
+        [&mut followers, &mut generators].map(|signal| {
+            let woken = signal
+                .has_changed()
+                .expect("the partition's service keeps its signals");
+            signal.mark_unchanged();
+            woken
+        })
+    };
+    assert_eq!(
+        woken_by(2, &acme, 1, BranchDecisionKind::Drain),
+        [false, true]
+    );
+    assert_eq!(
+        woken_by(3, &acme, 1, BranchDecisionKind::Remove),
+        [true, false]
+    );
+    assert_eq!(
+        woken_by(4, &beta, 2, BranchDecisionKind::Release),
+        [true, false]
+    );
+    assert_eq!(
+        woken_by(5, &tenant("gamma"), 3, BranchDecisionKind::Create),
+        [false, false]
+    );
+}
+
 #[test]
 fn a_claimed_branch_keeps_its_incarnation_and_evicts_only_this_partitions_lru() {
     let mut owner = ParametrizerPartition::new(
@@ -305,91 +385,177 @@ fn a_claimed_branch_keeps_its_incarnation_and_evicts_only_this_partitions_lru() 
     let c = tenant("C");
     owner.place(ordered(&a), at(1));
     owner.place(ordered(&b), at(2));
-    let publication = owner.admit_claimed(ordered(&c), at(3), 100, Unit::SINGLE);
+    let publication = owner.admit_claimed(ordered(&c), at(3), 100, vec![Unit::SINGLE]);
     assert_eq!(publication.changes[0].kind, BranchDecisionKind::Remove);
     assert_eq!(publication.changes[1].kind, BranchDecisionKind::Create);
     assert!(!owner.registry.contains_key(&a));
     assert!(owner.registry.contains_key(&b));
     assert_eq!(owner.registry.incarnation_of(&c), Some(100));
+    let owed = owner.table.owed_forget(&c);
     assert_eq!(
-        owner.table.entry(&c).and_then(|entry| entry.pending_forget),
-        Some(Unit::SINGLE)
+        owed.map(|owed| owed.as_ref()),
+        Some(&OwedForget {
+            holders: vec![Unit::SINGLE],
+            since: owner.registry.version(),
+        }),
+        "the partition it came from forgets it once this registry is on every replica"
     );
 }
+fn wasm_processor(name: &str) -> ModelName {
+    ModelName::from(&nervix_models::WasmProcessorName::parse(name).expect("valid processor"))
+}
 
-/// While the partition count changes, a key's branch counts as held while any published view
-/// of the current or the previous count holds it, as removed once every such view is known and
-/// none does, and as unknown while one of those views is missing.
+fn wasm_generation(value: u64) -> WasmStateGeneration {
+    WasmStateGeneration::try_from(value).expect("a positive generation")
+}
+
+/// What a lifetime records about WASM guest state belongs to that lifetime: the owner changes it
+/// only for the lifetime it holds, publishes each change as a `Record` decision a follower's view
+/// applies, saves it with its registry, and a returning key starts without it.
 #[test]
-fn a_moving_key_is_held_while_any_view_of_either_partition_count_holds_it() {
-    let runtime = Runtime::default();
-    let subject = subject();
-    let owner = ClusterNodeName::parse("node-1").expect("valid owner");
-    let partitioning = |count| {
-        RelayPartitioning::of_partitions(nervix_models::ResolvedParametrizerPartitions::Direct(
-            std::num::NonZeroU16::new(count).expect("a positive partition count"),
-        ))
-    };
-    // Growing from two partitions to three: the views of units 0, 1 and 2 decide.
-    let transition = UnitPartitionTransition {
-        parametrizer: subject.parametrizer.clone(),
-        epoch: subject.epoch,
-        current: partitioning(3),
-        previous: partitioning(2),
-        holding: BTreeSet::new(),
-        unit: Unit::partition(2),
-    };
-    let holds = |key: &BranchKey| {
-        runtime.branch_partition_views_hold_key(
-            &subject.domain,
-            &subject.parametrizer,
-            &transition,
-            key,
-        )
-    };
-    let holds_incarnation = |key: &BranchKey, incarnation| {
-        runtime.branch_partition_views_hold_incarnation(
-            &subject.domain,
-            &subject.parametrizer,
-            &transition,
-            key,
-            incarnation,
-        )
-    };
-    let install = |unit, branches: Vec<(BranchKey, u64)>| {
-        runtime.install_test_branch_partition(
-            &subject.domain,
-            &subject.parametrizer,
-            unit,
-            owner.clone(),
-            branches,
-        )
-    };
-    let first = install(Unit::partition(0), vec![(tenant("acme"), 1)]);
-    let _second = install(Unit::partition(1), vec![(tenant("beta"), 2)]);
-    assert_eq!(
-        holds(&tenant("acme")),
-        Some(true),
-        "one view holding the key is enough"
+fn a_lifetimes_wasm_record_changes_only_for_that_lifetime_and_ends_with_it() {
+    let mut owner = ParametrizerPartition::new(
+        subject(),
+        Some(NonZeroUsize::new(4).expect("positive limit")),
+        std::time::Duration::from_secs(60),
+        Vec::new(),
+        tenant_order(),
+        nervix_models::CheckpointLineage::new(1).into(),
     );
-    assert_eq!(
-        holds(&tenant("gamma")),
-        None,
-        "while a view is missing, a key no known view holds may still be held"
+    let guest = wasm_processor("guest");
+    let a = tenant("A");
+    let created = owner.place(ordered(&a), at(1));
+    let clock = clock_at(at(0));
+    let former = FormerViews::default();
+    let counts = ViewCounts {
+        view: crate::runtime::branch_work::ViewGeneration(1),
+        clock: &clock,
+        former: &former,
+        unnamed: counted_view::UnnamedLifetimes::OverOncePassed,
+    };
+    let view = BranchTableView::empty(tenant_order())
+        .apply(
+            &created
+                .publication
+                .expect("a new key publishes its creation"),
+            &counts,
+        )
+        .expect("valid creation")
+        .view;
+
+    let other_lifetime = created
+        .incarnation
+        .checked_add(1)
+        .expect("a bounded test incarnation");
+    assert!(
+        owner
+            .change_wasm_record(&a, other_lifetime, |record| {
+                record.begin_generation(guest.clone(), wasm_generation(2))
+            })
+            .is_none(),
+        "a record of another lifetime of the key is not this one's"
     );
 
-    let _third = install(Unit::partition(2), Vec::new());
-    assert_eq!(holds(&tenant("gamma")), Some(false));
-    first.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Remove)]);
-    assert_eq!(
-        holds(&tenant("acme")),
-        Some(false),
-        "a removed key is held by no view of either count"
+    let version = owner.registry.version();
+    let (began, publication) = owner
+        .change_wasm_record(&a, created.incarnation, |record| {
+            record.begin_generation(guest.clone(), wasm_generation(2))
+        })
+        .expect("the owner holds the lifetime");
+    assert!(began);
+    let publication = publication.expect("a changed record is published");
+    assert!(
+        owner.registry.version() > version,
+        "a changed record is a lifecycle change the next save records"
     );
-    assert_eq!(holds_incarnation(&tenant("beta"), 2), Some(true));
+    assert_eq!(publication.changes.len(), 1);
+    assert_eq!(publication.changes[0].kind, BranchDecisionKind::Record);
     assert_eq!(
-        holds_incarnation(&tenant("beta"), 1),
-        Some(false),
-        "a view holding another incarnation does not hold this one"
+        publication.changes[0].wasm.generation_of(&guest),
+        Some(wasm_generation(2))
+    );
+    let followed = view
+        .apply(&publication, &counts)
+        .expect("a valid record publication")
+        .view;
+    assert_eq!(
+        followed
+            .entry(&a)
+            .expect("the branch stays decided")
+            .wasm
+            .generation_of(&guest),
+        Some(wasm_generation(2))
+    );
+    let saved = owner
+        .registry
+        .snapshot_entries_with(BranchWasmStates::clone);
+    assert_eq!(
+        saved[0].wasm.generation_of(&guest),
+        Some(wasm_generation(2))
+    );
+
+    let (_, unchanged) = owner
+        .change_wasm_record(&a, created.incarnation, |record| {
+            record.begin_generation(guest.clone(), wasm_generation(2))
+        })
+        .expect("the owner holds the lifetime");
+    assert!(unchanged.is_none(), "an unchanged record publishes nothing");
+
+    owner.registry.remove(&a);
+    owner.table.remove(&a);
+    let returned = owner.place(ordered(&a), at(2));
+    assert_eq!(
+        owner
+            .registry
+            .get(&a)
+            .expect("the returning key has a new lifetime")
+            .generation_of(&guest),
+        None
+    );
+    assert_ne!(returned.incarnation, created.incarnation);
+}
+
+/// A processor that left the schedule takes its records with it; the records of the processors
+/// that remain stay, and the owner's table moves to a revision no follower confirmed, so each one
+/// gets the changed entries.
+#[test]
+fn a_processor_that_left_the_schedule_leaves_no_record_in_any_lifetime() {
+    let mut owner = ParametrizerPartition::new(
+        subject(),
+        Some(NonZeroUsize::new(4).expect("positive limit")),
+        std::time::Duration::from_secs(60),
+        Vec::new(),
+        tenant_order(),
+        nervix_models::CheckpointLineage::new(1).into(),
+    );
+    let kept = wasm_processor("kept");
+    let dropped = wasm_processor("dropped");
+    let a = tenant("A");
+    let created = owner.place(ordered(&a), at(1));
+    owner
+        .change_wasm_record(&a, created.incarnation, |record| {
+            record.begin_generation(kept.clone(), wasm_generation(2));
+            record.begin_generation(dropped.clone(), wasm_generation(3));
+        })
+        .expect("the owner holds the lifetime");
+    let before = owner.table.version;
+
+    owner.forget_wasm_records_except(&BTreeSet::from([kept.clone()]));
+
+    let record = owner.registry.get(&a).expect("the lifetime remains");
+    assert_eq!(record.generation_of(&kept), Some(wasm_generation(2)));
+    assert_eq!(record.generation_of(&dropped), None);
+    assert_eq!(
+        owner.table.entry(&a).map(|entry| entry.wasm),
+        Some(BranchWasmStates::clone(&record))
+    );
+    assert!(owner.table.version > before);
+    assert_eq!(owner.table.version, owner.registry.version());
+
+    let settled = owner.table.version;
+    owner.forget_wasm_records_except(&BTreeSet::from([kept]));
+    assert_eq!(
+        owner.table.version, settled,
+        "nothing left to forget changes nothing"
     );
 }

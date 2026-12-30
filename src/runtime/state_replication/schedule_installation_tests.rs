@@ -45,6 +45,7 @@ impl InstallationFixture {
         let relay = NodeSchedule::new(
             nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("events"),
                 schema,
                 buffer: nonzero!(4usize),
@@ -57,7 +58,7 @@ impl InstallationFixture {
         .placed_on(Some(source.clone()), vec![source]);
         let node = relay.identity();
         let schedule = ScheduledDomain::new(domain.clone(), vec![schema_node, relay], Vec::new());
-        let fingerprint = single_unit_base(&schedule, &node);
+        let fingerprint = single_unit_forced_recovery_base(&schedule, &node);
         Self {
             domain,
             node,
@@ -83,7 +84,7 @@ impl InstallationFixture {
             .expect("the relay has one unit")
             .assigned_nodes
             .push(named("node-2"));
-        fixture.fingerprint = single_unit_base(scheduled, &fixture.node);
+        fixture.fingerprint = single_unit_forced_recovery_base(scheduled, &fixture.node);
         fixture
     }
 
@@ -772,6 +773,325 @@ async fn a_stale_recovery_schedule_retries_without_classifying_its_copies_as_mis
         failure.current_context().is_budget_expiry(),
         "a changed schedule retries, rather than resetting saved state: {failure:#}"
     );
+}
+
+/// A destination or non-destination source replica lagging on R1 after an unrelated graph node
+/// changed in R2 still prepares forced recovery for an unchanged unit.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn forced_recovery_prepares_destination_and_source_lagging_behind_unrelated_graph_change() {
+    let mut base = InstallationFixture::with_remote_source();
+    let unrelated = NodeSchedule::new(
+        nervix_models::Model::Relay(CreateRelay {
+            labels: Default::default(),
+            memory_request: None,
+            name: named("unrelated_events"),
+            schema: named("event"),
+            buffer: nonzero!(4usize),
+            parametrization: RelayParametrization::unparametrized(),
+            materialized_state: None,
+        }),
+        SchemaFingerprint::from_digest([3; 32]),
+    )
+    .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
+    .placed_on(Some(named("node-2")), vec![named("node-2")]);
+    let unrelated_id = unrelated.identity();
+    let base_domain = base
+        .schedule
+        .domains
+        .get_mut(&base.domain)
+        .expect("fixture has domain");
+    base_domain
+        .placement
+        .place(unrelated_id.clone(), unrelated.placement);
+    base_domain
+        .schedule
+        .nodes
+        .insert(unrelated_id.clone(), unrelated.node);
+    base.fingerprint = single_unit_forced_recovery_base(base_domain, &base.node);
+
+    let mut r2 = base.schedule.clone();
+    let r2_domain = r2.domains.get_mut(&base.domain).expect("r2 has domain");
+    let nervix_models::Model::Relay(unrelated_cfg) = r2_domain
+        .schedule
+        .nodes
+        .get_mut(&unrelated_id)
+        .expect("r2 has unrelated relay")
+        .config
+        .as_mut()
+    else {
+        unreachable!("unrelated is a relay");
+    };
+    unrelated_cfg.buffer = nonzero!(16usize);
+    assert_ne!(
+        single_unit_base(
+            base.schedule.domain(&base.domain).expect("r1 domain"),
+            &base.node
+        ),
+        single_unit_base(r2_domain, &base.node),
+        "the unrelated change advances whole-domain ownership_base"
+    );
+    let r2_fingerprint = single_unit_forced_recovery_base(r2_domain, &base.node);
+    assert_eq!(r2_fingerprint, base.fingerprint);
+
+    let runtime = Runtime::new();
+    let local = named::<ClusterNodeName>("node-2");
+    crate::runtime::test_fixtures::attach_loopback_cluster(&runtime, &local).await;
+    // Install R1 only; node-2 lags behind R2.
+    base.install(&runtime).await;
+
+    // Lagging non-destination source accepts the confirmation hold against R2's fingerprint.
+    let mut source_request = base.request();
+    source_request.destination = named("node-3");
+    source_request.base_schedule_fingerprint = r2_fingerprint;
+    runtime
+        .prepare_forced_recovery_source(&source_request, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("a source lagging behind an unrelated change accepts the confirmation hold");
+    runtime
+        .discard_forced_recovery_source(&source_request)
+        .await
+        .expect("the source hold discards cleanly");
+
+    // Lagging destination prepares forced recovery against R2's fingerprint.
+    let mut dest_request = base.request();
+    dest_request.round.coordination = CoordinationIdentity::new(named("node-1"), 1, 2);
+    dest_request.base_schedule_fingerprint = r2_fingerprint;
+    runtime
+        .prepare_forced_ownership_recovery(
+            dest_request.clone(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("a destination lagging behind an unrelated change prepares forced recovery");
+    runtime
+        .discard_forced_recovery_preparation(dest_request)
+        .await
+        .expect("the prepared recovery discards cleanly");
+    runtime.shutdown().await;
+}
+
+/// Installing an unrelated graph change while a forced-recovery confirmation hold is pending keeps
+/// that hold intact in memory and on disk; a change to the held unit itself releases it.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn forced_recovery_hold_survives_unrelated_graph_change_installation() {
+    let mut base = InstallationFixture::with_remote_source();
+    let unrelated = NodeSchedule::new(
+        nervix_models::Model::Relay(CreateRelay {
+            labels: Default::default(),
+            memory_request: None,
+            name: named("unrelated_events"),
+            schema: named("event"),
+            buffer: nonzero!(4usize),
+            parametrization: RelayParametrization::unparametrized(),
+            materialized_state: None,
+        }),
+        SchemaFingerprint::from_digest([3; 32]),
+    )
+    .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
+    .placed_on(Some(named("node-2")), vec![named("node-2")]);
+    let unrelated_id = unrelated.identity();
+    let base_domain = base
+        .schedule
+        .domains
+        .get_mut(&base.domain)
+        .expect("fixture has domain");
+    base_domain
+        .placement
+        .place(unrelated_id.clone(), unrelated.placement);
+    base_domain
+        .schedule
+        .nodes
+        .insert(unrelated_id.clone(), unrelated.node);
+    base.fingerprint = single_unit_forced_recovery_base(base_domain, &base.node);
+
+    let directory = tempfile::tempdir().expect("temporary storage directory opens");
+    let db = fjall::Database::builder(directory.path())
+        .open()
+        .expect("database opens");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+        .expect("runtime opens persisted state");
+    let replica = named::<ClusterNodeName>("node-2");
+    crate::runtime::test_fixtures::attach_loopback_cluster(&runtime, &replica).await;
+    base.install(&runtime).await;
+
+    let mut request = base.request();
+    request.destination = named("node-3");
+    let key = DomainNodeUnitRef::new(request.entity.in_domain(&request.domain), request.unit);
+    runtime
+        .prepare_forced_recovery_source(&request, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("source records its confirmation hold");
+
+    // Installing R2 (altering only the unrelated relay) preserves the hold in memory and on disk.
+    let mut r2 = base.schedule.clone();
+    let nervix_models::Model::Relay(unrelated_cfg) = r2
+        .domains
+        .get_mut(&base.domain)
+        .expect("r2 domain")
+        .schedule
+        .nodes
+        .get_mut(&unrelated_id)
+        .expect("unrelated relay")
+        .config
+        .as_mut()
+    else {
+        unreachable!("unrelated is a relay");
+    };
+    unrelated_cfg.buffer = nonzero!(32usize);
+    let mut state = unpaced_domain_state(base.domain.as_str());
+    state.status = DomainStatus::Stopped;
+    runtime
+        .apply_cluster_state(
+            &replica,
+            2,
+            &BTreeMap::from([(base.domain.clone(), state.clone())]),
+            &BTreeMap::new(),
+            &r2,
+        )
+        .await
+        .expect("unrelated revision installs");
+    assert_eq!(
+        runtime
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source),
+        (true, false),
+        "installing an unrelated graph change keeps the pending hold active"
+    );
+    assert_eq!(
+        runtime
+            .inner
+            .state_store
+            .as_ref()
+            .expect("runtime has state store")
+            .forced_recovery_acknowledgement_holds()
+            .expect("saved holds read")
+            .len(),
+        1,
+        "installing an unrelated graph change keeps the durable hold"
+    );
+
+    // Changing the held unit's own replica set while keeping the former owner releases the hold.
+    let mut r3 = r2.clone();
+    r3.domains
+        .get_mut(&base.domain)
+        .expect("r3 domain")
+        .placement
+        .unit_mut(&NodeUnitRef::new(
+            base.node.clone(),
+            nervix_models::Unit::SINGLE,
+        ))
+        .expect("events unit")
+        .assigned_nodes
+        .push(named("node-3"));
+    runtime
+        .apply_cluster_state(
+            &replica,
+            3,
+            &BTreeMap::from([(base.domain.clone(), state)]),
+            &BTreeMap::new(),
+            &r3,
+        )
+        .await
+        .expect("unit-changing revision installs");
+    assert_eq!(
+        runtime
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source),
+        (false, false),
+        "changing the held unit itself releases the obsolete confirmation hold"
+    );
+    assert!(
+        runtime
+            .inner
+            .state_store
+            .as_ref()
+            .expect("runtime has state store")
+            .forced_recovery_acknowledgement_holds()
+            .expect("saved holds read")
+            .is_empty(),
+        "changing the held unit itself removes the obsolete durable hold"
+    );
+    runtime.shutdown().await;
+}
+
+/// Changing the failing-over unit's own definition, replica set or move history still rejects
+/// preparation as BudgetPassed so a stale schedule never resets saved state.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn forced_recovery_rejects_changes_to_units_own_definition_replicas_or_history() {
+    let fixture = InstallationFixture::with_remote_source();
+    let runtime = Runtime::new();
+    let local = named::<ClusterNodeName>("node-2");
+    crate::runtime::test_fixtures::attach_loopback_cluster(&runtime, &local).await;
+    fixture.install(&runtime).await;
+
+    let base_domain = fixture
+        .schedule
+        .domain(&fixture.domain)
+        .expect("base domain");
+
+    let mut own_def = base_domain.clone();
+    let nervix_models::Model::Relay(cfg) = own_def
+        .schedule
+        .nodes
+        .get_mut(&fixture.node)
+        .expect("events node")
+        .config
+        .as_mut()
+    else {
+        unreachable!("events is a relay");
+    };
+    cfg.buffer = nonzero!(32usize);
+
+    let mut own_replicas = base_domain.clone();
+    own_replicas
+        .placement
+        .unit_mut(&NodeUnitRef::new(
+            fixture.node.clone(),
+            nervix_models::Unit::SINGLE,
+        ))
+        .expect("events unit")
+        .assigned_nodes
+        .push(named("node-3"));
+
+    let mut own_history = base_domain.clone();
+    own_history
+        .placement
+        .unit_mut(&NodeUnitRef::new(
+            fixture.node.clone(),
+            nervix_models::Unit::SINGLE,
+        ))
+        .expect("events unit")
+        .ownership_transition = Some(nervix_models::OwnershipTransition {
+        id: "round-trip-back-to-node-1".to_owned(),
+        source: named("node-3"),
+        destination: named("node-1"),
+        state_recovery: nervix_models::OwnershipStateRecoveryOutcome::Complete,
+        resets: Vec::new(),
+    });
+
+    for (label, changed) in [
+        ("own definition", own_def),
+        ("replica set", own_replicas),
+        ("ownership transition history", own_history),
+    ] {
+        let mut request = fixture.request();
+        request.base_schedule_fingerprint =
+            single_unit_forced_recovery_base(&changed, &fixture.node);
+        let failure = runtime
+            .prepare_forced_ownership_recovery(request, Instant::now() + Duration::from_secs(5))
+            .await
+            .expect_err("a change to the failing-over unit itself must not prepare against R1");
+        assert!(
+            failure.current_context().is_budget_expiry(),
+            "change to {label} must retry as BudgetPassed rather than reset: {failure:#}"
+        );
+    }
+    runtime.shutdown().await;
 }
 
 #[cfg(feature = "shuttle")]

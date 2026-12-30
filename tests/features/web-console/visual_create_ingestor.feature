@@ -336,10 +336,10 @@ Feature: Web console visual ingestor creation
         WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id, payload: "aligned"}';
       CREATE RELAY visual_http_relay SCHEMA visual_http_event UNPARAMETRIZED;
       CREATE HTTP CLIENT visual_http_client CONFIG {
-        'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-        'timeout_ms' = 5000,
+        endpoint = '{{mock_http_addr}}/http/{{test_id}}',
+        timeout_ms = 5000,
         'secret.visual_token' = 'Bearer visual-fixture-token',
-        'idle_timeout_ms' = 5000
+        idle_timeout_ms = 5000
       };
       """
     And the web console is opened on the leader node
@@ -411,7 +411,7 @@ Feature: Web console visual ingestor creation
       CREATE WIRE JSON SCHEMA visual_pulsar_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC visual_pulsar_codec FROM WIRE SCHEMA visual_pulsar_wire TO SCHEMA visual_pulsar_event;
       CREATE RELAY visual_pulsar_relay SCHEMA visual_pulsar_event UNPARAMETRIZED;
-      CREATE PULSAR CLIENT visual_pulsar_client CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
+      CREATE PULSAR CLIENT visual_pulsar_client CONFIG { addr = '{{pulsar_addr}}', max_message_size = 1048576 };
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -445,13 +445,16 @@ Feature: Web console visual ingestor creation
     Then selector ".create-validation" contains "RATE LIMIT 1: enter a positive BURST count or byte size"
     When selector ".create-ingestor-rate-limit-burst" is filled with "100"
     And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "RATE LIMIT 1: choose PAUSE or SKIP"
+    When selector ".create-ingestor-rate-limit-behavior [data-behavior='pause']" is clicked
+    And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "owns the subscription"
     When selector ".create-ingestor-subscription-ownership [data-choice='OWNED BY INGESTOR START AT <start_position>']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "subscription's TYPE"
     When selector ".create-ingestor-subscription-type [data-choice='<type>']" is clicked
     Then selector ".create-preview" contains "SUBSCRIPTION 'visual_{{test_id}}' OWNED BY INGESTOR START AT <start_position> TYPE <type>"
-    And selector ".create-preview" contains "MODE NO ACK RATE LIMIT 100 PER 1s BURST 100 ON QUIESCE SUSPEND"
+    And selector ".create-preview" contains "MODE NO ACK RATE LIMIT 100 PER 1s BURST 100 PAUSE ON QUIESCE SUSPEND"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked

@@ -255,7 +255,7 @@ truncated, and it can never mix two reads of the server's state. Parts of one re
 but other replies and unsolicited frames may arrive between them, which is why a client keeps one
 reassembly per request identity. A reply above the transfer limit is not sent at all: the request
 receives the typed rejection `ReplyTooLarge` instead. A reply that carries an impact report is
-encoded through the bounded executor under the bulk memory class, inline while its charge is at most
+encoded through the bounded executor under Commands, inline while its charge is at most
 64 KiB and behind the control semaphore above it. Held control permits hold the reply back until
 one frees; the request receives `ServerBusy` only when the executor does not run the encoding,
 because the node is stopping or the job failed, which is safe to repeat because such a
@@ -427,6 +427,28 @@ upgrade on the console: the
 credentials were not judged, so the attempt neither establishes failure pacing nor clears an
 existing quota, and the same credentials may be presented again.
 
+An authenticated opening announces the applied revision that installed its credential. gRPC
+uses `nervix-credential-revision` response metadata. WebSocket openings carry `credential_revision`
+in `SessionOpened`. Automatically opened gRPC calls send the original revision in the same
+metadata, and a console HTTP upload can send it in the corresponding header. A browser checks the
+revision on every WebSocket before sending commands, restoring observations or streaming an archive.
+A caller checking a sign-in can supply `credential_revision` to `GET /console/auth`.
+
+Changing a password or replacing one during cluster restore publishes a new credential identity.
+Each node ends calls that used the superseded identity when it applies the change. A sign-in that
+finishes verification under a superseded credential is refused, and other accounts stay connected.
+Even setting the same password requires fresh sign-in. A reading session receives
+`SessionEnding(AuthenticationRevoked)`. The answer to its own password change can precede that
+ending. The server stops other protected output, including queued frames it still owns.
+
+An active gRPC companion call ends with `UNAUTHENTICATED` and `nervix-authentication-status: revoked`.
+A console companion WebSocket can close with the application code `4401`, and a console HTTP upload
+ends with `401`. The HTTP response carries `nervix-authentication-status: revoked` when the upload
+might already have been admitted. Recover an uncertain outcome with the same execution reference
+or upload identity after signing in again. Accepted work keeps its original owner. A
+transport that lost the ending cannot reattach old observation handles just because a new sign-in
+would accept the same password.
+
 Every presented name shares one failure quota on its node across the client transports, whether
 the name identifies a user or is unknown or invalid. Valid names use their canonical lower-case
 identity; invalid spellings are compared without ASCII case distinctions as well. A judged
@@ -551,7 +573,7 @@ serves the request. `ClientMessage.progress_interval_ms` names how often, in mil
 the request's terminal reply, the session sends a `RequestProgress` reply under the request's
 identity at that interval, whichever lane serves the request and however long it waits there,
 including behind another request in the ordered lane. While the request's command waits for an
-operation that has no time limit of its own, such as a `STOP`, each report carries that
+operation that has no time limit of its own, such as a `STOP` or a `SYNC`, each report carries that
 `WaitingOperation`: its id, its kind and since when it waits. The session sends the first such
 report as soon as the command begins to wait, without waiting for the interval. A report completes
 nothing: the request's terminal reply still follows it. The client restarts its wait for the request
@@ -712,8 +734,8 @@ timeout; such a session ends only with its transport.
 `Requested` when the target is in flight, or `NotInFlight` when it is not. The target still receives
 its own terminal reply: `RequestCancelled`, or its ordinary reply if it finished before the
 cancellation took hold or answers its cancellation itself, as a statement that changes state rows
-does. The two replies can arrive in either order. Nothing of the target follows its terminal reply:
-a record it was still sending ends with the parts already queued.
+and a `SYNC` do. The two replies can arrive in either order. Nothing of the target follows its
+terminal reply: a record it was still sending ends with the parts already queued.
 
 Whether a cancellation stops an effect depends on one atomic decision per request. A request admits
 itself immediately before its first effect, and a cancellation that arrives first decides the
@@ -731,6 +753,12 @@ had changed by then. One called off while its node still catches up with the clu
 report, because it has changed nothing. A session that ends calls the statements it was still serving
 off in the same way, with nobody left to read their reply.
 
+An admitted `SYNC` answers its cancellation itself as well, because the server keeps no record of it
+that a client could recover. The cancellation ends the statement, and the reply is its ordinary
+`CommandOutcome`, with the disposition `RequestFailed` and a [sync report](#sync-reports) whose
+ending is `SyncCancelled` by `SyncCancelRequested`. The end of a session ends its running `SYNC` in
+the same way, and nobody receives that answer.
+
 A submitted batch cannot be cancelled: a `CancelRequest` naming it is refused with
 `InvalidRequest`, and the batch still receives its outcome, because a batch the ingestor may already
 have admitted cannot be withdrawn.
@@ -746,7 +774,8 @@ attachment whose reply it queued; a domain clock detach cancelled after admissio
 detached, and sending it again reports the session's state. A cancellation never rolls back admitted
 work: it is how a client stops waiting, not how it undoes a command, and undoing is a new command.
 `CANCEL '<id>'` is such a command: it calls off the waiting operation itself, where a
-`CancelRequest` for the same command only ends this client's wait for it.
+`CancelRequest` for the same command only ends this client's wait for it. A `SYNC` ends either way,
+and what it saved stays saved.
 
 ### Rejections
 
@@ -800,7 +829,9 @@ session is bound to while the command was served, the operation admission when t
 one operation into the transaction, the typed inspection, WASM state, or resource description a
 describing statement produced, the summary of a backup's archive or the report of a restore, the
 [drop report or stop report](#drop-and-stop-reports) of a command that dropped entities or stopped a
-domain, and the [state change report](#state-change-report) of a statement that changed state rows.
+domain, the [state change report](#state-change-report) of a statement that changed state rows, the
+[sync report](#sync-reports) of a `SYNC`, the [memory warnings](#memory-warnings) of a change its
+servers may lack the memory for, and the [memory report](#domain-memory) of a `DESCRIBE DOMAIN`.
 
 Before interpreting any outcome, the client checks that its execution reference equals the
 request's. A matching transport request identity alone does not establish that the outcome belongs
@@ -935,7 +966,8 @@ sequenceDiagram
 A cancelled waiter is the fourth point: a `CancelRequest` that wins before admission leaves no
 record of the reference at all, and one that arrives after admission ends only the wait. In every
 case the same reference, sent again, finds the truth: nothing recorded admits the command now, an
-applying record joins it, and a terminal record returns it.
+applying record joins it, and a terminal record returns it. A `SYNC` is never recorded, so sent
+again it always runs again.
 
 ## Exact Recovery
 
@@ -950,7 +982,8 @@ retention, and the retry fence; this section describes what a client can rely on
 Every persistent command is recorded under its reference before its first effect: model creation,
 alteration, and removal (including corridor and domain-wide placement rules), `REBIND RESOURCE`,
 `CREATE DOMAIN`, `CREATE USER`,
-`CREATE RESOURCE`, `START`, `STOP`, `DROP NODE`, `CORDON NODE`, `UNCORDON NODE`, `DRAIN NODE`,
+`CREATE RESOURCE`, `START`, `STOP`, `CANCEL`, `ENFORCE`, `DROP NODE`, `CORDON NODE`,
+`UNCORDON NODE`, `DRAIN NODE`,
 `RELOCATE`, `RESET WASM PROCESSOR ... STATE`, `ALTER CLUSTER SET`, `ACTIVATE LICENSE`,
 `RELEASE LICENSE`, `ROTATE LICENSE CLUSTER KEY`, `ROTATE CONTINUATION SECRET`, and `BACKUP`. So is
 every transaction request: a request that begins, commits, or reverts a transaction, one sent while
@@ -965,8 +998,9 @@ they are answered ([Changing State](./state-inspection.md#changing-state)). Repe
 again, on the rows that match then, and the reply reports that run alone. A repeated `DELETE` removes
 what matches by then, so a client can send it again after a lost session. A repeated `UPDATE` can
 change a row that the first run has changed already, such as with `SET quota = state.quota + 1`, so a
-client sends one again only while no session can have received it. Uploads have an identity of their
-own and are covered in [Resource Uploads](#resource-uploads).
+client sends one again only while no session can have received it. A `SYNC` records nothing either.
+Repeating one saves the domain again, which is always safe. Uploads have an identity of their own and
+are covered in [Resource Uploads](#resource-uploads).
 
 The record binds the reference to one semantic request: the authenticated owner, the request's
 domain, the expected transaction position, and a digest of what the request asks for. For an
@@ -995,10 +1029,13 @@ The leader serializes the requests that carry one reference, then consults its r
 The first reply is itself rebuilt from the durable record, so the reply to the original attempt and
 the reply to a repetition are identical except for their origin. The record keeps the disposition,
 message, diagnostics, per-statement outcomes, transaction status, operation admission, the
-archive summary of a completed backup, the report of a restore, and the drop and stop reports. It
-does not keep the typed inspection, WASM state, or resource description that a describing statement
-returns, because those statements are reads and record nothing, nor the report of a `DELETE ... STATE`
-or an `UPDATE ... STATE`, which record nothing either.
+archive summary of a completed backup, the report of a restore, the drop and stop reports, and the
+[memory warnings](#memory-warnings). It does not keep the typed inspection, WASM state, resource
+description or [memory report](#domain-memory) that a describing statement returns, because those
+statements are reads and record nothing, nor the report of a `DELETE ... STATE`, of an
+`UPDATE ... STATE` or of a `SYNC`, which
+record nothing either: a [sync report](#sync-reports) travels only in the reply of the request that
+waited for it.
 
 An execution whose attempt returns `OutcomeUnknown`, a leader redirect, or `TransactionDetached`
 stays applying. The finalization boundary returns that disposition unchanged and leaves recovery
@@ -1169,7 +1206,8 @@ and the limits, and [Transaction Quiescence And Impact Inspection](./transaction
 planning, previews, and reports. This section describes how a transaction travels over the protocol.
 
 The impact report uses `UnparametrizedCoverage` for the single execution of a node or relay that
-has no branch key.
+has no branch key. A step's `memory` carries the [memory plan](#memory-warnings) of the transaction up
+to and including that step.
 
 **Opening.** `BEGIN` is an ordinary `CommandRequest` for the selected domain, which must already
 exist, and every later request of the transaction names that domain. The outcome's
@@ -1290,9 +1328,15 @@ established, or no leader is known. Selecting a domain with `SelectDomainRequest
 session into that domain's observations as well: a `ClusterObserved` summary and a
 `DomainSnapshotObserved` carrying the domain's live graph as a JSON document and its declared
 entities, at once and then at its session snapshot capability, 500 milliseconds by default.
-A session that selects no domain receives
-neither. A server notice is text for display with a level and a kind. The kind says what the notice
-reports, so a client routes notices by kind and never by their text:
+A session that selects no domain receives neither.
+
+Each domain of the list names in `waiting` the requests that wait for an operation on it, as
+`WaitingOperation` entries. A `STOP` is committed, so every node lists it. A `SYNC` lives in the
+memory of the leader that runs it, so only a session on the leader sees it there. The list is sent
+again when one of these requests begins or ends.
+
+A server notice is text for display with a level and a kind. The kind says what the notice reports,
+so a client routes notices by kind and never by their text:
 
 | Kind | What it reports | Level |
 | --- | --- | --- |
@@ -1399,9 +1443,9 @@ keeps reconnecting through an outage longer than `retry_timeout`. Every request 
 [progress reports](#progress-reports) four times per the shorter of its request wait and its call's
 budget, never more often than every 100 milliseconds. The request and call deadlines are silence
 deadlines: each report starts both again, so a command the server keeps serving, such as a `STOP`
-that waits for the work in motion or a `START` that waits for another node to start the domain's
-ingestors, is answered however long it takes, and a deadline passes only
-once neither the answer nor a report arrived within it. A request that goes silent for
+that waits for the work in motion, a `SYNC` that waits for a replica or a `START` that waits for
+another node to start the domain's ingestors, is answered however long it takes, and a deadline
+passes only once neither the answer nor a report arrived within it. A request that goes silent for
 `request_timeout` causes the client to end every request still waiting on that session, and the
 next request opens a new one. The deadline bounds silence only: a request the server still serves
 is reported however long it waits, so a wait ends on a node that stopped answering, not on one that
@@ -1419,7 +1463,8 @@ sends `CancelRequest`. The Rust client sends one only for a call made through
 `execute_prepared_with_cancellation`, when its caller cancels the call while the command waits for
 its reply, and it keeps waiting for the command's terminal reply: `RequestCancelled` before
 admission fails the call as cancelled with no effect, and after admission as uncertain under the
-execution reference. The CLI cancels that way when its operator presses Ctrl-C while a command runs;
+execution reference. The outcome of a `SYNC` that the cancellation ended is returned as any other.
+The CLI cancels that way when its operator presses Ctrl-C while a command runs;
 see [Interrupting A Statement](./client-tools-cli.md#interrupting-a-statement). Any other caller that
 stops waiting only drops its waiter, and the reply, when it comes, is discarded.
 
@@ -1721,9 +1766,15 @@ the batch's domain-time snapshot. The selector borrows that executor for the cal
   pseudo-random draw shared by every subscription on the node. A rate of 1 passes every row and a
   rate of 0 passes none.
 - **`BLOCKING`.** A frame waits for room on the session's subscription lane. While it waits, the
-  subscription stops taking batches, and the relay's fan-out waits for it: on the relay owner that
-  holds back the relay itself, including its runtime consumers, and on another node it holds back
-  that node's ordered delivery from the owner, which waits within its relay admission bounds.
+  subscription stops taking batches, and the relay's fan-out waits for it before it goes on to the
+  next batch: on the relay owner that holds back the relay itself, including its runtime consumers,
+  and on another node it holds back that node's ordered delivery from the owner, which waits within
+  its relay admission bounds. The wait lasts only while the branch of the rows takes records, as far
+  as the node [has heard](./data-plane-concurrency.md#what-a-branch-has-in-motion). Once the branch
+  drains, because its [`TTL`](./relay.md#ttl) passed, or is removed, rows that find no room are
+  discarded and counted, and `SubscriptionDeliveryLost` carries the count as soon as the lane has
+  room: before the subscription's next frame, or on its own when no frame follows. Rows that find
+  room are delivered as always, and so is every frame the lane already holds.
 - **`DROPPING`.** A frame that finds the lane full is discarded, and its rows are counted. Before
   the subscription's next rows, the session sends `SubscriptionDeliveryLost` with the count, if that
   report itself finds room; otherwise the next rows are discarded too and counted with the rest.
@@ -1737,13 +1788,16 @@ makes its `DROPPING` ones drop, while replies and session events keep flowing on
 
 The relay owner is the only fan-out source. It delivers each admitted batch to its local
 subscriptions, to every node that advertises interest in the relay, one that has only been silent
-for a moment included, and to its runtime consumers. It
-encodes one Arrow body for the whole subscription fan-out and shares it across nodes; a node that
-also hosts a runtime consumer of the relay receives the batch once, for that consumer, and its
-subscriptions piggyback on that delivery. Each batch reaches a subscription at most once. Delivery
-to a node is ordered per branch; batches of different branches may arrive in a different order than
-the owner published them. The subscription copy carries no acknowledgements, so a subscriber never
-holds back an ingestor's acknowledgement beyond the time its `BLOCKING` backpressure takes.
+for a moment included, and to its runtime consumers. Subscriptions and runtime consumers get a batch
+side by side. A subscription with room therefore shows a batch that a runtime consumer has no room
+for yet, and a subscription without room keeps the batch from no runtime consumer; it holds back the
+batch's acknowledgement and the relay's next batch. The owner encodes one Arrow body for the whole
+subscription fan-out and shares it across nodes; a node that also hosts a runtime consumer of the
+relay receives the batch once, for that consumer, and its subscriptions piggyback on that delivery.
+Each batch reaches a subscription at most once. Delivery to a node is ordered per branch; batches of
+different branches may arrive in a different order than the owner published them. The subscription
+copy carries no acknowledgements, so a subscriber never holds back an ingestor's acknowledgement
+beyond the time its `BLOCKING` backpressure takes.
 
 ### Generations, Endings, And Cleanup
 
@@ -1776,6 +1830,7 @@ protocol reports the losses the server knows of and states which ones it cannot 
 | Loss | Reported to the client |
 | --- | --- |
 | Rows a `DROPPING` subscription discarded | `SubscriptionDeliveryLost` before its next rows. A count still outstanding when the generation ends, or when no further rows follow, is not reported. |
+| Rows a `BLOCKING` subscription had not read when their branch drained or was removed | `SubscriptionDeliveryLost` as soon as the lane has room, whether or not further rows follow, and before the generation's end |
 | Rows whose predicate failed | `SubscriptionRowsSkipped` with `FilterFailed` |
 | A batch without domain time | `SubscriptionRowsSkipped` with `DomainTimeUnavailable` |
 | A batch with a row too large for a frame | `SubscriptionRowsSkipped` with `EncodingFailed` for every selected row of the batch |
@@ -2115,21 +2170,31 @@ the outcome lists those rows in submission order. Row indexes start at zero.
   the producer's next attachment.
 - **`Completed`.** Every row completed under the graph's acknowledgement rules. This reply
   carries no row table.
-- **Row results.** The typed table names each row whose acknowledgement failed or remained
-  unresolved. A failure is `AckTimedOut` or `Rejected` and carries a bounded, non-sensitive
-  message. `Interrupted` names a row still unresolved when execution stopped or the producer
-  ended. The acknowledged rows complete even when other rows in the same batch fail or are
-  interrupted.
+- **Row results.** The typed table names each row whose result is not completed:
+  - `AckTimedOut` or `Rejected` carries a bounded, non-sensitive message and may already have had
+    effects.
+  - `Interrupted` names a row still unresolved when execution stopped or the producer ended, and
+    may already have had effects.
+  - `Throttled` names a row refused by a `RATE LIMIT … SKIP` clause before entering the graph; its
+    message is empty and it carries a non-negative `retry_after_nanos` wait duration from the
+    refusing clause.
+  - `NotTaken` names a row that never entered the graph because a `RATE LIMIT … PAUSE` clause
+    stopped admission at or before it; its message is empty and `retry_after_nanos` is absent. Its
+    batch credit is released with the answer, and the server sends `ProducerAdmissionChanged`
+    (`Suspended`) ahead of the answer until the limiter's refill instant, then `Open`.
+  The acknowledged rows complete even when other rows in the same batch fail, are throttled, are
+  not taken, or are interrupted.
 - **`OutcomeUnknown`.** `OwnerLost` means the node executing the ingestor, or the connection to
   it, was lost before the serving node could establish the batch's results.
 
 A row table can be larger than the connection's reply byte or collection limits. The server sends
 `SubmissionRowsPart` frames with the submission request ID after every row has a result. Each part
 carries the original row count, the total number of noncompleted rows and the offset of its first
-entry in that ordered list. Its entries carry the original row index, a typed result and up to
-256 bytes of diagnostic text. The frame's negotiated string limit may shorten that text.
-The client verifies the counts, order and original row indices across parts. It returns one batch
-outcome only after the complete table arrives.
+entry in that ordered list. Its entries carry the original row index, a typed result, an optional
+non-negative `retry_after_nanos` duration (present only for `Throttled`), and up to 256 bytes of
+diagnostic text (empty for `Interrupted`, `Throttled`, and `NotTaken`). The frame's negotiated
+string limit may shorten that text. The client verifies the counts, order and original row indices
+across parts. It returns one batch outcome only after the complete table arrives.
 
 An individual row can be rejected when one of its routes fails, even if another route has already
 produced an effect. Later submissions follow the configured route buffering, so their rows can
@@ -2167,12 +2232,13 @@ instead of being refused. Neither the receive loop nor a producer's task ever wa
 acknowledgements, settlements, commands, subscriptions, and clock frames keep moving beside a
 producer that waits for credit.
 
-The ingestor admits a producer's batches in the order they reach it. A batch refused as `Busy`,
-`Suspended` or `Draining` reaches it again only when the client sends it again after the backoff,
-and one its attachment did not take only on the next attachment, behind every batch the client sent
-in the meantime. Batches outstanding at the same time can therefore be admitted, and their output
-delivered, in another order than they were first submitted. A client that needs submission order
-keeps one batch outstanding.
+The ingestor admits a producer's batches in the order they reach it. When a `RATE LIMIT … PAUSE`
+clause stops a batch mid-way, the server suspends admission across every producer of that ingestor
+and refuses queued unadmitted batches as `Suspended`, releasing their credit. The client keeps the
+`NotTaken` suffix of that batch and submits it as a continuation once admission opens again, ahead
+of any later batch of the same producer so later batches never overtake rows not taken. A batch
+refused as `Busy`, `Suspended` or `Draining` reaches the ingestor again only when the client sends
+it again once admission is open and earlier continuations have finished.
 
 ### Forwarding To The Executing Node
 
@@ -2628,7 +2694,7 @@ hold it, or a `RestoreUploadFailed` that refuses the stream itself and leaves no
 | `InvalidStatement` | The start does not name exactly one `RESTORE` statement. |
 | `SizeMismatch` | The chunks add up to more or fewer bytes than the start declared. |
 | `DigestMismatch` | The archive's bytes do not have the digest the start declared. |
-| `QuotaExceeded` | The archive is larger than the leader's whole staging quota, or the leader's staging area cannot hold it now. |
+| `QuotaExceeded` | The archive is larger than the leader's whole staging area, or that area had no room for it before the retry validity of the start's execution reference ended. |
 | `StagingFailed` | The leader could not write the archive to its staging area. |
 
 A command outcome that names another execution reference is a protocol violation, even when the
@@ -2657,8 +2723,12 @@ other answer is a `CommandOutcome` under the start's execution reference:
   `Recovered`, and reads no chunk.
 - A leader that holds the archive of the restore while it applies answers `OutcomeUnknown` with the
   `StillApplying` cause, and reads no chunk.
-- Otherwise the leader stages the whole archive, verifies it, and plans the restore. A restore it
-  refuses there is answered `RequestFailed` and is not admitted. A restore it admits, or finds
+- Otherwise the leader waits until its [staging
+  area](./backup-and-restore-architecture.md#how-a-restore-takes-room) has room for the archive, and
+  reads no chunk meanwhile. A leader that had to wait looks the restore up once more, since another
+  stream may have carried it further. It then stages the whole archive, verifies it, and plans the
+  restore. A restore it refuses there is answered `RequestFailed` and is not admitted. A restore it
+  admits, or finds
   admitted without its archive, runs to its outcome, which carries the typed `RestoreReport`: the
   mode, the archive's size and digest, the capture time, what the users step did, each restored
   domain with its counts, required lifecycle status and required archived start generation and,
@@ -2695,8 +2765,11 @@ the decoder never invents a default generation.
 
 The call is not bounded by the request deadline, because an archive can take far longer to send
 than a command takes to run; the Rust client bounds each frame by it, and then the wait for the
-reply once the last frame was sent. Once the leader has received the whole archive, the restore is
-no longer tied to the call: a client that goes away does not stop it, and repeating the stream
+reply once the last frame was sent. A leader without staging room takes no frame, so a wait for room
+that outlasts this bound ends the call. The client then sends the stream again under the same
+reference, as after any cut call, and the leader begins to wait anew. Once the leader has received
+the whole archive, the restore is no longer tied to the call: a client that goes away does not stop
+it, and repeating the stream
 under the same reference returns its outcome. A call that ends before the whole archive arrived
 changes nothing and releases what the leader staged for it.
 
@@ -2752,7 +2825,8 @@ Requests still waiting for admission are cancelled before they can take effect. 
 command or transaction commit can keep running after the exchange ends. If it is still running
 when the node goes away, the next leader or the restarted node resumes it from replicated progress.
 After either kind of session ending, a client recovers an unanswered command under its original
-execution reference. It can join work already admitted or read its retained outcome.
+execution reference. It can join work already admitted or read its retained outcome. A running
+`SYNC` ends with its exchange instead: the client sends the statement again, which runs it anew.
 
 Separate gRPC upload, restore, and backup download calls end at once with `UNAVAILABLE`.
 Separate console backup download and restore connections close with code `1001`. An upload
@@ -2781,7 +2855,9 @@ the client does not repeat an `UPDATE ... STATE` ([What Is Recorded](#what-is-re
 **Leadership change.** A gRPC session on the former leader receives `LeadershipObserved` naming the
 new leader, or no leader during an election, and its next leader operation is redirected. A command
 that leadership moved under returns `OutcomeUnknown` with cause `LeadershipLost`, and repeating it
-on the new leader recovers its outcome. A console session on the former leader is told that no leader
+on the new leader recovers its outcome. A running `SYNC` has nothing to recover there: it returns
+`RequestFailed` with a [sync report](#sync-reports) whose ending is `SyncCancelled` by
+`SyncLeadershipLost`. A console session on the former leader is told that no leader
 is known and stays open through the election, then ends with a `SessionEnding` that names the new
 leader, and the console reconnects there at once.
 
@@ -2800,6 +2876,7 @@ Nothing a session held survives.
 | Upload record: identity, digest, version, outcome | Consensus | Retained without expiry; repeating the identity recovers it |
 | Session, request identities, admission decisions, queued frames | The serving process | Gone; a new session starts with new request identities |
 | Transaction binding | The leader's memory | Gone; the client attaches the transaction again |
+| Running `SYNC` | The leader's memory | Gone; what it saved stays saved, and the client sends the statement again |
 | Selected domain and its observations | The session | Gone; the client selects the domain again |
 | Subscriptions, generations, interest leases, queued rows | The session and its node | Gone; rows in transit are lost, and a restored subscription is a new generation |
 | Domain clock attachments | The session | Gone; the client attaches again and receives the clock as it is then |
@@ -2935,7 +3012,8 @@ The protocol guarantees:
   every sensitive value, and names its branch. Its schema precedes it, and no row of a
   redefined relay reaches a subscription announced under the earlier definition.
 - **Named losses.** A subscription reports the rows the server skipped, the rows a `DROPPING`
-  subscription discarded before its next rows, and its end. The Rust client and its bindings also
+  subscription discarded before its next rows, the rows a `BLOCKING` one had not read when their
+  branch ended, and its end. The Rust client and its bindings also
   report the loss of the session a subscription lived on, and every attempt to restore it that a
   new session refused.
 - **Announced refusals.** A refused open whose recovery is `Announced` is announced exactly once,
@@ -3018,8 +3096,8 @@ The protocol makes a client's view of its own work explicit rather than inferred
   report their typed cause, diagnostics and what the tab waits for only in that tab, leaving REPL
   history intact; see [Web Console](./client-tools-web-console.md). Each node exports `nervix_session_subscriptions`, the
   number of subscription leases it holds per relay, and
-  `nervix_session_subscription_dropped_rows_total`, the rows its `DROPPING` subscriptions discarded,
-  both labeled by `domain` and `relay`; see [Metrics And
+  `nervix_session_subscription_dropped_rows_total`, the rows its subscriptions discarded, both
+  labeled by `domain` and `relay`; see [Metrics And
   Observability](./metrics-and-observability.md#raw-metrics). Skipped rows are reported only to the
   client.
 - **Leadership.** `LeadershipObserved` tells every session which node leads and where to reach it.
@@ -3120,30 +3198,95 @@ terminating flags. A row whose node's recorded run is recorded lost holds a `Nod
 incarnation, when the leader recorded the verdict in nanoseconds since the Unix epoch, and that
 leader's term, each required. A row without one is not lost, and the verdict is a state of its own
 beside the cordoned and terminating flags. A row's optional committed record contains the applied
-revision, optional CPU count and memory limit, the detected properties and the exact ordered tag map.
+revision, the incarnation of the run it describes, the optional CPU count, memory limit and RAM of
+the node's server (`host_memory`), the detected properties and the exact ordered tag map.
 Counts, byte sizes, revisions, incarnations and terms use unsigned 64-bit integers.
 
 The JSON projection names the verdict `lost`: `null`, or an object with `incarnation`, `since` as RFC
 3339 text in UTC with the fractional digits the instant needs, and `term`.
 
-A row of a live node carries its `held_memory`, which the answering node asked that node for when
-the command ran: a `NodeHeldMemoryReport` with the required total and a line, holder and bytes, for
-each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`, `WaitingForRoom`,
-`Deliveries`, `Emitters`, `Generators`, `State`, `Sessions`, `Runs`, `Guests`), or a
-`NodeHeldMemoryUnavailable` with the reason, display text only, when the node gave no figures. The
-total counts a buffer that batches share once; a line counts what holders of its kind hold now, so a
-batch that two kinds hold counts in both and the lines need not add up to the total. `State` counts
-what stateful processors, materialized relays and loaded lookup tables keep; `Sessions` the
-inferencers' loaded model sessions, each once on the node; `Runs` the working memory of model runs
-in progress; and `Guests` the linear memory and tables of WASM guests. A row of a node that is not
-live carries none. The JSON projection
-names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holder":…,"bytes":…}]}}` or
-`{"Unavailable":{"reason":…}}`, with each `holder` under its schema name, such as `"State"`. A
-decoder accepts lines of any holder it knows in any order.
+A row of a live node carries its `memory`, which the answering node asked that node for when the
+command ran. It is a `NodeMemoryReading`, or a `NodeMemoryUnavailable` with the reason, display text
+only, when the answering node has no reading of the node's current run. A row of a node that is not
+live carries none.
+
+A `NodeMemoryReading` names the run that took it, `incarnation`, and when that run began to read,
+`observed_at`, in nanoseconds since the Unix epoch. The run is always the one the answering node knew
+as current when it wrote the row. The reading holds these figures, in bytes:
+
+- `held`, a `NodeHeldMemoryReport`: the required total of what the node's graphs hold, and a line,
+  holder and bytes, for each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`,
+  `WaitingForRoom`, `Deliveries`, `Emitters`, `Generators`, `State`, `Sessions`, `Runs`, `Guests`,
+  `Branches`). The total counts a buffer that batches share once. A line counts what holders of its
+  kind hold now, so a batch that two kinds hold counts in both and the lines need not add up to the
+  total. `State` counts what stateful processors, materialized relays and loaded lookup tables keep;
+  `Sessions` the inferencers' loaded model sessions, each once on the node; `Runs` the working memory
+  of model runs in progress; `Guests` the linear memory and tables of WASM guests; and `Branches` the
+  retained per-branch runtime, partition, relay-owner, and metric-series structures of live
+  parametrized branches. A decoder accepts lines of any holder it knows in any order.
+- `data_limit`: Data, the most the node's graphs may hold, without the four extras.
+- `available_ram`: the RAM the operating system reports as available on the whole server.
+- `control_groups`: the control groups that limit the node's memory, or whose limit it could not
+  read, from the node's own group outwards. A `NodeControlGroupMemory` has the group's hierarchy and
+  path, its `limit`, all it uses (`used`) and the part of that which is file cache (`file_cache`). An
+  empty list says that no group sets a limit.
+
+`available_ram`, `control_groups` and each figure of a group are a value or a `NodeUnmeasured` with
+its reason: the operating system does not report the figure (`NotReported`), refused the read
+(`Unreadable`) or answered in an unknown form (`NotUnderstood`), or the node did not run the work
+that reads it (`NotTaken`). A missing figure is never zero.
+
+The wire carries the figures and not the room they leave. A reader works it out as the smallest of
+`data_limit` less the held total, `available_ram`, and each group's `limit` less the part of `used`
+that is not `file_cache`. A difference below zero is no room, a file cache without a figure counts
+as used, and a bound without its figures bounds nothing but leaves the result incomplete.
+[How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains the rule.
+
+The JSON projection names it `memory`: `null`, `{"Unavailable":{"reason":…}}` or `{"Reported":{…}}`.
+It holds the figures and the room they leave, so its reader need not work that out:
+
+```json
+{
+  "Reported": {
+    "incarnation": 1763747012882043911,
+    "observed_at": "2026-12-27T18:08:58.153Z",
+    "room": {
+      "bytes": 1073741824,
+      "bound": {"ControlGroup": {"hierarchy": "Unified", "path": "/"}},
+      "missing": [{"figure": "AvailableRam", "reason": "NotReported"}]
+    },
+    "data": {"limit_bytes": 4294967296, "room_bytes": 2147483648},
+    "held": {"total_bytes": 2147483648, "lines": [{"holder": "State", "bytes": 2147483648}]},
+    "available_ram_bytes": {"Unmeasured": "NotReported"},
+    "control_groups": {
+      "Value": [
+        {
+          "group": {"hierarchy": "Unified", "path": "/"},
+          "limit_bytes": {"Value": 8589934592},
+          "used_bytes": {"Value": 8053063680},
+          "file_cache_bytes": {"Value": 536870912},
+          "room_bytes": 1073741824
+        }
+      ]
+    }
+  }
+}
+```
+
+`bound` is `"Data"`, `"AvailableRam"` or the control group, and `missing` lists every figure without a
+value, which is empty when the room is complete. Each holder and reason has its schema name. A
+record's JSON lists the memories of its server once each under `physical_memory`, with the `id`,
+`class` and `total_bytes` that [Physical Memory](node-settings.md#physical-memory) defines.
 
 Typed property choices preserve the differences between a detected value, no GPU device and an
-undetected value with its recorded reason. The GPU inventory retains its per-device model and
-memory detections and driver detection. The ONNX Runtime observation is the runtime the node
+undetected value with its recorded reason. The GPU inventory retains its driver detection and each
+device in the driver's order: its model, its permanent identifier (`uuid`) and the memory it works
+in. That memory is a `NodeDedicatedGpuMemory` of its own, a `NodePartitionedGpuMemory` with the
+partitions a divided GPU has, or a `NodeHostRamGpuMemory`, which says that the GPU uses the server's
+RAM and adds none. A `NodeGpuPartition` has its own identifier, the number of the GPU instance whose
+memory it works in and the size of that memory; partitions of one GPU instance share it, so it counts
+once. The decoder refuses an identifier in another form. The ONNX Runtime observation is the runtime
+the node
 loaded at startup, which every running node has: it retains its version and execution-provider
 list, each detected or undetected with its reason, and its CUDA registration state. The decoder validates required flags and
 properties, declared choices, unique names, and the bounds of each record and of the reply. An
@@ -3151,11 +3294,37 @@ empty successful result still carries its envelope. A selector that fails while 
 node's record excludes that node and includes its diagnostic with the successful outcome.
 Large replies use the ordinary reply-transfer and `ReplyTooLarge` contracts.
 
+## Cluster User Inspection
+
+Single-statement `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER` and `SHOW CREATE USER` commands
+return one typed `CommandOutcome.user_inspection` (`UserInspection` wrapping a required
+`UserInspectionBody` union) independently of the requested `FORMAT TEXT` or `FORMAT JSON` message:
+
+- `UserDirectoryPage`: the applied `revision`, strictly ascending `users` (`UserDirectoryEntry` with
+  canonical `name` and required `UserAccessStatus`, `Enabled` or `Disabled`), and optional `next_after`
+  matching the last entry of a non-empty page when more entries remain.
+- `CurrentUserInspection`: the authenticated session's own canonical `current_user`, kept distinct
+  from any inspected target name.
+- `UserDescription`: canonical `name`, required `status`, applied `revision`, strictly ordered
+  exact `labels` (`[LabelEntry]`), and captured committed `policy` (`EntityLabelPolicy`).
+- `UserCreateDeclaration`: the same fields as `UserDescription` plus the redacted canonical
+  `declaration` (`CREATE USER <name> WITH PASSWORD <redacted> ...;`). Decoders validate that
+  `labels` satisfy `policy` and that `declaration` matches the exact redacted rendering of `name`
+  and `labels`.
+- `UserInspectionRefused`: returned on a `Failed` outcome with required `reason`
+  (`InvalidLimit`, `UserNotFound`, or `ReplyTooLarge`) and optional `detail`.
+
+No user-inspection table carries password hashes, salts, PBKDF2 iteration counts, or authentication
+history. A `SHOW USERS` page stops before the session collection and byte bounds and returns
+`next_after` when work remains; a single-user `DESCRIBE USER` or `SHOW CREATE USER` is kept whole
+or refused with `ReplyTooLarge`.
+
 ## Cluster Status
 
 A `SHOW CLUSTER STATUS` command returns `CommandOutcome.cluster_status`, which says what the status
-says of the node that answered: its required `node` name and its required `graphs`. What the status
-says of the cluster is in the message text only.
+says of the node that answered and of the cluster schedule: its required `node` name, its required
+`graphs`, and its required `under_replicated_units` list. The rest of what the status says of the
+cluster is in the message text.
 
 `NodeGraphs.loaded_revision` is the runtime revision whose committed graphs the node loaded last. It
 is absent while the node has loaded none since it started, and then the node runs no graph; a
@@ -3167,8 +3336,20 @@ domains of that revision too. A node with a loaded revision and a refusal still 
 the loaded one. Both revisions are unsigned 64-bit integers. [The Registry
 View](control-plane.md#the-registry-view) owns when a node loads its graphs.
 
-The JSON projection is `{"node":…,"graphs":{"loaded_revision":…,"refused":…}}`, with `null` for an
-absent revision or refusal, and `{"revision":…,"domain":…,"reason":…}` for a refusal.
+`ClusterStatus.under_replicated_units` lists every scheduled unit that keeps replicated state and
+currently has fewer assigned replicas than the committed `RUNTIME_STATE_REPLICA_COUNT`, in
+ascending `(domain, node, unit)` order with no duplicates. Each `UnderReplicatedUnit` names its
+required `domain`, its required `node` (`NodeRef`), its required `unit` (`PlacementUnit`), its
+actual assigned `replicas` count (`uint`), and the cluster's `requested_replicas` count (`uint`),
+with `replicas < requested_replicas` enforced by both encoder and decoder. Units that keep no
+replicated state (such as non-materialized relays and non-schedulable declarations) and internal
+parametrizer units omitted from `SHOW CLUSTER STATUS` are never listed.
+
+The JSON projection is
+`{"node":…,"graphs":{"loaded_revision":…,"refused":…},"under_replicated_units":[…]}`, with `null`
+for an absent revision or refusal, `{"revision":…,"domain":…,"reason":…}` for a refusal, and
+`{"domain":…,"node":{"kind":…,"identifier":…},"unit":…,"replicas":…,"requested_replicas":…}` for
+each under-replicated unit.
 
 ## Drop And Stop Reports
 
@@ -3194,19 +3375,18 @@ ascending order of their entity's kind's text and name and then of their `StopCu
 and a kind at most once and never with a count of zero. Every request that joined one stop receives
 the same report. A `STOP` that was refused, cancelled or withdrawn carries none.
 
-`StopCutKind` first names the states of motion work was cut in: `NodeWorkInMotion` counts the
-steps a node had in hand and the batches it had queued, collected or buffered for a route,
-`RelayBatchesInMotion` the batches a relay was still delivering, `RelayAdmitting` a relay that took a
-batch as its node looked at what the domain held, `EmitterRecordsInMotion` the records an emitter
+`StopCutKind` first names the states of motion work was cut in: `NodeWorkInMotion` counts the steps
+a node had in hand and the batches it had queued, collected or buffered for a route,
+`RelayBatchesInMotion` the batches a relay was still delivering, `RelayAdmitting` a relay that took
+a batch as its node looked at what the domain held, `EmitterRecordsInMotion` the records an emitter
 held to publish and its connector had not confirmed, the records of a publish on the wire included,
-and `PublishOnTheWire` the publish attempts on the wire. An enforced stop can carry each of them, and
-a completed one `RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its drain
-had rested. The other kinds are held work that has no saved form yet and an ingestor's discarded
-pause buffer. Each kind names what its count is, and the counts of the states of motion overlap: one
-record whose publish is on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one
-`PublishOnTheWire`. A reader reports each count under its own kind and never adds the counts of
-different kinds together. [Stopping A Domain](domains-and-time.md#stopping-a-domain) owns what each
-state counts.
+and `PublishOnTheWire` the publish attempts on the wire. An enforced stop can carry each of them,
+and a completed one `RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its
+drain had rested. The other kinds are held work and an ingestor's discarded pause buffer. Each kind
+names what its count is, and the counts of the states of motion overlap: one record whose publish is
+on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one `PublishOnTheWire`. A
+reader reports each count under its own kind and never adds the counts of different kinds together.
+[Stopping A Domain](domains-and-time.md#stopping-a-domain) owns what each state counts.
 
 The message of either answer is rendered from the same value, so a client reads the tables and shows
 the message. Every entity and node name, domain and execution reference is validated as the
@@ -3255,6 +3435,166 @@ receiver refuses a table the entity's kind does not have, a unit or a failed bra
 listed twice, a partition without its outcome, an undeclared value, more than a hundred named
 branches, and a count of branches not shown beside fewer than a hundred named ones. Counts use
 unsigned 64-bit integers.
+
+## Sync Reports
+
+`CommandOutcome.sync_report` carries a `SyncReport` when the command was a `SYNC` that began,
+however it ended: the disposition is `CommandCompleted` when every partition reached the level, and
+`RequestFailed` when the statement was called off or a partition can no longer reach it. The report
+then says how far each partition came. A `SYNC` that was refused before it began carries none.
+[Saving A Domain On Request](domains-and-time.md#saving-a-domain-on-request) owns the statement:
+what it covers, what each level promises and what ends it. This section owns the tables it answers
+with.
+
+The report names the `domain` and the `level` the statement asked of every partition:
+`SyncDurableToOwner`, or `SyncDurableToReplicas` or `SyncInMemoryToReplicas` with its `replicas`,
+which are `CountedReplicas` with a count that is never zero, or `AllReplicas`. `ending` is exactly
+one of these.
+
+| `ending` | How the statement ended |
+| --- | --- |
+| `SyncReached` | Every partition reached the level. |
+| `SyncCancelled` | It was called off while partitions still waited. `by` says by what: `SyncCancelRequested` for a `CANCEL`, a [`CancelRequest`](#cancellation) for the request that waited or the end of its session, `SyncLimitPassed` for its own `CANCEL AFTER`, with that limit as `after_nanos`, `SyncDomainStopped` for a domain that began to stop, or `SyncLeadershipLost` for a leader that lost the leadership. |
+| `SyncFailed` | A partition can no longer reach the level for what it held at the request, so the statement ended without waiting for the others. |
+
+`partitions` lists every partition the statement covered, once each, in ascending order of its
+entity's kind's text, such as `window_processor`, then of its name, its `unit` and its `owner`. The
+single unit comes before every partition unit and a partition unit before every instance, each kind
+in the order of its number, and an absent owner comes before every present one. One server runs a
+unit, so a unit is one partition whichever servers it moved between, and `owner` names the server
+that ran it last; it is absent while no server did. A graph node that runs on every server, such as
+an HTTP endpoint's ingestor, keeps a state of its own on each of them, so its unit has one entry for
+each server that ran it at the request. `confirmed` counts the replicas that confirmed the
+partition's whole state at the level, and `asked` how many had to: as many as the level asks for,
+and none for a graph node that runs on every server, because no other server copies that state.
+Every replica that confirmed counts, so `confirmed` can exceed `asked`.
+
+`outcome` is `PartitionReached`, `PartitionFailed` with a `reason`, or `PartitionCancelled` with
+what the partition was still `waiting_for` when the statement ended. When one partition fails, the
+ones that had not finished are cancelled. The `SyncFailure` of a failed partition is `OwnerLost`,
+when the server that ran it was lost, or `SaveFailed`, when its server could not save its state.
+After a lost owner, the copy that took the partition's place may lack what changed before the
+request, and nothing takes the place of a part that a graph node keeps on every server.
+
+| `waiting_for` | What a cancelled partition still waited for |
+| --- | --- |
+| `SyncWaitNoOwner` | A server to run it. |
+| `SyncWaitOwner` | The server that runs it to begin the save: it takes the partition over, starts it, hands it to another server, is being replaced by one, or cannot be reached. |
+| `SyncWaitSave` | Its server to save the listed `states`. |
+| `SyncWaitCapacity` | Memory or a free worker on its server to save the listed `states` with. |
+| `SyncWaitServers` | More servers to keep a copy: `assigned` of them do, fewer than the level asks for. |
+| `SyncWaitReplicas` | The listed `nodes`, which keep a copy and have not confirmed it. |
+
+`unsaved` lists every graph node that keeps a state with no saved form, such as the records an
+emitter has not sent yet, with those states, in ascending order of its kind's text and its name.
+Neither the statement nor the regular schedule saves them, so a client shows them beside the ending.
+They never change it: a `SYNC` whose partitions all reached the level succeeds beside them. Each
+state is an `OwnershipStateComponent`.
+
+The server keeps no record of a `SYNC`, neither while it runs nor once it ended, so the report
+travels only in the reply of the request that waited for it. Sending the statement again starts it
+anew, its `CANCEL AFTER` included, whether under the same execution reference or another. A client
+whose session ended while a `SYNC` ran therefore sends it again, as it repeats any command, and
+reads how the new run ended. The loss of the leadership is no unknown outcome either: the statement
+ends as `SyncCancelled` by `SyncLeadershipLost`, no other leader goes on with it, and a client that
+still wants the level sends it to the new one.
+
+The message is rendered from the same value, so a client reads the tables and shows the message.
+Every entity and node name and the domain is validated as the vocabulary spells it, and the receiver
+refuses an undeclared kind, state or reason, a level, ending, cancellation, outcome or wait without
+its union value, a count of zero replicas, a failure without its reason, an empty list of states or
+awaited nodes, and a list that repeats an entry or leaves its declared order. Counts of replicas and
+servers use unsigned 32-bit integers and the limit unsigned 64-bit nanoseconds. Large reports use
+the ordinary reply-transfer and `ReplyTooLarge` contracts.
+
+## Memory Warnings
+
+`CommandOutcome.memory_warnings` carries a `MemoryWarnings` when the command changed a graph and what the
+graph is planned to hold in memory does not fit a server, or is not known yet. Its disposition is
+`CommandCompleted`: a warning refuses nothing. A command whose changes fit, one that changed no graph and
+one that failed carry none. [Planning Memory For A Graph](./memory-planning.md) owns how the figures come
+about and when a change warns.
+
+`shortfalls` lists the servers that lack the room. Each `ServerShortfall` has the `MemoryRoom` of its
+server and, in `nodes`, a `NodeShortfall` for everything the change adds there. `awaiting` lists the graph
+nodes whose input has not reported how many partitions it has, each with what is planned for all of them
+together. `crowded` lists the parametrizers whose input has more partitions than `max_branches`. For one
+change, servers and parametrizers come in name order and graph nodes in the order of their kind's text and
+name. A command that makes several changes appends the lists of each change in turn, so a server can appear
+more than once. Such a command never carries a `MemoryWarnings` whose three lists are all empty.
+
+A `PlannedMemory` is a number of bytes, `known_bytes`, and `at_least`, which says that more can be needed:
+something the figure counts has no declared limit, or the sum is past what 64 bits hold. A reader keeps
+both. `PlanBasis` says what the figure stands on, `Request` for the `MEMORY REQUEST` of the graph node and
+`Maximum` for the most its declared limits let it hold. A `MemoryRoom` has its `bytes`, the
+`MemoryRoomBound` that left them, `DataRoom`, `AvailableRamRoom` or a `ControlGroupRoom` with its group,
+and in `missing` the figures the server could not read. A room with missing figures can be smaller than it
+says. What is planned for a server in all and how much more that is than its room are not on the wire: a
+reader adds the figures of `nodes` up, a sum being `at_least` as soon as one of them is, and takes the
+room from it.
+
+The plan behind the warnings travels in the impact report. `ExecutionStepReport.memory` is a
+`MemoryAssessment`: a `NodeMemoryPlan` for each graph node the transaction adds, plans otherwise or brings
+to another server, the room of every server a unit can run on, or why it is not known, and the crowded
+parametrizers. A plan carries what its figures are worked out from and no figure itself: the request, what
+one unit holds with the declared limit of each holding, the branches each run of equal units serves, and
+the servers that run them. The schema's comments give the sums. A step without a graph change carries no
+assessment, and neither does a report whose servers nobody asked for their room.
+
+A restore warns for each domain it creates. `RestoredDomain.applied_memory_warnings` carries what the
+servers lacked for the models it applied there, and is absent when they lacked nothing. The domains of a dry
+run carry their whole plan instead, in the impact report of `planned_models`.
+
+The message is rendered from the same value, so a client reads the tables and shows the message. The
+receiver refuses a request, a relay capacity, a number of buffers or saves, a unit count, a partition count or
+a `max_branches` of zero, a union without its value and an undeclared value. In an assessment it also refuses
+servers, parametrizers or copies that are out of order or listed twice, and a plan whose parts describe none,
+such as a holding of a parametrizer its units serve no branches of. Counts and bytes use unsigned 64-bit
+integers.
+
+## Domain Memory
+
+A single-statement `DESCRIBE DOMAIN` returns `CommandOutcome.domain_memory`. The `DomainMemory` says what is
+planned for the domain's graph and what each server measured when the node that answered asked it. [Read
+What A Graph Holds](./memory-planning.md#read-what-a-graph-holds) owns what the figures mean. The field is
+absent for every other command, and when the plan could not be calculated, which the message then says.
+
+`plans` has the `NodeMemoryPlan` of every graph node that something is planned for, in the form a [memory
+assessment](#memory-warnings) carries it. `crowded` has the parametrizers whose input has more partitions
+than `max_branches`. `branches` has every parametrizer with the branches that live under it: a
+`CountedBranches`, whose `uncounted` partitions each give their reason, or `NoBranchRuns` while the domain
+is stopped. `servers` has every server that runs a part of the graph, keeps a replica of it in memory or
+holds something for it, with a `DomainHoldings` or, when it gave no answer, a `DomainHoldingsUnavailable`
+with the reason. What such a server answered before is not sent. `DomainHoldingsUnavailable.replicas` names
+the graph nodes whose rows the server keeps as a replica, because no plan names a server for that.
+
+A `DomainHoldings` has the server's `NodeMemoryReading`, which covers every domain, what this domain holds in
+each physical memory of the server, and a `GraphNodeHoldings` for each graph node and each memory. A
+`GraphNodeHoldings` keeps apart what nothing else holds, `own_bytes`, and what the graph node keeps by
+reference, `shared_bytes`. `limited` has the resources with a limit of their own, each with its limit for one
+running copy beside what the copies use. `buffers` has the buffers of the connector: a `MeasuredBuffer` with
+its bytes, zero included, or an `UnmeasuredBuffer` with what its connector declares about its size.
+
+Only what a server measured is on the wire. A reader works out the rest, and every reader does it alike:
+
+- A graph node holds its own and its shared bytes together in one memory, and the sum of those in several.
+  The figure is `at_least` when a buffer of its connector is not measured, or when one of its servers gave
+  no answer, whether that server runs a part of it or keeps a replica.
+- What the domain holds on a server is the entry in `memories`, never the sum of the graph nodes. Memory that
+  several graph nodes keep counts for each of them and once for the server.
+- What the domain holds on the cluster is the sum of `memories` over the servers that answered. It is
+  `at_least` when one of those figures is, or when a server gave no answer.
+- A server that answered, and that a plan names, holds nothing for the graph node when it lists nothing for
+  it. A graph node that no server runs holds nothing either.
+
+The message is rendered from the same value, so a client reads the tables and shows the message. Plans keep
+the order the graph is planned in. Parametrizers and servers come in name order, a graph node's rows in the
+order of its kind's text, its name and the memory, `replicas` in the order of the kind's text and the name,
+and memories with the RAM first, then whole GPUs, then GPU instances. The receiver refuses an entry that is
+out of its order or listed twice, a `max_branches` or a number of partitions of zero, a GPU identifier the
+driver would not give, a union without its value and an undeclared value. It also refuses a report whose
+measured bytes and copies add up to more than 64 bits hold, so a reader can add any of them without a check.
+Large reports use the ordinary reply-transfer and `ReplyTooLarge` contracts.
 
 ## State Inspection Envelope
 

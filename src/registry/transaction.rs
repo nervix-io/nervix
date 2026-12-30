@@ -23,11 +23,11 @@ use nervix_models::{
     EntityLabelLimits, EntityLabelTarget, EntityLabels, ExecutionStepImpactReport,
     ForceFlushImpact, HostnameOwners, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind,
     ImpactEffects, ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness,
-    ImpactReportError, ImpactTopology, ImpactTopologyEdge, ModelChangeAspect, ModelIndex,
-    MutateEntityLabels, NodeRef, NodeUnitRef, OperationImpactReason, OperationImpactReport,
-    OwnershipMoveImpact, ParametrizerName, ParametrizerPartitions, PauseRequirement,
-    PlannedExecutionStepImpact, QuiesceLevel, QuiesceSubgraph, RebuildImpact, RebuildReason,
-    RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions,
+    ImpactReportError, ImpactTopology, ImpactTopologyEdge, MemoryAssessment, ModelChangeAspect,
+    ModelIndex, MutateEntityLabels, NodeRef, NodeUnitRef, OperationImpactReason,
+    OperationImpactReport, OwnershipMoveImpact, ParametrizerName, ParametrizerPartitions,
+    PauseRequirement, PlannedExecutionStepImpact, QuiesceLevel, QuiesceSubgraph, RebuildImpact,
+    RebuildReason, RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions,
     ResourceBindingImpact, ResourceCatalogAction, ResourceCatalogImpact, ResourceName,
     ResourceUploads, ResourceVersionResolutionError, ScheduledDomain, StateBranchSelectionError,
     StateResetImpact, Statement, TransactionCommitPlanStep, TransactionCommitStepKind,
@@ -146,6 +146,41 @@ impl PlannedTransaction {
         self.steps.first()
     }
 
+    /// Whether the report of this plan says of every operation and every step what `other`'s says.
+    pub(crate) fn reports_the_same_as(&self, other: &Self) -> bool {
+        let impacts = self.steps.iter().map(|step| &step.impact);
+        self.operations == other.operations
+            && impacts.eq(other.steps.iter().map(|step| &step.impact))
+    }
+
+    /// The plan with what the transaction adds to the memory of the servers up to and including
+    /// each step that changes its graph, as `assess` finds it for the graph and the schedule the
+    /// step leaves. A step whose Models are incomplete leaves neither.
+    pub(crate) fn with_assessed_memory<F>(
+        mut self,
+        assess: F,
+    ) -> Result<Self, Report<TransactionPlanningError>>
+    where
+        F: Fn(
+            Option<&ActiveGraph>,
+            Option<&ScheduledDomain>,
+        ) -> Result<Option<MemoryAssessment>, Report<super::RegistryError>>,
+    {
+        let mut steps = Vec::with_capacity(self.steps.len());
+        for PlannedTransactionStep { mut impact, kind } in self.steps {
+            if let PlannedTransactionStepKind::Models { plan } = &kind
+                && let Some(planned) = &plan.planned
+            {
+                let memory = assess(planned.candidate_graph(), plan.schedule.as_ref())
+                    .change_context(TransactionPlanningError::MemoryAssessment)?;
+                impact = impact.with_memory(memory);
+            }
+            steps.push(PlannedTransactionStep { impact, kind });
+        }
+        self.steps = steps;
+        Ok(self)
+    }
+
     pub(crate) fn operations(&self) -> &[OperationImpactReport] {
         &self.operations
     }
@@ -182,6 +217,8 @@ pub(crate) enum TransactionPlanningError {
     ClusterParametersUnseeded,
     #[error("domain '{domain}' schedule could not resolve its partition topology")]
     Schedule { domain: DomainName },
+    #[error("cannot tell what the change adds to the memory of the servers")]
+    MemoryAssessment,
     #[error("domain '{domain}' does not exist")]
     DomainNotFound { domain: DomainName },
     #[error("domain '{domain}' is paused by a model alteration")]
@@ -292,6 +329,7 @@ impl TransactionPlanningError {
             | Self::ParametrizerPartitionsStillMoving { operation, .. } => Some(*operation),
             Self::ResetIdentityMissing { operation } => Some(*operation),
             Self::Schedule { .. }
+            | Self::MemoryAssessment
             | Self::ClusterParametersUnseeded
             | Self::DomainNotFound { .. }
             | Self::DomainPaused { .. }
@@ -506,6 +544,27 @@ impl Registry {
             |_, _| (),
         )
         .map(|(plan, ())| plan)
+    }
+
+    /// Whether more than one step of `statements` works on the schedule, so that a later one starts
+    /// from where an earlier one placed the units it added.
+    pub(crate) fn schedules_in_several_steps(statements: &[Statement]) -> bool {
+        let mut scheduled = 0usize;
+        let mut in_model_run = false;
+        for statement in statements {
+            let model_mutation = statement.is_model_mutation();
+            let begins_step = match statement {
+                Statement::ResetWasmState(_) => true,
+                _ => model_mutation && !in_model_run,
+            };
+            if begins_step {
+                scheduled = scheduled
+                    .checked_add(1)
+                    .assured("a transaction statement count is below usize::MAX");
+            }
+            in_model_run = model_mutation;
+        }
+        scheduled > 1
     }
 
     /// Project the final candidate before its temporary model index and resource catalog are released.
@@ -1129,7 +1188,7 @@ where
             ));
         }
         let decision = schedule(
-            planned.candidate_graph(),
+            planned.candidate_graph().cloned(),
             current_schedule.as_ref(),
             attribution,
         )
@@ -1414,32 +1473,17 @@ fn complete_model_impact(input: ModelImpactInput<'_>) -> CompletedModelImpact {
         );
     }
 
-    let mut model_gate_entities = BTreeSet::new();
-    let mut model_gate_roots = BTreeSet::new();
-    if let Some(planned) = planned
-        && planned.quiesce().level().requires_entity_pause()
-    {
-        model_gate_entities.extend(planned.quiesce().affected_entities().iter().cloned());
-        model_gate_roots.extend(
-            planned
-                .quiesce()
-                .changed()
-                .iter()
-                .filter(|change| change.level.requires_entity_pause())
-                .map(|change| change.node.clone()),
-        );
+    let mut moved_units = BTreeSet::new();
+    for moved in ownership_moves.as_slice() {
+        moved_units.insert(NodeUnitRef::new(moved.node.node.clone(), moved.unit));
     }
-    let schedule_gate_entities = schedule_delta.entity_gate_entities();
-    model_gate_entities.extend(schedule_gate_entities.iter().cloned());
-    model_gate_roots.extend(schedule_gate_entities);
-    let model_gate = if running
-        && schedule_delta.quiesce_level() != QuiesceLevel::DomainPause
-        && !model_gate_entities.is_empty()
-    {
-        EntityGatePlan::for_model_change(
-            current_schedule.map(|current| &current.schedule),
-            model_gate_entities,
-            model_gate_roots,
+    let model_gate = if running && schedule_delta.quiesce_level() != QuiesceLevel::DomainPause {
+        EntityGatePlan::beside_planned_moves(
+            current_schedule,
+            next_schedule,
+            planned.map(PlannedMutations::quiesce),
+            schedule_delta,
+            &moved_units,
         )
     } else {
         EntityGatePlan::default()
@@ -1451,13 +1495,8 @@ fn complete_model_impact(input: ModelImpactInput<'_>) -> CompletedModelImpact {
         &mut pause_nodes,
         &mut pause_entity_operations,
     );
-    let moved_entities = ownership_moves
-        .as_slice()
-        .iter()
-        .map(|moved| nervix_models::NodeUnitRef::new(moved.node.node.clone(), moved.unit))
-        .collect::<Vec<_>>();
     let ownership_gate =
-        EntityGatePlan::for_ownership_handoff(current_schedule, next_schedule, moved_entities);
+        EntityGatePlan::for_ownership_handoff(current_schedule, next_schedule, moved_units);
     if running {
         add_ownership_pause_nodes(
             &ownership_gate,
@@ -1496,10 +1535,7 @@ fn complete_model_impact(input: ModelImpactInput<'_>) -> CompletedModelImpact {
     let should_force_flush = running
         && (planned.is_some_and(|planned| planned.quiesce().level() != QuiesceLevel::Dynamic)
             || !ownership_moves.is_empty()
-            || matches!(
-                schedule_delta,
-                ScheduleDelta::EntitySwap { .. } | ScheduleDelta::Rebuild
-            ));
+            || schedule_delta.quiesce_level() != QuiesceLevel::Dynamic);
     if should_force_flush && let Some(planned) = planned {
         let force_flushes = planned
             .base_graph()
@@ -1612,9 +1648,12 @@ fn add_schedule_impact(
                 );
             }
         }
+        // A unit that only gains or loses replicas is not listed: it goes on running through the
+        // change, so nothing of it is activated, rebuilt or moved.
         ScheduleDelta::EntitySwap {
             entities,
             reassignments,
+            replica_changes: _,
             dynamic_updates,
         } => {
             let reassigned_nodes = reassignments

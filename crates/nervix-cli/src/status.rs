@@ -39,9 +39,13 @@ impl RunEnd {
     /// How a command whose outcome has `disposition` ended.
     pub(super) fn of_command(disposition: &CommandDisposition) -> Self {
         match disposition {
-            CommandDisposition::Completed { .. } => Self::Completed,
+            CommandDisposition::Completed { .. } | CommandDisposition::Unchanged => Self::Completed,
             CommandDisposition::OutcomeUnknown(_) => Self::Uncertain,
             CommandDisposition::Failed
+            | CommandDisposition::UserNotFound(_)
+            | CommandDisposition::PasswordProfileRefused(_)
+            | CommandDisposition::UserAccessSelfTarget(_)
+            | CommandDisposition::LastEnabledUser
             | CommandDisposition::NotLeader(_)
             | CommandDisposition::TransactionDetached { .. }
             | CommandDisposition::TransactionTakenOver { .. }

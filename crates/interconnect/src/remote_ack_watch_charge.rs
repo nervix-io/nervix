@@ -30,7 +30,7 @@ use std::num::NonZeroUsize;
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{AdmissionError, Reservation};
+use nervix_execution::{AdmissionError, Executor, Reservation};
 
 /// The relay memory one acknowledgement watch holds. A row that waits for its next report keeps the
 /// future of that wait and its queue node; a row whose report is under way keeps the report's place
@@ -103,6 +103,14 @@ impl RemoteAckWatchCharge {
         Ok((charge, rest))
     }
 
+    /// Count the watches for what `executor` counts for from now on: the relay their batch reached.
+    pub fn counted_for(self, executor: &Executor) -> Self {
+        Self {
+            reservation: self.reservation.counted_for(executor),
+            watches: self.watches,
+        }
+    }
+
     /// Return the share of one watch that ended. The task's share stays until the charge drops.
     pub fn release_watch(self) -> Self {
         let Self {
@@ -125,7 +133,7 @@ impl RemoteAckWatchCharge {
 
 #[cfg(test)]
 mod tests {
-    use nervix_execution::{Executor, MemoryClass};
+    use nervix_execution::DataKind;
 
     use super::*;
 
@@ -134,13 +142,13 @@ mod tests {
     #[test]
     fn each_ended_watch_returns_its_share_and_the_task_share_returns_with_the_charge() {
         let executor = Executor::default();
-        let reserved = || executor.memory(MemoryClass::Relay).reserved_bytes;
+        let reserved = || executor.data_memory().total_bytes;
         let watches = NonZeroUsize::new(3).assured("three is not zero");
         let watch_bytes = RemoteAckWatchCharge::bytes(watches);
         assert_eq!(watch_bytes, 3 * WATCH_BYTES + TASK_BYTES);
         let delivery = executor
-            .try_reserve(MemoryClass::Relay, watch_bytes + 100)
-            .assured("an idle relay budget takes one small delivery");
+            .try_reserve(DataKind::Arriving, watch_bytes + 100)
+            .assured("an idle Data limit takes one small delivery");
 
         let (mut charge, rest) = RemoteAckWatchCharge::split_from(delivery, watches)
             .assured("the delivery's charge covers its watches");
@@ -160,14 +168,14 @@ mod tests {
         let executor = Executor::default();
         let watches = NonZeroUsize::MIN;
         let delivery = executor
-            .try_reserve(MemoryClass::Relay, WATCH_BYTES)
-            .assured("an idle relay budget takes one small delivery");
+            .try_reserve(DataKind::Arriving, WATCH_BYTES)
+            .assured("an idle Data limit takes one small delivery");
         let refusal = RemoteAckWatchCharge::split_from(delivery, watches)
             .expect_err("one watch also needs its task's share");
         assert!(matches!(
             refusal.current_context(),
             AdmissionError::ExceedsBudget { .. }
         ));
-        assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 }

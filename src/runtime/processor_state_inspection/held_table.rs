@@ -112,14 +112,14 @@ impl SelectedStateBranch {
     /// activity of the branch.
     pub(in crate::runtime) fn answer(
         response: oneshot::Sender<error_stack::Result<Option<Self>, BranchStateReadError>>,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         key: Option<BranchKey>,
         restore_pending: bool,
     ) {
         let answer = if restore_pending {
             Err(Report::new(BranchStateReadError::Unrestored))
         } else {
-            Ok(Self::running(instances, key))
+            Ok(Self::running(parts, key))
         };
         response
             .send(answer)
@@ -129,8 +129,8 @@ impl SelectedStateBranch {
     /// The branch that runs for `key`. One that a step of the unit is changing holds nothing a
     /// table lists: these processors change a branch only to end it, and its rows end with it, also
     /// when its key goes on in another unit.
-    fn running(instances: &ProcessorBranches, key: Option<BranchKey>) -> Option<Self> {
-        let slot = instances.get(&key)?;
+    fn running(parts: &ProcessorParts, key: Option<BranchKey>) -> Option<Self> {
+        let slot = parts.get(&key)?;
         slot.live()?;
         Some(Self { key, slot })
     }
@@ -549,7 +549,7 @@ impl StateTableSource for PendingTable {
         }
         let listing = limits
             .charging
-            .reserve(executor, MemoryClass::Bulk, listing)
+            .reserve(executor, MemoryClass::Commands, listing)
             .await?;
         Ok(match listing {
             Some(listing) => Opened::Held(PendingBranch {
@@ -694,7 +694,7 @@ impl StateTableSource for WaitingTable {
         let key_parts = self.key.agree(key_fields)?;
         let listing = limits
             .charging
-            .reserve(executor, MemoryClass::Bulk, listing_charge(&records)?)
+            .reserve(executor, MemoryClass::Commands, listing_charge(&records)?)
             .await?;
         Ok(match listing {
             Some(listing) => Opened::Held(WaitingBranch {

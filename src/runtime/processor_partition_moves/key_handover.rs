@@ -3,8 +3,9 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Whether input of a key waits at this unit until the unit that the key's branch
-//!   belongs to has taken the branch over; and what this unit does when the holder of a key waits
-//!   for it to take the key's branch over.
+//!   belongs to has taken the branch over; what this unit does when the holder of a key waits for
+//!   it to take the key's branch over; and whether a branch stays here although another unit asks
+//!   for it.
 //! - **Depends on.** The unit's moves and their claim steps, the stored lifecycle an installed
 //!   claim waits for, where a copy of a key's state belongs, and the wait that processors share
 //!   with materialized relays.
@@ -24,17 +25,25 @@
     )
 )]
 
+use std::collections::VecDeque;
+
+use nervix_models::Unit;
 use nervix_primitives::sync::Arc;
 use nervix_recovery::NoReceiver as _;
 
 use super::{
     super::{
         BranchKey, BranchTemplate, ProcessorNodeCommand, ProcessorRuntimeContext,
-        parametrizer_partition::copy_home::HeldCopy,
-        partition_claims::{ForgetAwaitedBy, ForgetPage},
+        parametrizer_partition::{
+            PartitionClaimStep,
+            copy_home::{HeldCopy, HeldCopyDisposition},
+        },
+        partition_claims::{ForgetAwaitedBy, LocatedKey},
+        partition_holdings::HeldKeyClaim,
         partition_key_handover::{DemandedKey, KeyHandover},
+        processor_parts::ProcessorParts,
     },
-    ClaimProgress, ProcessorBranches, ProcessorPartitionMoves, TakenOffer,
+    ClaimProgress, ProcessorBranchInput, ProcessorPartitionMoves, TakenOffer,
 };
 
 impl ProcessorPartitionMoves {
@@ -43,13 +52,13 @@ impl ProcessorPartitionMoves {
     pub(super) fn copy_for_another(
         &self,
         context: &ProcessorRuntimeContext,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         key: &BranchKey,
     ) -> Option<HeldCopy> {
         if !self.transition.needs_key_lookup() {
             return None;
         }
-        let copy = HeldCopy::Branch(instances.incarnation_of(&Some(key.clone()))?);
+        let copy = HeldCopy::Branch(parts.incarnation_of(&Some(key.clone()))?);
         let home = context
             .runtime_handle
             .copy_home(&context.domain, &self.transition, key, copy);
@@ -105,7 +114,7 @@ impl ProcessorPartitionMoves {
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         demanded: DemandedKey,
     ) {
         let DemandedKey { epoch, key, holder } = demanded;
@@ -119,7 +128,7 @@ impl ProcessorPartitionMoves {
             self.holder_waits = true;
             return;
         }
-        if !self.has_installed(instances, &key) {
+        if !self.has_installed(parts, &key) {
             self.holder_waits = true;
             self.demand(runtime, domain, template, &key);
             return;
@@ -129,7 +138,7 @@ impl ProcessorPartitionMoves {
             // holder forgets its copy once a stored lifecycle names the key.
             self.holder_waits = true;
             self.claimant.await_claim(key.clone());
-            self.spawn_recorded(instances.version(), key, claimed_from);
+            self.spawn_recorded(key, parts.version(), LocatedKey::only_in(claimed_from));
             self.publish();
             return;
         }
@@ -137,10 +146,82 @@ impl ProcessorPartitionMoves {
         // it has yet to take up the forget, which can wait behind others that no input waits for.
         let outdated = holder != self.transition.unit
             && !self.may_owe_forgets
-            && self.runs_here(runtime, domain, instances, &key);
+            && self.runs_here(runtime, domain, parts, &key);
         if outdated {
-            let page = ForgetPage::of(&key, holder);
-            self.spawn_forget(runtime, domain, page, ForgetAwaitedBy::HolderInput);
+            let copies = LocatedKey::only_in(holder);
+            self.spawn_forgets(
+                runtime,
+                domain,
+                key,
+                parts.version(),
+                copies,
+                ForgetAwaitedBy::HolderInput,
+            );
         }
+    }
+
+    /// Whether `key` or any parked input in `inputs` confirms an inherited key in this unit's
+    /// current epoch.
+    pub(super) fn confirms_located(
+        &self,
+        key: &BranchKey,
+        inputs: &VecDeque<ProcessorBranchInput>,
+    ) -> bool {
+        !self.transition.needs_key_lookup()
+            || key.is_of_epoch(self.transition.epoch)
+            || inputs.iter().any(|input| {
+                input
+                    .batch
+                    .key
+                    .as_ref()
+                    .is_some_and(|key| key.is_of_epoch(self.transition.epoch))
+            })
+    }
+
+    /// Whether the branch of `key` in `slot` stays in this unit although `claimant` takes `step`
+    /// for it. A branch that runs for this unit's own partition is confirmed here so no further
+    /// claimant finds it; one kept for another partition stays listed so that partition can still
+    /// locate and claim it; one the unit released earlier stays listed until input or an offer of
+    /// the key resumes it.
+    pub(super) fn keeps_branch(
+        &mut self,
+        context: &ProcessorRuntimeContext,
+        parts: &mut ProcessorParts,
+        claimant: Unit,
+        key: &Option<BranchKey>,
+        live: bool,
+        step: PartitionClaimStep,
+    ) -> bool {
+        let (Some(branch), Some(incarnation)) = (key, parts.incarnation_of(key)) else {
+            return false;
+        };
+        let disposition = self.holdings.keeps(
+            &context.runtime_handle,
+            &context.domain,
+            &self.transition,
+            HeldKeyClaim {
+                claimant,
+                key: branch,
+                copy: HeldCopy::Branch(incarnation),
+                step,
+            },
+        );
+        // Input of the key that waits here confirms it once it is located. Only a branch that
+        // belongs to this unit's own partition is confirmed here; one kept for another partition
+        // remains misplaced for that partition to claim.
+        let unconfirmed = self.holdings.needs_confirmation(key) && !self.claimant.is_moving(branch);
+        if disposition == HeldCopyDisposition::KeptHere && unconfirmed && live {
+            let own = self.transition.unit;
+            if let Some(in_use) =
+                context
+                    .runtime_handle
+                    .key_in_use(&context.domain, &self.transition, own, branch)
+            {
+                parts.follow_origin(&Some(in_use.key));
+            }
+            self.holdings.confirmed_here(key);
+            self.publish();
+        }
+        disposition.is_kept()
     }
 }

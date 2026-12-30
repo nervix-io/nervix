@@ -416,6 +416,14 @@ pub(super) struct CorrelatorSideInputs {
     memory: Option<nervix_execution::HeldBytes>,
 }
 
+impl CorrelatorSideInputs {
+    /// The captured values by their `relay_state.<relay>.<field>` names. A field without a value
+    /// was null when the records arrived.
+    pub(super) fn values(&self) -> &HashMap<String, RuntimeValue> {
+        &self.values
+    }
+}
+
 /// One record of a correlator branch, from its arrival until it pairs, times out or is released.
 #[derive(Debug)]
 pub(super) struct CorrelatorPendingMessage {
@@ -892,13 +900,12 @@ pub(super) async fn enqueue_correlator_output(
                 branch
                     .runtime
                     .handle_message_error(
-                        MessageErrorSourceContext {
-                            routing: branch.routing_snapshot.as_deref(),
-                            domain: &branch.domain,
+                        MessageErrorSourceContext::in_branch(
+                            branch,
                             node_kind,
-                            node: processor,
+                            processor,
                             execution_now,
-                        },
+                        ),
                         message,
                         // Its output relay's schema is installed with the correlator, so a missing
                         // one is Nervix breaking its own contract.
@@ -1048,7 +1055,7 @@ pub(super) async fn handle_correlator_timeout_action(
                 flush_timer: BranchBufferTimer::default(),
                 compiled_program: None,
                 held: super::held_batches::HeldBatchLine::of(
-                    branch.runtime.executor(),
+                    &branch.executor,
                     nervix_models::HeldMemoryHolder::Buffers,
                 )
                 .buffer(),
@@ -1059,13 +1066,12 @@ pub(super) async fn handle_correlator_timeout_action(
                     branch
                         .runtime
                         .handle_message_error(
-                            MessageErrorSourceContext {
-                                routing: branch.routing_snapshot.as_deref(),
-                                domain: &branch.domain,
+                            MessageErrorSourceContext::in_branch(
+                                branch,
                                 node_kind,
-                                node: processor,
+                                processor,
                                 execution_now,
-                            },
+                            ),
                             message,
                             MessageErrorFailure::new(
                                 None,
@@ -1199,7 +1205,9 @@ mod tests {
             });
         BranchRuntime {
             key: None,
+            work: None,
             remote_ack_timing: runtime.remote_ack_timing().clone(),
+            executor: runtime.executor().clone(),
             unit_tenure: None,
             runtime: runtime.clone(),
             domain: domain.clone(),
@@ -1218,11 +1226,12 @@ mod tests {
             metrics: BranchRuntimeMetrics {
                 source_dirty: BranchMetricsMark::default(),
                 processor_dirty: HashMap::default(),
-                source,
+                source: Some(source),
                 source_input: None,
                 processor_inputs: HashMap::default(),
                 processor_outputs: HashMap::default(),
             },
+            _held: None,
         }
     }
 

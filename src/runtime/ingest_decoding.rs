@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 
 use bytes::{Buf as _, Bytes, BytesMut};
 use error_stack::Report;
-use nervix_execution::Executor;
+use nervix_execution::{AdmissionError, DataKind, Executor};
 
 use super::*;
 use crate::runtime_schema::{
@@ -126,6 +126,9 @@ pub(in crate::runtime) struct BatchDecoding<'p> {
     /// The most bytes one value of a payload read value by value may take, when the statement
     /// that reads the payloads bounds it.
     value_limit: Option<ValueLimit>,
+    /// The kind of work the decoding reserves in the node's total: new work from a source, unless
+    /// its caller already holds the payloads' room.
+    kind: DataKind,
 }
 
 impl<'p> BatchDecoding<'p> {
@@ -160,7 +163,17 @@ impl<'p> BatchDecoding<'p> {
             history: PieceHistory::default(),
             refused_bytes,
             value_limit: None,
+            kind: DataKind::Source,
         }
+    }
+
+    /// Reserves the decoding of every payload as `kind`. A source's read decodes as new work from
+    /// a source, which holds the source back while Data has no room. A payload the node already
+    /// admitted, whose room its caller holds, such as an endpoint request's body, decodes as
+    /// accepted work, so it never waits behind sources while it holds that room.
+    pub(in crate::runtime) fn reserving_as(mut self, kind: DataKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     /// Bounds every value of each payload a codec reads value by value by `limit`: a larger value
@@ -182,7 +195,7 @@ impl<'p> BatchDecoding<'p> {
         }
     }
 
-    /// The next event of the batch.
+    /// The next event of the batch, decoded through `executor`, its ingestor's.
     ///
     /// Every job of a payload waits behind the node's data-path semaphore, holding nothing while it
     /// waits for memory. The wait ends with a refusal only once the node's bounded execution admits
@@ -197,6 +210,7 @@ impl<'p> BatchDecoding<'p> {
     pub(in crate::runtime) async fn next(
         &mut self,
         runtime: &Runtime,
+        executor: &Executor,
         collector: &mut IngestRouteCollector,
     ) -> Result<DecodeEvent, Report<UnfoldingNotAdmitted>> {
         loop {
@@ -213,18 +227,50 @@ impl<'p> BatchDecoding<'p> {
                 .checked_sub(held)
                 .verified("the open group holds fewer rows than its bound, as checked above");
             if self.current.is_some() {
-                self.advance(runtime, collector, room).await?;
+                let limit = self.limit(runtime, room).await;
+                self.advance(executor, collector, limit).await?;
                 continue;
             }
             let Some((payload, next)) = self.waiting.pop_front() else {
                 return Ok(DecodeEvent::Finished);
             };
+            if self.codec.transforms_on_ingestion() {
+                self.start(collector, payload, next);
+                continue;
+            }
+            // A schemaful payload is decoded at once, as the one message it holds. Its decoding
+            // first reserves the payload's bytes in the node's total, holding nothing while it
+            // waits, as an unfolding does for each piece it reads: a source's read waits here while
+            // Data has no room, which holds the source back.
+            let payload_bytes: u64 = next.bytes().len().arch_into();
+            let charge = match executor.reserve(self.kind, payload_bytes).await {
+                Ok(charge) => charge,
+                Err(report) => {
+                    let AdmissionError::ExceedsBudget { .. } = report.current_context() else {
+                        return Err(report.change_context(UnfoldingNotAdmitted));
+                    };
+                    // A payload larger than all of Data could never be decoded, as a value of an
+                    // unfolding larger than its whole budget could not.
+                    let report = report.change_context(CodecError::ValueExceedsMemory {
+                        codec: self.codec.name.as_str().to_string(),
+                    });
+                    let bytes = next.refused(self.refused_bytes, ValueBytes::WHOLE);
+                    self.events.push_back(DecodeEvent::Failed {
+                        payload,
+                        ran: false,
+                        report,
+                        bytes,
+                    });
+                    continue;
+                }
+            };
             self.start(collector, payload, next);
+            drop(charge);
         }
     }
 
     /// Starts decoding the payload at `payload`. A schemaful codec decodes it here, as the one
-    /// message it holds.
+    /// message it holds, under the charge the caller reserved for its bytes.
     fn start(
         &mut self,
         collector: &mut IngestRouteCollector,
@@ -258,7 +304,11 @@ impl<'p> BatchDecoding<'p> {
                 self.current = Some(PayloadInProgress {
                     payload,
                     bytes,
-                    decoding: Some(decoding.with_value_limit(self.value_limit)),
+                    decoding: Some(
+                        decoding
+                            .with_value_limit(self.value_limit)
+                            .reserving_as(self.kind),
+                    ),
                     ran: false,
                 });
             }
@@ -274,21 +324,20 @@ impl<'p> BatchDecoding<'p> {
         }
     }
 
-    /// Runs the next job of the payload in progress, appends every message it produced to the open
-    /// group with `room` rows left, and gives the job's charge back.
+    /// Runs the next job of the payload in progress as far as `limit` lets it go, appends every
+    /// message it produced to the open group, and gives the job's charge back.
     async fn advance(
         &mut self,
-        runtime: &Runtime,
+        executor: &Executor,
         collector: &mut IngestRouteCollector,
-        room: usize,
+        limit: SetLimit,
     ) -> Result<(), Report<UnfoldingNotAdmitted>> {
-        let limit = self.limit(runtime, room).await;
         let current = self
             .current
             .as_mut()
             .verified("the caller advances only a payload in progress");
         let next = PayloadDecoding::next_set(
-            runtime.executor(),
+            executor,
             &mut current.decoding,
             current.bytes.bytes(),
             limit,
@@ -491,7 +540,7 @@ impl ArrivingDecoding {
         self.arrived
     }
 
-    /// The next event of the payload.
+    /// The next event of the payload, decoded through `executor`, its ingestor's.
     ///
     /// Every job waits behind the node's data-path semaphore, holding nothing while it waits for
     /// memory. The wait ends with a refusal only once the node's bounded execution admits no more
@@ -505,7 +554,7 @@ impl ArrivingDecoding {
     )]
     pub(in crate::runtime) async fn next(
         &mut self,
-        runtime: &Runtime,
+        executor: &Executor,
         collector: &mut IngestRouteCollector,
     ) -> Result<ArrivingEvent, Report<UnfoldingNotAdmitted>> {
         loop {
@@ -532,13 +581,8 @@ impl ArrivingDecoding {
                 messages: room,
                 before_position: None,
             };
-            let next = PayloadDecoding::next_set(
-                runtime.executor(),
-                &mut self.decoding,
-                &self.held,
-                limit,
-            )
-            .await;
+            let next =
+                PayloadDecoding::next_set(executor, &mut self.decoding, &self.held, limit).await;
             let ChargedSet { mut set, charge } = match next {
                 Ok(charged) => charged,
                 Err(stopped) => return Err(stopped_decoding(stopped)),

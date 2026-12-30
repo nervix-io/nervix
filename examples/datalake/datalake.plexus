@@ -113,8 +113,8 @@ CREATE SCHEMA edge_activity (
 CREATE PROTOBUF CODEC edge_activity_protobuf_codec
   USING RESOURCE edge_activity_proto VERSION 1
   CONFIG {
-    'file' = 'edge_activity.proto',
-    'include' = '.'
+    file = 'edge_activity.proto',
+    include = '.'
   }
   MESSAGE 'nervix.examples.datalake.EdgeActivity'
   TO SCHEMA edge_activity
@@ -485,28 +485,28 @@ CREATE KAFKA CLIENT kafka_auth
 
 CREATE MQTT CLIENT mqtt_devices
   CONFIG {
-    'addr' = 'mqtt://127.0.0.1:1883',
-    'client_id' = 'nervix-datalake-device-source-{{instance}}'
+    addr = 'mqtt://127.0.0.1:1883',
+    client_id = 'nervix-datalake-device-source-{{instance}}'
   };
 
 CREATE NATS CLIENT nats_edge
   CONFIG {
-    'addr' = 'nats://127.0.0.1:4222',
-    'max_message_size' = '1048576'
+    addr = 'nats://127.0.0.1:4222',
+    max_message_size = '1048576'
   };
 
 CREATE REDIS CLIENT redis_security_alerts
   POOL SIZE MIN 1 MAX 4
   CONFIG {
-    'addr' = 'redis://127.0.0.1:6379'
+    addr = 'redis://127.0.0.1:6379'
   };
 
-CREATE S3 CLIENT s3_lakehouse CONFIG {'endpoint' = 'http://127.0.0.1:9900', 'region' = 'us-east-1', 'access_key_id' = 'rustfsadmin', 'secret_access_key' = 'rustfsadmin', 'path_style_access' = 'true'};
+CREATE S3 CLIENT s3_lakehouse CONFIG {endpoint = 'http://127.0.0.1:9900', region = 'us-east-1', access_key_id = 'rustfsadmin', secret_access_key = 'rustfsadmin', path_style_access = 'true'};
 
 CREATE ICEBERG_REST CLIENT lakehouse_catalog
   CONFIG {
-    'uri' = 'http://127.0.0.1:8181',
-    'warehouse' = 's3://nervix-iceberg/warehouse'
+    uri = 'http://127.0.0.1:8181',
+    warehouse = 's3://nervix-iceberg/warehouse'
   };
 
 CREATE MQTT TOPIC INGESTOR iot_device_activity

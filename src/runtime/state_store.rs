@@ -19,7 +19,7 @@ use ahash::HashMap;
 use error_stack::{Report, ResultExt as _};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, Reservation};
 pub(crate) use nervix_interconnect::{RuntimeState, RuntimeStateKind, StateSchema};
 use nervix_models::{
     BranchKeyFingerprint, CheckpointLineage, CheckpointRevision, ClusterNodeIncarnation,
@@ -48,7 +48,11 @@ mod keys;
 pub(in crate::runtime) use keys::StoredPlacement;
 use keys::stored_placement;
 mod maintenance;
+#[cfg(test)]
+mod power_failure;
 mod preparation_records;
+pub(super) mod restored_uploads;
+mod saves;
 mod shared_snapshot;
 pub(super) mod staging_signals;
 
@@ -191,17 +195,15 @@ pub(in crate::runtime) struct ScheduledStateIdentity {
 }
 
 impl ScheduledStateIdentity {
-    /// Whether `state` for `branch` is the state this identity currently names.
+    /// Whether `state` is the state this identity currently names.
     ///
     /// State that depends on no schema is current for as long as its node is scheduled. Every other
     /// kind is current only under this identity's schema fingerprint, and WASM guest state only in
-    /// the generation this identity names for its branch, so a snapshot of an earlier lifetime is
-    /// never current, whatever revision it carries.
-    pub(in crate::runtime) fn names(
-        &self,
-        state: RuntimeState,
-        branch: Option<&BranchKeyFingerprint>,
-    ) -> bool {
+    /// a generation this identity's unit can still run, so a snapshot of a lifetime every branch
+    /// has left is never current, whatever revision it carries. Which of those generations one
+    /// branch runs is its partition's record, which the branch's owner and the unit's lifecycle
+    /// hold; the bound is what every node checks without it.
+    pub(in crate::runtime) fn names(&self, state: RuntimeState) -> bool {
         if let StateSchema::Fingerprinted(schema) = state.schema()
             && schema != self.schema_fingerprint
         {
@@ -216,16 +218,14 @@ impl ScheduledStateIdentity {
         let Some(generations) = self.wasm_state_generations.as_ref() else {
             return false;
         };
-        generations.of_branch(branch) == generation
+        generations.admits(generation)
     }
 
-    /// The state of `kind` for `branch` in the lifetime this identity names, or `None` for WASM
-    /// guest state when this identity names no guest-state generation.
-    pub(in crate::runtime) fn state_of(
-        &self,
-        kind: RuntimeStateKind,
-        branch: Option<&BranchKeyFingerprint>,
-    ) -> Option<RuntimeState> {
+    /// The state of `kind` in the lifetime this identity names, or `None` for WASM
+    /// guest state when this identity names no guest-state generation. WASM guest state is named
+    /// in the generation of every branch that has not started one of its own; a branch that did
+    /// places its state in that generation through `Runtime::wasm_state_placement_for_branch`.
+    pub(in crate::runtime) fn state_of(&self, kind: RuntimeStateKind) -> Option<RuntimeState> {
         let schema = self.schema_fingerprint;
         let state = match kind {
             RuntimeStateKind::Inferencer => RuntimeState::Inferencer {
@@ -241,7 +241,7 @@ impl ScheduledStateIdentity {
                 let generations = self.wasm_state_generations.as_ref()?;
                 RuntimeState::WasmProcessor {
                     schema,
-                    generation: generations.of_branch(branch),
+                    generation: generations.default_generation(),
                 }
             }
             RuntimeStateKind::WindowProcessor => RuntimeState::WindowProcessor { schema },
@@ -411,13 +411,10 @@ impl StateAssignmentBinding {
             .then_some(StateAssignmentToken { binding: self })
     }
 
-    /// The ownership fence this binding acts under. A capture records it so a snapshot sealed
-    /// under a superseded assignment is refused instead of installed.
-    pub(in crate::runtime) fn fence(self) -> u64 {
-        self.generation()
-    }
-
-    fn generation(self) -> u64 {
+    /// How many assignments of the state this process has made, this one included. It orders the
+    /// assignments of one state object on this node. Another node counts its own, and so does this
+    /// one after a restart, so it never becomes part of a copy that leaves the process.
+    pub(in crate::runtime) fn generation(self) -> u64 {
         self.packed >> CAPABILITY_TAG_BITS
     }
 
@@ -430,6 +427,12 @@ impl StateAssignmentBinding {
 
     fn grants(self, capability: StateCapability) -> bool {
         (self.packed & u64::from(CAPABILITY_TAG_MASK)) == u64::from(capability.tag())
+    }
+
+    /// Whether this node installs another node's copies of the state, rather than changing the
+    /// state itself.
+    pub(in crate::runtime) fn installs_copies(self) -> bool {
+        self.grants(StateCapability::InstallSnapshot)
     }
 
     /// The binding that supersedes this one, granting `capability`.
@@ -454,6 +457,21 @@ impl std::fmt::Debug for StateAssignmentBinding {
             .field("generation", &self.generation())
             .field("capability", &self.capability())
             .finish()
+    }
+}
+
+/// The binding a rebind issued, and the one it superseded.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::runtime) struct StateRebinding {
+    superseded: StateAssignmentBinding,
+    pub(in crate::runtime) issued: StateAssignmentBinding,
+}
+
+impl StateRebinding {
+    /// Whether this node changed the state itself until now and does so no longer.
+    pub(in crate::runtime) fn ends_origination(self) -> bool {
+        self.superseded.grants(StateCapability::Originate)
+            && !self.issued.grants(StateCapability::Originate)
     }
 }
 
@@ -582,16 +600,8 @@ impl Default for StateAssignmentAuthority {
 }
 
 impl StateAssignmentAuthority {
-    pub(in crate::runtime) fn rebind(
-        &self,
-        roles: StateReplicationRoles,
-        local_node: Option<&ClusterNodeName>,
-        parallelism: usize,
-    ) -> StateAssignmentBinding {
-        self.rebind_publishing(roles, local_node, parallelism, |_| {})
-    }
-
-    /// Rebind, and run `publish` with the binding this issues before the barrier is released.
+    /// Issue the binding `roles` give this node, and run `publish` with it and the binding it
+    /// supersedes before the barrier is released.
     ///
     /// An operation refused under the binding this replaces that then takes the barrier observes
     /// what `publish` did, because the two run in one critical section. Every operation admitted
@@ -602,12 +612,12 @@ impl StateAssignmentAuthority {
         nervix::dispatch(reason = "the caller supplies the publication of the binding this \
                                    rebind issues; local actions remain analyzed")
     )]
-    pub(in crate::runtime) fn rebind_publishing(
+    pub(in crate::runtime) fn rebind(
         &self,
         roles: StateReplicationRoles,
         local_node: Option<&ClusterNodeName>,
         parallelism: usize,
-        publish: impl FnOnce(StateAssignmentBinding),
+        publish: impl FnOnce(StateRebinding),
     ) -> StateAssignmentBinding {
         let _barrier = self.barrier.lock();
         let superseded = self.current_binding();
@@ -617,7 +627,10 @@ impl StateAssignmentAuthority {
         self.binding.store(binding.packed, Ordering::Release);
         self.admissions
             .wait_until_finished(superseded.generation(), parallelism);
-        publish(binding);
+        publish(StateRebinding {
+            superseded,
+            issued: binding,
+        });
         binding
     }
 
@@ -645,7 +658,7 @@ impl StateAssignmentAuthority {
 
     /// Run `action` under the barrier with the assignment in force while it runs.
     ///
-    /// A capture that must record which assignment it observed reads the fence in the same
+    /// A capture that must record which assignment it observed reads the binding in the same
     /// critical section as the contents, so the two cannot describe different moments: `rebind`
     /// publishes under the same barrier and keeps it until every operation admitted under the
     /// assignment it replaced has finished.
@@ -786,11 +799,6 @@ pub(in crate::runtime) enum RuntimeStateOperationError {
          generation {current} is installed"
     )]
     MaterializedSnapshotBranchGeneration { received: u64, current: u64 },
-    #[error(
-        "refused a materialized relay snapshot sealed under ownership fence {received} while \
-         fence {current} is installed"
-    )]
-    MaterializedSnapshotFence { received: u64, current: u64 },
     #[error("runtime state checkpoint failed: {0}")]
     Checkpoint(String),
     #[error("runtime state replication failed: {0}")]
@@ -877,6 +885,8 @@ pub(crate) enum RuntimePersistenceError {
     },
     #[error("restore storage work was cancelled between bounded units")]
     Cancelled,
+    #[error("the upload of this restored checkpoint is not in progress on this node")]
+    RestoredUploadNotInProgress,
     #[error("failed to read the restore checkpoint stream")]
     RestoreRead,
     #[error("failed to open runtime state keyspace")]
@@ -900,6 +910,8 @@ pub(crate) enum RuntimePersistenceError {
     WindowSnapshot,
     #[error("failed to seal or restore an inferencer snapshot")]
     InferencerSnapshot,
+    #[error("failed to seal or restore a correlator's waiting records")]
+    CorrelatorSnapshot,
     #[error("failed to seal or restore the rows a reorderer holds")]
     ReordererSnapshot,
     #[error("deduplicator snapshot has an invalid format header")]
@@ -993,8 +1005,15 @@ impl StoredStateIssue {
     }
 }
 
+/// The database a state store keeps its state in.
+#[cfg(not(test))]
+type StoreDatabase = Database;
+/// The database a state store keeps its state in, on a disk a test can cut the power of.
+#[cfg(test)]
+type StoreDatabase = power_failure::TestDatabase;
+
 pub(in crate::runtime) struct RuntimeStateStore {
-    db: Database,
+    db: StoreDatabase,
     latest: Keyspace,
     lsm_index: Keyspace,
     restore_staging: Keyspace,
@@ -1004,6 +1023,8 @@ pub(in crate::runtime) struct RuntimeStateStore {
     /// What the unpublished restore namespaces held when they were last measured, kept while that
     /// stays exact. Read and changed only under the installation barrier.
     restore_staging_usage: maintenance::StagedUsageMeasurement,
+    /// The checkpoint each domain's restore uploads into this store now.
+    restored_uploads: restored_uploads::RestoredUploads,
     handoff_preparations: Keyspace,
     handoff_activations: Keyspace,
     forced_recovery_preparations: Keyspace,
@@ -1041,7 +1062,7 @@ pub(in crate::runtime) struct RuntimeStateStore {
     )
 )]
 struct LatestSnapshotWriter {
-    db: Database,
+    db: StoreDatabase,
     latest: Keyspace,
     lsm_index: Keyspace,
     restore_publications: Keyspace,
@@ -1133,22 +1154,6 @@ impl LatestSnapshotWriter {
         .map(|_| ())
     }
 
-    /// Write `entry` as the latest snapshot of `placement` whatever revision the placement held
-    /// before. Only state that moved into a placement holding no live state is written this way:
-    /// a revision the placement kept from an earlier lifetime of its key is not newer than it.
-    fn replace_latest_snapshot(
-        &self,
-        placement: &RuntimeStatePlacement,
-        entry: &PersistedRuntimeStateEntry,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
-        self.with_installation(|| {
-            let namespace = self.active_namespace(&self.db.snapshot(), &placement.domain)?;
-            let placement_key = namespace.key(placement)?;
-            let current = self.selected(&self.db.snapshot(), &placement_key)?;
-            self.select_payload(&placement_key, current, entry.clone())
-        })
-    }
-
     fn write_latest_snapshot_in_line(
         &self,
         placement: &RuntimeStatePlacement,
@@ -1169,6 +1174,37 @@ impl LatestSnapshotWriter {
                 },
             )?;
             Ok(true)
+        })
+    }
+
+    /// Remove the checkpoint `placement` selects, with its revision index entry and its chunk set,
+    /// so the placement holds no state. A placement that holds none is left as it is.
+    fn remove_latest_snapshot(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        self.with_installation(|| {
+            let view = self.db.snapshot();
+            let namespace = self.active_namespace(&view, &placement.domain)?;
+            let placement_key = namespace.key(placement)?;
+            let current = self.selected(&view, &placement_key)?;
+            let Some(revision) = current.revision else {
+                return Ok(());
+            };
+            let mut batch = self.db.batch();
+            batch.remove(&self.latest, placement_key.clone());
+            batch.remove(
+                &self.lsm_index,
+                generation::revision_index_key(&placement_key, revision),
+            );
+            batch
+                .commit()
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
+                .change_context(RuntimePersistenceError::WriteValue)?;
+            if let Some(chunks) = current.chunks {
+                self.release_chunks(&placement_key, &chunks)?;
+            }
+            Ok(())
         })
     }
 
@@ -1532,8 +1568,9 @@ impl RuntimeStatePlacement {
     }
 
     /// This placement in the lifetimes a committed schedule publishes for its node. WASM guest
-    /// state moves to the generation `generations` names for its branch; every other kind of state
-    /// has a single lifetime and keeps its placement.
+    /// state moves to the generation `generations` names for every branch, which a forced recovery
+    /// begins anew for its unit; every other kind of state has a single lifetime and keeps its
+    /// placement.
     pub(in crate::runtime) fn published_in(
         self,
         generations: Option<&WasmStateGenerations>,
@@ -1544,11 +1581,10 @@ impl RuntimeStatePlacement {
         let Some(generations) = generations else {
             return self;
         };
-        let branch = self.branch_key.as_ref().map(BranchKey::fingerprint);
         Self {
             state: RuntimeState::WasmProcessor {
                 schema,
-                generation: generations.of_branch(branch.as_ref()),
+                generation: generations.default_generation(),
             },
             ..self
         }
@@ -1712,6 +1748,8 @@ impl RuntimeStateStore {
                 copy_holds.add(address);
             }
         }
+        #[cfg(test)]
+        let db = StoreDatabase::from(db);
         Ok(Self {
             db,
             latest,
@@ -1721,6 +1759,7 @@ impl RuntimeStateStore {
             checkpoint_chunks,
             restore_staging_max_bytes,
             restore_staging_usage: maintenance::StagedUsageMeasurement::default(),
+            restored_uploads: restored_uploads::RestoredUploads::default(),
             handoff_preparations,
             handoff_activations,
             forced_recovery_preparations,
@@ -2424,6 +2463,17 @@ impl RuntimeStateStore {
             .change_context(RuntimePersistenceError::StorageExecution)?
     }
 
+    /// Remove the guest state a WASM processor branch saved under `placement`, once the branch
+    /// ended and its state with it, and return once the removal is on stable storage.
+    pub(in crate::runtime) fn remove_wasm_guest_state(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let writer = self.latest_snapshot_writer();
+        writer.remove_latest_snapshot(placement)?;
+        writer.persist(PersistMode::Buffer)
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2546,7 +2596,7 @@ impl RuntimeStateStore {
         let placement = placement.clone();
         let reservation = self
             .executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(nervix_execution::DataKind::Quiesce)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         let installed = self
@@ -2794,7 +2844,7 @@ impl RuntimeStateStore {
             let (_, stored) = physical_placement(&key)?;
             let node = NodeUnitRef::new(NodeRef::new(stored.kind, stored.identifier), stored.unit);
             let is_current = match current.get(&node) {
-                Some(identity) => identity.names(stored.state, stored.branch.as_ref()),
+                Some(identity) => identity.names(stored.state),
                 None => false,
             };
             if !is_current {

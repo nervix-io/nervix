@@ -78,6 +78,7 @@ fn a_reingestor_on_another_node_consumes_the_relays_this_node_owns() {
     };
     let reingestor = nervix_models::CreateReingestor {
         labels: Default::default(),
+        memory_request: None,
         name: named("repartition"),
         from: nervix_models::ProcessorInputs::single(named("incoming")),
         output_routes: with_inherit_all(nervix_models::ProcessorOutputs::single(named("outgoing")))
@@ -322,10 +323,7 @@ async fn a_cancelled_remote_delivery_resolves_its_records_and_returns_its_owner(
         AckOutcome::NoAck("remote delivery ended before admission".to_string())
     );
     assert!(!dispatcher.registry.holds_ack(registration.ack_id));
-    assert_eq!(
-        dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-        0
-    );
+    assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
     runtime.shutdown().await;
 }
 
@@ -337,6 +335,7 @@ async fn remote_ack_watcher_memory_is_released_when_the_registrar_run_differs() 
     let timing = nervix_models::RemoteAckTiming::default();
     runtime.spawn_remote_ack_watchers(
         named::<DomainName>("watcher"),
+        None,
         dispatcher.clone(),
         vec![RemoteAckWatch::new(completion, registration, timing)],
         runtime.charged_ack_watches(NonZeroUsize::MIN),
@@ -349,10 +348,7 @@ async fn remote_ack_watcher_memory_is_released_when_the_registrar_run_differs() 
     })
     .await
     .assured("the published registrar incarnation ends the stale watcher");
-    assert_eq!(
-        dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-        0
-    );
+    assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
     acks.ack_success();
     runtime.shutdown().await;
 }
@@ -378,24 +374,19 @@ async fn wide_remote_ack_batch_owns_one_charged_task_and_releases_it_on_shutdown
     let executor = dispatcher.executor.clone();
     let expected_bytes =
         u64::try_from(count * 1024 + 4096).assured("the fixture's watcher allocation fits in u64");
-    assert_eq!(
-        executor.snapshot().relay_memory.reserved_bytes,
-        expected_bytes
-    );
+    assert_eq!(executor.snapshot().data.total_bytes, expected_bytes);
     runtime.spawn_remote_ack_watchers(
         named::<DomainName>("watcher"),
+        None,
         dispatcher,
         watches,
         charge,
         nervix_models::RemoteAckTiming::default(),
     );
     assert_eq!(runtime.inner.remote_ack_watcher_tasks.len(), 2);
-    assert_eq!(
-        executor.snapshot().relay_memory.reserved_bytes,
-        expected_bytes,
-    );
+    assert_eq!(executor.snapshot().data.total_bytes, expected_bytes,);
     runtime.shutdown().await;
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0,);
+    assert_eq!(executor.snapshot().data.total_bytes, 0,);
     drop(roots);
 }
 
@@ -429,7 +420,8 @@ async fn an_outcome_reached_while_the_live_view_misses_the_registrar_is_returned
         nervix_models::RemoteAckTiming::default(),
     );
     let start = Instant::now();
-    let RemoteAckWatchReport::Send(first) = watch.next_report(None, Some(run), true, start) else {
+    let RemoteAckWatchReport::Send(first) = watch.next_report(None, Some(run), true, false, start)
+    else {
         panic!("a watch reports to a registrar its live view shows");
     };
     assert!(first.is_progress());
@@ -439,7 +431,7 @@ async fn an_outcome_reached_while_the_live_view_misses_the_registrar_is_returned
     assert_eq!(progress, AckProgress::Complete(AckOutcome::Ack));
     let missing = after(start, Duration::from_secs(20));
     assert!(matches!(
-        watch.next_report(Some(progress), None, true, missing),
+        watch.next_report(Some(progress), None, true, false, missing),
         RemoteAckWatchReport::Send(RemoteAckOutcome::Ack)
     ));
 }
@@ -457,7 +449,7 @@ async fn a_negative_outcome_is_returned_as_the_root_decided_it() {
     acks.no_ack("the attached emitter refused the record");
     let progress = watch.completion.wait_for_progress().await;
     let RemoteAckWatchReport::Send(outcome) =
-        watch.next_report(Some(progress), Some(run), true, Instant::now())
+        watch.next_report(Some(progress), Some(run), true, false, Instant::now())
     else {
         panic!("a watch reports to a registrar its live view shows");
     };
@@ -465,6 +457,60 @@ async fn a_negative_outcome_is_returned_as_the_root_decided_it() {
         outcome,
         RemoteAckOutcome::NoAck("the attached emitter refused the record".to_string())
     );
+}
+
+/// A negative outcome while the domain generation has stopped becomes `RemoteAckOutcome::Stopped`,
+/// a multi-hop `AckOutcome::Stopped` stays `RemoteAckOutcome::Stopped` even before the
+/// intermediate node stops, and an `Ack` stays `Ack` even after the domain stopped.
+#[nervix_primitives::test]
+async fn next_report_maps_stopped_domain_teardown_and_propagates_multi_hop_stopped() {
+    let run = ClusterNodeIncarnation::new(7);
+    let now = Instant::now();
+
+    let (acks, completion) = AckSet::root();
+    let mut watch = RemoteAckWatch::new(
+        completion,
+        registered_by(run),
+        nervix_models::RemoteAckTiming::default(),
+    );
+    acks.no_ack("emitter dropped buffered batch");
+    let progress = watch.completion.wait_for_progress().await;
+    let RemoteAckWatchReport::Send(outcome) =
+        watch.next_report(Some(progress), Some(run), true, true, now)
+    else {
+        panic!("a watch reports to a registrar its live view shows");
+    };
+    assert_eq!(outcome, RemoteAckOutcome::Stopped);
+
+    let (acks, completion) = AckSet::root();
+    let mut watch = RemoteAckWatch::new(
+        completion,
+        registered_by(run),
+        nervix_models::RemoteAckTiming::default(),
+    );
+    acks.stopped();
+    let progress = watch.completion.wait_for_progress().await;
+    let RemoteAckWatchReport::Send(outcome) =
+        watch.next_report(Some(progress), Some(run), true, false, now)
+    else {
+        panic!("a watch propagates Stopped from a downstream node");
+    };
+    assert_eq!(outcome, RemoteAckOutcome::Stopped);
+
+    let (acks, completion) = AckSet::root();
+    let mut watch = RemoteAckWatch::new(
+        completion,
+        registered_by(run),
+        nervix_models::RemoteAckTiming::default(),
+    );
+    acks.ack_success();
+    let progress = watch.completion.wait_for_progress().await;
+    let RemoteAckWatchReport::Send(outcome) =
+        watch.next_report(Some(progress), Some(run), true, true, now)
+    else {
+        panic!("an already-acknowledged record stays Ack even when the domain stopped");
+    };
+    assert_eq!(outcome, RemoteAckOutcome::Ack);
 }
 
 /// Once membership removes the registrar's node, nothing the watch could still send reaches a
@@ -480,13 +526,13 @@ async fn an_outcome_whose_registrar_left_the_cluster_is_given_up() {
     );
     let start = Instant::now();
     assert!(matches!(
-        watch.next_report(None, Some(run), true, start),
+        watch.next_report(None, Some(run), true, false, start),
         RemoteAckWatchReport::Send(_)
     ));
     acks.ack_success();
     let progress = watch.completion.wait_for_progress().await;
     assert!(matches!(
-        watch.next_report(Some(progress), None, false, start),
+        watch.next_report(Some(progress), None, false, false, start),
         RemoteAckWatchReport::Release
     ));
 }
@@ -947,6 +993,7 @@ async fn relay_gate_holds_nonowner_dispatch_before_the_remote_slot() {
                 &named("orders"),
                 &quiesce_test_batch(),
                 Unit::SINGLE,
+                &nervix_execution::Executor::default(),
             )
             .await
     });
@@ -991,7 +1038,7 @@ async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed()
     let previous = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let gate = services.fanout.dispatch_gate();
     let mut lease = RelayDispatchGateLease::engage(
         gate,
@@ -1049,7 +1096,7 @@ async fn a_producers_hold_lets_an_owner_batch_reach_its_consumer() {
     let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let mut lease = RelayDispatchGateLease::engage_producers(
         services.fanout.dispatch_gate(),
         Instant::now() + Duration::from_secs(1),
@@ -1088,7 +1135,7 @@ async fn a_stopping_owner_hands_on_a_batch_a_swap_holds_back() {
     let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let mut lease = RelayDispatchGateLease::engage(
         services.fanout.dispatch_gate(),
         Instant::now() + Duration::from_secs(1),
@@ -1148,7 +1195,7 @@ async fn an_owner_batch_pauses_while_a_consumer_is_unplaced_and_delivers_once_pl
 
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
     let owner_services = services.clone();
     let owner = nervix_primitives::task::spawn(async move {
@@ -1223,7 +1270,7 @@ async fn a_stopping_owner_refuses_a_batch_paused_for_an_unplaced_consumer() {
 
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let (stop, orders) = watch::channel(RelayOwnerOrder::Serve);
     let owner_services = services.clone();
     let owner = nervix_primitives::task::spawn(async move {
@@ -1266,7 +1313,7 @@ async fn a_domain_stop_yields_a_paused_unplaced_batch_to_hold_without_acking() {
 
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
     let (domain_stop_tx, mut domain_stop_rx) =
         watch::channel(crate::runtime::domain_clock::DomainStopping::Nowhere);
@@ -1322,7 +1369,7 @@ async fn dropping_an_unplaced_consumer_or_relay_releases_the_paused_batch() {
 
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
     let owner_services = services.clone();
     let orders_first = orders.clone();
@@ -1355,7 +1402,7 @@ async fn dropping_an_unplaced_consumer_or_relay_releases_the_paused_batch() {
     services.replace_unplaced_runtime_consumers(unplaced);
     let (acks2, completion2) = AckSet::root();
     let mut batch2 = quiesce_test_batch();
-    batch2.acks = vec![acks2];
+    batch2.acks = vec![acks2].into();
     let owner_services2 = services.clone();
     let owner2 = nervix_primitives::task::spawn(async move {
         owner_services2
@@ -1410,7 +1457,7 @@ async fn an_unplaced_partition_pauses_only_its_unit_and_counts_as_held_for_stop(
     // Partition 0 delivers immediately even while partition 1 is unplaced.
     let (ack0, completion0) = AckSet::root();
     let mut batch0 = quiesce_test_batch();
-    batch0.acks = vec![ack0];
+    batch0.acks = vec![ack0].into();
     let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
     timeout(
         Duration::from_secs(1),
@@ -1438,7 +1485,7 @@ async fn an_unplaced_partition_pauses_only_its_unit_and_counts_as_held_for_stop(
     services.begin_owner_admission(p1).accept();
     let (ack1, completion1) = AckSet::root();
     let mut batch1 = quiesce_test_batch();
-    batch1.acks = vec![ack1];
+    batch1.acks = vec![ack1].into();
     let owner_services = services.clone();
     let owner1 = nervix_primitives::task::spawn(async move {
         let _completion = owner_services.begin_owner_batch_completion(p1);
@@ -1484,6 +1531,7 @@ fn unplaced_runtime_consumers_leaving_out_records_unplaced_and_skips_dropped() {
     };
     let reingestor = nervix_models::CreateReingestor {
         labels: Default::default(),
+        memory_request: None,
         name: named("repartition"),
         from: nervix_models::ProcessorInputs::single(named("incoming")),
         output_routes: with_inherit_all(nervix_models::ProcessorOutputs::single(named("outgoing")))

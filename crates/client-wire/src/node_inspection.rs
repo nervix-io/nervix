@@ -10,22 +10,25 @@
     nervix::layer(engine, reason = "owns node inspection wire encoding")
 )]
 
-use std::{collections::BTreeMap, num::NonZeroU64};
+use std::{collections::BTreeMap, fmt, num::NonZeroU64};
 
 use error_stack::{Report, ResultExt as _};
 use flatbuffers::WIPOffset;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClusterNodeIncarnation, CudaProviderRegistration, Detected, ExecutionProviders, GpuDevice,
-    GpuDevices, GpuInventory, HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory,
-    NodeInspection, NodeInspectionRecord, NodeInspectionRow, NodeLoss, NodeProperties, NodeTags,
-    OnnxRuntime, PropertyText, TagKey, TagValue, Timestamp, UndetectedReason,
+    GpuDevices, GpuIdentifierError, GpuInventory, GpuMemory, GpuPartition, GpuPartitionUuid,
+    GpuPartitions, GpuUuid, NodeInspection, NodeInspectionRecord, NodeInspectionRow, NodeLoss,
+    NodeProperties, NodeTags, OnnxRuntime, PropertyText, TagKey, TagValue, Timestamp,
+    UndetectedReason,
 };
 
 use crate::{
     codec::{Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError, wire_enum},
     wire,
 };
+
+pub(crate) mod memory;
 
 wire_enum!(NODE_UNDETECTED_REASONS: UndetectedReason => wire::NodeUndetectedReason {
     NotReported,
@@ -40,20 +43,6 @@ wire_enum!(NODE_CUDA_REGISTRATIONS: CudaProviderRegistration => wire::NodeCudaRe
     Registered,
     NotInLibrary,
     RegistrationFailed,
-});
-
-wire_enum!(NODE_HELD_MEMORY_HOLDERS: HeldMemoryHolder => wire::NodeHeldMemoryHolder {
-    Ingest,
-    Buffers,
-    Relays,
-    WaitingForRoom,
-    Deliveries,
-    Emitters,
-    Generators,
-    State,
-    Sessions,
-    Runs,
-    Guests,
 });
 
 /// The lossless JSON projection shared by the server and native bindings.
@@ -93,14 +82,14 @@ fn encode_row<'fbb>(
         .as_ref()
         .map(|record| encode_record(record, encoder))
         .transpose()?;
-    let held_memory = row
-        .held_memory
+    let memory = row
+        .memory
         .as_ref()
-        .map(|held| encode_held_memory(held, encoder))
+        .map(|memory| memory::encode(memory, encoder))
         .transpose()?;
-    let (held_memory_type, held_memory) = match held_memory {
-        Some(held) => (held.discriminant, Some(held.value)),
-        None => (wire::NodeHeldMemory::NONE, None),
+    let (memory_type, memory) = match memory {
+        Some(memory) => (memory.discriminant, Some(memory.value)),
+        None => (wire::NodeMemory::NONE, None),
     };
     Ok(wire::NodeInspectionRow::create(
         encoder.fbb(),
@@ -112,55 +101,10 @@ fn encode_row<'fbb>(
             terminating: Some(row.terminating),
             lost,
             record,
-            held_memory_type,
-            held_memory,
+            memory_type,
+            memory,
         },
     ))
-}
-
-fn encode_held_memory(
-    held: &NodeHeldMemory,
-    encoder: &mut Encoder<'_>,
-) -> Result<EncodedUnion<wire::NodeHeldMemory>, Report<WireEncodeError>> {
-    Ok(match held {
-        NodeHeldMemory::Reported(report) => {
-            encoder.entries("NodeHeldMemoryReport.lines", report.lines.len())?;
-            let mut lines = Vec::with_capacity(report.lines.len());
-            for line in &report.lines {
-                lines.push(wire::NodeHeldMemoryLine::create(
-                    encoder.fbb(),
-                    &wire::NodeHeldMemoryLineArgs {
-                        holder: Some(line.holder.into()),
-                        bytes: Some(line.bytes),
-                    },
-                ));
-                encoder.within_limit("NodeHeldMemoryReport.lines")?;
-            }
-            let lines = encoder.tables("NodeHeldMemoryReport.lines", &lines)?;
-            EncodedUnion::new(
-                wire::NodeHeldMemory::NodeHeldMemoryReport,
-                wire::NodeHeldMemoryReport::create(
-                    encoder.fbb(),
-                    &wire::NodeHeldMemoryReportArgs {
-                        total: Some(report.total_bytes),
-                        lines: Some(lines),
-                    },
-                ),
-            )
-        }
-        NodeHeldMemory::Unavailable { reason } => {
-            let reason = encoder.text("NodeHeldMemoryUnavailable.reason", reason)?;
-            EncodedUnion::new(
-                wire::NodeHeldMemory::NodeHeldMemoryUnavailable,
-                wire::NodeHeldMemoryUnavailable::create(
-                    encoder.fbb(),
-                    &wire::NodeHeldMemoryUnavailableArgs {
-                        reason: Some(reason),
-                    },
-                ),
-            )
-        }
-    })
 }
 
 fn encode_loss<'fbb>(
@@ -201,8 +145,10 @@ fn encode_record<'fbb>(
         encoder.fbb(),
         &wire::NodeInspectionRecordArgs {
             revision: Some(record.revision),
+            incarnation: Some(record.incarnation.get()),
             cpu_count: record.cpu_count.map(NonZeroU64::get),
             memory_limit: record.memory_limit.map(NonZeroU64::get),
+            host_memory: record.host_memory.map(NonZeroU64::get),
             properties: Some(properties),
             tags: Some(tags),
         },
@@ -250,29 +196,51 @@ fn encode_text_detection<'fbb>(
     encoder: &mut Encoder<'fbb>,
 ) -> Result<EncodedUnion<wire::NodeTextDetection>, Report<WireEncodeError>> {
     Ok(match text {
-        Detected::Value(text) => {
-            let value = encoder.text("NodeDetectedText.value", text.as_str())?;
-            EncodedUnion::new(
-                wire::NodeTextDetection::NodeDetectedText,
-                wire::NodeDetectedText::create(
-                    encoder.fbb(),
-                    &wire::NodeDetectedTextArgs { value: Some(value) },
-                ),
-            )
-        }
-        Detected::Undetected(reason) => EncodedUnion::new(
-            wire::NodeTextDetection::NodeUndetected,
-            undetected(*reason, encoder),
-        ),
+        Detected::Value(text) => detected_text(text.as_str(), encoder)?,
+        Detected::Undetected(reason) => undetected_text(*reason, encoder),
     })
 }
 
-fn encode_gpu<'fbb>(
-    device: &GpuDevice,
-    encoder: &mut Encoder<'fbb>,
-) -> Result<WIPOffset<wire::NodeGpuDevice<'fbb>>, Report<WireEncodeError>> {
-    let model = encode_text_detection(&device.model, encoder)?;
-    let memory = match device.memory_bytes {
+/// The permanent identifier of a GPU or of a partition, as the driver spells it.
+fn encode_identifier<T: fmt::Display>(
+    identifier: &Detected<T>,
+    encoder: &mut Encoder<'_>,
+) -> Result<EncodedUnion<wire::NodeTextDetection>, Report<WireEncodeError>> {
+    Ok(match identifier {
+        Detected::Value(identifier) => detected_text(&identifier.to_string(), encoder)?,
+        Detected::Undetected(reason) => undetected_text(*reason, encoder),
+    })
+}
+
+fn detected_text(
+    text: &str,
+    encoder: &mut Encoder<'_>,
+) -> Result<EncodedUnion<wire::NodeTextDetection>, Report<WireEncodeError>> {
+    let value = encoder.text("NodeDetectedText.value", text)?;
+    Ok(EncodedUnion::new(
+        wire::NodeTextDetection::NodeDetectedText,
+        wire::NodeDetectedText::create(
+            encoder.fbb(),
+            &wire::NodeDetectedTextArgs { value: Some(value) },
+        ),
+    ))
+}
+
+fn undetected_text(
+    reason: UndetectedReason,
+    encoder: &mut Encoder<'_>,
+) -> EncodedUnion<wire::NodeTextDetection> {
+    EncodedUnion::new(
+        wire::NodeTextDetection::NodeUndetected,
+        undetected(reason, encoder),
+    )
+}
+
+fn encode_detected_bytes(
+    bytes: &Detected<NonZeroU64>,
+    encoder: &mut Encoder<'_>,
+) -> EncodedUnion<wire::NodeBytesDetection> {
+    match bytes {
         Detected::Value(bytes) => EncodedUnion::new(
             wire::NodeBytesDetection::NodeDetectedBytes,
             wire::NodeDetectedBytes::create(
@@ -284,14 +252,128 @@ fn encode_gpu<'fbb>(
         ),
         Detected::Undetected(reason) => EncodedUnion::new(
             wire::NodeBytesDetection::NodeUndetected,
-            undetected(reason, encoder),
+            undetected(*reason, encoder),
+        ),
+    }
+}
+
+fn encode_partition<'fbb>(
+    partition: &GpuPartition,
+    encoder: &mut Encoder<'fbb>,
+) -> Result<WIPOffset<wire::NodeGpuPartition<'fbb>>, Report<WireEncodeError>> {
+    let uuid = encode_identifier(&partition.uuid, encoder)?;
+    let instance = match &partition.instance {
+        Detected::Value(number) => EncodedUnion::new(
+            wire::NodeGpuInstanceDetection::NodeDetectedGpuInstance,
+            wire::NodeDetectedGpuInstance::create(
+                encoder.fbb(),
+                &wire::NodeDetectedGpuInstanceArgs {
+                    number: Some(*number),
+                },
+            ),
+        ),
+        Detected::Undetected(reason) => EncodedUnion::new(
+            wire::NodeGpuInstanceDetection::NodeUndetected,
+            undetected(*reason, encoder),
         ),
     };
+    let memory = encode_detected_bytes(&partition.memory_bytes, encoder);
+    Ok(wire::NodeGpuPartition::create(
+        encoder.fbb(),
+        &wire::NodeGpuPartitionArgs {
+            uuid_type: uuid.discriminant,
+            uuid: Some(uuid.value),
+            instance_type: instance.discriminant,
+            instance: Some(instance.value),
+            memory_type: memory.discriminant,
+            memory: Some(memory.value),
+        },
+    ))
+}
+
+fn encode_partitions(
+    partitions: &Detected<GpuPartitions>,
+    encoder: &mut Encoder<'_>,
+) -> Result<EncodedUnion<wire::NodeGpuPartitionsDetection>, Report<WireEncodeError>> {
+    Ok(match partitions {
+        Detected::Value(partitions) => {
+            let partitions = encoder.table_vector(
+                "NodeGpuPartitions.partitions",
+                partitions.as_slice(),
+                encode_partition,
+            )?;
+            EncodedUnion::new(
+                wire::NodeGpuPartitionsDetection::NodeGpuPartitions,
+                wire::NodeGpuPartitions::create(
+                    encoder.fbb(),
+                    &wire::NodeGpuPartitionsArgs {
+                        partitions: Some(partitions),
+                    },
+                ),
+            )
+        }
+        Detected::Undetected(reason) => EncodedUnion::new(
+            wire::NodeGpuPartitionsDetection::NodeUndetected,
+            undetected(*reason, encoder),
+        ),
+    })
+}
+
+fn encode_gpu_memory(
+    memory: &GpuMemory,
+    encoder: &mut Encoder<'_>,
+) -> Result<EncodedUnion<wire::NodeGpuMemory>, Report<WireEncodeError>> {
+    Ok(match memory {
+        GpuMemory::Dedicated { bytes } => {
+            let bytes = encode_detected_bytes(bytes, encoder);
+            EncodedUnion::new(
+                wire::NodeGpuMemory::NodeDedicatedGpuMemory,
+                wire::NodeDedicatedGpuMemory::create(
+                    encoder.fbb(),
+                    &wire::NodeDedicatedGpuMemoryArgs {
+                        bytes_type: bytes.discriminant,
+                        bytes: Some(bytes.value),
+                    },
+                ),
+            )
+        }
+        GpuMemory::Partitioned { bytes, partitions } => {
+            let bytes = encode_detected_bytes(bytes, encoder);
+            let partitions = encode_partitions(partitions, encoder)?;
+            EncodedUnion::new(
+                wire::NodeGpuMemory::NodePartitionedGpuMemory,
+                wire::NodePartitionedGpuMemory::create(
+                    encoder.fbb(),
+                    &wire::NodePartitionedGpuMemoryArgs {
+                        bytes_type: bytes.discriminant,
+                        bytes: Some(bytes.value),
+                        partitions_type: partitions.discriminant,
+                        partitions: Some(partitions.value),
+                    },
+                ),
+            )
+        }
+        GpuMemory::HostRam => EncodedUnion::new(
+            wire::NodeGpuMemory::NodeHostRamGpuMemory,
+            wire::NodeHostRamGpuMemory::create(encoder.fbb(), &wire::NodeHostRamGpuMemoryArgs {}),
+        ),
+    })
+}
+
+fn encode_gpu<'fbb>(
+    device: &GpuDevice,
+    encoder: &mut Encoder<'fbb>,
+) -> Result<WIPOffset<wire::NodeGpuDevice<'fbb>>, Report<WireEncodeError>> {
+    let model = encode_text_detection(&device.model, encoder)?;
+    let uuid = encode_identifier(&device.uuid, encoder)?;
+    let memory = encode_gpu_memory(&device.memory, encoder)?;
     Ok(wire::NodeGpuDevice::create(
         encoder.fbb(),
         &wire::NodeGpuDeviceArgs {
             model_type: model.discriminant,
             model: Some(model.value),
+            uuid_type: uuid.discriminant,
+            uuid: Some(uuid.value),
             memory_type: memory.discriminant,
             memory: Some(memory.value),
         },
@@ -404,7 +486,7 @@ fn decode_row(
         .record()
         .map(|record| decode_record(decoder, record))
         .transpose()?;
-    let held_memory = decode_held_memory(decoder, row)?;
+    let memory = memory::decode(decoder, row)?;
     Ok(NodeInspectionRow {
         name: decoder.name("NodeInspectionRow.name", row.name())?,
         live: decoder.required("NodeInspectionRow.live", row.live())?,
@@ -413,41 +495,8 @@ fn decode_row(
         terminating: decoder.required("NodeInspectionRow.terminating", row.terminating())?,
         lost,
         record,
-        held_memory,
+        memory,
     })
-}
-
-fn decode_held_memory(
-    decoder: Decoder<'_>,
-    row: wire::NodeInspectionRow<'_>,
-) -> Result<Option<NodeHeldMemory>, Report<WireDecodeError>> {
-    let kind = row.held_memory_type();
-    if kind == wire::NodeHeldMemory::NONE {
-        return Ok(None);
-    }
-    if let Some(report) = row.held_memory_as_node_held_memory_report() {
-        let entries = report.lines();
-        decoder.entries("NodeHeldMemoryReport.lines", entries.len())?;
-        let mut lines = Vec::with_capacity(entries.len());
-        for line in entries {
-            lines.push(HeldMemoryLine {
-                holder: decoder.required_enumeration("NodeHeldMemoryLine.holder", line.holder())?,
-                bytes: decoder.required("NodeHeldMemoryLine.bytes", line.bytes())?,
-            });
-        }
-        return Ok(Some(NodeHeldMemory::Reported(HeldMemoryReport {
-            total_bytes: decoder.required("NodeHeldMemoryReport.total", report.total())?,
-            lines,
-        })));
-    }
-    if let Some(unavailable) = row.held_memory_as_node_held_memory_unavailable() {
-        let reason =
-            decoder.check_text("NodeHeldMemoryUnavailable.reason", unavailable.reason())?;
-        return Ok(Some(NodeHeldMemory::Unavailable {
-            reason: reason.to_string(),
-        }));
-    }
-    Err(decoder.unknown_union("NodeHeldMemory", kind.0))
 }
 
 fn decode_loss(
@@ -503,10 +552,17 @@ fn decode_record(
         .memory_limit()
         .map(|value| decoder.non_zero("NodeInspectionRecord.memory_limit", value))
         .transpose()?;
+    let host_memory = record
+        .host_memory()
+        .map(|value| decoder.non_zero("NodeInspectionRecord.host_memory", value))
+        .transpose()?;
+    let incarnation = decoder.required("NodeInspectionRecord.incarnation", record.incarnation())?;
     Ok(NodeInspectionRecord {
         revision: decoder.required("NodeInspectionRecord.revision", record.revision())?,
+        incarnation: ClusterNodeIncarnation::new(incarnation),
         cpu_count,
         memory_limit,
+        host_memory,
         properties: decode_properties(decoder, record.properties())?,
         tags,
     })
@@ -550,6 +606,150 @@ fn decode_text_detection(
     Err(decoder.unknown_union("NodeTextDetection", kind.0))
 }
 
+/// Reads the permanent identifier of a GPU or of a partition with the parser of its own type.
+fn decode_identifier<T>(
+    decoder: Decoder<'_>,
+    value: Option<wire::NodeDetectedText<'_>>,
+    undetected: Option<wire::NodeUndetected<'_>>,
+    kind: wire::NodeTextDetection,
+    parse: impl FnOnce(&str) -> Result<T, GpuIdentifierError>,
+) -> Result<Detected<T>, Report<WireDecodeError>> {
+    let text = match decode_text_detection(decoder, value, undetected, kind)? {
+        Detected::Value(text) => text,
+        Detected::Undetected(reason) => return Ok(Detected::Undetected(reason)),
+    };
+    let identifier = parse(text.as_str()).change_context(WireDecodeError::InvalidValue {
+        field: "NodeDetectedText.value",
+        kind: "GPU or GPU partition identifier",
+    })?;
+    Ok(Detected::Value(identifier))
+}
+
+fn decode_detected_bytes(
+    decoder: Decoder<'_>,
+    value: Option<wire::NodeDetectedBytes<'_>>,
+    undetected: Option<wire::NodeUndetected<'_>>,
+    kind: wire::NodeBytesDetection,
+) -> Result<Detected<NonZeroU64>, Report<WireDecodeError>> {
+    if let Some(value) = value {
+        let bytes = decoder.required("NodeDetectedBytes.bytes", value.bytes())?;
+        let bytes = decoder.non_zero("NodeDetectedBytes.bytes", bytes)?;
+        return Ok(Detected::Value(bytes));
+    }
+    if let Some(undetected) = undetected {
+        return Ok(Detected::Undetected(decode_reason(decoder, undetected)?));
+    }
+    Err(decoder.unknown_union("NodeBytesDetection", kind.0))
+}
+
+fn decode_partition(
+    decoder: Decoder<'_>,
+    partition: wire::NodeGpuPartition<'_>,
+) -> Result<GpuPartition, Report<WireDecodeError>> {
+    let uuid = decode_identifier(
+        decoder,
+        partition.uuid_as_node_detected_text(),
+        partition.uuid_as_node_undetected(),
+        partition.uuid_type(),
+        GpuPartitionUuid::parse,
+    )?;
+    let instance = match partition.instance_type() {
+        wire::NodeGpuInstanceDetection::NodeDetectedGpuInstance => {
+            let instance = partition
+                .instance_as_node_detected_gpu_instance()
+                .assured("the verified GPU instance union carries its number");
+            Detected::Value(decoder.required("NodeDetectedGpuInstance.number", instance.number())?)
+        }
+        wire::NodeGpuInstanceDetection::NodeUndetected => {
+            let undetected = partition
+                .instance_as_node_undetected()
+                .assured("the verified GPU instance union carries a reason");
+            Detected::Undetected(decode_reason(decoder, undetected)?)
+        }
+        unknown => return Err(decoder.unknown_union("NodeGpuPartition.instance", unknown.0)),
+    };
+    let memory_bytes = decode_detected_bytes(
+        decoder,
+        partition.memory_as_node_detected_bytes(),
+        partition.memory_as_node_undetected(),
+        partition.memory_type(),
+    )?;
+    Ok(GpuPartition {
+        uuid,
+        instance,
+        memory_bytes,
+    })
+}
+
+fn decode_partitions(
+    decoder: Decoder<'_>,
+    memory: wire::NodePartitionedGpuMemory<'_>,
+) -> Result<Detected<GpuPartitions>, Report<WireDecodeError>> {
+    match memory.partitions_type() {
+        wire::NodeGpuPartitionsDetection::NodeGpuPartitions => {
+            let partitions = memory
+                .partitions_as_node_gpu_partitions()
+                .assured("the verified partitions union carries partitions");
+            let partitions = decoder.table_vector(
+                "NodeGpuPartitions.partitions",
+                partitions.partitions(),
+                |partition| decode_partition(decoder, partition),
+            )?;
+            let partitions = GpuPartitions::try_from(partitions).change_context(
+                WireDecodeError::InvalidValue {
+                    field: "NodeGpuPartitions.partitions",
+                    kind: "bounded GPU partition list",
+                },
+            )?;
+            Ok(Detected::Value(partitions))
+        }
+        wire::NodeGpuPartitionsDetection::NodeUndetected => {
+            let undetected = memory
+                .partitions_as_node_undetected()
+                .assured("the verified partitions union carries a reason");
+            Ok(Detected::Undetected(decode_reason(decoder, undetected)?))
+        }
+        unknown => Err(decoder.unknown_union("NodePartitionedGpuMemory.partitions", unknown.0)),
+    }
+}
+
+fn decode_gpu_memory(
+    decoder: Decoder<'_>,
+    device: wire::NodeGpuDevice<'_>,
+) -> Result<GpuMemory, Report<WireDecodeError>> {
+    match device.memory_type() {
+        wire::NodeGpuMemory::NodeDedicatedGpuMemory => {
+            let memory = device
+                .memory_as_node_dedicated_gpu_memory()
+                .assured("the verified GPU memory union carries dedicated memory");
+            Ok(GpuMemory::Dedicated {
+                bytes: decode_detected_bytes(
+                    decoder,
+                    memory.bytes_as_node_detected_bytes(),
+                    memory.bytes_as_node_undetected(),
+                    memory.bytes_type(),
+                )?,
+            })
+        }
+        wire::NodeGpuMemory::NodePartitionedGpuMemory => {
+            let memory = device
+                .memory_as_node_partitioned_gpu_memory()
+                .assured("the verified GPU memory union carries divided memory");
+            Ok(GpuMemory::Partitioned {
+                bytes: decode_detected_bytes(
+                    decoder,
+                    memory.bytes_as_node_detected_bytes(),
+                    memory.bytes_as_node_undetected(),
+                    memory.bytes_type(),
+                )?,
+                partitions: decode_partitions(decoder, memory)?,
+            })
+        }
+        wire::NodeGpuMemory::NodeHostRamGpuMemory => Ok(GpuMemory::HostRam),
+        unknown => Err(decoder.unknown_union("NodeGpuDevice.memory", unknown.0)),
+    }
+}
+
 fn decode_gpu(
     decoder: Decoder<'_>,
     device: wire::NodeGpuDevice<'_>,
@@ -560,25 +760,17 @@ fn decode_gpu(
         device.model_as_node_undetected(),
         device.model_type(),
     )?;
-    let memory_bytes = match device.memory_type() {
-        wire::NodeBytesDetection::NodeDetectedBytes => {
-            let value = device
-                .memory_as_node_detected_bytes()
-                .assured("the verified GPU memory union carries bytes");
-            let bytes = decoder.required("NodeDetectedBytes.bytes", value.bytes())?;
-            Detected::Value(decoder.non_zero("NodeDetectedBytes.bytes", bytes)?)
-        }
-        wire::NodeBytesDetection::NodeUndetected => {
-            let value = device
-                .memory_as_node_undetected()
-                .assured("the verified GPU memory union carries a reason");
-            Detected::Undetected(decode_reason(decoder, value)?)
-        }
-        unknown => return Err(decoder.unknown_union("NodeGpuDevice.memory", unknown.0)),
-    };
+    let uuid = decode_identifier(
+        decoder,
+        device.uuid_as_node_detected_text(),
+        device.uuid_as_node_undetected(),
+        device.uuid_type(),
+        GpuUuid::parse,
+    )?;
     Ok(GpuDevice {
         model,
-        memory_bytes,
+        uuid,
+        memory: decode_gpu_memory(decoder, device)?,
     })
 }
 

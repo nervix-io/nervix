@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 
 use error_stack::{Report, ResultExt as _};
-use nervix_models::{CheckpointLineage, CheckpointRevision, DomainNodeUnitRef};
+use nervix_models::{CheckpointLineage, CheckpointRevision, DomainNodeUnitRef, ModelKind};
 use nervix_primitives::sync::{Arc, StdArc};
 
 use super::{
@@ -121,7 +121,14 @@ impl Runtime {
              replicas",
             self.replicated_branch_lifecycle(&placement),
         );
-        if !lifecycle.publish_own(&checkpoint, &placement.checkpoint_lineage) {
+        let lineage = &placement.checkpoint_lineage;
+        let held = match placement.kind {
+            ModelKind::Ingestor | ModelKind::Reingestor => {
+                lifecycle.publish_newest_own(&checkpoint, lineage)
+            }
+            _ => lifecycle.publish_own(&checkpoint, lineage),
+        };
+        if !held {
             return Err(Report::new(BranchLruSnapshotError::Superseded { lsm }));
         }
         if let Some(store) = store {
@@ -162,7 +169,7 @@ impl Runtime {
     /// that was just starting ended with the earlier one, so each held lifecycle is offered again.
     pub(super) fn continue_held_lifecycles(
         &self,
-        lineages: &BTreeMap<DomainNodeUnitRef, CheckpointLineage>,
+        units: &BTreeMap<DomainNodeUnitRef, super::routing::ContinuingUnitHistory>,
     ) {
         struct ContinuingLifecycle {
             placement: RuntimeStatePlacement,
@@ -175,11 +182,14 @@ impl Runtime {
             .replicated_branch_lifecycles
             .iter()
             .filter_map(|entry| {
-                let history = lineages.get(&entry.key().unit_ref())?;
+                let continuing = units.get(&entry.key().unit_ref())?;
+                if !continuing.keeps_placement(entry.key()) {
+                    return None;
+                }
                 Some(ContinuingLifecycle {
                     placement: entry.key().clone(),
                     lifecycle: entry.value().clone(),
-                    history: *history,
+                    history: continuing.lineage,
                 })
             })
             .collect::<Vec<_>>();

@@ -254,19 +254,30 @@ inspection and revert, and views retained after their outcome is released.
 
 `Outcome::node_inspection()` supplies an independently retained `NodeInspection` for `SHOW NODES`:
 the node names in order and the lossless JSON of the verified envelope, the one projection of a
-node's held memory. Each held-memory line names its holder there by its schema name, such as
-`"State"`. No binding derives a figure from the display message. The registered host suites hold every
-node's `State` line to the figure the text of the same reply shows, after a materialized relay keeps
-a row.
+node's memory reading and of its server's memories. Each held-memory line names its holder there by
+its schema name, such as `"State"`. A figure that could not be read keeps its reason there, and the
+room beside the figures names the bound that leaves the least. No binding derives a figure from the
+display message. The registered host suites hold every node's `State` line to the figure the text of
+the same reply shows, after a materialized relay keeps a row, and find a node's reading with its run
+and room beside the memories of its server. The Python and Ruby suites also hold that run to the
+one of the node's record and the room to what Data leaves.
+
+`Outcome::user_inspection()` supplies an independently retained `UserInspection` for `SHOW USERS`,
+`SHOW CURRENT USER`, `DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals (`InvalidLimit`,
+`UserNotFound`, `ReplyTooLarge`). Every native binding exposes `kind`, lossless `json`, directory
+`users` and `next_after`, distinct `current_user` versus inspected `name`, `status`, exact `labels`
+and captured policy, redacted `declaration`, and refusal accessors without parsing display text.
 
 `Outcome::cluster_status()` supplies an independently retained `ClusterStatus` for
 `SHOW CLUSTER STATUS`: the node that answered, the revision whose graphs it loaded, the refused
-revision with its domain and reason, and the lossless JSON of the same envelope. An absent loaded
-revision stays absent in every host, never zero, because it says the node runs no graph. Python and
-Ruby objects share the retained view, Java reads a copied record whose revisions keep unsigned bits,
-and C borrows names from a handle it frees. No binding derives the status from the display message.
-Each binding's owner test reads a node that refused its graphs and one that loaded them, and the
-registered host suites hold the typed node and revision to the text of the same reply.
+revision with its domain and reason, the scheduled stateful units that currently have fewer
+assigned replicas than the cluster asks for, and the lossless JSON of the same envelope. An absent
+loaded revision stays absent in every host, never zero, because it says the node runs no graph.
+Python and Ruby objects share the retained view, Java reads a copied record whose revisions keep
+unsigned bits, and C borrows names from a handle it frees. No binding derives the status from the
+display message. Each binding's owner test reads a node that refused its graphs with
+under-replicated units and one that loaded them with none, and the registered host suites hold the
+typed node, revision and under-replicated list to the text of the same reply.
 
 `Outcome::drop_report()` and `Outcome::stop_report()` supply independently retained views of the
 typed reports a `DROP` and a `STOP` return beside their text. Every native binding exposes the same
@@ -288,6 +299,45 @@ full-width counts and its outcome, cancellation and failure, the named failed br
 unit, and the branch of one without branches, are absent in the host's own way, never zero. The
 registered host property rebuilds the complete report from the views, the JVM and Python properties
 read it back through JNI and pyo3, and the Ruby and C owner tests read every variant.
+
+`Outcome::sync_report()` supplies the same kind of view of the typed report a `SYNC` returns,
+whether its outcome completed or failed. Every native binding exposes the same facts: the domain,
+the level with its number of replicas, the ending with the statement's own limit when that ended it,
+each partition with its entity, unit, owner, both counts and outcome, what a cancelled partition
+waited for with the states, servers or nodes its kind names, the reason of a failed one, and the
+states without a saved form of each graph node. The shared view flattens the level and what called
+the statement off into one enumeration value each, with the number of replicas and the limit beside
+it, absent where the value has none. A partition's unit is spelled as a unit of an inspection is. A
+partition no server ran has an absent owner, never an empty name. The same properties and owner
+tests that cover the drop and stop reports cover it.
+
+`Outcome::memory_warnings()` supplies the retained warnings of a change that was made although its
+planned memory does not fit, or cannot be told to fit yet. Every native binding exposes the same facts:
+each server that lacks the room with that room, its bound and whether it is complete, what is planned
+there and the shortfall; each graph node behind it with its kind and name, its units, its figure, what the
+figure stands on and another server with the room; each graph node whose partitions are not known; and
+each parametrizer with more partitions than its limit. A figure is a full-width number of bytes beside
+whether it is only a lower bound, never one without the other. The sums a server's entry shows are
+derived in the shared host runtime from the vocabulary's own arithmetic, so no binding adds bytes up. A
+command without a warning has absent warnings, never empty ones, and an absent control group or other
+server is absent in the host's own way. The registered host property rebuilds the complete warnings from
+the views, the JVM and Python properties read them back through JNI and pyo3, and the Ruby and C owner
+tests read every bound and basis. The bindings expose no transaction inspection, so the plan behind a
+warning is in the text of `DESCRIBE TRANSACTION` there.
+
+`Outcome::domain_memory()` supplies the retained memory report of a described domain. Every native binding
+exposes the same facts: what the domain holds in each class of memory; each server with its reading, its room
+and each physical memory, or with the reason it gave no answer; each graph node with its request, its plan,
+what it holds in all and what it holds on each server, with its own and shared bytes, its limits beside their
+use and its connector's buffers; the live branches of each parametrizer with the partitions nobody counted;
+and the crowded parametrizers. The shared view joins plans and measurements and derives every sum from the
+vocabulary's own arithmetic, so no binding adds bytes up. It keeps three absences apart: a graph node without
+a request, a server without an answer and a buffer without a measurement are absent in the host's own way,
+never zero and never empty. It leaves out what only the plan of a transaction needs, the runs of equal units
+and every single holding, which the text of the command shows. The registered host property rebuilds what
+every server holds from the views and compares every other figure with the report. The C, Python and JVM
+properties and the Ruby owner test read each fact that `nervix_arbitrary::domain_memory_facts` spells out back
+through their own boundary.
 
 `Outcome::state_inspection()` supplies the existing owned `Inspection`. Its state is the
 verified `StateInspection`, and its cached JSON is that envelope's lossless serialization.
@@ -520,7 +570,7 @@ Installation stays in the recipes: no test runs Cargo, a compiler or a package m
 | --- | --- | --- |
 | Host suite | One library behaves as its guide documents, in its host's idiom: values and typed failures, refused subscription and clock restorations with cause/message/wait and subsequent recovery, context managers, try-with-resources and blocks, `__repr__`, `toString` and `inspect`, equality and hashing, optional values, threads and cancellation from another thread, lifetimes under collection, packaging, and a reference to every public member | How another runtime reads the protocol, conversions of generated values, and whether a referenced member's whole behaviour is asserted |
 | Conformance probe | Every runtime prints one expected report on one and three nodes: typed rows and operation outcomes for every runtime, the independent Go and TypeScript clients included, and attached clocks, generations and producer and consumer exchange for every binding host | The library surface and host idioms beyond that report |
-| Bolero property | A conversion its owner performs keeps every bounded generated value: the shared host's Arrow interface, the C, JNI and Ruby column and field boundaries, the typed inspection views, and the drop, stop and state change report views with their Python and Java projections | Behaviour against a cluster |
+| Bolero property | A conversion its owner performs keeps every bounded generated value: the shared host's Arrow interface, the C, JNI and Ruby column and field boundaries, the typed inspection views, and the drop, stop, state change and sync report and memory warning views with their Python and Java projections | Behaviour against a cluster |
 | Binding owner test | What a live cluster cannot provoke on demand, such as a domain-removed clock end or a settlement whose answer was lost | That an application reaches it through the published API in a separate process |
 
 ### Limits Of The Suites
@@ -542,7 +592,9 @@ builds; no package registry or asynchronous adapter is involved.
 
 All four binding crates reuse one Rust session state machine and one host failure classifier.
 Native host objects and borrowed views keep their storage alive under the ownership rules above.
-They preserve the Rust client's correlation, recovery, typed values and explicit uncertainty.
+They preserve the Rust client's correlation, recovery, per-row `RATE LIMIT … PAUSE` continuation
+and `Throttled`/`NotTaken` row results (with `retry_after_nanos` for `Throttled`), typed values,
+and explicit uncertainty.
 
 The surface is blocking. Asyncio, Ruby fiber-scheduler and Java virtual-thread adapters are not
 provided. GC timing is not a close deadline. Cancellation is not rollback, restoration is not

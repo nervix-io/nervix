@@ -101,6 +101,10 @@ pub enum OptionValue {
     Name(ExternalNameDeclaration),
     /// An expression evaluated for every record.
     Expression,
+    /// A required STRING expression evaluated as the destination's document identity.
+    DocumentId,
+    /// A keyword that describes the entity and has no separate value to alter.
+    Marker,
     /// `{ '<name>' = <expression>, … }`: named expressions.
     Mapping,
     /// `{ '<name>' = '<value>' | CLIENT SECRET '<key>', … }`: named string literals, or the secret
@@ -718,6 +722,8 @@ pub enum RuntimeCapability {
     Delivery(IngestDeliveryKind),
     /// A request endpoint buffering data with its declared reply timing.
     EndpointPause(EndpointPauseResponse),
+    /// An ingestor returning read messages unconsumed to its transport on `RATE LIMIT … PAUSE`.
+    RateLimitReturn,
     /// An emitter publishing in one declared mode.
     Publishing(EmitterPublishingModeKind),
     /// An emitter giving up the work its destination did not take once its retry policy's
@@ -797,6 +803,7 @@ impl Display for RuntimeCapability {
             Self::Event(event) => write!(f, "EVENT {event}"),
             Self::Delivery(kind) => write!(f, "MODE {}", kind.phrase()),
             Self::EndpointPause(response) => write!(f, "ON QUIESCE BUFFER {}", response.phrase()),
+            Self::RateLimitReturn => f.write_str("RATE LIMIT PAUSE RETURN"),
             Self::Publishing(kind) => write!(f, "MODE {}", kind.label()),
             Self::GiveUp => f.write_str("GIVE UP AFTER"),
             Self::ExternalCode => f.write_str("error.external_code"),

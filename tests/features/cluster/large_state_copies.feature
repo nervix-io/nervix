@@ -1,21 +1,20 @@
 @large_state_copies
-Feature: State copies larger than a node's restore pool
+Feature: Large state copies move in bounded chunks
   A copy of a unit's state travels between nodes in chunks of the bulk transport. The owner reads
   each chunk from its state store, and the receiver writes each chunk to its own store as it
-  arrives, so neither holds the whole copy in memory. Only the node that decodes a copy to run the
-  unit reserves its exact size, once, from its restore metadata pool. A node whose whole pool is
-  smaller than the state refuses to take the unit over before the move commits.
+  arrives, so neither holds the whole copy in memory for transport. A node that must decode a
+  whole copy to run the unit checks it against Data and the Quiesce Extra. If it can never fit,
+  the destination refuses the move before it commits.
 
-  Each deduplicator key below carries a 1 MiB note, so four keys make a state of more than 4 MiB,
-  twice the 2 MiB restore pool of the node that sends or refuses it.
+  Each deduplicator key carries a 1 MiB note. Four keys make an image longer than 4 MiB and
+  require many chunks, even when the receiving node has room to decode the complete copy.
 
   Background:
     Given a repeated text placeholder "large_note" of 1048576 bytes is prepared
 
-  Scenario: A single node restarts with a deduplicator state larger than its restore pool
+  Scenario: A single node restarts with a deduplicator state that spans many chunks
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-1 starts with execution-restore-metadata-memory-bytes = 2MiB
     And a 1 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -92,10 +91,9 @@ Feature: State copies larger than a node's restore pool
       key={"tenant":"acme"} payload={"note_bytes":1048576,"seq":5,"tenant":"acme"}
       """
 
-  Scenario: A replica takes over a deduplicator state larger than its former owner's restore pool
+  Scenario: A replica takes over a deduplicator state that spans many chunks
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-2 starts with execution-restore-metadata-memory-bytes = 2MiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -195,10 +193,9 @@ Feature: State copies larger than a node's restore pool
       key={"tenant":"acme"} payload={"note_bytes":1048576,"seq":5,"tenant":"acme"}
       """
 
-  Scenario: A deduplicator state larger than its owner's restore pool moves with a relocation
+  Scenario: A deduplicator state that spans many chunks moves with a relocation
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-2 starts with execution-restore-metadata-memory-bytes = 2MiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -285,10 +282,18 @@ Feature: State copies larger than a node's restore pool
       key={"tenant":"acme"} payload={"note_bytes":1048576,"seq":5,"tenant":"acme"}
       """
 
-  Scenario: A relocation onto a node whose restore pool is smaller than the deduplicator state is refused before it commits
-    Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
+  Scenario: A relocation is refused before it commits if the checkpoint cannot fit at its destination
+    Given node-3 starts with execution-data-memory-bytes = 3MiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
+    And node-3 starts with execution-quiesce-extra-bytes = 512KiB
+    And node-3 starts with execution-relay-encoded-bytes = 512KiB
+    And node-3 starts with execution-relay-decoded-bytes = 512KiB
+    And node-3 starts with execution-relay-scratch-bytes = 384KiB
+    And node-3 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And node-3 starts with public-listener-http1-buffer-bytes = 8KiB
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-3 starts with execution-restore-metadata-memory-bytes = 2MiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -316,6 +321,8 @@ Feature: State copies larger than a node's restore pool
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
         FLUSH IMMEDIATE;
+      CREATE PLACEMENT input_rows FOR events REQUIRE NODES WHERE node.name = 'node-2';
+      CREATE PLACEMENT output_rows FOR accepted REQUIRE NODES WHERE node.name = 'node-2';
       START;
       RELOCATE DEDUPLICATOR unique_events ONTO NODE node-2 IGNORE PREFERENCES;
       CREATE SUBSCRIPTION observed TO accepted;
@@ -344,7 +351,7 @@ Feature: State copies larger than a node's restore pool
       key={"tenant":"acme"} payload={"note_bytes":1048576,"seq":3,"tenant":"acme"}
       key={"tenant":"acme"} payload={"note_bytes":1048576,"seq":4,"tenant":"acme"}
       """
-    When these Plexus commands fail with "more than the 2097152 bytes node node-3 can reserve to restore it"
+    When these Plexus commands fail with "more than the 3670016 bytes node node-3 can reserve to restore it"
       """
       RELOCATE DEDUPLICATOR unique_events ONTO NODE node-3 IGNORE PREFERENCES;
       """

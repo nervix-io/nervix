@@ -53,6 +53,15 @@ impl WireValues<'_> {
     pub(super) fn reply_bodies(&mut self) -> Vec<ReplyBody> {
         let mut bodies = Vec::new();
         for disposition in command_dispositions() {
+            let disposition = match disposition {
+                CommandDisposition::UserNotFound(_) => {
+                    CommandDisposition::UserNotFound(self.arbitrary.rule_name())
+                }
+                CommandDisposition::UserAccessSelfTarget(_) => {
+                    CommandDisposition::UserAccessSelfTarget(self.arbitrary.rule_name())
+                }
+                disposition => disposition,
+            };
             let mut command = command_outcome(disposition);
             command.execution_reference = self.reference();
             command.origin = self

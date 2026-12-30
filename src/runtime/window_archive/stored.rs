@@ -20,7 +20,7 @@ use std::ops::Range;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{ChargedBytes, Executor, MemoryClass, Reservation};
+use nervix_execution::{ChargedBytes, Executor, Reservation};
 use nervix_models::RemoteRuntimeRecordMetadata;
 use nervix_primitives::sync::StdArc;
 
@@ -109,7 +109,7 @@ impl StoredWindowState {
             .ok_or_else(|| Report::new(WindowArchiveError::Open))?;
         let size_memory = executor
             .reserve(
-                MemoryClass::RestoreMetadata,
+                nervix_execution::DataKind::Quiesce,
                 u64::try_from(bytes)
                     .map_err(|_| Report::new(WindowArchiveError::Open))?
                     .max(1),
@@ -274,11 +274,11 @@ impl StoredWindowState {
                 _identity: None,
                 branch: index.identities[position].branch.clone(),
                 row: row.clone(),
+                standing: Default::default(),
             });
         }
         let generation = MaterializedGeneration::new(
             self.revision,
-            0,
             self.incarnation(),
             StdArc::clone(schema),
             records,

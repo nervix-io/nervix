@@ -113,18 +113,26 @@ pub(super) struct PlacementTasks {
     /// stop tells each to make its last write once every task that changes that state has ended,
     /// and waits for it with no limit of its own.
     pub(super) checkpoints: Vec<CheckpointWriter>,
+    /// Where the tasks that poll the unit's owner tell a sync that they finished a round.
+    pub(super) copies: UnitCopies,
 }
 
 impl PlacementTasks {
     /// Ends every task without a last write, as a reassignment that replaces the placement's
     /// runtime does.
     pub(super) async fn abort(self) {
-        for task in self.replication.into_iter().chain(self.branch_copies) {
+        let Self {
+            replication,
+            branch_copies,
+            checkpoints,
+            copies: _,
+        } = self;
+        for task in replication.into_iter().chain(branch_copies) {
             nervix_primitives::task::consume_budget().await;
             task.abort();
             task.join_after_shutdown("placement").await;
         }
-        for writer in self.checkpoints {
+        for writer in checkpoints {
             nervix_primitives::task::consume_budget().await;
             writer.abort().await;
         }
@@ -167,6 +175,14 @@ impl ScheduledNodeTask {
     /// The course the unit is on.
     pub(super) fn current_course(&self) -> UnitCourse {
         *self.course.borrow()
+    }
+
+    /// Whether every branch the unit continues is back, so that the rows it held count on this node.
+    pub(super) fn has_its_branches_back(&self) -> bool {
+        match *self.restore.borrow() {
+            UnitRestore::Pending => false,
+            UnitRestore::Finished => true,
+        }
     }
 
     pub(super) async fn abort_and_join(&mut self) {
@@ -244,7 +260,7 @@ impl ScheduledNodeTask {
 
     pub(super) async fn checkpoint_via(
         commands: &mpsc::Sender<ProcessorNodeCommand>,
-        purpose: ProcessorCheckpointPurpose,
+        purpose: UnitCheckpointPurpose,
     ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
         let (response, receiver) = oneshot::channel();
         commands
@@ -279,6 +295,7 @@ mod tests {
     fn kafka_ingestor(name: &str, offset_mode: KafkaOffsetMode) -> Model {
         Model::Ingestor(CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                 .with_flush_policy(FlushPolicy::Immediate)
@@ -323,7 +340,7 @@ mod tests {
             commands,
             reads,
             restore,
-            change_turn: ChangeTurn::default(),
+            change_turn: ChangeTurn::of_new_task(),
             claim_turn: ClaimStepTurn::default(),
             course,
             tenure: watch::channel(UnitTenure::Stays).0,

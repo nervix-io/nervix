@@ -50,6 +50,11 @@ ClickHouse's rendered CONFIG validation requires a positive request deadline and
 refuses TLS file keys on HTTP. The case-preserving `ClickHouseTableName` is constructed only from
 one or two nonempty locator parts; the connector receives that validated name and quotes its parts
 for SQL without reparsing a Plexus statement.
+A `SnowflakeTableName` and every column name of its emitter are one exact name each, checked by one
+rule before the Model is stored, so the connector never splits, folds or repairs a name. A Snowflake
+client's `endpoint` is an HTTPS origin, its file keys name only files of the resource the client
+mounts, and its access-token file is read and checked as one line of visible ASCII before the client
+is stored.
 
 A direct-value expression's inference refusal carries its declared section and destination key
 separately from the VM's typed compile cause. The registry associates that cause's operation span
@@ -371,7 +376,8 @@ result type, including in statements preserved by
 transactions. The layout also carries an inferencer's state declaration and the
 `INPUTS` bindings that read a state field whole,
 the shared and per-use client settings blocks and the order of entries in each block,
-the optional positive `MAX REQUESTS` count on `HTTP` and `CLICKHOUSE` clients,
+the optional positive `MAX REQUESTS` count on `HTTP` and `CLICKHOUSE` clients and the required one
+on `SNOWFLAKE` clients, a `SNOWFLAKE TABLE` emitter's exact table and column names,
 the `parametrizer` kind with its required positive branch maximum, that union, a
 placement's colocation or node rule with its `FOR` members or domain-wide scope and its
 `REQUIRE NODES`, `PREFER NODES` or `ANY NODE` policy and selector, the ordered `RATE LIMIT` clauses every supported ingestor body writes, including NATS subjects, Redis pub/sub and WebSocket connections, the endpoint kind and an endpoint pause buffer’s response timing, the separate JSON and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec
@@ -401,14 +407,16 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_793fcf08e539ee77_` keyspaces and `ClusterState`
-metadata encoding 115 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
-kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
+Consensus's `raft_020dff24ef757d12_` keyspaces and `ClusterState`
+metadata encoding 131 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+kept by a completed drop step, the drop report, the stop report and the memory warnings a command's stored result keeps,
+the `MEMORY REQUEST` a graph node's Model can carry with the `ALTER` that sets or drops it, the memory
+planned for each step of a transaction report,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
-inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, the error arms of each route and emitter with the changes an `ALTER` makes to them, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, the `list_range` call that selects consecutive list items in their expressions, each node's control-plane cadences, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
+inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, the error arms of each route and emitter with the changes an `ALTER` makes to them, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, the `list_range` call that selects consecutive list items in their expressions, each node's control-plane cadences, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size and the server's RAM each node record's capacity claim carries, the permanent identifier of each GPU and hardware partition a node record lists with the memory it works in, interconnect capabilities
 that carry no relay watermark count and no request or progress timeout, runtime capabilities that
-carry separate relay memory, checkpoint announcement and replica confirmation cadences and the
+carry the state publication interval, Data and the four extras in each node's capability claim and the
 threshold at which a stop still under way is reported, and omit
 state-snapshot and WASM checkpoint deadlines, a fixed ingestor error retry, a checkpoint transfer bound and a per-snapshot staging bound, remote acknowledgement timing that carries only
 the alive interval, the sweep interval and the total relay timeout, listener bounds that carry the gRPC listener's HTTP/2 windows, send buffer and reset limits,
@@ -416,14 +424,15 @@ the HTTP/1 header count and the WebSocket write buffer, and the partition
 count of every resolved
 parametrizer in the committed schedule, the partition epoch the schedule records for each
 parametrizer whose count changed, and the statements a transaction keeps, including per-entity
-`ALTER INGESTOR` and `ALTER EMITTER` operations, `SHOW INFERENCER ... STATE` and a `RESET WASM PROCESSOR ... STATE` that takes
+`ALTER INGESTOR`, `ALTER EMITTER` and connector-kinded `ALTER <CONNECTOR> CLIENT` operations, `SHOW INFERENCER ... STATE` and a `RESET WASM PROCESSOR ... STATE` that takes
 its domain from the transaction, a `START` command's execution with the revision of the start it committed and a durable
 transaction request's refusal of a queued `START` or `STOP`. The runtime state store's
-`lineaged-checkpoint-pieces` format identifies the checkpoints it keeps, including the
+`node-neutral-transition-marked-lifecycles` format identifies the checkpoints it keeps, including the
 unsigned 64-bit instance identity, the unit every branch-aggregated metric series carries, chunk
 sets named by their local revision and digest, the committed owner history that orders checkpoint
-revisions, and handoff and forced-recovery preparations that
-reference stored copies instead of embedding payloads.
+revisions, sealed rows that state nothing about the node that saved them, the partition transition
+during which a unit stored its list of branches and the copies it claimed them with, and handoff and
+forced-recovery preparations that reference stored copies instead of embedding payloads.
 Inherited schedules also retain configuration-fenced source sets, common grouping and suspended
 producers. Inherited keys carry the external coordinate, admitting epoch and actual unit through
 native checkpoints and archive records.
@@ -1240,16 +1249,21 @@ selections, while reads and snapshot installation remain independently retainabl
 carry an immutable row with its Arrow schema and watermarks. Branch membership and an ended row
 publication are distinct states; absence in live state owns the answer even when storage retains an
 earlier checkpoint. Recreating a branch allocates a fresh publication. Installation validates
-assignment capability, branch generation, captured fence and revision before replacing any row;
-the current branch lifecycle and revision cannot move backwards.
+assignment capability, owner history, revision and branch generation before replacing any row;
+within one owner history neither the revision nor the branch lifecycle can move backwards.
+
+A sealed generation names the revision, the branch generation and the rows of the state, and nothing
+about the node that sealed it. How often a node was assigned the state is a count of that process
+alone. It tells the process's own captures apart and never enters a copy that another node keeps or
+compares.
 
 A generator's optional retained remote generation keeps its selected owner, placement, complete
 sealed envelope and admitted snapshot together. Reuse follows a fresh description and equality of
 all those identity fields. Equal revision counters do not establish equal contents across owner
-restart or restore; changed digests, fences or branch generations require replacement. A failed
-read or transition to local routing cannot obtain a cached remote success. An admitted read retains
-its immutable view and admission until it ends, independently of cache release. This read cache cannot
-install state or weaken the installation boundary's monotonic checks.
+restart or restore; changed digests, owner histories or branch generations require replacement. A
+failed read or transition to local routing cannot obtain a cached remote success. An admitted read
+retains its immutable view and admission until it ends, independently of cache release. This read
+cache cannot install state or weaken the installation boundary's monotonic checks.
 
 Server endpoint configuration and ingestor availability are distinct states. The immutable route
 table contains configured definitions and, for each, the seats of its ingestors. A seat is in one of
@@ -1349,7 +1363,7 @@ whose complete header is required; there is no optional or defaulted generation 
 bounded group retains its scalar identities and original Arrow bytes, and completion checks the
 whole declared group and row count. Running and paused domains capture current rows; stopped
 domains capture stored checkpoints. An empty generation still has its descriptor and
-zero group/row counts. RESTORE resets the stored ownership fence to zero explicitly.
+zero group/row counts.
 
 A restored domain has a replicated `Pending` installation from creation and an `Installing`
 authority once its state generation is admitted. Neither state permits `START`. Completion of the

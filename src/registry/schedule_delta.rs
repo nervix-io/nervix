@@ -17,9 +17,9 @@
 use std::collections::BTreeSet;
 
 use nervix_models::{
-    DomainSchedule, DynamicModelUpdate, ModelKind, NodeRef, NodeUnitRef, ParametrizerName,
-    QuiesceLevel, RelayName, ResolvedParametrization, ScheduledDomain, ScheduledNode,
-    WasmStateResetPhase,
+    DomainSchedule, DynamicModelUpdate, ModelChangeAspect, ModelChangeAspects, ModelKind, NodeRef,
+    NodeUnitRef, ParametrizerName, QuiesceLevel, RelayName, ResolvedParametrization,
+    ScheduledDomain, ScheduledNode, WasmStateResetPhase,
 };
 use sorted_vec::SortedSet;
 
@@ -80,7 +80,10 @@ pub(crate) enum ScheduleDelta {
     Dynamic(Vec<DynamicModelUpdate>),
     EntitySwap {
         entities: Vec<NodeRef>,
+        /// The units that run on another cluster node from then on, or run for the first time.
         reassignments: Vec<NodeUnitRef>,
+        /// The units that go on running where they run, and only gain or lose replicas.
+        replica_changes: Vec<NodeUnitRef>,
         dynamic_updates: Vec<DynamicModelUpdate>,
     },
     Rebuild,
@@ -148,6 +151,7 @@ impl ScheduleDelta {
         let mut updates = Vec::new();
         let mut entities = Vec::new();
         let mut reassignments = Vec::new();
+        let mut replica_changes = Vec::new();
         // A parametrizer whose partition count changes moves its keys between units of the same
         // entities, so every entity it reaches is replaced in place rather than the domain rebuilt.
         // A retired transition changes only the entities that keep state per key, and in place:
@@ -184,11 +188,17 @@ impl ScheduleDelta {
             let existing_units = &existing_placement.of(identity).units;
             let desired_units = &desired_placement.of(identity).units;
             for (unit, desired) in desired_units {
-                if existing_units
-                    .get(unit)
-                    .is_none_or(|existing| !existing.has_same_assignment_as(desired))
-                {
-                    reassignments.push(NodeUnitRef::new(desired_node.identity(), *unit));
+                let reassigned = NodeUnitRef::new(desired_node.identity(), *unit);
+                match existing_units.get(unit) {
+                    Some(existing) if existing.has_same_assignment_as(desired) => {}
+                    // Every cluster node a server listener is assigned to runs it.
+                    Some(existing)
+                        if existing.stays_on_its_node_as(desired)
+                            && !desired_node.executes_on_every_cluster_node() =>
+                    {
+                        replica_changes.push(reassigned);
+                    }
+                    Some(_) | None => reassignments.push(reassigned),
                 }
             }
             if !repartitions
@@ -242,7 +252,9 @@ impl ScheduleDelta {
                 entities.push(desired_node.identity());
             }
             let schema_fingerprint_may_change = level == QuiesceLevel::EntityPause
-                && (desired_node.kind() == ModelKind::Emitter || aspects.replaces_processor_key());
+                && (desired_node.kind() == ModelKind::Emitter
+                    || aspects.replaces_processor_key()
+                    || Self::redefines_waiting_records(desired_node.kind(), &aspects));
             let model_derived_residue_may_change = matches!(
                 desired_node.kind(),
                 ModelKind::Reingestor | ModelKind::Generator
@@ -286,7 +298,7 @@ impl ScheduleDelta {
         // A schedulable node `desired` no longer holds is dropped, which pauses and drains nothing:
         // every node destroys its runtime in place before it applies this delta.
 
-        if entities.is_empty() && reassignments.is_empty() {
+        if entities.is_empty() && reassignments.is_empty() && replica_changes.is_empty() {
             // The schedules still differ somewhere the runtime does not execute, such as a
             // placement definition. Publishing it keeps the stored schedule truthful.
             return Self::Dynamic(updates);
@@ -294,8 +306,25 @@ impl ScheduleDelta {
         Self::EntitySwap {
             entities: SortedSet::from_unsorted(entities).into_vec(),
             reassignments: SortedSet::from_unsorted(reassignments).into_vec(),
+            replica_changes: SortedSet::from_unsorted(replica_changes).into_vec(),
             dynamic_updates: updates,
         }
+    }
+
+    /// Whether `aspects` change what a record a correlator saved while it waited means: the relays
+    /// of its sides, how it chooses a partner, or the materialized relays its records observe. They
+    /// join the correlator's fingerprint beside its key, so the entity swap that changes them
+    /// replaces the fingerprint too.
+    fn redefines_waiting_records(kind: ModelKind, aspects: &ModelChangeAspects) -> bool {
+        kind == ModelKind::Correlator
+            && aspects.aspects().iter().any(|aspect| {
+                matches!(
+                    aspect,
+                    ModelChangeAspect::ProcessorInputs
+                        | ModelChangeAspect::ProcessorMaterializedState
+                        | ModelChangeAspect::CorrelatorMatchPolicy
+                )
+            })
     }
 
     fn is_coordinated_wasm_reset(
@@ -320,18 +349,31 @@ impl ScheduleDelta {
             return false;
         };
         let mut expected = existing_generations.clone();
-        expected.begin_reset(reset.scope());
-        &expected == desired_generations
+        let generation = expected.begin_reset(reset.scope());
+        &expected == desired_generations && generation == reset.generation()
     }
 
+    /// How much of a running domain the change pauses. A unit that only gains or loses replicas goes
+    /// on running, and each cluster node starts or stops following it without a pause.
     pub(crate) const fn quiesce_level(&self) -> QuiesceLevel {
         match self {
             Self::Unchanged | Self::Dynamic(_) => QuiesceLevel::Dynamic,
-            Self::EntitySwap { .. } => QuiesceLevel::EntityPause,
+            Self::EntitySwap {
+                entities,
+                reassignments,
+                ..
+            } => {
+                if entities.is_empty() && reassignments.is_empty() {
+                    QuiesceLevel::Dynamic
+                } else {
+                    QuiesceLevel::EntityPause
+                }
+            }
             Self::Rebuild => QuiesceLevel::DomainPause,
         }
     }
 
+    /// Every entity that the change replaces, or that has a unit running elsewhere afterwards.
     pub(crate) fn entity_gate_entities(&self) -> Vec<NodeRef> {
         let Self::EntitySwap {
             entities,
@@ -349,6 +391,19 @@ impl ScheduleDelta {
                 .collect(),
         )
         .into_vec()
+    }
+
+    /// Whether the change replaces no entity, and every unit that runs elsewhere afterwards is one of
+    /// `moved`.
+    pub(crate) fn only_moves(&self, moved: &BTreeSet<NodeUnitRef>) -> bool {
+        match self {
+            Self::EntitySwap {
+                entities,
+                reassignments,
+                ..
+            } => entities.is_empty() && reassignments.iter().all(|unit| moved.contains(unit)),
+            Self::Unchanged | Self::Dynamic(_) | Self::Rebuild => false,
+        }
     }
 
     /// Every node of `schedule` that keeps state per key in a unit of one of `parametrizers`: each
@@ -501,18 +556,18 @@ impl ScheduleDelta {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::{collections::BTreeSet, num::NonZeroUsize};
 
     use nervix_models::{
-        AckMode, BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, CreateEmitter,
-        CreateIngestor, CreateJunction, CreatePlacement, CreateRelay, CreateVhost,
-        CreateWasmProcessor, DomainName, DynamicModelUpdate, EmitterEntity, EndpointIngestMode,
-        Expression, FlushPolicy, HttpEndpointIngestor, HttpIngestor, IngestorEntity, Literal,
-        Model, ModelKind, NodeParametrization, NodePlacement, NodeRef, NodeSchedule, NodeUnitRef,
-        PlacementPolicy, ProcessorInputs, ProcessorOutput, ProcessorOutputs, QuiesceLevel,
-        RelayParametrization, ResolvedParametrization, RetryPolicy, RouteConstruction,
-        RouteParametrization, ScheduledDomain, SchemaFingerprint, VhostTlsResource,
-        WasmProcessorLimits, WasmStateResetScope, ZeroMqEmitter, ZeroMqPushEmitter,
+        AckMode, ClusterNodeName, CommandExecutionReference, CreateEmitter, CreateIngestor,
+        CreateJunction, CreatePlacement, CreateRelay, CreateVhost, CreateWasmProcessor, DomainName,
+        DynamicModelUpdate, EmitterEntity, EndpointIngestMode, Expression, FlushPolicy,
+        HttpEndpointIngestor, HttpIngestor, IngestorEntity, Literal, Model, ModelKind,
+        NodeParametrization, NodePlacement, NodeRef, NodeSchedule, NodeUnitRef, PlacementPolicy,
+        ProcessorInputs, ProcessorOutput, ProcessorOutputs, QuiesceLevel, RelayParametrization,
+        ResolvedParametrization, RetryPolicy, RouteConstruction, RouteParametrization,
+        ScheduledDomain, SchemaFingerprint, VhostTlsResource, WasmProcessorLimits,
+        WasmStateResetScope, ZeroMqEmitter, ZeroMqPushEmitter,
     };
     use nonzero_ext::nonzero;
 
@@ -557,6 +612,28 @@ mod tests {
         first_placement(scheduled).place_every_unit(Some(owner.clone()), vec![owner]);
     }
 
+    /// The domain of one relay, whose unit `owner` runs and every one of `assigned` keeps.
+    fn relay_placed(owner: Option<&str>, assigned: &[&str]) -> ScheduledDomain {
+        let mut nodes = Vec::<ClusterNodeName>::new();
+        for node in assigned {
+            nodes.push(named(node));
+        }
+        let mut scheduled = schedule(nonzero!(1usize));
+        first_placement(&mut scheduled).place_every_unit(owner.map(named), nodes);
+        scheduled
+    }
+
+    /// The unit of the relay that `relay_placed` places.
+    fn relay_unit() -> NodeUnitRef {
+        NodeUnitRef::new(
+            NodeRef {
+                kind: ModelKind::Relay,
+                identifier: named("events"),
+            },
+            nervix_models::Unit::SINGLE,
+        )
+    }
+
     fn placement_node(policy: PlacementPolicy) -> NodeSchedule {
         NodeSchedule::new(
             Model::Placement(
@@ -580,6 +657,7 @@ mod tests {
                 NodeSchedule::new(
                     Model::Relay(CreateRelay {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named("events"),
                         schema: named("event"),
                         buffer: capacity,
@@ -605,6 +683,7 @@ mod tests {
                 NodeSchedule::new(
                     Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named("event_source"),
                         output_routes: ProcessorOutputs::new(vec![ProcessorOutput {
                             relay: named("events"),
@@ -651,6 +730,7 @@ mod tests {
                 NodeSchedule::new(
                     Model::WasmProcessor(CreateWasmProcessor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named("counting_guest"),
                         from: ProcessorInputs::single(named("events")),
                         output_routes: ProcessorOutputs::single(named("counted_events")),
@@ -896,6 +976,7 @@ mod tests {
     fn junction_filter_is_dynamic_and_attachment_changes_swap_the_entity() {
         let junction = CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name: named("route_events"),
             from: ProcessorInputs::single(named("incoming")),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput::with_flush_policy(
@@ -951,6 +1032,7 @@ mod tests {
                     identifier: named("route_events"),
                 }],
                 reassignments: Vec::new(),
+                replica_changes: Vec::new(),
                 dynamic_updates: Vec::new(),
             }
         );
@@ -966,6 +1048,7 @@ mod tests {
         let ScheduleDelta::EntitySwap {
             entities,
             reassignments,
+            replica_changes,
             dynamic_updates,
         } = ScheduleDelta::classify(&existing, &desired)
         else {
@@ -981,6 +1064,7 @@ mod tests {
                 .map(|node| NodeUnitRef::new(node, nervix_models::Unit::SINGLE))
                 .collect::<Vec<_>>()
         );
+        assert!(replica_changes.is_empty());
         assert!(dynamic_updates.is_empty());
     }
 
@@ -988,6 +1072,7 @@ mod tests {
     fn emitter_flush_is_dynamic_and_client_changes_swap_despite_fingerprint_changes() {
         let emitter = CreateEmitter {
             labels: Default::default(),
+            memory_request: None,
             instances: nervix_models::EmitterInstances::ONE,
             name: named("event_emitter"),
             from: nervix_models::ProcessorInputs::single(named("events")),
@@ -1075,6 +1160,7 @@ mod tests {
                     identifier: named("event_emitter"),
                 }],
                 reassignments: Vec::new(),
+                replica_changes: Vec::new(),
                 dynamic_updates: Vec::new(),
             }
         );
@@ -1096,6 +1182,7 @@ mod tests {
         };
         let reorderer = nervix_models::CreateReorderer {
             labels: Default::default(),
+            memory_request: None,
             name: named("order_events"),
             from: ProcessorInputs::single(named("incoming")),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("outgoing"))]),
@@ -1136,6 +1223,7 @@ mod tests {
                     identifier: named("order_events"),
                 }],
                 reassignments: Vec::new(),
+                replica_changes: Vec::new(),
                 dynamic_updates: Vec::new(),
             }
         );
@@ -1146,6 +1234,109 @@ mod tests {
             ScheduleDelta::classify(&existing, &moved),
             ScheduleDelta::Rebuild
         );
+    }
+
+    /// A correlator's sides, key, match policy and observed relays give its saved records their
+    /// meaning, so a change of any of them replaces its fingerprint in an entity swap. A
+    /// fingerprint that moves beside another change of the correlator still rebuilds.
+    #[test]
+    fn a_redefined_correlator_swaps_the_entity_despite_its_fingerprint() {
+        let key = |field: &str| nervix_models::KeyConstruction {
+            inherit: Some(nervix_models::Inheritance::Fields(vec![
+                nervix_models::InheritedField {
+                    field: named(field),
+                    leak_sensitive: false,
+                },
+            ])),
+            assignments: Vec::new(),
+        };
+        let correlator = nervix_models::CreateCorrelator {
+            labels: Default::default(),
+            memory_request: None,
+            name: named("match_events"),
+            left: ProcessorInputs::single(named("orders")),
+            right: ProcessorInputs::single(named("payments")),
+            output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("matched"))]),
+            parametrized_by: NodeParametrization::unparametrized(),
+            correlate_by: nervix_models::CorrelationKey {
+                schema: named("order_key"),
+                left: key("order_id"),
+                right: key("order_id"),
+            },
+            match_policy: nervix_models::CorrelatorMatchPolicy::Earliest,
+            max_time: "1h".to_string(),
+            timeout_policy: nervix_models::CorrelationTimeoutPolicy {
+                left: nervix_models::CorrelationTimeoutAction::Drop,
+                right: nervix_models::CorrelationTimeoutAction::Drop,
+            },
+            mode: AckMode::Attached,
+            filter_where: None,
+            materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
+        };
+        let existing = ScheduledDomain::new(
+            DomainName::parse("testing").expect("valid domain"),
+            vec![
+                NodeSchedule::new(
+                    Model::Correlator(correlator.clone()),
+                    SchemaFingerprint::from_digest([1; 32]),
+                )
+                .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
+                .placed_on(
+                    Some(ClusterNodeName::parse("node-1").expect("valid name")),
+                    vec![ClusterNodeName::parse("node-1").expect("valid name")],
+                ),
+            ],
+            Vec::new(),
+        );
+        let classify = |change: &dyn Fn(&mut nervix_models::CreateCorrelator)| {
+            let mut redefined = correlator.clone();
+            change(&mut redefined);
+            let mut desired = existing.clone();
+            *desired.schedule.nodes[0].config = Model::Correlator(redefined);
+            desired.schedule.nodes[0].schema_fingerprint = SchemaFingerprint::from_digest([2; 32]);
+            ScheduleDelta::classify(&existing, &desired)
+        };
+        let swapped = ScheduleDelta::EntitySwap {
+            entities: vec![NodeRef {
+                kind: ModelKind::Correlator,
+                identifier: named("match_events"),
+            }],
+            reassignments: Vec::new(),
+            replica_changes: Vec::new(),
+            dynamic_updates: Vec::new(),
+        };
+
+        assert_eq!(
+            classify(&|correlator| correlator.correlate_by.schema = named("payment_key")),
+            swapped
+        );
+        assert_eq!(
+            classify(&|correlator| {
+                std::mem::swap(&mut correlator.left, &mut correlator.right);
+            }),
+            swapped
+        );
+        assert_eq!(
+            classify(&|correlator| {
+                correlator.match_policy = nervix_models::CorrelatorMatchPolicy::Latest;
+            }),
+            swapped
+        );
+        assert_eq!(
+            classify(&|correlator| {
+                correlator.materialized_state = vec![nervix_models::MaterializedStateDependency {
+                    relay: named("discounts"),
+                    policy: nervix_models::MaterializedStatePolicy::RequiredSkip,
+                }];
+            }),
+            swapped
+        );
+        assert_eq!(
+            classify(&|correlator| correlator.max_time = "2h".to_string()),
+            ScheduleDelta::Rebuild
+        );
+        assert_eq!(classify(&|_| {}), ScheduleDelta::Rebuild);
     }
 
     #[test]
@@ -1165,11 +1356,14 @@ mod tests {
                     },
                     nervix_models::Unit::SINGLE
                 )],
+                replica_changes: Vec::new(),
                 dynamic_updates: Vec::new(),
             }
         );
     }
 
+    /// Each cluster node an endpoint's ingestor is assigned to listens for it, so another set of
+    /// them is another place where it runs.
     #[test]
     fn replica_set_change_alone_reassigns_without_a_rebuild() {
         let existing = ingestor_schedule("ingress_a");
@@ -1192,9 +1386,67 @@ mod tests {
                     },
                     nervix_models::Unit::SINGLE
                 )],
+                replica_changes: Vec::new(),
                 dynamic_updates: Vec::new(),
             }
         );
+    }
+
+    /// A unit that keeps its owner goes on running while a cluster node starts or stops following
+    /// it, so neither a gate nor a move has anything to wait for.
+    #[test]
+    fn a_unit_that_keeps_its_owner_and_changes_its_replicas_pauses_nothing() {
+        let alone = relay_placed(Some("node-1"), &["node-1"]);
+        let followed = relay_placed(Some("node-1"), &["node-1", "node-2"]);
+
+        for (existing, desired) in [(&alone, &followed), (&followed, &alone)] {
+            let delta = ScheduleDelta::classify(existing, desired);
+            assert_eq!(
+                delta,
+                ScheduleDelta::EntitySwap {
+                    entities: Vec::new(),
+                    reassignments: Vec::new(),
+                    replica_changes: vec![relay_unit()],
+                    dynamic_updates: Vec::new(),
+                }
+            );
+            assert_eq!(delta.quiesce_level(), QuiesceLevel::Dynamic);
+            assert_eq!(delta.entity_gate_entities(), Vec::new());
+            assert!(delta.only_moves(&BTreeSet::new()));
+        }
+    }
+
+    /// The replica takes the unit over, the owner is lost, or the unit gets its first owner: each of
+    /// them starts the unit on a cluster node that did not run it.
+    #[test]
+    fn a_unit_that_runs_elsewhere_afterwards_is_a_reassignment_whatever_its_replicas_do() {
+        let followed = relay_placed(Some("node-1"), &["node-1", "node-2"]);
+        let taken_over = relay_placed(Some("node-2"), &["node-1", "node-2"]);
+        let moved = relay_placed(Some("node-2"), &["node-2"]);
+        let ownerless = relay_placed(None, &["node-1", "node-2"]);
+        let waiting = relay_placed(None, &[]);
+
+        for (existing, desired) in [
+            (&followed, &taken_over),
+            (&followed, &moved),
+            (&followed, &ownerless),
+            (&waiting, &followed),
+        ] {
+            let delta = ScheduleDelta::classify(existing, desired);
+            assert_eq!(
+                delta,
+                ScheduleDelta::EntitySwap {
+                    entities: Vec::new(),
+                    reassignments: vec![relay_unit()],
+                    replica_changes: Vec::new(),
+                    dynamic_updates: Vec::new(),
+                }
+            );
+            assert_eq!(delta.quiesce_level(), QuiesceLevel::EntityPause);
+            assert_eq!(delta.entity_gate_entities(), vec![relay_unit().node]);
+            assert!(!delta.only_moves(&BTreeSet::new()));
+            assert!(delta.only_moves(&BTreeSet::from([relay_unit()])));
+        }
     }
 
     #[test]
@@ -1218,6 +1470,7 @@ mod tests {
                     },
                     nervix_models::Unit::SINGLE
                 )],
+                replica_changes: Vec::new(),
                 dynamic_updates: Vec::new(),
             }
         );
@@ -1248,6 +1501,7 @@ mod tests {
                     },
                     nervix_models::Unit::SINGLE
                 )],
+                replica_changes: Vec::new(),
                 dynamic_updates: Vec::new(),
             }
         );
@@ -1276,6 +1530,7 @@ mod tests {
                     },
                     nervix_models::Unit::SINGLE
                 )],
+                replica_changes: Vec::new(),
                 dynamic_updates: vec![DynamicModelUpdate::RelayCapacity {
                     relay: named("events"),
                     capacity: nonzero!(5usize),
@@ -1289,17 +1544,14 @@ mod tests {
         let existing = wasm_processor_schedule("node-1");
         let mut every_branch = wasm_processor_schedule("node-1");
         first_placement(&mut every_branch).begin_wasm_state_generation();
-        let mut one_branch = wasm_processor_schedule("node-1");
-        first_placement(&mut one_branch)
-            .begin_wasm_branch_state_generation(BranchKeyFingerprint::new([3; 32]), None);
         let swap = ScheduleDelta::EntitySwap {
             entities: vec![wasm_processor_ref()],
             reassignments: Vec::new(),
+            replica_changes: Vec::new(),
             dynamic_updates: Vec::new(),
         };
 
         assert_eq!(ScheduleDelta::classify(&existing, &every_branch), swap);
-        assert_eq!(ScheduleDelta::classify(&existing, &one_branch), swap);
         assert_eq!(
             ScheduleDelta::classify(&every_branch, &every_branch),
             ScheduleDelta::Unchanged
@@ -1330,6 +1582,7 @@ mod tests {
             ScheduleDelta::EntitySwap {
                 entities: vec![wasm_processor_ref()],
                 reassignments: Vec::new(),
+                replica_changes: Vec::new(),
                 dynamic_updates: Vec::new(),
             }
         );
@@ -1389,6 +1642,7 @@ mod tests {
                     wasm_processor_ref(),
                     nervix_models::Unit::SINGLE
                 )],
+                replica_changes: Vec::new(),
                 dynamic_updates: Vec::new(),
             }
         );
@@ -1413,6 +1667,7 @@ mod tests {
             NodeSchedule::new(
                 Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named(name),
                     schema: named("event"),
                     buffer: nonzero!(8usize),

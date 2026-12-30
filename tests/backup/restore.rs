@@ -1298,9 +1298,30 @@ async fn then_resource_details_are_the_same(
 
 #[when(expr = "the CLI restores {string} from {string} on node {string} reporting JSON")]
 async fn when_cli_restores(world: &mut ScenarioWorld, scope: String, file: String, node: String) {
-    let archive = archive_path(world, &file);
+    let arguments = cli_restore_arguments(world, &scope, &file);
+    run_cli(world, &node, arguments).await;
+}
+
+#[when(
+    expr = "the CLI restores {string} from {string} on node {string} reporting JSON as user \
+            {string} with password {string}"
+)]
+async fn when_cli_restores_as(
+    world: &mut ScenarioWorld,
+    scope: String,
+    file: String,
+    node: String,
+    user: String,
+    password: String,
+) {
+    let arguments = cli_restore_arguments(world, &scope, &file);
+    run_cli_as(world, &node, arguments, &user, &password).await;
+}
+
+fn cli_restore_arguments(world: &mut ScenarioWorld, scope: &str, file: &str) -> Vec<String> {
+    let archive = archive_path(world, file);
     let mut arguments = vec!["restore".to_string()];
-    for argument in expand_placeholders(world, &scope).split_whitespace() {
+    for argument in expand_placeholders(world, scope).split_whitespace() {
         arguments.push(argument.to_string());
     }
     arguments.extend([
@@ -1309,7 +1330,7 @@ async fn when_cli_restores(world: &mut ScenarioWorld, scope: String, file: Strin
         "--format".to_string(),
         "json".to_string(),
     ]);
-    run_cli(world, &node, arguments).await;
+    arguments
 }
 
 /// Samples public executor gauges and process heap statistics only while the public CLI restores.
@@ -1331,9 +1352,9 @@ async fn when_cli_restores_with_memory_measurements(
     when_cli_restores(world, scope, file.clone(), node).await;
     let elapsed = began.elapsed();
     let sampled = sampler.finish().await;
-    sampled.assert_no_bulk_refusal("valid restored state incurs no bulk budget refusal");
+    sampled.assert_no_data_refusal("valid restored state incurs no Data refusal");
     assert_eq!(
-        sampled.bulk_peaks.len(),
+        sampled.held_peaks.len(),
         nodes,
         "each restore target was sampled"
     );
@@ -1367,6 +1388,29 @@ fn then_cli_restore_reference_is_saved(world: &mut ScenarioWorld, placeholder: S
     world
         .placeholders
         .insert(placeholder, reference.to_string());
+}
+
+#[then(expr = "the CLI reports an uncertain restore and saves the execution reference as {string}")]
+fn then_cli_restore_is_uncertain(world: &mut ScenarioWorld, placeholder: String) {
+    let output = last_cli_output(world);
+    let document = cli_json(output);
+    assert_eq!(output.status.code(), Some(3), "the CLI report: {document}");
+    assert_eq!(document["error"]["code"], "RESTORE_OUTCOME_UNKNOWN");
+    let reference = document["error"]["execution_reference"]
+        .as_str()
+        .assured("the uncertain restore report carries its execution reference");
+    let reference = CommandExecutionReference::parse(reference)
+        .assured("the reported reference is a valid recovery identity");
+    world
+        .placeholders
+        .insert(placeholder, reference.to_string());
+}
+
+#[then(expr = "the CLI restore report uses execution reference {string}")]
+fn then_cli_restore_report_uses_reference(world: &mut ScenarioWorld, expected: String) {
+    let expected = expand_placeholders(world, &expected);
+    let report = cli_restore_report(world);
+    assert_eq!(report["execution_reference"], expected);
 }
 
 fn succeeded_restore(world: &ScenarioWorld) -> serde_json::Value {
@@ -1591,6 +1635,20 @@ fn then_cli_dry_run_planned(world: &mut ScenarioWorld, domain: String, versions:
         planned["planned_models"].is_object(),
         "a dry run reports the domain's model run: {report}"
     );
+}
+
+/// Reads what the report of a successful restore the CLI ran says about one domain, by `pointer =
+/// literal` lines.
+#[then(expr = "the CLI restore reports domain {string} where")]
+fn then_cli_restore_reports_domain_where(
+    world: &mut ScenarioWorld,
+    domain: String,
+    #[step] step: &Step,
+) {
+    let domain = expand_placeholders(world, &domain);
+    let expected = expand_placeholders(world, docstring(step));
+    let report = succeeded_restore(world);
+    crate::assert_json_values(&expected, &reported_domain(&report, &domain));
 }
 
 #[then(
@@ -2111,6 +2169,22 @@ async fn when_restore_is_streamed_until_its_outcome_is_known(
     world.last_restore_end = Some(RestoreStreamEnd::learned_by_probe(end));
 }
 
+/// A restore that waits for something the scenario holds answers nothing meanwhile. An answer ends
+/// the step at once and is named.
+#[then(expr = "the background restore stream remains pending for {string}")]
+async fn then_background_restore_remains_pending(world: &mut ScenarioWorld, duration: String) {
+    let duration =
+        nervix_models::parse_duration_text(&duration).assured("the scenario names a duration");
+    let background = world
+        .background_restore
+        .as_mut()
+        .assured("a preceding step streamed a restore in the background");
+    let ended = nervix_primitives::time::timeout(duration, &mut background.task).await;
+    if let Ok(ended) = ended {
+        panic!("the restore was answered while the scenario held it back: {ended:?}");
+    }
+}
+
 /// Holds the initial admission across a scenario-controlled leadership transfer.
 #[then(
     expr = "the background restore's reference lookup is held on node {string} before admission"
@@ -2628,8 +2702,8 @@ async fn given_large_native_metadata(world: &mut ScenarioWorld, source: String, 
     off_the_runner(move || with_large_native_metadata(&source, &target)).await;
 }
 
-/// Copies the archive at `source` to `target` with its parametrizer and ingestor branch lifecycles
-/// and its Kafka offsets each enlarged above 32 MiB.
+/// Copies the archive at `source` to `target` with its parametrizer, ingestor, and processor
+/// branch lifecycles and its Kafka offsets each enlarged above 32 MiB.
 fn with_large_native_metadata(source: &Path, target: &Path) {
     use nervix_backup::{
         BranchLifecycleEntry, KafkaOffsetsRecord, KafkaPartitionOffset, StateField, StateValue,
@@ -2640,14 +2714,17 @@ fn with_large_native_metadata(source: &Path, target: &Path) {
     for (path, bytes) in &copy.sections {
         if path.contains("/state/branch_lifecycle/ingestor/metric_ingestor/")
             || path.contains("/state/branch_lifecycle/parametrizer/by_tenant/")
+            || path.contains("/state/branch_lifecycle/wasm_processor/filter_even_rows/")
         {
             let mut record = BranchLifecycleRecord::decode(path, bytes)
                 .assured("the fixture lifecycle is current");
             let last_ingestion = record
                 .branches
-                .first()
+                .last()
                 .assured("the owner captured an active branch")
-                .last_ingestion;
+                .last_ingestion
+                .checked_add(Duration::from_millis(1))
+                .assured("synthetic lifecycle timestamp stays in range");
             for index in 0..1024_u64 {
                 record.branches.push(BranchLifecycleEntry {
                     key: nervix_models::BranchKeyFields::Direct(
@@ -2689,8 +2766,8 @@ fn with_large_native_metadata(source: &Path, target: &Path) {
     }
     assert_eq!(
         replaced.len(),
-        3,
-        "parametrizer lifecycle, ingestor lifecycle, and Kafka offsets records were enlarged"
+        4,
+        "parametrizer, ingestor, processor lifecycles, and Kafka offsets records were enlarged"
     );
     write_archive(&copy, &replaced, target);
 }

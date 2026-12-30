@@ -105,6 +105,62 @@ Feature: Web console Plexus REPL
     And selector ".terminal" contains "{{domain}} status=Stopped"
     And selector ".terminal" is scrolled to bottom
 
+  # Each branch of the window keeps the row it was sent, which is larger than the 1 KiB it asked for.
+  @domain_memory
+  Scenario Outline: Web console shows what a graph holds beside its memory request and its state limit
+    Given a repeated text placeholder "filler" of 16384 bytes is prepared
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA orders ( tenant STRING, body STRING );
+      CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( tenant string, body string );
+      CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA orders;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 2 EVICT LRU;
+      CREATE RELAY incoming SCHEMA orders PARAMETRIZED BY by_tenant;
+      CREATE RELAY recent SCHEMA orders PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge console-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/orders';
+      CREATE HTTP ENDPOINT INGESTOR intake FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR latest FROM incoming WIDTH 100 MESSAGES STEP 100 MESSAGES
+        MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant
+        MEMORY REQUEST 1KiB
+        TO recent SET tenant = FIRST(input.tenant), body = FIRST(input.body);
+      START;
+      """
+    And http payload is posted to node "node-1" with host "console-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"acme","body":"{{filler}}"}
+      """
+    And http payload is posted to node "node-1" with host "console-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"beta","body":"{{filler}}"}
+      """
+    Then within "30s" DESCRIBE DOMAIN on node "node-1" contains
+      """
+      window state: the fullest of 2 copies takes
+      """
+    When the web console is opened on the leader node
+    Then selector ".topbar-status .pill.ok" contains "CONNECTED"
+    And selector ".prompt-row" contains "{{domain}}"
+    When selector ".prompt-row input" is filled with "DESCRIBE DOMAIN;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".terminal" contains "window processor latest: holds"
+    And selector ".terminal" contains "; planned 2KiB"
+    And selector ".terminal" contains "window state: the fullest of 2 copies takes"
+    And selector ".terminal" contains "of MAX STATE SIZE 1MiB"
+    And selector ".terminal" contains "server node-1: all domains hold"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: Web console lets the server decide which commands need a selected domain
     Given a <cluster_size> node nervix cluster is started
     When the web console is opened on the leader node
@@ -271,9 +327,9 @@ Feature: Web console Plexus REPL
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "created domain 'production'"
     And selector ".prompt-row" contains "production"
-    When selector ".prompt-row input" is filled with "BEGIN; CREATE HTTP CLIENT http_main CONFIG { 'endpoint' = 'http://example.com/a;b', 'timeout_ms' = 5000}; CREATE SCHEMA notification ( user_id I64 ); COMMIT"
+    When selector ".prompt-row input" is filled with "BEGIN; CREATE HTTP CLIENT http_main CONFIG { endpoint = 'http://example.com/a;b', timeout_ms = 5000}; CREATE SCHEMA notification ( user_id I64 ); COMMIT"
     And selector ".prompt-row input" is pressed with "Enter"
-    Then selector ".terminal" contains "BEGIN; CREATE HTTP CLIENT http_main CONFIG { 'endpoint' = 'http://example.com/a;b', 'timeout_ms' = 5000}; CREATE SCHEMA notification ( user_id I64 ); COMMIT"
+    Then selector ".terminal" contains "BEGIN; CREATE HTTP CLIENT http_main CONFIG { endpoint = 'http://example.com/a;b', timeout_ms = 5000}; CREATE SCHEMA notification ( user_id I64 ); COMMIT"
     And selector ".terminal" contains "quiesce level: DYNAMIC"
     When selector ".prompt-row input" is filled with "SHOW CREATE SCHEMA notification"
     And selector ".prompt-row input" is pressed with "Enter"
@@ -854,7 +910,7 @@ Feature: Web console Plexus REPL
     Given the leader node is configured with these Plexus commands
       """
       CREATE HASH MAP lookup_by_id KEY id FROM RESOURCE lookup_bundle VERSION 1 PATH 'lookup.jsonl' DECODE USING lookup_codec;
-      CREATE HTTP CLIENT lookup_store MOUNT lookup_bundle VERSION 1 CONFIG {'endpoint' = 'http://127.0.0.1:1', 'timeout_ms' = 5000};
+      CREATE HTTP CLIENT lookup_store MOUNT lookup_bundle VERSION 1 CONFIG {endpoint = 'http://127.0.0.1:1', timeout_ms = 5000};
       """
     When selector ".resource-dialog .file-upload-input" uploads resource directory "lookup_v2"
     Then selector ".resource-upload-status" contains "uploaded resource version 2"
@@ -1976,7 +2032,7 @@ Feature: Web console Plexus REPL
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
-      CREATE ZEROMQ CLIENT zeromq_main CONFIG { 'addr' = '{{zeromq_emit_addr}}', 'bind' = 'false', 'max_message_size' = '16777216' };
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG { addr = '{{zeromq_emit_addr}}', bind = 'false', max_message_size = '16777216' };
       CREATE ZEROMQ PUSH EMITTER zeromq_notifications FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
@@ -2005,7 +2061,7 @@ Feature: Web console Plexus REPL
       CREATE SCHEMA notification ( user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE HTTP CLIENT http_main CONFIG { 'endpoint' = 'http://example.com/ingest', 'timeout_ms' = 5000};
+      CREATE HTTP CLIENT http_main CONFIG { endpoint = 'http://example.com/ingest', timeout_ms = 5000};
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
@@ -2077,18 +2133,18 @@ Feature: Web console Plexus REPL
       CREATE RELAY connected_sessions SCHEMA activity PARAMETRIZED BY by_iot_device_activity;
       CREATE RELAY location_distance_alerts SCHEMA activity PARAMETRIZED BY by_iot_device_activity;
       CREATE KAFKA CLIENT kafka_auth CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE MQTT CLIENT mqtt_devices CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
-      CREATE NATS CLIENT nats_edge CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
+      CREATE MQTT CLIENT mqtt_devices CONFIG { addr = 'mqtt://127.0.0.1:1883' };
+      CREATE NATS CLIENT nats_edge CONFIG { addr = 'nats://127.0.0.1:4222', max_message_size = 1048576 };
       CREATE S3 CLIENT s3_lakehouse CONFIG {
-        'endpoint' = 'http://127.0.0.1:9900',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = 'http://127.0.0.1:9900',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT lakehouse_catalog CONFIG {
-        'uri' = 'http://127.0.0.1:8181',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = 'http://127.0.0.1:8181',
+        warehouse = 's3://nervix-iceberg/warehouse'
       }; CREATE MQTT TOPIC INGESTOR iot_device_activity
         FROM mqtt_devices TOPIC 'datalake/device_activity' INSTANCES 2 SESSION CLEAN QOS 0 MODE NO ACK
         ON QUIESCE DROP DECODE USING activity_codec
@@ -2399,7 +2455,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY normal_telemetry SCHEMA telemetry PARAMETRIZED BY by_device_repartition;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT telemetry_ingress ON edge PATH '/telemetry';
-      CREATE REDIS CLIENT redis_alerts POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = 'redis://127.0.0.1:6379/' }; CREATE HTTP ENDPOINT INGESTOR http_telemetry
+      CREATE REDIS CLIENT redis_alerts POOL SIZE MIN 1 MAX 4 CONFIG { addr = 'redis://127.0.0.1:6379/' }; CREATE HTTP ENDPOINT INGESTOR http_telemetry
         FROM telemetry_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING telemetry_codec
         TO telemetry_by_site

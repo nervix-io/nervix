@@ -3,7 +3,8 @@
 //! that a replica catches every branch up with its owner however catalog reads, fetches and
 //! announcements are lost, repeated or reordered, however often a branch's state is replaced by
 //! one whose revisions start over, in whichever order the two nodes install the schedules that name
-//! the new states, and when an installation on the replica's node fails first.
+//! the new states, and when an installation on the replica's node fails first, and tells the owner
+//! of every copy the owner waits for.
 //! May depend on: the replica's branch checkpoints, the owner's catalog, typed branch keys and the
 //! branches a lifecycle names.
 //! Must not know: the interconnect, storage, or how a checkpoint is installed.
@@ -233,6 +234,74 @@ fn a_failed_step_is_planned_again_with_what_was_learned() {
             "{outcome:?}"
         );
     }
+}
+
+/// What told the owner of a replica's copy can be lost with the replica task that was to repeat it.
+/// An owner that waits for the copy lists it as one it waits for, and the replica tells it once
+/// more, once.
+#[test]
+fn a_checkpoint_the_owner_waits_for_is_acknowledged_although_it_is_held_already() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let acme = tenant("acme");
+    let beta = tenant("beta");
+    let _acme_entry = catalog.register(acme.clone(), state(), 3);
+    let _beta_entry = catalog.register(beta.clone(), state(), 3);
+    let lifecycle = named(&[acme.clone(), beta]);
+    let mut replica = ReplicaBranchCheckpoints::default();
+    read_catalog(&mut replica, &catalog);
+    replica.follow_lifecycle(None, &lifecycle);
+    for planned in replica.plan(&lifecycle) {
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(3))));
+    }
+
+    catalog.begin_wait(&acme);
+    read_catalog(&mut replica, &catalog);
+    let acknowledged = BranchStep {
+        acknowledge: true,
+        ..step(&acme, Some(Held::Revision(rev(3))), 3)
+    };
+    let planned = replica.plan(&lifecycle);
+    assert_eq!(planned, vec![acknowledged.clone()]);
+    for failed in planned {
+        replica.settle(failed, StepOutcome::Failed(Some(Held::Revision(rev(3)))));
+    }
+
+    let planned = replica.plan(&lifecycle);
+    assert_eq!(
+        planned,
+        vec![acknowledged],
+        "an acknowledgement that failed is still owed"
+    );
+    for told in planned {
+        replica.settle(told, StepOutcome::Settled(Held::Revision(rev(3))));
+    }
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(replica.plan(&lifecycle), Vec::new());
+}
+
+/// The list that names a branch and the catalog that lists its checkpoint reach a replica on their
+/// own, so it can read that the owner waits for a branch it does not know yet.
+#[test]
+fn a_branch_the_owner_waits_for_is_acknowledged_once_the_lifecycle_names_it() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let acme = tenant("acme");
+    let _entry = catalog.register(acme.clone(), state(), 3);
+    catalog.begin_wait(&acme);
+    let without_acme = named(&[]);
+    let with_acme = named(std::slice::from_ref(&acme));
+    let mut replica = ReplicaBranchCheckpoints::default();
+    replica.follow_lifecycle(None, &without_acme);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(replica.plan(&without_acme), Vec::new());
+
+    replica.follow_lifecycle(Some(&without_acme), &with_acme);
+    assert_eq!(
+        replica.plan(&with_acme),
+        vec![BranchStep {
+            acknowledge: true,
+            ..step(&acme, None, 3)
+        }]
+    );
 }
 
 /// Each node installs a schedule on its own, so a replica can read of the state of a reset before
@@ -618,6 +687,114 @@ fn a_dropped_branch_is_read_again_from_this_nodes_copy_once_named_again() {
     assert_eq!(replica.plan(&with_acme), vec![step(&acme, None, 2)]);
 }
 
+/// A sync counts a copy only for the state it belongs to.
+#[nervix_primitives::test]
+async fn a_new_state_this_node_holds_nothing_of_is_lacking() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let acme = tenant("acme");
+    let lifecycle = named(std::slice::from_ref(&acme));
+    let ended = catalog.register(acme.clone(), guest_state(generation(1)), 30);
+    let mut replica = ReplicaBranchCheckpoints::default();
+    replica.follow_lifecycle(None, &lifecycle);
+    read_catalog(&mut replica, &catalog);
+    for planned in replica.plan(&lifecycle) {
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(30))));
+    }
+    assert_eq!(replica.look_again_at_lacking(&lifecycle).await, 0);
+
+    let _fresh = catalog.register(acme.clone(), guest_state(generation(2)), 1);
+    drop(ended);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(
+        replica.look_again_at_lacking(&lifecycle).await,
+        1,
+        "a sync does not count a copy of the state the reset ended"
+    );
+    for planned in replica.plan(&lifecycle) {
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(1))));
+    }
+    assert_eq!(replica.look_again_at_lacking(&lifecycle).await, 0);
+}
+
+/// An owner lists the state of a branch as the branch begins, at revision zero. A guest that has not
+/// saved by then has no copy to give, so its replica is as complete as it can be, until the owner
+/// lists the first save.
+#[nervix_primitives::test]
+async fn a_state_without_a_save_is_lacking_from_its_first_save_on() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let acme = tenant("acme");
+    let guest = guest_state(generation(1));
+    let lifecycle = named(std::slice::from_ref(&acme));
+    let entry = catalog.register(acme.clone(), guest, 0);
+    let mut replica = ReplicaBranchCheckpoints::default();
+    replica.follow_lifecycle(None, &lifecycle);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(
+        replica.look_again_at_lacking(&lifecycle).await,
+        1,
+        "this node has not asked for the state yet"
+    );
+    for planned in replica.plan(&lifecycle) {
+        replica.settle(planned, StepOutcome::Settled(Held::NothingSaved(rev(0))));
+    }
+    assert_eq!(replica.look_again_at_lacking(&lifecycle).await, 0);
+    assert_eq!(replica.plan(&lifecycle), Vec::new());
+
+    entry.record(1);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(
+        replica.look_again_at_lacking(&lifecycle).await,
+        1,
+        "the guest has saved something meanwhile"
+    );
+    let first_save = BranchStep {
+        state: guest,
+        ..step(&acme, Some(Held::NothingSaved(rev(0))), 1)
+    };
+    assert_eq!(replica.plan(&lifecycle), vec![first_save]);
+    assert_eq!(
+        Held::NothingSaved(rev(0)).after_revision(),
+        None,
+        "this node asks for the first save as one that holds nothing"
+    );
+}
+
+/// A sync waits until no branch the owner listed is missing on the replica. A round can end with
+/// one missing: its step failed, or the owner had nothing newer to give when it was asked.
+#[nervix_primitives::test]
+async fn a_round_counts_the_branches_it_left_behind_and_looks_at_them_again() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let acme = tenant("acme");
+    let beta = tenant("beta");
+    let unnamed = tenant("unnamed");
+    let _acme_entry = catalog.register(acme.clone(), state(), 3);
+    let _beta_entry = catalog.register(beta.clone(), state(), 4);
+    let _unnamed_entry = catalog.register(unnamed, state(), 5);
+    let lifecycle = named(&[acme.clone(), beta.clone()]);
+    let mut replica = ReplicaBranchCheckpoints::default();
+    replica.follow_lifecycle(None, &lifecycle);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(
+        replica.look_again_at_lacking(&lifecycle).await,
+        2,
+        "this node looked at neither branch yet, and may not hold one the lifecycle does not name"
+    );
+
+    for planned in replica.plan(&lifecycle) {
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(3))));
+    }
+    assert_eq!(
+        replica.look_again_at_lacking(&lifecycle).await,
+        1,
+        "the owner gave an older checkpoint of one branch than it listed"
+    );
+    let again = step(&beta, Some(Held::Revision(rev(3))), 4);
+    assert_eq!(replica.plan(&lifecycle), vec![again.clone()]);
+    replica.settle(again, StepOutcome::Settled(Held::Revision(rev(4))));
+    assert_eq!(replica.look_again_at_lacking(&lifecycle).await, 0);
+    assert_eq!(replica.plan(&lifecycle), Vec::new());
+}
+
 /// The branches the property draws from, the absent key for unparametrized work among them.
 const PROPERTY_BRANCHES: usize = 4;
 
@@ -643,6 +820,9 @@ enum Operation {
     /// The owner announces a branch's revision, or one it announced earlier, to the replica.
     Announce(usize),
     AnnounceStale(usize),
+    /// The owner begins to wait until the replica tells it that it holds a branch's checkpoint, as
+    /// if nothing the replica said so far had reached it.
+    Await(usize),
     /// The replica runs a round: it reads the catalog unless the read is lost, takes the
     /// announcements, and each planned step fails when its bit in `failures` is set.
     Round {
@@ -665,6 +845,8 @@ enum Operation {
 impl Operation {
     /// The bit of a start's opcode that makes it a reset.
     const RESET: u8 = 0x40;
+    /// The bit of a publication's opcode that has the owner wait for the branch instead.
+    const AWAITS: u8 = 0x40;
     /// The bit of the opcode of the owner's installation that makes it the replica's failed swap.
     const SWAP_FAILS: u8 = 0x40;
     /// The bit of the opcode of a round, or of an installation, that loses the round's catalog
@@ -679,6 +861,7 @@ impl Operation {
             let operation = match opcode % 12 {
                 0 if opcode & Self::RESET != 0 => Self::Reset(branch),
                 0 => Self::Start(branch),
+                1 if opcode & Self::AWAITS != 0 => Self::Await(branch),
                 1 => Self::Publish(branch),
                 2 => Self::Stop(branch),
                 3 => Self::ReplaceCatalog,
@@ -726,7 +909,7 @@ struct StateOfBranch {
     generation: WasmStateGeneration,
 }
 
-/// One revision the owner announced.
+/// One revision of a branch's state that the owner told the replica of or waits for.
 #[derive(Debug, Clone, Copy)]
 struct Announcement {
     generation: WasmStateGeneration,
@@ -786,6 +969,9 @@ struct CatchUpProperty {
     inbox: BTreeMap<usize, Announcement>,
     /// Every revision the owner announced for each branch, newest last.
     announced: BTreeMap<usize, Vec<Announcement>>,
+    /// What the owner waits to hear that the replica holds. It hears only what the replica says
+    /// after the wait began.
+    awaited: BTreeMap<usize, Announcement>,
     replica: ReplicaBranchCheckpoints,
 }
 
@@ -810,6 +996,7 @@ impl CatchUpProperty {
             replica_store: BTreeMap::new(),
             inbox: BTreeMap::new(),
             announced: BTreeMap::new(),
+            awaited: BTreeMap::new(),
             replica: ReplicaBranchCheckpoints::default(),
         }
     }
@@ -829,6 +1016,7 @@ impl CatchUpProperty {
             Operation::Publish(branch) => self.publish(branch),
             Operation::Stop(branch) => {
                 self.live.remove(&branch);
+                self.awaited.remove(&branch);
             }
             Operation::ReplaceCatalog => self.replace_catalog(),
             Operation::Name(branch) => {
@@ -857,6 +1045,7 @@ impl CatchUpProperty {
                     self.receive_announcement(branch, stale);
                 }
             }
+            Operation::Await(branch) => self.await_replica(branch),
             Operation::Round {
                 catalog_lost,
                 failures,
@@ -881,6 +1070,34 @@ impl CatchUpProperty {
             lsm,
         );
         self.live.insert(branch, OwnerBranch { lsm, registration });
+        // The catalog forgets that anyone waited for the state before this one.
+        self.awaited.remove(&branch);
+    }
+
+    /// The owner waits until the replica tells it that it holds the checkpoint the state of
+    /// `branch` is at now. A wait that goes on already stays the one it was.
+    fn await_replica(&mut self, branch: usize) {
+        let Some(owned) = self.live.get(&branch) else {
+            return;
+        };
+        self.catalog.begin_wait(&self.branches[branch]);
+        self.awaited.entry(branch).or_insert(Announcement {
+            generation: self.owner_schedule.of(branch),
+            lsm: owned.lsm,
+        });
+    }
+
+    /// The replica tells the owner that it holds revision `held` of the state `branch` has in
+    /// `generation`, which ends a wait for that one or an earlier one.
+    fn hear(&mut self, branch: usize, generation: WasmStateGeneration, held: Held) {
+        let Some(awaited) = self.awaited.get(&branch) else {
+            return;
+        };
+        if awaited.generation != generation || !held.covers(rev(awaited.lsm)) {
+            return;
+        }
+        self.awaited.remove(&branch);
+        self.catalog.end_wait(&self.branches[branch]);
     }
 
     fn owner_installs(&mut self) {
@@ -1042,6 +1259,9 @@ impl CatchUpProperty {
             return StepOutcome::Failed(Some(held));
         }
         if held.covers(planned.target) {
+            if planned.acknowledge {
+                self.hear(branch, generation, held);
+            }
             return StepOutcome::Settled(held);
         }
         if self.owner_schedule.of(branch) != generation {
@@ -1061,7 +1281,10 @@ impl CatchUpProperty {
         }
         self.replica_store
             .insert(StateOfBranch { branch, generation }, owned.lsm);
-        StepOutcome::Settled(Held::Revision(rev(owned.lsm)))
+        // A replica tells its owner of every copy it installs.
+        let installed = Held::Revision(rev(owned.lsm));
+        self.hear(branch, generation, installed);
+        StepOutcome::Settled(installed)
     }
 
     /// What the replica records as held of a state never differs from what its storage holds of
@@ -1078,11 +1301,15 @@ impl CatchUpProperty {
 
     /// Once the owner stops changing, the replica installs its lifecycle and every read and fetch
     /// succeeds, the replica holds the current state of every branch its lifecycle names at the
-    /// owner's revision. It takes the owner's last offer before it installs the newest schedule,
-    /// and nothing but that installation, or its repetition, starts another round.
+    /// owner's revision, and has told the owner so where the owner waits for it. It takes the
+    /// owner's last offer before it installs the newest schedule, and nothing but that
+    /// installation, or its repetition, starts another round.
     fn converge(&mut self, last_installation: LastInstallation) {
         self.sync_lifecycle();
         self.owner_installs();
+        for branch in 0..PROPERTY_BRANCHES {
+            self.await_replica(branch);
+        }
         self.round(false, 0);
         self.check_held();
         match last_installation {
@@ -1103,6 +1330,10 @@ impl CatchUpProperty {
                 self.stored(*branch, current),
                 Held::Revision(rev(owned.lsm)),
                 "the replica holds every named branch's current state at its owner's revision"
+            );
+            assert!(
+                !self.awaited.contains_key(branch),
+                "the owner hears of every copy it waits for"
             );
         }
         assert!(

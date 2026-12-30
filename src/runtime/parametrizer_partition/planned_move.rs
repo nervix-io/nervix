@@ -24,7 +24,7 @@
 
 use std::ops::{Deref, DerefMut};
 
-use nervix_interconnect::{HandoffRelease, RetryEnd};
+use nervix_interconnect::HandoffRelease;
 use nervix_models::{CoordinationIdentity, NodeUnitRef};
 use nervix_primitives::sync::MutexGuard;
 
@@ -94,20 +94,6 @@ impl BranchOwnershipError {
         };
         Some(awaited)
     }
-
-    /// Whether the owner that `failure` kept from answering a question may still answer it: only
-    /// the exchange with it failed, and it has not left the cluster. An owner that refused, or one
-    /// this node no longer names, decides nothing for the question before a move ends or another
-    /// owner takes over.
-    pub(in crate::runtime) fn same_owner_may_answer(failure: &Report<Self>) -> bool {
-        let Self::Request = failure.current_context() else {
-            return false;
-        };
-        !matches!(
-            RetryEnd::after(failure),
-            Some(RetryEnd::MemberLeft | RetryEnd::TransportStopped)
-        )
-    }
 }
 
 /// How an asker stands to the move that kept the owner of a partition from deciding.
@@ -169,10 +155,12 @@ impl ParametrizerPartitionService {
         ))
     }
 
-    /// Why this partition could not take a key over from its previous partition. When that one
-    /// rests while a move takes it away, whoever asked waits for the move. The answer names this
-    /// node as well, because the next question comes here again, and this node can learn of the
-    /// partition's next owner before or after the one that asks.
+    /// Why this partition got no answer from the other one of a key's two: from its previous
+    /// partition when it was to take the key over, or from the partition it gave the key to when a
+    /// record needs the key here. When that one rests while a move takes it away, whoever asked
+    /// waits for the move. The answer names this node as well, because the next question comes here
+    /// again, and this node can learn of the partition's next owner before or after the one that
+    /// asks.
     pub(super) fn claim_failure(
         &self,
         error: &Report<PartitionClaimError>,
@@ -239,7 +227,7 @@ impl Runtime {
         let Some(owner) = self.installed_partition_owner(service).await else {
             return OwnerReadiness::NotOwner;
         };
-        if service.freeze.is_copied() {
+        if service.freeze.is_copied() || owner.has_successor || owner.swap_pending {
             return OwnerReadiness::Rests;
         }
         OwnerReadiness::Decides(owner)
@@ -279,13 +267,16 @@ impl Runtime {
     ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchOwnershipError> {
         let key = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
         let service = match self.inner.parametrizer_partitions.get(&key) {
-            Some(service) => service.value().clone(),
+            Some(service) => service,
             None => return Err(Report::new(BranchOwnershipError::Unavailable)),
         };
         let _claiming = service.claims.lock().await;
         let Some(owner) = self.installed_partition_owner(&service).await else {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         };
+        if owner.swap_pending {
+            return Err(Report::new(BranchOwnershipError::Unavailable));
+        }
         if !service.freeze.mark_copied(coordination) {
             return Err(Report::new(BranchOwnershipError::MoveEnded));
         }

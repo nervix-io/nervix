@@ -233,7 +233,12 @@ function member<T>(value: T | null): T {
 
 const DISPOSITIONS = new Map<wire.CommandDisposition, string>([
   [wire.CommandDisposition.CommandCompleted, 'completed'],
+  [wire.CommandDisposition.CommandUnchanged, 'unchanged'],
   [wire.CommandDisposition.RequestFailed, 'failed'],
+  [wire.CommandDisposition.UserNotFound, 'user_not_found'],
+  [wire.CommandDisposition.PasswordProfileRefused, 'password_profile_refused'],
+  [wire.CommandDisposition.UserAccessSelfTarget, 'user_access_self_target'],
+  [wire.CommandDisposition.LastEnabledUser, 'last_enabled_user'],
   [wire.CommandDisposition.LeaderRedirect, 'not_leader'],
   [wire.CommandDisposition.TransactionDetached, 'transaction_detached'],
   [wire.CommandDisposition.TransactionTakenOver, 'transaction_taken_over'],
@@ -821,6 +826,21 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
     const unknown = member(outcome.disposition(new wire.OutcomeUnknown()) as wire.OutcomeUnknown | null);
     lines.push(`UNKNOWN cause=${wire.UnknownOutcomeCause[member(unknown.cause())]}`);
   }
+  if (outcome.dispositionType() === wire.CommandDisposition.UserNotFound) {
+    const refused = member(outcome.disposition(new wire.UserNotFound()) as wire.UserNotFound | null);
+    lines.push(`USER_NOT_FOUND name=${member(refused.name())}`);
+  }
+  if (outcome.dispositionType() === wire.CommandDisposition.PasswordProfileRefused) {
+    const refused = member(outcome.disposition(new wire.PasswordProfileRefused()) as wire.PasswordProfileRefused | null);
+    lines.push(`PASSWORD_PROFILE_REFUSED reason=${wire.PasswordProfileRefusal[member(refused.reason())]}`);
+  }
+  if (outcome.dispositionType() === wire.CommandDisposition.UserAccessSelfTarget) {
+    const refused = member(outcome.disposition(new wire.UserAccessSelfTarget()) as wire.UserAccessSelfTarget | null);
+    lines.push(`USER_ACCESS_SELF_TARGET name=${member(refused.name())}`);
+  }
+  if (outcome.dispositionType() === wire.CommandDisposition.LastEnabledUser) {
+    lines.push('LAST_ENABLED_USER');
+  }
   const archive = outcome.backup();
   if (archive !== null) {
     lines.push(...backupLines(archive));
@@ -835,12 +855,20 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
   if (stopped !== null) lines.push(...stopReportLines(stopped));
   const changed = outcome.stateChange();
   if (changed !== null) lines.push(...stateChangeLines(changed));
+  const warnings = outcome.memoryWarnings();
+  if (warnings !== null) lines.push(...memoryWarningLines(warnings));
+  const memory = outcome.domainMemory();
+  if (memory !== null) lines.push(...domainMemoryLines(memory));
   const status = outcome.clusterStatus();
   if (status !== null) lines.push(...clusterStatusLines(status));
+  const synced = outcome.syncReport();
+  if (synced !== null) lines.push(...syncReportLines(synced));
   const state = outcome.state();
   if (state !== null) lines.push(...stateInspectionLines(state));
   const labels = outcome.entityLabels();
   if (labels !== null) lines.push(...entityLabelLines(labels));
+  const users = outcome.userInspection();
+  if (users !== null) lines.push(...userInspectionLines(users));
   const nodes = outcome.nodeInspection();
   if (nodes !== null) lines.push(...nodeInspectionLines(nodes));
   return lines;
@@ -867,6 +895,8 @@ function restoreReportLines(report: wire.RestoreReport): string[] {
     lines.push(
       `RESTORE_DOMAIN source=${domain.source()} domain=${domain.domain()} resource_versions=${domain.resourceVersions()} models=${domain.models()} planned_models=${planned}`,
     );
+    const warnings = domain.appliedMemoryWarnings();
+    if (warnings !== null) lines.push(...memoryWarningLines(warnings));
   }
   for (let index = 0; index < report.stepsLength(); index += 1) {
     const step = member(report.steps(index));
@@ -891,7 +921,7 @@ function entityText(entity: wire.NodeRef): string {
   return `${wire.ModelKind[member(entity.kind())]}/${entity.name()}`;
 }
 
-/** Renders the node that answered a cluster status and the graphs it loaded. */
+/** Renders the node that answered a cluster status, the graphs it loaded, and any under-replicated stateful units. */
 function clusterStatusLines(status: wire.ClusterStatus): string[] {
   const graphs = member(status.graphs());
   const lines = [`CLUSTER_STATUS node=${status.node()} loaded_revision=${graphs.loadedRevision() ?? 'none'}`];
@@ -899,6 +929,17 @@ function clusterStatusLines(status: wire.ClusterStatus): string[] {
   if (refused !== null) {
     const reason = text(bytesOf((encoding) => refused.reason(encoding)));
     lines.push(`REFUSED_GRAPHS revision=${member(refused.revision())} domain=${refused.domain()} reason=${reason}`);
+  }
+  for (let index = 0; index < status.underReplicatedUnitsLength(); index += 1) {
+    const entry = member(status.underReplicatedUnits(index));
+    const entity = entityText(member(entry.node()));
+    const placement = statePlacement(entry);
+    if (entry.replicas() >= entry.requestedReplicas()) {
+      throw new Error('an under-replicated unit must have replicas < requestedReplicas');
+    }
+    lines.push(
+      `UNDER_REPLICATED domain=${entry.domain()} entity=${entity} placement=${placement} replicas=${entry.replicas()} requested_replicas=${entry.requestedReplicas()}`,
+    );
   }
   return lines;
 }
@@ -1007,6 +1048,376 @@ function stateChangeLines(report: wire.StateChangeReport): string[] {
   }
   lines.push(`STATE_CHANGE_NOT_SHOWN branches=${report.failedBranchesNotShown()}`);
   return lines;
+}
+
+/** Renders how many replicas of each partition a SYNC asked for. */
+function syncReplicasText(level: wire.SyncDurableToReplicas | wire.SyncInMemoryToReplicas): string {
+  switch (level.replicasType()) {
+    case wire.SyncReplicas.CountedReplicas: {
+      const counted = member(level.replicas(new wire.CountedReplicas()) as wire.CountedReplicas | null);
+      return `replicas:${counted.count()}`;
+    }
+    case wire.SyncReplicas.AllReplicas:
+      return 'replicas:all';
+    default:
+      throw new Error(`undeclared sync replicas ${level.replicasType()}`);
+  }
+}
+
+/** Renders where a SYNC asked the state of every partition to be, and on what. */
+function syncLevelText(report: wire.SyncReport): string {
+  switch (report.levelType()) {
+    case wire.SyncLevel.SyncDurableToOwner:
+      return 'durable:owner';
+    case wire.SyncLevel.SyncDurableToReplicas: {
+      const level = member(report.level(new wire.SyncDurableToReplicas()) as wire.SyncDurableToReplicas | null);
+      return `durable:${syncReplicasText(level)}`;
+    }
+    case wire.SyncLevel.SyncInMemoryToReplicas: {
+      const level = member(report.level(new wire.SyncInMemoryToReplicas()) as wire.SyncInMemoryToReplicas | null);
+      return `memory:${syncReplicasText(level)}`;
+    }
+    default:
+      throw new Error(`undeclared sync level ${report.levelType()}`);
+  }
+}
+
+/** Renders what called a SYNC off. */
+function syncCancellationText(cancelled: wire.SyncCancelled): string {
+  switch (cancelled.byType()) {
+    case wire.SyncCancellation.SyncCancelRequested:
+      return 'request';
+    case wire.SyncCancellation.SyncLimitPassed: {
+      const limit = member(cancelled.by(new wire.SyncLimitPassed()) as wire.SyncLimitPassed | null);
+      return `limit:${limit.afterNanos()}`;
+    }
+    case wire.SyncCancellation.SyncDomainStopped:
+      return 'stop';
+    case wire.SyncCancellation.SyncLeadershipLost:
+      return 'leadership';
+    default:
+      throw new Error(`undeclared sync cancellation ${cancelled.byType()}`);
+  }
+}
+
+/** Renders how a SYNC ended. */
+function syncEndingText(report: wire.SyncReport): string {
+  switch (report.endingType()) {
+    case wire.SyncEnding.SyncReached:
+      return 'reached';
+    case wire.SyncEnding.SyncFailed:
+      return 'failed';
+    case wire.SyncEnding.SyncCancelled: {
+      const cancelled = member(report.ending(new wire.SyncCancelled()) as wire.SyncCancelled | null);
+      return `cancelled by=${syncCancellationText(cancelled)}`;
+    }
+    default:
+      throw new Error(`undeclared sync ending ${report.endingType()}`);
+  }
+}
+
+/** Renders a non-empty set of states in the order the frame lists them. */
+function ownershipStatesText(holder: wire.SyncWaitSave | wire.SyncWaitCapacity | wire.UnsavedStates): string {
+  const names: string[] = [];
+  for (let index = 0; index < holder.statesLength(); index += 1) {
+    names.push(member(wire.OwnershipStateComponent[member(holder.states(index))] ?? null));
+  }
+  if (names.length === 0) throw new Error('a sync report names no state');
+  return names.join(',');
+}
+
+/** Renders what an unfinished partition was still waiting for. */
+function syncWaitText(cancelled: wire.PartitionCancelled): string {
+  switch (cancelled.waitingForType()) {
+    case wire.SyncWait.SyncWaitNoOwner:
+      return 'no-owner';
+    case wire.SyncWait.SyncWaitOwner:
+      return 'owner';
+    case wire.SyncWait.SyncWaitSave: {
+      const save = member(cancelled.waitingFor(new wire.SyncWaitSave()) as wire.SyncWaitSave | null);
+      return `save:${ownershipStatesText(save)}`;
+    }
+    case wire.SyncWait.SyncWaitCapacity: {
+      const capacity = member(cancelled.waitingFor(new wire.SyncWaitCapacity()) as wire.SyncWaitCapacity | null);
+      return `capacity:${ownershipStatesText(capacity)}`;
+    }
+    case wire.SyncWait.SyncWaitServers: {
+      const servers = member(cancelled.waitingFor(new wire.SyncWaitServers()) as wire.SyncWaitServers | null);
+      return `servers:${servers.assigned()}`;
+    }
+    case wire.SyncWait.SyncWaitReplicas: {
+      const replicas = member(cancelled.waitingFor(new wire.SyncWaitReplicas()) as wire.SyncWaitReplicas | null);
+      const nodes: string[] = [];
+      for (let index = 0; index < replicas.nodesLength(); index += 1) nodes.push(member(replicas.nodes(index)));
+      if (nodes.length === 0) throw new Error('a sync report names no server it waited for');
+      return `replicas:${nodes.join(',')}`;
+    }
+    default:
+      throw new Error(`undeclared sync wait ${cancelled.waitingForType()}`);
+  }
+}
+
+/** Renders whether one partition reached the level, and why not. */
+function partitionOutcomeText(partition: wire.PartitionSync): string {
+  switch (partition.outcomeType()) {
+    case wire.PartitionSyncOutcome.PartitionReached:
+      return 'reached';
+    case wire.PartitionSyncOutcome.PartitionFailed: {
+      const failed = member(partition.outcome(new wire.PartitionFailed()) as wire.PartitionFailed | null);
+      return `failed reason=${wire.SyncFailure[member(failed.reason())]}`;
+    }
+    case wire.PartitionSyncOutcome.PartitionCancelled: {
+      const cancelled = member(partition.outcome(new wire.PartitionCancelled()) as wire.PartitionCancelled | null);
+      return `cancelled waiting_for=${syncWaitText(cancelled)}`;
+    }
+    default:
+      throw new Error(`undeclared partition outcome ${partition.outcomeType()}`);
+  }
+}
+
+/** Renders how a SYNC ended, how far each partition came and what no save covers. */
+function syncReportLines(report: wire.SyncReport): string[] {
+  const lines = [`SYNC domain=${report.domain()} level=${syncLevelText(report)} ending=${syncEndingText(report)}`];
+  for (let index = 0; index < report.partitionsLength(); index += 1) {
+    const partition = member(report.partitions(index));
+    lines.push(
+      `SYNC_PARTITION entity=${entityText(member(partition.entity()))} unit=${statePlacement(partition)} owner=${partition.owner() ?? 'none'} confirmed=${partition.confirmed()} asked=${partition.asked()} outcome=${partitionOutcomeText(partition)}`,
+    );
+  }
+  for (let index = 0; index < report.unsavedLength(); index += 1) {
+    const unsaved = member(report.unsaved(index));
+    lines.push(`UNSAVED entity=${entityText(member(unsaved.entity()))} states=${ownershipStatesText(unsaved)}`);
+  }
+  return lines;
+}
+
+/** Renders one control group as its hierarchy and its path. */
+function controlGroupText(group: wire.ControlGroup): string {
+  return `${wire.NodeControlGroupHierarchy[member(group.hierarchy())]}:${text(bytesOf((encoding) => group.path(encoding)))}`;
+}
+
+/** Renders what bounds the room of a server. */
+function memoryRoomBoundText(room: wire.MemoryRoom): string {
+  switch (room.boundType()) {
+    case wire.MemoryRoomBound.DataRoom:
+      return 'data';
+    case wire.MemoryRoomBound.AvailableRamRoom:
+      return 'available_ram';
+    case wire.MemoryRoomBound.ControlGroupRoom: {
+      const bound = member(room.bound(new wire.ControlGroupRoom()) as wire.ControlGroupRoom | null);
+      return controlGroupText(member(bound.group()));
+    }
+    default:
+      throw new Error(`undeclared bound of a memory room ${room.boundType()}`);
+  }
+}
+
+/** Renders a figure that a server could not read. */
+function memoryFigureText(missing: wire.MissingMemoryFigure): string {
+  switch (missing.figureType()) {
+    case wire.MemoryFigure.AvailableRamFigure:
+      return 'available_ram';
+    case wire.MemoryFigure.ControlGroupsFigure:
+      return 'control_groups';
+    case wire.MemoryFigure.ControlGroupFigure: {
+      const figure = member(missing.figure(new wire.ControlGroupFigure()) as wire.ControlGroupFigure | null);
+      return `${wire.ControlGroupFigureKind[member(figure.kind())]}:${controlGroupText(member(figure.group()))}`;
+    }
+    default:
+      throw new Error(`undeclared memory figure ${missing.figureType()}`);
+  }
+}
+
+/** Renders a figure of a plan: its bytes, and whether more can be needed. */
+function plannedMemoryText(planned: wire.PlannedMemory | null): string {
+  const figure = member(planned);
+  return `planned=${figure.knownBytes()} at_least=${figure.atLeast()}`;
+}
+
+/** Renders what a change is planned to need that its servers lack, and what is not known yet. */
+function memoryWarningLines(warnings: wire.MemoryWarnings): string[] {
+  const lines: string[] = [];
+  for (let index = 0; index < warnings.shortfallsLength(); index += 1) {
+    const shortfall = member(warnings.shortfalls(index));
+    const room = member(shortfall.room());
+    lines.push(`MEMORY_SHORT server=${shortfall.server()} room=${room.bytes()} bound=${memoryRoomBoundText(room)}`);
+    for (let position = 0; position < room.missingLength(); position += 1) {
+      const missing = member(room.missing(position));
+      lines.push(
+        `MEMORY_ROOM_MISSING figure=${memoryFigureText(missing)} reason=${wire.NodeUnmeasuredReason[member(missing.reason())]}`,
+      );
+    }
+    for (let position = 0; position < shortfall.nodesLength(); position += 1) {
+      const node = member(shortfall.nodes(position));
+      lines.push(
+        `MEMORY_SHORT_NODE entity=${entityText(member(node.node()))} units=${node.units()} ${plannedMemoryText(node.planned())} basis=${wire.PlanBasis[member(node.basis())]} elsewhere=${node.elsewhere() ?? 'none'}`,
+      );
+    }
+  }
+  for (let index = 0; index < warnings.awaitingLength(); index += 1) {
+    const awaiting = member(warnings.awaiting(index));
+    lines.push(
+      `MEMORY_AWAITING entity=${entityText(member(awaiting.node()))} ${plannedMemoryText(awaiting.planned())} basis=${wire.PlanBasis[member(awaiting.basis())]}`,
+    );
+  }
+  for (let index = 0; index < warnings.crowdedLength(); index += 1) {
+    lines.push(crowdedParametrizerLine(member(warnings.crowded(index))));
+  }
+  return lines;
+}
+
+function crowdedParametrizerLine(crowded: wire.CrowdedParametrizer): string {
+  return `MEMORY_CROWDED parametrizer=${crowded.parametrizer()} partitions=${crowded.partitions()} max_branches=${crowded.maxBranches()}`;
+}
+
+/** Renders what is planned for a domain's graph and what each of its servers holds for it. */
+function domainMemoryLines(memory: wire.DomainMemory): string[] {
+  const lines = [
+    `DOMAIN_MEMORY plans=${memory.plansLength()} crowded=${memory.crowdedLength()} branches=${memory.branchesLength()} servers=${memory.serversLength()}`,
+  ];
+  for (let index = 0; index < memory.plansLength(); index += 1) {
+    lines.push(memoryPlanLine(member(memory.plans(index))));
+  }
+  for (let index = 0; index < memory.crowdedLength(); index += 1) {
+    lines.push(crowdedParametrizerLine(member(memory.crowded(index))));
+  }
+  for (let index = 0; index < memory.branchesLength(); index += 1) {
+    lines.push(...liveBranchesLines(member(memory.branches(index))));
+  }
+  for (let index = 0; index < memory.serversLength(); index += 1) {
+    lines.push(...domainMemoryOnServerLines(member(memory.servers(index))));
+  }
+  return lines;
+}
+
+/** Renders what a graph node asks for, and in how many parts its plan comes. */
+function memoryPlanLine(plan: wire.NodeMemoryPlan): string {
+  const parametrizers: string[] = [];
+  for (let index = 0; index < plan.copiesForBranchesOfLength(); index += 1) {
+    parametrizers.push(member(plan.copiesForBranchesOf(index)));
+  }
+  return `MEMORY_PLAN entity=${entityText(member(plan.node()))} request=${plan.request() ?? 'none'} copies_for_branches_of=[${parametrizers.join(',')}] outside_branches=${plan.copyOutsideBranches()} holdings=${plan.holdingsLength()}`;
+}
+
+function liveBranchesLines(branches: wire.LiveBranches): string[] {
+  const head = `LIVE_BRANCHES parametrizer=${branches.parametrizer()} max_branches=${branches.maxBranches()}`;
+  switch (branches.countType()) {
+    case wire.LiveBranchCount.NoBranchRuns: return [`${head} stopped`];
+    case wire.LiveBranchCount.CountedBranches: {
+      const counted = member(branches.count(new wire.CountedBranches()) as wire.CountedBranches | null);
+      const lines = [`${head} counted=${counted.counted()}`];
+      for (let index = 0; index < counted.uncountedLength(); index += 1) {
+        const uncounted = member(counted.uncounted(index));
+        lines.push(`UNCOUNTED_PARTITIONS partitions=${uncounted.partitions()} ${uncountedReason(uncounted)}`);
+      }
+      return lines;
+    }
+    default: throw new Error(`undeclared branch count ${branches.countType()}`);
+  }
+}
+
+/** Why nobody counted the branches of a partition. */
+function uncountedReason(uncounted: wire.UncountedPartitions): string {
+  switch (uncounted.becauseType()) {
+    case wire.UncountedReason.PartitionWithoutServer: return 'without_server';
+    case wire.UncountedReason.PartitionUnanswered: {
+      const unanswered = member(uncounted.because(new wire.PartitionUnanswered()) as wire.PartitionUnanswered | null);
+      return `unanswered server=${unanswered.server()} reason=${text(bytesOf((encoding) => unanswered.reason(encoding)))}`;
+    }
+    case wire.UncountedReason.PartitionNotInstalled: {
+      const waiting = member(uncounted.because(new wire.PartitionNotInstalled()) as wire.PartitionNotInstalled | null);
+      return `not_installed server=${waiting.server()}`;
+    }
+    default: throw new Error(`undeclared reason of uncounted partitions ${uncounted.becauseType()}`);
+  }
+}
+
+function domainMemoryOnServerLines(server: wire.DomainMemoryOnServer): string[] {
+  const head = `DOMAIN_ON_SERVER server=${server.server()}`;
+  switch (server.memoryType()) {
+    case wire.ServerDomainMemory.DomainHoldingsUnavailable: {
+      const unavailable = member(server.memory(new wire.DomainHoldingsUnavailable()) as wire.DomainHoldingsUnavailable | null);
+      const replicas: string[] = [];
+      for (let index = 0; index < unavailable.replicasLength(); index += 1) {
+        replicas.push(entityText(member(unavailable.replicas(index))));
+      }
+      return [
+        `${head} unavailable=${text(bytesOf((encoding) => unavailable.reason(encoding)))} replicas=[${replicas.join(',')}]`,
+      ];
+    }
+    case wire.ServerDomainMemory.DomainHoldings: {
+      const holdings = member(server.memory(new wire.DomainHoldings()) as wire.DomainHoldings | null);
+      return [head, ...nodeMemoryReadingLines(member(holdings.node())), ...domainHoldingsLines(holdings)];
+    }
+    default: throw new Error(`undeclared answer of a server ${server.memoryType()}`);
+  }
+}
+
+function domainHoldingsLines(holdings: wire.DomainHoldings): string[] {
+  const lines: string[] = [];
+  for (let index = 0; index < holdings.memoriesLength(); index += 1) {
+    const held = member(holdings.memories(index));
+    const memory = physicalMemoryText(held.memoryType(), (table) => held.memory(table));
+    const measured = member(held.measured());
+    lines.push(`DOMAIN_HOLDS memory=${memory} known=${measured.knownBytes()} at_least=${measured.atLeast()}`);
+  }
+  for (let index = 0; index < holdings.nodesLength(); index += 1) {
+    lines.push(...graphNodeHoldingsLines(member(holdings.nodes(index))));
+  }
+  return lines;
+}
+
+function graphNodeHoldingsLines(held: wire.GraphNodeHoldings): string[] {
+  const memory = physicalMemoryText(held.memoryType(), (table) => held.memory(table));
+  const lines = [
+    `GRAPH_NODE_HOLDS entity=${entityText(member(held.node()))} memory=${memory} own=${held.ownBytes()} shared=${held.sharedBytes()}`,
+  ];
+  for (let index = 0; index < held.limitedLength(); index += 1) {
+    const limited = member(held.limited(index));
+    lines.push(
+      `LIMITED_USE resource=${wire.LimitedResource[member(limited.resource())]} limit=${limited.limitBytes()} copies=${limited.copies()} used=${limited.usedBytes()} fullest=${limited.fullestBytes()}`,
+    );
+  }
+  for (let index = 0; index < held.buffersLength(); index += 1) {
+    lines.push(connectorBufferLine(member(held.buffers(index))));
+  }
+  return lines;
+}
+
+function connectorBufferLine(buffer: wire.ConnectorBuffer): string {
+  const connector = text(bytesOf((encoding) => buffer.connector(encoding)));
+  const entity = text(bytesOf((encoding) => buffer.entity(encoding)));
+  const name = text(bytesOf((encoding) => buffer.buffer(encoding)));
+  const head = `CONNECTOR_BUFFER connector=${connector} entity=${entity} buffer=${name}`;
+  switch (buffer.measurementType()) {
+    case wire.BufferMeasurement.MeasuredBuffer: {
+      const measured = member(buffer.measurement(new wire.MeasuredBuffer()) as wire.MeasuredBuffer | null);
+      return `${head} bytes=${measured.bytes()}`;
+    }
+    case wire.BufferMeasurement.UnmeasuredBuffer: {
+      const unmeasured = member(buffer.measurement(new wire.UnmeasuredBuffer()) as wire.UnmeasuredBuffer | null);
+      return `${head} bounded_by=${text(bytesOf((encoding) => unmeasured.boundedBy(encoding)))}`;
+    }
+    default: throw new Error(`undeclared measurement of a buffer ${buffer.measurementType()}`);
+  }
+}
+
+function physicalMemoryText(
+  kind: wire.PhysicalMemory,
+  read: (table: wire.WholeGpuMemory | wire.GpuInstanceMemory) => unknown,
+): string {
+  switch (kind) {
+    case wire.PhysicalMemory.ServerRam: return 'server_ram';
+    case wire.PhysicalMemory.WholeGpuMemory: {
+      const gpu = member(read(new wire.WholeGpuMemory()) as wire.WholeGpuMemory | null);
+      return `gpu:${gpu.gpu()}`;
+    }
+    case wire.PhysicalMemory.GpuInstanceMemory: {
+      const instance = member(read(new wire.GpuInstanceMemory()) as wire.GpuInstanceMemory | null);
+      return `gpu_instance:${instance.gpu()}:${instance.instance()}`;
+    }
+    default: throw new Error(`undeclared physical memory ${kind}`);
+  }
 }
 
 /** Renders one frame of a resource upload stream. */
@@ -1276,13 +1687,23 @@ function submissionRowsLines(id: bigint, part: wire.SubmissionRowsPart): string[
     const entry = member(part.incomplete(index));
     const result = member(entry.result());
     const message = bytesOf((encoding) => entry.message(encoding));
-    const causes = ['ack_timed_out', 'rejected', 'interrupted'];
+    const retryAfter = entry.retryAfterNanos();
+    const causes = ['ack_timed_out', 'rejected', 'interrupted', 'throttled', 'not_taken'];
+    const emptyMessageRequired = result === wire.SubmissionRowResult.Interrupted
+      || result === wire.SubmissionRowResult.Throttled
+      || result === wire.SubmissionRowResult.NotTaken;
+    const isThrottled = result === wire.SubmissionRowResult.Throttled;
     if (entry.row() <= previous || entry.row() >= part.rowCount() || causes[result] === undefined
-        || message.length > 256 || (result === wire.SubmissionRowResult.Interrupted && message.length !== 0)) {
+        || message.length > 256 || (emptyMessageRequired && message.length !== 0)
+        || (isThrottled ? (retryAfter === null || retryAfter < 0n) : retryAfter !== null)) {
       throw new Error('invalid submission row entry');
     }
     previous = entry.row();
-    lines.push(`ROW ${entry.row()} ${causes[result]} message=${text(message)}`);
+    if (retryAfter !== null) {
+      lines.push(`ROW ${entry.row()} ${causes[result]} retry_after_nanos=${retryAfter} message=${text(message)}`);
+    } else {
+      lines.push(`ROW ${entry.row()} ${causes[result]} message=${text(message)}`);
+    }
   }
   return lines;
 }
@@ -1294,8 +1715,16 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
       const opened = member(message.body(new wire.SessionOpened()) as wire.SessionOpened | null);
       const validity = opened.commandRetryValidityNanos() ?? 'absent';
       return [
-        `EVENT SESSION_OPENED frame=${opened.frameBytes()} transfer=${opened.transferBytes()} depth=${opened.nestingDepth()} entries=${opened.collectionEntries()} string=${opened.stringBytes()} snapshot_interval_nanos=${opened.snapshotIntervalNanos()} command_retry_validity_nanos=${validity} web_console_request_timeout_nanos=${opened.webConsoleRequestTimeoutNanos()} web_console_connect_timeout_nanos=${opened.webConsoleConnectTimeoutNanos()} web_console_retry_backoff_nanos=${opened.webConsoleRetryBackoffNanos()} web_console_retry_max_backoff_nanos=${opened.webConsoleRetryMaxBackoffNanos()} web_console_restoration_backoff_nanos=${opened.webConsoleRestorationBackoffNanos()} web_console_restore_frame_capacity=${opened.webConsoleRestoreFrameCapacity()}`,
+        `EVENT SESSION_OPENED frame=${opened.frameBytes()} transfer=${opened.transferBytes()} depth=${opened.nestingDepth()} entries=${opened.collectionEntries()} string=${opened.stringBytes()} credential_revision=${member(opened.credentialRevision())} snapshot_interval_nanos=${opened.snapshotIntervalNanos()} command_retry_validity_nanos=${validity} web_console_request_timeout_nanos=${opened.webConsoleRequestTimeoutNanos()} web_console_connect_timeout_nanos=${opened.webConsoleConnectTimeoutNanos()} web_console_retry_backoff_nanos=${opened.webConsoleRetryBackoffNanos()} web_console_retry_max_backoff_nanos=${opened.webConsoleRetryMaxBackoffNanos()} web_console_restoration_backoff_nanos=${opened.webConsoleRestorationBackoffNanos()} web_console_restore_frame_capacity=${opened.webConsoleRestoreFrameCapacity()}`,
       ];
+    }
+    case wire.ServerBody.SessionEnding: {
+      const ending = member(message.body(new wire.SessionEnding()) as wire.SessionEnding | null);
+      if (ending.reasonType() !== wire.SessionEndReason.AuthenticationRevoked) {
+        throw new Error('the corpus session must end with revoked authentication');
+      }
+      member(ending.reason(new wire.AuthenticationRevoked()));
+      return ['EVENT SESSION_ENDING reason=AuthenticationRevoked'];
     }
     case wire.ServerBody.Reply: {
       const reply = member(message.body(new wire.Reply()) as wire.Reply | null);
@@ -1780,7 +2209,11 @@ const run = corpusMode ? Promise.resolve().then(() => corpus(process.argv[3] ?? 
 run.then(
   () => {
     clearTimeout(deadline);
-    process.exit(0);
+    if (corpusMode) {
+      process.exitCode = 0;
+      return;
+    }
+    process.stdout.write('', () => process.exit(0));
   },
   (error: unknown) => {
     process.stderr.write(`probe failed: ${error instanceof Error ? error.stack : String(error)}\n`);
@@ -1804,7 +2237,9 @@ function statePlacement(
     | wire.DescribeUnitRecord
     | wire.DescribeParametrizerUnit
     | wire.PartitionStateChange
-    | wire.FailedBranchChange,
+    | wire.FailedBranchChange
+    | wire.PartitionSync
+    | wire.UnderReplicatedUnit,
 ): string {
   let placement = 'single';
   switch (unit.unitType()) {
@@ -2103,6 +2538,171 @@ function entityLabelLines(value: wire.EntityLabelsInspection): string[] {
   return lines;
 }
 
+/** The reason a memory reading has no value for one figure. */
+function nodeUnmeasured(value: wire.NodeUnmeasured | null): string {
+  return wire.NodeUnmeasuredReason[member(member(value).reason())];
+}
+
+/** One figure of a memory reading, or the reason it has none. */
+function nodeBytesMeasurement(
+  kind: wire.NodeBytesMeasurement,
+  read: (table: wire.NodeMeasuredBytes | wire.NodeUnmeasured) => unknown,
+): string {
+  switch (kind) {
+    case wire.NodeBytesMeasurement.NodeMeasuredBytes: {
+      const measured = member(read(new wire.NodeMeasuredBytes()) as wire.NodeMeasuredBytes | null);
+      return `${member(measured.bytes())}`;
+    }
+    case wire.NodeBytesMeasurement.NodeUnmeasured:
+      return nodeUnmeasured(read(new wire.NodeUnmeasured()) as wire.NodeUnmeasured | null);
+    default: throw new Error(`undeclared memory figure ${kind}`);
+  }
+}
+
+function nodeControlGroupLines(reading: wire.NodeMemoryReading): string[] {
+  if (reading.controlGroupsType() === wire.NodeControlGroupsMeasurement.NodeUnmeasured) {
+    const unmeasured = reading.controlGroups(new wire.NodeUnmeasured()) as wire.NodeUnmeasured | null;
+    return [`NODE_CONTROL_GROUPS ${nodeUnmeasured(unmeasured)}`];
+  }
+  if (reading.controlGroupsType() !== wire.NodeControlGroupsMeasurement.NodeControlGroups) {
+    throw new Error(`undeclared control groups ${reading.controlGroupsType()}`);
+  }
+  const groups = member(reading.controlGroups(new wire.NodeControlGroups()) as wire.NodeControlGroups | null);
+  const lines = [`NODE_CONTROL_GROUPS ${groups.groupsLength()}`];
+  for (let index = 0; index < groups.groupsLength(); index += 1) {
+    const memory = member(groups.groups(index));
+    const limit = nodeBytesMeasurement(memory.limitType(), (table) => memory.limit(table));
+    const used = nodeBytesMeasurement(memory.usedType(), (table) => memory.used(table));
+    const cache = nodeBytesMeasurement(memory.fileCacheType(), (table) => memory.fileCache(table));
+    lines.push(`NODE_CONTROL_GROUP hierarchy=${wire.NodeControlGroupHierarchy[member(memory.hierarchy())]} path=${text(bytesOf((encoding) => memory.path(encoding)))} limit=${limit} used=${used} file_cache=${cache}`);
+  }
+  return lines;
+}
+
+function nodeMemoryLines(row: wire.NodeInspectionRow): string[] {
+  switch (row.memoryType()) {
+    case wire.NodeMemory.NONE: return [];
+    case wire.NodeMemory.NodeMemoryUnavailable: {
+      const unavailable = member(row.memory(new wire.NodeMemoryUnavailable()) as wire.NodeMemoryUnavailable | null);
+      return [`NODE_MEMORY unavailable=${text(bytesOf((encoding) => unavailable.reason(encoding)))}`];
+    }
+    case wire.NodeMemory.NodeMemoryReading:
+      return nodeMemoryReadingLines(member(row.memory(new wire.NodeMemoryReading()) as wire.NodeMemoryReading | null));
+    default: throw new Error(`undeclared node memory ${row.memoryType()}`);
+  }
+}
+
+function nodeMemoryReadingLines(reading: wire.NodeMemoryReading): string[] {
+  const available = nodeBytesMeasurement(reading.availableRamType(), (table) => reading.availableRam(table));
+  const held = member(reading.held());
+  const lines = [
+    `NODE_MEMORY incarnation=${member(reading.incarnation())} observed_at=${member(reading.observedAt())} data_limit=${member(reading.dataLimit())} available_ram=${available}`,
+    `NODE_HELD_MEMORY total=${member(held.total())}`,
+  ];
+  for (let position = 0; position < held.linesLength(); position += 1) {
+    const line = member(held.lines(position));
+    lines.push(`NODE_HELD_LINE holder=${wire.NodeHeldMemoryHolder[member(line.holder())]} bytes=${member(line.bytes())}`);
+  }
+  return [...lines, ...nodeControlGroupLines(reading)];
+}
+
+/** The reason a detected property holds no value. */
+function nodeUndetected(value: wire.NodeUndetected | null): string {
+  return wire.NodeUndetectedReason[member(member(value).reason())];
+}
+
+function nodeTextDetection(
+  kind: wire.NodeTextDetection,
+  read: (table: wire.NodeDetectedText | wire.NodeUndetected) => unknown,
+): string {
+  switch (kind) {
+    case wire.NodeTextDetection.NodeDetectedText: {
+      const detected = member(read(new wire.NodeDetectedText()) as wire.NodeDetectedText | null);
+      return text(bytesOf((encoding) => detected.value(encoding)));
+    }
+    case wire.NodeTextDetection.NodeUndetected:
+      return nodeUndetected(read(new wire.NodeUndetected()) as wire.NodeUndetected | null);
+    default: throw new Error(`undeclared text detection ${kind}`);
+  }
+}
+
+function nodeBytesDetection(
+  kind: wire.NodeBytesDetection,
+  read: (table: wire.NodeDetectedBytes | wire.NodeUndetected) => unknown,
+): string {
+  switch (kind) {
+    case wire.NodeBytesDetection.NodeDetectedBytes: {
+      const detected = member(read(new wire.NodeDetectedBytes()) as wire.NodeDetectedBytes | null);
+      return `${member(detected.bytes())}`;
+    }
+    case wire.NodeBytesDetection.NodeUndetected:
+      return nodeUndetected(read(new wire.NodeUndetected()) as wire.NodeUndetected | null);
+    default: throw new Error(`undeclared bytes detection ${kind}`);
+  }
+}
+
+function nodeGpuPartitionLine(partition: wire.NodeGpuPartition): string {
+  const uuid = nodeTextDetection(partition.uuidType(), (table) => partition.uuid(table));
+  const memory = nodeBytesDetection(partition.memoryType(), (table) => partition.memory(table));
+  let instance: string;
+  switch (partition.instanceType()) {
+    case wire.NodeGpuInstanceDetection.NodeDetectedGpuInstance: {
+      const detected = member(partition.instance(new wire.NodeDetectedGpuInstance()) as wire.NodeDetectedGpuInstance | null);
+      instance = `${member(detected.number())}`;
+      break;
+    }
+    case wire.NodeGpuInstanceDetection.NodeUndetected:
+      instance = nodeUndetected(partition.instance(new wire.NodeUndetected()) as wire.NodeUndetected | null);
+      break;
+    default: throw new Error(`undeclared GPU instance ${partition.instanceType()}`);
+  }
+  return `NODE_GPU_PARTITION uuid=${uuid} instance=${instance} memory=${memory}`;
+}
+
+function nodeGpuDeviceLines(device: wire.NodeGpuDevice): string[] {
+  const uuid = nodeTextDetection(device.uuidType(), (table) => device.uuid(table));
+  switch (device.memoryType()) {
+    case wire.NodeGpuMemory.NodeDedicatedGpuMemory: {
+      const memory = member(device.memory(new wire.NodeDedicatedGpuMemory()) as wire.NodeDedicatedGpuMemory | null);
+      return [`NODE_GPU uuid=${uuid} dedicated=${nodeBytesDetection(memory.bytesType(), (table) => memory.bytes(table))}`];
+    }
+    case wire.NodeGpuMemory.NodePartitionedGpuMemory: {
+      const memory = member(device.memory(new wire.NodePartitionedGpuMemory()) as wire.NodePartitionedGpuMemory | null);
+      const bytes = nodeBytesDetection(memory.bytesType(), (table) => memory.bytes(table));
+      if (memory.partitionsType() === wire.NodeGpuPartitionsDetection.NodeUndetected) {
+        const undetected = memory.partitions(new wire.NodeUndetected()) as wire.NodeUndetected | null;
+        return [`NODE_GPU uuid=${uuid} partitioned=${bytes} partitions=${nodeUndetected(undetected)}`];
+      }
+      if (memory.partitionsType() !== wire.NodeGpuPartitionsDetection.NodeGpuPartitions) {
+        throw new Error(`undeclared GPU partitions ${memory.partitionsType()}`);
+      }
+      const partitions = member(memory.partitions(new wire.NodeGpuPartitions()) as wire.NodeGpuPartitions | null);
+      const lines = [`NODE_GPU uuid=${uuid} partitioned=${bytes} partitions=${partitions.partitionsLength()}`];
+      for (let index = 0; index < partitions.partitionsLength(); index += 1) {
+        lines.push(nodeGpuPartitionLine(member(partitions.partitions(index))));
+      }
+      return lines;
+    }
+    case wire.NodeGpuMemory.NodeHostRamGpuMemory: return [`NODE_GPU uuid=${uuid} host_ram`];
+    default: throw new Error(`undeclared GPU memory ${device.memoryType()}`);
+  }
+}
+
+function nodeGpuLines(properties: wire.NodeDetectedProperties): string[] {
+  switch (properties.gpusType()) {
+    case wire.NodeGpuInventory.NodeNoGpuDevice:
+    case wire.NodeGpuInventory.NodeUndetected: return [];
+    case wire.NodeGpuInventory.NodeGpuDevices: break;
+    default: throw new Error(`undeclared GPU inventory ${properties.gpusType()}`);
+  }
+  const inventory = member(properties.gpus(new wire.NodeGpuDevices()) as wire.NodeGpuDevices | null);
+  const lines: string[] = [];
+  for (let index = 0; index < inventory.devicesLength(); index += 1) {
+    lines.push(...nodeGpuDeviceLines(member(inventory.devices(index))));
+  }
+  return lines;
+}
+
 function nodeInspectionLines(value: wire.NodeInspection): string[] {
   const lines: string[] = [];
   for (let index = 0; index < value.nodesLength(); index += 1) {
@@ -2112,19 +2712,7 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
     if (lost !== null) {
       lines.push(`NODE_LOSS incarnation=${member(lost.incarnation())} since=${member(lost.since())} term=${member(lost.term())}`);
     }
-    if (row.heldMemoryType() === wire.NodeHeldMemory.NodeHeldMemoryReport) {
-      const report = member(row.heldMemory(new wire.NodeHeldMemoryReport()) as wire.NodeHeldMemoryReport | null);
-      lines.push(`NODE_HELD_MEMORY total=${member(report.total())}`);
-      for (let position = 0; position < report.linesLength(); position += 1) {
-        const line = member(report.lines(position));
-        lines.push(`NODE_HELD_LINE holder=${wire.NodeHeldMemoryHolder[member(line.holder())]} bytes=${member(line.bytes())}`);
-      }
-    } else if (row.heldMemoryType() === wire.NodeHeldMemory.NodeHeldMemoryUnavailable) {
-      const unavailable = member(row.heldMemory(new wire.NodeHeldMemoryUnavailable()) as wire.NodeHeldMemoryUnavailable | null);
-      lines.push(`NODE_HELD_MEMORY unavailable=${text(bytesOf((encoding) => unavailable.reason(encoding)))}`);
-    } else if (row.heldMemoryType() !== wire.NodeHeldMemory.NONE) {
-      throw new Error(`undeclared held memory ${row.heldMemoryType()}`);
-    }
+    lines.push(...nodeMemoryLines(row));
     const record = row.record();
     if (record === null) {
       lines.push('NODE_RECORD none');
@@ -2132,11 +2720,65 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
     }
     const properties = member(record.properties());
     const architecture = text(bytesOf((encoding) => properties.architecture(encoding)));
-    lines.push(`NODE_RECORD revision=${member(record.revision())} cpu_count=${record.cpuCount() ?? 'none'} memory_limit=${record.memoryLimit() ?? 'none'} architecture=${architecture}`);
+    lines.push(`NODE_RECORD revision=${member(record.revision())} incarnation=${member(record.incarnation())} cpu_count=${record.cpuCount() ?? 'none'} memory_limit=${record.memoryLimit() ?? 'none'} host_memory=${record.hostMemory() ?? 'none'} architecture=${architecture}`);
+    lines.push(...nodeGpuLines(properties));
     for (let index = 0; index < record.tagsLength(); index += 1) {
       const entry = member(record.tags(index));
       lines.push(`NODE_TAG key=${text(bytesOf((encoding) => entry.key(encoding)))} value=${text(bytesOf((encoding) => entry.value(encoding)))}`);
     }
   }
   return lines;
+}
+
+function userInspectionLines(value: wire.UserInspection): string[] {
+  switch (value.bodyType()) {
+    case wire.UserInspectionBody.UserDirectoryPage: {
+      const page = member(value.body(new wire.UserDirectoryPage()) as wire.UserDirectoryPage | null);
+      const nextAfter = page.nextAfter() ?? 'none';
+      const lines = [`USER_DIRECTORY revision=${page.revision()} next_after=${nextAfter}`];
+      for (let index = 0; index < page.usersLength(); index += 1) {
+        const entry = member(page.users(index));
+        lines.push(`USER_ENTRY name=${member(entry.name())} status=${wire.UserAccessStatus[member(entry.status())]}`);
+      }
+      return lines;
+    }
+    case wire.UserInspectionBody.CurrentUserInspection: {
+      const current = member(value.body(new wire.CurrentUserInspection()) as wire.CurrentUserInspection | null);
+      return [`USER_CURRENT current_user=${member(current.currentUser())}`];
+    }
+    case wire.UserInspectionBody.UserDescription: {
+      const description = member(value.body(new wire.UserDescription()) as wire.UserDescription | null);
+      const policy = member(description.policy());
+      const limits = member(policy.limits());
+      const lines = [
+        `USER_DESCRIPTION name=${member(description.name())} status=${wire.UserAccessStatus[member(description.status())]} revision=${description.revision()} policy=${policy.revision()} limits=${limits.count()}/${limits.keyBytes()}/${limits.valueBytes()}/${limits.bytes()}`,
+      ];
+      for (let index = 0; index < description.labelsLength(); index += 1) {
+        const entry = member(description.labels(index));
+        lines.push(`USER_LABEL key=${text(bytesOf((encoding) => entry.key(encoding)))} value=${text(bytesOf((encoding) => entry.value(encoding)))}`);
+      }
+      return lines;
+    }
+    case wire.UserInspectionBody.UserCreateDeclaration: {
+      const created = member(value.body(new wire.UserCreateDeclaration()) as wire.UserCreateDeclaration | null);
+      const policy = member(created.policy());
+      const limits = member(policy.limits());
+      const lines = [
+        `USER_CREATE_DECLARATION name=${member(created.name())} status=${wire.UserAccessStatus[member(created.status())]} revision=${created.revision()} policy=${policy.revision()} limits=${limits.count()}/${limits.keyBytes()}/${limits.valueBytes()}/${limits.bytes()} declaration=${text(bytesOf((encoding) => created.declaration(encoding)))}`,
+      ];
+      for (let index = 0; index < created.labelsLength(); index += 1) {
+        const entry = member(created.labels(index));
+        lines.push(`USER_LABEL key=${text(bytesOf((encoding) => entry.key(encoding)))} value=${text(bytesOf((encoding) => entry.value(encoding)))}`);
+      }
+      return lines;
+    }
+    case wire.UserInspectionBody.UserInspectionRefused: {
+      const refused = member(value.body(new wire.UserInspectionRefused()) as wire.UserInspectionRefused | null);
+      const detailBytes = refused.detail(flatbuffers.Encoding.UTF8_BYTES);
+      const detail = detailBytes === null ? 'none' : text(detailBytes as Uint8Array);
+      return [`USER_REFUSED reason=${wire.UserInspectionRefusal[member(refused.reason())]} detail=${detail}`];
+    }
+    default:
+      throw new Error(`undeclared user inspection body ${value.bodyType()}`);
+  }
 }

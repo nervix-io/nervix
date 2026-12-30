@@ -34,11 +34,12 @@ use super::{
     BackupKafkaPartitionOffset, PersistedRuntimeStateEntry, RuntimePersistenceError,
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStatePlacement, StateAssignmentAuthority,
     StateAssignmentBinding, StateAssignmentToken, StateAuthorityError, StateCapability,
-    StateReplicationRoles, lsm_sequence::LsmSequence, state_replication::StateReplicationError,
+    StateRebinding, StateReplicationRoles, lsm_sequence::LsmSequence,
+    state_replication::StateReplicationError,
 };
 
 mod unit_originator;
-pub(super) use unit_originator::{CommittedUnitOffset, UnitOffsetOriginator};
+pub(super) use unit_originator::{OffsetReplicaWaitEnd, UnitOffsetOriginator};
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct KafkaOffsetEntrySnapshot {
@@ -392,8 +393,36 @@ impl ReplicatedKafkaOffsetState {
         local_node: Option<&ClusterNodeName>,
         parallelism: usize,
     ) -> KafkaOffsetStateAssignment {
-        let binding = state.assignment.rebind(roles, local_node, parallelism);
+        let binding = state
+            .assignment
+            .rebind(roles, local_node, parallelism, |rebinding| {
+                state.keep_originated_run(rebinding);
+            });
+        state.replication.wake_waiters();
         Self::issue(state, binding)
+    }
+
+    /// Offsets this node committed itself belong to the run it committed them in. Once `rebinding`
+    /// ends that, they are the copy this node holds, and a copy of the next owner's run supersedes
+    /// them whatever its number.
+    fn keep_originated_run(&self, rebinding: StateRebinding) {
+        if rebinding.ends_origination() {
+            self.installed_lineage.store(
+                self.placement.checkpoint_lineage.current().raft_index(),
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    /// The owner run the offsets this node holds under `binding` were committed in: the run its
+    /// installed copy came from on a replica, whichever run the owner is in by now, and this
+    /// placement's own run anywhere else.
+    fn held_run(&self, binding: StateAssignmentBinding) -> nervix_models::CheckpointLineage {
+        if binding.installs_copies() {
+            nervix_models::CheckpointLineage::new(self.installed_lineage.load(Ordering::SeqCst))
+        } else {
+            self.placement.checkpoint_lineage.current()
+        }
     }
 
     /// Bind the offsets to `roles` and hand `unit`, which keeps running on them here, the
@@ -409,17 +438,18 @@ impl ReplicatedKafkaOffsetState {
         parallelism: usize,
         unit: &UnitOffsetOriginator,
     ) -> KafkaOffsetStateAssignment {
-        let binding =
-            state
-                .assignment
-                .rebind_publishing(roles, local_node, parallelism, |binding| {
-                    if let Some(assignment) = binding.token_for(StateCapability::Originate) {
-                        unit.replace(KafkaOffsetStateOriginator {
-                            read: Self::read(state),
-                            assignment,
-                        });
-                    }
-                });
+        let binding = state
+            .assignment
+            .rebind(roles, local_node, parallelism, |rebinding| {
+                state.keep_originated_run(rebinding);
+                if let Some(assignment) = rebinding.issued.token_for(StateCapability::Originate) {
+                    unit.replace(KafkaOffsetStateOriginator {
+                        read: Self::read(state),
+                        assignment,
+                    });
+                }
+            });
+        state.replication.wake_waiters();
         Self::issue(state, binding)
     }
 
@@ -575,19 +605,21 @@ impl KafkaOffsetStateRead {
         })
     }
 
-    /// Encode the offsets this state records, stamped with its revision.
+    /// Encode the offsets this state records, stamped with its revision and the owner run they
+    /// were committed in.
     ///
-    /// The barrier keeps the recorded partitions fixed while they are read. The revision is read
-    /// first, so a commit admitted while the offsets are read is either inside that revision or
-    /// ahead of it, and a later snapshot carries it again.
+    /// The barrier keeps the recorded partitions, and on a replica the installed copy, fixed while
+    /// they are read. The revision is read first, so a commit admitted while the offsets are read
+    /// is either inside that revision or ahead of it, and a later snapshot carries it again.
     pub(super) fn latest_snapshot(
         &self,
     ) -> error_stack::Result<PersistedRuntimeStateEntry, RuntimePersistenceError> {
-        self.state.assignment.serialize(|| {
+        self.state.assignment.serialize_with(|binding| {
+            let lineage = self.state.held_run(binding);
             let lsm = self.state.current_lsm.current();
             let payload = self.state.offsets.load().encode()?;
             Ok(PersistedRuntimeStateEntry {
-                lineage: self.state.placement.checkpoint_lineage.current(),
+                lineage,
                 lsm,
                 payload,
             })
@@ -613,13 +645,21 @@ impl KafkaOffsetStateRead {
         progress.holding(&roles.replica_nodes, lsm) >= roles.required_replica_acks
     }
 
+    /// Whether enough assigned replicas have reported by now that they hold revision `lsm`.
+    fn has_replica_quorum(&self, lsm: u64) -> bool {
+        self.state
+            .replication
+            .with_progress(|progress| self.quorum_holds(progress, lsm))
+    }
+
     /// Wait until enough assigned replicas report holding revision `lsm`.
     ///
     /// A replica that is slow to report costs the commit latency, never failure: the commit waits
-    /// for as long as its replicas live, and a replica that leaves is replaced by one that catches
-    /// up and reports. The wait registers for the next replica report before it reads what the
-    /// replicas hold, so a report that lands in between wakes it. The replicas are the ones
-    /// assigned when each report arrives.
+    /// for as long as its replicas live, and a replica that leaves is either replaced by one that
+    /// catches up and reports or removed from the assignment, which wakes this wait so it sees the
+    /// lowered requirement at once. The wait registers for the next wakeup before it reads what
+    /// the replicas hold and what the assignment requires, so neither a report nor a rebind that
+    /// lands in between can be missed.
     pub(super) async fn wait_for_replica_quorum(&self, lsm: u64) {
         self.state
             .replication
@@ -868,10 +908,19 @@ impl KafkaOffsetStatePersistence {
 
     /// Whether this state holds a revision it has not persisted yet.
     pub(super) fn is_dirty(&self) -> bool {
-        nervix_models::CheckpointRevision::new(
-            self.read.placement().checkpoint_lineage.current(),
-            self.read.current_lsm(),
-        ) > self.last_persisted_revision()
+        self.held_revision() > self.last_persisted_revision()
+    }
+
+    /// The revision a save of this state writes now: how far the offsets it holds have come in the
+    /// owner run that committed them.
+    fn held_revision(&self) -> nervix_models::CheckpointRevision {
+        let state = &self.read.state;
+        state.assignment.serialize_with(|binding| {
+            nervix_models::CheckpointRevision::new(
+                state.held_run(binding),
+                state.current_lsm.current(),
+            )
+        })
     }
 
     pub(super) fn last_persisted_revision(&self) -> nervix_models::CheckpointRevision {
@@ -1234,6 +1283,15 @@ fn write_offset_snapshot(
     }
 }
 
+/// The most one captured offset table takes as it is encoded.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct KafkaOffsetBounds {
+    /// The encoded checkpoint.
+    pub(super) encoded: u64,
+    /// The native serializer's scratch beside it.
+    pub(super) scratch: u64,
+}
+
 impl CapturedKafkaOffsets {
     /// Encode exactly the retained partition topology used to calculate the allocation bound.
     pub(super) fn snapshot(
@@ -1295,9 +1353,61 @@ impl CapturedKafkaOffsets {
         })
     }
 
-    /// Reserve a checked upper bound for the artifact and for native serializer scratch. Neither
+    /// Bytes for a stable reading of the offsets when the encoder needs several passes.
+    pub(super) fn frozen_positions_bytes(&self) -> Option<u64> {
+        let count = self
+            .table
+            .topics
+            .values()
+            .try_fold(0_usize, |count, topic| count.checked_add(topic.len()))?;
+        Some(count.checked_mul(std::mem::size_of::<i64>())?.arch_into())
+    }
+
+    /// Reads each position once in the same order the checkpoint writer takes them.
+    pub(super) fn frozen_positions(
+        &self,
+        bytes: u64,
+        cancellation: &nervix_execution::Cancellation,
+    ) -> error_stack::Result<Vec<i64>, RuntimePersistenceError> {
+        let slot: u64 = std::mem::size_of::<i64>().arch_into();
+        let count = bytes / slot;
+        let count = usize::try_from(count).verified("the captured offsets already fit in memory");
+        let mut positions = Vec::with_capacity(count);
+        for offset in self.table.topics.values().flat_map(|topic| topic.values()) {
+            cancellation
+                .check()
+                .change_context(RuntimePersistenceError::Cancelled)?;
+            positions.push(offset.load(Ordering::SeqCst));
+        }
+        Ok(positions)
+    }
+
+    /// Encodes one set of positions through the current checkpoint format. Its captured topology
+    /// keeps the same topics and partitions throughout the save's measurement and write passes.
+    pub(super) fn write_frozen(
+        &self,
+        positions: &[i64],
+        writer: &mut dyn std::io::Write,
+        cancellation: &nervix_execution::Cancellation,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let offsets = KafkaOffsetEntries {
+            topics: self.table.topics.iter(),
+            partitions: None,
+            remaining: positions.len(),
+        }
+        .zip(positions.iter().copied())
+        .map(|((topic, partition, _), offset)| (topic, partition, offset));
+        write_offset_snapshot(
+            self.table.applied_start_generation,
+            offsets,
+            writer,
+            cancellation,
+        )
+    }
+
+    /// Checked upper bounds of the encoded checkpoint and of the native serializer's scratch. Neither
     /// depends on materializing all partition positions or encoded bytes in memory.
-    pub(super) fn bounds(&self) -> error_stack::Result<(u64, u64), RuntimePersistenceError> {
+    pub(super) fn bounds(&self) -> error_stack::Result<KafkaOffsetBounds, RuntimePersistenceError> {
         let overflow = || {
             Report::new(RuntimePersistenceError::NativeEncoding {
                 state: RuntimeStateKind::KafkaOffset,
@@ -1319,7 +1429,7 @@ impl CapturedKafkaOffsets {
                 .checked_add(count.checked_mul(128).ok_or_else(overflow)?)
                 .ok_or_else(overflow)?;
         }
-        Ok((encoded, scratch))
+        Ok(KafkaOffsetBounds { encoded, scratch })
     }
 
     pub(super) fn write(
@@ -1791,8 +1901,8 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn captured_kafka_offsets_stream_beyond_bulk_memory_with_every_position() {
-        use nervix_execution::{ExecutionConfig, Executor, MemoryClass};
+    async fn captured_kafka_offsets_stream_beyond_quiesce_room_with_every_position() {
+        use nervix_execution::{ExecutionConfig, Executor};
 
         use crate::runtime::snapshot_staging::{SnapshotStaging, SnapshotStagingLimits};
 
@@ -1849,9 +1959,12 @@ mod tests {
             .capture_after(Some(checkpoint_revision(7)))
             .assured("the checkpoint advanced");
         let lsm = captured.lsm;
-        let (maximum, scratch) = captured.bounds().assured("the native encoding is bounded");
+        let KafkaOffsetBounds {
+            encoded: maximum,
+            scratch,
+        } = captured.bounds().assured("the native encoding is bounded");
         let mut config = ExecutionConfig::default();
-        config.budgets.bulk = ubyte::ByteUnit::Mebibyte(1);
+        config.data.quiesce_extra = ubyte::ByteUnit::Mebibyte(1);
         config.limits.snapshot_section_bytes = ubyte::ByteUnit::Kibibyte(64);
         let executor = Executor::new(config).assured("the small bulk budget is valid");
         let directory = tempfile::tempdir().assured("the staging directory opens");
@@ -1861,11 +1974,11 @@ mod tests {
             SnapshotStagingLimits::default(),
         );
         let metadata = executor
-            .reserve(MemoryClass::RestoreMetadata, scratch)
+            .reserve(nervix_execution::DataKind::Quiesce, scratch)
             .await
             .assured("serializer scratch is admitted separately");
         let working = executor
-            .reserve(MemoryClass::Bulk, 64 * 1024)
+            .reserve(nervix_execution::DataKind::Quiesce, 64 * 1024)
             .await
             .assured("bounded I/O is admitted");
         let artifact = staging
@@ -2077,7 +2190,7 @@ mod tests {
                     .capture_after(None)
                     .assured("a capture after no revision retains the table");
                 assert_eq!(captured.lsm, lsm);
-                let (maximum, _scratch) = captured
+                let bounds = captured
                     .bounds()
                     .assured("the checkpoint of a generated table is bounded");
                 let snapshot = captured
@@ -2092,7 +2205,7 @@ mod tests {
                 );
                 assert!(
                     u64::try_from(snapshot.payload.len()).assured("a checkpoint length fits u64")
-                        <= maximum
+                        <= bounds.encoded
                 );
                 let checks = native_entry_checks(&expected);
                 let refusing = arbitrary.entropy().positive_count(
@@ -2125,8 +2238,9 @@ mod tests {
                 let written_bytes =
                     u64::try_from(written.len()).assured("a checkpoint length fits u64");
                 assert!(
-                    written_bytes <= maximum,
-                    "{written_bytes} written bytes exceed the reserved {maximum}"
+                    written_bytes <= bounds.encoded,
+                    "{written_bytes} written bytes exceed the reserved {}",
+                    bounds.encoded
                 );
 
                 let checks = native_entry_checks(&expected);
@@ -2594,330 +2708,141 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "shuttle")]
-    mod shuttle_checks {
-        #[test]
-        fn shuttle_pending_start_seeds_survive_commits_acknowledgements_and_late_candidates() {
-            check_interleavings(|| {
-                let mut placement = offset_placement();
-                placement.unit = nervix_models::Unit::FIRST_INSTANCE;
-                let state = Arc::new(
-                    ReplicatedKafkaOffsetState::new(placement, None)
-                        .assured("an empty coordinator initializes"),
-                );
-                let root = ReplicatedKafkaOffsetState::bind(
-                    &state,
-                    StateReplicationRoles::owned_by(None),
-                    None,
-                    2,
-                )
-                .originator
-                .assured("the local coordinator originates");
-                let positions = [0, 1, 2]
-                    .into_iter()
-                    .map(|partition| DomainOffsetPosition {
-                        topic: "events".to_owned(),
-                        partition,
-                        offset: 0,
-                    })
-                    .collect::<Vec<_>>();
-                root.apply_canonical_start(7, positions.clone())
-                    .assured("the first canonical cut is installed");
-                let count = std::num::NonZeroU64::new(3).assured("the layout has three units");
-                let committing = thread::spawn({
-                    let root = root.clone();
-                    move || {
-                        root.apply_committed_offset(&DomainOffsetPosition {
-                            topic: "events".to_owned(),
-                            partition: 0,
-                            offset: 11,
-                        })
-                        .assured("unit zero commits its own partition");
-                    }
-                });
-                let adopting = thread::spawn({
-                    let root = root.clone();
-                    move || {
-                        let selection = nervix_interconnect::IngestorUnitSelection {
-                            unit: nervix_models::Unit::try_instance(1)
-                                .assured("the fixture index fits the execution-unit range"),
-                            count,
-                        };
-                        let seed = root
-                            .read()
-                            .capture_after(None)
-                            .assured("the seed retains its partition topology")
-                            .start_seed(7, selection, || Ok(()))
-                            .assured("unit one retains its pending cut");
-                        let view = KafkaOffsetTable::decode(&seed.payload)
-                            .assured("the seed loads")
-                            .view();
-                        assert_eq!(
-                            view.offsets,
-                            BTreeMap::from([("events".to_owned(), BTreeMap::from([(1, 0)]))])
-                        );
-                        root.acknowledge_start_seed(7, selection)
-                            .assured("unit one releases only its own seed after adoption");
-                    }
-                });
-                let retrying = thread::spawn({
-                    let root = root.clone();
-                    move || {
-                        let later = positions
-                            .into_iter()
-                            .map(|position| DomainOffsetPosition {
-                                offset: 99,
-                                ..position
-                            })
-                            .collect();
-                        root.apply_canonical_start(7, later)
-                            .assured("a late candidate observes the accepted cut");
-                    }
-                });
-                let selection = nervix_interconnect::IngestorUnitSelection {
-                    unit: nervix_models::Unit::try_instance(2)
-                        .assured("the fixture index fits the execution-unit range"),
-                    count,
-                };
-                let before = root
-                    .read()
-                    .capture_after(None)
-                    .assured("the seed retains its partition topology")
-                    .start_seed(7, selection, || Ok(()))
-                    .assured("unit two's slice exists");
-                thread::yield_now();
-                let after = root
-                    .read()
-                    .capture_after(None)
-                    .assured("the seed retains its partition topology")
-                    .start_seed(7, selection, || Ok(()))
-                    .assured("unit two's slice remains pending");
-                assert_eq!(
-                    before.payload, after.payload,
-                    "unrelated progress and seed acknowledgements never change an unclaimed slice"
-                );
-                committing
-                    .join()
-                    .assured("a failing model participant fails its execution");
-                adopting
-                    .join()
-                    .assured("a failing model participant fails its execution");
-                retrying
-                    .join()
-                    .assured("a failing model participant fails its execution");
-                assert_eq!(root.read().next_offset("events", 0), Some(11));
-                assert_eq!(root.read().next_offset("events", 2), Some(0));
-                assert_eq!(root.read().applied_start_generation(), Some(7));
-            });
-        }
-        use nervix_model_harness::shuttle::check_interleavings;
-        use nervix_primitives::{sync::blocking::mpsc, thread};
+    /// What a schedule puts in the place of the one replica a commit waits for. Either already
+    /// meets the commit.
+    #[derive(Debug, Clone, Copy)]
+    enum Replacement {
+        /// No replica, so no commit needs a confirmation any more.
+        Nobody,
+        /// Another replica, which reported before that it holds the position.
+        ReplicaHoldingThePosition,
+    }
 
-        use super::*;
+    /// Whether the schedule keeps the unit that waits, or binds the offsets for another one.
+    #[derive(Debug, Clone, Copy)]
+    enum WaitingUnit {
+        Kept,
+        Replaced,
+    }
 
-        /// Concurrent instances may both resolve the first start, but neither can reset offsets
-        /// another instance already acknowledged in that generation.
-        #[test]
-        fn shuttle_instances_apply_a_generation_start_once_without_rewinding_commits() {
-            check_interleavings(|| {
-                let state = Arc::new(
+    /// A commit waits for a replica that never confirms it while a new schedule replaces that
+    /// replica. No report of a replica follows, so the binding itself has to wake the commit.
+    #[nervix_primitives::test]
+    async fn a_waiting_commit_goes_on_once_a_new_binding_of_its_offsets_meets_it() {
+        let owner =
+            ClusterNodeName::parse("node-1").assured("the test node name satisfies the grammar");
+        let silent =
+            ClusterNodeName::parse("node-2").assured("the test node name satisfies the grammar");
+        let holding =
+            ClusterNodeName::parse("node-3").assured("the test node name satisfies the grammar");
+        for replacement in [Replacement::Nobody, Replacement::ReplicaHoldingThePosition] {
+            for waiting_unit in [WaitingUnit::Kept, WaitingUnit::Replaced] {
+                let case = format!("{replacement:?}, {waiting_unit:?}");
+                let owned = Arc::new(
                     ReplicatedKafkaOffsetState::new(offset_placement(), None)
-                        .assured("empty offsets initialize"),
+                        .assured("a position nobody committed yet is valid"),
                 );
                 let originator = ReplicatedKafkaOffsetState::bind(
-                    &state,
-                    StateReplicationRoles::owned_by(None),
-                    None,
+                    &owned,
+                    StateReplicationRoles::new(Some(owner.clone()), vec![silent.clone()], 1),
+                    Some(&owner),
                     2,
                 )
                 .originator
-                .assured("the local owner originates offsets");
-                let mut instances = Vec::new();
-                for partition in [0, 1] {
-                    let originator = originator.clone();
-                    instances.push(thread::spawn(move || {
-                        let mut starts = [0, 1]
-                            .into_iter()
-                            .map(|partition| DomainOffsetPosition {
-                                topic: "events".into(),
-                                partition,
-                                offset: 0,
-                            })
-                            .collect::<Vec<_>>();
-                        if partition == 1 {
-                            starts.push(DomainOffsetPosition {
-                                topic: "events".into(),
-                                partition: 2,
-                                offset: 0,
-                            });
-                        }
-                        originator
-                            .apply_start(7, starts)
-                            .assured("the start is assignment-qualified");
-                        originator
-                            .apply_committed_offset(&DomainOffsetPosition {
-                                topic: "events".into(),
-                                partition,
-                                offset: i64::from(partition) + 1,
-                            })
-                            .assured("each instance commits only its own partition");
-                    }));
-                }
-                for instance in instances {
-                    instance
-                        .join()
-                        .assured("a failing model participant fails the entire execution");
-                }
-                let read = originator.read();
-                assert_eq!(read.applied_start_generation(), Some(7));
-                assert_eq!(read.next_offset("events", 0), Some(1));
-                assert_eq!(read.next_offset("events", 1), Some(2));
-                assert_eq!(read.next_offset("events", 2), Some(0));
-            });
-        }
-
-        /// The owner commits a recorded partition's offset and waits for its replica quorum while
-        /// another thread holds the assignment barrier, which that thread releases only after both
-        /// have returned. The replica reports holding the committed revision meanwhile.
-        fn commit_under_a_held_barrier() {
-            let node_1 = ClusterNodeName::parse("node-1")
-                .assured("the test node name satisfies the cluster-node grammar");
-            let node_2 = ClusterNodeName::parse("node-2")
-                .assured("the test node name satisfies the cluster-node grammar");
-            let state = Arc::new(
-                ReplicatedKafkaOffsetState::new(offset_placement(), None)
-                    .assured("the empty Kafka offset state is valid"),
-            );
-            let mut assignment = ReplicatedKafkaOffsetState::bind(
-                &state,
-                StateReplicationRoles::new(Some(node_1.clone()), vec![node_2.clone()], 1),
-                Some(&node_1),
-                2,
-            );
-            let originator = assignment
-                .originator
-                .take()
-                .assured("node-1 is assigned as the owner");
-            // A partition's first commit records the partition itself; the commit after it only
-            // moves that partition's offset.
-            originator
-                .apply_committed_offset(&DomainOffsetPosition {
-                    topic: "events".to_string(),
-                    partition: 0,
-                    offset: 1,
-                })
-                .assured("the owner assignment is current");
-            let (held_tx, held_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel::<()>();
-            let barrier = thread::spawn({
-                let state = state.clone();
-                move || {
-                    state.assignment.serialize(|| {
-                        held_tx
-                            .send(())
-                            .assured("the model keeps the receiver until the barrier is held");
-                        release_rx.recv().assured(
-                            "the model releases the barrier once the commit and its quorum wait \
-                             returned",
-                        );
-                    });
-                }
-            });
-            held_rx
-                .recv()
-                .assured("the barrier thread reports once it holds the barrier");
-
-            // The barrier stays held until the commit and its quorum wait return, so either one
-            // waiting for it would leave every thread blocked, which Shuttle reports as a deadlock.
-            let committed = originator.apply_committed_offset(&DomainOffsetPosition {
-                topic: "events".to_string(),
-                partition: 0,
-                offset: 2,
-            });
-            let Ok(lsm) = committed else {
-                panic!("the commit was refused while the assignment barrier was held");
-            };
-            // The replica reports holding the committed revision while the barrier is still held,
-            // and the commit's quorum wait learns of it without queueing behind the barrier.
-            shuttle::future::block_on(async {
-                let reporting = nervix_primitives::task::spawn({
-                    let state = state.clone();
-                    async move {
-                        state.replication().record(&node_2, lsm);
-                    }
-                });
-                originator.read().wait_for_replica_quorum(lsm).await;
-                reporting.await.assured(MODEL_TASK_JOINS);
-            });
-            release_tx
-                .send(())
-                .assured("the barrier thread waits for its release");
-            barrier.join().assured(
-                "Shuttle fails the whole execution when a model thread panics, so no join \
-                 observes one",
-            );
-        }
-
-        /// Encoding a snapshot holds the assignment barrier. A commit, or the replica quorum wait
-        /// that follows it, that queued behind the barrier would hold the acknowledged partition
-        /// for the whole encode.
-        #[test]
-        fn shuttle_a_committed_offset_proceeds_while_the_assignment_barrier_is_held() {
-            check_interleavings(commit_under_a_held_barrier);
-        }
-
-        const MODEL_TASK_JOINS: &str =
-            "Shuttle fails the whole execution when a model task panics, so no join observes one";
-
-        /// The owner waits for its one replica to hold a committed revision while that replica
-        /// reports holding it. The wait has no deadline, so it completes only by learning of the
-        /// report: a report that lands between the wait's read of the replicas' progress and its
-        /// registration for the next report would leave every task blocked, which Shuttle reports
-        /// as a deadlock.
-        fn quorum_wait_racing_its_replica_acknowledgement() {
-            shuttle::future::block_on(async {
-                let node_1 = ClusterNodeName::parse("node-1")
-                    .assured("the test node name satisfies the cluster-node grammar");
-                let node_2 = ClusterNodeName::parse("node-2")
-                    .assured("the test node name satisfies the cluster-node grammar");
-                let state = Arc::new(
-                    ReplicatedKafkaOffsetState::new(offset_placement(), None)
-                        .assured("the empty Kafka offset state is valid"),
-                );
-                let mut assignment = ReplicatedKafkaOffsetState::bind(
-                    &state,
-                    StateReplicationRoles::new(Some(node_1.clone()), vec![node_2.clone()], 1),
-                    Some(&node_1),
-                    2,
-                );
-                let originator = assignment
-                    .originator
-                    .take()
-                    .assured("node-1 is assigned as the owner");
-                let lsm = originator
+                .assured("the owner commits positions");
+                let committed = originator
                     .apply_committed_offset(&DomainOffsetPosition {
                         topic: "events".to_string(),
                         partition: 0,
-                        offset: 1,
+                        offset: 9,
                     })
-                    .assured("the owner assignment is current");
+                    .assured("the owner's assignment is current");
+                owned.replication().record(&holding, committed);
                 let read = originator.read().clone();
-                let waiting = nervix_primitives::task::spawn(async move {
-                    read.wait_for_replica_quorum(lsm).await;
-                });
-                let reporting = nervix_primitives::task::spawn(async move {
-                    state.replication().record(&node_2, lsm);
-                });
-                reporting.await.assured(MODEL_TASK_JOINS);
-                waiting.await.assured(MODEL_TASK_JOINS);
-            });
-        }
+                let unit = UnitOffsetOriginator::new(originator);
+                let mut waiting = std::pin::pin!(read.wait_for_replica_quorum(committed));
+                assert!(
+                    futures_util::poll!(waiting.as_mut()).is_pending(),
+                    "the replica the commit waits for confirmed nothing: {case}"
+                );
 
-        /// A replica acknowledgement is never lost to a quorum wait, however it interleaves with
-        /// the wait's read and registration.
-        #[test]
-        fn shuttle_a_replica_acknowledgement_racing_the_quorum_wait_is_never_missed() {
-            check_interleavings(quorum_wait_racing_its_replica_acknowledgement);
+                let roles = match replacement {
+                    Replacement::Nobody => StateReplicationRoles::owned_by(Some(owner.clone())),
+                    Replacement::ReplicaHoldingThePosition => {
+                        StateReplicationRoles::new(Some(owner.clone()), vec![holding.clone()], 1)
+                    }
+                };
+                let _bound = match waiting_unit {
+                    WaitingUnit::Kept => ReplicatedKafkaOffsetState::bind_running(
+                        &owned,
+                        roles,
+                        Some(&owner),
+                        2,
+                        &unit,
+                    ),
+                    WaitingUnit::Replaced => {
+                        ReplicatedKafkaOffsetState::bind(&owned, roles, Some(&owner), 2)
+                    }
+                };
+                nervix_primitives::time::timeout(std::time::Duration::from_secs(2), waiting)
+                    .await
+                    .assured(&format!("the binding wakes the commit it meets: {case}"));
+            }
         }
     }
+
+    /// A Kafka ingestor whose offsets the domain keeps is already waiting for its sole replica to
+    /// confirm a committed position when that replica leaves for good and no other server replaces
+    /// it. Rebinding the running unit to zero replicas wakes the waiting commit at once instead of
+    /// leaving the ingestor stalled.
+    #[nervix_primitives::test]
+    async fn a_waiting_commit_goes_on_when_its_only_replica_is_removed_from_the_assignment() {
+        let owner_node =
+            ClusterNodeName::parse("node-1").assured("the test node name satisfies the grammar");
+        let replica_node =
+            ClusterNodeName::parse("node-2").assured("the test node name satisfies the grammar");
+        let owned = Arc::new(
+            ReplicatedKafkaOffsetState::new(offset_placement(), None)
+                .assured("a position nobody committed yet is valid"),
+        );
+        let initial_roles =
+            StateReplicationRoles::new(Some(owner_node.clone()), vec![replica_node], 1);
+        let originator =
+            ReplicatedKafkaOffsetState::bind(&owned, initial_roles, Some(&owner_node), 2)
+                .originator
+                .assured("the owner commits positions");
+        let committed = originator
+            .apply_committed_offset(&DomainOffsetPosition {
+                topic: "events".to_string(),
+                partition: 0,
+                offset: 9,
+            })
+            .assured("the owner's assignment is current");
+        let read = originator.read().clone();
+        let unit = UnitOffsetOriginator::new(originator);
+
+        let waiting = nervix_primitives::task::spawn({
+            let read = read.clone();
+            async move {
+                read.wait_for_replica_quorum(committed).await;
+            }
+        });
+        // Let the waiter register before rebinding removes its only replica.
+        nervix_primitives::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let _rebound = ReplicatedKafkaOffsetState::bind_running(
+            &owned,
+            StateReplicationRoles::owned_by(Some(owner_node.clone())),
+            Some(&owner_node),
+            2,
+            &unit,
+        );
+        nervix_primitives::time::timeout(std::time::Duration::from_secs(2), waiting)
+            .await
+            .assured("removing the only replica wakes the commit waiting for it")
+            .assured("the quorum wait task never panics");
+    }
+
+    #[cfg(feature = "shuttle")]
+    mod shuttle_checks;
 }

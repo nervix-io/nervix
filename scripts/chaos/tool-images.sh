@@ -9,9 +9,10 @@
 # destination, the RustFS 1.1.0 object store, the AWS CLI 2.17.65 that creates its bucket and the
 # Iceberg 1.10.1 REST catalog fixture, and the Ubuntu 24.04 image whose mkfs.ext4, mount and
 # fsfreeze the storage stall's privileged helper runs. A moved-branch run that crashes all three nodes
-# adds CoreDNS 1.14.1, its own name server. Every one of them except kcat is pinned by
-# multi-architecture index digest; kcat 1.7.1 is published for linux/amd64 only, so its digest names
-# that single manifest.
+# adds CoreDNS 1.14.1, its own name server. The snowflake-appends scenario adds the Fakesnow 0.15.0
+# SQL API emulator, whose HTTPS front runs in the Python image. Every one of them except kcat is
+# pinned by multi-architecture index digest; kcat 1.7.1 is published for linux/amd64 only, so its
+# digest names that single manifest.
 
 # shellcheck disable=SC2034
 chaos_kafka_image="docker.io/apache/kafka@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed"
@@ -39,3 +40,5 @@ chaos_aws_cli_image="docker.io/amazon/aws-cli@sha256:0b87fc99cea4a0ea8512b80a297
 chaos_iceberg_catalog_image="docker.io/apache/iceberg-rest-fixture@sha256:f7d679d30ac9c640bdeb2c015dff533cd3c8f1c7d491ebcb5d436f9a42db1d6f"
 # shellcheck disable=SC2034
 chaos_storage_image="docker.io/library/ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
+# shellcheck disable=SC2034
+chaos_snowflake_image="ghcr.io/tekumara/fakesnow@sha256:e7eae30673b1d7090a4525f329ac367f973e9d6a8c9e028acc50bff5e6594ddb"

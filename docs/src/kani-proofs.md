@@ -107,11 +107,18 @@ The registered families cover the decisions listed below.
 | Decimal rounding | `nervix-decimal` | `decimal-rounding-choice-128`, `decimal-rounding-choice-256`, `decimal-rounding-step`, `decimal-rounding-value`, `decimal-rescale-rounded`, `decimal-rescale-exact` | Full width for the choice between two multiples: every positive step, and every count and remainder a division by it can give, in 128 and in 256 bits, under all five rules; and for the step: every decimal type and every `i16` number of digits to keep. Every value of six digits for a whole rounding and a whole change of scale, their divisions included | [Precision Rounding](./filter-map-functions.md#precision-rounding) |
 | Float conversions | `nervix-vm` | `conversion-float-whole-` for `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64` and `i64`, and `conversion-float-narrowing` | Full width: every `F64` bit pattern, against each integer type's range and against `F32` | [Conversions](./filter-map-functions.md#conversions) |
 | Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
-| Producer row outcomes | `nervix-models` | `producer-submission-row-outcomes` | Every three-row sequence of completed, rejected, timed-out and interrupted decisions. The four witnesses cover zero, one, two and three noncompleted rows | [Outcomes, Admission, And Ends](./client-session-protocol.md#outcomes-admission-and-ends) |
+| Producer row outcomes and per-row rate-limit split | `nervix-models` | `producer-submission-row-outcomes`, `client-producer-per-row-split` | Every three-row sequence of completed, rejected, timed-out, interrupted, throttled and not-taken decisions (six witnesses) and every four-row per-row rate-limit split sequence (four witnesses covering all-accepted, pause-suffix, mixed skip+pause and skip-only batches) | [Outcomes, Admission, And Ends](./client-session-protocol.md#outcomes-admission-and-ends) |
+| Credential revision | `nervix-models` | `credential-revision-continuation` | Every `u64` applied revision and every optional prior `u64` revision. The witnesses cover a fresh login, an exact match and a superseded revision | [Credential Publication](./consensus-storage-and-replication.md#credential-publication) |
+| Cluster user access guards and restore safety | `nervix-models` | `user-access-ordered-decision`, `restore-users-safety-policy` | Every actor state, authenticated revision, target status, canonical equality outcome, desired status and `usize` enabled count (seven witnesses), plus every absent/enabled/disabled existing and archived combination across three user slots under all three `ExistingUserPolicy` values and every initiator slot (four witnesses) | [Cluster Users](./plexus-overview.md) and [What A Restore Recreates](./backup-and-restore.md#what-a-restore-recreates) |
 | Branch lifetimes of published state | `nervix-branches` | `branch-lifetime-own`, `branch-lifetime-order`, `branch-lifetime-creation` | Full width: every pair of `Option<u64>` incarnations, the branch's and the published state's | [The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) |
+| Idle and draining branches | `nervix-branches` | `branch-expiry-quiet`, `branch-expiry-drained` | Three nodes that answer in any order, with any number of messages between any two answers: counts of taken messages up to 255, which the rule only compares, every positive `Duration` as the `TTL`, and last messages finished never, as the round began, or at any one time from 32,768 ns before that to 32,767 ns after it | [What a branch has in motion](./data-plane-concurrency.md#what-a-branch-has-in-motion) |
 | Keys that move during a state change | `nervix-branches` | `moved-key-claimed`, `moved-key-own`, `moved-key-unknown-origin`, `moved-key-without-state` | Bounded sequences of up to three visits of one key, with every `u32` partition number and every pair of `u64` numbers that orders a unit's starts | [State changes](./data-plane-concurrency.md#state-changes) |
 | Order of installed revisions | `nervix-revision-installation` | `revision-installation-admission`, `revision-installation-switch` | Bounded sequences of up to four passes over full-width `u64` revisions, each completing its revision, leaving hostnames of it waiting or failing, and every asked `u64` revision | [Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains) |
 | Parts of a relay batch | `nervix-relay-slicing` | `relay-part-fit`, `relay-part-cut`, `relay-part-admission`, `relay-part-bounds`, `relay-part-records` | Full width: one step from every position in a batch of every `usize` length that has rows left, with every `u64` size and every pair of receive bounds; and for `relay-part-records` every `u64` room, every `NonZeroU64` size of a row's record and every `u64` size beside the records | [Remote Relay Delivery](./interconnect.md#remote-relay-delivery) |
+| Staging room | `nervix-staging-room` | `staging-room-empty-area`, `staging-room-file-fit`, `staging-room-promise`, `staging-room-certain-file`, `staging-room-kept-copies` | Full width: every positive `u64` area with every amount held, promised, kept and leaving that the ledger can reach, and every `u64` size | [Staging room](./data-plane-concurrency.md#staging-room) |
+| Rate-limit read split | `nervix-rate-limit` | `rate-limit-split-read` | Bounded sequences: every verdict sequence of length 0 to 6 over accepted, `PAUSE`, `SKIP` and never-admissible verdicts | [Read budgets, returning excess reads, and rate-limit holds](./connector-contract.md#read-budgets-returning-excess-reads-and-rate-limit-holds) |
+| Runs of a Snowflake insert | `nervix-connector-snowflake-writes` | `snowflake-write-runs-step`, `snowflake-write-runs-end` | Full width: one more row, or the end of the rows, after every state that any number of rows can leave, with every `u64` room, every `u64` need of memory and of constants, and every `usize` place of a run | [Row write emitters](./connector-contract.md#row-write-emitters) |
+| Outcome of a Snowflake write | `nervix-connector-snowflake-writes` | `snowflake-write-settlement` | Full width: one attempt after every state that earlier attempts can leave, for every `NonZeroU64` number of rows and every `u64` number an answer can state | [Row write emitters](./connector-contract.md#row-write-emitters) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
 one-byte error keeps a batch waiting when it fits or admits one that does not. Its packed budget
@@ -171,21 +178,28 @@ The group proof checks the weighted sum by counting its terms. With quotient `q`
 branches. When `q` is zero, all `P` partitions contribute an extra branch instead. The branch
 lifetime rule decides whether a branch continues from, leaves or withdraws the state published under
 its key. One wrong comparison at equal or neighboring incarnations either destroys the rows a key's
-present branch saved or lets a branch read the state of a lifetime that has ended. The proofs compare
-the rule with equality and with comparisons widened to `u128`, for every pair of incarnations, as
-well as for unparametrized work and for state that names none. The moved key rule decides whether a
-`DELETE ... STATE` or `UPDATE ... STATE` still has to change a branch whose state went from one unit to
-another while the statement ran, or of which two units each have a state of their own. One wrong
-comparison of two starts changes the state twice, which lets one more copy of a row pass a
-deduplicator or adds two to a relay's record for `SET quota = state.quota + 1`, or passes the branch
-over while the reply counts it as changed. The proofs order two starts by one `u128` made of
-both numbers, which shares no comparison with the rule, and count the visits of a key one by one.
-The order of installed revisions decides which
-committed revision a node may install next, whether the hostnames that a pass left with their
-previous owners may still go to the next ones, and whether anything of a revision is left to do. One
-wrong comparison at equal revisions installs an older revision over a newer one, leaves a hostname
-with its previous owner for good, or hands it over although a later pass changed what it was
-prepared from. Requests are then admitted by a domain that no longer has the hostname, or by one
+present branch saved or lets a branch read the state of a lifetime that has ended. The proofs
+compare the rule with equality and with comparisons widened to `u128`, for every pair of
+incarnations, as well as for unparametrized work and for state that names none. The expiry rule
+decides from the answers of several nodes whether a branch is idle and whether a draining branch is
+drained. The nodes answer one after another while messages move between them, so a rule that trusts
+one round, or overlooks a message that was finished since, removes a branch with a message still in
+it. The proofs run the production decisions over every answer three nodes can give while they start,
+pass on and finish any number of messages between their answers. The expired branch had no accepted
+message in motion as the round began. The drained one has nothing in motion after its second round,
+and every node knows that it drains, so nothing starts in it later. The moved key rule decides
+whether a `DELETE ... STATE` or `UPDATE ... STATE` still has to change a branch whose state went
+from one unit to another while the statement ran, or of which two units each have a state of their
+own. One wrong comparison of two starts changes the state twice, which lets one more copy of a row
+pass a deduplicator or adds two to a relay's record for `SET quota = state.quota + 1`, or passes
+the branch over while the reply counts it as changed. The proofs order two starts by one `u128`
+made of both numbers, which shares no comparison with the rule, and count the visits of a key one
+by one. The order of installed revisions decides which committed revision a node may install next,
+whether the hostnames that a pass left with their previous owners may still go to the next ones,
+and whether anything of a revision is left to do. One wrong comparison at equal revisions installs
+an older revision over a newer one, leaves a hostname with its previous owner for good, or hands it
+over although a later pass changed what it was prepared from. Requests are then admitted by a
+domain that no longer has the hostname, or by one
 that cannot process them. A revision whose latest pass failed, taken for a finished one, leaves a
 dropped ingestor running. The proofs record what each pass did apart from the production state and
 hold every answer to that record. The slice cursor decides which rows of a relay batch travel next
@@ -198,7 +212,25 @@ once and in order. A second decision of this family says how many rows a node ca
 receiver has answered them, each with a record in the node's relay memory. One row too many is a
 delivery whose memory the node never has, which loses the rows of a source that cannot send again,
 and too few cut a batch into parts it does not need. Its proof holds the answer to 128-bit sums for
-every size: the records of the rows fit to the last byte, and those of one row more do not.
+every size: the records of the rows fit to the last byte, and those of one row more do not. The
+staging room rule decides whether a file fits on the disk space a node may use for staged files,
+whether a backup or a restore can be promised its room, and which kept copies have to go. One block
+too many writes beyond the space the operator gave, or promises room that never comes; one too few
+leaves a backup waiting beside room that is free. The proofs hold every answer to sums computed as
+`u128`, and show that no promise takes the room that a file already waiting is certain to get. The
+runs of a Snowflake insert decide which rows one statement carries. One constant too many makes an
+insert that Snowflake refuses every time, and one byte too many an insert that the node can never
+build, so the rows behind it wait without end. A limit one too low refuses a row that could be
+written, which loses it. One proof adds a row to every state that earlier rows can leave and holds
+the answer to sums in 128 bits. The other takes the first state and the end of the rows. A row
+leaves another state that the first proof starts from, so together they cover any number of rows.
+The outcome of a Snowflake write decides what an attempt has shown about its rows. Rows taken for
+missing although they are stored are written again under a new request ID and stored twice, and rows
+taken for stored although they are missing are lost. The proof makes one attempt against a model of
+the table that remembers whether the rows are in it. The request gets there or not, its insert
+appends, is held back by its guard or fails, and the answer arrives, is lost or states an impossible
+number of rows. An attempt leaves another state that the proof starts from, so the claim holds after
+any number of them.
 
 ### Where Another Method Owns The Claim
 
@@ -337,6 +369,9 @@ verifier invocation, compilation included, at 600 seconds. A timeout leaves the 
 and fails the run. A proof that does not finish is split by its natural partition, by unit, by
 membership or by step as the families above are, and never shrunk below the claim it registers.
 
+The proof about an idle branch has 90 seconds too. It took 39 seconds on a busy host, because the
+times in it pass through a timestamp's calendar arithmetic.
+
 ## Negative Qualification
 
 A proof that has never failed may be vacuous, check the wrong function or assert nothing that
@@ -349,6 +384,7 @@ ClickUp task. The mutation is never committed. The families were qualified this 
 | Proofs | Deliberate error | What the verifier returned |
 | --- | --- | --- |
 | Relay exact fit | `<` changed to `<=` in the admission rule | A one-byte counterexample |
+| Credential revision | Exact equality replaced with a greater-than-or-equal comparison | The maximum applied revision accepted a continuing call from revision zero |
 | Relay admission precedence, budget word and slot keys | A broken field mask, size boundary or generation check, each alone | A concrete counterexample for each |
 | Relay inline fast path | `used > limit - weight` changed to `>=` in the inline reservation | An exact fit that no longer produced the granted budget word |
 | Bounded writes | The refusal latch removed | A one-byte write accepted after a refused two-byte write under a three-byte limit |
@@ -359,11 +395,16 @@ ClickUp task. The mutation is never committed. The families were qualified this 
 | Float conversions | The whole-number check removed, the integer range limit made inclusive, the `F32` underflow check removed and the overflow check widened to the infinities, each alone | The largest subnormal converted to `U8` as 0; 256 converted to `U8` and 2^63 to `I64`, each saturated; -6.44e-232 narrowed to zero; `inf` refused although it keeps its value |
 | Parametrizer branch shares | The remainder boundary made inclusive, then the minimum share removed in a separate run | An extra share and an overflow at the boundary, and a partition with no share after removing the minimum |
 | Branch lifetimes of published state | The arm that makes state naming no lifetime unparametrized work's own removed; a later lifetime required to be more than one ahead; a created branch leaving a later lifetime's state; a removed branch leaving its own state; each alone | Unparametrized work withdrawing its own state; the next lifetime's state withdrawn instead of left, at incarnations 15852670688344145918 and one above; a created branch leaving incarnation 14411518807585587193's state; a removed branch leaving its own |
+| Idle and draining branches | A node's counts of taken messages not compared; the first round of answers ignored; a node that has not heard of the drain passed over; the time at which a node finished its last message ignored; accepted messages in motion ignored; only the first such time read; a finish after the clock reading taken for a `TTL` that has passed; each alone | A branch removed while a message travelled from one node to another and back between their answers, once with every node idle in the first round and once with all of them busy in it; a message started right after the answer of the node that had not heard; a branch expired although a node finished its last message 31 nanoseconds after the clock reading, although every node had one in motion, although the second of two finishes fell on the reading itself, and 8,192 nanoseconds before the finish under a `TTL` of one nanosecond |
 | Keys that move during a state change | The comparison of a unit's starts made exclusive; the comparison of the units dropped; a state changed while its old unit's copy can still be read; a unit's own visit that settled the key ignored; a unit's own visit taken for another unit's; a state of a unit's own left alone because another unit had settled the key; each alone | A state changed twice after the very start that settled it, number 18446744073709551615, gave it away; a state taken over from the only unit passed over because partition 4294967295 had settled the key; a state removed while the copy in partition 4294967294 could still be read; a state changed again by the unit that had settled it; partition 1073741823 asking for a key that no other unit gave away; the own state of partition 4294967294 passed over because partition 4294967293 had settled the key |
 | Order of installed revisions | A completed revision admitted again; a revision whose hostnames wait refused; a new pass leaving earlier hostnames ready to switch; prepared hostnames switched for a newer revision; a revision whose last pass failed taken for one the node runs; each alone | Revision 18446744073709551612 admitted after it completed; revision 18446744073709551614 refused while its hostnames wait; hostnames of an earlier pass switched after a later pass failed; hostnames that revision 12435081943021009337 prepared switched for revision 12435081943022271707; revision 4611686069949270071 taken for one the node runs after its only pass failed |
 | Parts of a relay batch | A size equal to its bound refused; a body judged by the bound on the decoded size; a single row cut; a cut that drops one row instead of half of them; a next part as long as the admitted one although fewer rows are left; a next part that starts one row too far; the bounds of a later refusal replacing the earlier ones; each alone | A body of exactly its bound of 9223372036854775808 bytes refused; a body within its own bound refused because the decoded size had a bound of 1 byte; a part without rows; two of three rows kept; a part of 9771011857794982044 rows selected with 557242388561528765 left; a row that no part carries; a body of 9223372036854775807 bytes taken for fitting after a refusal that named 4611686018427387904 |
 | Revision of state taken over | The history of the unit that the state comes from kept; the number that the taking unit kept ignored; equal numbers taken for a newer state; a number compared although it was kept in another history; the kept number given once more instead of the one after it; each alone | State left in history 4611686019501129730 by a unit whose history is 4611686019501129731; number 9223372036854775821 given although the unit kept 18446744073709551602 in the same history; number 11529215046068469758 given beside the same number; number 13834987823976939520 raised to 18446673704965373952 because of a number kept in history 18446744073709551615; number 18446744073709551613 given beside the same number |
 | Records of the rows a node follows | What a delivery keeps beside its records left out of the sum; a room too small for that taken for the room of one row; an exact fit refused; each alone | A row of 13837099051097522210 bytes followed in a room of 18302628885633695742 bytes that also has to hold 11475171850540023807 beside it; a row followed in a room of 576460752303423488 bytes that has to hold 2882303761517117439 beside it; a row of 9223372036854775808 bytes refused in a room of exactly as many |
+| Rate-limit read split | The returned suffix started one message past the `PAUSE` refusal; the returned count shortened by one; a `PAUSE` refusal accepted instead of stopping the walk; each alone | A three-message batch `[Accepted, Paused, Accepted]` returning from index 2 instead of 1; a single-message batch `[Paused]` returning count 0 instead of 1; a three-message batch `[Paused, Paused, NeverAdmissible]` returning nothing and continuing past the stop |
+| Revision of state taken over | The history of the unit that the state comes from kept; the number that the taking unit kept ignored; equal numbers taken for a newer state; a number compared although it was kept in another history; the kept number given once more instead of the one after it; each alone | State left in history 4611686019501129730 by a unit whose history is 4611686019501129731; number 9223372036854775821 given although the unit kept 18446744073709551602 in the same history; number 11529215046068469758 given beside the same number; number 13834987823976939520 raised to 18446673704965373952 because of a number kept in history 18446744073709551615; number 18446744073709551613 given beside the same number |
+| Runs of a Snowflake insert | A run of exactly as many constants as a statement takes refused; one constant more let into a run; one more let into a single row; a run of exactly the room refused; a row of exactly the room refused; the sum of the memory wrapped; a row beyond both limits refused for its memory; the first row of a run left out of its sum; a run begun without ending the one before it; a refused row numbered; a run ended without its last row; the last run forgotten; a run without a row kept; the runs before the last one dropped; each alone | A row of 200000 constants kept out of a run that had none; 40302 and 159699 constants in one run; a row of 200001 constants carried; 5526610230317049850 and 11769667684681461767 bytes parted under a room of exactly their sum; a row that needs no memory refused in a room of 0 bytes; 9223407221226864640 and 18446489562564796550 bytes in one run under a room of 18446497677524218047; a row of 204096 constants refused for its memory; a run that counts nothing of its first row of 3458764513820550229 bytes; two rows of 200000 constants each in one run; a refused row counted as row 13835058055282163711; a run of two rows ended with one; the only row in no run; an empty run at 9223372036854775808; a list without the run before the last one |
+| Outcome of a Snowflake write | More rows than were sent taken for all of them; fewer rows taken for none; a guarded insert without a row leaving its write open; a refused repeat taken for a write that was not made; the refusal of the only request leaving its write open; a lost answer taken for a write that was not made, and for one that was; a failed insert leaving its write open, and taken for one that succeeded; each alone | One missing row counted as written because the answer stated six; 18446744073709551614 stored rows counted as missing because the answer stated three; a write left open although its guard let no row through; 18446744056529682432 stored rows counted as missing because the repeat was refused; a write left open although no request of it ever ran; 18446744073709551615 stored rows counted as missing because the answer was lost; one row counted as written although its request never arrived; two rows of a failed insert left open, and counted as written |
 
 The runner itself is qualified the same way: an impossible witness, a harness missing from the
 inventory and an unwinding bound too small for the registered depth each fail the run. The proofs

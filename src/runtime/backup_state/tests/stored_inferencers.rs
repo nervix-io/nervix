@@ -46,7 +46,7 @@ async fn a_cut_archives_a_taken_over_branch_at_the_revision_its_unit_stores() {
         .publish_sealed_snapshot(
             &lifecycle,
             9,
-            &encode_branch_lru_snapshot(&[branch("beta", 3)]).assured("lifecycle encodes"),
+            &encode_branch_lru_snapshot(&[branch("beta", 3)], None).assured("lifecycle encodes"),
         )
         .assured("lifecycle persists");
     store
@@ -80,18 +80,23 @@ async fn a_cut_archives_a_taken_over_branch_at_the_revision_its_unit_stores() {
         CapturedBranchStateKind::StoredInferencer(checkpoint) => checkpoint,
         _ => panic!("a stopped domain's cut takes the stored copy"),
     };
-    let stored =
-        CapturedInferencer::stored(checkpoint, &runtime, runtime.executor(), SNAPSHOT_BYTES)
-            .await
-            .assured("the copy was published before the revision it is stored under")
-            .assured("the copy holds the branch's tensor");
-    let (values, metadata) = stored
-        .stage(&runtime, runtime.executor(), 8, SNAPSHOT_BYTES)
+    let room = runtime
+        .snapshot_staging()
+        .reserve(checkpoint.stored_bytes())
+        .await
+        .assured("the staging area holds the stored copy");
+    let stored = CapturedInferencer::stored(checkpoint, room, runtime.executor(), SNAPSHOT_BYTES)
+        .await
+        .assured("the copy was published before the revision it is stored under")
+        .assured("the copy holds the branch's tensor");
+    let mut volume = runtime.snapshot_staging().volume();
+    let written = stored
+        .write_values(&mut volume, runtime.executor(), 8, SNAPSHOT_BYTES)
         .await
         .assured("the archive takes the branch's tensor");
-    assert_eq!(values.length(), 8);
-    assert_eq!(metadata.shapes, [vec![2]]);
-    assert_eq!(metadata.incarnation, 3);
-    assert_eq!(metadata.revision, 51);
+    assert_eq!(written.part.length, 8);
+    assert_eq!(written.result.shapes, [vec![2]]);
+    assert_eq!(written.result.incarnation, 3);
+    assert_eq!(written.result.revision, 51);
     runtime.shutdown().await;
 }

@@ -18,7 +18,8 @@
 //!   the in-process status reader's committed-uniform readiness cases, and the client suite's
 //!   declared action/confirmation exchange.
 //!   It also registers focused feature-file, directory and glob selection regressions, those of
-//!   the step a running scenario publishes, and the run slots each scenario suite takes from the
+//!   the step a running scenario publishes, expected subscription fragment-set ambiguity checks,
+//!   and the run slots each scenario suite takes from the
 //!   CPUs the sizing owner grants it.
 //! - **Depends on.** The node-liveness, node-startup, node-stop, phase-deadline, status-request,
 //!   port-pool, node-bound address, mock Kafka cluster, process-cluster convergence, cluster-teardown, scenario-phase,
@@ -93,6 +94,10 @@ mod cluster_teardown;
 mod console_connections;
 #[path = "common/console_connections_tests.rs"]
 mod console_connections_tests;
+#[path = "common/fragment_sets.rs"]
+mod fragment_sets;
+#[path = "common/fragment_sets_tests.rs"]
+mod fragment_sets_tests;
 #[path = "common/generator_cadence.rs"]
 mod generator_cadence;
 #[path = "common/generator_cadence_tests.rs"]
@@ -267,7 +272,7 @@ mod tests {
         ServerNotice, SessionLimits, VerifiedFrame,
         grpc::{EXCHANGE_PATH, SERVICE_NAME, ServerExchangeCodec},
     };
-    use nervix_models::{ClusterNodeName, CommandExecutionReference};
+    use nervix_models::{ClusterNodeName, CommandExecutionReference, CredentialRevision};
     use nervix_primitives::{
         net::{TcpListener, TcpSocket},
         stream::wrappers::{ReceiverStream, TcpListenerStream},
@@ -1874,6 +1879,10 @@ mod tests {
                     response.metadata_mut(),
                     SessionLimits::DEFAULT,
                 );
+                nervix_client_wire::grpc::authentication::write(
+                    response.metadata_mut(),
+                    CredentialRevision::at_revision(1),
+                );
                 Ok(response)
             })
         }
@@ -2108,6 +2117,7 @@ mod tests {
             inspection: None,
             entity_labels: None,
             node_inspection: None,
+            user_inspection: None,
             state: None,
             resource: None,
             backup: None,
@@ -2115,7 +2125,10 @@ mod tests {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            memory_warnings: None,
+            domain_memory: None,
             cluster_status: None,
+            sync_report: None,
         }
     }
 

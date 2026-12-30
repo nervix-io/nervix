@@ -114,7 +114,7 @@ rule is admitted; see [Node Rules](placement.md#node-rules).
 | `node.memory.limit` | `U64` | Memory limit in bytes, null if unknown |
 | `node.gpu.count` | `U64` | Number of detected GPUs |
 | `node.gpu.models` | `VEC<STRING>` | GPU models in device order, with null for a device whose model is undetected |
-| `node.gpu.memory` | `U64` | Smallest reported GPU memory in bytes, null if unavailable |
+| `node.gpu.memory` | `U64` | Memory of the smallest GPU that reports memory of its own, in bytes, null if unavailable |
 | `node.gpu.driver` | `STRING` | Driver version, null if unavailable |
 | `node.onnx.version` | `STRING` | Loaded ONNX Runtime version, null if undetected |
 | `node.onnx.providers` | `VEC<STRING>` | Providers in the order the runtime reports, null if undetected |
@@ -1034,20 +1034,28 @@ failing: it is added up exactly and returned as an `I64`.
 | --- | --- | --- |
 | `SUM`, `sum` | an integer type | any integer type |
 | `SUM`, `sum` | `F32` or `F64` | `F32` or `F64` |
-| `AVG`, `mean` | any number type | `F32` or `F64` |
+| `SUM`, `sum` | `DECIMAL<p, s>` | any `DECIMAL<p2, s2>` with `s2 >= s` |
+| `AVG`, `mean` | an integer or `DECIMAL` type | any `DECIMAL`, or `F32`, or `F64` |
+| `AVG`, `mean` | `F32` or `F64` | `F32` or `F64` |
 
 Any other pair is refused when the statement is applied, and the refusal names the conversion that
 gives the type, such as `SUM of F64 values returns F32 or F64, not I64; convert the total with
-CAST` or `AVG returns F32 or F64, not I64; convert the average with CAST`.
+CAST`, `SUM of DECIMAL<10, 2> values requires a DECIMAL with at least 2 digits after the point, not
+DECIMAL<15, 1>`, or `AVG returns F32 or F64, not I64; convert the average with CAST`.
 
-- **Exactness.** An integer total is added up exactly and checked against its result type when it
-  is read, so only a total that does not fit that type fails, with `SUM of the window does not fit
-  Int8` in a window and `integer sum overflowed` over a list. A floating-point result is the
-  closest value of its type, and one that is not finite in it fails. A list's `sum` in its own
-  floating-point type adds in that type; across `F32` and `F64` it adds in `F64` and rounds once.
-  An average is computed in `F64` and rounded to an `F32` result.
-- **Shared structures.** Totals of one argument share one window structure whatever result type
-  each chooses, and `AVG` keeps sharing its moments with the variances and standard deviations.
+- **Exactness.** An integer or decimal total is added up exactly (widening beyond 256 bits when
+  needed so a window total never wraps before it is read or retracts inaccurately on step) and
+  checked against its result type when it is read, so only a total that does not fit that type
+  fails, with `SUM of the window does not fit ...` in a window and `integer sum overflowed` or
+  `decimal sum overflowed` over a list. An `AVG` or `mean` into a `DECIMAL` divides the exact total
+  by the count and cuts digits past the target scale toward zero, as `/` cuts them; into `F32` or
+  `F64` it returns the closest floating-point value. A floating-point result is the closest value
+  of its type, and one that is not finite in it fails. A list's `sum` in its own floating-point
+  type adds in that type; across `F32` and `F64` it adds in `F64` and rounds once.
+- **Shared structures.** Totals of one argument share one window `sum` structure whatever result
+  type each chooses, and a decimal-returning `AVG` shares that same exact `sum` structure; a
+  floating-point `AVG` keeps sharing its `moments` structure with the variances and standard
+  deviations.
 - **Inspection.** `DESCRIBE WINDOW PROCESSOR` lists each `SUM` and `AVG` with the type it settled
   on, such as `SUM::<I64>`, whether or not the author wrote it.
 
@@ -2279,7 +2287,7 @@ including for binary functions when either container is null.
 | Function | Elements | Returns | Notes |
 | --- | --- | --- | --- |
 | `count(list)` | any | `I64` | Number of elements |
-| `sum(list)` | numeric | optional chosen type: any integer type for integer elements, `F32` or `F64` for floating-point ones | Sum of the elements. An empty list returns null. See [Result Types Of Totals](#result-types-of-totals) |
+| `sum(list)` | numeric (integers, floats, `DECIMAL`) | optional chosen type: any integer for integers, `F32`/`F64` for floats, any `DECIMAL` with at least the element's scale for decimals | Sum of the elements. An empty list returns null. See [Result Types Of Totals](#result-types-of-totals) |
 | `first(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION`, `ARRAY`, `VEC` | optional element type | The first element, or null for an empty list |
 | `last(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION`, `ARRAY`, `VEC` | optional element type | The last element, or null for an empty list |
 | `nth(list, index)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION`, `ARRAY`, `VEC` | optional element type | The element at `index`, counting from `0`, or null when `index` is negative or past the end. `index` may be any integer type |
@@ -2291,12 +2299,12 @@ including for binary functions when either container is null.
 | `list_range(list, start, length)` | any | `VEC<element>` | Selects up to `length` consecutive elements, counting `start` from `0`: `list_range([10, 20, 30, 40], 1, 2)` is `[20, 30]`. A negative bound acts as zero, a `start` at or past the end or a zero `length` gives an empty `VEC`, and a `length` past the end stops there. A null bound returns null. Both bounds may be any integer type |
 | `concat(list, ...)` | any | `ARRAY` or `VEC` | Concatenates lists with one exact element type. All fixed arrays produce a fixed array whose width is their sum; any vector input produces a vector |
 | `min(list)`, `max(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION` | optional element type | Least or greatest element. Empty lists return null |
-| `mean(list)` | numeric | optional chosen `F32` or `F64` | Arithmetic mean. An empty list returns null; integer inputs round to `F64` for the calculation, and an `F32` result is the `F64` mean rounded to the closest `F32` |
-| `dot(left, right)` | numeric | element type | Dot product of two lists of one element type. Empty lists return zero. Integer multiplication and accumulation are checked at the element type |
-| `distance(left, right)` | numeric | `F64` | Euclidean distance of two lists of one element type. Empty lists return zero; integer inputs round to `F64` for the calculation |
-| `list_add(left, right)`, `list_sub(left, right)`, `list_mul(left, right)`, `list_div(left, right)` | numeric, including fixed nested `ARRAY`s | `ARRAY` or `VEC` | Element-wise arithmetic with exact matching element types and shapes |
-| `list_add_scalar(list, value)`, `list_sub_scalar(list, value)`, `list_mul_scalar(list, value)`, `list_div_scalar(list, value)` | numeric, including fixed nested `ARRAY`s | same list type | Apply the exact numeric scalar to every leaf element |
-| `list_abs(list)` | numeric, including fixed nested `ARRAY`s | same list type | Apply scalar absolute value to every numeric leaf |
+| `mean(list)` | numeric (integers, floats, `DECIMAL`) | optional chosen `DECIMAL` (from integers or decimals), `F32`, or `F64` | Arithmetic mean. An empty list returns null; into a `DECIMAL` it is the exact total divided by count with digits past the target scale cut toward zero; into `F32`/`F64` inputs convert to closest `F64` and round to `F32` if chosen |
+| `dot(left, right)` | numeric (integers, floats, `DECIMAL`) | element type, or the [decimal product type](#decimal-arithmetic) for decimal operands | Dot product of two lists. Empty lists return zero. Decimal operands may have different `(p, s)` and accumulate their exact sum of products; overflow fails the row |
+| `distance(left, right)` | numeric (integers, floats, `DECIMAL`) | `F64` | Euclidean distance of two lists. Empty lists return zero; integer and decimal inputs read as closest `F64` (decimal operands may have different `(p, s)`) |
+| `list_add(left, right)`, `list_sub(left, right)`, `list_mul(left, right)`, `list_div(left, right)` | numeric (integers, floats, `DECIMAL`), including fixed nested `ARRAY`s | `ARRAY` or `VEC` | Element-wise arithmetic; matching shapes required; decimal operands may have different `(p, s)` and return the [decimal arithmetic](#decimal-arithmetic) result element type |
+| `list_add_scalar(list, value)`, `list_sub_scalar(list, value)`, `list_mul_scalar(list, value)`, `list_div_scalar(list, value)` | numeric (integers, floats, `DECIMAL`), including fixed nested `ARRAY`s | `ARRAY` or `VEC` | Apply the scalar to every leaf element; decimal list and decimal scalar may have different `(p, s)` and return the [decimal arithmetic](#decimal-arithmetic) result element type |
+| `list_abs(list)` | numeric (integers, floats, `DECIMAL`), including fixed nested `ARRAY`s | same list type | Apply scalar absolute value to every numeric leaf |
 
 `nth` and `list_range` count from `0`, unlike string positions: `nth(input.values, 0)` is the same
 element as `first(input.values)`, and `list_range(input.values, 2, 1)` holds only the third
@@ -2339,24 +2347,30 @@ element type or container changes only through an explicit [conversion](#lists).
 
 ### List Arithmetic
 
-The `list_` arithmetic functions preserve numeric types and every fixed inner dimension. Two
-`ARRAY` operands return an `ARRAY` and must have equal widths when the statement is applied.
-If either operand is a `VEC`, the result is a `VEC`, and each message's lengths must match.
-A nested `VEC` is refused; inner `ARRAY` shapes must match exactly.
+The `list_` arithmetic functions preserve fixed inner dimensions and exact numeric rules: integer
+and floating-point operands require identical element types, while two `DECIMAL` operands (or a
+`DECIMAL` list and a `DECIMAL` scalar) may carry different `(p, s)` and produce the element type
+defined in [Decimal Arithmetic](#decimal-arithmetic). Mixing a `DECIMAL` with a non-decimal number
+is refused at statement creation and names `CAST`. Two `ARRAY` operands return an `ARRAY` and must
+have equal widths when the statement is applied. If either operand is a `VEC`, the result is a
+`VEC`, and each message's lengths must match. A nested `VEC` is refused; inner `ARRAY` shapes must
+match exactly.
 
-The `_scalar` functions take a scalar of exactly the innermost numeric type, with the list on the
-left: `list_sub_scalar(values, adjustment)` subtracts `adjustment` from each value. They explicitly
-broadcast that scalar through every fixed dimension. The list does not give a literal its type, so
-write `list_mul_scalar(input.samples, CAST::<F32>(0.5))` to halve `F32` elements. A null list or
-scalar produces a null list. An empty vector produces an empty vector without evaluating an element
+The `_scalar` functions take a scalar on the right: `list_sub_scalar(values, adjustment)` subtracts
+`adjustment` from each value, broadcasting through every fixed dimension. Integer and float lists
+require the exact leaf type (the list does not give a literal its type, so write
+`list_mul_scalar(input.samples, CAST::<F32>(0.5))` to halve `F32` elements), while a `DECIMAL` list
+accepts any `DECIMAL` scalar (such as `PARSE::<DECIMAL<4, 2>>('1.05')`). A null list or scalar
+produces a null list. An empty vector produces an empty vector without evaluating an element
 operation.
 
-Each element follows its scalar operation: integer division truncates toward zero, integer
-arithmetic is checked, and floating arithmetic rejects a non-finite result. `list_abs` follows
-`abs`, including signed-minimum overflow and the positive absolute value of negative zero.
-The first failing element reports one error for that message and makes its result null; the
-other messages continue. Arguments preserve sensitivity, and unselected conditional arms report
-no errors from these calls.
+Each element follows its scalar operation: integer and decimal division cut digits toward zero,
+integer and decimal arithmetic are checked (a decimal product whose scale exceeds the width limit
+is refused at statement creation), and floating arithmetic rejects a non-finite result. `list_abs`
+follows `abs`, keeping the `DECIMAL` type unchanged, including signed-minimum overflow and the
+positive absolute value of negative zero. The first failing element reports one error for that
+message and makes its result null; the other messages continue. Arguments preserve sensitivity, and
+unselected conditional arms report no errors from these calls.
 
 | Failure | Kind and message |
 | --- | --- |
@@ -2450,22 +2464,22 @@ with `... cannot retain BYTES in aggregate demand <n> argument <m>`.
 | `COUNT_IF(condition)` | `BOOL` | `I64` | never; counts rows whose condition is true |
 | `BOOL_AND(condition)` | `BOOL` | `BOOL` | no row has a condition |
 | `BOOL_OR(condition)` | `BOOL` | `BOOL` | no row has a condition |
-| `SUM(value)` | numeric | the [chosen type](#result-types-of-totals): any integer type for integer arguments, `F32` or `F64` for floating-point ones | no row has a value |
-| `AVG(value)` | numeric | the chosen `F32` or `F64` | no row has a value |
-| `MIN(value)`, `MAX(value)` | numeric, `BOOL`, `STRING`, `DATETIME`, or `DURATION` | the argument's type | no row has a value |
-| `FIRST(value)`, `LAST(value)` | any | the argument's type | no row has a value |
-| `COLLECT_VEC(value)` | any required value | required `VEC<value type>` | never; a window emits only while it retains a row |
-| `COLLECT_ARRAY(value)` | any required value; count-only `WIDTH n MESSAGES` | required `ARRAY<value type, n>` | never; each emission retains exactly `n` rows |
-| `ARG_MIN(value, key)`, `ARG_MAX(value, key)` | any value; a numeric, `BOOL`, `STRING`, `DATETIME`, or `DURATION` key | the value's type | no row has both a value and a key |
-| `VAR_POP(value)`, `STDDEV_POP(value)` | numeric | `F64` | no row has a value |
-| `VAR_SAMP(value)`, `STDDEV_SAMP(value)` | numeric | `F64` | fewer than two rows have a value |
-| `COVAR_POP(first, second)` | numeric, numeric | `F64` | no row has both values |
-| `COVAR_SAMP(first, second)` | numeric, numeric | `F64` | fewer than two rows have both values |
-| `CORR(first, second)` | numeric, numeric | `F64` | fewer than two rows have both values, or either variable is constant across them |
-| `PERCENTILE_LINEAR_HISTOGRAM(value, percentile, buckets, min, max, delay)` | numeric value, then constants | `F64` | the histogram counts no value |
-| `APPROX_COUNT_DISTINCT(value, precision)` | numeric, `BOOL`, `STRING`, `DATETIME`, or `DURATION`; constant precision 4–16 | `I64` | never; zero when no row contributes |
-| `APPROX_QUANTILE(value, percentile, capacity)` | numeric; constant percentile 0–100 and capacity 32–4096 | `F64` | no row has a value |
-| `APPROX_TOP_K(value, k, capacity)` | numeric, `BOOL`, `STRING`, `DATETIME`, or `DURATION`; constants `1 <= k <= capacity <= 4096` | `VEC<value type>` | never; empty when no row contributes |
+| `SUM(value)` | numeric (integers, floats, `DECIMAL`) | the [chosen type](#result-types-of-totals): any integer for integers, `F32`/`F64` for floats, any `DECIMAL` with at least the argument's scale for decimals | no row has a value |
+| `AVG(value)` | numeric (integers, floats, `DECIMAL`) | the [chosen type](#result-types-of-totals): any `DECIMAL` (from integers or decimals), `F32`, or `F64` | no row has a value |
+| `MIN(value)`, `MAX(value)` | numeric (including `DECIMAL`), `BOOL`, `STRING`, `DATETIME`, or `DURATION` | the argument's type | no row has a value |
+| `FIRST(value)`, `LAST(value)` | any (including `DECIMAL`) | the argument's type | no row has a value |
+| `COLLECT_VEC(value)` | any required value (including `DECIMAL`) | required `VEC<value type>` | never; a window emits only while it retains a row |
+| `COLLECT_ARRAY(value)` | any required value (including `DECIMAL`); count-only `WIDTH n MESSAGES` | required `ARRAY<value type, n>` | never; each emission retains exactly `n` rows |
+| `ARG_MIN(value, key)`, `ARG_MAX(value, key)` | any value; a numeric (including `DECIMAL`), `BOOL`, `STRING`, `DATETIME`, or `DURATION` key | the value's type | no row has both a value and a key |
+| `VAR_POP(value)`, `STDDEV_POP(value)` | numeric (including `DECIMAL`, read as closest `F64`) | `F64` | no row has a value |
+| `VAR_SAMP(value)`, `STDDEV_SAMP(value)` | numeric (including `DECIMAL`, read as closest `F64`) | `F64` | fewer than two rows have a value |
+| `COVAR_POP(first, second)` | numeric, numeric (including `DECIMAL`, read as closest `F64`) | `F64` | no row has both values |
+| `COVAR_SAMP(first, second)` | numeric, numeric (including `DECIMAL`, read as closest `F64`) | `F64` | fewer than two rows have both values |
+| `CORR(first, second)` | numeric, numeric (including `DECIMAL`, read as closest `F64`) | `F64` | fewer than two rows have both values, or either variable is constant across them |
+| `PERCENTILE_LINEAR_HISTOGRAM(value, percentile, buckets, min, max, delay)` | numeric value (including `DECIMAL`, read as closest `F64`), then constants | `F64` | the histogram counts no value |
+| `APPROX_COUNT_DISTINCT(value, precision)` | numeric (including `DECIMAL`), `BOOL`, `STRING`, `DATETIME`, or `DURATION`; constant precision 4–16 | `I64` | never; zero when no row contributes |
+| `APPROX_QUANTILE(value, percentile, capacity)` | numeric (including `DECIMAL`, read as closest `F64`); constant percentile 0–100 and capacity 32–4096 | `F64` | no row has a value |
+| `APPROX_TOP_K(value, k, capacity)` | numeric (including `DECIMAL`), `BOOL`, `STRING`, `DATETIME`, or `DURATION`; constants `1 <= k <= capacity <= 4096` | `VEC<value type>` | never; empty when no row contributes |
 
 `COLLECT_VEC` returns every retained argument value, ordered by ingestion low watermark and then
 admission, as `FIRST` and `LAST` are. It preserves the argument's exact type: collecting an
@@ -2511,16 +2525,20 @@ contributing rows `n`; `VAR_SAMP`, `STDDEV_SAMP`, and `COVAR_SAMP` divide by `n 
 deviations are the square roots of the matching variances. `CORR` is the Pearson correlation, kept
 within `[-1, 1]`.
 
-**Numerical behavior.** `COUNT`, `COUNT_IF`, `BOOL_AND`, `BOOL_OR`, and `SUM` over integers are
-exact: an integer `SUM` is accumulated without overflow and checked against its result type only
-when the window emits. `SUM` over floating-point values carries the rounding error of every
-addition beside the running total, accumulates in `F64`, and rounds to an `F32` result when it
-emits. `AVG`, the variances, standard deviations, covariances, and `CORR` convert each argument
-to the nearest `F64` and keep centered moments, so a variance is never the difference of two large
-sums of squares; an `F32` `AVG` is the `F64` mean rounded to the closest `F32`. Admission computes a compensated mean and then centered second moments over each
-typed run; one merge combines that run with the retained aggregate. Floating-point results can
-vary slightly with run and SIMD lane grouping because addition and merging round in a different
-order. Integer sums and counts are independent of grouping. Stepping a window never subtracts a
+**Numerical behavior.** `COUNT`, `COUNT_IF`, `BOOL_AND`, `BOOL_OR`, `SUM` over integers and
+decimals, and `AVG` returning a `DECIMAL` are exact: an integer or decimal `SUM` is accumulated
+without overflow (widening beyond 256 bits when needed) and checked against its result type only
+when the window emits, and stepping subtracts leaving rows exactly with no rounding left behind.
+`AVG` into a `DECIMAL` divides the exact total by the count and cuts digits past the target scale
+toward zero. `SUM` over floating-point values carries the rounding error of every addition beside
+the running total, accumulates in `F64`, and rounds to an `F32` result when it emits. Float `AVG`,
+the variances, standard deviations, covariances, and `CORR` convert each argument (including
+`DECIMAL`) to the nearest `F64` and keep centered moments, so a variance is never the difference of
+two large sums of squares; an `F32` `AVG` is the `F64` mean rounded to the closest `F32`. Admission
+computes a compensated mean and then centered second moments over each typed run; one merge
+combines that run with the retained aggregate. Floating-point results can vary slightly with run
+and SIMD lane grouping because addition and merging round in a different order. Integer and decimal
+sums, decimal averages, and counts are independent of grouping. Stepping a window never subtracts a
 floating-point value from a statistic: the statistic of the rows that remain is rebuilt from the
 rows themselves, so even a large value that left the window leaves no rounding behind.
 
@@ -2547,15 +2565,16 @@ field that is not sensitive.
 
 **Shared structures.** Aggregates of one route that can be answered from one structure over the same
 arguments share it: `SUM` calls of one argument share a `sum` structure whatever result type each
-chooses; `AVG`, the variances, and the standard deviations of one argument share a
-`moments` structure; the covariances and `CORR` of one argument pair, in the same order, share
-`co_moments`; `COUNT_IF`, `BOOL_AND`, and `BOOL_OR` share a `truth_counter`; `ARG_MIN` and `ARG_MAX`
-share `arg_extremes`; `MIN` and `MAX` share `extremes`; `FIRST`, `LAST`, `COLLECT_VEC`, and `COLLECT_ARRAY` share a `sequence`;
+chooses, and `AVG` returning a `DECIMAL` shares that exact `sum` structure; float `AVG`, the
+variances, and the standard deviations of one argument share a `moments` structure; the covariances
+and `CORR` of one argument pair, in the same order, share `co_moments`; `COUNT_IF`, `BOOL_AND`, and
+`BOOL_OR` share a `truth_counter`; `ARG_MIN` and `ARG_MAX` share `arg_extremes`; `MIN` and `MAX`
+share `extremes`; `FIRST`, `LAST`, `COLLECT_VEC`, and `COLLECT_ARRAY` share a `sequence`;
 `APPROX_QUANTILE` calls with one argument and capacity share a `quantile_sketch`; and
 `PERCENTILE_LINEAR_HISTOGRAM` calls with one argument, bucket count, bounds, and delay share a
 `linear_histogram`. `DESCRIBE WINDOW PROCESSOR` lists every structure with the functions it serves,
-each `SUM` and `AVG` with the result type it settled on, such as `SUM::<I64>`, and the arguments it
-reads.
+each `SUM` and `AVG` with the result type it settled on, such as `SUM::<I64>` or
+`AVG::<DECIMAL<9, 6>>`, and the arguments it reads.
 
 ### Linear Histogram Percentiles
 
@@ -2776,24 +2795,24 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | `list_reshape`, `list_transpose` | `ARRAY` | [Array And Vector Functions](#array-and-vector-functions) |
 | `list_flatten` | `ARRAY` or `VEC` | [Array And Vector Functions](#array-and-vector-functions) |
 | `count` over a list | `I64` | [Array And Vector Functions](#array-and-vector-functions) |
-| `sum[::<type>]` over a list | optional chosen integer, `F32` or `F64` type | [Result Types Of Totals](#result-types-of-totals) |
+| `sum[::<type>]` over a list | optional chosen integer, `DECIMAL`, `F32` or `F64` type | [Result Types Of Totals](#result-types-of-totals) |
 | `first`, `last`, `nth`, `min`, `max` over a list | optional element type | [Array And Vector Functions](#array-and-vector-functions) |
 | `contains` over a list, `overlap` | `BOOL` | [Array And Vector Functions](#array-and-vector-functions) |
-| `mean[::<type>]` | optional chosen `F32` or `F64` | [Result Types Of Totals](#result-types-of-totals) |
-| `dot` | element type | [Array And Vector Functions](#array-and-vector-functions) |
+| `mean[::<type>]` | optional chosen `DECIMAL`, `F32` or `F64` | [Result Types Of Totals](#result-types-of-totals) |
+| `dot` | element type or decimal product type | [Array And Vector Functions](#array-and-vector-functions) |
 | `distance` | `F64` | [Array And Vector Functions](#array-and-vector-functions) |
 | `list_add`, `list_sub`, `list_mul`, `list_div` | `ARRAY` or `VEC` | [List Arithmetic](#list-arithmetic) |
-| `list_add_scalar`, `list_sub_scalar`, `list_mul_scalar`, `list_div_scalar`, `list_abs` | same list type | [List Arithmetic](#list-arithmetic) |
+| `list_add_scalar`, `list_sub_scalar`, `list_mul_scalar`, `list_div_scalar`, `list_abs` | `ARRAY` or `VEC` | [List Arithmetic](#list-arithmetic) |
 | `list_var_pop`, `list_var_samp`, `list_stddev_pop`, `list_stddev_samp`, `list_median`, `list_quantile` | optional `F64` | [List Statistics](#list-statistics) |
 | `list_argmin`, `list_argmax` | optional `I64` | [List Statistics](#list-statistics) |
 | `COUNT`, `COUNT_IF`, `APPROX_COUNT_DISTINCT` | `I64` | [Window Aggregates](#window-aggregates) |
 | `BOOL_AND`, `BOOL_OR` | `BOOL` | [Window Aggregates](#window-aggregates) |
-| `SUM[::<type>]` | chosen integer, `F32` or `F64` type | [Result Types Of Totals](#result-types-of-totals) |
+| `SUM[::<type>]` | chosen integer, `DECIMAL`, `F32` or `F64` type | [Result Types Of Totals](#result-types-of-totals) |
 | `MIN`, `MAX`, `FIRST`, `LAST` | the argument's type | [Window Aggregates](#window-aggregates) |
 | `COLLECT_VEC` | required `VEC` of the argument's exact type | [Window Aggregates](#window-aggregates) |
 | `COLLECT_ARRAY` | required `ARRAY` of the argument's exact type and the count-only window width | [Window Aggregates](#window-aggregates) |
 | `ARG_MIN`, `ARG_MAX` | the value's type | [Window Aggregates](#window-aggregates) |
-| `AVG[::<type>]` | chosen `F32` or `F64` | [Result Types Of Totals](#result-types-of-totals) |
+| `AVG[::<type>]` | chosen `DECIMAL`, `F32` or `F64` | [Result Types Of Totals](#result-types-of-totals) |
 | `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`, `COVAR_POP`, `COVAR_SAMP`, `CORR` | `F64` | [Window Aggregates](#window-aggregates) |
 | `PERCENTILE_LINEAR_HISTOGRAM` | `F64` | [Linear Histogram Percentiles](#linear-histogram-percentiles) |
 | `APPROX_QUANTILE` | `F64` | [Approximate Sketches](#approximate-sketches) |

@@ -29,6 +29,8 @@
 
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
+# shellcheck source=endpoint-statements.sh
+source "${script_dir}/endpoint-statements.sh"
 
 stopped_requests_domain=chaos_requests
 stopped_requests_output_topic=chaos_requests_output
@@ -127,17 +129,6 @@ stopped_requests_client_exited() {
     load_exited_cleanly "${container_id}"
 }
 
-# When the domain began to stop, in epoch milliseconds, as the answer of a STOP in FILE tells it: the
-# CLI names the time the leader recorded the stop it waits for. null when the answer names none.
-stopped_requests_stopping_ms() {
-    jq -nRc '
-        [inputs
-         | capture("^STOP waits since (?<second>[0-9-]+T[0-9:]+)(\\.(?<fraction>[0-9]+))?\\+00:00 under id ")
-         | (.second + "Z" | fromdateiso8601) * 1000
-           + ("1" + ((.fraction // "") + "000")[0:3] | tonumber) - 1000]
-        | .[0]' "$1"
-}
-
 # Makes the statement KIND, a STOP or a START, as statement NUMBER of the run through the packaged
 # CLI, and appends its record to CASE_DIR/statements.ndjson: when it was requested and answered, when
 # the domain began to stop for a STOP, its exit status, and whether its answer says that every
@@ -161,7 +152,7 @@ stopped_requests_statement() {
     fi
     local stopping_ms=null
     if [[ "${kind}" == STOP ]]; then
-        stopping_ms="$(stopped_requests_stopping_ms "${answer}")"
+        stopping_ms="$(endpoint_statement_stopping_ms "${answer}")"
     fi
     jq -nc --argjson statement "${number}" --arg kind "${kind}" --argjson requested_ms "${requested_ms}" \
         --argjson stopping_ms "${stopping_ms}" --argjson answered_ms "${answered_ms}" \
@@ -175,25 +166,16 @@ stopped_requests_statement() {
 }
 
 # Summarizes the endpoint's answer to every request into CASE_DIR/answers.json, by what the answer
-# says, with the requests each STOP met in hand: those the endpoint admitted, posted before the
-# domain began to stop and answered after it. A STOP that failed stopped nothing, so it met none; its
-# own symptom judges it. Every answer to a request the endpoint let in has a body, so a 503 without
-# one is a refusal: no ingestor served the route. A record refused so that arrives all the same is an
+# says (endpoint-answers.jq), with the requests each STOP met in hand: those the endpoint admitted,
+# posted before the domain began to stop and answered after it. A STOP that failed stopped nothing, so
+# it met none; its own symptom judges it. A record that was refused and arrives all the same is an
 # unexpected record of the strict verdict.
 stopped_requests_answers() {
     local case_dir="$1"
-    jq -s --slurpfile statements "${case_dir}/statements.ndjson" '
-        def answer:
-            if .status == null then "unanswered"
-            elif .status == 200 and .outcome.outcome == "completed" then "completed"
-            elif .status == 404 then "refused"
-            elif .status == 503 and (.body_bytes == 0 or .outcome.outcome == "not_admitted") then "refused"
-            elif .outcome.outcome == "processing_failed" then "failed"
-            elif .outcome.outcome == "outcome_unknown" then "unknown"
-            else "unexpected" end;
+    jq -s -L "${script_dir}" --slurpfile statements "${case_dir}/statements.ndjson" '
+        include "endpoint-answers";
         [.[] | select(.kind == "post") | . + {answer: answer}] as $requests
         | def sequences($answer): [$requests[] | select(.answer == $answer) | .sequence] | sort;
-        def admitted: .answer == "completed" or .answer == "failed" or .answer == "unknown";
         [$statements[] | select(.kind == "STOP" and .exit_code == 0) | . as $stop
          | [$requests[] | select(admitted and .started_ms < $stop.stopping_ms and .at_ms > $stop.stopping_ms)]
          | {statement: $stop.statement, requests: length, targets: ([.[].target] | unique | length),

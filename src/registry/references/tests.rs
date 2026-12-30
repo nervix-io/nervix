@@ -62,7 +62,7 @@ const EVERY_REFERENCE: &str = "
       ON CONNECT SEND JAQ '{id: 1}' WAIT JAQ '.id == 1' TIMEOUT 5s;
     CREATE WEBSOCKETS ENDPOINT stream ON edge PATH '/stream' WITH SIGNALING PROTOCOL handshake;
     CREATE WEBSOCKETS CLIENT socket WITH SIGNALING PROTOCOL handshake
-      CONFIG { 'endpoint' = 'ws://127.0.0.1:9/stream' };
+      CONFIG { endpoint = 'ws://127.0.0.1:9/stream' };
     CREATE HTTP ENDPOINT INGESTOR from_endpoint FROM ingress MODE NO ACK
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
       TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;

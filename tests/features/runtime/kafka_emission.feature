@@ -140,7 +140,7 @@ Feature: Kafka emission
     And Kafka topic "configured_output_{{test_id}}" does not exist
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLIENT kafka_main SET CONFIG {
+      ALTER KAFKA CLIENT kafka_main SET CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
         'allow.auto.create.topics' = 'true'
       };
@@ -275,7 +275,7 @@ Feature: Kafka emission
       """
     And these Plexus commands fail with "client config key 'delivery.report.only.error' is reserved for Nervix"
       """
-      ALTER CLIENT kafka_main SET CONFIG {
+      ALTER KAFKA CLIENT kafka_main SET CONFIG {
         'sasl.password' = 'kafka-fixture-password',
         'client.id' = 'rejected-edit',
         'delivery.report.only.error' = 'true'
@@ -295,7 +295,7 @@ Feature: Kafka emission
       """
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLIENT kafka_main SET CONFIG { 'sasl.password' = 'kafka-fixture-password' };
+      ALTER KAFKA CLIENT kafka_main SET CONFIG { 'sasl.password' = 'kafka-fixture-password' };
       """
     Then within "30s" the observed broker receives exactly these payloads
       """
@@ -519,8 +519,8 @@ Feature: Kafka emission
 
       CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingress-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingress-{{test_id}}'
         };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress
@@ -597,8 +597,8 @@ Feature: Kafka emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingress-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingress-{{test_id}}'
         };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK

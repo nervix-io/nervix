@@ -135,6 +135,7 @@ fn command_outcome(
         inspection: None,
         entity_labels: None,
         node_inspection: None,
+        user_inspection: None,
         state: None,
         resource: None,
         backup: None,
@@ -142,7 +143,10 @@ fn command_outcome(
         drop_report: None,
         stop_report: None,
         state_change: None,
+        memory_warnings: None,
+        domain_memory: None,
         cluster_status: None,
+        sync_report: None,
     }))
 }
 
@@ -328,6 +332,10 @@ impl StreamingService<VerifiedFrame<ClientFrame>> for OpenExchange {
             }
             let mut response = Response::new(ReceiverStream::new(outbound));
             crate::wire::grpc::limits::write(response.metadata_mut(), limits);
+            crate::wire::grpc::authentication::write(
+                response.metadata_mut(),
+                nervix_models::CredentialRevision::at_revision(1),
+            );
             Ok(response)
         })
     }

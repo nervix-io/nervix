@@ -32,6 +32,7 @@ fn relay(name: &str, schema: &str, parametrizer: Option<&str>, materialized: boo
     };
     CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: relay_name(name),
         schema: SchemaName::parse(schema).assured("the test names a valid schema"),
         buffer: nonzero_ext::nonzero!(4usize),

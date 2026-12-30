@@ -21,8 +21,8 @@ Feature: Iceberg emission
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-iceberg-dns-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-iceberg-dns-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'iceberg_dns_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -32,15 +32,15 @@ Feature: Iceberg emission
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_dns_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_dns_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_rest_dns_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_dns_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'dns_notifications_{{test_id}}' NAMESPACE '{{domain}}'
       LOCATION 's3://nervix-iceberg/tables/dns_notifications_{{test_id}}'
@@ -97,14 +97,14 @@ Feature: Iceberg emission
 
       CREATE GCS CLIENT gcs_main
         CONFIG {
-          'service_path' = '{{gcs_addr}}',
-          'no_auth' = true
+          service_path = '{{gcs_addr}}',
+          no_auth = true
         };
 
       CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_rest_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_rest_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
 
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO gcs_main TABLE 'gcs_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 'gs://nervix-iceberg/tables/gcs_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -147,12 +147,12 @@ Feature: Iceberg emission
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE GCS CLIENT gcs_main CONFIG {
-        'service_path' = '{{http_receiver.gcs_objects}}',
-        'token' = 'fixture-token',
-        'no_auth' = false
+        service_path = '{{http_receiver.gcs_objects}}',
+        token = 'fixture-token',
+        no_auth = false
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{http_receiver.gcs_catalog}}'
+        uri = '{{http_receiver.gcs_catalog}}'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_output FROM notifications
         TO gcs_main TABLE 'events' NAMESPACE '{{domain}}'
@@ -231,8 +231,8 @@ Feature: Iceberg emission
       CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-iceberg-values-error-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-iceberg-values-error-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'iceberg_values_error_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -244,16 +244,16 @@ Feature: Iceberg emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE S3 CLIENT s3_main
       CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog
       CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications
       FROM notifications
@@ -324,14 +324,14 @@ Feature: Iceberg emission
 
       CREATE AZURE_BLOB CLIENT azure_main
         CONFIG {
-          'account_name' = 'devstoreaccount1',
-          'account_key' = 'local-key'
+          account_name = 'devstoreaccount1',
+          account_key = 'local-key'
         };
 
       CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_rest_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_rest_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
 
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO azure_main TABLE 'azure_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 'wasb://nervix-iceberg@input.input.input.input.net/tables/azure_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -384,8 +384,8 @@ Feature: Iceberg emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-iceberg-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-iceberg-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'iceberg_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -397,16 +397,16 @@ Feature: Iceberg emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
         CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_rest_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_rest_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
         CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action, 'created_at' = input.created_at } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
@@ -475,16 +475,16 @@ Feature: Iceberg emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE S3 CLIENT s3_main
       CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog
       CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'batched_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/batched_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -541,15 +541,15 @@ Feature: Iceberg emission
         TIMESTAMP NOW
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications
         TO s3_main TABLE 'row_bounded_{{test_id}}' NAMESPACE '{{domain}}'
@@ -612,15 +612,15 @@ Feature: Iceberg emission
         TIMESTAMP NOW
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications
         TO s3_main TABLE 'byte_bounded_{{test_id}}' NAMESPACE '{{domain}}'
@@ -680,15 +680,15 @@ Feature: Iceberg emission
         TIMESTAMP NOW
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_catalog_gate}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_catalog_gate}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_carriers FROM notifications
         TO s3_main TABLE 'carriers_{{test_id}}' NAMESPACE '{{domain}}'
@@ -737,8 +737,8 @@ Feature: Iceberg emission
       {"user_id":66,"action":"close"}
       """
     And within "30s" DESCRIBE EMITTER "iceberg_carriers" on the leader node reports "messages_total" "sent" relay "notifications" totalling "6"
-    # The commit returned every byte it charged to the bulk memory class for the staged rows.
-    And within "30s" every node reserves only the bulk memory the scenario holds
+    # The commit returned every byte it charged to the emitting memory class for the staged rows.
+    And within "30s" every node has returned its emitting extra
 
     Examples:
       | cluster_size | batch                              | files | file_rows |
@@ -772,8 +772,8 @@ Feature: Iceberg emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-iceberg-nested-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-iceberg-nested-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'iceberg_nested_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -781,15 +781,15 @@ Feature: Iceberg emission
       TO notifications INHERIT ALL UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'nested_notifications_{{test_id}}' NAMESPACE '{{domain}}'
       LOCATION 's3://nervix-iceberg/tables/nested_notifications_{{test_id}}'
@@ -862,16 +862,16 @@ Feature: Iceberg emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE S3 CLIENT s3_main
       CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog
       CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'pending_{{test_id}}' NAMESPACE 'Pending_{{test_id}}.Events' LOCATION 's3://nervix-iceberg/tables/pending_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'user_id' = input.user_id, 'action' = input.action }
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -933,15 +933,15 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id STRING);
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications DETACHED TO s3_main TABLE 'incompatible_notifications_{{test_id}}' NAMESPACE '{{domain}}'
       LOCATION 's3://nervix-iceberg/tables/incompatible_notifications_{{test_id}}'
@@ -985,8 +985,8 @@ Feature: Iceberg emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-iceberg-by-name-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-iceberg-by-name-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'iceberg_by_name_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -994,15 +994,15 @@ Feature: Iceberg emission
       TO notifications INHERIT ALL UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'by_name_notifications_{{test_id}}' NAMESPACE '{{domain}}'
       LOCATION 's3://nervix-iceberg/tables/by_name_notifications_{{test_id}}'
@@ -1042,15 +1042,15 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id <user_id_type>, action STRING);
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications DETACHED TO s3_main TABLE 'required_notifications_{{test_id}}' NAMESPACE '{{domain}}'
       LOCATION 's3://nervix-iceberg/tables/required_notifications_{{test_id}}'
@@ -1118,8 +1118,8 @@ Feature: Iceberg emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-iceberg-namespace-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-iceberg-namespace-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'iceberg_namespace_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -1131,16 +1131,16 @@ Feature: Iceberg emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
         CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_rest_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_rest_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
         CREATE ICEBERG TABLE EMITTER iceberg_notifications_a FROM notifications TO s3_main TABLE 'namespace_notifications_a_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/namespace_notifications_a_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE ICEBERG TABLE EMITTER iceberg_notifications_b FROM notifications TO s3_main TABLE 'namespace_notifications_b_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/namespace_notifications_b_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -1207,8 +1207,8 @@ Feature: Iceberg emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-iceberg-temp-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-iceberg-temp-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'iceberg_temp_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -1220,16 +1220,16 @@ Feature: Iceberg emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
         CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_rest_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_rest_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
         CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'temp_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/temp_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 10s MAX SIZE 512MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
@@ -1289,8 +1289,8 @@ Feature: Iceberg emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-iceberg-shutdown-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-iceberg-shutdown-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'iceberg_shutdown_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -1302,16 +1302,16 @@ Feature: Iceberg emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
         CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_rest_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_rest_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
         CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'shutdown_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/shutdown_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 1h MAX SIZE 512MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } <batch> FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
@@ -1368,8 +1368,8 @@ Feature: Iceberg emission
         CREATE RELAY failed_notifications SCHEMA failed_notification UNPARAMETRIZED;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-iceberg-init-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-iceberg-init-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'iceberg_init_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -1380,15 +1380,15 @@ Feature: Iceberg emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
         CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{http_receiver.broken_catalog}}'
+          uri = '{{http_receiver.broken_catalog}}'
         };
         CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications DETACHED TO s3_main TABLE 'init_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/init_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 2s GIVE UP AFTER 5s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON ANY ERROR SEND TO failed_notifications
@@ -1463,8 +1463,8 @@ Feature: Iceberg emission
       CREATE RELAY failed_notifications SCHEMA failed_notification PARAMETRIZED BY by_mqtt_notifications;
       CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-iceberg-unanswered-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-iceberg-unanswered-{{test_id}}'
         };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'iceberg_unanswered_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -1476,14 +1476,14 @@ Feature: Iceberg emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE S3 CLIENT s3_down
         CONFIG {
-          'endpoint' = 'http://127.0.0.1:1',
-          'region' = 'us-east-1',
-          'access_key_id' = 'unanswered',
-          'secret_access_key' = 'unanswered'
+          endpoint = 'http://127.0.0.1:1',
+          region = 'us-east-1',
+          access_key_id = 'unanswered',
+          secret_access_key = 'unanswered'
         };
       CREATE ICEBERG_REST CLIENT catalog_down
         CONFIG {
-          'uri' = 'http://127.0.0.1:1'
+          uri = 'http://127.0.0.1:1'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications DETACHED TO s3_down TABLE 'unanswered_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/unanswered_{{test_id}}' CATALOG catalog_down COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 2s GIVE UP AFTER 5s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON ANY ERROR SEND TO failed_notifications
@@ -1565,21 +1565,21 @@ Feature: Iceberg emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-iceberg-ack-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-iceberg-ack-{{test_id}}'
         };
         CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_dns_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_dns_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
         CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_rest_dns_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_rest_dns_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'iceberg_ack_notifications_in_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -1620,7 +1620,7 @@ Feature: Iceberg emission
       | 3            | 0             |
 
   @iceberg_commit_memory @deloxide_stress
-  Scenario Outline: An Iceberg commit the bulk memory class has no room for keeps its row and commits once the room is there
+  Scenario Outline: An Iceberg commit the emitting memory class has no room for keeps its row and commits once the room is there
     Given Iceberg dependencies are running
     And temporary files use a custom temp directory
     And a <cluster_size> node nervix cluster is started
@@ -1648,16 +1648,16 @@ Feature: Iceberg emission
         FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
       CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_rest_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_rest_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_memory FROM notifications TO s3_main TABLE 'memory_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/memory_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 30s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
@@ -1670,19 +1670,19 @@ Feature: Iceberg emission
     # The row is staged and its commit comes due 30 seconds later. Loading the staged file charges
     # every byte of it, and the commit waits for that charge, showing the wait, while the class has
     # no room for it.
-    When bulk memory on every node keeps only "64" bytes free
-    Then within "90s" DESCRIBE EMITTER "iceberg_memory" on the leader node reports an Iceberg commit waiting for bulk memory, whose staged bytes are saved as placeholder "commit_bytes"
+    When emitting memory on every node keeps only "64" bytes free
+    Then within "90s" DESCRIBE EMITTER "iceberg_memory" on the leader node reports an Iceberg commit waiting for emitting memory, whose staged bytes are saved as placeholder "commit_bytes"
     And the Iceberg table "memory_notifications_{{test_id}}" does not contain a row within "1s"
       """
       {"user_id":61,"action":"held"}
       """
-    When bulk memory on every node is released
+    When emitting memory on every node is released
     Then the Iceberg table "memory_notifications_{{test_id}}" eventually contains a row
       """
       {"user_id":61,"action":"held"}
       """
     And within "10s" DESCRIBE EMITTER "iceberg_memory" on the leader node reports "bytes_total" "sent" relay "notifications" totalling "{{commit_bytes}}"
-    And within "30s" every node reserves only the bulk memory the scenario holds
+    And within "30s" every node has returned its emitting extra
 
     Examples:
       | cluster_size |
@@ -1717,16 +1717,16 @@ Feature: Iceberg emission
         FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
       CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_rest_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_rest_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_encrypted FROM notifications TO s3_main TABLE 'encrypted_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/encrypted_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
@@ -1792,16 +1792,16 @@ Feature: Iceberg emission
           FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
       CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_catalog_gate}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_catalog_gate}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_refused FROM notifications
         COLLECT FOR 5s
@@ -1879,15 +1879,15 @@ Feature: Iceberg emission
         TIMESTAMP NOW
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_catalog_gate}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_catalog_gate}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_drop FROM notifications
         COLLECT FOR 1h MAX BATCH SIZE 1B
@@ -1929,20 +1929,15 @@ Feature: Iceberg emission
       | 3            |
 
   @iceberg_commit_whole_class @slots_2
-  Scenario Outline: An Iceberg staged batch larger than the bulk memory class commits only once the whole class is free
+  Scenario Outline: An Iceberg commit waits until there is room for its complete large staged batch
     Given Iceberg dependencies are running
-    And node-1 starts with execution-bulk-memory-bytes = 32MiB
-    And node-2 starts with execution-bulk-memory-bytes = 32MiB
-    And node-3 starts with execution-bulk-memory-bytes = 32MiB
+    And temporary files use a custom temp directory
     And a <cluster_size> node nervix cluster is started
     And Iceberg table "oversized_messages_{{test_id}}" exists at "s3://nervix-iceberg/tables/oversized_messages_{{test_id}}" with columns
       """
       value I64
       message STRING
       """
-    # One small two-row input batch crosses the relay while bulk memory is held. Collection
-    # releases that whole batch; VALUES constructs both original 17 MiB messages on the emitter
-    # owner before staging, so input transfer needs no memory the commit is meant to wait for.
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -1956,38 +1951,38 @@ Feature: Iceberg emission
           FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
       CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_rest_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_rest_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_oversized FROM large_messages
         COLLECT FOR 1h MAX BATCH SIZE 1B
-        TO s3_main TABLE 'oversized_messages_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/oversized_messages_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 1h MAX SIZE 1B MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'value' = input.value, 'message' = repeat(input.message, 17825792) } FLUSH EACH 100ms MAX BATCH SIZE 64MiB;
+        TO s3_main TABLE 'oversized_messages_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/oversized_messages_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 30s MAX SIZE 64MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'value' = input.value, 'message' = repeat(input.message, 17825792) } FLUSH EACH 100ms MAX BATCH SIZE 64MiB;
       START;
       """
-    # The scenario holds half of every node's bulk memory class before any row arrives, so the
-    # commit can read the staged batch only once the scenario gives that half back.
-    When bulk memory on every node keeps only "16777216" bytes free
     Given client "large_app" is connected to node "node-1"
     When client "large_app" opens producer "large_input" on ingestor "large_messages_in" expecting fields "value I64, message STRING"
     And producer "large_input" submits batch "oversized_rows" with rows
       | value | message |
       | 81    | x       |
       | 82    | x       |
-    Then within "120s" DESCRIBE EMITTER "iceberg_oversized" on the leader node reports an Iceberg commit waiting for the whole bulk memory class, whose staged batch bytes are saved as placeholder "staged_bytes"
+    Then the temp directory eventually contains an Iceberg staging file
+    # The staged batch is larger than the 16 MiB left for delivery to Iceberg.
+    When emitting memory on every node keeps only "16777216" bytes free
+    Then within "120s" DESCRIBE EMITTER "iceberg_oversized" on the leader node reports an Iceberg commit waiting for emitting memory, whose staged bytes are saved as placeholder "staged_bytes"
     And the Iceberg table "oversized_messages_{{test_id}}" holds 0 rows
-    When bulk memory on every node is released
+    When emitting memory on every node is released
     Then within "120s" the Iceberg table "oversized_messages_{{test_id}}" holds 2 rows
     And within "30s" DESCRIBE EMITTER "iceberg_oversized" on the leader node reports "bytes_total" "sent" relay "large_messages" totalling "{{staged_bytes}}"
     And batch "oversized_rows" completes
-    And within "30s" every node reserves only the bulk memory the scenario holds
+    And within "30s" every node has returned its emitting extra
 
     Examples:
       | cluster_size |
@@ -2026,16 +2021,16 @@ Feature: Iceberg emission
           FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
       CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_catalog_gate}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_catalog_gate}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_one_staging_file FROM notifications
         TO s3_main TABLE 'one_staging_file_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/one_staging_file_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 20s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 1s MAX 10s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -2101,16 +2096,16 @@ Feature: Iceberg emission
           FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
       CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_rest_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_rest_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_cleanup FROM notifications
         TO s3_main TABLE 'cleanup_drop_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/cleanup_drop_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;

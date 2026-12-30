@@ -32,11 +32,7 @@ pub enum ListenerSettingsError {
     BufferTooSmall,
     #[error("listener accept retry delay is invalid")]
     AcceptRetryDelay,
-    #[error(
-        "HTTP input configured by {body} and {buffer} exceeds the intake memory budget of {capacity} bytes",
-        body = HttpBodyBytes::NAME,
-        buffer = BufferBytes::NAME
-    )]
+    #[error("two HTTP bodies and their read scratch exceed Data, {capacity} bytes")]
     InputExceedsMemory { capacity: u64 },
     #[error(
         "{permille} ({data_frame_budget_permille}) of the {window} ({connection_window} bytes) \
@@ -256,22 +252,6 @@ definition!(
     |v: &Duration| !v.is_zero() && Instant::now().checked_add(*v).is_some()
 );
 
-definition!(
-    WebsocketMessageBytes,
-    "endpoint-websocket-max-message-bytes",
-    ByteUnit,
-    ByteUnit::Byte(67108864),
-    |v: &ByteUnit| v.as_u64() > 0 && usize::try_from(v.as_u64()).is_ok()
-);
-
-definition!(
-    WebsocketFrameBytes,
-    "endpoint-websocket-max-frame-bytes",
-    ByteUnit,
-    ByteUnit::Byte(16777216),
-    |v: &ByteUnit| v.as_u64() > 0 && usize::try_from(v.as_u64()).is_ok()
-);
-
 // The bytes an endpoint or console WebSocket collects before it writes them to its connection.
 definition!(
     WebsocketWriteBufferBytes,
@@ -280,17 +260,6 @@ definition!(
     ByteUnit::Kibibyte(128),
     |v: &ByteUnit| v.as_u64() > 0 && usize::try_from(v.as_u64()).is_ok()
 );
-
-/// The longest header a WebSocket frame carries, which a write buffer holds beside the message.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "RFC 6455 section 5.2 frames carry at most 14 header bytes: two fixed bytes, an \
-                  eight-byte extended payload length and a four-byte masking key"
-    )
-)]
-const WEBSOCKET_FRAME_HEADER_BYTES: usize = 14;
 
 definition!(
     GrpcHeaderBytes,
@@ -608,8 +577,6 @@ pub struct ListenerSettings {
     pub http_body_copy_bytes: Setting<HttpBodyCopyBytes>,
     pub http_body_timeout: Setting<HttpBodyTimeout>,
     pub http_refusal_drain_timeout: Setting<HttpRefusalDrainTimeout>,
-    pub websocket_message_bytes: Setting<WebsocketMessageBytes>,
-    pub websocket_frame_bytes: Setting<WebsocketFrameBytes>,
     pub websocket_write_buffer_bytes: Setting<WebsocketWriteBufferBytes>,
     pub grpc: GrpcListenerSettings,
     pub tcp_keepalive_time: Setting<TcpKeepaliveTime>,
@@ -633,8 +600,6 @@ pub struct ListenerOverrides {
     pub http_body_copy_bytes: Option<ByteUnit>,
     pub http_body_timeout: Option<Duration>,
     pub http_refusal_drain_timeout: Option<Duration>,
-    pub websocket_message_bytes: Option<ByteUnit>,
-    pub websocket_frame_bytes: Option<ByteUnit>,
     pub websocket_write_buffer_bytes: Option<ByteUnit>,
     pub grpc_header_bytes: Option<ByteUnit>,
     pub grpc_concurrency: Option<u32>,
@@ -670,9 +635,7 @@ impl ListenerSettings {
     }
     pub fn validate_intake(&self, capacity: ByteUnit) -> Result<(), Report<ListenerSettingsError>> {
         let required = self
-            .http_body_bytes()
-            .as_u64()
-            .checked_mul(2)
+            .http_body_copy_share(None)
             .and_then(|body| self.input_scratch_bytes()?.checked_add(body));
         if required.is_none_or(|required| required > capacity.as_u64()) {
             return Err(Report::new(ListenerSettingsError::InputExceedsMemory {
@@ -681,6 +644,13 @@ impl ListenerSettings {
         }
         Ok(())
     }
+
+    /// The full share for copying a body out of the read buffers. Unknown-length bodies
+    /// need space for their old and new allocations during growth.
+    pub(super) fn http_body_copy_share(&self, declared: Option<u64>) -> Option<u64> {
+        declared.or_else(|| self.http_body_bytes().as_u64().checked_mul(2))
+    }
+
     pub fn resolve(inputs: ListenerOverrides) -> Result<Self, Report<ListenerSettingsError>> {
         let header_bytes = Setting::<HeaderBytes>::resolve(inputs.header_bytes, &())?;
         let max_headers = Setting::<MaxHeaders>::resolve(inputs.max_headers, header_bytes.value())?;
@@ -706,14 +676,6 @@ impl ListenerSettings {
             http_body_timeout: Setting::<HttpBodyTimeout>::resolve(inputs.http_body_timeout, &())?,
             http_refusal_drain_timeout: Setting::<HttpRefusalDrainTimeout>::resolve(
                 inputs.http_refusal_drain_timeout,
-                &(),
-            )?,
-            websocket_message_bytes: Setting::<WebsocketMessageBytes>::resolve(
-                inputs.websocket_message_bytes,
-                &(),
-            )?,
-            websocket_frame_bytes: Setting::<WebsocketFrameBytes>::resolve(
-                inputs.websocket_frame_bytes,
                 &(),
             )?,
             websocket_write_buffer_bytes: Setting::<WebsocketWriteBufferBytes>::resolve(
@@ -743,16 +705,15 @@ impl ListenerSettings {
         if result.buffer_bytes().as_u64() < 8192 {
             return Err(Report::new(ListenerSettingsError::BufferTooSmall));
         }
-        // An endpoint WebSocket's largest message is the declared message bound, a console
-        // WebSocket's one session frame, which at most reaches the frame ceiling.
-        let endpoint_message = usize::try_from(result.websocket_message_bytes().as_u64())
-            .assured("the WebSocket message setting checks usize representation");
-        for largest_message in [endpoint_message, SessionFrameBytes::MAXIMUM] {
-            if result.websocket_write_capacity(largest_message).is_none() {
-                return Err(Report::new(ListenerSettingsError::WebsocketWriteCapacity {
-                    write_buffer: result.websocket_write_buffer_bytes().as_u64(),
-                }));
-            }
+        // An endpoint uses the committed message bound and is checked against it before ready.
+        // A console socket uses the native session frame ceiling, which is known here.
+        if result
+            .websocket_write_capacity(SessionFrameBytes::MAXIMUM)
+            .is_none()
+        {
+            return Err(Report::new(ListenerSettingsError::WebsocketWriteCapacity {
+                write_buffer: result.websocket_write_buffer_bytes().as_u64(),
+            }));
         }
         Ok(result)
     }
@@ -795,12 +756,6 @@ impl ListenerSettings {
     pub fn http_refusal_drain_timeout(&self) -> Duration {
         *self.http_refusal_drain_timeout.value()
     }
-    pub fn websocket_message_bytes(&self) -> ByteUnit {
-        *self.websocket_message_bytes.value()
-    }
-    pub fn websocket_frame_bytes(&self) -> ByteUnit {
-        *self.websocket_frame_bytes.value()
-    }
     pub fn websocket_write_buffer_bytes(&self) -> ByteUnit {
         *self.websocket_write_buffer_bytes.value()
     }
@@ -813,18 +768,10 @@ impl ListenerSettings {
     /// message within `largest_message` is never refused, and a peer that stops reading holds no
     /// more than this.
     pub fn websocket_write_capacity(&self, largest_message: usize) -> Option<usize> {
-        let write_buffer = usize::try_from(self.websocket_write_buffer_bytes().as_u64()).ok()?;
-        write_buffer
-            .checked_add(largest_message)?
-            .checked_add(WEBSOCKET_FRAME_HEADER_BYTES)
-    }
-    /// The write capacity of an endpoint WebSocket, whose messages are at most
-    /// `endpoint-websocket-max-message-bytes`.
-    pub fn endpoint_websocket_write_capacity(&self) -> usize {
-        let largest_message = usize::try_from(self.websocket_message_bytes().as_u64())
-            .assured("the WebSocket message setting checks usize representation");
-        self.websocket_write_capacity(largest_message)
-            .assured("resolution refuses a write buffer the endpoint's largest message overflows")
+        nervix_models::websocket_write_capacity(
+            self.websocket_write_buffer_bytes().as_u64(),
+            u64::try_from(largest_message).ok()?,
+        )
     }
     pub fn grpc_header_bytes(&self) -> ByteUnit {
         *self.grpc.header_bytes.value()
@@ -912,12 +859,6 @@ impl ListenerSettings {
                 .assured("the typed listener setting rejects zero"),
             http_body_timeout: self.http_body_timeout(),
             http_refusal_drain_timeout: self.http_refusal_drain_timeout(),
-            websocket_message_bytes: std::num::NonZeroU64::new(
-                self.websocket_message_bytes().as_u64(),
-            )
-            .assured("the typed listener setting rejects zero"),
-            websocket_frame_bytes: std::num::NonZeroU64::new(self.websocket_frame_bytes().as_u64())
-                .assured("the typed listener setting rejects zero"),
             websocket_write_buffer_bytes: std::num::NonZeroU64::new(
                 self.websocket_write_buffer_bytes().as_u64(),
             )
@@ -1212,13 +1153,12 @@ mod tests {
     fn a_websocket_write_capacity_holds_one_more_largest_message_and_its_frame_header() {
         let settings = ListenerSettings::resolve(ListenerOverrides {
             websocket_write_buffer_bytes: Some(ByteUnit::Kibibyte(1)),
-            websocket_message_bytes: Some(ByteUnit::Kibibyte(8)),
             ..Default::default()
         })
         .assured("a 1 KiB write buffer and an 8 KiB message bound are valid");
         assert_eq!(
-            settings.endpoint_websocket_write_capacity(),
-            1024 + 8192 + 14
+            settings.websocket_write_capacity(8192),
+            Some(1024 + 8192 + 14)
         );
         assert_eq!(
             settings.websocket_write_capacity(4096),

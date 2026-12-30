@@ -24,35 +24,35 @@
 use error_stack::ResultExt as _;
 use nervix_branches::ClaimOrigin;
 use nervix_execution::CapacityWaits;
-use nervix_interconnect::PartitionReleaseTime;
-use nervix_models::DiscardedWorkKind;
+use nervix_interconnect::{PartitionReleaseTime, RemoteOperationFailure, RemoteOperationSubject};
+use nervix_models::{DiscardedWorkKind, PartitionEpochNumber, WasmStateGeneration};
 
 use super::{
+    branch_listing::{BranchRestControl, BranchRestWait},
     capacity_attempt::{CapacityAttempt, DetachedAttempt},
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     entity_drop,
     materialized_wait::MaterializedStateWait,
-    parametrizer_partition::PartitionMoveWait,
     partition_holdings::ClaimStepTurn,
     partition_key_handover::DemandedKey,
     partition_key_offers::HeldBranchQuestion,
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart, OfferedKey,
-        ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves, begin_holder_step,
-        finish_forget, finish_release,
+        ProcessorBranchSlot, ProcessorPartitionMoves, begin_holder_step, finish_forget,
+        finish_release,
     },
     processor_unit_steps::{
-        StepDone, UnitSteps, begin_eviction, begin_expiry, begin_owner_removals,
-        finish_branch_stops, finish_checkpoint, over_branch_limit, start_checkpoint,
+        StepDone, StepReach, UnitSteps, begin_owner_removals, finish_branch_stops,
+        finish_checkpoint, start_checkpoint,
     },
     processor_wasm_state_reset::{
         AfterPreparation, CommitStart, PreparationAsked, ProcessorWasmStateResetContext,
-        abort_processor_wasm_state_reset, complete_processor_wasm_state_reset,
+        WasmStateResetFence, abort_processor_wasm_state_reset, complete_processor_wasm_state_reset,
     },
     relay_interaction::{
         RELAY_INTERACTION_COMMAND_CAPACITY, RelayCommandDrain, RelayInteractionFailure,
-        RelayInteractionWork, wait_for_shutdown,
+        RelayInteractionWork,
     },
     state_change::{
         ChangeTurn,
@@ -88,11 +88,6 @@ pub(super) enum ProcessorBranchTaskError {
     AcceptedInputClock { branch: BranchScope },
     #[error("could not follow the parametrizer partition's branch decision ({branch})")]
     OwnerDecision { branch: BranchScope },
-    #[error(
-        "the input's activity report ended before the parametrizer partition's owner answered \
-         ({branch})"
-    )]
-    ActivityReportEnded { branch: BranchScope },
     #[error("the processor task is unavailable ({branch})")]
     Unavailable { branch: BranchScope },
     #[error(
@@ -113,11 +108,6 @@ pub(super) enum ProcessorBranchTaskError {
         incarnation: u64,
         lsm: u64,
     },
-    #[error(
-        "the owner of the unit's partition has yet to tell whether the unit can have claimed the \
-         key ({branch})"
-    )]
-    ClaimUnanswered { branch: BranchScope },
 }
 
 #[derive(Debug)]
@@ -140,23 +130,35 @@ pub(super) enum ProcessorBranchStopMode {
     Discard(oneshot::Sender<entity_drop::DiscardedWorkCounts>),
 }
 
-/// Whether a branch resumes a known lifetime or appears after the lifecycle had no such key.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum ProcessorBranchLifetime {
-    Restored,
-    Appeared,
+/// Who asks a processor's unit to checkpoint its branches.
+#[derive(Debug)]
+pub(super) enum UnitCheckpointPurpose {
+    /// A backup capture reads the state of the branches next.
+    BackupCut,
+    /// The planned move `coordination` froze the unit and moves it next. The unit refuses once that
+    /// move is over, also when it was asked before.
+    OwnershipHandoff { coordination: CoordinationIdentity },
 }
-
 /// What a processor's branches publish when they are asked to checkpoint, decided by who asks.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) enum ProcessorCheckpointPurpose {
     /// A backup capture reads the branch's state next. A branch publishes the state its periodic
     /// snapshot may not hold yet. A WASM branch publishes nothing: its guest saved after its last
     /// callback, and the capture reads that save from memory while the disk does not hold it.
     BackupCut,
     /// An ownership handoff moves the processor next, so every branch checkpoints its live state,
-    /// a WASM guest included.
-    OwnershipHandoff,
+    /// a WASM guest included. The unit stays frozen for as long as a branch holds this.
+    OwnershipHandoff(HandOver),
+}
+
+impl ProcessorCheckpointPurpose {
+    /// Whether whoever asked can still use the checkpoint.
+    pub(super) fn is_wanted(&self) -> bool {
+        match self {
+            Self::BackupCut => true,
+            Self::OwnershipHandoff(hand_over) => hand_over.is_wanted(),
+        }
+    }
 }
 
 pub(super) enum ProcessorBranchCommand {
@@ -182,7 +184,7 @@ pub(super) enum ProcessorBranchCommand {
 }
 
 pub(super) struct ProcessorBranchTask {
-    pub(super) input: mpsc::Sender<BranchTaskInput>,
+    pub(super) input: mpsc::Sender<Box<ProcessorBranchInput>>,
     pub(super) commands: mpsc::Sender<ProcessorBranchCommand>,
     /// Ends the branch's deliveries, for a drop, which waits for none. A branch whose lifetime ended
     /// ends them itself as it takes its stop.
@@ -195,9 +197,18 @@ pub(super) struct ProcessorBranchTask {
     /// The copy a restore continued the branch from, when the partition's list of branches decides
     /// whether the branch keeps the rows of that copy.
     pub(super) continued_copy: Option<ContinuedCopy>,
+    /// The generation of guest state a WASM branch runs, which its unit's lifecycle lists for the
+    /// branch. `None` for any other kind of processor.
+    pub(super) wasm_generation: Option<WasmStateGeneration>,
+    /// While a restored misplaced branch rests waiting for its claimant to confirm it did not
+    /// take the key over.
+    pub(super) claim_rest: Option<BranchRestControl>,
     /// Where the branch's unit claimed its state from, when the branch came here with one key's
     /// claim. A branch the unit restored or began itself has none.
     pub(super) claimed: Option<ClaimOrigin>,
+    /// The copy that a claim of the branch's unit took the branch over with, which the unit's
+    /// lifecycles tell its replicas. A branch the unit restored still has it.
+    pub(super) claimed_copy: Option<Arc<ClaimedCopy>>,
 }
 
 impl ProcessorBranchTask {
@@ -209,9 +220,37 @@ impl ProcessorBranchTask {
             .is_some_and(ContinuedCopy::is_unlisted)
     }
 
+    /// Whether this branch still rests waiting for confirmation that no claimant took its key.
+    pub(super) fn is_resting_for_claim(&self) -> bool {
+        self.claim_rest
+            .as_ref()
+            .is_some_and(BranchRestControl::is_resting)
+    }
+
+    /// Whether the unit still needs to ask this branch's claimant about takeover.
+    pub(super) fn needs_claim_rest_check(&self) -> bool {
+        self.claim_rest
+            .as_ref()
+            .is_some_and(BranchRestControl::needs_check)
+    }
+
+    /// Mark this resting branch as taken by its claimant, so it stays quiet until forgotten.
+    pub(super) fn mark_claim_rest_taken(&self) {
+        if let Some(rest) = &self.claim_rest {
+            rest.mark_taken();
+        }
+    }
+
+    /// Wake this resting branch so its timers run on this unit.
+    pub(super) fn wake_claim_rest(&self) {
+        if let Some(rest) = &self.claim_rest {
+            rest.wake();
+        }
+    }
+
     /// How the branch stops once its lifetime ended.
     pub(super) fn stop_after_removal(&self) -> ProcessorBranchStopMode {
-        if self.is_an_unlisted_copy() {
+        if self.is_an_unlisted_copy() || self.is_resting_for_claim() {
             ProcessorBranchStopMode::Forget
         } else {
             ProcessorBranchStopMode::Evict
@@ -225,68 +264,7 @@ pub(super) struct ProcessorBranchInput {
     pub(super) work: NodeQuiesceWorkGuard,
 }
 
-/// A batch the unit hands to its branch's task.
-pub(super) struct BranchTaskInput {
-    pub(super) input: ProcessorBranchInput,
-    /// The batch's activity report, on its way to the branch's parametrizer partition owner on
-    /// another node as the unit hands the batch over. The branch runs the batch once the owner has
-    /// recorded it. `None` when the unit had the report recorded before it handed the batch over,
-    /// or the processor is unparametrized.
-    pub(super) report: Option<OwedActivityReport>,
-}
-
-/// A batch its branch took while the activity report it owes was still on its way. The branch
-/// takes no further input until the owner answers it.
-struct OwedInput {
-    input: ProcessorBranchInput,
-    report: OwedActivityReport,
-}
-
-impl OwedInput {
-    /// The batch to run, once its owner recorded the report; a batch whose owner removed or
-    /// replaced its branch is refused here and leaves nothing to run.
-    fn settle(
-        self,
-        record: BranchActivityRecord,
-        branch: &BranchRuntime,
-    ) -> Option<ProcessorBranchInput> {
-        match record {
-            BranchActivityRecord::Recorded | BranchActivityRecord::Unrecorded => Some(self.input),
-            BranchActivityRecord::Refused(failure) => {
-                self.input.refuse(branch, &failure);
-                None
-            }
-        }
-    }
-}
-
-impl BranchTaskInput {
-    /// The batch to run now, or nothing while the report it owes travels: `owed` then holds the
-    /// batch until the owner answers.
-    fn take_up(self, owed: &mut Option<OwedInput>) -> Option<ProcessorBranchInput> {
-        let Self { input, report } = self;
-        let Some(report) = report else {
-            return Some(input);
-        };
-        *owed = Some(OwedInput { input, report });
-        None
-    }
-}
-
 impl ProcessorBranchInput {
-    /// Refuses this batch with `failure`, which its source hears, and ends the work it counted.
-    fn refuse(self, branch: &BranchRuntime, failure: &Report<ProcessorBranchTaskError>) {
-        let Self { batch, work, .. } = self;
-        branch.runtime.handle_internal_processor_error_for_acks(
-            &branch.domain,
-            branch.owner.node.kind,
-            &branch.owner.node.identifier,
-            batch.acks.iter(),
-            failure,
-        );
-        drop(work);
-    }
-
     /// Sends the batch back for `reason`: its source hears that nothing took it, and sends it again.
     pub(super) fn return_to_source(self, reason: &str) {
         let Self { batch, work, .. } = self;
@@ -296,10 +274,11 @@ impl ProcessorBranchInput {
         drop(work);
     }
 }
-
 pub(super) struct ProcessorBranchRunIdentity {
     pub(super) processor: ModelName,
     pub(super) incarnation: u64,
+    /// See [`ProcessorBranchTask::claimed_copy`]. The branch hands it on with its lifetime.
+    pub(super) claimed_copy: Option<Arc<ClaimedCopy>>,
 }
 
 /// A snapshot task asking the branch task to publish the live state it owns.
@@ -313,8 +292,8 @@ pub(super) struct ProcessorSnapshotTask {
 }
 
 /// What spawning a processor's snapshot task produced. Stateful inferencers, deduplicators, window
-/// processors and reorderers answer snapshot requests; other processors still report their spawned
-/// task.
+/// processors, reorderers and correlators answer snapshot requests; other processors still report
+/// their spawned task, or neither where the branch keeps no state or the node no store.
 pub(super) struct SpawnedSnapshotTask {
     pub(super) task: Option<JoinHandle<()>>,
     pub(super) requests: Option<mpsc::Receiver<ProcessorSnapshotRequest>>,
@@ -325,12 +304,17 @@ pub(super) struct ProcessorBranchHandoff {
     pub(super) key: Option<BranchKey>,
     pub(super) restored_at: Timestamp,
     pub(super) incarnation: u64,
+    pub(super) wasm_generation: Option<WasmStateGeneration>,
+    /// The partition epoch in which the unit last took this branch over from another unit, if any.
+    pub(super) claimed_in: Option<nervix_models::PartitionEpochNumber>,
+    /// See [`ProcessorBranchTask::claimed_copy`].
+    pub(super) claimed_copy: Option<Arc<ClaimedCopy>>,
     pub(super) pending_materialized: VecDeque<PendingMaterializedBatch>,
 }
 
 pub(super) enum ProcessorNodeCommand {
     Checkpoint {
-        purpose: ProcessorCheckpointPurpose,
+        purpose: UnitCheckpointPurpose,
         response: oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>,
     },
     Handoff {
@@ -367,7 +351,15 @@ pub(super) enum ProcessorNodeCommand {
     /// The partition transition of the unit's parametrizer retired: every key lies in its
     /// partition, so the unit stops claiming keys and runs the input it parked.
     PartitionTransitionRetired,
+    /// A sync wants what the unit's branches keep saved now. The unit saves its branch list, asks
+    /// the writers of every branch it runs and answers with their save, which the sync waits for.
+    SaveBranches { response: BranchSavesResponse },
 }
+
+/// Where a unit that saved its branch list for a sync answers with the save it asked of every
+/// branch it runs. A unit that ends first drops it.
+pub(in crate::runtime) type BranchSavesResponse =
+    oneshot::Sender<error_stack::Result<AskedUnitSave, BranchLruSnapshotError>>;
 
 /// A read of a processor unit, answered from the unit's own state at once, beside whatever its
 /// lifecycle commands and its data work wait for.
@@ -385,6 +377,15 @@ pub(super) enum ProcessorUnitRead {
     },
     /// Finds the running branches of a page a statement changes, once each has settled.
     LocateBranches(BranchLookup),
+    /// Reports whether this claimant unit holds or is claiming `fingerprint`, answered at once
+    /// without waiting for lifecycle steps or input.
+    CheckTakenOver {
+        epoch: PartitionEpochNumber,
+        fingerprint: BranchKeyFingerprint,
+        response: oneshot::Sender<
+            Result<nervix_interconnect::PartitionKeyTakeover, RemoteOperationFailure>,
+        >,
+    },
     /// Names the partition that goes on with a branch the unit holds, which the unit is about to
     /// offer there.
     PartitionOfBranch(HeldBranchQuestion),
@@ -455,6 +456,9 @@ pub(in crate::runtime) struct ProcessorRuntimeContext {
     /// What becomes of the unit, which its branches read as a timer falls due, as they flush and as
     /// they stop.
     pub(super) course: watch::Receiver<UnitCourse>,
+    /// Where a sync asks the writers of the unit's branches for a save, which every branch the
+    /// unit starts joins.
+    pub(super) saves: UnitSaves,
     /// What the unit's handle told it of its end and of its state. The unit reads it where it
     /// cannot take a command, while a batch in its hands waits for the owner of its partition, while
     /// input waits for a WASM state reset, and before each batch. A branch reads it before each save
@@ -483,6 +487,7 @@ impl ProcessorRuntimeContext {
             runtime_handle,
             domain,
             course,
+            saves: UnitSaves::default(),
             tenure,
         }
     }
@@ -558,7 +563,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     } else {
         None
     };
-    let change_turn = ChangeTurn::default();
+    let change_turn = ChangeTurn::of_new_task();
     let running = change_turn.held_by_task();
     let task = nervix_primitives::task::spawn(async move {
         let _running = running;
@@ -589,9 +594,15 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
 mod branch_question;
 mod lifecycle_offers;
 mod node_runtime;
+mod prepared_branch;
 mod reset_backlog;
-use branch_question::{BatchBranch, BranchActivityRecord, OwedActivityReport};
+use branch_question::BatchBranch;
 pub(super) use node_runtime::run_processor_node_runtime;
+#[cfg(test)]
+pub(super) use node_runtime::{ProcessorUnitStart, run_processor_unit};
+pub(super) use prepared_branch::{
+    PreparedProcessorBranch, ProcessorBranchLifetime, spawn_processor_branch_task,
+};
 
 /// What one turn of a branch task's loop does with the messages its processor parked.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -689,32 +700,6 @@ async fn until_restore_progresses(attempt: &mut Option<ProcessorBranchRestoreAtt
     }
 }
 
-/// When the waiting input asks its partition's owner again: the move that kept the owner from
-/// recording it ended, or the unit was told to end or to stop. Pending while the input waits for no
-/// move.
-async fn until_input_asks_again(
-    resting: &mut Option<PartitionMoveWait>,
-    tenure: &watch::Receiver<UnitTenure>,
-    stop: &watch::Receiver<bool>,
-) {
-    match resting {
-        Some(partition_move) => {
-            let mut stop = stop.clone();
-            nervix_primitives::select! {
-                biased;
-                () = UnitTenure::until_it_ends(tenure) => {}
-                () = wait_for_shutdown(&mut stop) => {}
-                () = nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "input waits here only when it meets a partition that is moving to another node",
-                    partition_move.ended()
-                ) => {}
-            }
-        }
-        None => std::future::pending().await,
-    }
-}
-
 /// The end of the build a key's first batch waits for; pending while no build waits.
 async fn until_built(pending: &mut Option<PendingBranchBuild>) -> Option<NewBranchBuild> {
     match pending {
@@ -738,6 +723,9 @@ pub(super) struct ProcessorNodeDispatchContext<'a> {
     /// The unit's publication of its course, which every branch the unit builds for a key's first
     /// batch follows, as its restored branches do.
     pub(super) course: &'a watch::Receiver<UnitCourse>,
+    /// Where a sync asks the unit's branches for a save, which a branch built for a key's first
+    /// batch joins as the unit's restored branches do.
+    pub(super) saves: &'a UnitSaves,
     /// The domain's shutdown, which is what tells the unit to stop.
     pub(super) stop: &'a watch::Receiver<bool>,
     /// What the unit's handle told it of its end and of its state.
@@ -797,25 +785,22 @@ impl ProcessorNodeDispatchContext<'_> {
     /// goes on under `key` when the input names another external origin than the branch did.
     fn branch_for_input(
         &self,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         key: &Option<BranchKey>,
         accepted_at: Timestamp,
     ) -> Option<Arc<ProcessorBranchSlot>> {
-        if (key
+        if key
             .as_ref()
             .is_some_and(|key| key.external_partition().is_some())
             || self
                 .template
                 .partition_transition
                 .as_ref()
-                .is_some_and(|transition| transition.needs_key_lookup()))
-            && instances
-                .stored_key(key)
-                .is_some_and(|stored| !BranchKey::same_origin(stored, key))
+                .is_some_and(|transition| transition.needs_key_lookup())
         {
-            instances.replace_key(key.clone());
+            parts.follow_origin(key);
         }
-        instances.touch(key, accepted_at)
+        parts.touch(key, accepted_at)
     }
 }
 
@@ -826,7 +811,7 @@ pub(super) enum DispatchedInput {
     /// The batch's key had no branch, and the branch's build waits for capacity on a task of its
     /// own. The batch follows the build.
     Building(PendingBranchBuild),
-    /// The batch waits for a step of the unit, or for the move of its key's partition.
+    /// The batch waits for a step of the unit.
     Held(HeldInput),
 }
 
@@ -837,24 +822,11 @@ pub(super) enum HeldInput {
     /// The unit still runs a branch of an earlier lifetime of the batch's key, which stops before
     /// the batch begins the branch of its own.
     Replacing(ProcessorBranchInput),
-    /// A planned move takes the partition of the batch's key to another node, and its owner records
-    /// nothing until the move ends, so the batch waits for that.
-    Resting {
-        input: ProcessorBranchInput,
-        partition_move: PartitionMoveWait,
-    },
-}
-
-/// A batch its unit dispatches again later.
-pub(super) struct ParkedInput {
-    pub(super) input: ProcessorBranchInput,
-    /// The move the batch waits for. Without one it waits for a step of the unit.
-    pub(super) partition_move: Option<PartitionMoveWait>,
 }
 
 impl HeldInput {
-    /// Has the branch the batch replaces stop, if it replaces one, and gives the batch back with
-    /// what it waits for, for its unit to dispatch again afterwards.
+    /// Has the branch the batch replaces stop, if it replaces one, and gives the batch back, for its
+    /// unit to dispatch again afterwards.
     ///
     /// The branch stops as a step, beside whatever else the unit answers, because it can have a
     /// result left to send and wait for its relay to take it. If a step that changes single branches
@@ -863,45 +835,23 @@ impl HeldInput {
         self,
         context: &ProcessorRuntimeContext,
         template: &Arc<BranchTemplate>,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         steps: &mut UnitSteps,
-    ) -> ParkedInput {
+    ) -> ProcessorBranchInput {
         let input = match self {
-            Self::Changing(input) => {
-                return ParkedInput {
-                    input,
-                    partition_move: None,
-                };
-            }
-            Self::Resting {
-                input,
-                partition_move,
-            } => {
-                return ParkedInput {
-                    input,
-                    partition_move: Some(partition_move),
-                };
-            }
+            Self::Changing(input) => return input,
             Self::Replacing(input) => input,
         };
         if !steps.branch_step_runs() {
-            let lost_copies = begin_owner_removals(
-                context,
-                template,
-                [input.batch.key.clone()],
-                instances,
-                steps,
-            );
+            let lost_copies =
+                begin_owner_removals(context, template, [input.batch.key.clone()], parts, steps);
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a batch of a key's next lifetime ends the branch of the earlier one once",
                 report_lost_copies(context, template, lost_copies)
             );
         }
-        ParkedInput {
-            input,
-            partition_move: None,
-        }
+        input
     }
 }
 
@@ -922,34 +872,63 @@ struct FirstBatch {
     incarnation: u64,
 }
 
-/// A new key's branch, built and not started yet, or why it could not be built.
-type NewBranchBuild = error_stack::Result<PreparedProcessorBranch, ProcessorBranchTaskError>;
+/// What a pending fresh-branch build completed with: either this batch built the branch under its
+/// exclusive reservation, or it waited for the unit's concurrent branch creation to finish.
+pub(super) enum NewBranchBuild {
+    Built {
+        guard: super::parametrizer_partition::PartBuildGuard,
+        result: error_stack::Result<Box<PreparedProcessorBranch>, ProcessorBranchTaskError>,
+    },
+    WaitedForCreation,
+}
+
+impl PendingBranchBuild {
+    /// Whether this in-flight fresh branch build is for the key with `fingerprint`.
+    pub(super) fn matches_fingerprint(&self, fingerprint: BranchKeyFingerprint) -> bool {
+        self.first
+            .key
+            .as_ref()
+            .is_some_and(|key| key.fingerprint() == fingerprint)
+    }
+}
+
+/// Wakes every resting misplaced branch in `parts` once its partition transition retires.
+pub(super) fn wake_all_resting_branches(parts: &ProcessorParts) {
+    let read = parts.read();
+    for branch in read.held(parts.node()) {
+        if let Some(task) = branch.slot.live() {
+            task.wake_claim_rest();
+        }
+    }
+}
+
+/// The input, command, and misplaced-key rest channels owned by one running processor branch task.
+pub(super) struct BranchTaskChannels {
+    pub(super) input: mpsc::Receiver<Box<ProcessorBranchInput>>,
+    pub(super) commands: BranchCommands,
+    pub(super) claim_rest: Option<BranchRestWait>,
+}
 
 /// Dispatch one batch to its branch, building the branch when its key has none and waiting for
 /// that build however long it waits for capacity, as input that other input follows in order does.
-/// Returns the batch when it waits for a step of the unit or for the move of its key's partition.
+/// Returns the batch when it waits for a step of the unit.
 pub(super) async fn dispatch_processor_node_input(
     context: ProcessorNodeDispatchContext<'_>,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     relay: RelayName,
     batch: RelayRecordBatch,
     dequeued_work: NodeQuiesceWorkGuard,
 ) -> Option<HeldInput> {
-    let dispatched = dispatch_processor_node_input_beside_builds(
-        &context,
-        instances,
-        relay,
-        batch,
-        dequeued_work,
-    )
-    .await;
+    let dispatched =
+        dispatch_processor_node_input_beside_builds(&context, parts, relay, batch, dequeued_work)
+            .await;
     match dispatched {
         DispatchedInput::Done => None,
         DispatchedInput::Building(pending) => {
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a key's first batch waits for the build of its branch once",
-                pending.complete(&context, instances)
+                pending.complete(&context, parts)
             )
             .await;
             None
@@ -962,33 +941,29 @@ pub(super) async fn dispatch_processor_node_input(
 /// when the branch no longer runs.
 ///
 /// The unit asks its partition's owner nothing here, unlike for the input it dispatches while it
-/// runs: its end waits for no owner that rests for a move, was replaced or has left.
+/// runs: a domain's teardown takes the execution, which names the owner, out of the node before the
+/// units end, so a unit that waited for the owner's answer would never end.
 pub(super) async fn deliver_processor_node_input_at_unit_end(
     context: ProcessorNodeDispatchContext<'_>,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     input: ProcessorBranchInput,
 ) -> Option<ProcessorBranchInput> {
     let key = input.batch.key.clone();
     let accepted_at = context.accept(&key, &input.batch)?;
-    let Some(state) = context.branch_for_input(instances, &key, accepted_at) else {
+    let Some(state) = context.branch_for_input(parts, &key, accepted_at) else {
         return Some(input);
     };
-    let input = BranchTaskInput {
-        input,
-        report: None,
-    };
-    deliver_processor_node_input(&context, instances, state, key, input).await;
+    deliver_processor_node_input(&context, parts, state, key, input).await;
     None
 }
 
 /// Dispatch one batch to its branch. When the batch's key has no branch, the dispatch builds one,
 /// alone while the build makes progress; a build that waits for capacity goes on on a task of its
 /// own and comes back with the batch, which follows it. The batch comes back alone while a step
-/// changes its branch, when a branch of an earlier lifetime of its key has to stop first, or while
-/// the partition of its key moves.
+/// changes its branch, and when a branch of an earlier lifetime of its key has to stop first.
 pub(super) async fn dispatch_processor_node_input_beside_builds(
     context: &ProcessorNodeDispatchContext<'_>,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     relay: RelayName,
     batch: RelayRecordBatch,
     dequeued_work: NodeQuiesceWorkGuard,
@@ -1006,7 +981,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
     }
     // A step running beside the unit is stopping the key's branch or replacing it: the batch waits
     // for the step's outcome, and is dispatched once it has applied.
-    if let Some(state) = instances.get(&key)
+    if let Some(state) = parts.get(&key)
         && state.is_changing()
     {
         return DispatchedInput::Held(HeldInput::Changing(ProcessorBranchInput {
@@ -1018,27 +993,11 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
     let Some(accepted_at) = context.accept(&key, &batch) else {
         return DispatchedInput::Done;
     };
-    let held_incarnation = instances.incarnation_of(&key);
-    // The branch that runs here at the incarnation the unit follows takes its batch at once while
-    // the batch's activity report travels to a partition owner on another node: the branch runs the
-    // batch once the owner recorded the report, and the unit and its other branches wait for
-    // nothing meanwhile. Every other batch waits here for the owner's answer, so a branch is built
-    // or replaced only for an incarnation the owner still holds.
-    let mut owed_report = None;
+    let held_incarnation = parts.incarnation_of(&key);
     let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
         (Some(parametrizer), Some(branch_key)) => {
-            match context
-                .learn_branch(parametrizer, branch_key, accepted_at, held_incarnation)
-                .await
-            {
+            match context.learn_branch(parametrizer, branch_key, &batch).await {
                 BatchBranch::Held(incarnation) => Some(incarnation),
-                BatchBranch::Owed {
-                    incarnation,
-                    report,
-                } => {
-                    owed_report = Some(report);
-                    Some(incarnation)
-                }
                 BatchBranch::Ended(error) => {
                     runtime_handle.handle_internal_processor_error_for_acks(
                         domain,
@@ -1048,16 +1007,6 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                         &error,
                     );
                     return DispatchedInput::Done;
-                }
-                BatchBranch::Resting(partition_move) => {
-                    return DispatchedInput::Held(HeldInput::Resting {
-                        input: ProcessorBranchInput {
-                            relay,
-                            batch,
-                            work: dequeued_work,
-                        },
-                        partition_move,
-                    });
                 }
                 BatchBranch::UnnamedAtStop(error) => {
                     tracing::debug!(
@@ -1079,7 +1028,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
     // The partition's owner began a later lifetime of the key than the one the unit holds.
     if let Some(incarnation) = owned_incarnation
         && held_incarnation.is_some_and(|stored| stored != incarnation)
-        && let Some(slot) = instances.get(&key)
+        && let Some(slot) = parts.get(&key)
     {
         if slot.live().is_some() {
             return DispatchedInput::Held(HeldInput::Replacing(ProcessorBranchInput {
@@ -1089,36 +1038,18 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
             }));
         }
         // A released slot runs no branch, so it leaves at once.
-        instances.remove(&key);
+        parts.remove(&key);
     }
     let input = ProcessorBranchInput {
         relay,
         batch,
         work: dequeued_work,
     };
-    if let Some(report) = owed_report {
-        let state = context
-            .branch_for_input(instances, &key, accepted_at)
-            .verified(
-                "a report is owed only to the branch the unit holds at the incarnation it \
-                 follows, which neither the removal of a replaced lifetime above nor a new key \
-                 origin takes from the unit",
-            );
-        let input = BranchTaskInput {
-            input,
-            report: Some(report),
-        };
-        deliver_processor_node_input(context, instances, state, key, input).await;
+    if let Some(state) = context.branch_for_input(parts, &key, accepted_at) {
+        deliver_processor_node_input(context, parts, state, key, input).await;
         return DispatchedInput::Done;
     }
-    if let Some(state) = context.branch_for_input(instances, &key, accepted_at) {
-        let input = BranchTaskInput {
-            input,
-            report: None,
-        };
-        deliver_processor_node_input(context, instances, state, key, input).await;
-        return DispatchedInput::Done;
-    }
+    let incarnation = owned_incarnation.unwrap_or_else(|| parts.next_lifetime());
     let ProcessorBranchInput {
         relay,
         batch,
@@ -1130,44 +1061,9 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         batch,
         work: dequeued_work,
         accepted_at,
-        incarnation: owned_incarnation.unwrap_or_else(|| instances.next_incarnation()),
+        incarnation,
     };
-    let mut attempt = nervix_primitives::expect_lint!(
-        nervix::lifecycle_call,
-        "the missing or replacement branch builds one retained task under its branch key and \
-         incarnation",
-        first.begin_build(context)
-    );
-    let progress = nervix_primitives::expect_lint!(
-        nervix::lifecycle_call,
-        "a key's first batch builds its branch once, and the unit answers nothing while the build \
-         makes progress",
-        attempt.run_until_waiting()
-    )
-    .await;
-    match progress {
-        AttemptProgress::Ended => {
-            let built = attempt
-                .into_outcome()
-                .verified("the attempt whose build just ended holds its outcome");
-            nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "a key's first batch installs the branch built for it once",
-                first.install(context, instances, built)
-            )
-            .await;
-            DispatchedInput::Done
-        }
-        AttemptProgress::Waiting => DispatchedInput::Building(PendingBranchBuild {
-            first,
-            build: nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "a key's first branch whose build waits for capacity continues it once, on a task \
-                 of its own",
-                attempt.detach()
-            ),
-        }),
-    }
+    first.dispatch_missing(context, parts).await
 }
 
 impl PendingBranchBuild {
@@ -1183,7 +1079,9 @@ impl PendingBranchBuild {
         self.build.ended().await
     }
 
-    /// Install what the build produced and deliver the batch that waited for it.
+    /// Install what the build produced and deliver the batch that waited for it. Returns a follow-up
+    /// pending build only when the batch waited for concurrent creation that failed and its own
+    /// fallback build now waits for capacity.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1194,15 +1092,18 @@ impl PendingBranchBuild {
     pub(super) async fn finish(
         self,
         context: &ProcessorNodeDispatchContext<'_>,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         built: Option<NewBranchBuild>,
-    ) {
+    ) -> Option<Self> {
         let Self { first, build } = self;
         drop(build);
         match built {
-            Some(built) => first.install(context, instances, built).await,
+            Some(built) => first.install(context, parts, built).await,
             // The unit is ending with its runtime: the batch's source sends it again.
-            None => first.refuse("the processor unit stopped before its key's branch was built"),
+            None => {
+                first.refuse("the processor unit stopped before its key's branch was built");
+                None
+            }
         }
     }
 
@@ -1234,10 +1135,16 @@ impl PendingBranchBuild {
     pub(super) async fn complete(
         mut self,
         context: &ProcessorNodeDispatchContext<'_>,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
     ) {
-        let built = self.ended().await;
-        self.finish(context, instances, built).await;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let built = self.ended().await;
+            match self.finish(context, parts, built).await {
+                Some(next) => self = next,
+                None => return,
+            }
+        }
     }
 }
 
@@ -1249,7 +1156,7 @@ impl BranchTemplate {
         self.parametrizer.is_none()
     }
 
-    /// Offer the lifecycle that names the branches just installed among `instances`, when this
+    /// Offer the lifecycle that names the branches just installed among `parts`, when this
     /// processor offers them as they appear.
     ///
     /// An unparametrized processor's one branch is all of its work, and its replicas copy that
@@ -1268,12 +1175,12 @@ impl BranchTemplate {
         &self,
         runtime: &Runtime,
         domain: &DomainName,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
     ) {
         if !self.offers_lifecycle_as_branches_appear() {
             return;
         }
-        if let Err(error) = publish_branch_lru_snapshot(runtime, domain, self, instances) {
+        if let Err(error) = publish_branch_lru_snapshot(runtime, domain, self, parts) {
             warn!(
                 domain = domain.as_str(),
                 processor = self.owner.node.identifier.as_str(),
@@ -1285,6 +1192,113 @@ impl BranchTemplate {
 }
 
 impl FirstBatch {
+    /// Reserve and build the missing branch, or wait for the unit's concurrent branch creation of
+    /// the same key when one is already in flight.
+    async fn dispatch_missing(
+        self,
+        context: &ProcessorNodeDispatchContext<'_>,
+        parts: &mut ProcessorParts,
+    ) -> DispatchedInput {
+        let ProcessorNodeDispatchContext {
+            runtime_handle,
+            domain,
+            template,
+            ..
+        } = *context;
+        let guard = match parts.begin_building(&self.key, self.incarnation) {
+            processor_parts::BeginProcessorBuild::Claimed(guard) => guard,
+            processor_parts::BeginProcessorBuild::AlreadyHeld => {
+                if let Some(state) = context.branch_for_input(parts, &self.key, self.accepted_at) {
+                    let input = ProcessorBranchInput {
+                        relay: self.relay,
+                        batch: self.batch,
+                        work: self.work,
+                    };
+                    deliver_processor_node_input(context, parts, state, self.key, input).await;
+                    return DispatchedInput::Done;
+                }
+                runtime_handle.handle_internal_processor_error_for_acks(
+                    domain,
+                    template.owner.node.kind,
+                    &template.owner.node.identifier,
+                    self.batch.acks.iter(),
+                    &Report::new(ProcessorBranchTaskError::OwnerDecision {
+                        branch: BranchScope::from(&self.key),
+                    }),
+                );
+                drop(self.work);
+                return DispatchedInput::Done;
+            }
+            processor_parts::BeginProcessorBuild::Unavailable => {
+                runtime_handle.handle_internal_processor_error_for_acks(
+                    domain,
+                    template.owner.node.kind,
+                    &template.owner.node.identifier,
+                    self.batch.acks.iter(),
+                    &Report::new(ProcessorBranchTaskError::OwnerDecision {
+                        branch: BranchScope::from(&self.key),
+                    }),
+                );
+                drop(self.work);
+                return DispatchedInput::Done;
+            }
+            processor_parts::BeginProcessorBuild::InProgress(done) => {
+                let attempt = CapacityAttempt::start(CapacityWaits::new(), async move {
+                    done.cancelled().await;
+                    NewBranchBuild::WaitedForCreation
+                });
+                return DispatchedInput::Building(PendingBranchBuild {
+                    first: self,
+                    build: nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a key's first batch waits for the unit's concurrent branch creation on a \
+                         task of its own",
+                        attempt.detach()
+                    ),
+                });
+            }
+        };
+        let mut attempt = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "the missing or replacement branch builds one retained task under its branch key and \
+             incarnation",
+            self.begin_build(context, guard)
+        );
+        let progress = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a key's first batch builds its branch once, and the unit answers nothing while the \
+             build makes progress",
+            attempt.run_until_waiting()
+        )
+        .await;
+        match progress {
+            AttemptProgress::Ended => {
+                let built = attempt
+                    .into_outcome()
+                    .verified("the attempt whose build just ended holds its outcome");
+                match nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a key's first batch installs the branch built for it once",
+                    self.install(context, parts, built)
+                )
+                .await
+                {
+                    Some(pending) => DispatchedInput::Building(pending),
+                    None => DispatchedInput::Done,
+                }
+            }
+            AttemptProgress::Waiting => DispatchedInput::Building(PendingBranchBuild {
+                first: self,
+                build: nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a key's first branch whose build waits for capacity continues it once, on a \
+                     task of its own",
+                    attempt.detach()
+                ),
+            }),
+        }
+    }
+
     /// Begin building the batch's branch as an attempt, opening its retained state through an
     /// executor handle that tells the attempt while the build waits for a place or for room.
     #[cfg_attr(
@@ -1294,6 +1308,7 @@ impl FirstBatch {
     fn begin_build(
         &self,
         unit: &ProcessorNodeDispatchContext<'_>,
+        guard: super::parametrizer_partition::PartBuildGuard,
     ) -> CapacityAttempt<NewBranchBuild> {
         let waits = CapacityWaits::new();
         let opening = RetainedStateOpening::ReportingWaits(
@@ -1305,21 +1320,25 @@ impl FirstBatch {
             runtime_handle: unit.runtime_handle.clone(),
             domain: unit.domain.clone(),
             course: unit.course.clone(),
+            saves: unit.saves.clone(),
             tenure: unit.tenure.clone(),
         };
         let template = Arc::clone(unit.template);
         let key = self.key.clone();
         let incarnation = self.incarnation;
         CapacityAttempt::start(waits, async move {
-            PreparedProcessorBranch::prepare(
+            let result = PreparedProcessorBranch::prepare(
                 context,
                 &template,
                 key,
                 ProcessorBranchLifetime::Appeared,
                 incarnation,
+                BranchWasmGeneration::Recorded,
                 &opening,
             )
             .await
+            .map(Box::new);
+            NewBranchBuild::Built { guard, result }
         })
     }
 
@@ -1335,15 +1354,48 @@ impl FirstBatch {
     async fn install(
         self,
         context: &ProcessorNodeDispatchContext<'_>,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         built: NewBranchBuild,
-    ) {
+    ) -> Option<PendingBranchBuild> {
         let ProcessorNodeDispatchContext {
             runtime_handle,
             domain,
             template,
             ..
         } = *context;
+        let (guard, prepared) = match built {
+            NewBranchBuild::WaitedForCreation => {
+                if let Some(state) = context.branch_for_input(parts, &self.key, self.accepted_at) {
+                    let input = ProcessorBranchInput {
+                        relay: self.relay,
+                        batch: self.batch,
+                        work: self.work,
+                    };
+                    deliver_processor_node_input(context, parts, state, self.key, input).await;
+                    return None;
+                }
+                return match Box::pin(self.dispatch_missing(context, parts)).await {
+                    DispatchedInput::Building(pending) => Some(pending),
+                    DispatchedInput::Done | DispatchedInput::Held(_) => None,
+                };
+            }
+            NewBranchBuild::Built { guard, result } => match result {
+                Ok(prepared) => (guard, *prepared),
+                Err(error) => {
+                    drop(guard);
+                    parts.release_unbuilt(&self.key);
+                    parts.follow_again(&self.key);
+                    runtime_handle.handle_internal_processor_error_for_acks(
+                        domain,
+                        template.owner.node.kind,
+                        &template.owner.node.identifier,
+                        self.batch.acks.iter(),
+                        &error,
+                    );
+                    return None;
+                }
+            },
+        };
         let Self {
             key,
             relay,
@@ -1352,39 +1404,23 @@ impl FirstBatch {
             accepted_at,
             incarnation,
         } = self;
-        let prepared = match built {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                runtime_handle.handle_internal_processor_error_for_acks(
-                    domain,
-                    template.owner.node.kind,
-                    &template.owner.node.identifier,
-                    batch.acks.iter(),
-                    &error,
-                );
-                return;
-            }
-        };
         // Nothing changes the branch registry while a key's first branch is built, so the
         // registry records the branch under the lifetime it was built for.
         if template.parametrizer.is_none() {
             debug_assert_eq!(
-                instances.next_incarnation(),
+                parts.next_lifetime(),
                 incarnation,
                 "the branch registry changed while a key's first branch was built"
             );
         }
-        let task = prepared.start(VecDeque::new());
-        let state = if template.parametrizer.is_some() {
-            instances.insert_external_changed(
-                key.clone(),
-                accepted_at,
-                incarnation,
-                ProcessorBranchSlot::Live(task),
-            )
-        } else {
-            instances.insert_changed(key.clone(), accepted_at, ProcessorBranchSlot::Live(task))
-        };
+        let task = prepared.start(VecDeque::new(), None);
+        let state = parts.finish_building(
+            guard,
+            &key,
+            incarnation,
+            accepted_at,
+            ProcessorBranchSlot::Live(task),
+        );
         // The branch creation transition registers its one metric identity.
         if template.parametrizer.is_none() {
             runtime_handle.observe_branch_created(domain, None, &key);
@@ -1397,17 +1433,14 @@ impl FirstBatch {
         );
         // A unit the new branch takes over its branch limit evicts its least recently active
         // branches as a step of its own, which its supervisor starts before it takes more input.
-        template.offer_appeared_lifecycle(runtime_handle, domain, instances);
-        // The unit settled the batch's activity report before it built the branch.
-        let input = BranchTaskInput {
-            input: ProcessorBranchInput {
-                relay,
-                batch,
-                work: dequeued_work,
-            },
-            report: None,
+        template.offer_appeared_lifecycle(runtime_handle, domain, parts);
+        let input = ProcessorBranchInput {
+            relay,
+            batch,
+            work: dequeued_work,
         };
-        deliver_processor_node_input(context, instances, state, key, input).await;
+        deliver_processor_node_input(context, parts, state, key, input).await;
+        None
     }
 
     /// Refuse the batch, so that its source sends it again.
@@ -1422,12 +1455,12 @@ impl FirstBatch {
 /// Deliver one batch to its key's branch, `state`, which the registry holds.
 async fn deliver_processor_node_input(
     context: &ProcessorNodeDispatchContext<'_>,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     state: Arc<ProcessorBranchSlot>,
     key: Option<BranchKey>,
-    input: BranchTaskInput,
+    input: ProcessorBranchInput,
 ) {
-    if context.refuses_for_lost_state(&key, &input.input.batch) {
+    if context.refuses_for_lost_state(&key, &input.batch) {
         return;
     }
     let ProcessorNodeDispatchContext {
@@ -1440,18 +1473,15 @@ async fn deliver_processor_node_input(
         // The key was released to the unit its parametrizer's partition count places it in, which
         // receives its input from here on; input that still reaches this unit is refused, and
         // its source sends it again.
-        let BranchTaskInput {
-            input: ProcessorBranchInput { batch, work, .. },
-            ..
-        } = input;
+        let ProcessorBranchInput { batch, work, .. } = input;
         for ack in batch.acks.iter() {
             ack.no_ack("the key moved to the partition its parametrizer's count places it in");
         }
         drop(work);
         return;
     };
-    if let Err(mpsc::error::SendError(BranchTaskInput { input, .. })) = task.input.send(input).await
-    {
+    if let Err(mpsc::error::SendError(boxed)) = task.input.send(Box::new(input)).await {
+        let input = *boxed;
         runtime_handle.handle_internal_processor_error_for_acks(
             domain,
             template.owner.node.kind,
@@ -1461,7 +1491,7 @@ async fn deliver_processor_node_input(
                 branch: BranchScope::from(&key),
             }),
         );
-        if let Some(entry) = instances.remove(&key) {
+        if let Some(entry) = parts.remove(&key) {
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "the branch ending or detach transition withdraws its exact metric identity",
@@ -1492,212 +1522,6 @@ async fn deliver_processor_node_input(
             }
         }
         drop(input.work);
-    }
-}
-
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "one processor branch installs its clock, routing and task handles"
-    )
-)]
-pub(super) async fn spawn_processor_branch_task(
-    context: ProcessorRuntimeContext,
-    template: &BranchTemplate,
-    key: Option<BranchKey>,
-    pending_materialized: VecDeque<PendingMaterializedBatch>,
-    lifetime: ProcessorBranchLifetime,
-    incarnation: u64,
-) -> error_stack::Result<ProcessorBranchTask, ProcessorBranchTaskError> {
-    // A WASM reset's rebuilds build branches whose guest their task instantiates later, so a build
-    // here waits for no capacity in the unit's loop; the record path and a partition move build
-    // theirs as attempts instead.
-    let branch = PreparedProcessorBranch::prepare(
-        context,
-        template,
-        key,
-        lifetime,
-        incarnation,
-        &RetainedStateOpening::OnNodeExecutor,
-    )
-    .await?;
-    Ok(branch.start(pending_materialized))
-}
-
-/// A processor branch built from its plan and not started yet.
-///
-/// Building a branch opens its retained state and can fail; starting it cannot. A restore builds
-/// every branch it installs before it starts any, so a failed attempt leaves nothing running.
-pub(super) struct PreparedProcessorBranch {
-    context: ProcessorRuntimeContext,
-    branch: BranchRuntime,
-    delivery_lifetime: CancellationToken,
-    incarnation: u64,
-    /// Where the unit claimed the state from that the branch was built for.
-    claimed: Option<ClaimOrigin>,
-}
-
-impl PreparedProcessorBranch {
-    /// The branch, built for the state its unit claimed from `origin`.
-    pub(super) fn claimed_from(mut self, origin: ClaimOrigin) -> Self {
-        self.claimed = Some(origin);
-        self
-    }
-
-    /// When the window this branch was built for continued from a running copy, the domain time
-    /// the copy was published at, taken once.
-    pub(super) fn take_window_recovery(&mut self, template: &BranchTemplate) -> Option<Timestamp> {
-        if template.owner.node.kind != ModelKind::WindowProcessor {
-            return None;
-        }
-        let processor = ModelName::from(&template.owner.node.identifier);
-        self.branch.take_window_recovery(&processor)
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "one processor branch opens its retained state and binds its clock"
-        )
-    )]
-    pub(super) async fn prepare(
-        context: ProcessorRuntimeContext,
-        template: &BranchTemplate,
-        key: Option<BranchKey>,
-        lifetime: ProcessorBranchLifetime,
-        incarnation: u64,
-        opening: &RetainedStateOpening,
-    ) -> error_stack::Result<Self, ProcessorBranchTaskError> {
-        let published_template = if matches!(lifetime, ProcessorBranchLifetime::Appeared) {
-            context
-                .runtime_handle
-                .domain_routing_cache(&context.domain)
-                .and_then(|mut routing| {
-                    routing
-                        .load()
-                        .processor_plans
-                        .get(&template.owner)
-                        .map(|plan| plan.template.clone())
-                })
-        } else {
-            None
-        };
-        let template = match &published_template {
-            Some(published) => published.as_ref(),
-            None => template,
-        };
-        let branch_key = key.clone();
-        let instance = template
-            .instantiate(
-                &context.runtime_handle,
-                &context.domain,
-                key,
-                incarnation,
-                opening,
-            )
-            .await
-            .change_context_lazy(|| ProcessorBranchTaskError::Instantiate {
-                branch: BranchScope::from(&branch_key),
-            })?;
-        let delivery_lifetime = instance.delivery_lifetime.clone();
-        let mut branch = instance.into_inner();
-        let processor = ModelName::from(&template.owner.node.identifier);
-        if let ProcessorBranchLifetime::Appeared = lifetime
-            && let Some(node) = branch.processors.get_mut(&processor)
-        {
-            node.begin_branch_state(context.runtime_handle.executor())
-                .change_context_lazy(|| ProcessorBranchTaskError::InitializeWindow {
-                    branch: BranchScope::from(&branch_key),
-                })?;
-        }
-        if template.owner.node.kind == ModelKind::WindowProcessor
-            && let ProcessorBranchLifetime::Appeared = lifetime
-        {
-            branch
-                .snapshot_processor_live_state(&processor)
-                .change_context_lazy(|| ProcessorBranchTaskError::InitializeWindow {
-                    branch: BranchScope::from(&branch_key),
-                })?;
-        }
-        Ok(Self {
-            context,
-            branch,
-            delivery_lifetime,
-            incarnation,
-            claimed: None,
-        })
-    }
-
-    /// Start the branch's task with the input still pending for it.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(lifecycle, reason = "one processor branch installs its task handles")
-    )]
-    pub(super) fn start(
-        self,
-        pending_materialized: VecDeque<PendingMaterializedBatch>,
-    ) -> ProcessorBranchTask {
-        let Self {
-            context,
-            mut branch,
-            delivery_lifetime,
-            incarnation,
-            claimed,
-        } = self;
-        let processor = branch.owner.node.identifier.clone();
-        if let Some(node) = branch.processors.get_mut(&processor) {
-            node.pending_materialized = pending_materialized;
-        }
-        let (input_tx, input_rx) = mpsc::channel(PROCESSOR_HANDOFF_CAPACITY);
-        let (command_tx, command_rx) = mpsc::channel(PROCESSOR_HANDOFF_CAPACITY);
-        let (snapshot_shutdown_tx, _) = watch::channel(false);
-        let spawned = match branch.processors.get(&processor) {
-            Some(node) => node.spawn_snapshot_task(&context.runtime_handle, &snapshot_shutdown_tx),
-            None => SpawnedSnapshotTask {
-                task: None,
-                requests: None,
-            },
-        };
-        let snapshot_task = ProcessorSnapshotTask {
-            shutdown_tx: snapshot_shutdown_tx,
-            task: spawned.task,
-            requests: spawned.requests,
-        };
-        let quiesce_counters = context
-            .runtime_handle
-            .unit_quiesce_counters(&context.domain, branch.owner.clone());
-        let awaited_listing = branch.awaited_listing(&processor);
-        let identity = ProcessorBranchRunIdentity {
-            processor,
-            incarnation,
-        };
-        // Commands are answered beside every event the branch runs (`processor_branch_events`).
-        let commands = BranchCommands::new(
-            &context,
-            &identity,
-            &branch,
-            command_rx,
-            delivery_lifetime.clone(),
-        );
-        let task = nervix_primitives::task::spawn(run_processor_branch_task(
-            context,
-            identity,
-            branch,
-            input_rx,
-            commands,
-            quiesce_counters,
-            snapshot_task,
-        ));
-        ProcessorBranchTask {
-            input: input_tx,
-            commands: command_tx,
-            delivery_lifetime,
-            task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_copy: awaited_listing.map(ContinuedCopy::HeldRows),
-            claimed,
-        }
     }
 }
 
@@ -1752,6 +1576,22 @@ pub(super) async fn stop_processor_snapshot_task(
     }
 }
 
+/// The effective unit course while a restored misplaced branch rests awaiting confirmation that no
+/// claimant took its key over.
+fn course_with_claim_rest(course: UnitCourse, resting: bool) -> UnitCourse {
+    if !resting {
+        return course;
+    }
+    match course {
+        UnitCourse::Dropped => UnitCourse::Dropped,
+        UnitCourse::RunsOn
+        | UnitCourse::Rests
+        | UnitCourse::Replaced
+        | UnitCourse::HandedOver
+        | UnitCourse::Ends => UnitCourse::HandedOver,
+    }
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -1759,26 +1599,37 @@ pub(super) async fn stop_processor_snapshot_task(
         reason = "the retained processor branch handles every batch and terminal flush"
     )
 )]
-async fn run_processor_branch_task(
+pub(super) async fn run_processor_branch_task(
     context: ProcessorRuntimeContext,
     identity: ProcessorBranchRunIdentity,
     mut branch: BranchRuntime,
-    input: mpsc::Receiver<BranchTaskInput>,
-    mut commands: BranchCommands,
+    channels: BranchTaskChannels,
     quiesce_counters: Arc<NodeQuiesceCounters>,
     mut snapshot: ProcessorSnapshotTask,
 ) {
+    let BranchTaskChannels {
+        mut input,
+        mut commands,
+        mut claim_rest,
+    } = channels;
     let ProcessorBranchRunIdentity {
         processor,
         incarnation,
+        claimed_copy,
     } = identity;
     let ProcessorRuntimeContext {
         runtime_handle,
         domain,
         course,
         tenure,
+        ..
     } = context;
     branch.unit_tenure = Some(tenure);
+    let _held_task = branch.hold_processor_branch_task(
+        std::mem::size_of::<Box<ProcessorBranchInput>>(),
+        std::mem::size_of::<ProcessorBranchCommand>(),
+        std::mem::size_of::<ProcessorBranchTask>(),
+    );
     let mut course = BranchCourse::follow(course, branch.owner.node.kind);
     let mut force_flush = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
@@ -1802,11 +1653,6 @@ async fn run_processor_branch_task(
     quiesce_gauges.observe(&branch, &processor, course.latest());
     let stop_mode;
     let mut handoff_execution_snapshot = None;
-    let scope = BranchScope::from(&branch.key);
-    let mut inputs = BranchInputs {
-        channel: input,
-        owed: None,
-    };
     loop {
         nervix_primitives::task::consume_budget().await;
         // Commands kept for the end of the last event come before every other, in arrival order,
@@ -1838,6 +1684,10 @@ async fn run_processor_branch_task(
             }
         };
         let now = execution_snapshot.now();
+        // What the branch leaves in its state while the unit waits still has to leave, so the
+        // branch's `TTL` doesn't count meanwhile.
+        let waits = ownership_frozen || course.latest() == UnitCourse::Rests;
+        branch.count_owed_results(now, waits);
         let buffer_deadline_due = match branch.buffer_deadline_due(&execution_snapshot) {
             Ok(due) => due,
             Err(error) => {
@@ -1851,10 +1701,13 @@ async fn run_processor_branch_task(
                 break;
             }
         };
+        let resting_for_claim = claim_rest.as_ref().is_some_and(BranchRestWait::is_resting);
+        let effective_course = course_with_claim_rest(course.latest(), resting_for_claim);
         if !ownership_frozen
+            && !resting_for_claim
             && (buffer_deadline_due
                 || branch
-                    .next_deadline(course.latest())
+                    .next_deadline(effective_course)
                     .is_some_and(|deadline| deadline <= now))
         {
             // What a timer releases is the unit's work from here on, unless the unit froze since the
@@ -1872,15 +1725,15 @@ async fn run_processor_branch_task(
             drop(work);
             continue;
         }
-        commands.has_no_due_timer(course.latest(), ownership_frozen);
+        commands.has_no_due_timer(effective_course, ownership_frozen || resting_for_claim);
         // Freeze rechecks are physical, so they stay a plain monotonic sleep. The branch's own
         // deadline is logical and is awaited on the domain clock below. An unfrozen branch with
         // no deadline waits only for its input and commands.
-        let awaited_branch_deadline = if ownership_frozen {
+        let awaited_branch_deadline = if ownership_frozen || resting_for_claim {
             None
         } else {
             branch
-                .next_deadline(course.latest())
+                .next_deadline(effective_course)
                 .map(|deadline| domain_clock.deadline_at(deadline))
         };
         let buffer_deadlines = if ownership_frozen {
@@ -1906,6 +1759,9 @@ async fn run_processor_branch_task(
         // and answers once it has.
         let takes_force_flush =
             branch.processor_takes_force_flush(&processor, ownership_frozen, course.latest());
+        // A draining branch has no deadline for what it would start by itself, such as closing a
+        // window by time. Those deadlines count again if the branch lives again.
+        let draining = branch.work.as_ref().filter(|work| !work.is_living());
         nervix_primitives::select! {
             biased;
             command = commands.recv() => {
@@ -1923,7 +1779,7 @@ async fn run_processor_branch_task(
                         answer_branch_state(response, held);
                     }
                     Some(ProcessorBranchCommand::HandOffAtRest(response)) => {
-                        let at_rest = inputs.is_empty()
+                        let at_rest = input.is_empty()
                             && quiesce_gauges.holds_nothing()
                             && !ownership_freeze.observe().is_frozen();
                         // Dropping the answer declines, and the branch goes on.
@@ -1958,6 +1814,15 @@ async fn run_processor_branch_task(
                 }
             }
             () = async {
+                claim_rest
+                    .as_mut()
+                    .verified("this select branch only runs while the branch rests for a claim check")
+                    .woken()
+                    .await
+            }, if claim_rest.is_some() => {
+                claim_rest = None;
+            }
+            () = async {
                 awaited_listing
                     .as_ref()
                     .verified("this select branch only runs while the branch awaits its listing")
@@ -1984,7 +1849,9 @@ async fn run_processor_branch_task(
             }, if snapshot.requests.is_some() => {
                 match snapshot_request {
                     Some(response) => {
-                        if !ownership_frozen {
+                        // The freeze may have ended since this turn read it, and whoever asks may
+                        // have waited for that.
+                        if !ownership_freeze.observe().is_frozen() {
                             branch.take_back_held_rows(&processor);
                         }
                         let result = branch.snapshot_processor_live_state(&processor);
@@ -1995,32 +1862,31 @@ async fn run_processor_branch_task(
                     None => snapshot.requests = None,
                 }
             }
-            next = inputs.next(scope), if !ownership_frozen => {
-                let arrived = match next {
-                    NextBranchInput::Answered { owed, record } => owed.settle(record, &branch),
-                    NextBranchInput::Received(received) => received.take_up(&mut inputs.owed),
-                    NextBranchInput::Ended => {
+            next = input.recv(), if !ownership_frozen => {
+                match next {
+                    Some(boxed) => {
+                        let ProcessorBranchInput { relay, batch, work } = *boxed;
+                        let accepting = branch.owner.node.in_domain(&domain);
+                        beside_commands!(commands, branch, now, |node| {
+                            runtime_handle.inner.fault_injection.run_accepted_processor_input(
+                                &accepting,
+                                branch.accept_processor_input(&processor, node, &relay, batch),
+                            )
+                        });
+                        // Under an ended key nothing holds rows back for an order that no longer
+                        // applies: the batch leaves while it still counts as work in motion.
+                        if course.latest() == UnitCourse::Ends {
+                            beside_commands!(commands, branch, now, |node| {
+                                branch.release_processor_held_rows(node, &execution_snapshot)
+                            });
+                        }
+                        quiesce_gauges.observe(&branch, &processor, course.latest());
+                        drop(work);
+                    }
+                    None => {
                         stop_mode = Some(ProcessorBranchStopMode::Detach);
                         break;
                     }
-                };
-                if let Some(ProcessorBranchInput { relay, batch, work }) = arrived {
-                    let accepting = branch.owner.node.in_domain(&domain);
-                    beside_commands!(commands, branch, now, |node| {
-                        runtime_handle.inner.fault_injection.run_accepted_processor_input(
-                            &accepting,
-                            branch.accept_processor_input(&processor, node, &relay, batch),
-                        )
-                    });
-                    // Under an ended key nothing holds rows back for an order that no longer
-                    // applies: the batch leaves while it still counts as work in motion.
-                    if course.latest() == UnitCourse::Ends {
-                        beside_commands!(commands, branch, now, |node| {
-                            branch.release_processor_held_rows(node, &execution_snapshot)
-                        });
-                    }
-                    quiesce_gauges.observe(&branch, &processor, course.latest());
-                    drop(work);
                 }
             }
             () = parked_rows.until_ready(parked), if parked.has_parked() => {
@@ -2067,7 +1933,10 @@ async fn run_processor_branch_task(
                 }
                 let now = flush_snapshot.now();
                 // The flush the branch owes counts as its work until it completes below.
-                let on_course = commands.acts_on(course.read());
+                let on_course = commands.acts_on(course_with_claim_rest(
+                    course.read(),
+                    claim_rest.as_ref().is_some_and(BranchRestWait::is_resting),
+                ));
                 let flushed = beside_commands!(commands, branch, now, |node| {
                     branch.force_flush_processor(node, on_course, &flush_snapshot)
                 });
@@ -2084,6 +1953,12 @@ async fn run_processor_branch_task(
                 completion.complete();
             }
             _ = freeze.changed(), if ownership_frozen => {}
+            () = async {
+                draining
+                    .verified("this select branch only runs for a draining branch")
+                    .lives()
+                    .await
+            }, if draining.is_some() => {}
             result = wait_for_branch_buffer_deadlines(&domain_clock, buffer_deadlines),
                 if has_buffer_deadlines =>
             {
@@ -2124,6 +1999,84 @@ async fn run_processor_branch_task(
             }
         }
     }
+    finalize_processor_branch(ProcessorBranchFinalization {
+        runtime_handle,
+        domain,
+        identity: ProcessorBranchRunIdentity {
+            processor,
+            incarnation,
+            claimed_copy,
+        },
+        branch,
+        input,
+        commands,
+        claim_rest,
+        course,
+        ownership_freeze,
+        quiesce_counters,
+        quiesce_gauges,
+        snapshot,
+        domain_clock,
+        stop_mode,
+        handoff_execution_snapshot,
+    })
+    .await;
+}
+
+/// Owned state handed from [`run_processor_branch_task`] to [`finalize_processor_branch`] once its
+/// recurring loop ends.
+struct ProcessorBranchFinalization {
+    runtime_handle: Runtime,
+    domain: DomainName,
+    identity: ProcessorBranchRunIdentity,
+    branch: BranchRuntime,
+    input: mpsc::Receiver<Box<ProcessorBranchInput>>,
+    commands: BranchCommands,
+    claim_rest: Option<BranchRestWait>,
+    course: BranchCourse,
+    ownership_freeze: OwnershipHandoffFreezeWatch,
+    quiesce_counters: Arc<NodeQuiesceCounters>,
+    quiesce_gauges: BranchQuiesceGauges,
+    snapshot: ProcessorSnapshotTask,
+    domain_clock: DomainClock,
+    stop_mode: Option<ProcessorBranchStopMode>,
+    handoff_execution_snapshot: Option<DomainExecutionSnapshot>,
+}
+
+/// Completes teardown for a processor branch after its recurring loop exits: finishes owed results
+/// and queued input, runs the finalizing flush or eviction, stops its snapshot task, withdraws its
+/// metrics, and answers any handoff or drop requester.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the retained processor branch finalizes its state and answers its stop mode at \
+                  the end of its loop"
+    )
+)]
+async fn finalize_processor_branch(finalization: ProcessorBranchFinalization) {
+    let ProcessorBranchFinalization {
+        runtime_handle,
+        domain,
+        identity:
+            ProcessorBranchRunIdentity {
+                processor,
+                incarnation,
+                claimed_copy,
+            },
+        mut branch,
+        mut input,
+        mut commands,
+        claim_rest,
+        mut course,
+        ownership_freeze,
+        quiesce_counters,
+        mut quiesce_gauges,
+        mut snapshot,
+        domain_clock,
+        stop_mode,
+        handoff_execution_snapshot,
+    } = finalization;
     #[cfg(feature = "testing")]
     runtime_handle
         .inner
@@ -2140,19 +2093,93 @@ async fn run_processor_branch_task(
     )
     .await;
     commands.end_deliveries(&stop_mode);
-    let mut released = finish_queued_input(
+    let released = finish_queued_input(
         &mut branch,
         &processor,
-        inputs,
+        &mut input,
         &stop_mode,
         course.latest(),
         &mut quiesce_gauges,
     )
     .await;
-    // A detached and a handed-off branch both finish with nothing accepted left inside them, so both
-    // publish through the one finalizing flush below: collected input, guest buffers and route
-    // output. Only the end of the branch's lifetime drops branch-local work, which is its contract.
-    let finalization_snapshot = match &stop_mode {
+    let finalization_snapshot = resolve_finalization_snapshot(
+        &runtime_handle,
+        &domain,
+        &mut branch,
+        &processor,
+        &domain_clock,
+        stop_mode.as_ref(),
+        handoff_execution_snapshot,
+    )
+    .await;
+    if let Some(snapshot) = &finalization_snapshot {
+        let final_course = finalization_course(
+            stop_mode.as_ref(),
+            ownership_freeze.observe().is_frozen(),
+            claim_rest.as_ref().is_some_and(BranchRestWait::is_resting),
+            course.read(),
+        );
+        branch.force_flush(final_course, snapshot).await;
+    }
+    finish_processor_branch_stop(
+        &mut branch,
+        &mut snapshot,
+        BranchStopFinalization {
+            processor,
+            incarnation,
+            claimed_copy,
+            stop_mode,
+            finalization_snapshot,
+            released,
+        },
+    )
+    .await;
+}
+
+/// The state needed to complete a processor branch's stop after its finalizing flush.
+struct BranchStopFinalization {
+    processor: ModelName,
+    incarnation: u64,
+    claimed_copy: Option<Arc<ClaimedCopy>>,
+    stop_mode: Option<ProcessorBranchStopMode>,
+    finalization_snapshot: Option<DomainExecutionSnapshot>,
+    released: entity_drop::DiscardedWorkCounts,
+}
+
+/// The unit course a stopping branch finalizes under.
+///
+/// A frozen holder that releases a key while still running (`UnitCourse::RunsOn`) — or a resting
+/// misplaced branch handed off before its wake — leaves due results in its state for the claimant
+/// so the frozen holder neither emits on the old partition nor overwrites an unfetched handoff
+/// capture. When the same commit alters or ends the processor (`UnitCourse::Ends`), a non-resting
+/// branch still finalizes under `Ends` and sends what fell due after its copy.
+fn finalization_course(
+    stop_mode: Option<&ProcessorBranchStopMode>,
+    frozen: bool,
+    resting_for_claim: bool,
+    course: UnitCourse,
+) -> UnitCourse {
+    if matches!(stop_mode, Some(ProcessorBranchStopMode::Handoff(_)))
+        && frozen
+        && course == UnitCourse::RunsOn
+    {
+        UnitCourse::HandedOver
+    } else {
+        course_with_claim_rest(course, resting_for_claim)
+    }
+}
+
+/// Captures the domain clock snapshot for a detached or handed-off branch's finalizing flush.
+async fn resolve_finalization_snapshot(
+    runtime_handle: &Runtime,
+    domain: &DomainName,
+    branch: &mut BranchRuntime,
+    processor: &ModelName,
+    domain_clock: &DomainClock,
+    stop_mode: Option<&ProcessorBranchStopMode>,
+    handoff_execution_snapshot: Option<DomainExecutionSnapshot>,
+) -> Option<DomainExecutionSnapshot> {
+    match stop_mode {
         Some(ProcessorBranchStopMode::Handoff(_) | ProcessorBranchStopMode::Reset(_)) => {
             Some(handoff_execution_snapshot.verified(
                 "the handoff command arm captures the validated domain time for this stop mode",
@@ -2161,19 +2188,14 @@ async fn run_processor_branch_task(
         Some(ProcessorBranchStopMode::Detach) | None => match domain_clock.snapshot() {
             Ok(snapshot) => Some(snapshot),
             Err(error) => {
-                // Without a clock the processor produces no output. A branch whose stop drained
-                // it holds none to lose; what it holds back for its time, its partner or further
-                // input is what the stop cuts and reports.
-                if branch.processor_holds_unpublished_output(&processor) {
+                if branch.processor_holds_unpublished_output(processor) {
                     runtime_handle.events().report_error(format!(
                         "processor branch '{}' in domain '{}' stopped without its clock and \
                          cannot publish its accepted output: {error:#}",
                         processor.as_str(),
                         domain.as_str(),
                     ));
-                    // Running its collected input still reports each batch through the
-                    // processor's error policy.
-                    branch.flush_processor_collected_inputs(&processor).await;
+                    branch.flush_processor_collected_inputs(processor).await;
                 }
                 None
             }
@@ -2183,19 +2205,35 @@ async fn run_processor_branch_task(
             | ProcessorBranchStopMode::Forget
             | ProcessorBranchStopMode::Discard(_),
         ) => None,
-    };
-    if let Some(snapshot) = &finalization_snapshot {
-        // Read again: a change publishes what becomes of the unit before it stops the unit's
-        // branches, and the stop can be taken before the loop saw the course.
-        branch.force_flush(course.read(), snapshot).await;
     }
+}
+
+async fn finish_processor_branch_stop(
+    branch: &mut BranchRuntime,
+    snapshot: &mut ProcessorSnapshotTask,
+    finalization: BranchStopFinalization,
+) {
+    let BranchStopFinalization {
+        processor,
+        incarnation,
+        claimed_copy,
+        stop_mode,
+        finalization_snapshot,
+        mut released,
+    } = finalization;
     if let Some(ProcessorBranchStopMode::Evict | ProcessorBranchStopMode::Forget) = &stop_mode {
         branch.evict().await;
     }
     if let Some(ProcessorBranchStopMode::Discard(_)) = &stop_mode {
         branch.release_processor_held_work_as_done(&processor, &mut released);
     }
-    stop_processor_snapshot_task(&mut branch, &processor, &mut snapshot, stop_mode.as_ref()).await;
+    stop_processor_snapshot_task(branch, &processor, snapshot, stop_mode.as_ref()).await;
+    nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "a stopping processor branch task withdraws the exact per-branch metric series it \
+         installed",
+        branch.retire_branch_metrics()
+    );
     match stop_mode {
         Some(ProcessorBranchStopMode::Evict | ProcessorBranchStopMode::Forget) => {
             if let Some(node) = branch.processors.get(&processor) {
@@ -2205,6 +2243,11 @@ async fn run_processor_branch_task(
                      retirement",
                     node.retire_evicted_state(&branch.runtime)
                 );
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "the removed branch and its guest have ended before its guest state ends",
+                    node.retire_removed_wasm_state(branch)
+                );
             }
         }
         Some(
@@ -2213,14 +2256,21 @@ async fn run_processor_branch_task(
             let restored_at = finalization_snapshot
                 .verified("a handoff stop always finalizes with the snapshot its command captured")
                 .now();
-            let pending_materialized = match branch.processors.get_mut(&processor) {
-                Some(processor) => std::mem::take(&mut processor.pending_materialized),
-                None => VecDeque::new(),
-            };
+            let (wasm_generation, pending_materialized) =
+                match branch.processors.get_mut(&processor) {
+                    Some(processor) => (
+                        processor.wasm_generation(),
+                        std::mem::take(&mut processor.pending_materialized),
+                    ),
+                    None => (None, VecDeque::new()),
+                };
             let handoff = ProcessorBranchHandoff {
                 key: branch.key.clone(),
                 restored_at,
                 incarnation,
+                wasm_generation,
+                claimed_in: None,
+                claimed_copy,
                 pending_materialized,
             };
             response
@@ -2233,66 +2283,6 @@ async fn run_processor_branch_task(
                 .means_peer_left("processor branch drop requester");
         }
         Some(ProcessorBranchStopMode::Detach) | None => {}
-    }
-}
-
-/// A branch task's input: the batches its unit hands over, and the one it took while that batch's
-/// activity report still travelled to the partition owner on another node. The branch takes no
-/// further batch until the owner answers, so its batches run in the order the unit handed them
-/// over, and its other events go on meanwhile, as they did while the unit held the batch for its
-/// report.
-struct BranchInputs {
-    channel: mpsc::Receiver<BranchTaskInput>,
-    owed: Option<OwedInput>,
-}
-
-/// What a branch task's input brings next.
-enum NextBranchInput {
-    /// The owner answered the report of the batch the branch holds.
-    Answered {
-        owed: OwedInput,
-        record: BranchActivityRecord,
-    },
-    /// The unit handed the branch its next batch.
-    Received(BranchTaskInput),
-    /// The unit closed the branch's input.
-    Ended,
-}
-
-impl BranchInputs {
-    /// Waits for the owner's answer to the batch the branch holds, or for the unit's next batch
-    /// while it holds none. Dropped while it waits, it keeps the held batch and loses no batch.
-    async fn next(&mut self, scope: BranchScope) -> NextBranchInput {
-        if let Some(held) = self.owed.as_mut() {
-            let record = held.report.answer(scope).await;
-            let owed = self
-                .owed
-                .take()
-                .verified("the batch whose report the owner just answered is still held");
-            return NextBranchInput::Answered { owed, record };
-        }
-        match self.channel.recv().await {
-            Some(received) => NextBranchInput::Received(received),
-            None => NextBranchInput::Ended,
-        }
-    }
-
-    /// Whether the branch holds no input: none waits in its channel, and it holds no batch whose
-    /// activity report is still on its way.
-    fn is_empty(&self) -> bool {
-        self.owed.is_none() && self.channel.is_empty()
-    }
-
-    /// The next batch the branch still holds as its loop ends, in the order the unit handed them
-    /// over, with the report it still owes.
-    fn next_queued(&mut self) -> Option<BranchTaskInput> {
-        if let Some(OwedInput { input, report }) = self.owed.take() {
-            return Some(BranchTaskInput {
-                input,
-                report: Some(report),
-            });
-        }
-        self.channel.try_recv().ok()
     }
 }
 
@@ -2342,13 +2332,8 @@ async fn send_owed_results(
 }
 
 /// Takes up the input still queued for a branch whose loop ended in `stop_mode`. A drop releases
-/// each batch as done and counts it in what the drop reports, and ends the activity report it still
-/// owes. A handoff, an eviction or a reset runs each batch once its partition owner has recorded
-/// its report, and refuses it when the owner removed or replaced the branch. A branch whose unit
-/// ends runs it without waiting for the owner, as the unit's own end asks the owner nothing
-/// ([`deliver_processor_node_input_at_unit_end`]): a domain's teardown takes the execution that
-/// names the owner off the node first, so the report could never be answered. Either way the branch
-/// finishes with nothing accepted left in its channel.
+/// each batch as done and counts it in what the drop reports; every other end runs it, so the
+/// branch finishes with nothing accepted left in its channel.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -2359,29 +2344,19 @@ async fn send_owed_results(
 async fn finish_queued_input(
     branch: &mut BranchRuntime,
     processor: &ModelName,
-    mut queued: BranchInputs,
+    input: &mut mpsc::Receiver<Box<ProcessorBranchInput>>,
     stop_mode: &Option<ProcessorBranchStopMode>,
     course: UnitCourse,
     quiesce_gauges: &mut BranchQuiesceGauges,
 ) -> entity_drop::DiscardedWorkCounts {
     let mut released = entity_drop::DiscardedWorkCounts::default();
-    let scope = BranchScope::from(&branch.key);
-    let unit_ends = matches!(stop_mode, Some(ProcessorBranchStopMode::Detach) | None);
-    while let Some(BranchTaskInput { input, report }) = queued.next_queued() {
+    while let Ok(boxed) = input.try_recv() {
+        let ProcessorBranchInput { relay, batch, work } = *boxed;
         if let Some(ProcessorBranchStopMode::Discard(_)) = stop_mode {
-            let ProcessorBranchInput { batch, work, .. } = input;
             released.release_batch(DiscardedWorkKind::UnprocessedMessages, batch);
             drop(work);
             continue;
         }
-        if let Some(mut report) = report
-            && !unit_ends
-            && let BranchActivityRecord::Refused(failure) = report.answer(scope).await
-        {
-            input.refuse(branch, &failure);
-            continue;
-        }
-        let ProcessorBranchInput { relay, batch, work } = input;
         branch
             .execute_processor_input(processor, &relay, batch)
             .await;
@@ -2527,141 +2502,8 @@ pub(super) async fn hand_off_processor_branch(
     }
 }
 
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "ownership transfer checkpoints and detaches branch lifetimes"
-    )
-)]
-pub(super) async fn handoff_all_processor_branches(
-    runtime: &Runtime,
-    domain: &DomainName,
-    processor: impl Into<ModelName>,
-    parametrizer: Option<&ParametrizerName>,
-    instances: &mut ProcessorBranches,
-) -> Vec<ProcessorBranchHandoff> {
-    let processor = processor.into();
-    let mut handoffs = Vec::new();
-    for (key, entry) in instances.drain() {
-        runtime.observe_branch_removed(domain, parametrizer, &key, None);
-        let task = match entry.as_ref() {
-            ProcessorBranchSlot::Live(task) => task,
-            ProcessorBranchSlot::Released(released) => {
-                // A released key's state stays with this unit until its claimant asks to forget
-                // it, so the successor restores it as a branch and releases it again.
-                handoffs.push(ProcessorBranchHandoff {
-                    key,
-                    restored_at: released.last_activity,
-                    incarnation: released.incarnation,
-                    pending_materialized: VecDeque::new(),
-                });
-                continue;
-            }
-            // A unit hands its branches over once no step runs, so a changing slot remains only
-            // when the runtime ended its step's task as it shut down, and the branch with it, or
-            // while a WASM state reset is prepared, which hands over the branches it stopped.
-            ProcessorBranchSlot::Changing => continue,
-        };
-        let handoff = hand_off_processor_branch(
-            domain,
-            processor.clone(),
-            &key,
-            task,
-            PartitionReleaseTime::WorkFinished,
-            runtime.graceful_task_stop(),
-        )
-        .await;
-        if let Some(handoff) = handoff {
-            handoffs.push(handoff);
-        }
-    }
-    handoffs
-}
-
-/// Destroys every branch of a processor the drop removes: each releases what it holds as done and
-/// answers what it released, which `released` adds up.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "the drop that destroys the processor ends its exact branch lifetimes"
-    )
-)]
-pub(super) async fn discard_all_processor_branches(
-    runtime: &Runtime,
-    domain: &DomainName,
-    processor: impl Into<ModelName>,
-    parametrizer: Option<&ParametrizerName>,
-    instances: &mut ProcessorBranches,
-    released: &mut entity_drop::DiscardedWorkCounts,
-) {
-    let processor = processor.into();
-    for (key, entry) in instances.drain() {
-        runtime.observe_branch_removed(domain, parametrizer, &key, None);
-        // A released key's branch already stopped and holds nothing in memory.
-        let Some(task) = entry.live() else {
-            continue;
-        };
-        let (response, receiver) = oneshot::channel();
-        stop_processor_branch_task(
-            domain,
-            processor.clone(),
-            &key,
-            task,
-            ProcessorBranchStopMode::Discard(response),
-            runtime.graceful_task_stop(),
-        )
-        .await;
-        match receiver.await {
-            Ok(branch_released) => released.merge(branch_released),
-            Err(_) => warn!(
-                domain = domain.as_str(),
-                processor = processor.as_str(),
-                scope = %BranchScope::from(&key),
-                "a dropped processor branch ended without reporting what it released"
-            ),
-        }
-    }
-}
-
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "terminal teardown ends every retained branch lifetime"
-    )
-)]
-pub(super) async fn shutdown_all_processor_branches(
-    runtime: &Runtime,
-    domain: &DomainName,
-    processor: impl Into<ModelName>,
-    parametrizer: Option<&ParametrizerName>,
-    instances: &mut ProcessorBranches,
-) {
-    let processor = processor.into();
-    for (key, entry) in instances.drain() {
-        runtime.observe_branch_removed(domain, parametrizer, &key, None);
-        let Some(task) = entry.live() else {
-            continue;
-        };
-        stop_processor_branch_task(
-            domain,
-            processor.clone(),
-            &key,
-            task,
-            ProcessorBranchStopMode::Detach,
-            runtime.graceful_task_stop(),
-        )
-        .await;
-        debug!(
-            domain = domain.as_str(),
-            processor = processor.as_str(),
-            scope = %BranchScope::from(&key),
-            "stopped processor branch task"
-        );
-    }
-}
+#[cfg(test)]
+pub(super) use node_runtime::shutdown_all_processor_branches;
 
 #[cfg(test)]
 #[path = "processor_branch_dispatch_tests.rs"]

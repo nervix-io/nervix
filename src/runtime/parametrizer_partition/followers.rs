@@ -5,9 +5,11 @@
 //!
 //! - **Owns.** The table revision each follower last confirmed, which followers run no graph and
 //!   need no table, what a follower is told next, the round that tells every follower within reach,
-//!   and the answer to a follower that asks whether its table is still the owner's.
-//! - **Depends on.** The owner's table revisions, and a carrier that knows whom it reaches, stores
-//!   the registry and takes one message to a follower.
+//!   whether each node with state of a moved key has the table that names it, and the answer to a
+//!   follower that asks whether its table is still the owner's.
+//! - **Depends on.** The owner's table revisions, the nodes its transition says may keep state of a
+//!   key, and a carrier that knows whom it reaches, stores the registry and takes one message to a
+//!   follower.
 //! - **Must not know.** Branch keys, eviction, the transport or how a follower applies a change.
 
 #![cfg_attr(
@@ -66,18 +68,41 @@ impl PartitionFollowers {
         }
     }
 
+    /// Every node that follows the partition.
+    pub(super) fn nodes(&self) -> impl Iterator<Item = &ClusterNodeName> {
+        self.tables.keys()
+    }
+
+    /// Whether `node` follows the partition.
+    pub(super) fn follows(&self, node: &ClusterNodeName) -> bool {
+        self.tables.contains_key(node)
+    }
+
     /// Follow a newly applied schedule that keeps this owner. `nodes` join the followers the owner
     /// already has, the entry points that enrolled themselves among them. Any follower may have
     /// installed the partition anew with that schedule, or run its first graphs since, so each one
     /// gets the complete table again.
     pub(super) fn reschedule(&mut self, nodes: &[ClusterNodeName]) {
-        for table in self.tables.values_mut() {
-            *table = FollowerTable::Unconfirmed;
-        }
+        self.tell_all_again();
         for node in nodes {
             self.tables
                 .entry(node.clone())
                 .or_insert(FollowerTable::Unconfirmed);
+        }
+    }
+
+    /// Bring every follower the complete table again, whatever it confirmed.
+    pub(super) fn tell_all_again(&mut self) {
+        for table in self.tables.values_mut() {
+            *table = FollowerTable::Unconfirmed;
+        }
+    }
+
+    /// Bring `follower` the complete table again. It said that it holds no table of this owner, as
+    /// one that started again since it confirmed the last one does.
+    pub(super) fn tell_again(&mut self, follower: &ClusterNodeName) {
+        if let Some(table) = self.tables.get_mut(follower) {
+            *table = FollowerTable::Unconfirmed;
         }
     }
 
@@ -123,6 +148,12 @@ impl PartitionFollowers {
 
     fn answered(&mut self, follower: ClusterNodeName, table: FollowerTable) {
         self.tables.insert(follower, table);
+    }
+
+    /// Whether the follower on `node` confirmed the table at `version`. One that ran no graph when
+    /// it was told last confirmed none.
+    fn confirmed(&self, node: &ClusterNodeName, version: u64) -> bool {
+        self.tables.get(node) == Some(&FollowerTable::Confirmed(version))
     }
 }
 
@@ -178,6 +209,29 @@ impl ParametrizerPartition {
             };
             current || !news.reaches(follower)
         })
+    }
+
+    /// A node that may keep state of a key this owner took over from `holder`, and has not confirmed
+    /// the owner's table, which names the key. None once every such node has, and none outside a
+    /// transition, where no key is left to move.
+    ///
+    /// The nodes of both units count. The former one keeps a key's state until the new one claims
+    /// it, and a materialized relay's new unit can have the key's row before this partition has the
+    /// key. It makes no difference whether a node is within reach or runs graphs. One that is not,
+    /// or does not, holds back no answer of the owner, but it still has its state.
+    pub(super) fn keeper_without_table(&self, holder: Unit) -> Option<&ClusterNodeName> {
+        let transition = self.transition.as_ref()?;
+        for unit in [holder, transition.unit.unit] {
+            let Some(keepers) = transition.keepers_of(unit) else {
+                continue;
+            };
+            for keeper in keepers {
+                if !self.followers.confirmed(keeper, self.table.version) {
+                    return Some(keeper);
+                }
+            }
+        }
+        None
     }
 
     /// Whether a follower `news` reaches ran no graph when it was told last.
@@ -248,8 +302,11 @@ impl ParametrizerPartition {
                     }
                 }
             }
-            // A registry that cannot be stored holds the complete table back from every follower.
-            news.store(self)?;
+            // A registry with an unstored removal, transition step or WASM record holds the
+            // complete table back from every follower until it is stored.
+            if self.needs_store_before_table() {
+                news.store(self)?;
+            }
             if let Err(error) = self.send_table(&follower, news).await {
                 failure.get_or_insert(error);
             }
@@ -287,7 +344,9 @@ impl ParametrizerPartition {
         if held.version.is_some() && self.followers.table_of(follower) == current {
             return Ok(());
         }
-        news.store(self)?;
+        if self.needs_store_before_table() {
+            news.store(self)?;
+        }
         self.followers.question(follower);
         self.send_table(follower, news).await?;
         if self.followers.table_of(follower) == current {
@@ -349,7 +408,7 @@ impl ParametrizerPartition {
 
 #[cfg(test)]
 #[path = "follower_round_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "follower_round_shuttle_tests.rs"]

@@ -16,12 +16,13 @@ use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest, EntityGatePurpose, PrepareOwnershipHandoffStateRequest,
 };
 use nervix_models::{
-    ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CoordinationIdentity, CreateRelay,
-    CreateSchema, DomainNodeRef, DomainStatus, MaterializedRelayState, ModelKind, ModelName,
-    NodeRef, NodeSchedule, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, ParseAsType, RelayName, RelayParametrization,
-    ResolvedParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
-    SettingDefinition as _, Timestamp,
+    ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CommandExecutionReference,
+    CoordinationIdentity, CreateRelay, CreateSchema, DomainNodeRef, DomainStatus,
+    MaterializedRelayState, ModelKind, ModelName, NodeRef, NodeSchedule, NodeUnitRef,
+    OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
+    OwnershipTransition, ParseAsType, RelayName, RelayParametrization, ResolvedParametrization,
+    ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName, SettingDefinition as _, Timestamp,
+    WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::{
     sync::{
@@ -75,6 +76,7 @@ impl EmptyRelayHandoffFixture {
         let relay = NodeSchedule::new(
             nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: RelayName::from(&identifier),
                 schema,
                 buffer: nonzero!(4usize),
@@ -495,6 +497,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
             NodeSchedule::new(
                 nervix_models::Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named(name),
                     schema: named("counted_event"),
                     buffer: nonzero!(4usize),
@@ -515,7 +518,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
     let entity = processor.identity();
     nodes.push(processor);
     let schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
-    let base_schedule_fingerprint = single_unit_base(&schedule, &entity);
+    let base_schedule_fingerprint = single_unit_forced_recovery_base(&schedule, &entity);
     let target_schedule_fingerprint = single_unit_target(&schedule, &entity);
     runtime
         .rebuild_domain_from_schedule(&destination, &domain, Some(schedule), false)
@@ -525,6 +528,8 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
         key: None,
         last_ingestion: Timestamp::from_unix_nanos(42),
         incarnation: 7,
+        wasm: nervix_models::BranchWasmStates::none(),
+        claimed_in: None,
     }];
     let store = runtime
         .inner
@@ -535,7 +540,8 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
     for (kind, payload) in [
         (
             RuntimeStateKind::BranchLru,
-            encode_branch_lru_snapshot(&entries).expect("the complete lifecycle should encode"),
+            encode_branch_lru_snapshot(&entries, None)
+                .expect("the complete lifecycle should encode"),
         ),
         (
             RuntimeStateKind::WasmProcessor,
@@ -676,6 +682,7 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
     let mut scheduled = NodeSchedule::new(
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: RelayName::from(&identifier),
             schema,
             buffer: nonzero!(4usize),
@@ -906,6 +913,7 @@ async fn forced_recovery_recreates_state_only_for_a_complete_reset_decision() {
     let mut scheduled = NodeSchedule::new(
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: RelayName::from(&identifier),
             schema: SchemaName::from(&identifier),
             buffer: nonzero!(4usize),
@@ -1341,8 +1349,9 @@ async fn deduplicator_snapshot_task_persists_published_keys_on_interval() {
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::Deduplicator(state.clone()),
-            Some(snapshot_request_tx),
+            snapshot_request_tx,
             (),
+            &UnitSaves::default(),
         )
         .expect("persisted runtime should spawn a snapshot task");
     let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
@@ -1405,8 +1414,9 @@ async fn deduplicator_snapshot_task_persists_published_keys_after_the_branch_tas
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::Deduplicator(state.clone()),
-            Some(snapshot_request_tx),
+            snapshot_request_tx,
             (),
+            &UnitSaves::default(),
         )
         .expect("persisted runtime should spawn a snapshot task");
     let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
@@ -2072,7 +2082,7 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
         .publish(PersistedRuntimeStateEntry {
             lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 2,
-            payload: encode_branch_lru_snapshot(&[]).expect("an empty lifecycle encodes"),
+            payload: encode_branch_lru_snapshot(&[], None).expect("an empty lifecycle encodes"),
         });
     store
         .persist_latest_snapshot(&lifecycle, 7, &[7])
@@ -2139,7 +2149,12 @@ async fn a_returning_former_owner_serves_its_stored_history_as_a_replica() {
     assert_eq!(described.lineage, former);
     assert_eq!(described.lsm, 50);
     let recovered = runtime
-        .forced_recovery_checkpoint(&placement, &[], Instant::now() + Duration::from_secs(5))
+        .forced_recovery_checkpoint(
+            &placement,
+            None,
+            &[],
+            Instant::now() + Duration::from_secs(5),
+        )
         .await
         .expect("local recovery can inspect the saved former-owner copy");
     assert_eq!(
@@ -2196,18 +2211,13 @@ fn a_replaced_owners_in_flight_state_keeps_its_original_history() {
         &local,
     );
     assert_eq!(placement.checkpoint_lineage.current(), former);
-    let histories = runtime
-        .inner
-        .checkpoint_lineages
-        .get(&unit)
-        .expect("the node keeps the histories of a unit it lost");
     assert_eq!(
-        histories.of(UnitHistory::CommittedOwner).current(),
+        runtime.owner_lineage_of_unit(&unit),
         current,
         "whatever this node keeps for the new owner is in the new owner's history"
     );
     assert_eq!(
-        histories.of(UnitHistory::LocalRun).current(),
+        runtime.run_lineage_of_unit(&unit),
         former,
         "whatever the replaced run still forms or looks up is in its own history"
     );
@@ -2232,7 +2242,7 @@ async fn forced_recovery_reads_a_durable_lifecycle_before_the_replica_task_loads
         None,
     );
     let revision = 7;
-    let payload = encode_branch_lru_snapshot(&[]).expect("the lifecycle checkpoint encodes");
+    let payload = encode_branch_lru_snapshot(&[], None).expect("the lifecycle checkpoint encodes");
     runtime
         .inner
         .state_store
@@ -2244,7 +2254,12 @@ async fn forced_recovery_reads_a_durable_lifecycle_before_the_replica_task_loads
     assert!(lifecycle.latest().is_none());
 
     let recovered = runtime
-        .forced_recovery_checkpoint(&placement, &[], Instant::now() + Duration::from_secs(5))
+        .forced_recovery_checkpoint(
+            &placement,
+            None,
+            &[],
+            Instant::now() + Duration::from_secs(5),
+        )
         .await
         .expect("the forced recovery can read this replica's state");
     let copy = recovered
@@ -2258,11 +2273,16 @@ async fn forced_recovery_reads_a_durable_lifecycle_before_the_replica_task_loads
 /// The owner lists the branch checkpoints of the branch states it owns for an entity, and answers
 /// that it holds none for an entity whose branch state it never held.
 #[rstest::rstest]
+#[case::correlator(ModelKind::Correlator)]
 #[case::deduplicator(ModelKind::Deduplicator)]
 #[case::window(ModelKind::WindowProcessor)]
-fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: ModelKind) {
+#[nervix_primitives::test]
+async fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: ModelKind) {
     let runtime = Runtime::default();
     let state_kind = match kind {
+        ModelKind::Correlator => RuntimeState::Correlator {
+            schema: unchanged_schema_fingerprint(),
+        },
         ModelKind::Deduplicator => RuntimeState::Deduplicator {
             schema: unchanged_schema_fingerprint(),
         },
@@ -2287,6 +2307,13 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
     let acme = string_branch_key("tenant", "acme");
     let placement = owned_placement(state_kind, kind, "orders", acme.clone());
     let state = match kind {
+        ModelKind::Correlator => PublishedBranchState::Correlator(
+            runtime
+                .replicated_correlator_state(placement)
+                .await
+                .expect("correlator state should initialize")
+                .state,
+        ),
         ModelKind::Deduplicator => PublishedBranchState::Deduplicator(
             runtime
                 .replicated_deduplicator_state(placement)
@@ -2311,6 +2338,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
             state: state_kind,
             lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 0,
+            awaited: false,
         }]
     );
 
@@ -2318,7 +2346,11 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
         PublishedBranchState::Inferencer(_)
         | PublishedBranchState::Reorderer(_)
         | PublishedBranchState::WasmProcessor(_) => {
-            unreachable!("this fixture constructs deduplicator and window publications")
+            unreachable!("no case of this test selects an inferencer, a reorderer or a guest")
+        }
+        PublishedBranchState::Correlator(state) => {
+            state.publish(None);
+            state.generations.load().revision
         }
         PublishedBranchState::Deduplicator(state) => {
             let mut keyspace = ReplicatedDeduplicatorState::keyspace(state, 1);
@@ -2356,6 +2388,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
             state: state_kind,
             lineage: nervix_models::CheckpointLineage::new(0),
             lsm: revision,
+            awaited: false,
         }]
     );
 }
@@ -2464,6 +2497,7 @@ fn reinstalling_schema_fingerprints_never_exposes_a_node_without_one() {
             NodeSchedule::new(
                 nervix_models::Model::Relay(nervix_models::CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: nervix_models::RelayName::from(&identifier.clone()),
                     schema: nervix_models::SchemaName::from(&identifier.clone()),
                     buffer: nonzero!(4usize),
@@ -2612,6 +2646,7 @@ fn graph_and_schedule_key_materialized_relay_state_alike() {
         }),
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: relay.clone(),
             schema,
             buffer: nonzero!(4usize),
@@ -2676,6 +2711,7 @@ fn installing_one_nodes_identities_leaves_every_other_node_as_installed() {
             let mut node = NodeSchedule::new(
                 nervix_models::Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named(relay),
                     schema: schema.clone(),
                     buffer: nonzero!(4usize),
@@ -2847,6 +2883,7 @@ fn deduplicator_node(identifier: &ModelName, fingerprint: SchemaFingerprint) -> 
     NodeSchedule::new(
         nervix_models::Model::Deduplicator(nervix_models::CreateDeduplicator {
             labels: Default::default(),
+            memory_request: None,
             name: nervix_models::DeduplicatorName::from(identifier),
             from: nervix_models::ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: nervix_models::ProcessorOutputs::new(Vec::new()),
@@ -2879,6 +2916,7 @@ fn wasm_processor_node() -> NodeSchedule {
     NodeSchedule::new(
         nervix_models::Model::WasmProcessor(nervix_models::CreateWasmProcessor {
             labels: Default::default(),
+            memory_request: None,
             name: named("counting_guest"),
             from: nervix_models::ProcessorInputs::single(named("counted_input")),
             output_routes: nervix_models::ProcessorOutputs::single(named("counted_output")),
@@ -2925,3 +2963,6 @@ mod returned_identity_tests;
 
 #[path = "tests/placement_tests.rs"]
 mod placement_tests;
+
+#[path = "tests/staging_tests.rs"]
+mod staging_tests;

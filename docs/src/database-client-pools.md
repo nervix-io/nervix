@@ -5,9 +5,10 @@ types are `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS`. Every client of those typ
 minimum and a maximum connection count as part of its definition.
 
 The four client types above use `POOL SIZE` to control connections. `HTTP` and `CLICKHOUSE`
-clients can limit active requests with [`MAX REQUESTS`](#limiting-active-requests). Other client
-types use their transport's connection policy. [ClickHouse connections](#clickhouse-connections)
-describes how a ClickHouse emitter reuses its connections.
+clients can limit active requests with [`MAX REQUESTS`](#limiting-active-requests), and
+`ELASTICSEARCH` and `SNOWFLAKE` clients must. Other client types use their transport's connection
+policy. [ClickHouse connections](#clickhouse-connections) describes how a ClickHouse emitter reuses
+its connections.
 
 ## Declaring the bounds
 
@@ -25,15 +26,15 @@ CREATE [IF NOT EXISTS] POSTGRES|MYSQL|MONGODB|REDIS CLIENT <name>
 CREATE POSTGRES CLIENT postgres_main
   POOL SIZE MIN 2 MAX 8
   CONFIG {
-    'addr' = 'postgresql://USER:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full'
+    addr = 'postgresql://USER:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full'
   };
 
 CREATE REDIS CLIENT redis_main
   POOL SIZE MIN 1 MAX 4
   MOUNT dev_tls VERSION 1
   CONFIG {
-    'addr' = 'rediss://USER:PASSWORD@HOST:6379/0',
-    'tls_ca_file' = '{{ dev_tls }}/ca.pem'
+    addr = 'rediss://USER:PASSWORD@HOST:6379/0',
+    tls_ca_file = '{{ dev_tls }}/ca.pem'
   };
 ```
 
@@ -286,9 +287,9 @@ affects a Redis Pub/Sub ingestor's dedicated subscription connection, which its 
 CREATE REDIS CLIENT redis_edge
   POOL SIZE MIN 1 MAX 4
   CONFIG {
-    'addr' = 'redis://HOST:6379/0',
-    'pool_idle_timeout_ms' = '240000',
-    'pool_max_lifetime_ms' = '900000'
+    addr = 'redis://HOST:6379/0',
+    pool_idle_timeout_ms = '240000',
+    pool_max_lifetime_ms = '900000'
   };
 ```
 
@@ -327,9 +328,9 @@ on its emitter's policy.
 CREATE POSTGRES CLIENT postgres_behind_proxy
   POOL SIZE MIN 1 MAX 8
   CONFIG {
-    'addr' = 'postgresql://USER:PASSWORD@HOST:6432/DATABASE?sslmode=verify-full',
-    'pool_idle_timeout_ms' = '240000',
-    'pool_max_lifetime_ms' = '900000'
+    addr = 'postgresql://USER:PASSWORD@HOST:6432/DATABASE?sslmode=verify-full',
+    pool_idle_timeout_ms = '240000',
+    pool_max_lifetime_ms = '900000'
   };
 ```
 
@@ -367,11 +368,11 @@ maximum age, while giving every checkout an explicit default deadline.
 
 ```plexus
 CREATE MYSQL CLIENT mysql_edge POOL SIZE MIN 1 MAX 4 CONFIG {
-  'addr' = 'mysql://USER:PASSWORD@HOST:3306/DATABASE',
-  'pool_acquire_timeout_ms' = '1500',
-  'pool_idle_timeout_ms' = '60000',
-  'pool_max_lifetime_ms' = '900000',
-  'pool_maintenance_interval_ms' = '1000'
+  addr = 'mysql://USER:PASSWORD@HOST:3306/DATABASE',
+  pool_acquire_timeout_ms = '1500',
+  pool_idle_timeout_ms = '60000',
+  pool_max_lifetime_ms = '900000',
+  pool_maintenance_interval_ms = '1000'
 };
 ```
 
@@ -421,7 +422,7 @@ Both counts are strongly persisted with the rest of the client definition, and
 CREATE POSTGRES CLIENT postgres_main
   POOL SIZE MIN 2 MAX 8
   CONFIG {
-    'addr' = 'postgresql://USER:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full'
+    addr = 'postgresql://USER:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full'
   };
 ```
 
@@ -430,7 +431,7 @@ CREATE POSTGRES CLIENT postgres_main
 Change pool bounds with `DROP CLIENT` and `CREATE <CONNECTOR> CLIENT` in one transaction.
 A client that runtime entities reference is replaced together with them under the existing
 transactional quiesce contract. Use
-[`ALTER CLIENT`](plexus-overview.md#altering-client-settings) for individual `CONFIG` entries.
+[`ALTER <CONNECTOR> CLIENT`](plexus-overview.md#altering-client-settings) for individual `CONFIG` entries.
 
 ## ClickHouse connections
 
@@ -454,14 +455,14 @@ describes the client's keys.
 Set `MAX REQUESTS` on an `HTTP` or `CLICKHOUSE` client to limit concurrent requests per named
 client, per domain, per Nervix node. The clause goes after the name and before an optional
 `MOUNT`. It takes a positive whole number as large as 4,294,967,295. Omit it to leave concurrent
-requests uncapped.
+requests uncapped. An `ELASTICSEARCH` or `SNOWFLAKE` client always sets it.
 
 ```plexus
 CREATE HTTP CLIENT partner MAX REQUESTS 2 CONFIG {
-  'endpoint' = 'https://partner.example.com',
-  'timeout_ms' = 5000
+  endpoint = 'https://partner.example.com',
+  timeout_ms = 5000
 };
-ALTER CLIENT partner SET MAX REQUESTS 4;
+ALTER HTTP CLIENT partner SET MAX REQUESTS 4;
 DESCRIBE CLIENT partner;
 ```
 
@@ -474,8 +475,10 @@ When every place is busy, the next request waits in arrival order. Its request d
 when it gets a place. The wait also pauses the emitter's `GIVE UP AFTER` clock. A redirect stays
 within the original request's place and deadline. A ClickHouse insert holds a place until its
 result is known. Further inserts, including those used to isolate a rejected row, take their own
-places.
+places. A Snowflake insert holds one place until its outcome is known, together with the requests
+that ask whether it has finished or cancel it. The check of a Snowflake table holds one place for
+all of its requests.
 
 `DESCRIBE CLIENT` shows the configured limit and the answering node's current counts in use and
-waiting. `SHOW CREATE CLIENT` preserves the clause. A committed `ALTER CLIENT` installs the new
+waiting. `SHOW CREATE CLIENT` preserves the clause. A committed `SET MAX REQUESTS` installs the new
 limit through the [configuration change lifecycle](control-plane.md#alter-lock-and-quiesce-classification).

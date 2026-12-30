@@ -35,10 +35,10 @@ use nervix_models::{
     JunctionName, LookupName, LostInFlightAction, MaterializedStateDependency,
     MaterializedStatePolicy, ModelName, MqttQos, NameError, NodeParametrization, ParametrizerName,
     PayloadSizeLimit, PlacementName, ProcessorInputWhere, ProcessorInputs, ProcessorOutput,
-    ProcessorOutputs, ReingestorName, RelayName, ReordererName, RequestedResourceVersion,
-    ResourceName, RetryPolicy, RouteConstruction, RouteParametrization, SchemaName,
-    SignalingProtocolName, SubscriptionName, TransactionOperationNumber, UdfName, UserName,
-    VhostName, WasmProcessorName, WindowProcessorName, WireSchemaName,
+    ProcessorOutputs, ProtobufConfigKey, ReingestorName, RelayName, ReordererName,
+    RequestedResourceVersion, ResourceName, RetryPolicy, RouteConstruction, RouteParametrization,
+    SchemaName, SignalingProtocolName, SubscriptionName, TransactionOperationNumber, UdfName,
+    UserName, VhostName, WasmProcessorName, WindowProcessorName, WireSchemaName,
 };
 
 use crate::{
@@ -52,6 +52,7 @@ use crate::{
 
 mod error_arms;
 mod http_responses;
+mod memory_request;
 mod processor_key;
 mod reference_role;
 
@@ -59,6 +60,9 @@ pub(crate) use error_arms::{
     alter_error_arms, alter_error_arms_operations, error_arms, error_arms_alteration,
 };
 pub(crate) use http_responses::response_arms;
+pub(crate) use memory_request::{
+    alter_host_processor_operations, memory_request, memory_request_alteration,
+};
 pub(crate) use processor_key::{
     ProcessorKeyCompletion, key_construction, processor_key, processor_key_completion,
 };
@@ -200,6 +204,23 @@ pub fn kw<'src>(
 ) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
     let label: &'static str = iden.into();
     unlabelled_kw(iden).labelled(label).boxed()
+}
+
+/// A Nervix-defined option-block key accepted only when written in exact lower case.
+///
+/// The shared lexer still tokenizes the word as an [`Identifier`], so it remains usable as a
+/// normal name elsewhere; this primitive additionally checks the written spelling against
+/// `literal` and labels diagnostics and completion with that lower-case spelling.
+pub(crate) fn exact_lower_kw<'src>(
+    iden: Identifier,
+    literal: &'static str,
+) -> impl Parser<'src, &'src [Token], &'static str, extra::Err<ParseError<'src>>> + Clone {
+    just(Token::Word(Word::KnownWord {
+        iden,
+        raw: literal.to_string(),
+    }))
+    .to(literal)
+    .boxed()
 }
 
 /// Reads an explicit keyword without offering it in completion before it is written.
@@ -537,19 +558,26 @@ pub fn u32_value<'src>(
 ) -> impl Parser<'src, &'src [Token], u32, extra::Err<ParseError<'src>>> + Clone {
     // Each alternative carries the label for the same reason `u64_value` does: chumsky only
     // rewrites an alternative error whose position matches the start of the labelled parser.
-    choice((
+    u32_written(choice((
         select! { Token::NumberLiteral(v) => v }.labelled(label),
         word_raw().labelled(label),
-    ))
-    .try_map(|raw, span| {
-        integer_literal::<u32>(&raw).map_err(|_| {
-            Rich::custom(
-                span,
-                format!("invalid integer '{raw}'; expected 0 through {}", u32::MAX),
-            )
+    )))
+}
+
+/// The 32-bit integer `written` holds the text of.
+fn u32_written<'src>(
+    written: impl Parser<'src, &'src [Token], String, extra::Err<ParseError<'src>>> + Clone + 'src,
+) -> impl Parser<'src, &'src [Token], u32, extra::Err<ParseError<'src>>> + Clone {
+    written
+        .try_map(|raw, span| {
+            integer_literal::<u32>(&raw).map_err(|_| {
+                Rich::custom(
+                    span,
+                    format!("invalid integer '{raw}'; expected 0 through {}", u32::MAX),
+                )
+            })
         })
-    })
-    .boxed()
+        .boxed()
 }
 
 /// A 32-bit count written where zero has no meaning, parsed straight into `NonZeroU32`.
@@ -560,7 +588,26 @@ pub fn nonzero_u32_value<'src>(
     label: &'static str,
     zero_reason: &'static str,
 ) -> impl Parser<'src, &'src [Token], NonZeroU32, extra::Err<ParseError<'src>>> + Clone {
-    u32_value(label)
+    nonzero_u32(u32_value(label), zero_reason)
+}
+
+/// A 32-bit count written where zero has no meaning and a keyword can stand instead of the count.
+///
+/// Only a number is read as the count, so a word the slot does not take is reported beside
+/// everything it does take, and not as a malformed integer.
+pub fn nonzero_u32_number<'src>(
+    label: &'static str,
+    zero_reason: &'static str,
+) -> impl Parser<'src, &'src [Token], NonZeroU32, extra::Err<ParseError<'src>>> + Clone {
+    let number = select! { Token::NumberLiteral(v) => v }.labelled(label);
+    nonzero_u32(u32_written(number), zero_reason)
+}
+
+fn nonzero_u32<'src>(
+    value: impl Parser<'src, &'src [Token], u32, extra::Err<ParseError<'src>>> + Clone + 'src,
+    zero_reason: &'static str,
+) -> impl Parser<'src, &'src [Token], NonZeroU32, extra::Err<ParseError<'src>>> + Clone {
+    value
         .try_map(move |value, span| {
             NonZeroU32::new(value).ok_or_else(|| Rich::custom(span, zero_reason))
         })
@@ -749,6 +796,11 @@ pub fn user_name<'src>()
     parse_name("user_name", UserName::parse)
 }
 
+pub fn user_ref<'src>()
+-> impl Parser<'src, &'src [Token], UserName, extra::Err<ParseError<'src>>> + Clone {
+    parse_name("ref:user", UserName::parse)
+}
+
 pub fn schema_name<'src>()
 -> impl Parser<'src, &'src [Token], SchemaName, extra::Err<ParseError<'src>>> + Clone {
     parse_name("schema_name", SchemaName::parse)
@@ -920,16 +972,26 @@ pub fn signaling_protocol_clause<'src>()
 
 pub fn config_entries_block<'src>()
 -> impl Parser<'src, &'src [Token], Vec<ClientConfigEntry>, extra::Err<ParseError<'src>>> + Clone {
+    let key = choice(ProtobufConfigKey::ALL.map(|key| {
+        let literal = key.as_str();
+        let iden = literal
+            .parse::<Identifier>()
+            .assured("every declared protobuf CONFIG key belongs to the shared token definition");
+        exact_lower_kw(iden, literal)
+    }))
+    .boxed();
     let value = choice((
         string_lit(),
         select! { Token::NumberLiteral(v) => v },
         word_raw(),
     ));
-    let entry = string_lit()
-        .labelled("config_key")
+    let entry = key
         .then_ignore(tok(Token::Eq))
         .then(value.labelled("config_value"))
-        .map(|(key, value)| ClientConfigEntry { key, value });
+        .map(|(key, value)| ClientConfigEntry {
+            key: key.to_string(),
+            value,
+        });
     kw(Identifier::Config)
         .ignore_then(
             entry
@@ -1521,6 +1583,8 @@ where
             );
     let alter_error_arms = error_arms_alteration()
         .map(|alteration| AlterProcessorOperation::AlterErrorArms { alteration });
+    let alter_memory_request = memory_request_alteration()
+        .map(|alteration| AlterProcessorOperation::AlterMemoryRequest { alteration });
 
     let common = choice((
         add_from,
@@ -1539,6 +1603,7 @@ where
         replace_route,
         alter_route_error_arms,
         alter_error_arms,
+        alter_memory_request,
     ))
     .boxed();
 
@@ -1837,7 +1902,7 @@ fn embedded_rejection<'src>(
             span,
         );
     }
-    let mut rejection = Rich::custom(span, format_parse_error(&error));
+    let mut rejection = Rich::custom(span, format_parse_error(&error, false));
     for pattern in error.expected() {
         if is_expression_reference(pattern) {
             <ParseError<'src> as LabelError<
@@ -2167,18 +2232,47 @@ pub fn completion_tokens(source: &str) -> Option<Vec<Token>> {
 
 pub fn lex_input(input: &str) -> error_stack::Result<LexedInput, ParseFromSourceError> {
     let source = input.to_string();
-    let spanned_tokens = lex(input).map_err(|errs| {
-        Report::new(ParseFromSourceError::Lex {
-            text: source.clone(),
-            diagnostics: errs
-                .into_iter()
-                .map(|err| Diagnostic {
-                    message: err.to_string(),
-                    span: err.span().into_range(),
-                })
-                .collect(),
-        })
-    })?;
+    let spanned_tokens = match lex(input) {
+        Ok(tokens) => tokens,
+        Err(errs) => {
+            let redacted = crate::user::redact_user_passwords(input);
+            let (text, diagnostics) = if redacted.whole_submission_redacted() {
+                let diagnostics = errs
+                    .into_iter()
+                    .map(|err| Diagnostic {
+                        message: sanitize_lex_error_message(&err.to_string()),
+                        span: 0..0,
+                    })
+                    .collect();
+                (String::new(), diagnostics)
+            } else if redacted.is_redacted() {
+                let diagnostics = errs
+                    .into_iter()
+                    .map(|err| {
+                        let original_span = err.span().into_range();
+                        let message = if redacted.overlaps_secret(&original_span) {
+                            sanitize_lex_error_message(&err.to_string())
+                        } else {
+                            err.to_string()
+                        };
+                        let span = redacted.map_span(original_span).unwrap_or(0..0);
+                        Diagnostic { message, span }
+                    })
+                    .collect();
+                (redacted.text().to_string(), diagnostics)
+            } else {
+                let diagnostics = errs
+                    .into_iter()
+                    .map(|err| Diagnostic {
+                        message: err.to_string(),
+                        span: err.span().into_range(),
+                    })
+                    .collect();
+                (source, diagnostics)
+            };
+            return Err(Report::new(ParseFromSourceError::Lex { text, diagnostics }));
+        }
+    };
 
     let tokens = spanned_tokens
         .iter()
@@ -2198,20 +2292,58 @@ pub fn into_parse_error(
     source_len: usize,
     errs: Vec<ParseError<'_>>,
 ) -> Report<ParseFromSourceError> {
-    Report::new(ParseFromSourceError::Parse {
-        text: source,
-        diagnostics: errs
+    let redacted = crate::user::redact_user_passwords(&source);
+    let (text, diagnostics) = if redacted.whole_submission_redacted() {
+        let diagnostics = errs
             .into_iter()
             .map(|err| Diagnostic {
-                message: format_parse_error(&err),
+                message: format_parse_error(&err, true),
+                span: 0..0,
+            })
+            .collect();
+        (String::new(), diagnostics)
+    } else if redacted.is_redacted() {
+        let diagnostics = errs
+            .into_iter()
+            .map(|err| {
+                let original_span =
+                    token_span_to_source_span(err.span().into_range(), spanned_tokens, source_len);
+                let redact_found = redacted.overlaps_secret(&original_span);
+                let span = redacted.map_span(original_span).unwrap_or(0..0);
+                Diagnostic {
+                    message: format_parse_error(&err, redact_found),
+                    span,
+                }
+            })
+            .collect();
+        (redacted.text().to_string(), diagnostics)
+    } else {
+        let diagnostics = errs
+            .into_iter()
+            .map(|err| Diagnostic {
+                message: format_parse_error(&err, false),
                 span: token_span_to_source_span(
                     err.span().into_range(),
                     spanned_tokens,
                     source_len,
                 ),
             })
-            .collect(),
-    })
+            .collect();
+        (source, diagnostics)
+    };
+    Report::new(ParseFromSourceError::Parse { text, diagnostics })
+}
+
+fn sanitize_lex_error_message(raw: &str) -> String {
+    if raw.contains("unterminated dollar-quoted string") {
+        "unterminated dollar-quoted string".to_string()
+    } else if raw.contains("unterminated dollar-quote delimiter") {
+        "unterminated dollar-quote delimiter".to_string()
+    } else if raw.contains("dollar-quote tag") {
+        "dollar-quote tag must contain only letters, digits, or underscores".to_string()
+    } else {
+        "invalid lexical token in credential statement".to_string()
+    }
 }
 
 /// Split completion input at the cursor into the source the grammar should parse and the partial
@@ -2401,7 +2533,7 @@ fn token_span_to_source_span(
     start..end
 }
 
-fn format_parse_error(err: &ParseError<'_>) -> String {
+fn format_parse_error(err: &ParseError<'_>, redact_found: bool) -> String {
     match err.reason() {
         RichReason::Custom(msg) => msg.clone(),
         RichReason::ExpectedFound { expected, found } => {
@@ -2422,6 +2554,7 @@ fn format_parse_error(err: &ParseError<'_>) -> String {
             };
 
             let found_text = match found.as_deref() {
+                Some(_) if redact_found => crate::user::REDACTED_USER_PASSWORD_MARKER.to_string(),
                 Some(found) => format_found_token(found),
                 None => "end of input".to_string(),
             };

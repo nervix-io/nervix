@@ -51,6 +51,25 @@ host_enum! { EntityLabelViewKind from EntityLabelViewKind {
     Staged = 2 as "STAGED",
 } }
 
+host_enum! { UserInspectionKind from UserInspectionKind {
+    Directory = 1 as "DIRECTORY",
+    CurrentUser = 2 as "CURRENT_USER",
+    Description = 3 as "DESCRIPTION",
+    CreateDeclaration = 4 as "CREATE_DECLARATION",
+    Refused = 5 as "REFUSED",
+} }
+
+host_enum! { UserAccessStatus from UserAccessStatus {
+    Enabled = 1 as "ENABLED",
+    Disabled = 2 as "DISABLED",
+} }
+
+host_enum! { UserInspectionRefusal from UserInspectionRefusal {
+    InvalidLimit = 1 as "INVALID_LIMIT",
+    UserNotFound = 2 as "USER_NOT_FOUND",
+    ReplyTooLarge = 3 as "REPLY_TOO_LARGE",
+} }
+
 host_enum! { DiscardedWorkKind from DiscardedWorkKind {
     UndeliveredRecords = 1 as "UNDELIVERED_RECORDS",
     HeldRows = 2 as "HELD_ROWS",
@@ -112,6 +131,89 @@ host_enum! { StateChangeFailure from StateChangeFailure {
     Interrupted = 3 as "INTERRUPTED",
     Refused = 4 as "REFUSED",
     AssignmentFailed = 5 as "ASSIGNMENT_FAILED",
+} }
+
+host_enum! { SyncLevel from SyncLevel {
+    DurableToOwner = 1 as "DURABLE_TO_OWNER",
+    DurableToReplicas = 2 as "DURABLE_TO_REPLICAS",
+    DurableToAllReplicas = 3 as "DURABLE_TO_ALL_REPLICAS",
+    InMemoryToReplicas = 4 as "IN_MEMORY_TO_REPLICAS",
+    InMemoryToAllReplicas = 5 as "IN_MEMORY_TO_ALL_REPLICAS",
+} }
+
+host_enum! { SyncEnding from SyncEnding {
+    Reached = 1 as "REACHED",
+    CancelledByRequest = 2 as "CANCELLED_BY_REQUEST",
+    CancelledByLimit = 3 as "CANCELLED_BY_LIMIT",
+    CancelledByStop = 4 as "CANCELLED_BY_STOP",
+    CancelledByLeadershipLoss = 5 as "CANCELLED_BY_LEADERSHIP_LOSS",
+    Failed = 6 as "FAILED",
+} }
+
+host_enum! { PartitionSyncOutcome from PartitionSyncOutcome {
+    Reached = 1 as "REACHED",
+    Cancelled = 2 as "CANCELLED",
+    Failed = 3 as "FAILED",
+} }
+
+host_enum! { SyncWaitKind from SyncWaitKind {
+    NoOwner = 1 as "NO_OWNER",
+    Owner = 2 as "OWNER",
+    Save = 3 as "SAVE",
+    Capacity = 4 as "CAPACITY",
+    Servers = 5 as "SERVERS",
+    Replicas = 6 as "REPLICAS",
+} }
+
+host_enum! { SyncFailure from SyncFailure {
+    OwnerLost = 1 as "OWNER_LOST",
+    SaveFailed = 2 as "SAVE_FAILED",
+} }
+
+host_enum! { OwnershipStateComponent from OwnershipStateComponent {
+    BranchAggregated = 1 as "BRANCH_AGGREGATED",
+    BranchLifecycle = 2 as "BRANCH_LIFECYCLE",
+    Deduplicator = 3 as "DEDUPLICATOR",
+    KafkaOffsets = 4 as "KAFKA_OFFSETS",
+    MaterializedRelay = 5 as "MATERIALIZED_RELAY",
+    WasmProcessor = 6 as "WASM_PROCESSOR",
+    WindowProcessor = 7 as "WINDOW_PROCESSOR",
+    Inferencer = 8 as "INFERENCER",
+    ReordererRows = 9 as "REORDERER_ROWS",
+    CorrelatorRecords = 10 as "CORRELATOR_RECORDS",
+    RequiredWaitMessages = 11 as "REQUIRED_WAIT_MESSAGES",
+    EmitterUncommittedRecords = 12 as "EMITTER_UNCOMMITTED_RECORDS",
+    IcebergStagedRows = 13 as "ICEBERG_STAGED_ROWS",
+    RateLimitAllowances = 14 as "RATE_LIMIT_ALLOWANCES",
+} }
+
+host_enum! { PlanBasis from PlanBasis {
+    Request = 1 as "REQUEST",
+    Maximum = 2 as "MAXIMUM",
+} }
+
+host_enum! { MemoryRoomBound from MemoryRoomBound {
+    Data = 1 as "DATA",
+    AvailableRam = 2 as "AVAILABLE_RAM",
+    ControlGroup = 3 as "CONTROL_GROUP",
+} }
+
+host_enum! { PhysicalMemoryClass from PhysicalMemoryClass {
+    Host = 1 as "HOST",
+    Gpu = 2 as "GPU",
+} }
+
+host_enum! { LimitedResource from LimitedResource {
+    WindowState = 1 as "WINDOW_STATE",
+    CarriedState = 2 as "CARRIED_STATE",
+    GuestMemory = 3 as "GUEST_MEMORY",
+    GuestTables = 4 as "GUEST_TABLES",
+} }
+
+host_enum! { UncountedReason from UncountedReason {
+    WithoutServer = 1 as "WITHOUT_SERVER",
+    Unanswered = 2 as "UNANSWERED",
+    NotInstalled = 3 as "NOT_INSTALLED",
 } }
 
 host_enum! { InspectionRejection from InspectionRejection {
@@ -177,6 +279,7 @@ host_enum! {
         Interrupted = 12 as "INTERRUPTED",
         ReopenRequired = 13 as "REOPEN_REQUIRED",
         Fatal = 14 as "FATAL",
+        AuthenticationRevoked = 15 as "AUTHENTICATION_REVOKED",
     }
 }
 
@@ -192,6 +295,12 @@ host_enum! {
         ExecutionReferenceConflict = 7 as "EXECUTION_REFERENCE_CONFLICT",
         ExecutionReferenceExpired = 8 as "EXECUTION_REFERENCE_EXPIRED",
         PreviewStale = 9 as "PREVIEW_STALE",
+        UserNotFound = 10 as "USER_NOT_FOUND",
+        PasswordTooShort = 11 as "PASSWORD_TOO_SHORT",
+        PasswordTooLong = 12 as "PASSWORD_TOO_LONG",
+        Unchanged = 13 as "UNCHANGED",
+        UserAccessSelfTarget = 14 as "USER_ACCESS_SELF_TARGET",
+        LastEnabledUser = 15 as "LAST_ENABLED_USER",
     }
 }
 
@@ -451,11 +560,13 @@ host_enum! {
 }
 
 host_enum! {
-    /// The result of an admitted row that did not complete.
+    /// The result of a submitted row that did not complete.
     SubmissionRowResult from SubmissionRowResult {
         AckTimedOut = 1 as "ACK_TIMED_OUT",
         Rejected = 2 as "REJECTED",
         Interrupted = 3 as "INTERRUPTED",
+        Throttled = 4 as "THROTTLED",
+        NotTaken = 5 as "NOT_TAKEN",
     }
 }
 
@@ -514,6 +625,9 @@ fn register_inspection_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<InspectionBranchFailureReason>()?;
     module.add_class::<InspectionStage>()?;
     module.add_class::<InspectionUnitKind>()?;
+    module.add_class::<UserInspectionKind>()?;
+    module.add_class::<UserAccessStatus>()?;
+    module.add_class::<UserInspectionRefusal>()?;
     Ok(())
 }
 
@@ -527,6 +641,17 @@ fn register_report_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PartitionChangeOutcome>()?;
     module.add_class::<StateChangeCancellation>()?;
     module.add_class::<StateChangeFailure>()?;
+    module.add_class::<SyncLevel>()?;
+    module.add_class::<SyncEnding>()?;
+    module.add_class::<PartitionSyncOutcome>()?;
+    module.add_class::<SyncWaitKind>()?;
+    module.add_class::<SyncFailure>()?;
+    module.add_class::<OwnershipStateComponent>()?;
+    module.add_class::<PlanBasis>()?;
+    module.add_class::<MemoryRoomBound>()?;
+    module.add_class::<PhysicalMemoryClass>()?;
+    module.add_class::<LimitedResource>()?;
+    module.add_class::<UncountedReason>()?;
     Ok(())
 }
 

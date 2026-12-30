@@ -114,6 +114,7 @@ pub(super) fn submitted_bytes(world: &ScenarioWorld, batch: &str) -> usize {
 
 enum SubmissionState {
     Native(NativeSubmission),
+    AwaitingRawCredit(PendingRawCredit),
     Raw {
         session: String,
         request: RequestId,
@@ -123,12 +124,23 @@ enum SubmissionState {
     CreditRefused(Answered),
 }
 
+/// A raw session has asked to send a batch and can make other requests while waiting for credit.
+#[derive(Clone)]
+struct PendingRawCredit {
+    session: String,
+    producer: ProducerId,
+    request: RequestId,
+    body: Bytes,
+}
+
 /// How a raw batch uses credit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreditUse {
     /// It asks for credit for its exact bytes and is sent once that is granted, as every client
     /// does.
     Exact,
+    /// Ask for exact credit and let the scenario do other work before waiting to send the batch.
+    DeferredExact,
     /// It is sent naming a credit the server never granted: the request that opened its producer.
     NeverGranted,
     /// It asks for credit for one byte less than it carries and is sent once that is granted.
@@ -983,9 +995,8 @@ async fn submit(
     };
     let (submission, bytes) = match world.scenario_producer(&producer) {
         ScenarioProducer::Native(native) => {
-            assert_eq!(
-                credit_use,
-                CreditUse::Exact,
+            assert!(
+                matches!(credit_use, CreditUse::Exact | CreditUse::DeferredExact),
                 "producer '{producer}' speaks through the Rust client, which uses credit only as \
                  the protocol says"
             );
@@ -1062,7 +1073,7 @@ async fn submit_raw(
 ) -> SubmissionState {
     let length = u64::try_from(body.len()).expect("a batch's length fits u64");
     let asked = match credit_use {
-        CreditUse::Exact => Some(length),
+        CreditUse::Exact | CreditUse::DeferredExact => Some(length),
         CreditUse::OneByteShort => Some(
             length
                 .checked_sub(1)
@@ -1070,49 +1081,81 @@ async fn submit_raw(
         ),
         CreditUse::NeverGranted => None,
     };
-    let credit = match asked {
-        None => ProducerCreditId::requested_by(producer.open_request()),
-        Some(asked) => {
-            let bytes =
-                NonZeroU64::new(asked).expect("a batch asks for credit for at least a byte");
-            let request = ClientRequest::ProducerCredit(ProducerCreditRequest { producer, bytes });
-            let request = raw.send(request).await.unwrap_or_else(|error| {
-                panic!("the credit for batch '{batch}' could not be asked for: {error}")
-            });
-            let reply = raw
-                .reply(request, PRODUCER_EXPECTATION_TIMEOUT)
-                .await
-                .unwrap_or_else(|error| panic!("the credit for batch '{batch}': {error}"));
-            let ReplyBody::ProducerCredit(outcome) = reply.body else {
-                panic!(
-                    "the credit for batch '{batch}' was answered with {:?}",
-                    reply.body
-                );
-            };
-            let refusal = match outcome.disposition {
-                ProducerCreditDisposition::Granted => None,
-                ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::ProducerEnded) => {
-                    Some(ClientSubmissionRefusal::ProducerEnded)
-                }
-                ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::BatchTooLarge) => {
-                    Some(ClientSubmissionRefusal::InvalidBatch(
-                        ClientBatchDefect::TooLarge,
-                    ))
-                }
-            };
-            if let Some(refusal) = refusal {
-                let outcome = ObservedOutcome::from_wire(
-                    ClientSubmissionOutcome::NotAdmitted(refusal),
-                    outcome.message,
-                );
-                return SubmissionState::CreditRefused(Answered {
-                    outcome,
-                    at: reply.arrived_at,
-                });
-            }
-            ProducerCreditId::requested_by(request)
-        }
+    let Some(asked) = asked else {
+        let credit = ProducerCreditId::requested_by(producer.open_request());
+        return send_raw_batch(raw, session, producer, credit, batch, body).await;
     };
+    let bytes = NonZeroU64::new(asked).expect("a batch asks for credit for at least a byte");
+    let request = ClientRequest::ProducerCredit(ProducerCreditRequest { producer, bytes });
+    let request = raw.send(request).await.unwrap_or_else(|error| {
+        panic!("the credit for batch '{batch}' could not be asked for: {error}")
+    });
+    let pending = PendingRawCredit {
+        session,
+        producer,
+        request,
+        body,
+    };
+    if credit_use == CreditUse::DeferredExact {
+        return SubmissionState::AwaitingRawCredit(pending);
+    }
+    send_after_raw_credit(raw, batch, pending).await
+}
+
+async fn send_after_raw_credit(
+    raw: &mut RawProducerSession,
+    batch: &str,
+    pending: PendingRawCredit,
+) -> SubmissionState {
+    let reply = raw
+        .reply(pending.request, PRODUCER_EXPECTATION_TIMEOUT)
+        .await
+        .unwrap_or_else(|error| panic!("the credit for batch '{batch}': {error}"));
+    let ReplyBody::ProducerCredit(outcome) = reply.body else {
+        panic!(
+            "the credit for batch '{batch}' was answered with {:?}",
+            reply.body
+        );
+    };
+    let refusal = match outcome.disposition {
+        ProducerCreditDisposition::Granted => None,
+        ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::ProducerEnded) => {
+            Some(ClientSubmissionRefusal::ProducerEnded)
+        }
+        ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::BatchTooLarge) => Some(
+            ClientSubmissionRefusal::InvalidBatch(ClientBatchDefect::TooLarge),
+        ),
+    };
+    if let Some(refusal) = refusal {
+        let outcome = ObservedOutcome::from_wire(
+            ClientSubmissionOutcome::NotAdmitted(refusal),
+            outcome.message,
+        );
+        return SubmissionState::CreditRefused(Answered {
+            outcome,
+            at: reply.arrived_at,
+        });
+    }
+    let credit = ProducerCreditId::requested_by(pending.request);
+    send_raw_batch(
+        raw,
+        pending.session,
+        pending.producer,
+        credit,
+        batch,
+        pending.body,
+    )
+    .await
+}
+
+async fn send_raw_batch(
+    raw: &mut RawProducerSession,
+    session: String,
+    producer: ProducerId,
+    credit: ProducerCreditId,
+    batch: &str,
+    body: Bytes,
+) -> SubmissionState {
     let request = ClientRequest::SubmitBatch(SubmitBatchRequest {
         producer,
         credit,
@@ -1157,6 +1200,47 @@ async fn when_producer_submits_rows(
     #[step] step: &Step,
 ) {
     submit_rows(world, producer, batch, step, CreditUse::Exact).await;
+}
+
+#[when(
+    expr = "producer {string} submits batch {string} with {int} sequential rows starting at {int}"
+)]
+async fn when_producer_submits_sequential_rows(
+    world: &mut ScenarioWorld,
+    producer: String,
+    batch: String,
+    count: usize,
+    start: i64,
+) {
+    let fields = &world.scenario_producer(&producer).description().fields;
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].name.as_str(), "seq");
+    let values: Vec<i64> = (0..count)
+        .map(|offset| start + i64::try_from(offset).expect("row count fits i64"))
+        .collect();
+    let rows = RecordBatch::try_new(
+        StdArc::new(SchemaField::arrow_schema(fields)),
+        vec![StdArc::new(Int64Array::from(values))],
+    )
+    .expect("the producer accepts a seq I64 column");
+    submit(
+        world,
+        producer,
+        batch,
+        SubmittedBody::Rows(rows),
+        CreditUse::Exact,
+    )
+    .await;
+}
+
+#[when(expr = "producer {string} starts submitting batch {string} with rows")]
+async fn when_producer_starts_submitting_rows(
+    world: &mut ScenarioWorld,
+    producer: String,
+    batch: String,
+    #[step] step: &Step,
+) {
+    submit_rows(world, producer, batch, step, CreditUse::DeferredExact).await;
 }
 
 #[when(expr = "producer {string} submits batch {string} with {int} zero-divisor rows")]
@@ -1282,6 +1366,53 @@ async fn when_producer_submits_interleaved_rows(
     .await;
 }
 
+#[when(expr = "producer {string} submits {int} rows for {int} distinct branches as batch {string}")]
+async fn when_producer_submits_distinct_branch_rows(
+    world: &mut ScenarioWorld,
+    producer: String,
+    count: usize,
+    branch_count: usize,
+    batch: String,
+) {
+    assert!(branch_count > 0, "distinct branch count must be positive");
+    let fields = world
+        .scenario_producer(&producer)
+        .description()
+        .fields
+        .clone();
+    assert_eq!(
+        fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["id", "amount", "tenant"]
+    );
+    let ids = (0..count)
+        .map(|row| format!("row-{row:04}"))
+        .collect::<Vec<_>>();
+    let amounts = (0..count)
+        .map(|row| i64::try_from(row).expect("bounded scenario row count"))
+        .collect::<Vec<_>>();
+    let tenants = (0..count)
+        .map(|row| format!("customer-{:04}", row % branch_count))
+        .collect::<Vec<_>>();
+    let columns: Vec<ArrayRef> = vec![
+        StdArc::new(StringArray::from(ids)),
+        StdArc::new(Int64Array::from(amounts)),
+        StdArc::new(StringArray::from(tenants)),
+    ];
+    let rows = RecordBatch::try_new(StdArc::new(SchemaField::arrow_schema(&fields)), columns)
+        .expect("the three columns match the producer schema");
+    submit(
+        world,
+        producer,
+        batch,
+        SubmittedBody::Rows(rows),
+        CreditUse::Exact,
+    )
+    .await;
+}
+
 #[when(expr = "producer {string} submits batch {string} with one {int}-byte id")]
 async fn when_producer_submits_long_id(
     world: &mut ScenarioWorld,
@@ -1386,7 +1517,10 @@ async fn then_batch_remains_pending(world: &mut ScenarioWorld, batch: String, du
                 "batch '{batch}' completed before application ACK"
             );
         }
-        SubmissionState::Raw { session, request } => {
+        SubmissionState::Raw { session, request }
+        | SubmissionState::AwaitingRawCredit(PendingRawCredit {
+            session, request, ..
+        }) => {
             let raw = world
                 .producers
                 .sessions
@@ -1394,7 +1528,7 @@ async fn then_batch_remains_pending(world: &mut ScenarioWorld, batch: String, du
                 .unwrap_or_else(|| panic!("WebSocket session '{session}' is not connected"));
             assert!(
                 raw.reply(*request, duration).await.is_err(),
-                "batch '{batch}' completed before application ACK"
+                "batch '{batch}' advanced during the pending window"
             );
         }
         SubmissionState::CreditRefused(answered) => {
@@ -1436,6 +1570,14 @@ async fn answered(world: &mut ScenarioWorld, batch: &str) -> Answered {
         .submissions
         .get_mut(batch)
         .unwrap_or_else(|| panic!("batch '{batch}' was never submitted"));
+    if let SubmissionState::AwaitingRawCredit(pending) = &submission.state {
+        let raw = world
+            .producers
+            .sessions
+            .get_mut(&pending.session)
+            .unwrap_or_else(|| panic!("WebSocket session '{}' is not connected", pending.session));
+        submission.state = send_after_raw_credit(raw, batch, pending.clone()).await;
+    }
     match &mut submission.state {
         SubmissionState::Native(native) => {
             if let Some(answered) = &native.answered {
@@ -1470,6 +1612,7 @@ async fn answered(world: &mut ScenarioWorld, batch: &str) -> Answered {
             }
         }
         SubmissionState::CreditRefused(answered) => answered.clone(),
+        SubmissionState::AwaitingRawCredit(_) => unreachable!("the credit request was answered"),
     }
 }
 
@@ -1514,6 +1657,185 @@ async fn then_batch_reports_interrupted_row(world: &mut ScenarioWorld, batch: St
     assert_row_outcomes(world, batch, [row], "interrupted").await;
 }
 
+#[then(
+    expr = "batch {string} reports only rows {int} through {int} throttled with a positive wait"
+)]
+async fn then_batch_reports_throttled_range(
+    world: &mut ScenarioWorld,
+    batch: String,
+    first: u64,
+    last: u64,
+) {
+    assert_throttled_row_outcomes(world, batch, first..=last).await;
+}
+
+#[then(expr = "batch {string} reports only rows {int} through {int} not taken")]
+async fn then_batch_reports_not_taken_range(
+    world: &mut ScenarioWorld,
+    batch: String,
+    first: u64,
+    last: u64,
+) {
+    assert_row_outcomes(world, batch, first..=last, "not taken").await;
+}
+
+async fn assert_throttled_row_outcomes(
+    world: &mut ScenarioWorld,
+    batch: String,
+    rows: impl IntoIterator<Item = u64>,
+) {
+    let batch = expand_placeholders(world, &batch);
+    let answered = answered(world, &batch).await;
+    let outcomes = answered.outcome.rows.as_ref().unwrap_or_else(|| {
+        panic!(
+            "batch '{batch}' did not report row outcomes: {:?}",
+            answered.outcome
+        )
+    });
+    if let Some(submitted) = world.producers.submissions[&batch].rows {
+        assert_eq!(
+            usize::try_from(outcomes.row_count.get()).expect("the row count fits the host"),
+            submitted,
+            "batch '{batch}' row count"
+        );
+    }
+    let expected: Vec<u64> = rows.into_iter().collect();
+    let mut actual = Vec::with_capacity(outcomes.incomplete.len());
+    for entry in &outcomes.incomplete {
+        let nervix_models::ClientRowResult::Throttled { retry_after } = entry.result else {
+            panic!(
+                "batch '{batch}' row {} was {:?}, expected Throttled",
+                u64::from(entry.row) + 1,
+                entry.result
+            );
+        };
+        assert!(
+            retry_after.nanoseconds() > 0,
+            "batch '{batch}' row {} reported non-positive retry_after: {retry_after:?}",
+            u64::from(entry.row) + 1
+        );
+        actual.push(u64::from(entry.row) + 1);
+    }
+    assert_eq!(actual, expected, "batch '{batch}' throttled rows");
+}
+
+#[then(
+    expr = "within {string} the relay subscription receives sequential {string} values {int} \
+            through {int} in order"
+)]
+async fn then_subscription_receives_sequential_values_in_order(
+    world: &mut ScenarioWorld,
+    duration: String,
+    field: String,
+    first: i64,
+    last: i64,
+) {
+    let duration = parse_duration_text(&duration).expect("valid duration");
+    let deadline = Instant::now() + duration;
+    let expected: Vec<i64> = (first..=last).collect();
+    let session = world
+        .active_session
+        .as_mut()
+        .expect("an active session with subscription must exist");
+    let mut actual = Vec::with_capacity(expected.len());
+    while actual.len() < expected.len() {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let event = session
+            .try_next_subscription(wait)
+            .await
+            .expect("failed while waiting for subscription payloads")
+            .unwrap_or_else(|| {
+                panic!(
+                    "within {duration:?} received {} of {} ordered values; got {actual:?}",
+                    actual.len(),
+                    expected.len()
+                )
+            });
+        let record: serde_json::Value = serde_json::from_str(&event.payload)
+            .unwrap_or_else(|error| panic!("invalid JSON payload {:?}: {error}", event.payload));
+        let value = record
+            .get(&field)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| {
+                panic!(
+                    "payload {:?} missing integer field '{field}'",
+                    event.payload
+                )
+            });
+        actual.push(value);
+    }
+    assert_eq!(
+        actual, expected,
+        "subscription values must arrive once and in order"
+    );
+}
+
+#[then(
+    expr = "within {string} the relay subscription receives {int} payloads containing all \
+            fragments"
+)]
+async fn then_subscription_receives_exact_count_with_fragments(
+    world: &mut ScenarioWorld,
+    duration: String,
+    count: usize,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&duration).expect("valid duration");
+    let deadline = Instant::now() + duration;
+    let fragments: Vec<String> = step
+        .docstring()
+        .expect("step requires a docstring of required fragments")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| expand_placeholders(world, line))
+        .collect();
+    let session = world
+        .active_session
+        .as_mut()
+        .expect("an active session with subscription must exist");
+    for received in 0..count {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let event = session
+            .try_next_subscription(wait)
+            .await
+            .expect("failed while waiting for subscription payloads")
+            .unwrap_or_else(|| {
+                panic!("within {duration:?} received only {received} of {count} payloads")
+            });
+        for fragment in &fragments {
+            assert!(
+                event.payload.contains(fragment),
+                "payload #{received} {:?} did not contain {fragment:?}",
+                event.payload
+            );
+        }
+    }
+}
+
+#[then(
+    expr = "batch {string} completes no sooner than {string} after the recorded rate limit start"
+)]
+async fn then_batch_completes_no_sooner_than_rate_limit_start(
+    world: &mut ScenarioWorld,
+    batch: String,
+    minimum_gap: String,
+) {
+    let started_at = world.rate_limit.started_at();
+    let minimum = parse_duration_text(&minimum_gap).expect("valid minimum gap");
+    let answered = answered(world, &batch).await;
+    assert_eq!(
+        answered.outcome.class, "completed",
+        "batch '{batch}' did not complete: {:?}",
+        answered.outcome
+    );
+    let elapsed = answered.at.duration_since(started_at);
+    assert!(
+        elapsed >= minimum,
+        "batch '{batch}' completed in {elapsed:?}, sooner than the allowance permits ({minimum:?})"
+    );
+}
+
 async fn assert_row_outcomes(
     world: &mut ScenarioWorld,
     batch: String,
@@ -1542,6 +1864,8 @@ async fn assert_row_outcomes(
             let cause = match &row.result {
                 nervix_models::ClientRowResult::Failed { failure, .. } => failure.as_ref(),
                 nervix_models::ClientRowResult::Interrupted => "interrupted",
+                nervix_models::ClientRowResult::Throttled { .. } => "throttled",
+                nervix_models::ClientRowResult::NotTaken => "not taken",
             };
             (u64::from(row.row) + 1, cause)
         })

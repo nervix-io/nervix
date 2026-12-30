@@ -22,16 +22,16 @@
 //! A credit request holds one of the window's batches and its bytes from the moment the receive
 //! loop takes it until the pump returns them: when its credit is not granted, or when the batch
 //! that used it has its reply. The credit's memory is reserved by a task of its own, in this node's
-//! intake pool and, for a producer forwarded to another node, in that node's pool too, taking the
-//! two in the order of the nodes' names so that producers forwarded both ways between two nodes
-//! never wait for each other's memory. The pump grants the credit once the memory is held, and the
-//! batch that uses it keeps that memory until its reply is queued. This node's share shows in the
-//! node's held memory, in its `ingest` line and its total, for as long as it is held, through the
-//! line the producer resolved when it opened. A batch without granted credit, or larger than its
-//! credit, and a credit request beyond the window are refused, and the producer is closed and ended
-//! as a protocol violation; the batches it already submitted still receive their outcomes. A credit
-//! request within the window but above the largest batch is not granted and holds nothing, and the
-//! producer stays open.
+//! total as new work from a source and, for a producer forwarded to another node, in that node's
+//! total too, taking the two in the order of the nodes' names so that producers forwarded both ways
+//! between two nodes never wait for each other's memory. The pump grants the credit once the memory
+//! is held, and the batch that uses it keeps that memory until its reply is queued. This node's
+//! share shows in the node's held memory, in its `ingest` line and its total, for as long as it is
+//! held, through the line the producer resolved when it opened. A batch without granted credit, or
+//! larger than its credit, and a credit request beyond the window are refused, and the producer is
+//! closed and ended as a protocol violation; the batches it already submitted still receive their
+//! outcomes. A credit request within the window but above the largest batch is not granted and
+//! holds nothing, and the producer stays open.
 
 #![cfg_attr(
     nervix_lint,
@@ -52,12 +52,13 @@ use nervix_client_wire::{
     RefusedOpenKind, Reply, ReplyBody, ReplyDelivery, RequestId, SubmissionOutcome,
     SubmissionRowsParts, SubmitBatchRequest,
 };
-use nervix_execution::{Executor, HeldLine, MemoryClass, Reservation};
+use nervix_execution::{DataKind, Executor, HeldLine, Reservation};
 use nervix_interconnect::{ClientEndpoint, ClientEndpointEntity};
 use nervix_models::{
     ClientOutcomeUncertainty, ClientProducerEndReason, ClientProducerGrant, ClientProducerRefusal,
     ClientSubmissionOutcome, ClientSubmissionRefusal, ClientSubmissionRows, ClusterNodeName,
-    DomainStatus, HeldMemoryHolder, IngestorInput, MAX_CLIENT_PRODUCERS_PER_SESSION, UserName,
+    DomainNodeRef, DomainNodeUnitRef, DomainStatus, HeldMemoryHolder, IngestorInput,
+    MAX_CLIENT_PRODUCERS_PER_SESSION, ModelKind, UserName,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, blocking::Mutex, mpsc, watch};
 use nervix_recovery::{Discarded as _, NoReceiver as _};
@@ -101,7 +102,9 @@ struct OpenProducer {
     commands: mpsc::UnboundedSender<PumpCommand>,
     /// Where the producer's credits need memory besides this node's own share.
     route: CreditRoute,
-    /// The node's `ingest` line, which shows this node's share of each credit while it is held.
+    /// Reserves this node's share of each credit, which counts for the ingestor the producer feeds.
+    executor: Executor,
+    /// The ingestor's `ingest` line, which shows this node's share of each credit while it is held.
     ingest: HeldLine,
 }
 
@@ -274,7 +277,9 @@ enum CreditRouting {
 /// What reserving one credit's memory needs, away from the receive loop and the pump.
 struct ReservingCredit {
     route: CreditRoute,
-    /// Shows this node's share in the node's held memory while it is held.
+    /// Reserves this node's share for the ingestor the producer feeds.
+    executor: Executor,
+    /// Shows this node's share in the ingestor's held memory while it is held.
     ingest: HeldLine,
     commands: mpsc::UnboundedSender<PumpCommand>,
     released: CancellationToken,
@@ -283,15 +288,10 @@ struct ReservingCredit {
 impl ReservingCredit {
     /// Reserves the credit's memory on every node its batch will reach, waiting while memory is
     /// short, and hands the outcome to the producer's pump. The wait ends when the pump stops.
-    async fn hold(
-        self,
-        executor: Executor,
-        local_node: ClusterNodeName,
-        request: RequestId,
-        bytes: NonZeroU64,
-    ) {
+    async fn hold(self, local_node: ClusterNodeName, request: RequestId, bytes: NonZeroU64) {
         let ReservingCredit {
             route,
+            executor,
             ingest,
             commands,
             released,
@@ -312,8 +312,8 @@ impl ReservingCredit {
     }
 }
 
-/// Holds one credit's memory on every node its batch will reach: this node's intake pool, and for
-/// a forwarded producer the owning node's too. The two nodes' shares are taken in the order of
+/// Holds one credit's memory on every node its batch will reach: this node's total, and for a
+/// forwarded producer the owning node's too. The two nodes' shares are taken in the order of
 /// their names, so that producers forwarded both ways between two nodes never each hold one node's
 /// memory while waiting for the other's. `None` when a share could not be held.
 async fn hold_credit(
@@ -325,31 +325,31 @@ async fn hold_credit(
     bytes: NonZeroU64,
 ) -> Option<Reservation> {
     let shares = match route {
-        CreditRoute::Local => return reserve_intake(executor, ingest, bytes).await,
+        CreditRoute::Local => return reserve_share(executor, ingest, bytes).await,
         CreditRoute::Forwarded(shares) => shares,
     };
     if local_node < shares.owner() {
-        let charge = reserve_intake(executor, ingest, bytes).await?;
+        let charge = reserve_share(executor, ingest, bytes).await?;
         match shares.hold(credit, bytes).await {
             OwnerShare::Held => Some(charge),
             OwnerShare::NotHeld => None,
         }
     } else {
         match shares.hold(credit, bytes).await {
-            OwnerShare::Held => reserve_intake(executor, ingest, bytes).await,
+            OwnerShare::Held => reserve_share(executor, ingest, bytes).await,
             OwnerShare::NotHeld => None,
         }
     }
 }
 
-/// This node's share of a credit, waiting for room in the intake pool while holding nothing, and
-/// shown in `ingest` from the moment it is held until it is given back.
-async fn reserve_intake(
+/// This node's share of a credit, waiting for room in Data, as new work from a source, while
+/// holding nothing, and shown in `ingest` from the moment it is held until it is given back.
+async fn reserve_share(
     executor: &Executor,
     ingest: &HeldLine,
     bytes: NonZeroU64,
 ) -> Option<Reservation> {
-    match executor.reserve(MemoryClass::Intake, bytes.get()).await {
+    match executor.reserve(DataKind::Source, bytes.get()).await {
         Ok(charge) => Some(charge.held_as(ingest)),
         Err(error) => {
             debug!(
@@ -489,6 +489,7 @@ impl SessionProducers {
             if open.commands.send(command).is_ok() {
                 return CreditRouting::Reserving(ReservingCredit {
                     route: open.route.clone(),
+                    executor: open.executor.clone(),
                     ingest: open.ingest.clone(),
                     commands: open.commands.clone(),
                     released: open.credit.released.clone(),
@@ -637,19 +638,20 @@ impl SessionProducers {
         // The producer accepts credit requests and batches before its reply is queued: a client
         // sends the first one only after reading that reply, which the transport takes after it is
         // queued.
-        let ingest = shared
+        let fed = DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, &ingestor);
+        let executor = shared
             .service
             .inner
             .runtime
-            .executor()
-            .held_memory()
-            .line(HeldMemoryHolder::Ingest);
+            .executor_for_unit(&DomainNodeUnitRef::single(fed));
+        let ingest = executor.held_memory().line(HeldMemoryHolder::Ingest);
         self.insert(
             producer,
             OpenProducer {
                 credit: credit.clone(),
                 commands,
                 route: route.credit_route(),
+                executor,
                 ingest,
             },
         );
@@ -820,17 +822,18 @@ impl SessionProducers {
         };
         let max_batch_bytes = shared.limits().max_submitted_batch_bytes();
         let max_batch_bytes: u64 = max_batch_bytes.arch_into();
-        // One credit carries one batch, and a credit larger than this node's whole intake pool
-        // could never be held.
-        let intake = service
+        // One credit carries one batch, and a credit larger than Data, all that new work from a
+        // source may take, could never be held.
+        let data = service
             .inner
             .runtime
             .executor()
-            .memory(MemoryClass::Intake)
-            .capacity_bytes;
-        let max_batch_bytes = NonZeroU64::new(max_batch_bytes.min(intake)).assured(
-            "a frame limit leaves room for a batch beside the submission envelope, and the intake \
-             pool is never empty",
+            .data_limits()
+            .ceiling(DataKind::Source)
+            .assured("a source may take Data alone, which is a byte count");
+        let max_batch_bytes = NonZeroU64::new(max_batch_bytes.min(data)).assured(
+            "a frame limit leaves room for a batch beside the submission envelope, and Data is \
+             never empty",
         );
         let request = ProducerOpen {
             user,
@@ -981,12 +984,11 @@ impl SessionShared {
         let ProducerCreditRequest { producer, bytes } = request;
         match self.producers.route_credit(producer, request_id, bytes) {
             CreditRouting::Reserving(reserving) => {
-                let executor = self.service.inner.runtime.executor().clone();
                 let local_node = self.service.inner.consensus.local_node_id().clone();
                 self.service
                     .inner
                     .service_tasks
-                    .spawn(reserving.hold(executor, local_node, request_id, bytes));
+                    .spawn(reserving.hold(local_node, request_id, bytes));
             }
             CreditRouting::Violated => {}
             CreditRouting::TooLarge { largest } => {
@@ -1077,22 +1079,6 @@ impl ProducerPump {
                     // work continues in the graph with nobody left to answer.
                     return;
                 }
-                event = self.events.outcomes.recv() => match event {
-                    Some(ClientProducerEvent::Outcome {
-                        submission,
-                        outcome,
-                        detail,
-                    }) => {
-                        let submission = RequestId::new(submission.get());
-                        self.answer(submission, outcome, detail).await;
-                    }
-                    Some(ClientProducerEvent::Ended(reason)) => break PumpEnd::Ended(reason),
-                    None => break PumpEnd::Released,
-                },
-                command = self.commands.recv(), if self.commands_open => match command {
-                    Some(command) => self.command(command).await,
-                    None => self.commands_open = false,
-                },
                 changed = self.events.admission.changed(), if self.admission_open => {
                     if changed.is_err() {
                         self.admission_open = false;
@@ -1113,6 +1099,22 @@ impl ProducerPump {
                         Err(error) => debug!(error = %format_args!("{error:#}"), "an admission change does not fit a frame"),
                     }
                 }
+                event = self.events.outcomes.recv() => match event {
+                    Some(ClientProducerEvent::Outcome {
+                        submission,
+                        outcome,
+                        detail,
+                    }) => {
+                        let submission = RequestId::new(submission.get());
+                        self.answer(submission, outcome, detail).await;
+                    }
+                    Some(ClientProducerEvent::Ended(reason)) => break PumpEnd::Ended(reason),
+                    None => break PumpEnd::Released,
+                },
+                command = self.commands.recv(), if self.commands_open => match command {
+                    Some(command) => self.command(command).await,
+                    None => self.commands_open = false,
+                },
             }
         };
         self.finish(end).await;

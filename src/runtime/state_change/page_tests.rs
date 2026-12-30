@@ -470,20 +470,19 @@ fn user_key_order() -> BranchKeyOrder {
 }
 
 fn user_table_view(branches: impl IntoIterator<Item = (BranchKey, u64)>) -> BranchTableView {
-    BranchTableView::replace_from_wire(
+    BranchTableView::of_ordered_test_table(
         user_key_order(),
         named("node-1"),
-        1,
         branches
             .into_iter()
             .map(|(key, incarnation)| BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(key)),
                 incarnation,
-                draining: false,
+                standing: nervix_interconnect::BranchTableStanding::Living,
+                wasm: nervix_models::BranchWasmStates::none(),
             })
             .collect(),
     )
-    .assured("the test table holds valid (tenant, user_id) keys")
 }
 
 #[nervix_primitives::test]
@@ -547,6 +546,7 @@ fn holdings(keys: impl IntoIterator<Item = BranchKey>) -> UnitHoldings {
             .map(|key| {
                 let misplaced = MisplacedKey {
                     key: key.clone(),
+                    standing: nervix_models::InheritedCopyStanding::Retained,
                     target: KeyPartitionTarget::Known(Unit::partition(1)),
                 };
                 (key.fingerprint(), misplaced)
@@ -947,9 +947,61 @@ mod bolero_properties {
         }
     }
 
+    /// What the tables on a unit's node tell of a key that moves to the unit's partition.
+    #[derive(Clone, Copy)]
+    enum Told {
+        /// The former partition's table names it.
+        ByFormer,
+        /// Both tables name it.
+        ByBoth,
+        /// No table names it. The former partition's notes that it left, and the node has yet to
+        /// hear where it went.
+        Left,
+        /// The unit's own table names it, and the former partition's notes that it left.
+        LeftAndByOwn,
+        /// The unit's own table names it.
+        ByOwn,
+    }
+
+    impl Told {
+        const ALL: [Self; 5] = [
+            Self::ByFormer,
+            Self::ByBoth,
+            Self::Left,
+            Self::LeftAndByOwn,
+            Self::ByOwn,
+        ];
+
+        /// What the tables tell of a key that the change places in another unit.
+        const OF_OTHERS: [Self; 2] = [Self::ByFormer, Self::Left];
+
+        fn former_names_it(self) -> bool {
+            matches!(self, Self::ByFormer | Self::ByBoth)
+        }
+
+        fn former_notes_that_it_left(self) -> bool {
+            matches!(self, Self::Left | Self::LeftAndByOwn)
+        }
+
+        fn own_names_it(self) -> bool {
+            matches!(self, Self::ByBoth | Self::LeftAndByOwn | Self::ByOwn)
+        }
+
+        /// What they tell once the node has its next news of the key.
+        fn after_news(self, entropy: &mut Entropy<'_>) -> Self {
+            match self {
+                Self::ByFormer if entropy.flag() => Self::ByBoth,
+                Self::ByFormer => Self::Left,
+                Self::ByBoth | Self::Left => Self::LeftAndByOwn,
+                Self::LeftAndByOwn | Self::ByOwn => Self::ByOwn,
+            }
+        }
+    }
+
     /// Walks pages of a unit across a partition transition while keys move from the former
-    /// partition's table into the unit's own table between pages (added to `own` before being
-    /// forgotten from `former`), and checks the result against a reference model.
+    /// partition's table into the unit's own table between pages, and checks the result against a
+    /// reference model. The node can hear that a key left the former partition before it hears that
+    /// the unit's own has it.
     #[test]
     fn bolero_pages_cover_every_selected_branch_in_key_order_while_keys_move() {
         let runtime = Builder::new_current_thread()
@@ -973,13 +1025,16 @@ mod bolero_properties {
                     pairs.insert((tenant, user_id));
                 }
 
-                // Stage of each key's entry: 0 = former only, 1 = both, 2 = own only (for mine).
-                let mut stage: Vec<((&str, i64), BranchKey, u8)> = pairs
+                let mut stage: Vec<((&str, i64), BranchKey, Told)> = pairs
                     .into_iter()
                     .map(|(tenant, user_id)| {
                         let branch = user_key(tenant, user_id);
-                        let initial = if mine(&branch) { entropy.byte() % 3 } else { 0 };
-                        ((tenant, user_id), branch, initial)
+                        let told = if mine(&branch) {
+                            Told::ALL[usize::from(entropy.byte()) % Told::ALL.len()]
+                        } else {
+                            Told::OF_OTHERS[usize::from(entropy.flag())]
+                        };
+                        ((tenant, user_id), branch, told)
                     })
                     .collect();
 
@@ -996,20 +1051,22 @@ mod bolero_properties {
                     let mut after: Option<BranchKeyPosition> = None;
                     for _ in 0..64 {
                         let mut former = Vec::new();
+                        let mut left = Vec::new();
                         let mut own = Vec::new();
-                        for (_, branch, current_stage) in &stage {
-                            if *current_stage == 0 || *current_stage == 1 {
+                        for (_, branch, told) in &stage {
+                            if told.former_names_it() {
                                 former.push((branch.clone(), 1));
                             }
-                            if *current_stage == 1 || *current_stage == 2 {
+                            if told.former_notes_that_it_left() {
+                                left.push((branch.clone(), 1));
+                            }
+                            if told.own_names_it() {
                                 own.push((branch.clone(), 1));
                             }
                         }
+                        let former = user_table_view(former).noting_that_left(&transition, left);
                         let tables = UnitTables {
-                            tables: vec![
-                                StdArc::new(user_table_view(former)),
-                                StdArc::new(user_table_view(own)),
-                            ],
+                            tables: vec![StdArc::new(former), StdArc::new(user_table_view(own))],
                             moving: Some(&transition),
                         };
                         let range = KeyRange {
@@ -1019,7 +1076,7 @@ mod bolero_properties {
                         let mut page = ChangePage::of_tables(&tables, &range, Some(&seek)).await;
                         let page_keys = keys_of(&page);
                         // Cut the page early on some iterations to exercise multi-page continuation
-                        // while entries advance from former -> both -> own between pages.
+                        // while the node hears more of the moving keys between pages.
                         let cut = if page_keys.len() > 1 && entropy.flag() {
                             let settled = 1 + (usize::from(entropy.byte()) % (page_keys.len() - 1));
                             for position in 0..settled {
@@ -1036,10 +1093,10 @@ mod bolero_properties {
                         };
                         let changed = page.finish(UNIT, &unvisited(), cut);
 
-                        // Advance some moving entries between two pages (former -> both -> own).
-                        for (_, branch, current_stage) in &mut stage {
-                            if mine(branch) && *current_stage < 2 && entropy.flag() {
-                                *current_stage += 1;
+                        // The node has news of some moving keys between two pages.
+                        for (_, branch, told) in &mut stage {
+                            if mine(branch) && entropy.flag() {
+                                *told = told.after_news(&mut entropy);
                             }
                         }
 
@@ -1052,7 +1109,9 @@ mod bolero_properties {
                             }
                             NextPage::UnitEnded { after: None } => {}
                             NextPage::Finished => break,
-                            NextPage::Stopped => panic!("bolero walk never stops"),
+                            other @ (NextPage::Unconfirmed | NextPage::Stopped) => {
+                                panic!("a page made from its tables goes on or finishes: {other:?}")
+                            }
                         }
                     }
                     assert_eq!(covered, expected);

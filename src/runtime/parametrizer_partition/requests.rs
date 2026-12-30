@@ -13,44 +13,47 @@
 
 use super::*;
 
-impl Runtime {
-    /// The owner that decides a place request of `source` for `key`, checked against the request
-    /// each time its lock is taken for it.
-    async fn placing_owner<'service>(
+impl ParametrizerPartitionService {
+    /// Checks a place request of `source` for `key` against the partition's `owner`, each time the
+    /// owner is taken for it.
+    fn admit_place(
         &self,
-        service: &'service ParametrizerPartitionService,
+        owner: &mut ParametrizerPartition,
         key: &BranchKey,
         source: &ClusterNodeName,
-    ) -> Result<InstalledOwner<'service>, RemoteOperationFailure> {
-        let subject = &service.subject;
-        let mut owner = self.partition_owner_for_request(service).await?;
+    ) -> Result<(), RemoteOperationFailure> {
+        let subject = &self.subject;
         // This node may have prepared a newer epoch than the source still runs.
         // Validate against the requested service's layout, not the node's newest
         // execution, while the old service remains available.
         let belongs = owner.limit.is_some()
-            && service
+            && self
                 .partitioning
                 .unit_of(&Some(key.clone()))
                 .is_ok_and(|unit| unit == subject.unit);
         if !belongs {
             return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
         }
-        if owner.table.is_draining(key) {
+        if !owner.is_living(key) {
+            // A draining branch takes nothing new. Its key's next record waits until the branch is
+            // removed, and one released to another partition until that partition placed it.
             return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
         }
         // An HTTP or reingestor entry point can run on a node without a scheduled graph unit.
         // Give that node the complete table once, then include it in later publications. Without
         // this enrollment, each new key on that node fetches the growing table again.
-        if source != &service.scheduled_owner && owner.followers.enroll(source) {
+        if source != &self.scheduled_owner && owner.followers.enroll(source) {
             tracing::info!(
                 ?source,
                 ?subject,
                 "enrolled branch entry point for owner publications"
             );
         }
-        Ok(owner)
+        Ok(())
     }
+}
 
+impl Runtime {
     async fn answer_place_branch(
         &self,
         peer: &ClusterNodeName,
@@ -81,7 +84,21 @@ impl Runtime {
         let key = service
             .ordered(key)
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        let mut owner = self.placing_owner(&service, key.key(), &source).await?;
+        let mut owner = self.partition_owner_for_request(&service).await?;
+        if let Some(claimant) = owner.given_to(key.key()) {
+            // The other partition may be asking this one for a key at the same time, and that
+            // answer takes the owner.
+            drop(owner);
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a place request asks at most once about a key this partition gave away during \
+                 the current repartition epoch",
+                self.give_key_up(&service, claimant, key.key()),
+            )
+            .await?;
+            owner = self.partition_owner_for_request(&service).await?;
+        }
+        service.admit_place(&mut owner, key.key(), &source)?;
         if !owner.placing_takes_turn(key.key()) {
             return self
                 .place_and_publish(&service, &mut owner, &subject, key, accepted_at)
@@ -96,26 +113,28 @@ impl Runtime {
              current repartition epoch",
             service.claims.lock().await,
         );
-        let former = nervix_primitives::expect_lint!(
+        let owed = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "a new key makes at most one claim from its previous partition during the current \
              repartition epoch",
             self.claim_partition_key(&service, &turn, &key, Some(accepted_at)),
         )
         .await?;
-        let mut owner = self.placing_owner(&service, key.key(), &source).await?;
+        let mut owner = self.partition_owner_for_request(&service).await?;
+        service.admit_place(&mut owner, key.key(), &source)?;
         let placed = self
             .place_and_publish(&service, &mut owner, &subject, key.clone(), accepted_at)
             .await?;
         drop(owner);
-        if let Some(former) = former {
-            // The owner keeps its mark until the former partition confirms, so its maintenance
-            // asks again.
+        if let Some(owed) = owed {
+            // The owner keeps its mark until every former copy is gone, so its maintenance asks
+            // again, or for the first time where the partition's replicas have yet to store the
+            // key.
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a claimed key is forgotten by its previous partition at most once per place \
                  request during the current repartition epoch",
-                self.forget_claimed_partition_key(&service, &turn, key.key(), former),
+                self.forget_claimed_partition_key(&service, &turn, key.key(), &owed),
             )
             .await
             .reported("have a claimed key's former partition forget it");
@@ -151,6 +170,7 @@ impl Runtime {
                     BranchDecisionKind::Create => self.observe_owned_branch_created(
                         &subject.domain,
                         &subject.parametrizer,
+                        subject.unit,
                         &key,
                     ),
                     BranchDecisionKind::Remove => self.observe_owned_branch_removed(
@@ -159,17 +179,21 @@ impl Runtime {
                         &key,
                         Some(BranchEvictionReason::Lru),
                     ),
-                    BranchDecisionKind::Keep | BranchDecisionKind::Drain => {}
+                    BranchDecisionKind::Keep
+                    | BranchDecisionKind::Release
+                    | BranchDecisionKind::Drain
+                    | BranchDecisionKind::Record => {}
                 }
             }
         }
         if placed.publication.is_some() || !service.table_is_current(owner, self) {
+            let former = self.former_views(service);
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "each branch-table revision is sent once to this partition's followers after its \
                  placement decision, and a follower that missed one gets the complete table \
                  before the owner answers another place",
-                service.publish_table(owner, placed.publication.as_ref(), self),
+                service.publish_table(owner, placed.publication.as_ref(), &former, self),
             )
             .await?;
         }
@@ -187,7 +211,6 @@ impl Runtime {
             subject,
             key,
             incarnation,
-            source,
             accepted_at,
         } = request
         else {
@@ -200,26 +223,196 @@ impl Runtime {
             .ok()
             .flatten()
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        let mut owner = self.partition_owner_for_request(&service).await?;
-        let owner = &mut *owner;
+        let mut installed = self
+            .installed_partition_owner(&service)
+            .await
+            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
+        if service.freeze.is_copied() || installed.swap_pending {
+            return Err(service.resting_refusal());
+        }
+        let successor = if installed.has_successor {
+            let Some(successor) = installed.successor.clone() else {
+                return Err(service.resting_refusal());
+            };
+            Some(successor)
+        } else {
+            None
+        };
+        let owner = &mut *installed;
         let _backup_publication = self.backup_publication(&subject.domain);
-        if source != BranchActivitySource::GeneratorOutput {
-            let (reported, publication) = owner.report(&key, incarnation, accepted_at);
-            if !reported {
-                return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-            }
-            if publication.is_some() || !service.table_is_current(owner, self) {
-                nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "an inherited key's new origin is sent once to this partition's followers, \
-                     and a follower that missed a branch-table revision gets the complete table \
-                     before the owner answers another activity report",
-                    service.publish_table(owner, publication.as_ref(), self),
-                )
-                .await?;
-            }
+        let (reported, publication) = owner.report(&key, incarnation, accepted_at);
+        if !reported {
+            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
+        }
+        if publication.is_some() || !service.table_is_current(owner, self) {
+            let former = self.former_views(&service);
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "an inherited key's new origin is sent once to this partition's followers, and a \
+                 follower that missed a branch-table revision gets the complete table before the \
+                 owner answers another activity report",
+                service.publish_table(owner, publication.as_ref(), &former, self),
+            )
+            .await?;
+        }
+        drop(installed);
+        if let Some(successor) = successor
+            && let Some(mut next_owner) = self.installed_partition_owner(&successor).await
+        {
+            next_owner.mirror_report(&key, incarnation, accepted_at);
         }
         Ok(BranchOwnershipAnswer::Reported)
+    }
+
+    /// Answer a request that changes what one lifetime records about WASM guest state: the
+    /// generation a reset of the branch began, or the recovery attempt a refused lifetime spends or
+    /// settles. A changed record is saved and published before the answer, so the answer is never
+    /// ahead of what the partition's followers and its saved registry hold.
+    async fn answer_wasm_record(
+        &self,
+        request: BranchOwnershipRequest,
+    ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
+        let (subject, key, incarnation) = match &request {
+            BranchOwnershipRequest::BeginWasmGeneration {
+                subject,
+                key,
+                incarnation,
+                ..
+            }
+            | BranchOwnershipRequest::AdmitWasmRecovery {
+                subject,
+                key,
+                incarnation,
+                ..
+            }
+            | BranchOwnershipRequest::SettleWasmRecovery {
+                subject,
+                key,
+                incarnation,
+                ..
+            } => (subject.clone(), key.clone(), *incarnation),
+            _ => unreachable!("only a WASM record request is dispatched to this handler"),
+        };
+        let service = self
+            .branch_partition_service(&subject)
+            .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
+        let key = BranchKey::from_remote_key(key)
+            .ok()
+            .flatten()
+            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
+        let mut owner = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one partition owner lock records one lifetime's WASM guest-state record",
+            service.owner.lock().await,
+        );
+        if !self.serves_branch_partition(&subject) {
+            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
+        }
+        let owner = owner
+            .as_mut()
+            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
+        if owner.subject != subject {
+            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
+        }
+        let _backup_publication = self.backup_publication(&subject.domain);
+        let (answer, publication) = match request {
+            BranchOwnershipRequest::BeginWasmGeneration {
+                processor,
+                generation,
+                ..
+            } => {
+                let changed = owner.change_wasm_record(&key, incarnation, |record| {
+                    record.begin_generation(processor, generation)
+                });
+                // A reset of a lifetime that ended has nothing to begin: the branch's guest state
+                // ended with it.
+                let Some((_, publication)) = changed else {
+                    return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
+                };
+                (
+                    BranchOwnershipAnswer::WasmRecorded {
+                        version: owner.table.version,
+                    },
+                    publication,
+                )
+            }
+            BranchOwnershipRequest::AdmitWasmRecovery {
+                processor,
+                generation,
+                rejection,
+                ..
+            } => {
+                let request =
+                    WasmStateResetScope::Branch(key.fingerprint()).recovery_request(generation);
+                let changed = owner.change_wasm_record(&key, incarnation, |record| {
+                    // The branch already began a later lifetime of its own, so the refused one
+                    // was replaced and there is nothing left to discard.
+                    if record
+                        .generation_of(&processor)
+                        .is_some_and(|own| own > generation)
+                    {
+                        return WasmStateRecoveryAdmission::AlreadyRecovered;
+                    }
+                    record
+                        .recovery_of(processor)
+                        .admit(generation, rejection, request)
+                });
+                match changed {
+                    Some((admission, publication)) => {
+                        (BranchOwnershipAnswer::WasmRecovery(admission), publication)
+                    }
+                    // A lifetime that ended took its refused guest state with it.
+                    None => (
+                        BranchOwnershipAnswer::WasmRecovery(
+                            WasmStateRecoveryAdmission::AlreadyRecovered,
+                        ),
+                        None,
+                    ),
+                }
+            }
+            BranchOwnershipRequest::SettleWasmRecovery {
+                processor,
+                request,
+                outcome,
+                ..
+            } => {
+                let changed = owner.change_wasm_record(&key, incarnation, |record| {
+                    record.recovery_of(processor).settle(&request, outcome)
+                });
+                match changed {
+                    Some((settled, publication)) => (
+                        BranchOwnershipAnswer::WasmRecoverySettled { settled },
+                        publication,
+                    ),
+                    None => (
+                        BranchOwnershipAnswer::WasmRecoverySettled { settled: false },
+                        None,
+                    ),
+                }
+            }
+            _ => unreachable!("only a WASM record request is dispatched to this handler"),
+        };
+        if let Some(publication) = publication {
+            // The changed record is stored before any node learns of it, so no follower holds a
+            // record its owner could lose.
+            let saved = self.persist_partition_registry(owner).map_err(|error| {
+                RemoteOperationFailure::failed(subject_failure(&subject), format!("{error:#}"))
+            })?;
+            // A later owner's registry stays stored, and with it this record is not: the requester
+            // asks again, as a claim step does, once the later owner answers.
+            if saved == RegistrySave::Superseded {
+                return Err(RemoteOperationFailure::not_ready(subject_failure(&subject)));
+            }
+            let former = self.former_views(&service);
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a changed WASM guest-state record reaches this node's view and the partition's \
+                 followers before the change is answered",
+                service.publish_table(owner, Some(&publication), &former, self),
+            )
+            .await?;
+        }
+        Ok(answer)
     }
 
     /// Answers `follower`, which holds `held` and asks whether that is still the owner's table of
@@ -244,16 +437,20 @@ impl Runtime {
             .installed_partition_owner(&service)
             .await
             .ok_or_else(rejected)?;
+        if installed.swap_pending {
+            return Err(service.resting_refusal());
+        }
         let owner = &mut *installed;
         if !self.serves_branch_partition(subject) || &owner.subject != subject {
             return Err(rejected());
         }
         let _backup_publication = self.backup_publication(&subject.domain);
+        let former = self.former_views(&service);
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "a follower asks once for each time its node restored branches, and gets the complete \
              table only if it missed a branch-table revision",
-            service.confirm_table(owner, follower, held, self),
+            service.confirm_table(owner, follower, held, &former, self),
         )
         .await?;
         Ok(BranchOwnershipAnswer::TableConfirmed)
@@ -286,29 +483,22 @@ impl Runtime {
             report @ BranchOwnershipRequest::Report { .. } => {
                 self.answer_activity_report(report).await
             }
-            BranchOwnershipRequest::Progress {
+            BranchOwnershipRequest::ReadWork {
                 subject,
-                key,
-                incarnation: _,
-                part: _,
-                pending_work: _,
-            } => {
-                let service = self
-                    .branch_partition_service(&subject)
-                    .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
-                if !self.serves_branch_partition(&subject)
-                    || nervix_primitives::expect_lint!(
-                        nervix::sync_acquisition,
-                        "one short owner lock checks whether a progress report targets an \
-                         installed partition",
-                        service.owner.lock().await,
-                    )
-                    .is_none()
-                    || BranchKey::from_remote_key(key).ok().flatten().is_none()
-                {
-                    return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-                }
-                Ok(BranchOwnershipAnswer::Reported)
+                row_holders,
+                standing,
+                branches,
+            } => self.answer_branch_work(peer, &subject, &row_holders, standing, branches),
+            BranchOwnershipRequest::Finished { subject, branches } => {
+                self.hear_finished_branches(&subject, branches)
+            }
+            BranchOwnershipRequest::Ending { subject, branches } => {
+                self.hear_ending_branches(&subject, branches)
+            }
+            record @ (BranchOwnershipRequest::BeginWasmGeneration { .. }
+            | BranchOwnershipRequest::AdmitWasmRecovery { .. }
+            | BranchOwnershipRequest::SettleWasmRecovery { .. }) => {
+                self.answer_wasm_record(record).await
             }
             BranchOwnershipRequest::ConfirmTable { subject, held } => {
                 self.answer_table_question(peer, &subject, held).await
@@ -350,12 +540,15 @@ impl Runtime {
         {
             return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
         }
+        // The owner's own view holds its complete table. Beside it, the view can count a branch the
+        // table does not name, which is no answer.
+        let branches = view.len();
         let start = usize::try_from(offset)
             .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
-        if start > view.branches.len() {
+        if start > branches {
             return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
         }
-        let total = u64::try_from(view.branches.len())
+        let total = u64::try_from(branches)
             .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
         // Derive the page budget from the configured command limit. The other half leaves room
         // for the enclosing interconnect response and its accounting. Bound the initial slice by
@@ -366,7 +559,7 @@ impl Runtime {
             / std::mem::size_of::<BranchTableEntryWire>();
         let mut entries = view.wire_entries_within_budget(
             start,
-            (view.branches.len() - start).min(max_entries.max(1)),
+            (branches - start).min(max_entries.max(1)),
             limit,
         );
         loop {

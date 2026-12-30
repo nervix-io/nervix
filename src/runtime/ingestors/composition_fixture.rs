@@ -22,17 +22,15 @@ use nervix_connector_fake::{
     FakeEntityIngestor, FakeIngestor, FakeIngestorEntity, FakeIngestorPlan, FakeMessage,
 };
 use nervix_models::{
-    CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateClientZeroMq, CreateCodec,
-    DomainClockPeriod, IngestQuiesceMode, IngestQuiesceOverflow, IngestorPayloadField,
-    ProcessorOutputs, RateLimitHandling, ResolvedCodecWireFormat, ZeroMqIngestMode, ZeroMqIngestor,
-    ZeroMqPullIngestor,
+    CheckpointLineage, ClusterSchedule, CodecJaqFormat, CodecJaqTransformations, CodecWireFormat,
+    CreateClientZeroMq, CreateCodec, DomainClockPeriod, IngestQuiesceMode, IngestQuiesceOverflow,
+    IngestorPayloadField, ProcessorOutputs, RateLimitBehavior, ResolvedCodecWireFormat,
+    ZeroMqIngestMode, ZeroMqIngestor, ZeroMqPullIngestor,
 };
 use nervix_rate_limit::Quota;
 
-#[cfg(feature = "shuttle")]
-use super::super::domain_stop::StopTeardown;
 use super::{
-    super::*,
+    super::{domain_stop::StopTeardown, *},
     IngestorStartError,
     composition::{
         BrokerLoop, ComposedUnit, IngestorComposition, NoClient, PacedLoop, PolledIngestor,
@@ -44,7 +42,10 @@ use super::{
     },
     domain_offsets::{KeptOffsets, UnitDomainOffsets},
 };
-use crate::registry::{RateLimitCharge, RateLimitClausePlan};
+use crate::{
+    registry::{PlannedClusterRevision, RateLimitCharge, RateLimitClausePlan},
+    runtime::test_fixtures::leave_test_units_unowned,
+};
 
 /// The one field of the relay the fixture's ingestor feeds.
 const FIELDS: &[(&str, ParseAsType)] = &[("value", ParseAsType::I64)];
@@ -64,6 +65,10 @@ pub(super) const UNTIL_RELEASED: Duration = Duration::from_secs(2 * 366 * 24 * 6
 pub(super) enum FakeMode {
     NoAck,
     AckSequential,
+    #[cfg(feature = "shuttle")]
+    AckParallel {
+        max: NonZeroUsize,
+    },
 }
 
 /// Where a scripted start plan keeps its unit's positions.
@@ -156,6 +161,16 @@ where
                     max_backoff: Duration::from_millis(100),
                 },
             },
+            #[cfg(feature = "shuttle")]
+            FakeMode::AckParallel { max } => IngestorAckPolicy::Parallel {
+                max_in_flight: max,
+                batch_timeout: Duration::from_secs(30),
+                timeout: Duration::from_secs(30),
+                retry: ParsedRetryPolicy {
+                    backoff: Duration::from_millis(10),
+                    max_backoff: Duration::from_millis(100),
+                },
+            },
         }
     }
 
@@ -231,6 +246,27 @@ pub(super) fn payload(value: u64) -> Vec<u8> {
     format!(r#"{{"value":{value}}}"#).into_bytes()
 }
 
+/// Gives a broker host a counting `SKIP` allowance that admits `burst` messages and skips every
+/// excess message during a test.
+#[cfg(feature = "shuttle")]
+pub(super) fn counting_skip_allowance(burst: u32) -> Arc<BoundRateLimit> {
+    let quota = Quota::new(1, Duration::from_secs(3_600), burst.into())
+        .assured("the fixture declares a small positive burst and a one-hour rate period");
+    let clause = RateLimitClausePlan {
+        quota,
+        charge: RateLimitCharge::Payload,
+        behavior: RateLimitBehavior::Skip,
+    };
+    let Ok(bound) = BoundRateLimit::bind(
+        &[clause],
+        None,
+        |_measure| -> Result<CompiledProgramWithMaterializedInterest, Infallible> {
+            panic!("a counting clause runs no program")
+        },
+    );
+    Arc::new(bound)
+}
+
 /// Gives a broker host a measured allowance whose refill cannot admit a second payload during a
 /// test.
 pub(super) fn byte_allowance(burst: usize) -> Arc<BoundRateLimit> {
@@ -239,10 +275,10 @@ pub(super) fn byte_allowance(burst: usize) -> Arc<BoundRateLimit> {
     let clause = RateLimitClausePlan {
         quota,
         charge: RateLimitCharge::PayloadFact(IngestorPayloadField::Bytes),
+        behavior: RateLimitBehavior::Skip,
     };
     let Ok(bound) = BoundRateLimit::bind(
         &[clause],
-        RateLimitHandling::Hold,
         None,
         |_measure| -> Result<CompiledProgramWithMaterializedInterest, Infallible> {
             panic!("a clause that charges the payload's bytes runs no program")
@@ -334,6 +370,7 @@ impl ComposingNode {
                     }),
                     Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named("source"),
                         output_routes: with_inherit_all(ProcessorOutputs::single(relay.clone()))
                             .with_flush_policy(FlushPolicy::Immediate)
@@ -487,6 +524,13 @@ impl ComposingNode {
         }
     }
 
+    /// Drops the fixture's ingestor, ending its running copy without waiting for state replicas.
+    pub(super) async fn drop_copy(&self) {
+        self.runtime
+            .end_dropped_ingestor(&self.domain, &self.ingestor().name)
+            .await;
+    }
+
     /// Holds the running copy's intake for at most `period`, as a change of its ingestor does before
     /// it stops that copy.
     pub(super) async fn hold(&self, period: Duration) -> UnitHold {
@@ -557,7 +601,6 @@ impl ComposingNode {
     /// Has the next teardown of the fixture's domain be that of the enforced stop that just ended
     /// it. The domain's clock runs on here, although the ending stops it, so that a payload which
     /// reads the clock later meets the stop itself instead of being refused for want of a clock.
-    #[cfg(feature = "shuttle")]
     pub(super) fn end_by_an_enforced_stop(&self) {
         let mut domain = self
             .runtime
@@ -569,6 +612,20 @@ impl ComposingNode {
             start_version: domain.start_version,
             enforced: true,
         });
+        domain.stop_enforced = true;
+    }
+
+    /// Marks the fixture's domain as having already ended by an enforced stop whose report was
+    /// committed, as a returning node observes it when it reconnects.
+    pub(super) fn end_by_an_enforced_stop_after_report(&self) {
+        let mut domain = self
+            .runtime
+            .inner
+            .domains
+            .get_mut(&self.domain)
+            .assured("the fixture installs its domain");
+        domain.stop_teardown = None;
+        domain.stop_enforced = true;
     }
 
     /// Takes every free place of the route's channel, so the route takes no row until the places
@@ -799,16 +856,80 @@ impl UnitOffsets {
     /// replicates them, as an applied schedule does, and returns the originator the binding issues
     /// [`LOCAL_NODE`]. A commit waits for no replica.
     pub(super) fn bind(&self, owner: &str, replica: &str) -> Option<KafkaOffsetStateOriginator> {
+        self.bind_requiring(owner, replica, 0)
+    }
+
+    /// Binds the offsets as [`Self::bind`] does, to [`LOCAL_NODE`] as their owner. A commit waits
+    /// until the node `replica` confirms it.
+    pub(super) fn bind_confirmed_by(&self, replica: &str) -> KafkaOffsetStateOriginator {
+        self.bind_requiring(LOCAL_NODE, replica, 1)
+            .assured("the node originates the offsets it is bound as the primary of")
+    }
+
+    fn bind_requiring(
+        &self,
+        owner: &str,
+        replica: &str,
+        required_replica_acks: usize,
+    ) -> Option<KafkaOffsetStateOriginator> {
         self.runtime
             .replicated_kafka_offset_state(
                 self.placement.clone(),
                 Some(named(owner)),
                 vec![named(replica)],
-                0,
+                required_replica_acks,
                 Some(&named(LOCAL_NODE)),
             )
             .assured("a node without persistence starts from no offsets")
             .originator
+    }
+
+    /// Makes [`LOCAL_NODE`] learn that `history` of the offsets' unit began at another node. The
+    /// first history a node learns is also the one its own run of the unit is in.
+    pub(super) fn learn_history(&self, history: CheckpointLineage) {
+        let elsewhere = PlannedClusterRevision::of(&ClusterSchedule::default())
+            .assured("a schedule without a domain is complete");
+        self.runtime.install_checkpoint_lineages(
+            &BTreeMap::from([(self.placement.unit_ref(), history)]),
+            &elsewhere,
+            &named(LOCAL_NODE),
+        );
+    }
+
+    /// Makes [`LOCAL_NODE`] forget every history of the offsets' unit, as happens when a schedule
+    /// no longer declares a dropped ingestor.
+    pub(super) fn forget_history(&self) {
+        let elsewhere = PlannedClusterRevision::of(&ClusterSchedule::default())
+            .assured("a schedule without a domain is complete");
+        self.runtime
+            .install_checkpoint_lineages(&BTreeMap::new(), &elsewhere, &named(LOCAL_NODE));
+    }
+
+    /// Makes [`LOCAL_NODE`] learn of a schedule that keeps the offsets' unit and has no node for it.
+    pub(super) fn learn_no_owner(&self) {
+        let unit = self.placement.unit_ref();
+        let domain = &unit.entity.domain;
+        let without_models = ScheduledDomain::new(domain.clone(), Vec::new(), Vec::new());
+        let mut unowned = PlannedClusterRevision::of(&ClusterSchedule::from_iter([without_models]))
+            .assured("a domain without a model is complete");
+        let planned = unowned
+            .domains
+            .get_mut(domain)
+            .assured("the schedule names the domain");
+        leave_test_units_unowned(&mut planned.revision, &unit.entity.node, [unit.unit]);
+        self.runtime
+            .install_checkpoint_lineages(&BTreeMap::new(), &unowned, &named(LOCAL_NODE));
+    }
+
+    /// Has the node `replica` report that it holds the offsets up to revision `lsm`.
+    pub(super) fn confirm(&self, replica: &str, lsm: u64) {
+        let state = self
+            .runtime
+            .inner
+            .replicated_kafka_offset_states
+            .get(&self.placement)
+            .assured("the check bound the offsets before their replica confirms them");
+        state.replication().record(&named(replica), lsm);
     }
 
     /// The next offset the domain records of partition 0 of [`OFFSET_TOPIC`].

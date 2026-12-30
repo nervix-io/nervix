@@ -110,7 +110,7 @@ fn placed_here() -> ScheduledUnit {
         ownership_transition: None,
         wasm_state_generations: None,
         wasm_state_reset: None,
-        wasm_state_recoveries: None,
+        wasm_state_recovery: None,
     }
 }
 
@@ -167,9 +167,8 @@ pub(in crate::runtime) fn persistent_runtime(directory: &Path) -> Runtime {
         .assured("the runtime opens its state store")
 }
 
-/// The executor of a node with 8 GiB of memory and the declared defaults. Its bulk class, a
-/// thirty-second of that, holds the gathered columns, selection views and run records of a page at
-/// the session's transfer bound.
+/// The executor of a node with 8 GiB of memory and the declared defaults. It can read a page
+/// at the session's transfer bound.
 pub(in crate::runtime) fn executor_for_whole_pages() -> Executor {
     let settings = ExecutionSettings::resolve(
         ExecutionOverrides::default(),
@@ -317,6 +316,12 @@ impl TableNode {
         )
     }
 
+    /// The parametrizer whose partitions list the node's branches.
+    #[cfg(feature = "shuttle")]
+    pub(in crate::runtime) fn parametrizer(&self) -> nervix_models::ParametrizerName {
+        named(PARAMETRIZER)
+    }
+
     /// Has a unit of this node restore branches of partition `unit`. The table of the node may lack
     /// one of them, so the unit needs the owner's word about it. It ends before it asked for that.
     pub(in crate::runtime) fn restore_branches_of(&self, unit: Unit) {
@@ -407,7 +412,7 @@ impl TableNode {
             commands,
             reads: unit_reads,
             restore: restored,
-            change_turn: crate::runtime::state_change::ChangeTurn::default(),
+            change_turn: crate::runtime::state_change::ChangeTurn::of_new_task(),
             claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
             course,
             tenure,
@@ -587,9 +592,10 @@ impl TableNode {
                 _identity: None,
                 branch: branch.map(tenant),
                 row,
+                standing: Default::default(),
             })
             .collect::<Vec<_>>();
-        let generation = MaterializedGeneration::new(1, 0, 1, schema.arrow_schema(), records);
+        let generation = MaterializedGeneration::new(1, 1, schema.arrow_schema(), records);
         let sealed = generation
             .seal(
                 self.runtime.inspection_executor(),
@@ -763,7 +769,7 @@ impl TableNode {
         read: &StateTableRead<'_>,
     ) -> StateTablePage {
         executor
-            .within_allowance(MemoryClass::Bulk, initial, |share| async move {
+            .within_allowance(MemoryClass::Commands, initial, |share| async move {
                 self.runtime
                     .read_state_table_page(&share, read, &ReadProgress::default())
                     .await
@@ -779,10 +785,10 @@ impl TableNode {
         read: &StateTableRead<'_>,
     ) -> (StateTablePage, u64) {
         let executor = self.runtime.inspection_executor();
-        let idle = executor.memory(MemoryClass::Bulk).reserved_bytes;
+        let idle = executor.memory(MemoryClass::Commands).reserved_bytes;
         let page = self.page(executor, read).await;
         let charged = executor
-            .memory(MemoryClass::Bulk)
+            .memory(MemoryClass::Commands)
             .reserved_bytes
             .checked_sub(idle)
             .assured("the page holds what it was charged");
@@ -797,7 +803,7 @@ impl TableNode {
         read.bounds.reply = StateTableReply::Remote(reply);
         let page = self.page(executor, &read).await;
         let rows = page.batches.iter().map(RecordBatch::num_rows).sum();
-        let _held = hold_all_but(executor, MemoryClass::Bulk, 0);
+        let _held = hold_all_but(executor, MemoryClass::Commands, 0);
         let sent = timeout(
             PATIENCE,
             stream_state_table_page(executor, Ok(page), u64::MAX),

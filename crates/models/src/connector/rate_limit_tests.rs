@@ -55,6 +55,7 @@ fn a_period_must_be_a_duration_longer_than_zero() {
         measure: None,
         period: period.to_owned(),
         burst: RateQuantity::parse("1").assured("one is a count"),
+        behavior: RateLimitBehavior::Pause,
     };
     let period = clause("250ms")
         .period()
@@ -66,4 +67,154 @@ fn a_period_must_be_a_duration_longer_than_zero() {
     assert_eq!(zero.current_context(), &RatePeriodError::Zero);
     let unreadable = clause("soon").period().expect_err("`soon` is no duration");
     assert_eq!(unreadable.current_context(), &RatePeriodError::Unreadable);
+}
+
+#[test]
+fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
+    use crate::{
+        ClientIngestorEntity, HttpIngestorEntity, KafkaIngestorEntity, MqttIngestorEntity,
+        NatsIngestorEntity, PrometheusIngestorEntity, PulsarIngestorEntity, RabbitMqIngestorEntity,
+        RedisIngestorEntity, SqsIngestorEntity, SyslogIngestorEntity, WebsocketsIngestorEntity,
+        ZeroMqIngestorEntity,
+    };
+
+    for kind in [
+        IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic),
+        IngestorEntityKind::Nats(NatsIngestorEntity::Stream),
+        IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic),
+        IngestorEntityKind::Client(ClientIngestorEntity::Producer),
+        IngestorEntityKind::Sqs(SqsIngestorEntity::Queue),
+    ] {
+        let capabilities = crate::IngestorEntityCapabilities::of(kind);
+        let declaration = capabilities.rate_limit;
+        assert!(declaration.supports_return_in_some_mode(), "{kind}");
+        for delivery in capabilities.delivery {
+            assert_eq!(
+                declaration.allowed_behaviors(delivery.kind),
+                &[RateLimitBehavior::Pause, RateLimitBehavior::Skip],
+                "{kind} {}",
+                delivery.kind.phrase()
+            );
+            assert!(declaration.supports_return(delivery.kind), "{kind}");
+            assert_eq!(
+                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, false),
+                None
+            );
+            assert_eq!(
+                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, true),
+                None
+            );
+            assert_eq!(
+                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Skip, true),
+                None
+            );
+        }
+    }
+
+    let rabbit = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
+    let rabbit_decl = crate::IngestorEntityCapabilities::of(rabbit).rate_limit;
+    assert!(!rabbit_decl.supports_return_in_some_mode(), "{rabbit}");
+    assert_eq!(
+        rabbit_decl.behavior_refusal(
+            rabbit,
+            IngestDeliveryKind::AckSequential,
+            RateLimitBehavior::Pause,
+            true
+        ),
+        Some(RateLimitRefusal::MeasuredPauseUnsupported { entity: rabbit })
+    );
+    assert_eq!(
+        rabbit_decl.allowed_behaviors(IngestDeliveryKind::AckSequential),
+        &[RateLimitBehavior::Pause, RateLimitBehavior::Skip]
+    );
+    assert_eq!(
+        rabbit_decl.allowed_behaviors(IngestDeliveryKind::AckParallel),
+        &[RateLimitBehavior::Pause, RateLimitBehavior::Skip]
+    );
+    assert_eq!(
+        rabbit_decl.allowed_behaviors(IngestDeliveryKind::NoAck),
+        &[RateLimitBehavior::Skip]
+    );
+    assert_eq!(
+        rabbit_decl.behavior_refusal(
+            rabbit,
+            IngestDeliveryKind::NoAck,
+            RateLimitBehavior::Pause,
+            false
+        ),
+        Some(RateLimitRefusal::PauseUnsupported {
+            entity: rabbit,
+            delivery: IngestDeliveryKind::NoAck,
+            reason: RateLimitPauseRefusal::BrokerDeletesNoAck,
+        })
+    );
+
+    for (kind, reason) in [
+        (
+            IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic),
+            RateLimitPauseRefusal::ReadCannotReturn,
+        ),
+        (
+            IngestorEntityKind::ZeroMq(ZeroMqIngestorEntity::Pull),
+            RateLimitPauseRefusal::ReadCannotReturn,
+        ),
+        (
+            IngestorEntityKind::Syslog(SyslogIngestorEntity::Listener),
+            RateLimitPauseRefusal::ReadCannotReturn,
+        ),
+        (
+            IngestorEntityKind::Nats(NatsIngestorEntity::Subject),
+            RateLimitPauseRefusal::ServerPushesWithoutKeeping,
+        ),
+        (
+            IngestorEntityKind::Redis(RedisIngestorEntity::PubSub),
+            RateLimitPauseRefusal::ServerPushesWithoutKeeping,
+        ),
+        (
+            IngestorEntityKind::Websockets(WebsocketsIngestorEntity::Connection),
+            RateLimitPauseRefusal::ServerPushesWithoutKeeping,
+        ),
+    ] {
+        let capabilities = crate::IngestorEntityCapabilities::of(kind);
+        let declaration = capabilities.rate_limit;
+        for delivery in capabilities.delivery {
+            assert_eq!(
+                declaration.allowed_behaviors(delivery.kind),
+                &[RateLimitBehavior::Skip],
+                "{kind} {}",
+                delivery.kind.phrase()
+            );
+            assert_eq!(
+                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, false),
+                Some(RateLimitRefusal::PauseUnsupported {
+                    entity: kind,
+                    delivery: delivery.kind,
+                    reason,
+                })
+            );
+            assert_eq!(
+                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Skip, true),
+                None
+            );
+        }
+    }
+
+    for kind in [
+        IngestorEntityKind::Http(HttpIngestorEntity::Endpoint),
+        IngestorEntityKind::Websockets(WebsocketsIngestorEntity::Endpoint),
+    ] {
+        assert_eq!(
+            crate::IngestorEntityCapabilities::of(kind).rate_limit,
+            RateLimitDeclaration::Unheld
+        );
+    }
+    for kind in [
+        IngestorEntityKind::Http(HttpIngestorEntity::Request),
+        IngestorEntityKind::Prometheus(PrometheusIngestorEntity::Query),
+    ] {
+        assert_eq!(
+            crate::IngestorEntityCapabilities::of(kind).rate_limit,
+            RateLimitDeclaration::Paced
+        );
+    }
 }

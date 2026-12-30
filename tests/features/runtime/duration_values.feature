@@ -389,9 +389,9 @@ Feature: Duration values
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA timed (id STRING, wait DURATION);
       CREATE RELAY timed_events SCHEMA timed UNPARAMETRIZED;
-      CREATE POSTGRES CLIENT postgres_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'postgres://test:test@127.0.0.1:5432/test?sslmode=disable' };
-      CREATE MYSQL CLIENT mysql_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'mysql://test:test@127.0.0.1:3306/test' };
-      CREATE CLICKHOUSE CLIENT clickhouse_main CONFIG { 'addr' = 'http://127.0.0.1:8123', 'user' = 'default', 'database' = 'test', 'timeout_ms' = '1000' };
+      CREATE POSTGRES CLIENT postgres_main POOL SIZE MIN 0 MAX 2 CONFIG { addr = 'postgres://test:test@127.0.0.1:5432/test?sslmode=disable' };
+      CREATE MYSQL CLIENT mysql_main POOL SIZE MIN 0 MAX 2 CONFIG { addr = 'mysql://test:test@127.0.0.1:3306/test' };
+      CREATE CLICKHOUSE CLIENT clickhouse_main CONFIG { addr = 'http://127.0.0.1:8123', user = 'default', database = 'test', timeout_ms = '1000' };
       """
     When these Plexus commands fail with "VALUES key 'wait' is a DURATION, which <phrase> declares rejected"
       """

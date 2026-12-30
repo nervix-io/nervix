@@ -699,6 +699,7 @@ async fn assert_retry_preserves_the_original_archive(reply: ScriptedReply) {
             inspection: None,
             entity_labels: None,
             node_inspection: None,
+            user_inspection: None,
             state: None,
             resource: None,
             backup: None,
@@ -706,7 +707,10 @@ async fn assert_retry_preserves_the_original_archive(reply: ScriptedReply) {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            memory_warnings: None,
+            domain_memory: None,
             cluster_status: None,
+            sync_report: None,
         })),
     }
     .encode(&limits())

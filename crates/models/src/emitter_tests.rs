@@ -7,7 +7,8 @@ use crate::{
     KafkaTopicEmitter, Literal, MongoDbCollectionEmitter, MongoDbConflictAction, MongoDbEmitter,
     MySqlConflictAction, MySqlEmitter, MySqlTableEmitter, PostgresConflictAction, PostgresEmitter,
     PostgresTableEmitter, ProcessorInputs, RetryPolicy, SentryEmitter, SentryEventEmitter,
-    SqsEmitter, SqsQueueEmitter, ZeroMqEmitter, ZeroMqPushEmitter,
+    SnowflakeEmitter, SnowflakeTableEmitter, SqsEmitter, SqsQueueEmitter, ZeroMqEmitter,
+    ZeroMqPushEmitter,
 };
 
 fn named<N>(raw: &str) -> N
@@ -35,6 +36,7 @@ fn connector_diagnostics_name_the_client_consumer_entity() {
 fn emitter_alter_applies_operations_in_order_and_is_atomic() {
     let mut emitter = CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: crate::EmitterInstances::ONE,
         name: named("event_emitter"),
         from: ProcessorInputs::single(named("events")),
@@ -135,6 +137,7 @@ fn http_emitter_alter_replaces_body_explicitly_and_rejects_drop_encode() {
     };
     let mut emitter = CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: crate::EmitterInstances::ONE,
         name: named("request_emitter"),
         from: ProcessorInputs::single(named("events")),
@@ -269,6 +272,7 @@ fn batching_emitter(
 ) -> CreateEmitter {
     CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: crate::EmitterInstances::ONE,
         name: named("event_emitter"),
         from: ProcessorInputs::single(named("events")),
@@ -518,6 +522,21 @@ fn database_emitters_require_the_batch_clause_and_the_others_do_not() {
             values: Vec::new(),
             conflict_action: MongoDbConflictAction::None,
         })),
+        EmitterEntity::Snowflake(SnowflakeEmitter::Table(SnowflakeTableEmitter {
+            mode: crate::SnowflakeTablePublishingMode::Ack {
+                retry_policy: crate::EmitterRetryPolicy {
+                    pacing: crate::RetryPolicy {
+                        backoff: "250ms".to_string(),
+                        max_backoff: "30s".to_string(),
+                    },
+                    give_up_after: None,
+                    lost_in_flight: None,
+                },
+            },
+            client: named("db"),
+            table: named("events"),
+            values: Vec::new(),
+        })),
     ];
     for connector in database_emitters {
         let label = connector.transport_label();
@@ -551,6 +570,7 @@ fn database_emitters_require_the_batch_clause_and_the_others_do_not() {
 fn emitter_alter_reports_name_and_commit_policy_errors() {
     let emitter = CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: crate::EmitterInstances::ONE,
         name: named("event_emitter"),
         from: ProcessorInputs::single(named("events")),

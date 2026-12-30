@@ -37,7 +37,7 @@ Feature: HTTP response rules that read the body
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
@@ -123,7 +123,7 @@ Feature: HTTP response rules that read the body
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
@@ -199,7 +199,7 @@ Feature: HTTP response rules that read the body
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
@@ -268,7 +268,7 @@ Feature: HTTP response rules that read the body
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
@@ -344,7 +344,7 @@ Feature: HTTP response rules that read the body
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
@@ -413,7 +413,7 @@ Feature: HTTP response rules that read the body
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 120000, 'idle_timeout_ms' = 1000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 120000, idle_timeout_ms = 1000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
@@ -479,7 +479,7 @@ Feature: HTTP response rules that read the body
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
@@ -537,7 +537,7 @@ Feature: HTTP response rules that read the body
       CREATE RELAY events SCHEMA sized_event UNPARAMETRIZED;
       CREATE RELAY refused_polls SCHEMA refused_poll UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET'
         MAX BODY SIZE 1KiB
@@ -590,7 +590,7 @@ Feature: HTTP response rules that read the body
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RELAY refused_polls SCHEMA refused_poll UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET'
         MAX BODY SIZE 1KiB
@@ -641,7 +641,7 @@ Feature: HTTP response rules that read the body
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET'
         RESPONSE FORMAT YAML
@@ -684,7 +684,7 @@ Feature: HTTP response rules that read the body
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM events TO api METHOD 'POST' PATH '/events'
         RESPONSE FORMAT JSON MAX RESPONSE SIZE 64KiB

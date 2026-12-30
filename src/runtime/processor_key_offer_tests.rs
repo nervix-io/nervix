@@ -26,11 +26,20 @@ const INCARNATION: u64 = 4;
 
 type OfferEnd = oneshot::Receiver<PartitionKeyOfferEnd>;
 
+impl RepartitionedUnit {
+    /// Has the table of the unit's partition name each of `keys` as the lifetime [`INCARNATION`],
+    /// as it does while the keys are in use.
+    pub(super) fn use_keys(&mut self, keys: &[&BranchKey]) -> TestBranchPartition {
+        let partition = self.follow_partition();
+        partition.replace(1, keys.iter().map(|key| ((*key).clone(), INCARNATION)));
+        partition
+    }
+}
+
 /// The claimant, whose partition's table names each of `keys` as the lifetime [`INCARNATION`].
 fn unit_using(keys: &[&BranchKey]) -> (RepartitionedUnit, TestBranchPartition) {
     let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let partition = unit.follow_partition();
-    partition.replace(1, keys.iter().map(|key| ((*key).clone(), INCARNATION)));
+    let partition = unit.use_keys(keys);
     (unit, partition)
 }
 
@@ -47,7 +56,7 @@ fn offer_in(epoch: PartitionEpochNumber, key: &BranchKey) -> (OfferedKey, OfferE
 }
 
 /// How an offer ended, which it must have by now or do soon.
-async fn end_of(offer: OfferEnd) -> PartitionKeyOfferEnd {
+pub(super) async fn end_of(offer: OfferEnd) -> PartitionKeyOfferEnd {
     timeout(WAIT, offer)
         .await
         .expect("the offer ends")
@@ -69,7 +78,7 @@ impl RepartitionedUnit {
 
 impl DrivenClaims<'_> {
     /// Offers the unit `key`, as the unit's loop hands an offer over.
-    fn offer(&mut self, key: &BranchKey) -> OfferEnd {
+    pub(super) fn offer(&mut self, key: &BranchKey) -> OfferEnd {
         let (offered, ended) = offer_in(self.unit.transition.epoch, key);
         self.take(offered);
         ended
@@ -112,7 +121,10 @@ impl DrivenClaims<'_> {
 
     /// The report of the next claim as a holder that gave the key away would have caused it.
     async fn answered_claim(&mut self) -> ClaimProgress {
-        let ClaimProgress::Claimed { key, offer, .. } = self.failed_claim().await else {
+        let ClaimProgress::Claimed {
+            key, copies, offer, ..
+        } = self.failed_claim().await
+        else {
             panic!("a claim reports as one");
         };
         ClaimProgress::Claimed {
@@ -124,14 +136,16 @@ impl DrivenClaims<'_> {
                 },
                 incarnation: INCARNATION,
                 last_activity: Timestamp::from_unix_nanos(1_000),
+                claimed_copy: None,
                 checkpoint: None,
             }),
+            copies,
             offer,
         }
     }
 
     /// Reports the claim of the offered key as answered, and installs its branch.
-    async fn install_offered(&mut self) {
+    pub(super) async fn install_offered(&mut self) {
         let answered = self.answered_claim().await;
         let outcome = self.progress(answered);
         assert!(outcome.released.is_empty());
@@ -150,6 +164,13 @@ impl DrivenClaims<'_> {
         assert!(released.is_empty());
     }
 
+    /// Hands the unit `report` while a step of the unit holds it back. Returns it when it has to
+    /// wait for that step.
+    fn give_way(&mut self, report: ClaimProgress) -> Option<ClaimProgress> {
+        self.moves
+            .give_way(&self.context, &self.template, &self.instances, report)
+    }
+
     /// Takes a report that ends an offered claim, which then leaves nothing behind.
     fn assert_given_up(&mut self, report: ClaimProgress) {
         let outcome = self.progress(report);
@@ -158,7 +179,7 @@ impl DrivenClaims<'_> {
     }
 }
 
-const NOTHING: UnitPartitionCounts = UnitPartitionCounts {
+pub(super) const NOTHING: UnitPartitionCounts = UnitPartitionCounts {
     held: 0,
     claiming: 0,
     waiting: 0,
@@ -171,7 +192,7 @@ const NOTHING: UnitPartitionCounts = UnitPartitionCounts {
 async fn an_offered_key_moves_without_a_record_and_is_forgotten_once_a_stored_lifecycle_names_it() {
     let beta = tenant("beta");
     let (unit, _partition) = unit_using(&[&beta]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let mut first = claims.offer(&beta);
     assert_eq!(
         unit.counts(),
@@ -223,7 +244,7 @@ async fn an_offered_key_moves_without_a_record_and_is_forgotten_once_a_stored_li
 async fn one_stored_lifecycle_settles_every_key_the_unit_took_over() {
     let [first, second] = [tenant("beta"), tenant("zeta")];
     let (unit, _partition) = unit_using(&[&first, &second]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     for key in [&first, &second] {
         let offer = claims.offer(key);
         claims.install_offered().await;
@@ -252,7 +273,7 @@ async fn offered_again_during_a_copy<'unit>(
     unit: &'unit RepartitionedUnit,
     key: &BranchKey,
 ) -> (DrivenClaims<'unit>, OfferEnd) {
-    let mut claims = DrivenClaims::begin(unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(unit, unit.parts());
     let first = claims.offer(key);
     claims.install_offered().await;
     assert_eq!(end_of(first).await, PartitionKeyOfferEnd::Keep);
@@ -304,7 +325,7 @@ async fn a_record_that_arrives_during_an_offered_claim_runs_once_the_claim_settl
     for installed_first in [false, true] {
         let beta = tenant("beta");
         let (unit, _partition) = unit_using(&[&beta]);
-        let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+        let mut claims = DrivenClaims::begin(&unit, unit.parts());
         let offer = claims.offer(&beta);
         if installed_first {
             claims.install_offered().await;
@@ -335,7 +356,7 @@ async fn a_record_that_arrives_during_an_offered_claim_runs_once_the_claim_settl
 async fn a_failed_offered_claim_leaves_the_key_in_its_holder() {
     let beta = tenant("beta");
     let (unit, _partition) = unit_using(&[&beta]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let offer = claims.offer(&beta);
     let failed = claims.failed_claim().await;
     claims.assert_given_up(failed);
@@ -349,7 +370,7 @@ async fn a_failed_offered_claim_leaves_the_key_in_its_holder() {
 async fn an_offered_claim_waits_for_nothing_that_could_end_its_failure() {
     let beta = tenant("beta");
     let (unit, _partition) = unit_using(&[&beta]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     install_test_domain_revision(
         &unit.runtime,
         &unit.domain,
@@ -382,7 +403,7 @@ async fn an_offered_claim_waits_for_nothing_that_could_end_its_failure() {
 async fn a_record_behind_a_failed_offered_claim_claims_its_key_at_once() {
     let beta = tenant("beta");
     let (unit, _partition) = unit_using(&[&beta]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let offer = claims.offer(&beta);
     let failed = claims.failed_claim().await;
     assert!(claims.admit(&beta, 20).is_none());
@@ -400,7 +421,7 @@ async fn a_record_behind_a_failed_offered_claim_claims_its_key_at_once() {
 async fn an_offered_copy_of_an_ended_lifetime_is_not_installed() {
     let beta = tenant("beta");
     let (unit, partition) = unit_using(&[&beta]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let offer = claims.offer(&beta);
     partition.replace(2, [(beta.clone(), INCARNATION + 1)]);
     let answered = claims.answered_claim().await;
@@ -414,7 +435,7 @@ async fn an_offered_copy_of_an_ended_lifetime_is_not_installed() {
 async fn a_reset_gives_up_the_offered_claims_in_flight() {
     let beta = tenant("beta");
     let (unit, _partition) = unit_using(&[&beta]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let offer = claims.offer(&beta);
     claims
         .moves
@@ -435,15 +456,10 @@ async fn a_reset_gives_up_the_offered_claims_in_flight() {
 async fn an_offered_claim_gives_way_to_a_step_of_the_unit_unless_a_record_waits() {
     let beta = tenant("beta");
     let (unit, _partition) = unit_using(&[&beta]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let offer = claims.offer(&beta);
     let answered = claims.answered_claim().await;
-    assert!(
-        claims
-            .moves
-            .give_way(&claims.context, &claims.template, answered)
-            .is_none()
-    );
+    assert!(claims.give_way(answered).is_none());
     assert_eq!(end_of(offer).await, PartitionKeyOfferEnd::Keep);
     assert_eq!(unit.counts(), Some(NOTHING));
 
@@ -451,10 +467,7 @@ async fn an_offered_claim_gives_way_to_a_step_of_the_unit_unless_a_record_waits(
     assert!(claims.admit(&beta, 20).is_none());
     let answered = claims.answered_claim().await;
     assert!(
-        claims
-            .moves
-            .give_way(&claims.context, &claims.template, answered)
-            .is_some(),
+        claims.give_way(answered).is_some(),
         "the report a record waits for is taken once the step ended"
     );
 }
@@ -465,7 +478,7 @@ async fn an_offered_claim_gives_way_to_a_step_of_the_unit_unless_a_record_waits(
 async fn an_offer_that_needs_no_claim_starts_none() {
     let beta = tenant("beta");
     let (unit, _partition) = unit_using(&[&beta]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let (offered, ended) = offer_in(unit.transition.epoch.next(), &beta);
     claims.take(offered);
     assert!(ended.await.is_err(), "the unit takes no key of that epoch");
@@ -491,7 +504,7 @@ async fn an_offer_that_needs_no_claim_starts_none() {
 async fn a_planned_move_waits_until_an_offered_claim_has_ended() {
     let beta = tenant("beta");
     let (unit, _partition) = unit_using(&[&beta]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let offer = claims.offer(&beta);
     assert!(
         unit.begin_planned_move().is_none(),

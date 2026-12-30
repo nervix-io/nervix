@@ -3,7 +3,7 @@
 //! Layer: data plane.
 //! - **Owns.** Taking rows into a page within its bounds, naming the branches they belong to, and
 //!   what the page sets aside for a reply to another node.
-//! - **Depends on.** What a kind of state says a row costs, the page's bulk memory and the bounds
+//! - **Depends on.** What a kind of state says a row costs, the page's working memory and the bounds
 //!   of a page descriptor.
 //! - **Must not know.** How rows are found or judged, what other units hold, or how a reply is
 //!   encoded.
@@ -86,11 +86,11 @@ impl RemoteStateTableReply {
     pub(in crate::runtime) const DIGEST_JOB_BYTES: u64 = 1;
 
     /// The encoded bodies a page's reader prefers now. It holds them beside what their decoded
-    /// batches keep, one byte for each encoded byte by the decoder's own charge, so they take at
-    /// most half the bulk memory it has free. The decoded schema and arrays come on top, which the
-    /// reader admits with the bodies once it knows their lengths.
+    /// batches keep. The preference leaves the decoder's per-byte working space within the page's
+    /// scratch limit. The reader admits the bodies and decoded arrays together once it knows
+    /// their lengths.
     pub(crate) fn preferred_body_bytes(executor: &Executor) -> u32 {
-        let available = executor.memory(MemoryClass::Bulk).available_bytes();
+        let available = u64::from(StateTableReply::scratch_limit(executor));
         let per_byte = SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE
             .checked_add(1)
             .assured("one encoded byte has a bounded read charge");
@@ -167,11 +167,24 @@ impl ReplyRoom {
 }
 
 impl StateTableReply {
+    /// A read holds its page, one working section and the encoded reply. The section limits
+    /// cap the scratch independently of other reads and the node's memory classes.
+    pub(crate) fn scratch_limit(executor: &Executor) -> u32 {
+        let Some(bytes) = executor
+            .limits()
+            .snapshot_section_operation_bytes()
+            .and_then(|bytes| bytes.checked_mul(2))
+        else {
+            return u32::MAX;
+        };
+        u32::try_from(bytes).unwrap_or(u32::MAX)
+    }
+
     /// What a page begins with room for: `rows` rows of at most `bytes` together, the rows a
     /// condition judges together, and its reply. A page that needs more for its first row asks
     /// again, and one that needs more after that ends there.
     pub(crate) fn initial_share(self, executor: &Executor, rows: NonZeroUsize, bytes: u64) -> u64 {
-        let free = executor.memory(MemoryClass::Bulk).available_bytes().max(1);
+        let free = u64::from(Self::scratch_limit(executor));
         match self.seed(executor, rows, bytes) {
             Some(seed) => seed.min(free),
             None => free,
@@ -269,7 +282,7 @@ impl StateTablePage {
                     .checked_add(bodies_share)
                     .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
                 let reservation = executor
-                    .reserve(MemoryClass::Bulk, total)
+                    .reserve(MemoryClass::Commands, total)
                     .await
                     .change_context(ProcessorStatePageError::Admission)?;
                 let (descriptor, rest) = reservation
@@ -438,7 +451,7 @@ impl<S: StateTableSource> PageRows<S> {
         layout: &StdArc<Schema>,
         names_every_branch: bool,
     ) -> ReadResult<Self> {
-        let mut memory = executor.charge_nothing(MemoryClass::Bulk);
+        let mut memory = executor.charge_nothing(MemoryClass::Commands);
         let mut reply = None;
         let mut names_left = None;
         match bounds.reply {

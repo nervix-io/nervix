@@ -2,10 +2,11 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Coverage of the preflight's refusals: a memory-pressure watermark above the memory
-//!   limit, a directory the node cannot create or write, a quota its volume cannot hold, relay
-//!   bounds that cannot carry a client link frame, and a selected unavailability timeout its health
-//!   probes cannot fit.
+//! - **Owns.** Coverage of the preflight's refusals: a node whose memory is unknown, memory that
+//!   cannot hold Data, the extras and the database caches, a memory-pressure watermark above the
+//!   memory limit, a directory the node cannot create or write, a quota its volume cannot hold,
+//!   relay bounds that cannot carry a client link frame, and a selected unavailability timeout its
+//!   health probes cannot fit.
 //! - **Depends on.** The preflight, the settings groups it checks and temporary directories.
 //! - **Must not know.** What the node runs once it has started.
 
@@ -29,7 +30,10 @@ use crate::{
         NodeDetection, NodeSettings, ShutdownCoordinator,
         client_link_bounds::{ClientLinkBounds, ClientLinkBoundsError},
     },
-    capacity::{CapacitySettings, NodeMemory},
+    capacity::{
+        CapacitySettings, ControlGroupFiles, HostMemorySource, HostRam, NodeMemory,
+        SuppliedHostMemory,
+    },
     memory_pressure::MemoryPressureSettings,
     resource::{ResourceMaxArchiveBytes, ResourceSettings},
 };
@@ -69,6 +73,7 @@ async fn refusal(
         temp_dir,
         dns: &dns,
         cpu_detection: crate::capacity::CpuDetection::Pending,
+        host_memory: &HostMemorySource::Host,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     };
@@ -109,6 +114,43 @@ async fn a_high_watermark_above_the_memory_limit_refuses_the_node_naming_both() 
     assert_eq!(
         refused.current_context().to_string(),
         "memory-high-watermark (8GiB) exceeds node-memory-limit (4GiB)"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_node_refuses_to_start_when_one_state_copy_cannot_fit_past_data() {
+    use nervix_interconnect::{PeerReceiveSettings, PeerReceiveSettingsError};
+
+    let scratch = scratch();
+    let transfer_extra = ByteUnit::Kibibyte(512);
+    let limits = nervix_execution::OperationLimits::default();
+    let receive = PeerReceiveSettings::default();
+    let settings = NodeSettings {
+        capacity: CapacitySettings::resolve(Some(ByteUnit::Gibibyte(4)), None, None)
+            .assured("four GiB is a memory limit"),
+        execution: nervix_execution::ExecutionOverrides {
+            transfer_extra_bytes: Some(transfer_extra),
+            ..Default::default()
+        },
+        ..NodeSettings::default()
+    };
+
+    let refused = refusal(&settings, &scratch.path().join("db"), scratch.path()).await;
+    assert!(matches!(
+        refused.current_context(),
+        PreflightError::PeerReceiveLimits
+    ));
+    assert_eq!(
+        refused.downcast_ref::<PeerReceiveSettingsError>(),
+        Some(&PeerReceiveSettingsError::TransferWorkingSet {
+            allowance: transfer_extra,
+            window: *receive.bulk_window_bytes.value(),
+            chunk: *receive.bulk_chunk_bytes.value(),
+            buffer: u64::try_from(crate::runtime::RESTORE_STATE_CHUNK_BYTES)
+                .assured("the persisted chunk fits u64"),
+            send: limits.bulk_chunk_bytes,
+        }),
+        "the startup refusal names the allowance and every part of the working set: {refused:?}"
     );
 }
 
@@ -184,6 +226,7 @@ async fn a_quota_beyond_the_database_volume_refuses_the_node_naming_the_setting(
         temp_dir: scratch.path(),
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
+        host_memory: &HostMemorySource::Host,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     }
@@ -237,6 +280,7 @@ async fn the_committed_claim_carries_the_database_volume_the_preflight_measured(
         temp_dir: scratch.path(),
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
+        host_memory: &HostMemorySource::Host,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     }
@@ -268,18 +312,94 @@ async fn the_committed_claim_carries_the_database_volume_the_preflight_measured(
 }
 
 #[nervix_primitives::test]
-async fn the_complete_startup_total_includes_every_pool_and_both_database_caches() {
+async fn a_node_whose_memory_is_unknown_refuses_to_start_naming_the_memory_limit() {
+    let scratch = scratch();
+    let db_path = scratch.path().join("db");
+    let detection = supplied_properties();
+    let dns = DnsConfiguration::system();
+    let unknown = HostMemorySource::Supplied(SuppliedHostMemory {
+        ram: HostRam::not_reported(),
+        control_groups: ControlGroupFiles::below(scratch.path().join("nothing-served")),
+    });
+    let defaults = NodeSettings::default();
+    let refusing = Preflight {
+        settings: &defaults,
+        db_path: &db_path,
+        temp_dir: scratch.path(),
+        dns: &dns,
+        cpu_detection: crate::capacity::CpuDetection::Pending,
+        host_memory: &unknown,
+        detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
+    };
+    let Err(refused) = refusing.run(None).await else {
+        panic!("Data and the extras are shares of a memory nothing names");
+    };
+    let PreflightError::MemoryUnknown = refused.current_context() else {
+        panic!("an unknown memory must refuse as one: {refused:?}");
+    };
+    assert_eq!(
+        refused.current_context().to_string(),
+        "the node's memory is unknown: the platform reports none, so node-memory-limit must name \
+         it"
+    );
+    assert!(!db_path.exists(), "the refusal comes before any directory");
+
+    let sized = NodeSettings {
+        capacity: CapacitySettings::resolve(Some(ByteUnit::Gibibyte(1)), None, None)
+            .assured("one GiB is a memory limit"),
+        ..NodeSettings::default()
+    };
+    let checked = Preflight {
+        settings: &sized,
+        db_path: &db_path,
+        temp_dir: scratch.path(),
+        dns: &dns,
+        cpu_detection: crate::capacity::CpuDetection::Pending,
+        host_memory: &unknown,
+        detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
+    }
+    .run(None)
+    .await
+    .assured("node-memory-limit names the memory the platform does not report");
+    assert_eq!(
+        checked.capabilities.host_memory_bytes, None,
+        "a configured limit says nothing about the RAM of the server"
+    );
+    assert_eq!(
+        super::known_memory(NodeMemory::Detected(ByteUnit::Gibibyte(2)))
+            .assured("a detected memory sizes Data")
+            .get(),
+        ByteUnit::Gibibyte(2).as_u64()
+    );
+    assert_eq!(
+        super::known_memory(NodeMemory::Configured(ByteUnit::Gibibyte(1)))
+            .assured("a configured memory sizes Data")
+            .get(),
+        ByteUnit::Gibibyte(1).as_u64()
+    );
+}
+
+/// Data, the four extras and the two database caches must fit the node's memory.
+#[nervix_primitives::test]
+async fn the_startup_total_is_data_the_four_extras_and_the_database_caches() {
     let scratch = scratch();
     let settings = NodeSettings {
         capacity: CapacitySettings::resolve(Some(ByteUnit::Gibibyte(1)), None, None)
             .assured("one GiB is a memory limit"),
+        // Twentieths of 1040 MiB are whole mebibytes: Data is 832 MiB and each extra 52 MiB.
+        execution: nervix_execution::ExecutionOverrides {
+            graph_memory_bytes: Some(ByteUnit::Mebibyte(1040)),
+            ..Default::default()
+        },
         node_database: nervix_models::DatabaseSettings::resolve(
             nervix_models::DatabaseSettingValues {
-                cache_bytes: Some(ByteUnit::Mebibyte(600)),
+                cache_bytes: Some(ByteUnit::Mebibyte(1)),
                 ..Default::default()
             },
         )
-        .assured("600 MiB is a valid node database cache"),
+        .assured("one MiB is a valid node database cache"),
         consensus_database: nervix_models::DatabaseSettings::resolve(
             nervix_models::DatabaseSettingValues {
                 cache_bytes: Some(ByteUnit::Mebibyte(2)),
@@ -291,28 +411,99 @@ async fn the_complete_startup_total_includes_every_pool_and_both_database_caches
     };
     let refused = refusal(&settings, &scratch.path().join("db"), scratch.path()).await;
     let PreflightError::MemoryBelowBudgets { budgets, .. } = refused.current_context() else {
-        panic!("all pools and both caches must fit together: {refused:?}");
+        panic!("Data, the extras and the caches must fit together: {refused:?}");
     };
-    // The ten pools of a 1 GiB node, 555 MiB including the 128 MiB intake pool, and both caches.
-    // Client producers and consumers add nothing: their memory is charged to those pools.
-    assert_eq!(*budgets, ByteUnit::Mebibyte(1157));
+    // Data and the four extras are the whole graph memory, 1040 MiB, and the caches add 3 MiB.
+    assert_eq!(*budgets, ByteUnit::Mebibyte(1043));
+    assert_eq!(
+        refused.current_context().to_string(),
+        "node-memory-limit (1GiB) cannot hold Data, the four extras and the database caches, \
+         1.02GiB"
+    );
     assert!(!scratch.path().join("db").exists());
+
+    let fitting = NodeSettings {
+        execution: nervix_execution::ExecutionOverrides {
+            graph_memory_bytes: Some(ByteUnit::Mebibyte(1020)),
+            ..Default::default()
+        },
+        ..settings
+    };
+    let detection = supplied_properties();
+    Preflight {
+        settings: &fitting,
+        db_path: &scratch.path().join("db"),
+        temp_dir: scratch.path(),
+        dns: &DnsConfiguration::system(),
+        cpu_detection: crate::capacity::CpuDetection::Pending,
+        host_memory: &HostMemorySource::Host,
+        detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
+    }
+    .run(None)
+    .await
+    .assured("1020 MiB of graph memory and 3 MiB of caches fit 1 GiB");
 }
 
-/// The refusal Sizing A Node quotes: with every default, a 384 MiB node's ten pools come to
-/// 342 MiB, and both database caches, 32 MiB each, bring the total to 406 MiB.
+/// The claim keeps the RAM of the server beside the limit of the node: a node told to use less
+/// still runs on a server with all of it.
+#[nervix_primitives::test]
+async fn the_committed_claim_carries_the_ram_of_the_server_beside_the_memory_of_the_node() {
+    let scratch = scratch();
+    let settings = NodeSettings {
+        capacity: CapacitySettings::resolve(Some(ByteUnit::Gibibyte(2)), None, None)
+            .assured("two GiB is a memory limit"),
+        ..NodeSettings::default()
+    };
+    let server = HostMemorySource::Supplied(SuppliedHostMemory {
+        ram: HostRam {
+            total_bytes: std::num::NonZeroU64::new(ByteUnit::Gibibyte(64).as_u64()),
+            available_bytes: nervix_models::Measured::Value(ByteUnit::Gibibyte(40).as_u64()),
+        },
+        control_groups: ControlGroupFiles::below(scratch.path().join("nothing-served")),
+    });
+    let detection = supplied_properties();
+    let checked = Preflight {
+        settings: &settings,
+        db_path: &scratch.path().join("db"),
+        temp_dir: scratch.path(),
+        dns: &DnsConfiguration::system(),
+        cpu_detection: crate::capacity::CpuDetection::Pending,
+        host_memory: &server,
+        detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
+    }
+    .run(None)
+    .await
+    .assured("a node on a server with 64 GiB of RAM that may use 2 GiB of it starts");
+
+    let bytes = |amount: ByteUnit| std::num::NonZeroU64::new(amount.as_u64());
+    assert_eq!(
+        checked.capabilities.host_memory_bytes,
+        bytes(ByteUnit::Gibibyte(64))
+    );
+    assert_eq!(
+        checked.capabilities.memory_bytes,
+        bytes(ByteUnit::Gibibyte(2))
+    );
+}
+
+/// The refusal Sizing A Node quotes: with every default, a 200 MiB node lets its graphs hold
+/// 140 MiB, Data and the four extras, and both database caches, 32 MiB each, bring the total to
+/// 204 MiB.
 #[nervix_primitives::test]
 async fn a_memory_limit_below_the_default_total_is_refused_naming_both_values() {
     let scratch = scratch();
     let settings = NodeSettings {
-        capacity: CapacitySettings::resolve(Some(ByteUnit::Mebibyte(384)), None, None)
-            .assured("384 MiB is a memory limit"),
+        capacity: CapacitySettings::resolve(Some(ByteUnit::Mebibyte(200)), None, None)
+            .assured("200 MiB is a memory limit"),
         ..Default::default()
     };
     let refused = refusal(&settings, &scratch.path().join("db"), scratch.path()).await;
     assert_eq!(
         refused.current_context().to_string(),
-        "node-memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB"
+        "node-memory-limit (200MiB) cannot hold Data, the four extras and the database caches, \
+         204MiB"
     );
     assert!(!scratch.path().join("db").exists());
 }
@@ -329,6 +520,7 @@ async fn the_selected_policy_must_leave_this_node_time_for_its_health_probes() {
         temp_dir: scratch.path(),
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
+        host_memory: &HostMemorySource::Host,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     }
@@ -491,6 +683,7 @@ async fn a_node_whose_relay_bounds_are_the_smallest_that_carry_a_client_link_fra
         temp_dir: scratch.path(),
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
+        host_memory: &HostMemorySource::Host,
         detection: &detection,
         shutdown: &ShutdownCoordinator::default(),
     }

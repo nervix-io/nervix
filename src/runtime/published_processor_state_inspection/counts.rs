@@ -139,7 +139,7 @@ impl PublishedUnit {
         keys: RememberedKeys,
     ) -> ReadResult<StateCount> {
         let memory = executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(MemoryClass::Commands)
             .await
             .change_context(ProcessorStatePageError::Admission)?;
         let runtime = self.runtime.clone();
@@ -170,7 +170,7 @@ impl PublishedUnit {
         windows: WindowPlan,
     ) -> ReadResult<StateCount> {
         let memory = executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(MemoryClass::Commands)
             .await
             .change_context(ProcessorStatePageError::Admission)?;
         let runtime = self.runtime.clone();
@@ -225,7 +225,7 @@ impl PublishedUnit {
             let opened =
                 opening::open_sealed_window(executor, branch.generation.clone(), schemas).await?;
             let memory = executor
-                .reserve_admission(MemoryClass::Bulk)
+                .reserve_admission(MemoryClass::Commands)
                 .await
                 .change_context(ProcessorStatePageError::Admission)?;
             let plan = windows.clone();

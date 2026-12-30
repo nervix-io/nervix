@@ -15,7 +15,7 @@ use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use error_stack::ResultExt as _;
 use indexmap::{Equivalent, IndexMap};
 use nervix_connector::{IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues};
-use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, DataKind};
 use nervix_models::UserName;
 
 use super::*;
@@ -308,7 +308,7 @@ impl RequestIntake {
             self.metrics.clone(),
             runtime.inner.data_plane.ingest_group_idle_flush(),
         )
-        .held_in(runtime.executor())
+        .held_in(self.context.handles.executor())
     }
 
     /// Routes a codec's runs, and flushes their held work even if collecting a run failed.
@@ -863,6 +863,7 @@ impl IngestGroupRows {
 
 /// An ingestor-wide message error, with the row it came from.
 pub(super) struct IngestorMessageError<'a> {
+    pub(super) executor: &'a Executor,
     pub(super) routing: &'a DomainRoutingSnapshot,
     pub(super) domain: &'a DomainName,
     pub(super) ingestor: &'a IngestorName,
@@ -1252,7 +1253,7 @@ impl EntrypointDispatchBatch {
             batches.push(parts.batch);
             metadata_parts.push(parts.metadata);
             keys.extend(parts.keys);
-            acks.extend(parts.acks);
+            acks.extend(parts.acks.into_rows());
         }
         let metadata = RecordMetadataColumns::concat(&metadata_parts);
         let batch_refs = batches.iter().map(Arc::as_ref).collect::<Vec<_>>();
@@ -1421,7 +1422,7 @@ impl EntrypointDispatchBatch {
                 BranchAckBoundary::Preserve => self.acks[*row].clone(),
                 BranchAckBoundary::Reingestor(_) => AckSet::empty(),
             })
-            .collect();
+            .collect::<Vec<_>>();
         let mut batch = match RelayRecordBatch::from_filtered_parts(
             selection.key,
             filtered_batch,
@@ -1442,10 +1443,12 @@ impl EntrypointDispatchBatch {
         match ack_boundary {
             BranchAckBoundary::Preserve => {}
             BranchAckBoundary::Reingestor(AckMode::Attached) => {
-                for (row, ack) in selected_rows.iter().zip(&mut batch.acks) {
-                    *ack = self.acks[*row].attached();
-                    self.acks[*row].ack_success();
+                let mut attached = Vec::with_capacity(selected_rows.len());
+                for row in selected_rows {
+                    attached.push(self.acks[row].attached());
+                    self.acks[row].ack_success();
                 }
+                batch.acks = RowAcks::from(attached);
             }
             BranchAckBoundary::Reingestor(AckMode::Detached) => {
                 for row in selected_rows {
@@ -1544,7 +1547,7 @@ pub(super) async fn prepare_parametrized_entrypoint_input(
         None => decoded_limit,
     };
     let reservation = match ack_timing
-        .keep_alive_while_pending(&acks, executor.reserve(MemoryClass::Relay, charge))
+        .keep_alive_while_pending(&acks, executor.reserve(DataKind::Completion, charge))
         .await
     {
         Ok(reservation) => reservation,
@@ -1601,6 +1604,16 @@ pub(super) async fn prepare_parametrized_entrypoint_input(
     }
 }
 
+/// Target of one hand-off from an ingest boundary to its relay unit's current owner.
+struct UnitOwnerDelivery<'a> {
+    domain: &'a DomainName,
+    relay: &'a RelayName,
+    services: &'a RelayBoundaryServices,
+    unit: Unit,
+    entry: OwnerEntry,
+    executor: &'a Executor,
+}
+
 impl Runtime {
     #[cfg_attr(
         nervix_lint,
@@ -1621,6 +1634,9 @@ impl Runtime {
     /// has installed the route. Each further delivery follows another such change, so the rows go
     /// round at most once per route change that happens while they travel.
     ///
+    /// A delivery to another node encodes its body and stores its records through `executor`, the
+    /// executor of the unit that hands the batch on, or the relay's for a batch it already accepted.
+    ///
     /// The former owner can have admitted the first rows of `batch`, and it reports them alive to
     /// their sources only until it answers them. Whoever handed `batch` over keeps a share of every
     /// row until the last one is in the relay. So once rows follow their unit, every row of `batch`
@@ -1631,6 +1647,7 @@ impl Runtime {
         relay: &RelayName,
         services: &RelayBoundaryServices,
         batch: &RelayRecordBatch,
+        executor: &Executor,
         entry: OwnerEntry,
     ) -> RelayDispatchResult {
         // A producer on another node sent this batch before it applied the drop that removed the
@@ -1657,9 +1674,17 @@ impl Runtime {
                 None => (batch, &[]),
             };
             let delivery = {
-                let delivery = std::pin::pin!(
-                    self.deliver_to_unit_owner(domain, relay, services, pending, unit, entry)
-                );
+                let delivery = std::pin::pin!(self.deliver_to_unit_owner(
+                    UnitOwnerDelivery {
+                        domain,
+                        relay,
+                        services,
+                        unit,
+                        entry,
+                        executor,
+                    },
+                    pending,
+                ));
                 services
                     .remote_ack_timing
                     .keep_alive_while_pending(reported, delivery)
@@ -1673,26 +1698,35 @@ impl Runtime {
         }
     }
 
-    /// Hands `batch` to the owner the route in force names for `unit`: to this node's owner buffer
-    /// of the unit, or in a delivery to the owner on another node.
+    /// Hands `batch` to the owner the route in force names for `target.unit`: to this node's owner
+    /// buffer of the unit, or in a delivery to the owner on another node.
     async fn deliver_to_unit_owner(
         &self,
-        domain: &DomainName,
-        relay: &RelayName,
-        services: &RelayBoundaryServices,
+        target: UnitOwnerDelivery<'_>,
         batch: &RelayRecordBatch,
-        unit: Unit,
-        entry: OwnerEntry,
     ) -> OwnerDelivery {
+        let UnitOwnerDelivery {
+            domain,
+            relay,
+            services,
+            unit,
+            entry,
+            executor,
+        } = target;
         if self.owns_relay_unit(services, unit) {
-            let entered = services.enqueue_owner_batch_as(batch, unit, entry).await;
-            return OwnerDelivery::from(entered);
+            return services
+                .deliver_to_local_owner(domain, relay, batch, unit, entry)
+                .await;
         }
         match entry {
-            OwnerEntry::Produced => services.dispatch_to_owner(domain, relay, batch, unit).await,
+            OwnerEntry::Produced => {
+                services
+                    .dispatch_to_owner(domain, relay, batch, unit, executor)
+                    .await
+            }
             OwnerEntry::Accepted => {
                 services
-                    .forward_accepted_to_owner(domain, relay, batch, unit)
+                    .forward_accepted_to_owner(domain, relay, batch, unit, executor)
                     .await
             }
         }
@@ -1969,7 +2003,7 @@ impl Runtime {
                 .keep_alive_while_pending(
                     rows.acks.as_slice(),
                     evaluate_filter_map_on_batch(
-                        self.executor(),
+                        context.handles.executor(),
                         context.handles.remote_ack_timing(),
                         filter_where,
                         FilterMapOutcomeInputs {
@@ -2008,6 +2042,7 @@ impl Runtime {
                         let acks = std::mem::replace(&mut rows.acks[row], AckSet::empty());
                         collector.input_refused |= self
                             .handle_ingestor_message_error(IngestorMessageError {
+                                executor: context.handles.executor(),
                                 routing,
                                 domain,
                                 ingestor,
@@ -2086,6 +2121,7 @@ impl Runtime {
                 let acks = std::mem::replace(&mut rows.acks[row], AckSet::empty());
                 collector.input_refused |= self
                     .handle_ingestor_message_error(IngestorMessageError {
+                        executor: context.handles.executor(),
                         routing,
                         domain,
                         ingestor,
@@ -2164,7 +2200,7 @@ impl Runtime {
                 .keep_alive_while_pending(
                     rows.acks.as_slice(),
                     evaluate_filter_map_on_batch(
-                        self.executor(),
+                        context.handles.executor(),
                         context.handles.remote_ack_timing(),
                         &output.program,
                         FilterMapOutcomeInputs {
@@ -2268,7 +2304,7 @@ impl Runtime {
                             rows.acks.as_slice(),
                             evaluate_parametrization_program(
                                 ProgramRun {
-                                    executor: self.executor(),
+                                    executor: context.handles.executor(),
                                     now: execution_now,
                                     ack_timing: context.handles.remote_ack_timing(),
                                 },
@@ -2387,6 +2423,7 @@ impl Runtime {
                     .verified("the queue above was filled with one ACK entry per route");
                 let outcome = self
                     .handle_structured_message_error(MessageErrorHandling {
+                        executor: context.handles.executor(),
                         routing: Some(routing),
                         domain,
                         node_kind: ModelKind::Ingestor,
@@ -2458,6 +2495,7 @@ impl Runtime {
             let acks = std::mem::replace(&mut rows.acks[row], AckSet::empty());
             collector.input_refused |= self
                 .handle_ingestor_message_error(IngestorMessageError {
+                    executor: context.handles.executor(),
                     routing,
                     domain: &context.domain,
                     ingestor: &context.ingestor,
@@ -2481,6 +2519,7 @@ impl Runtime {
         handling: IngestorMessageError<'_>,
     ) -> bool {
         let IngestorMessageError {
+            executor,
             routing,
             domain,
             ingestor,
@@ -2495,6 +2534,7 @@ impl Runtime {
         // once.
         let outcome = self
             .handle_structured_message_error(MessageErrorHandling {
+                executor,
                 routing: Some(routing),
                 domain,
                 node_kind: ModelKind::Ingestor,

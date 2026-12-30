@@ -215,6 +215,30 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 		lines = append(lines, diagnosticLine(diagnostic))
 	}
 	switch outcome.DispositionType() {
+	case session.CommandDispositionUserNotFound:
+		refused := new(session.UserNotFound)
+		if err := union(outcome.Disposition, refused); err != nil {
+			return nil, err
+		}
+		lines = append(lines, "USER_NOT_FOUND name="+string(refused.Name()))
+	case session.CommandDispositionPasswordProfileRefused:
+		refused := new(session.PasswordProfileRefused)
+		if err := union(outcome.Disposition, refused); err != nil {
+			return nil, err
+		}
+		reason := refused.Reason()
+		if reason == nil {
+			return nil, errors.New("a password profile refusal has no reason")
+		}
+		lines = append(lines, "PASSWORD_PROFILE_REFUSED reason="+session.EnumNamesPasswordProfileRefusal[*reason])
+	case session.CommandDispositionUserAccessSelfTarget:
+		refused := new(session.UserAccessSelfTarget)
+		if err := union(outcome.Disposition, refused); err != nil {
+			return nil, err
+		}
+		lines = append(lines, "USER_ACCESS_SELF_TARGET name="+string(refused.Name()))
+	case session.CommandDispositionLastEnabledUser:
+		lines = append(lines, "LAST_ENABLED_USER")
 	case session.CommandDispositionLeaderRedirect:
 		redirect := new(session.LeaderRedirect)
 		if err := union(outcome.Disposition, redirect); err != nil {
@@ -272,12 +296,33 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 		}
 		lines = append(lines, changed...)
 	}
+	if warnings := outcome.MemoryWarnings(nil); warnings != nil {
+		warned, err := memoryWarningLines(warnings)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, warned...)
+	}
+	if memory := outcome.DomainMemory(nil); memory != nil {
+		held, err := domainMemoryLines(memory)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, held...)
+	}
 	if status := outcome.ClusterStatus(nil); status != nil {
 		answered, err := clusterStatusLines(status)
 		if err != nil {
 			return nil, err
 		}
 		lines = append(lines, answered...)
+	}
+	if report := outcome.SyncReport(nil); report != nil {
+		synced, err := syncReportLines(report)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, synced...)
 	}
 	if state := outcome.State(nil); state != nil {
 		inspected, err := stateInspectionLines(state)
@@ -289,6 +334,13 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 
 	if labels := outcome.EntityLabels(nil); labels != nil {
 		inspected, err := entityLabelLines(labels)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, inspected...)
+	}
+	if users := outcome.UserInspection(nil); users != nil {
+		inspected, err := userInspectionLines(users)
 		if err != nil {
 			return nil, err
 		}
@@ -378,6 +430,13 @@ func restoreReportLines(report *session.RestoreReport) ([]string, error) {
 		lines = append(lines, fmt.Sprintf(
 			"RESTORE_DOMAIN source=%s domain=%s resource_versions=%d models=%d planned_models=%s",
 			domain.Source(), domain.Domain(), domain.ResourceVersions(), domain.Models(), planned))
+		if warnings := domain.AppliedMemoryWarnings(nil); warnings != nil {
+			warned, err := memoryWarningLines(warnings)
+			if err != nil {
+				return nil, err
+			}
+			lines = append(lines, warned...)
+		}
 	}
 	for index := 0; index < report.StepsLength(); index++ {
 		step := new(session.RestoreStepReport)
@@ -408,7 +467,8 @@ func entityText(entity *session.NodeRef) (string, error) {
 	return fmt.Sprintf("%s/%s", session.EnumNamesModelKind[*entity.Kind()], entity.Name()), nil
 }
 
-// clusterStatusLines renders the node that answered a cluster status and the graphs it loaded.
+// clusterStatusLines renders the node that answered a cluster status, the graphs it loaded, and
+// any under-replicated stateful units.
 func clusterStatusLines(status *session.ClusterStatus) ([]string, error) {
 	graphs := status.Graphs(nil)
 	if graphs == nil {
@@ -419,16 +479,35 @@ func clusterStatusLines(status *session.ClusterStatus) ([]string, error) {
 		loaded = fmt.Sprintf("%d", *revision)
 	}
 	lines := []string{fmt.Sprintf("CLUSTER_STATUS node=%s loaded_revision=%s", status.Node(), loaded)}
-	refused := graphs.Refused(nil)
-	if refused == nil {
-		return lines, nil
+	if refused := graphs.Refused(nil); refused != nil {
+		revision := refused.Revision()
+		if revision == nil {
+			return nil, errors.New("refused graphs lack their revision")
+		}
+		lines = append(lines, fmt.Sprintf("REFUSED_GRAPHS revision=%d domain=%s reason=%s",
+			*revision, refused.Domain(), text(refused.Reason())))
 	}
-	revision := refused.Revision()
-	if revision == nil {
-		return nil, errors.New("refused graphs lack their revision")
+	for index := 0; index < status.UnderReplicatedUnitsLength(); index++ {
+		entry := new(session.UnderReplicatedUnit)
+		if !status.UnderReplicatedUnits(entry, index) {
+			return nil, errors.New("an under-replicated unit entry is missing")
+		}
+		entity, err := entityText(entry.Node(nil))
+		if err != nil {
+			return nil, err
+		}
+		placement, err := statePlacement(entry.UnitType(), entry.Unit)
+		if err != nil {
+			return nil, err
+		}
+		if entry.Replicas() >= entry.RequestedReplicas() {
+			return nil, errors.New("an under-replicated unit must have replicas < requested_replicas")
+		}
+		lines = append(lines, fmt.Sprintf(
+			"UNDER_REPLICATED domain=%s entity=%s placement=%s replicas=%d requested_replicas=%d",
+			entry.Domain(), entity, placement, entry.Replicas(), entry.RequestedReplicas()))
 	}
-	return append(lines, fmt.Sprintf("REFUSED_GRAPHS revision=%d domain=%s reason=%s",
-		*revision, refused.Domain(), text(refused.Reason()))), nil
+	return lines, nil
 }
 
 // dropReportLines renders what dropping entities discarded, by entity and kind.
@@ -605,6 +684,369 @@ func stateChangeLines(report *session.StateChangeReport) ([]string, error) {
 			placement, branch, session.EnumNamesStateChangeFailure[*failed.Failure()]))
 	}
 	return append(lines, fmt.Sprintf("STATE_CHANGE_NOT_SHOWN branches=%d", report.FailedBranchesNotShown())), nil
+}
+
+// syncReplicasText renders how many replicas of each partition a SYNC asked for.
+func syncReplicasText(kind session.SyncReplicas, read func(*flatbuffers.Table) bool) (string, error) {
+	switch kind {
+	case session.SyncReplicasCountedReplicas:
+		counted := new(session.CountedReplicas)
+		if err := union(read, counted); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("replicas:%d", counted.Count()), nil
+	case session.SyncReplicasAllReplicas:
+		return "replicas:all", nil
+	default:
+		return "", fmt.Errorf("undeclared sync replicas %d", kind)
+	}
+}
+
+// syncLevelText renders where a SYNC asked the state of every partition to be, and on what.
+func syncLevelText(report *session.SyncReport) (string, error) {
+	switch report.LevelType() {
+	case session.SyncLevelSyncDurableToOwner:
+		return "durable:owner", nil
+	case session.SyncLevelSyncDurableToReplicas:
+		level := new(session.SyncDurableToReplicas)
+		if err := union(report.Level, level); err != nil {
+			return "", err
+		}
+		replicas, err := syncReplicasText(level.ReplicasType(), level.Replicas)
+		if err != nil {
+			return "", err
+		}
+		return "durable:" + replicas, nil
+	case session.SyncLevelSyncInMemoryToReplicas:
+		level := new(session.SyncInMemoryToReplicas)
+		if err := union(report.Level, level); err != nil {
+			return "", err
+		}
+		replicas, err := syncReplicasText(level.ReplicasType(), level.Replicas)
+		if err != nil {
+			return "", err
+		}
+		return "memory:" + replicas, nil
+	default:
+		return "", fmt.Errorf("undeclared sync level %d", report.LevelType())
+	}
+}
+
+// syncEndingText renders how a SYNC ended and what called it off.
+func syncEndingText(report *session.SyncReport) (string, error) {
+	switch report.EndingType() {
+	case session.SyncEndingSyncReached:
+		return "reached", nil
+	case session.SyncEndingSyncFailed:
+		return "failed", nil
+	case session.SyncEndingSyncCancelled:
+	default:
+		return "", fmt.Errorf("undeclared sync ending %d", report.EndingType())
+	}
+	cancelled := new(session.SyncCancelled)
+	if err := union(report.Ending, cancelled); err != nil {
+		return "", err
+	}
+	switch cancelled.ByType() {
+	case session.SyncCancellationSyncCancelRequested:
+		return "cancelled by=request", nil
+	case session.SyncCancellationSyncLimitPassed:
+		limit := new(session.SyncLimitPassed)
+		if err := union(cancelled.By, limit); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("cancelled by=limit:%d", limit.AfterNanos()), nil
+	case session.SyncCancellationSyncDomainStopped:
+		return "cancelled by=stop", nil
+	case session.SyncCancellationSyncLeadershipLost:
+		return "cancelled by=leadership", nil
+	default:
+		return "", fmt.Errorf("undeclared sync cancellation %d", cancelled.ByType())
+	}
+}
+
+// ownershipStatesText renders a non-empty set of states in the order the frame lists them.
+func ownershipStatesText(length int, state func(int) session.OwnershipStateComponent) (string, error) {
+	if length == 0 {
+		return "", errors.New("a sync report names no state")
+	}
+	names := make([]string, 0, length)
+	for index := 0; index < length; index++ {
+		name, declared := session.EnumNamesOwnershipStateComponent[state(index)]
+		if !declared {
+			return "", fmt.Errorf("undeclared state %d", state(index))
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, ","), nil
+}
+
+// syncWaitText renders what an unfinished partition was still waiting for.
+func syncWaitText(cancelled *session.PartitionCancelled) (string, error) {
+	switch cancelled.WaitingForType() {
+	case session.SyncWaitSyncWaitNoOwner:
+		return "no-owner", nil
+	case session.SyncWaitSyncWaitOwner:
+		return "owner", nil
+	case session.SyncWaitSyncWaitSave:
+		save := new(session.SyncWaitSave)
+		if err := union(cancelled.WaitingFor, save); err != nil {
+			return "", err
+		}
+		states, err := ownershipStatesText(save.StatesLength(), save.States)
+		return "save:" + states, err
+	case session.SyncWaitSyncWaitCapacity:
+		capacity := new(session.SyncWaitCapacity)
+		if err := union(cancelled.WaitingFor, capacity); err != nil {
+			return "", err
+		}
+		states, err := ownershipStatesText(capacity.StatesLength(), capacity.States)
+		return "capacity:" + states, err
+	case session.SyncWaitSyncWaitServers:
+		servers := new(session.SyncWaitServers)
+		if err := union(cancelled.WaitingFor, servers); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("servers:%d", servers.Assigned()), nil
+	case session.SyncWaitSyncWaitReplicas:
+		replicas := new(session.SyncWaitReplicas)
+		if err := union(cancelled.WaitingFor, replicas); err != nil {
+			return "", err
+		}
+		if replicas.NodesLength() == 0 {
+			return "", errors.New("a sync report names no server it waited for")
+		}
+		names := make([]string, 0, replicas.NodesLength())
+		for index := 0; index < replicas.NodesLength(); index++ {
+			names = append(names, string(replicas.Nodes(index)))
+		}
+		return "replicas:" + strings.Join(names, ","), nil
+	default:
+		return "", fmt.Errorf("undeclared sync wait %d", cancelled.WaitingForType())
+	}
+}
+
+// partitionOutcomeText renders whether one partition reached the level, and why not.
+func partitionOutcomeText(partition *session.PartitionSync) (string, error) {
+	switch partition.OutcomeType() {
+	case session.PartitionSyncOutcomePartitionReached:
+		return "reached", nil
+	case session.PartitionSyncOutcomePartitionFailed:
+		failed := new(session.PartitionFailed)
+		if err := union(partition.Outcome, failed); err != nil {
+			return "", err
+		}
+		if failed.Reason() == nil {
+			return "", errors.New("a failed partition lacks its reason")
+		}
+		return "failed reason=" + session.EnumNamesSyncFailure[*failed.Reason()], nil
+	case session.PartitionSyncOutcomePartitionCancelled:
+		cancelled := new(session.PartitionCancelled)
+		if err := union(partition.Outcome, cancelled); err != nil {
+			return "", err
+		}
+		wait, err := syncWaitText(cancelled)
+		return "cancelled waiting_for=" + wait, err
+	default:
+		return "", fmt.Errorf("undeclared partition outcome %d", partition.OutcomeType())
+	}
+}
+
+// syncReportLines renders how a SYNC ended, how far each partition came and what no save covers.
+func syncReportLines(report *session.SyncReport) ([]string, error) {
+	level, err := syncLevelText(report)
+	if err != nil {
+		return nil, err
+	}
+	ending, err := syncEndingText(report)
+	if err != nil {
+		return nil, err
+	}
+	lines := []string{fmt.Sprintf("SYNC domain=%s level=%s ending=%s", report.Domain(), level, ending)}
+	for index := 0; index < report.PartitionsLength(); index++ {
+		partition := new(session.PartitionSync)
+		if !report.Partitions(partition, index) {
+			return nil, errors.New("a sync report lacks a partition")
+		}
+		entity, err := entityText(partition.Entity(nil))
+		if err != nil {
+			return nil, err
+		}
+		unit, err := statePlacement(partition.UnitType(), partition.Unit)
+		if err != nil {
+			return nil, err
+		}
+		outcome, err := partitionOutcomeText(partition)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf(
+			"SYNC_PARTITION entity=%s unit=%s owner=%s confirmed=%d asked=%d outcome=%s",
+			entity, unit, orNone(partition.Owner()), partition.Confirmed(), partition.Asked(), outcome))
+	}
+	for index := 0; index < report.UnsavedLength(); index++ {
+		unsaved := new(session.UnsavedStates)
+		if !report.Unsaved(unsaved, index) {
+			return nil, errors.New("a sync report lacks a graph node with unsaved states")
+		}
+		entity, err := entityText(unsaved.Entity(nil))
+		if err != nil {
+			return nil, err
+		}
+		states, err := ownershipStatesText(unsaved.StatesLength(), unsaved.States)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("UNSAVED entity=%s states=%s", entity, states))
+	}
+	return lines, nil
+}
+
+// controlGroupText renders one control group as its hierarchy and its path.
+func controlGroupText(group *session.ControlGroup) (string, error) {
+	if group == nil || group.Hierarchy() == nil {
+		return "", errors.New("a control group lacks its hierarchy")
+	}
+	return session.EnumNamesNodeControlGroupHierarchy[*group.Hierarchy()] + ":" + text(group.Path()), nil
+}
+
+// memoryRoomBoundText renders what bounds the room of a server.
+func memoryRoomBoundText(room *session.MemoryRoom) (string, error) {
+	switch room.BoundType() {
+	case session.MemoryRoomBoundDataRoom:
+		return "data", nil
+	case session.MemoryRoomBoundAvailableRamRoom:
+		return "available_ram", nil
+	case session.MemoryRoomBoundControlGroupRoom:
+		bound := new(session.ControlGroupRoom)
+		if err := union(room.Bound, bound); err != nil {
+			return "", err
+		}
+		return controlGroupText(bound.Group(nil))
+	default:
+		return "", fmt.Errorf("undeclared bound of a memory room %d", room.BoundType())
+	}
+}
+
+// memoryFigureText renders a figure that a server could not read.
+func memoryFigureText(missing *session.MissingMemoryFigure) (string, error) {
+	switch missing.FigureType() {
+	case session.MemoryFigureAvailableRamFigure:
+		return "available_ram", nil
+	case session.MemoryFigureControlGroupsFigure:
+		return "control_groups", nil
+	case session.MemoryFigureControlGroupFigure:
+		figure := new(session.ControlGroupFigure)
+		if err := union(missing.Figure, figure); err != nil {
+			return "", err
+		}
+		if figure.Kind() == nil {
+			return "", errors.New("a control group figure lacks its kind")
+		}
+		group, err := controlGroupText(figure.Group(nil))
+		if err != nil {
+			return "", err
+		}
+		return session.EnumNamesControlGroupFigureKind[*figure.Kind()] + ":" + group, nil
+	default:
+		return "", fmt.Errorf("undeclared memory figure %d", missing.FigureType())
+	}
+}
+
+// plannedMemoryText renders a figure of a plan: its bytes, and whether more can be needed.
+func plannedMemoryText(planned *session.PlannedMemory) (string, error) {
+	if planned == nil {
+		return "", errors.New("a planned figure is missing")
+	}
+	return fmt.Sprintf("planned=%d at_least=%t", planned.KnownBytes(), planned.AtLeast()), nil
+}
+
+// memoryShortfallLines renders a server that lacks room, and what a change adds to it.
+func memoryShortfallLines(shortfall *session.ServerShortfall) ([]string, error) {
+	room := shortfall.Room(nil)
+	if room == nil {
+		return nil, errors.New("a shortfall lacks the room of its server")
+	}
+	bound, err := memoryRoomBoundText(room)
+	if err != nil {
+		return nil, err
+	}
+	lines := []string{fmt.Sprintf("MEMORY_SHORT server=%s room=%d bound=%s", shortfall.Server(), room.Bytes(), bound)}
+	for index := 0; index < room.MissingLength(); index++ {
+		missing := new(session.MissingMemoryFigure)
+		if !room.Missing(missing, index) || missing.Reason() == nil {
+			return nil, errors.New("a missing memory figure lacks its reason")
+		}
+		figure, err := memoryFigureText(missing)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("MEMORY_ROOM_MISSING figure=%s reason=%s",
+			figure, session.EnumNamesNodeUnmeasuredReason[*missing.Reason()]))
+	}
+	for index := 0; index < shortfall.NodesLength(); index++ {
+		node := new(session.NodeShortfall)
+		if !shortfall.Nodes(node, index) || node.Basis() == nil {
+			return nil, errors.New("a graph node of a shortfall lacks its basis")
+		}
+		entity, err := entityText(node.Node(nil))
+		if err != nil {
+			return nil, err
+		}
+		planned, err := plannedMemoryText(node.Planned(nil))
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("MEMORY_SHORT_NODE entity=%s units=%d %s basis=%s elsewhere=%s",
+			entity, node.Units(), planned, session.EnumNamesPlanBasis[*node.Basis()], orNone(node.Elsewhere())))
+	}
+	return lines, nil
+}
+
+// memoryWarningLines renders what a change is planned to need that its servers lack, and what is not
+// known yet.
+func memoryWarningLines(warnings *session.MemoryWarnings) ([]string, error) {
+	var lines []string
+	for index := 0; index < warnings.ShortfallsLength(); index++ {
+		shortfall := new(session.ServerShortfall)
+		if !warnings.Shortfalls(shortfall, index) {
+			return nil, errors.New("a shortfall is missing")
+		}
+		short, err := memoryShortfallLines(shortfall)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, short...)
+	}
+	for index := 0; index < warnings.AwaitingLength(); index++ {
+		awaiting := new(session.AwaitingMemory)
+		if !warnings.Awaiting(awaiting, index) || awaiting.Basis() == nil {
+			return nil, errors.New("a graph node that awaits its partitions lacks its basis")
+		}
+		entity, err := entityText(awaiting.Node(nil))
+		if err != nil {
+			return nil, err
+		}
+		planned, err := plannedMemoryText(awaiting.Planned(nil))
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("MEMORY_AWAITING entity=%s %s basis=%s",
+			entity, planned, session.EnumNamesPlanBasis[*awaiting.Basis()]))
+	}
+	for index := 0; index < warnings.CrowdedLength(); index++ {
+		crowded := new(session.CrowdedParametrizer)
+		if !warnings.Crowded(crowded, index) {
+			return nil, errors.New("a crowded parametrizer is missing")
+		}
+		lines = append(lines, crowdedParametrizerLine(crowded))
+	}
+	return lines, nil
+}
+
+func crowdedParametrizerLine(crowded *session.CrowdedParametrizer) string {
+	return fmt.Sprintf("MEMORY_CROWDED parametrizer=%s partitions=%d max_branches=%d",
+		crowded.Parametrizer(), crowded.Partitions(), crowded.MaxBranches())
 }
 
 // uploadLines renders one frame of a resource upload stream.
@@ -837,23 +1279,45 @@ func submissionRowsLines(id uint64, part *session.SubmissionRowsPart) ([]string,
 		}
 		previous = entry.Row()
 		var cause string
+		var retryAfter *int64
 		switch *entry.Result() {
 		case session.SubmissionRowResultAckTimedOut:
+			if entry.RetryAfterNanos() != nil {
+				return nil, errors.New("a non-throttled row carries retry_after_nanos")
+			}
 			cause = "ack_timed_out"
 		case session.SubmissionRowResultRejected:
+			if entry.RetryAfterNanos() != nil {
+				return nil, errors.New("a non-throttled row carries retry_after_nanos")
+			}
 			cause = "rejected"
 		case session.SubmissionRowResultInterrupted:
-			if len(entry.Message()) != 0 {
-				return nil, errors.New("an interrupted row carries a message")
+			if len(entry.Message()) != 0 || entry.RetryAfterNanos() != nil {
+				return nil, errors.New("an interrupted row carries a message or retry_after_nanos")
 			}
 			cause = "interrupted"
+		case session.SubmissionRowResultThrottled:
+			if len(entry.Message()) != 0 || entry.RetryAfterNanos() == nil || *entry.RetryAfterNanos() < 0 {
+				return nil, errors.New("a throttled row requires empty message and non-negative retry_after_nanos")
+			}
+			cause = "throttled"
+			retryAfter = entry.RetryAfterNanos()
+		case session.SubmissionRowResultNotTaken:
+			if len(entry.Message()) != 0 || entry.RetryAfterNanos() != nil {
+				return nil, errors.New("a not_taken row carries a message or retry_after_nanos")
+			}
+			cause = "not_taken"
 		default:
 			return nil, fmt.Errorf("undeclared submission row result %d", *entry.Result())
 		}
 		if len(entry.Message()) > 256 {
 			return nil, errors.New("submission row message exceeds its bound")
 		}
-		lines = append(lines, fmt.Sprintf("ROW %d %s message=%s", entry.Row(), cause, text(entry.Message())))
+		if retryAfter != nil {
+			lines = append(lines, fmt.Sprintf("ROW %d %s retry_after_nanos=%d message=%s", entry.Row(), cause, *retryAfter, text(entry.Message())))
+		} else {
+			lines = append(lines, fmt.Sprintf("ROW %d %s message=%s", entry.Row(), cause, text(entry.Message())))
+		}
 	}
 	return lines, nil
 }
@@ -947,7 +1411,23 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 		if nanos := value.CommandRetryValidityNanos(); nanos != nil {
 			validity = fmt.Sprintf("%d", *nanos)
 		}
-		return []string{fmt.Sprintf("EVENT SESSION_OPENED frame=%d transfer=%d depth=%d entries=%d string=%d snapshot_interval_nanos=%d command_retry_validity_nanos=%s web_console_request_timeout_nanos=%d web_console_connect_timeout_nanos=%d web_console_retry_backoff_nanos=%d web_console_retry_max_backoff_nanos=%d web_console_restoration_backoff_nanos=%d web_console_restore_frame_capacity=%d", *value.FrameBytes(), *value.TransferBytes(), *value.NestingDepth(), *value.CollectionEntries(), *value.StringBytes(), *value.SnapshotIntervalNanos(), validity, *value.WebConsoleRequestTimeoutNanos(), *value.WebConsoleConnectTimeoutNanos(), *value.WebConsoleRetryBackoffNanos(), *value.WebConsoleRetryMaxBackoffNanos(), *value.WebConsoleRestorationBackoffNanos(), *value.WebConsoleRestoreFrameCapacity())}, nil
+		revision := value.CredentialRevision()
+		if revision == nil {
+			return nil, errors.New("a session opening has no credential revision")
+		}
+		return []string{fmt.Sprintf("EVENT SESSION_OPENED frame=%d transfer=%d depth=%d entries=%d string=%d credential_revision=%d snapshot_interval_nanos=%d command_retry_validity_nanos=%s web_console_request_timeout_nanos=%d web_console_connect_timeout_nanos=%d web_console_retry_backoff_nanos=%d web_console_retry_max_backoff_nanos=%d web_console_restoration_backoff_nanos=%d web_console_restore_frame_capacity=%d", *value.FrameBytes(), *value.TransferBytes(), *value.NestingDepth(), *value.CollectionEntries(), *value.StringBytes(), *revision, *value.SnapshotIntervalNanos(), validity, *value.WebConsoleRequestTimeoutNanos(), *value.WebConsoleConnectTimeoutNanos(), *value.WebConsoleRetryBackoffNanos(), *value.WebConsoleRetryMaxBackoffNanos(), *value.WebConsoleRestorationBackoffNanos(), *value.WebConsoleRestoreFrameCapacity())}, nil
+	case session.ServerBodySessionEnding:
+		ending := new(session.SessionEnding)
+		if err := union(message.Body, ending); err != nil {
+			return nil, err
+		}
+		if ending.ReasonType() != session.SessionEndReasonAuthenticationRevoked {
+			return nil, errors.New("the corpus session must end with revoked authentication")
+		}
+		if err := union(ending.Reason, new(session.AuthenticationRevoked)); err != nil {
+			return nil, err
+		}
+		return []string{"EVENT SESSION_ENDING reason=AuthenticationRevoked"}, nil
 	case session.ServerBodyReply:
 		value := new(session.Reply)
 		if err := union(message.Body, value); err != nil {
@@ -2236,6 +2716,316 @@ func entityLabelLines(value *session.EntityLabelsInspection) ([]string, error) {
 	return lines, nil
 }
 
+// unionRead reads the value of one union field into a table.
+type unionRead = func(*flatbuffers.Table) bool
+
+// nodeUnmeasured renders the reason a memory reading has no value for one figure.
+func nodeUnmeasured(read unionRead) (string, error) {
+	unmeasured := new(session.NodeUnmeasured)
+	if err := union(read, unmeasured); err != nil {
+		return "", err
+	}
+	if unmeasured.Reason() == nil {
+		return "", errors.New("a missing memory figure lacks its reason")
+	}
+	return session.EnumNamesNodeUnmeasuredReason[*unmeasured.Reason()], nil
+}
+
+// nodeBytesMeasurement renders one figure of a memory reading, or the reason it has none.
+func nodeBytesMeasurement(kind session.NodeBytesMeasurement, read unionRead) (string, error) {
+	switch kind {
+	case session.NodeBytesMeasurementNodeMeasuredBytes:
+		measured := new(session.NodeMeasuredBytes)
+		if err := union(read, measured); err != nil {
+			return "", err
+		}
+		if measured.Bytes() == nil {
+			return "", errors.New("a memory figure lacks its bytes")
+		}
+		return fmt.Sprintf("%d", *measured.Bytes()), nil
+	case session.NodeBytesMeasurementNodeUnmeasured:
+		return nodeUnmeasured(read)
+	default:
+		return "", fmt.Errorf("undeclared memory figure %d", kind)
+	}
+}
+
+func nodeControlGroupLine(memory *session.NodeControlGroupMemory) (string, error) {
+	if memory.Hierarchy() == nil {
+		return "", errors.New("a control group lacks its hierarchy")
+	}
+	limit, err := nodeBytesMeasurement(memory.LimitType(), memory.Limit)
+	if err != nil {
+		return "", err
+	}
+	used, err := nodeBytesMeasurement(memory.UsedType(), memory.Used)
+	if err != nil {
+		return "", err
+	}
+	cache, err := nodeBytesMeasurement(memory.FileCacheType(), memory.FileCache)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("NODE_CONTROL_GROUP hierarchy=%s path=%s limit=%s used=%s file_cache=%s",
+		session.EnumNamesNodeControlGroupHierarchy[*memory.Hierarchy()], text(memory.Path()), limit, used, cache), nil
+}
+
+func nodeControlGroupLines(reading *session.NodeMemoryReading) ([]string, error) {
+	switch reading.ControlGroupsType() {
+	case session.NodeControlGroupsMeasurementNodeControlGroups:
+		groups := new(session.NodeControlGroups)
+		if err := union(reading.ControlGroups, groups); err != nil {
+			return nil, err
+		}
+		lines := []string{fmt.Sprintf("NODE_CONTROL_GROUPS %d", groups.GroupsLength())}
+		for index := 0; index < groups.GroupsLength(); index++ {
+			memory := new(session.NodeControlGroupMemory)
+			if !groups.Groups(memory, index) {
+				return nil, errors.New("a memory reading lacks a control group")
+			}
+			line, err := nodeControlGroupLine(memory)
+			if err != nil {
+				return nil, err
+			}
+			lines = append(lines, line)
+		}
+		return lines, nil
+	case session.NodeControlGroupsMeasurementNodeUnmeasured:
+		reason, err := nodeUnmeasured(reading.ControlGroups)
+		if err != nil {
+			return nil, err
+		}
+		return []string{"NODE_CONTROL_GROUPS " + reason}, nil
+	default:
+		return nil, fmt.Errorf("undeclared control groups %d", reading.ControlGroupsType())
+	}
+}
+
+func nodeMemoryReadingLines(reading *session.NodeMemoryReading) ([]string, error) {
+	incarnation, observedAt, dataLimit := reading.Incarnation(), reading.ObservedAt(), reading.DataLimit()
+	if incarnation == nil || observedAt == nil || dataLimit == nil {
+		return nil, errors.New("a memory reading lacks its run, time or limit")
+	}
+	available, err := nodeBytesMeasurement(reading.AvailableRamType(), reading.AvailableRam)
+	if err != nil {
+		return nil, err
+	}
+	held := reading.Held(nil)
+	if held == nil || held.Total() == nil {
+		return nil, errors.New("held memory lacks its total")
+	}
+	lines := []string{
+		fmt.Sprintf("NODE_MEMORY incarnation=%d observed_at=%d data_limit=%d available_ram=%s",
+			*incarnation, *observedAt, *dataLimit, available),
+		fmt.Sprintf("NODE_HELD_MEMORY total=%d", *held.Total()),
+	}
+	for position := 0; position < held.LinesLength(); position++ {
+		line := new(session.NodeHeldMemoryLine)
+		if !held.Lines(line, position) || line.Holder() == nil || line.Bytes() == nil {
+			return nil, errors.New("a held memory line lacks its holder or bytes")
+		}
+		lines = append(lines, fmt.Sprintf("NODE_HELD_LINE holder=%s bytes=%d",
+			session.EnumNamesNodeHeldMemoryHolder[*line.Holder()], *line.Bytes()))
+	}
+	groups, err := nodeControlGroupLines(reading)
+	if err != nil {
+		return nil, err
+	}
+	return append(lines, groups...), nil
+}
+
+func nodeMemoryLines(row *session.NodeInspectionRow) ([]string, error) {
+	switch row.MemoryType() {
+	case session.NodeMemoryNONE:
+		return nil, nil
+	case session.NodeMemoryNodeMemoryReading:
+		reading := new(session.NodeMemoryReading)
+		if err := union(row.Memory, reading); err != nil {
+			return nil, err
+		}
+		return nodeMemoryReadingLines(reading)
+	case session.NodeMemoryNodeMemoryUnavailable:
+		unavailable := new(session.NodeMemoryUnavailable)
+		if err := union(row.Memory, unavailable); err != nil {
+			return nil, err
+		}
+		return []string{"NODE_MEMORY unavailable=" + text(unavailable.Reason())}, nil
+	default:
+		return nil, fmt.Errorf("undeclared node memory %d", row.MemoryType())
+	}
+}
+
+// nodeUndetected renders the reason a detected property holds no value.
+func nodeUndetected(read unionRead) (string, error) {
+	undetected := new(session.NodeUndetected)
+	if err := union(read, undetected); err != nil {
+		return "", err
+	}
+	if undetected.Reason() == nil {
+		return "", errors.New("an undetected property lacks its reason")
+	}
+	return session.EnumNamesNodeUndetectedReason[*undetected.Reason()], nil
+}
+
+func nodeTextDetection(kind session.NodeTextDetection, read unionRead) (string, error) {
+	switch kind {
+	case session.NodeTextDetectionNodeDetectedText:
+		detected := new(session.NodeDetectedText)
+		if err := union(read, detected); err != nil {
+			return "", err
+		}
+		return text(detected.Value()), nil
+	case session.NodeTextDetectionNodeUndetected:
+		return nodeUndetected(read)
+	default:
+		return "", fmt.Errorf("undeclared text detection %d", kind)
+	}
+}
+
+func nodeBytesDetection(kind session.NodeBytesDetection, read unionRead) (string, error) {
+	switch kind {
+	case session.NodeBytesDetectionNodeDetectedBytes:
+		detected := new(session.NodeDetectedBytes)
+		if err := union(read, detected); err != nil {
+			return "", err
+		}
+		if detected.Bytes() == nil {
+			return "", errors.New("a detected size lacks its bytes")
+		}
+		return fmt.Sprintf("%d", *detected.Bytes()), nil
+	case session.NodeBytesDetectionNodeUndetected:
+		return nodeUndetected(read)
+	default:
+		return "", fmt.Errorf("undeclared bytes detection %d", kind)
+	}
+}
+
+func nodeGpuInstanceDetection(partition *session.NodeGpuPartition) (string, error) {
+	switch partition.InstanceType() {
+	case session.NodeGpuInstanceDetectionNodeDetectedGpuInstance:
+		detected := new(session.NodeDetectedGpuInstance)
+		if err := union(partition.Instance, detected); err != nil {
+			return "", err
+		}
+		if detected.Number() == nil {
+			return "", errors.New("a GPU instance lacks its number")
+		}
+		return fmt.Sprintf("%d", *detected.Number()), nil
+	case session.NodeGpuInstanceDetectionNodeUndetected:
+		return nodeUndetected(partition.Instance)
+	default:
+		return "", fmt.Errorf("undeclared GPU instance %d", partition.InstanceType())
+	}
+}
+
+func nodeGpuPartitionLine(partition *session.NodeGpuPartition) (string, error) {
+	uuid, err := nodeTextDetection(partition.UuidType(), partition.Uuid)
+	if err != nil {
+		return "", err
+	}
+	instance, err := nodeGpuInstanceDetection(partition)
+	if err != nil {
+		return "", err
+	}
+	memory, err := nodeBytesDetection(partition.MemoryType(), partition.Memory)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("NODE_GPU_PARTITION uuid=%s instance=%s memory=%s", uuid, instance, memory), nil
+}
+
+func nodePartitionedGpuLines(uuid string, memory *session.NodePartitionedGpuMemory) ([]string, error) {
+	bytes, err := nodeBytesDetection(memory.BytesType(), memory.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	switch memory.PartitionsType() {
+	case session.NodeGpuPartitionsDetectionNodeGpuPartitions:
+		partitions := new(session.NodeGpuPartitions)
+		if err := union(memory.Partitions, partitions); err != nil {
+			return nil, err
+		}
+		lines := []string{fmt.Sprintf("NODE_GPU uuid=%s partitioned=%s partitions=%d",
+			uuid, bytes, partitions.PartitionsLength())}
+		for index := 0; index < partitions.PartitionsLength(); index++ {
+			partition := new(session.NodeGpuPartition)
+			if !partitions.Partitions(partition, index) {
+				return nil, errors.New("a GPU lacks a partition")
+			}
+			line, err := nodeGpuPartitionLine(partition)
+			if err != nil {
+				return nil, err
+			}
+			lines = append(lines, line)
+		}
+		return lines, nil
+	case session.NodeGpuPartitionsDetectionNodeUndetected:
+		reason, err := nodeUndetected(memory.Partitions)
+		if err != nil {
+			return nil, err
+		}
+		return []string{fmt.Sprintf("NODE_GPU uuid=%s partitioned=%s partitions=%s", uuid, bytes, reason)}, nil
+	default:
+		return nil, fmt.Errorf("undeclared GPU partitions %d", memory.PartitionsType())
+	}
+}
+
+func nodeGpuDeviceLines(device *session.NodeGpuDevice) ([]string, error) {
+	uuid, err := nodeTextDetection(device.UuidType(), device.Uuid)
+	if err != nil {
+		return nil, err
+	}
+	switch device.MemoryType() {
+	case session.NodeGpuMemoryNodeDedicatedGpuMemory:
+		memory := new(session.NodeDedicatedGpuMemory)
+		if err := union(device.Memory, memory); err != nil {
+			return nil, err
+		}
+		bytes, err := nodeBytesDetection(memory.BytesType(), memory.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		return []string{fmt.Sprintf("NODE_GPU uuid=%s dedicated=%s", uuid, bytes)}, nil
+	case session.NodeGpuMemoryNodePartitionedGpuMemory:
+		memory := new(session.NodePartitionedGpuMemory)
+		if err := union(device.Memory, memory); err != nil {
+			return nil, err
+		}
+		return nodePartitionedGpuLines(uuid, memory)
+	case session.NodeGpuMemoryNodeHostRamGpuMemory:
+		return []string{fmt.Sprintf("NODE_GPU uuid=%s host_ram", uuid)}, nil
+	default:
+		return nil, fmt.Errorf("undeclared GPU memory %d", device.MemoryType())
+	}
+}
+
+func nodeGpuLines(properties *session.NodeDetectedProperties) ([]string, error) {
+	switch properties.GpusType() {
+	case session.NodeGpuInventoryNodeGpuDevices:
+	case session.NodeGpuInventoryNodeNoGpuDevice, session.NodeGpuInventoryNodeUndetected:
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("undeclared GPU inventory %d", properties.GpusType())
+	}
+	inventory := new(session.NodeGpuDevices)
+	if err := union(properties.Gpus, inventory); err != nil {
+		return nil, err
+	}
+	var lines []string
+	for index := 0; index < inventory.DevicesLength(); index++ {
+		device := new(session.NodeGpuDevice)
+		if !inventory.Devices(device, index) {
+			return nil, errors.New("a GPU inventory lacks a device")
+		}
+		rendered, err := nodeGpuDeviceLines(device)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, rendered...)
+	}
+	return lines, nil
+}
+
 func nodeInspectionLines(value *session.NodeInspection) ([]string, error) {
 	var lines []string
 	for index := 0; index < value.NodesLength(); index++ {
@@ -2256,45 +3046,28 @@ func nodeInspectionLines(value *session.NodeInspection) ([]string, error) {
 			}
 			lines = append(lines, fmt.Sprintf("NODE_LOSS incarnation=%d since=%d term=%d", *incarnation, *since, *term))
 		}
-		switch row.HeldMemoryType() {
-		case session.NodeHeldMemoryNONE:
-		case session.NodeHeldMemoryNodeHeldMemoryReport:
-			report := new(session.NodeHeldMemoryReport)
-			if err := union(row.HeldMemory, report); err != nil {
-				return nil, err
-			}
-			if report.Total() == nil {
-				return nil, errors.New("held memory lacks its total")
-			}
-			lines = append(lines, fmt.Sprintf("NODE_HELD_MEMORY total=%d", *report.Total()))
-			for position := 0; position < report.LinesLength(); position++ {
-				line := new(session.NodeHeldMemoryLine)
-				if !report.Lines(line, position) || line.Holder() == nil || line.Bytes() == nil {
-					return nil, errors.New("a held memory line lacks its holder or bytes")
-				}
-				lines = append(lines, fmt.Sprintf("NODE_HELD_LINE holder=%s bytes=%d",
-					session.EnumNamesNodeHeldMemoryHolder[*line.Holder()], *line.Bytes()))
-			}
-		case session.NodeHeldMemoryNodeHeldMemoryUnavailable:
-			unavailable := new(session.NodeHeldMemoryUnavailable)
-			if err := union(row.HeldMemory, unavailable); err != nil {
-				return nil, err
-			}
-			lines = append(lines, fmt.Sprintf("NODE_HELD_MEMORY unavailable=%s", text(unavailable.Reason())))
-		default:
-			return nil, fmt.Errorf("undeclared held memory %d", row.HeldMemoryType())
+		memory, err := nodeMemoryLines(row)
+		if err != nil {
+			return nil, err
 		}
+		lines = append(lines, memory...)
 		record := row.Record(nil)
 		if record == nil {
 			lines = append(lines, "NODE_RECORD none")
 			continue
 		}
 		properties := record.Properties(nil)
-		if properties == nil || record.Revision() == nil {
+		if properties == nil || record.Revision() == nil || record.Incarnation() == nil {
 			return nil, errors.New("node inspection lacks committed facts")
 		}
-		lines = append(lines, fmt.Sprintf("NODE_RECORD revision=%d cpu_count=%s memory_limit=%s architecture=%s",
-			*record.Revision(), optionalNumber(record.CpuCount()), optionalNumber(record.MemoryLimit()), text(properties.Architecture())))
+		lines = append(lines, fmt.Sprintf("NODE_RECORD revision=%d incarnation=%d cpu_count=%s memory_limit=%s host_memory=%s architecture=%s",
+			*record.Revision(), *record.Incarnation(), optionalNumber(record.CpuCount()), optionalNumber(record.MemoryLimit()),
+			optionalNumber(record.HostMemory()), text(properties.Architecture())))
+		gpus, err := nodeGpuLines(properties)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, gpus...)
 		for index := 0; index < record.TagsLength(); index++ {
 			entry := new(session.NodeTagEntry)
 			if !record.Tags(entry, index) {
@@ -2304,4 +3077,101 @@ func nodeInspectionLines(value *session.NodeInspection) ([]string, error) {
 		}
 	}
 	return lines, nil
+}
+
+func userInspectionLines(value *session.UserInspection) ([]string, error) {
+	switch value.BodyType() {
+	case session.UserInspectionBodyUserDirectoryPage:
+		page := new(session.UserDirectoryPage)
+		if err := union(value.Body, page); err != nil {
+			return nil, err
+		}
+		nextAfter := "none"
+		if cursor := page.NextAfter(); len(cursor) > 0 {
+			nextAfter = string(cursor)
+		}
+		lines := []string{fmt.Sprintf("USER_DIRECTORY revision=%d next_after=%s", page.Revision(), nextAfter)}
+		for index := 0; index < page.UsersLength(); index++ {
+			entry := new(session.UserDirectoryEntry)
+			if !page.Users(entry, index) || entry.Status() == nil {
+				return nil, errors.New("user directory entry lacks its status")
+			}
+			lines = append(lines, fmt.Sprintf("USER_ENTRY name=%s status=%s",
+				string(entry.Name()), session.EnumNamesUserAccessStatus[*entry.Status()]))
+		}
+		return lines, nil
+	case session.UserInspectionBodyCurrentUserInspection:
+		current := new(session.CurrentUserInspection)
+		if err := union(value.Body, current); err != nil {
+			return nil, err
+		}
+		return []string{fmt.Sprintf("USER_CURRENT current_user=%s", string(current.CurrentUser()))}, nil
+	case session.UserInspectionBodyUserDescription:
+		description := new(session.UserDescription)
+		if err := union(value.Body, description); err != nil {
+			return nil, err
+		}
+		if description.Status() == nil {
+			return nil, errors.New("user description lacks status")
+		}
+		policy := description.Policy(nil)
+		if policy == nil || policy.Limits(nil) == nil {
+			return nil, errors.New("user description lacks captured policy")
+		}
+		limits := policy.Limits(nil)
+		lines := []string{fmt.Sprintf("USER_DESCRIPTION name=%s status=%s revision=%d policy=%d limits=%d/%d/%d/%d",
+			string(description.Name()), session.EnumNamesUserAccessStatus[*description.Status()],
+			description.Revision(), policy.Revision(),
+			limits.Count(), limits.KeyBytes(), limits.ValueBytes(), limits.Bytes())}
+		for index := 0; index < description.LabelsLength(); index++ {
+			entry := new(session.LabelEntry)
+			if !description.Labels(entry, index) {
+				return nil, errors.New("user description lacks a label entry")
+			}
+			lines = append(lines, fmt.Sprintf("USER_LABEL key=%s value=%s", text(entry.Key()), text(entry.Value())))
+		}
+		return lines, nil
+	case session.UserInspectionBodyUserCreateDeclaration:
+		created := new(session.UserCreateDeclaration)
+		if err := union(value.Body, created); err != nil {
+			return nil, err
+		}
+		if created.Status() == nil {
+			return nil, errors.New("user create declaration lacks status")
+		}
+		policy := created.Policy(nil)
+		if policy == nil || policy.Limits(nil) == nil {
+			return nil, errors.New("user create declaration lacks captured policy")
+		}
+		limits := policy.Limits(nil)
+		lines := []string{fmt.Sprintf("USER_CREATE_DECLARATION name=%s status=%s revision=%d policy=%d limits=%d/%d/%d/%d declaration=%s",
+			string(created.Name()), session.EnumNamesUserAccessStatus[*created.Status()],
+			created.Revision(), policy.Revision(),
+			limits.Count(), limits.KeyBytes(), limits.ValueBytes(), limits.Bytes(),
+			text(created.Declaration()))}
+		for index := 0; index < created.LabelsLength(); index++ {
+			entry := new(session.LabelEntry)
+			if !created.Labels(entry, index) {
+				return nil, errors.New("user create declaration lacks a label entry")
+			}
+			lines = append(lines, fmt.Sprintf("USER_LABEL key=%s value=%s", text(entry.Key()), text(entry.Value())))
+		}
+		return lines, nil
+	case session.UserInspectionBodyUserInspectionRefused:
+		refused := new(session.UserInspectionRefused)
+		if err := union(value.Body, refused); err != nil {
+			return nil, err
+		}
+		if refused.Reason() == nil {
+			return nil, errors.New("user refusal lacks reason")
+		}
+		detail := "none"
+		if raw := refused.Detail(); raw != nil {
+			detail = text(raw)
+		}
+		return []string{fmt.Sprintf("USER_REFUSED reason=%s detail=%s",
+			session.EnumNamesUserInspectionRefusal[*refused.Reason()], detail)}, nil
+	default:
+		return nil, fmt.Errorf("undeclared user inspection body %d", value.BodyType())
+	}
 }

@@ -20,6 +20,12 @@ use crate::abi;
 #[derive(Debug, Default)]
 pub struct ConnectionOptions(pub(crate) ConnectOptions);
 
+impl Drop for ConnectionOptions {
+    fn drop(&mut self) {
+        self.0.clear_password();
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nx_connect_options_new() -> *mut ConnectionOptions {
     abi::guarded_value(None, || abi::into_handle(ConnectionOptions::default()))

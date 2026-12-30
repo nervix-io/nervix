@@ -104,7 +104,7 @@ async fn checkpoint_writer(
         let mut changed = pin!(state.generations.changed().notified());
         changed.as_mut().enable();
         state
-            .request_publication(Some(&requests))
+            .request_publication(&requests)
             .await
             .discarded("a branch that stops takes no request and publishes its last state itself");
         if state.generations.holds_unsaved_publication() {

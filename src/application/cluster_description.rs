@@ -3,10 +3,10 @@
 //! Layer: control plane.
 //!
 //! - **Owns.** Rendering the public identity, prerequisites, leader/timing drift, committed
-//!   live/departed node records (capacity claims, detected properties and tags), each live node's
-//!   held memory and effective receive bounds as printable lines.
-//! - **Depends on.** The cluster gossip view, coherent public consensus observations and the held
-//!   memory each live node reports when asked.
+//!   live/departed node records (capacity claims, physical memory, detected properties and tags),
+//!   each live node's memory reading and effective receive bounds as printable lines.
+//! - **Depends on.** The cluster gossip view, coherent public consensus observations and the memory
+//!   reading each live node gives when asked.
 //! - **Must not know.** Private keys, record publication or how two records are judged.
 
 #![cfg_attr(
@@ -23,10 +23,11 @@ use nervix_consensus::{ClusterIdentity, GossipNode, Observer};
 use nervix_execution::CpuSemaphore;
 use nervix_models::{
     ClusterNodeName, CommittedNodeRecord, CudaProviderRegistration, Detected, GpuInventory,
-    NodeCapabilityRecord, NodeHeldMemory, NodeLoss, NodePrerequisites, NodeProperties, NodeTags,
-    PeerReceiveBounds, Prerequisite, PropertyText, SettingDefinition as _, timing_text,
+    InspectedNodeMemory, NodeCapabilityRecord, NodeLoss, NodePrerequisites, NodeProperties,
+    NodeTags, PeerReceiveBounds, Prerequisite, PropertyText, SettingDefinition as _, timing_text,
 };
 
+use super::node_memory::{NodeMemoryDescription, NodeMemoryReader, PhysicalMemoryDescription};
 use crate::cluster;
 
 /// The public identity, leader, timing drift and each live node's published prerequisites.
@@ -35,7 +36,12 @@ pub(in crate::application) async fn describe_cluster(
     consensus: &Observer,
     interconnect: &nervix_interconnect::Transport,
     runtime: &crate::runtime::Runtime,
+    node_memory: &NodeMemoryReader,
 ) -> String {
+    // A node can restart while it is asked, so the nodes are read again after the last answer, and
+    // the answers are shown for the runs listed then.
+    let asked = cluster.gossip_state().await.latest_nodes_by_id();
+    let answers = node_memory.ask(asked.into_keys(), interconnect).await;
     let leader = consensus.current_leader().await;
     let gossip = cluster.gossip_state().await;
     let nodes = gossip.latest_nodes_by_id();
@@ -46,14 +52,8 @@ pub(in crate::application) async fn describe_cluster(
         },
         None => None,
     };
+    let memory = answers.of_live_runs(nodes.values().map(GossipNode::identity));
     let committed = consensus.committed_node_observations();
-    let held = super::held_memory::held_memory_of(
-        nodes.keys().cloned(),
-        consensus.local_node_id(),
-        interconnect,
-        runtime,
-    )
-    .await;
     let description = ClusterDescription {
         identity: consensus.cluster_identity(),
         leader,
@@ -61,7 +61,7 @@ pub(in crate::application) async fn describe_cluster(
         nodes,
         losses: committed.losses,
         records: committed.records,
-        held,
+        memory,
     };
     let mut lines = description.lines();
     for (peer, record) in interconnect.peer_capability_records() {
@@ -104,6 +104,17 @@ impl LocalExecutionDescription<'_> {
                 memory.capacity_bytes
             ));
         }
+        let data = snapshot.data;
+        lines.push(format!(
+            "  data memory: data={} completion_extra={} transfer_extra={} emitting_extra={} \
+             quiesce_extra={} total={}",
+            data.limits.data.as_u64(),
+            data.limits.completion_extra.as_u64(),
+            data.limits.transfer_extra.as_u64(),
+            data.limits.emitting_extra.as_u64(),
+            data.limits.quiesce_extra.as_u64(),
+            data.total_bytes,
+        ));
         let limits = runtime.executor().limits();
         lines.push(format!(
             "  execution operation limits: relay_encoded={} relay_decoded={} relay_scratch={} \
@@ -126,8 +137,8 @@ struct ClusterDescription {
     nodes: BTreeMap<ClusterNodeName, GossipNode>,
     losses: BTreeMap<ClusterNodeName, NodeLoss>,
     records: BTreeMap<ClusterNodeName, CommittedNodeRecord>,
-    /// What each live node's graphs held when this description asked it.
-    held: BTreeMap<ClusterNodeName, NodeHeldMemory>,
+    /// The memory of each run in `nodes`, as it answered this description.
+    memory: BTreeMap<ClusterNodeName, InspectedNodeMemory>,
 }
 
 impl ClusterDescription {
@@ -217,11 +228,9 @@ impl ClusterDescription {
         }
         lines.push(format!("  incarnation: {}", node.incarnation));
         lines.extend(self.losses.get(node_id).map(loss_line));
-        lines.extend(
-            self.held
-                .get(node_id)
-                .map(super::held_memory::held_memory_line),
-        );
+        if let Some(memory) = self.memory.get(node_id) {
+            lines.extend(NodeMemoryDescription { memory }.lines());
+        }
         let committed = self.records.get(node_id);
         match committed {
             Some(committed) if committed.record.identity().incarnation() == node.incarnation => {
@@ -314,20 +323,23 @@ pub(super) fn loss_line(loss: &NodeLoss) -> String {
     )
 }
 
-/// The committed record's revision and run, its detected properties and its tags, or that the node
-/// has not announced one.
+/// The committed record's revision and run, the memories of the server it describes, its detected
+/// properties and its tags, or that the node has not announced one.
 fn record_lines(committed: Option<&CommittedNodeRecord>) -> Vec<String> {
     let Some(committed) = committed else {
         return vec!["  record: not announced".to_string()];
     };
-    let mut lines = vec![
-        format!(
-            "  record: revision {} (incarnation {})",
-            committed.revision,
-            committed.record.identity().incarnation()
-        ),
-        "  properties:".to_string(),
-    ];
+    let mut lines = vec![format!(
+        "  record: revision {} (incarnation {})",
+        committed.revision,
+        committed.record.identity().incarnation()
+    )];
+    let physical = PhysicalMemoryDescription {
+        host_memory: committed.record.capabilities().host_memory_bytes,
+        gpus: &committed.record.properties.gpus,
+    };
+    lines.extend(physical.lines());
+    lines.push("  properties:".to_string());
     lines.extend(property_lines(&committed.record.properties));
     lines.extend(tag_lines(&committed.record.tags));
     lines
@@ -548,13 +560,24 @@ fn capability_line(record: &NodeCapabilityRecord) -> String {
     format!(
         "  capabilities: committed {} node-cpu-count={cpu} memory-bytes={memory} \
          database-volume-bytes={} execution-data-path-permits={} execution-password-permits={} \
-         execution-control-permits={} {} {} {} {} shutdown-timeout={} shutdown-fatal-timeout={} \
-         shutdown-task-grace-period={} listeners={:?} {operational}",
+         execution-control-permits={} {}={} {}={} {}={} {}={} {}={} {} {} {} {} \
+         shutdown-timeout={} shutdown-fatal-timeout={} shutdown-task-grace-period={} \
+         listeners={:?} {operational}",
         record.identity,
         capabilities.database_volume_bytes,
         capabilities.cpu_permits.data_path,
         capabilities.cpu_permits.password,
         capabilities.cpu_permits.control,
+        nervix_execution::DataMemory::NAME,
+        capabilities.data_memory.data,
+        nervix_execution::CompletionExtra::NAME,
+        capabilities.data_memory.completion_extra,
+        nervix_execution::TransferExtra::NAME,
+        capabilities.data_memory.transfer_extra,
+        nervix_execution::EmittingExtra::NAME,
+        capabilities.data_memory.emitting_extra,
+        nervix_execution::QuiesceExtra::NAME,
+        capabilities.data_memory.quiesce_extra,
         bounds_line(capabilities.receive),
         engine_capability_line(capabilities.engines),
         connector_host_capability_line(capabilities.connector_host),
@@ -685,7 +708,7 @@ mod tests {
                 (name("node-2"), node("node-2", 8, Some(record(400)))),
                 (name("node-3"), node("node-3", 9, None)),
             ]),
-            held: BTreeMap::new(),
+            memory: BTreeMap::new(),
         };
         let lines = description.lines();
         assert_eq!(lines[0], "leader: node-1");
@@ -709,7 +732,7 @@ mod tests {
             leader: None,
             leader_record: None,
             nodes: BTreeMap::from([(name("node-1"), node("node-1", 1, Some(record(250))))]),
-            held: BTreeMap::new(),
+            memory: BTreeMap::new(),
         };
         let lines = description.lines();
         assert_eq!(lines[0], "leader: none");
@@ -732,7 +755,7 @@ mod tests {
                 (name("node-1"), node("node-1", 1, Some(record(250)))),
                 (name("node-2"), node("node-2", 2, Some(record(250)))),
             ]),
-            held: BTreeMap::new(),
+            memory: BTreeMap::new(),
         };
         assert_eq!(description.lines()[1], "timing drift: none");
     }
@@ -795,7 +818,7 @@ mod tests {
                 record("node-2", 2),
                 record("node-3", 3),
             ]),
-            held: BTreeMap::new(),
+            memory: BTreeMap::new(),
         };
         let lines = description.lines();
         let line_after = |header: &str| {
@@ -902,10 +925,18 @@ mod tests {
                         password: std::num::NonZeroU64::MIN,
                         control: std::num::NonZeroU64::MIN,
                     },
+                    data_memory: nervix_models::DataMemoryCapabilities {
+                        data: std::num::NonZeroU64::MIN,
+                        completion_extra: std::num::NonZeroU64::MIN,
+                        transfer_extra: std::num::NonZeroU64::MIN,
+                        emitting_extra: std::num::NonZeroU64::MIN,
+                        quiesce_extra: std::num::NonZeroU64::MIN,
+                    },
                     listeners: crate::application::listener_settings::ListenerSettings::default()
                         .bounds(),
                     cpu_count: None,
                     memory_bytes: NonZeroU64::new(8 << 30),
+                    host_memory_bytes: NonZeroU64::new(64 << 30),
                     database_volume_bytes: 1 << 40,
                     receive,
                 },
@@ -929,7 +960,7 @@ mod tests {
                 .into_iter()
                 .map(|claim| (claim.identity.node_id().clone(), committed(claim, 7, "")))
                 .collect(),
-            held: BTreeMap::new(),
+            memory: BTreeMap::new(),
         };
         let lines = description.lines();
         assert!(lines.contains(&capability_line(&first)));
@@ -971,8 +1002,8 @@ mod tests {
         use std::num::NonZeroU64;
 
         use nervix_models::{
-            ClusterNodeIdentity, ExecutionProviders, GpuDevice, GpuDevices, NodeCapabilities,
-            OnnxRuntime, UndetectedReason,
+            ClusterNodeIdentity, ExecutionProviders, GpuDevice, GpuDevices, GpuMemory, GpuUuid,
+            NodeCapabilities, OnnxRuntime, UndetectedReason,
         };
 
         let identity = |node: &str, incarnation| {
@@ -1030,28 +1061,40 @@ mod tests {
                     password: std::num::NonZeroU64::MIN,
                     control: std::num::NonZeroU64::MIN,
                 },
+                data_memory: nervix_models::DataMemoryCapabilities {
+                    data: std::num::NonZeroU64::MIN,
+                    completion_extra: std::num::NonZeroU64::MIN,
+                    transfer_extra: std::num::NonZeroU64::MIN,
+                    emitting_extra: std::num::NonZeroU64::MIN,
+                    quiesce_extra: std::num::NonZeroU64::MIN,
+                },
                 listeners: crate::application::listener_settings::ListenerSettings::default()
                     .bounds(),
                 cpu_count: NonZeroU64::new(4),
                 memory_bytes: NonZeroU64::new(8 << 30),
+                host_memory_bytes: NonZeroU64::new(64 << 30),
                 database_volume_bytes: 1 << 40,
                 receive: nervix_interconnect::PeerReceiveSettings::default().bounds(),
             },
         };
         let text = |text: &str| PropertyText::new(text).expect("short printable text");
+        let card = |uuid: &str, gibibytes: u64| GpuDevice {
+            model: Detected::Value(text("Test GPU")),
+            uuid: Detected::Value(GpuUuid::parse(uuid).expect("a GPU identifier")),
+            memory: GpuMemory::Dedicated {
+                bytes: Detected::Value(NonZeroU64::new(gibibytes << 30).expect("positive")),
+            },
+        };
         let mut gpu_node = committed(claim("node-2", 5), 42, "zone=eu,pool=gpu");
         gpu_node.record.properties = NodeProperties {
             architecture: text("x86_64"),
             cpu_model: Detected::Value(text("Test CPU")),
             gpus: GpuInventory::Devices {
                 devices: GpuDevices::try_from(vec![
-                    GpuDevice {
-                        model: Detected::Value(text("Test GPU")),
-                        memory_bytes: Detected::Value(NonZeroU64::new(16 << 30).expect("positive")),
-                    },
+                    card("GPU-00000000-0000-0000-0000-00000000000a", 16),
                     GpuDevice {
                         model: Detected::Undetected(UndetectedReason::QueryFailed),
-                        memory_bytes: Detected::Value(NonZeroU64::new(8 << 30).expect("positive")),
+                        ..card("GPU-00000000-0000-0000-0000-00000000000b", 8)
                     },
                 ])
                 .expect("two devices"),
@@ -1083,7 +1126,7 @@ mod tests {
                 (name("node-1"), committed(claim("node-1", 1), 3, "")),
                 (name("node-2"), gpu_node),
             ]),
-            held: BTreeMap::new(),
+            memory: BTreeMap::new(),
         };
         let lines = description.lines();
         let block = |node: &str| -> Vec<String> {
@@ -1116,6 +1159,12 @@ mod tests {
             gpu_block[record_at..].to_vec(),
             vec![
                 "  record: revision 42 (incarnation 5)",
+                "  physical memory:",
+                "    host: 68719476736",
+                "    GPU-00000000-0000-0000-0000-00000000000a (Test GPU): 17179869184, room not \
+                 measured",
+                "    GPU-00000000-0000-0000-0000-00000000000b (model undetected: the library \
+                 refused the query): 8589934592, room not measured",
                 "  properties:",
                 "    architecture: x86_64",
                 "    cpu.model: Test CPU",

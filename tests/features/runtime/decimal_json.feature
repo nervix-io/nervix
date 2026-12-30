@@ -21,7 +21,7 @@ Feature: Exact decimal numbers in JSON
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
         TO payments INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination CONFIG {
-        'endpoint' = '{{http_receiver.decimal_prices}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.decimal_prices}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER payment_emitter FROM payments
         TO destination METHOD 'POST' PATH '/prices'
@@ -193,7 +193,7 @@ Feature: Exact decimal numbers in JSON
       CREATE JAQ JSON CODEC json_quote TO SCHEMA quote
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: "jaq", price: .price}';
       CREATE PROTOBUF CODEC proto_quote USING RESOURCE quote_definition VERSION 1
-        CONFIG {'file' = 'price.proto', 'include' = '.'} MESSAGE 'prices.Quote' TO SCHEMA quote
+        CONFIG {file = 'price.proto', include = '.'} MESSAGE 'prices.Quote' TO SCHEMA quote
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: "protobuf", price: .price}';
       CREATE RELAY quotes SCHEMA quote UNPARAMETRIZED;
       CREATE VHOST edge transformed-prices-{{test_id}}.example.com;
