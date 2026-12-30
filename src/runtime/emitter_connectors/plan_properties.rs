@@ -243,7 +243,6 @@ fn bolero_elasticsearch_data_stream_emitter_plan() {
     };
 
     let emitter = named("save_events");
-    let context = emitter_context();
     let schema = test_schema(&[
         ("observed_at", ParseAsType::Datetime),
         ("reading", ParseAsType::I64),
@@ -300,6 +299,7 @@ fn bolero_elasticsearch_data_stream_emitter_plan() {
             let plan = super::tests::plan(EmitterConnectorPlan::Elasticsearch(
                 ElasticsearchEmitterPlan::DataStream(connector),
             ));
+            let context = emitter_context();
             let unit = EmitterUnit {
                 plan: &plan,
                 context: &context,
