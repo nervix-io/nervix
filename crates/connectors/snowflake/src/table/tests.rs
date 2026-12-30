@@ -1,16 +1,17 @@
 //! Outside the layer order: the whole emitter against a scripted account, from opening it to what
 //! the host is told about every write.
 
-use std::{num::NonZeroU32, pin::pin, time::Duration};
+use std::{collections::BTreeSet, num::NonZeroU32, pin::pin, time::Duration};
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use error_stack::{AttachmentKind, FrameKind};
 use http::StatusCode;
 use nervix_connector::{EmitterConnector as _, EmitterRecordId, HostServiceError};
 use nervix_connector_fake::{FakeEmitterHost, FakePooledClientWaits};
+use nervix_execution::HeldAccount;
 use nervix_models::{
-    BatchMessageLimit, ExternalErrorCode, MessageErrorOperation, RaisedMessageError,
-    RejectedErrorClass,
+    BatchMessageLimit, EmitterEntityCapabilities, ExternalErrorCode, MessageErrorOperation,
+    RaisedMessageError, RejectedErrorClass,
 };
 use nervix_primitives::{sync::StdArc, time::timeout};
 use nervix_test_environment::snowflake::{CapturedRequest, ScriptedReply};
@@ -832,6 +833,50 @@ async fn every_request_waits_for_a_place_of_its_client() {
     assert_eq!(fixture.executor.snapshot().data.total_bytes, 0);
     drop(other);
     assert!(publish.await.into_parts().infrastructure_error.is_none());
+}
+
+/// The declaration says that the buffers of a request and of its answers count with the rest the
+/// emitter holds, and that none of them is measured by itself.
+#[nervix_primitives::test]
+async fn what_an_insert_reserves_counts_for_its_emitter_until_the_insert_ends() {
+    let mut replies = readings().lookups().to_vec();
+    replies.push(ScriptedReply::Silence);
+    let node = Executor::default();
+    let memory = node.held_memory().open_account();
+    let counted = || memory.account().expect("the account was opened");
+    let policy = limits(1_000, "1MiB");
+    let executor = node.counting_for(&memory);
+    let mut fixture = Fixture::open(replies, &readings(), policy, executor).await;
+    fixture.verify().await.expect("the table takes the values");
+    assert_eq!(counted(), HeldAccount::default());
+
+    let rows = two_rows();
+    let write = EmitterRowWrite {
+        id: EmitterRecordId::new(0),
+        key: EmitterRowWriteKey::issue(),
+        rows: rows.rows(),
+    };
+    {
+        let mut publish = pin!(fixture.emitter.publish(vec![write]));
+        while fixture.account.requests().len() == LOOKUPS {
+            nervix_primitives::task::consume_budget().await;
+            let waited = timeout(Duration::from_millis(10), publish.as_mut()).await;
+            assert!(waited.is_err(), "nobody answers the insert");
+        }
+        let on_the_node = node.snapshot().data.total_bytes;
+        assert!(on_the_node > 0, "the room for the answer is reserved");
+        assert_eq!(counted().total_bytes(), on_the_node);
+    }
+    assert_eq!(counted(), HeldAccount::default());
+
+    let lines: BTreeSet<_> = fixture
+        .host
+        .observations()
+        .counted_buffers
+        .into_keys()
+        .collect();
+    let entity = EmitterEntityCapabilities::of(SnowflakeTableEmitter::KIND);
+    assert_eq!(lines, entity.bounds.measured_buffers());
 }
 
 #[nervix_primitives::test]
