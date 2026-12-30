@@ -684,12 +684,12 @@ mod tests {
 
         use super::{AlterClient, AlterClientOperation, ClientConfig, ClientDeclaration};
         use crate::{
-            ClientName, ConnectorKind, CreateClientClickHouse, CreateClientElasticsearch,
-            CreateClientHttp, CreateClientSnowflake, Model,
+            ClientName, ConnectorKind, CreateClientBigQuery, CreateClientClickHouse,
+            CreateClientElasticsearch, CreateClientHttp, CreateClientSnowflake, Model,
         };
 
         let name = ClientName::try_from("limited").assured("valid client name");
-        let models: [Model<u64>; 4] = [
+        let models: [Model<u64>; 5] = [
             Model::ClientHttp(CreateClientHttp {
                 labels: Default::default(),
                 name: name.clone(),
@@ -701,6 +701,13 @@ mod tests {
                 labels: Default::default(),
                 name: name.clone(),
                 max_requests: Some(nonzero!(1u32)),
+                mount: None,
+                config: ClientConfig::default(),
+            }),
+            Model::ClientBigQuery(CreateClientBigQuery {
+                labels: Default::default(),
+                name: name.clone(),
+                max_requests: nonzero!(4u32),
                 mount: None,
                 config: ClientConfig::default(),
             }),
