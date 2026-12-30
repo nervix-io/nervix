@@ -1584,6 +1584,7 @@ impl ConcreteRelayRuntime {
 
     /// Sends `batch` into the producer's part of the relay, and tells `departure` once the batch
     /// waits here no longer.
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(super) async fn dispatch_boundary(
         &mut self,
         batch: &RelayRecordBatch,

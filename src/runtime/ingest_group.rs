@@ -1616,6 +1616,8 @@ impl Runtime {
     /// Sends `batch` into `relay`, for a sender that sends for many branches and keeps no hold on the
     /// part of any one of them. The batch waits for its turn in its branch's part, and is refused
     /// only when nothing on this node can say which part that is or when the domain ends.
+    /// Sends `batch` into `relay` using the node's own executor.
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(in crate::runtime) async fn ingest_stream_boundary_message(
         &self,
         domain: &DomainName,
@@ -1634,14 +1636,6 @@ impl Runtime {
     }
 
     /// Sends `batch` into `relay` through `executor` when delivering to another node.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::expect(
-            nervix::large_error_type,
-            reason = "dispatch returns the unadmitted batch when its owner cannot accept it; this \
-                      is an ownership refusal, not an operation failure"
-        )
-    )]
     pub(in crate::runtime) async fn ingest_stream_boundary_message_with_executor(
         &self,
         domain: &DomainName,
