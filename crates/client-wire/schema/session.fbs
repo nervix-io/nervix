@@ -206,6 +206,7 @@ enum ChoiceTarget : ubyte {
   EmitterPostgresTableReference,
   EmitterMySqlTableReference,
   EmitterMongoDbCollectionReference,
+  EmitterSnowflakeTableReference,
   EmitterIcebergTableReference,
   EmitterPrometheusExpositionReference,
   EmitterIcebergCatalog,
@@ -217,6 +218,7 @@ enum ChoiceTarget : ubyte {
   GeneratorMaterializedRelay,
   /// Runtime nodes a placement rule may name as a FROM or TO member. Requires a domain.
   PlacementMember,
+  EmitterElasticsearchIndexReference,
 }
 
 enum DomainPaceChoice : ubyte {
@@ -627,6 +629,7 @@ enum ModelChangeAspect : ubyte {
   ParametrizerPartitions,
   EmitterInstances,
   EntityLabels,
+  MemoryRequest,
   ReingestorErrorArms
 }
 
@@ -902,6 +905,10 @@ table ExecutionStepReport {
   operations: OperationRange (required);
   planned: PlannedStepImpact (required);
   actual: ActualStepImpact (required);
+  /// What the transaction is planned to add to the memory of the servers up to and including this
+  /// step. Absent when the step changes no graph, and when the plan was made without asking the
+  /// servers for their room.
+  memory: MemoryAssessment;
 }
 
 table OperationReport {
@@ -1446,6 +1453,10 @@ table RestoredDomain {
   /// For a dry run, the transaction planner's report on the domain's model run. Absent when the
   /// restore applies, and when the domain holds no models.
   planned_models: TransactionImpactReport;
+  /// What the servers lacked of the memory planned for the models the restore applied. Absent when
+  /// they lacked nothing that is known, and for a dry run, whose planned_models holds the whole
+  /// plan.
+  applied_memory_warnings: MemoryWarnings;
 }
 
 /// What a restore applied, or for a dry run what it would apply.
@@ -1736,6 +1747,9 @@ table PreviewStale {
 table UserNotFound { name: string (required); }
 enum PasswordProfileRefusal : ubyte { TooShort, TooLong }
 table PasswordProfileRefused { reason: PasswordProfileRefusal = null; }
+table CommandUnchanged {}
+table UserAccessSelfTarget { name: string (required); }
+table LastEnabledUser {}
 
 union CommandDisposition {
   CommandCompleted,
@@ -1748,7 +1762,10 @@ union CommandDisposition {
   ExecutionReferenceExpired,
   PreviewStale,
   UserNotFound,
-  PasswordProfileRefused
+  PasswordProfileRefused,
+  CommandUnchanged,
+  UserAccessSelfTarget,
+  LastEnabledUser
 }
 
 union StatementDisposition {
@@ -2115,7 +2132,8 @@ table EntityLabelsInspection { owner: EntityLabelOwner (required); labels: [Labe
 // Cluster user directory, current session login, single-user description, redacted creation
 // declaration and typed refusals for user-inspection commands.
 enum UserAccessStatus : ubyte {
-  Enabled
+  Enabled,
+  Disabled
 }
 enum UserInspectionRefusal : ubyte {
   InvalidLimit,
@@ -2169,7 +2187,579 @@ table UserInspection {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Drop and stop reports
+// Memory plans
+// ---------------------------------------------------------------------------------------------
+//
+// A plan is arithmetic over the limits the statements of a graph declare. It reserves nothing. Only
+// what a figure is worked out from travels, so the figures cannot contradict each other:
+//
+// * What a holding comes to is its limit times its pieces: the buffers of an output, the capacity
+//   of a relay's batches, the elements of guest tables, the saves of a guest's state, and one for
+//   every other holding.
+// * What one unit holds at most is the sum of its holdings, each counted once, or once for every
+//   branch the unit serves of the parametrizer the holding names.
+// * What is planned for one unit is its node's memory request, once for every copy the unit runs, or
+//   what the unit holds at most when the node writes no request.
+// * A sum is `at_least` its known bytes as soon as one of its parts is, or when it is past what 64
+//   bits hold.
+
+/// A number of bytes a plan arrives at.
+struct PlannedMemory {
+  /// The bytes that are known to be planned.
+  known_bytes: ulong;
+  /// More than known_bytes can be needed, because something counted has no declared limit or the sum
+  /// is past what 64 bits hold.
+  at_least: bool;
+}
+
+/// What a graph node's planned memory is taken from.
+enum PlanBasis : ubyte {
+  /// The MEMORY REQUEST its statement writes.
+  Request,
+  /// The most its declared limits let it hold.
+  Maximum
+}
+
+/// One control group around a server's process, as the process sees it.
+table ControlGroup {
+  /// Required.
+  hierarchy: NodeControlGroupHierarchy = null;
+  path: string (required);
+}
+
+/// The server's Data limit, less what its graphs held.
+table DataRoom {}
+/// The RAM the operating system reported as available on the whole server.
+table AvailableRamRoom {}
+/// A control group's memory limit, less what the group used beside file cache.
+table ControlGroupRoom { group: ControlGroup (required); }
+/// What bounds the room for more memory on a server.
+union MemoryRoomBound { DataRoom, AvailableRamRoom, ControlGroupRoom }
+
+/// The RAM the operating system reports as available on the whole server.
+table AvailableRamFigure {}
+/// Which control groups limit the server's process.
+table ControlGroupsFigure {}
+enum ControlGroupFigureKind : ubyte { Limit, Usage, FileCache }
+/// One figure of one control group.
+table ControlGroupFigure {
+  /// Required.
+  kind: ControlGroupFigureKind = null;
+  group: ControlGroup (required);
+}
+union MemoryFigure { AvailableRamFigure, ControlGroupsFigure, ControlGroupFigure }
+
+/// A figure the room depends on that the server could not read.
+table MissingMemoryFigure {
+  figure: MemoryFigure (required);
+  /// Required.
+  reason: NodeUnmeasuredReason = null;
+}
+
+/// The room a server had for more memory when it was asked.
+table MemoryRoom {
+  /// The smallest room any known bound left.
+  bytes: ulong;
+  /// The bound that left it.
+  bound: MemoryRoomBound (required);
+  /// The figures this room does not take into account. Empty when every bound was read.
+  missing: [MissingMemoryFigure] (required);
+}
+
+/// The server gave no reading of its current run.
+table ServerRoomNotRead {
+  /// Why, as the node that asked it describes it. Display text only.
+  reason: string (required);
+}
+union PlannedServerRoom { MemoryRoom, ServerRoomNotRead }
+
+/// Rows a route holds until its flush sends them to the relay. The holding's limit is for one
+/// buffer.
+table RouteOutputHolding {
+  relay: string (required);
+  /// How many buffers fill side by side. Non-zero.
+  buffers: ulong;
+}
+/// Records the error arms of a route or of an emitter hold until its flush sends them to the relay.
+/// The holding's limit is for one buffer.
+table ErrorOutputHolding {
+  relay: string (required);
+  /// One for each SEND TO the arms write. Non-zero.
+  buffers: ulong;
+}
+/// Rows of the relay an input collects until the node takes them.
+table CollectedInputHolding { relay: string (required); }
+/// The batches a relay keeps for its consumers. The holding's limit is for one batch.
+table RelayBatchesHolding {
+  /// The relay's CAPACITY. Non-zero.
+  capacity: ulong;
+}
+/// The tables of a WASM guest. The holding's limit is for one element.
+table GuestTablesHolding {
+  /// The processor's MAX TABLE ELEMENTS.
+  elements: ulong;
+}
+/// The saves of a WASM guest's state. The holding's limit is for one save.
+table GuestSavesHolding {
+  /// Non-zero.
+  saves: ulong;
+}
+enum SingleHoldingKind : ubyte {
+  /// Input a processor holds until the state is there that a REQUIRED WAIT of it names.
+  WaitingInput,
+  /// Records an emitter holds until its flush sends them.
+  Emission,
+  /// The rows an emitter made its records from, which its error arms can still read.
+  EmittedRows,
+  /// The newest row a materialized relay keeps.
+  MaterializedRow,
+  /// The keys a deduplicator remembers.
+  RememberedKeys,
+  /// The key of each row a reorderer holds, which says when the row's turn comes.
+  OrderingKeys,
+  /// The records a correlator holds until their partner arrives.
+  WaitingRecords,
+  /// The rows a window retains, with what it keeps to aggregate them.
+  WindowState,
+  /// The tensors an inferencer carries from message to message.
+  CarriedState,
+  /// The linear memory of a WASM guest.
+  GuestMemory,
+  /// Input that still has rows a WASM guest has not decided.
+  UndecidedInput,
+  /// The input an ingestor keeps while its domain or relay is paused.
+  PausedInput,
+  /// The rows of a hash map.
+  HashMapRows
+}
+/// A holding of one piece.
+table SingleHolding {
+  /// Required.
+  kind: SingleHoldingKind = null;
+}
+union PlannedHoldingKind {
+  RouteOutputHolding,
+  ErrorOutputHolding,
+  CollectedInputHolding,
+  RelayBatchesHolding,
+  GuestTablesHolding,
+  GuestSavesHolding,
+  SingleHolding
+}
+
+/// The declared limits add up to this many bytes.
+table DeclaredLimit { bytes: ulong; }
+enum MissingLimitReason : ubyte {
+  /// FLUSH IMMEDIATE passes on what a batch brings, whatever its size.
+  FlushImmediate,
+  /// COLLECT FOR is written without MAX BATCH SIZE.
+  CollectWithoutMaxBatchSize,
+  /// The window is written without MAX STATE SIZE.
+  WithoutMaxStateSize,
+  /// The statement has no clause that limits it.
+  NoLimitToDeclare
+}
+/// The node's own statement sets no limit.
+table MissingLimit {
+  /// Required.
+  reason: MissingLimitReason = null;
+}
+/// Another graph node writes batches of any size into the relay.
+table WriterWithoutLimit { writer: NodeRef (required); }
+union UnlimitedReason { MissingLimit, WriterWithoutLimit }
+/// The holding can take more than any declared limit says.
+table NoDeclaredLimit {
+  /// What the declared limits come to all the same, such as the largest batch of a relay's other
+  /// writers.
+  known_bytes: ulong;
+  because: UnlimitedReason (required);
+}
+union HoldingLimit { DeclaredLimit, NoDeclaredLimit }
+
+/// A unit holds it once, whatever it serves.
+table HeldPerUnit {}
+/// A unit holds it for each branch of the parametrizer it serves.
+table HeldPerBranch { parametrizer: string (required); }
+/// A unit holds it for each partition of the parametrizer it reads, whatever branches it has.
+table HeldPerPartition { parametrizer: string (required); }
+/// How often one unit of a graph node holds something.
+union HeldPer { HeldPerUnit, HeldPerBranch, HeldPerPartition }
+
+/// One thing a graph node holds in memory between the batches it works on.
+table PlannedHolding {
+  kind: PlannedHoldingKind (required);
+  per: HeldPer (required);
+  /// The most one piece takes.
+  limit: HoldingLimit (required);
+}
+
+/// The partitions `first` through `last`, both included.
+table PartitionRange {
+  first: uint;
+  last: uint;
+}
+/// The instances `first` through `last`, both included.
+table InstanceRange {
+  first: ulong;
+  last: ulong;
+}
+/// Consecutive units of one graph node.
+union PlannedUnitRange { SingleUnit, PartitionRange, InstanceRange }
+
+/// The most branches of one parametrizer that a unit serves.
+table ServedBranches {
+  parametrizer: string (required);
+  branches: ulong;
+}
+
+/// How many partitions of one parametrizer a unit reads.
+table ReadPartitions {
+  parametrizer: string (required);
+  partitions: ulong;
+}
+
+/// How many units of a range one server runs.
+table UnitsOnServer {
+  server: string (required);
+  /// Non-zero.
+  units: ulong;
+  /// How many of them the change brings to the server or plans more memory for than before.
+  added: ulong;
+}
+
+/// Consecutive units that serve the same number of branches and read the same number of partitions,
+/// so each of them is planned alike.
+table PlannedUnitRun {
+  range: PlannedUnitRange (required);
+  /// In strictly ascending parametrizer order.
+  branches: [ServedBranches] (required);
+  /// Of each parametrizer the node holds something for each partition of, in strictly ascending
+  /// parametrizer order.
+  partitions: [ReadPartitions] (required);
+  /// The servers that run these units, in strictly ascending server order. Several of them run the
+  /// same unit when it is one that every server runs. Units no server runs are missing here.
+  servers: [UnitsOnServer] (required);
+}
+
+/// The units the schedule holds.
+table ScheduledUnits {
+  /// In unit order.
+  runs: [PlannedUnitRun] (required);
+}
+/// The node's input has not reported how many partitions it has, so only the branches all of its
+/// units serve together are known.
+table UnitsAwaitingPartitions {
+  /// How many units the node runs as, when its statement fixes that. Non-zero.
+  units: ulong = null;
+  /// The MAX BRANCHES of each parametrizer whose branches the node's plan counts, in strictly
+  /// ascending parametrizer order.
+  branches: [ServedBranches] (required);
+}
+union PlannedUnits { ScheduledUnits, UnitsAwaitingPartitions }
+
+/// The memory one graph node is planned to hold.
+table NodeMemoryPlan {
+  node: NodeRef (required);
+  /// The MEMORY REQUEST the statement writes for one running copy, in bytes. Absent when it writes
+  /// none. Non-zero.
+  request: ulong = null;
+  /// One copy runs in a unit for each branch it serves of each of these parametrizers. In strictly
+  /// ascending order.
+  copies_for_branches_of: [string] (required);
+  /// One copy runs in each unit outside every branch.
+  copy_outside_branches: bool;
+  holdings: [PlannedHolding] (required);
+  units: PlannedUnits (required);
+}
+
+/// Another server with room for what a change adds of a node to a server without it.
+table RoomElsewhere {
+  server: string (required);
+  other: string (required);
+}
+
+/// The plan of one graph node a change adds, plans otherwise than before or brings to another
+/// server.
+table AssessedNode {
+  plan: NodeMemoryPlan (required);
+  /// In strictly ascending order of the server without the room.
+  elsewhere: [RoomElsewhere] (required);
+}
+
+/// The room a plan was compared with on one server.
+table AssessedServer {
+  server: string (required);
+  room: PlannedServerRoom (required);
+}
+
+/// A parametrizer whose input has more partitions than its MAX BRANCHES. Every partition holds at
+/// least one branch, so the parametrizer holds as many as it has partitions.
+table CrowdedParametrizer {
+  parametrizer: string (required);
+  /// Non-zero.
+  partitions: ushort;
+  /// Non-zero.
+  max_branches: ulong;
+}
+
+/// What a change is planned to add to the memory of its servers, and the room they had when it was
+/// planned.
+table MemoryAssessment {
+  nodes: [AssessedNode] (required);
+  /// Every server a unit can run on, in strictly ascending order.
+  servers: [AssessedServer] (required);
+  crowded: [CrowdedParametrizer] (required);
+}
+
+/// What a change adds to one server of one graph node.
+table NodeShortfall {
+  node: NodeRef (required);
+  /// How many of the node's units are added. Non-zero.
+  units: ulong;
+  planned: PlannedMemory (required);
+  /// Required.
+  basis: PlanBasis = null;
+  /// Another server with room for it that its placement rules allow, when there is one.
+  elsewhere: string;
+}
+
+/// A server that lacks the room for what a change adds to it.
+table ServerShortfall {
+  server: string (required);
+  room: MemoryRoom (required);
+  /// Everything the change adds to the server.
+  nodes: [NodeShortfall] (required);
+}
+
+/// A graph node that is planned before its input has reported how many partitions it has.
+table AwaitingMemory {
+  node: NodeRef (required);
+  /// What is planned for the node in all. What one partition is planned to hold is not known.
+  planned: PlannedMemory (required);
+  /// Required.
+  basis: PlanBasis = null;
+}
+
+/// What an operator is warned about when a change is planned. No warning refuses the change. A
+/// command that makes several changes warns of each of them in turn.
+table MemoryWarnings {
+  /// The servers that lack the room for what a change adds to them.
+  shortfalls: [ServerShortfall] (required);
+  /// The graph nodes whose number of partitions is not known yet.
+  awaiting: [AwaitingMemory] (required);
+  /// The parametrizers whose input has more partitions than MAX BRANCHES.
+  crowded: [CrowdedParametrizer] (required);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The memory of a domain
+// ---------------------------------------------------------------------------------------------
+//
+// What DESCRIBE DOMAIN reports: what is planned for the domain's graph, beside what each of its
+// servers measured when the node that answered asked it. A measurement never stands in for a plan,
+// and a plan never for a measurement. Only what a server measured travels, so every reader works
+// the other figures out alike:
+//
+// * What a graph node holds in one physical memory of a server is its own bytes and its shared
+//   bytes together. It is `at_least` that much while a buffer of its connector is not measured.
+// * What it holds in a class of memory, on one server or on several, is the sum of those. Limits of
+//   one resource become one: their bytes and copies add up, and the fullest copy is the fullest of
+//   them all. So do buffers of one name: their bytes add up, and the buffer is not measured as soon
+//   as one of them is not.
+// * What the domain holds in one physical memory of a server is its entry in `memories`, never the
+//   sum of its graph nodes. Memory that several of them keep counts for each of them, and once for
+//   the domain.
+// * What the domain holds in a class of memory on the whole cluster is the sum of `memories` over
+//   the servers that answered. It is `at_least` that much when one of those figures is, or when a
+//   server gave no answer.
+// * A server that answered and that a plan names holds nothing for the graph node when it lists
+//   nothing for it.
+//
+// All the bytes and copies that one report counts add up to less than 2^64, so a reader can add any
+// of them.
+
+/// Bytes that were measured.
+struct MeasuredMemory {
+  /// The bytes that were measured.
+  known_bytes: ulong;
+  /// Something the figure stands for was not measured, so there are known_bytes or more.
+  at_least: bool;
+}
+
+/// The RAM of a server, which a GPU without memory of its own uses too.
+table ServerRam {}
+/// The memory of a GPU that is not divided into partitions.
+table WholeGpuMemory {
+  /// The permanent identifier the driver gives the GPU: `GPU-` and a UUID.
+  gpu: string (required);
+}
+/// The memory the hardware gives one GPU instance of a divided GPU.
+table GpuInstanceMemory {
+  /// The permanent identifier the driver gives the GPU: `GPU-` and a UUID.
+  gpu: string (required);
+  /// The number the driver gives the GPU instance.
+  instance: uint;
+}
+/// One physical memory of a server. In a list, the RAM comes first, then the whole GPUs in order of
+/// their identifiers, then the GPU instances in order of their GPUs' identifiers and their numbers.
+union PhysicalMemory { ServerRam, WholeGpuMemory, GpuInstanceMemory }
+
+/// What a domain holds in one physical memory of a server. Every allocation counts once, however
+/// many graph nodes keep it.
+table PhysicalHoldings {
+  memory: PhysicalMemory (required);
+  measured: MeasuredMemory (required);
+}
+
+/// A part of what a graph node holds that has a limit of its own in each running copy.
+enum LimitedResource : ubyte {
+  /// The rows a window retains and what it keeps to aggregate them, by its MAX STATE SIZE.
+  WindowState,
+  /// The tensors an inferencer carries from message to message, by the shapes it declares.
+  CarriedState,
+  /// The linear memory of a WASM guest, by its MAX MEMORY.
+  GuestMemory,
+  /// The tables of a WASM guest, by its MAX TABLE ELEMENTS.
+  GuestTables
+}
+
+/// How the running copies of a graph node on one server use a resource that each has a limit for.
+/// The copies take what the graph node itself counts against the limit. A window also sets room
+/// aside there, so it can take more than it holds.
+table LimitedUse {
+  /// Required.
+  resource: LimitedResource = null;
+  /// The most one running copy may take of it.
+  limit_bytes: ulong;
+  /// How many copies run.
+  copies: ulong;
+  /// What all of them take.
+  used_bytes: ulong;
+  /// What the fullest of them takes, which is the figure to hold against the limit.
+  fullest_bytes: ulong;
+}
+
+/// The bytes in the buffer are counted. A buffer that holds nothing counts zero.
+table MeasuredBuffer { bytes: ulong; }
+/// Nobody counts the bytes in the buffer.
+table UnmeasuredBuffer {
+  /// What the connector declares about how much the buffer takes. It is no measurement, and often
+  /// not even a number of bytes. Display text only.
+  bounded_by: string (required);
+}
+union BufferMeasurement { MeasuredBuffer, UnmeasuredBuffer }
+
+/// A buffer the connector of an ingestor or emitter keeps between its external system and the
+/// graph.
+table ConnectorBuffer {
+  /// The connector, such as `PULSAR`.
+  connector: string (required);
+  /// The connector's entity, such as `TOPIC`.
+  entity: string (required);
+  /// The name the entity gives the buffer, such as `receive_queue`.
+  buffer: string (required);
+  measurement: BufferMeasurement (required);
+}
+
+/// What a graph node holds in one physical memory of a server, all of its units there together.
+table GraphNodeHoldings {
+  node: NodeRef (required);
+  memory: PhysicalMemory (required);
+  /// What nothing else holds: its running parts, its private state, the buffers of its connector
+  /// that are measured, and the room its work has reserved.
+  own_bytes: ulong;
+  /// What it keeps by reference, such as the batches it has yet to pass on and the rows its state
+  /// retains. Every graph node that keeps the same memory counts all of it, the last one included.
+  shared_bytes: ulong;
+  /// Each resource with a limit of its own, once, in the order LimitedResource declares them.
+  limited: [LimitedUse] (required);
+  /// The buffers of its connector that have a size of their own to show or to miss, in the order
+  /// the entity declares them.
+  buffers: [ConnectorBuffer] (required);
+}
+
+/// The server answered.
+table DomainHoldings {
+  /// What the server read of its memory, for every domain together.
+  node: NodeMemoryReading (required);
+  /// Each physical memory of the server that the domain uses, once, in the order of
+  /// PhysicalMemory.
+  memories: [PhysicalHoldings] (required);
+  /// Every graph node that runs a unit on the server or still holds something there, once for each
+  /// physical memory, in strictly ascending order of its kind's text, such as `window_processor`,
+  /// then of its name, then of the memory.
+  nodes: [GraphNodeHoldings] (required);
+}
+/// The server gave no answer, although it runs a part of the graph or may hold something for it.
+/// What it answered before is not kept.
+table DomainHoldingsUnavailable {
+  /// Why, as the node that answered describes it. Display text only.
+  reason: string (required);
+  /// The graph nodes whose rows it keeps in memory as a replica. No plan names a server for that, so
+  /// what each of them holds there is missing beside what their planned servers hold. In strictly
+  /// ascending order of the kind's text, then of the name.
+  replicas: [NodeRef] (required);
+}
+union ServerDomainMemory { DomainHoldings, DomainHoldingsUnavailable }
+table DomainMemoryOnServer {
+  server: string (required);
+  memory: ServerDomainMemory (required);
+}
+
+/// No server runs the partition.
+table PartitionWithoutServer {}
+/// The server that runs the partition gave no answer.
+table PartitionUnanswered {
+  server: string (required);
+  /// Why, as the node that answered describes it. Display text only.
+  reason: string (required);
+}
+/// The server that runs the partition has yet to install it as the committed schedule has it.
+table PartitionNotInstalled { server: string (required); }
+/// Why nobody counted the branches of a partition. In a list, the partitions without a server come
+/// first, then those of the servers that gave no answer, then those that are not installed, each in
+/// order of the servers' names and then of the reasons.
+union UncountedReason { PartitionWithoutServer, PartitionUnanswered, PartitionNotInstalled }
+/// Partitions whose branches nobody counted, for one reason.
+table UncountedPartitions {
+  because: UncountedReason (required);
+  /// Non-zero.
+  partitions: ulong;
+}
+/// No branch runs while the domain is stopped.
+table NoBranchRuns {}
+table CountedBranches {
+  /// The branches of every partition whose owner counted them.
+  counted: ulong;
+  /// Why nobody counted the others, each reason once, in the order of UncountedReason. Empty when
+  /// every branch was counted.
+  uncounted: [UncountedPartitions] (required);
+}
+union LiveBranchCount { NoBranchRuns, CountedBranches }
+/// The branches that live under one parametrizer, beside the most it declares.
+table LiveBranches {
+  parametrizer: string (required);
+  /// The MAX BRANCHES the parametrizer declares. Non-zero.
+  max_branches: ulong;
+  count: LiveBranchCount (required);
+}
+
+/// The memory of a domain's graph: what is planned for it and what it holds.
+table DomainMemory {
+  /// The plan of every graph node that something is planned for, each node once, in the order the
+  /// graph is planned.
+  plans: [NodeMemoryPlan] (required);
+  /// The parametrizers whose input has more partitions than MAX BRANCHES.
+  crowded: [CrowdedParametrizer] (required);
+  /// Every parametrizer of the domain, in strictly ascending order.
+  branches: [LiveBranches] (required);
+  /// Every server that runs a part of the graph or holds something for it, in strictly ascending
+  /// order.
+  servers: [DomainMemoryOnServer] (required);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drop, stop and sync reports
 // ---------------------------------------------------------------------------------------------
 
 /// What a dropped entity held when its nodes destroyed it. The entity's share of every message of
@@ -2430,6 +3020,237 @@ table StateChangeReport {
   failed_branches_not_shown: ulong;
 }
 
+/// A state a graph node keeps. The server that runs the graph node saves it and its replicas copy
+/// it, unless the state has no saved form.
+enum OwnershipStateComponent : ubyte {
+  /// The metrics a graph node aggregates over its branches.
+  BranchAggregated,
+  /// The branches a graph node has, which name the branches whose own states it keeps.
+  BranchLifecycle,
+  /// The keys a deduplicator has seen within its time.
+  Deduplicator,
+  /// The positions a Kafka topic ingestor has read, which the domain keeps.
+  KafkaOffsets,
+  /// The rows of a relay's materialized state.
+  MaterializedRelay,
+  /// What a WASM processor's guest saved.
+  WasmProcessor,
+  /// The windows a window processor has open.
+  WindowProcessor,
+  /// The tensors an inferencer carries from one message to the next.
+  Inferencer,
+  /// Rows a reorderer holds until their release time.
+  ReordererRows,
+  /// Records a correlator holds until their partner arrives.
+  CorrelatorRecords,
+  /// Messages a REQUIRED WAIT retains until their state is present.
+  RequiredWaitMessages,
+  /// Records an emitter has not completed at its completion point: the publish confirmation, or the
+  /// commit.
+  EmitterUncommittedRecords,
+  /// Rows an Iceberg emitter staged for its next commit.
+  IcebergStagedRows,
+  /// What an ingestor's RATE LIMIT still allows.
+  RateLimitAllowances
+}
+
+/// At least this many replicas of each partition, of whichever servers hold its copies.
+table CountedReplicas {
+  /// Never zero.
+  count: uint;
+}
+
+/// As many replicas as the cluster keeps of every partition, its RUNTIME_STATE_REPLICA_COUNT.
+table AllReplicas {}
+
+/// How many replicas of each partition a SYNC waits for.
+union SyncReplicas {
+  CountedReplicas,
+  AllReplicas
+}
+
+/// DURABLE TO OWNER: the state is on the disk of the server that runs the partition.
+table SyncDurableToOwner {}
+
+/// DURABLE TO REPLICAS: the state is on the disk of the server that runs the partition and on the
+/// disks of as many of its replicas.
+table SyncDurableToReplicas {
+  replicas: SyncReplicas (required);
+}
+
+/// IN MEMORY TO REPLICAS: as many replicas hold the state at least in memory.
+table SyncInMemoryToReplicas {
+  replicas: SyncReplicas (required);
+}
+
+/// The safety a SYNC asks for: where the state of every partition has to be, and on what.
+union SyncLevel {
+  SyncDurableToOwner,
+  SyncDurableToReplicas,
+  SyncInMemoryToReplicas
+}
+
+/// Every partition reached the level.
+table SyncReached {}
+
+/// CANCEL with the statement's execution reference from any session, or the interruption of the
+/// session that waited for it.
+table SyncCancelRequested {}
+
+/// The statement's own CANCEL AFTER passed.
+table SyncLimitPassed {
+  /// The limit as the statement wrote it. Zero called the statement off at once.
+  after_nanos: ulong;
+}
+
+/// The domain began to stop, which never waits for a SYNC.
+table SyncDomainStopped {}
+
+/// The server that ran the statement no longer leads the cluster. The new leader does not go on
+/// with the statement.
+table SyncLeadershipLost {}
+
+/// Why a SYNC was called off.
+union SyncCancellation {
+  SyncCancelRequested,
+  SyncLimitPassed,
+  SyncDomainStopped,
+  SyncLeadershipLost
+}
+
+/// The statement was called off while partitions still waited.
+table SyncCancelled {
+  by: SyncCancellation (required);
+}
+
+/// A partition can no longer reach the level for what the domain held when it was asked, so the
+/// statement ended without waiting for the others.
+table SyncFailed {}
+
+/// How a SYNC ended.
+union SyncEnding {
+  SyncReached,
+  SyncCancelled,
+  SyncFailed
+}
+
+/// No server runs the partition.
+table SyncWaitNoOwner {}
+
+/// The server that runs the partition has not begun to save it: it takes the partition over, starts
+/// it, hands it to another server, is being replaced by one, or cannot be reached.
+table SyncWaitOwner {}
+
+/// The server that runs the partition saves these states.
+table SyncWaitSave {
+  /// In strictly ascending OwnershipStateComponent order. Never empty.
+  states: [OwnershipStateComponent] (required);
+}
+
+/// The server that runs the partition has no memory or no free worker to save these states with
+/// until other work returns some.
+table SyncWaitCapacity {
+  /// In strictly ascending OwnershipStateComponent order. Never empty.
+  states: [OwnershipStateComponent] (required);
+}
+
+/// Fewer servers keep a copy of the partition than the level asks for, because the cluster has too
+/// few.
+table SyncWaitServers {
+  /// How many servers keep a copy.
+  assigned: uint;
+}
+
+/// These servers keep a copy of the partition and have not confirmed it yet.
+table SyncWaitReplicas {
+  /// In strictly ascending name order. Never empty.
+  nodes: [string] (required);
+}
+
+/// What a partition of a SYNC that ended was still waiting for.
+union SyncWait {
+  SyncWaitNoOwner,
+  SyncWaitOwner,
+  SyncWaitSave,
+  SyncWaitCapacity,
+  SyncWaitServers,
+  SyncWaitReplicas
+}
+
+/// Why a partition can no longer reach the level.
+enum SyncFailure : ubyte {
+  /// The server that ran the partition was lost. The copy that took its place may lack what changed
+  /// before the request.
+  OwnerLost,
+  /// The server that runs the partition could not save its state.
+  SaveFailed
+}
+
+/// Everything the partition held at the request is where the level asks for it.
+table PartitionReached {}
+
+/// The statement ended while the partition still waited.
+table PartitionCancelled {
+  waiting_for: SyncWait (required);
+}
+
+/// The partition can no longer reach the level for what it held at the request.
+table PartitionFailed {
+  /// Required.
+  reason: SyncFailure = null;
+}
+
+/// Whether one partition reached the level, and why not.
+union PartitionSyncOutcome {
+  PartitionReached,
+  PartitionCancelled,
+  PartitionFailed
+}
+
+/// One partition a SYNC covered: a unit of a graph node, on the server that ran it. One server runs
+/// a unit, so a unit is one partition, whichever servers it moved between. The exception is a graph
+/// node that runs on every server, such as an HTTP endpoint's ingestor: each server keeps a state
+/// of its own for it that no other server copies, so the unit is a partition on each of them.
+table PartitionSync {
+  entity: NodeRef (required);
+  unit: PlacementUnit (required);
+  /// The server that ran the partition last: its new one after a move, the lost one after a loss.
+  /// Absent while no server ran it.
+  owner: string;
+  /// How many replicas confirmed the partition's whole state at the level.
+  confirmed: uint;
+  /// How many replicas had to confirm it: as many as the level asks for, and none for a graph node
+  /// that runs on every server.
+  asked: uint;
+  outcome: PartitionSyncOutcome (required);
+}
+
+/// The states one graph node keeps that have no saved form.
+table UnsavedStates {
+  entity: NodeRef (required);
+  /// In strictly ascending OwnershipStateComponent order. Never empty.
+  states: [OwnershipStateComponent] (required);
+}
+
+/// How a SYNC of a domain ended: every partition whose state is saved, and what the domain keeps
+/// that no save covers.
+table SyncReport {
+  domain: string (required);
+  /// The level the statement asked of every partition.
+  level: SyncLevel (required);
+  ending: SyncEnding (required);
+  /// Every partition the statement covered, once each, in strictly ascending order of the entity's
+  /// kind's text, such as `window_processor`, then of its name, then of the unit, then of the
+  /// owner. The single unit comes before every partition unit and a partition unit before every
+  /// instance, each kind in the order of its number, and an absent owner comes before every present
+  /// one. A graph node dropped while the statement ran has no partition here.
+  partitions: [PartitionSync] (required);
+  /// The graph nodes that keep a state with no saved form, which neither this statement nor the
+  /// regular schedule saves, in strictly ascending order of the entity's kind's text and then of
+  /// its name.
+  unsaved: [UnsavedStates] (required);
+}
+
 table CommandOutcome {
   /// The execution_reference of the request.
   execution_reference: string (required);
@@ -2476,6 +3297,16 @@ table CommandOutcome {
   /// Typed cluster user directory, current login, single-user description, redacted creation
   /// declaration or refusal, independent of the requested presentation format.
   user_inspection: UserInspection;
+  /// Present when the command was a SYNC that began, whether it reached its level, was called off or
+  /// failed. The message renders it too.
+  sync_report: SyncReport;
+  /// Present when the command changed a graph and what it is planned to hold in memory does not fit
+  /// a server or is not known yet. The command succeeded all the same, and the message renders it
+  /// too.
+  memory_warnings: MemoryWarnings;
+  /// Present when the command was DESCRIBE DOMAIN: what is planned for the domain's graph and what
+  /// every server holds for it. Absent when the graph cannot be planned, which the message says.
+  domain_memory: DomainMemory;
 }
 
 table TransactionAttached {
@@ -2564,7 +3395,9 @@ union DomainPace {
 
 enum WaitingOperationKind : ubyte {
   /// A domain STOP.
-  Stop
+  Stop,
+  /// A SYNC of a domain, which ENFORCE cannot force through.
+  Sync
 }
 
 /// One request for an operation that still waits, with no time limit of its own.
@@ -2988,15 +3821,19 @@ table SubmissionCompleted {}
 enum SubmissionRowResult : ubyte {
   AckTimedOut,
   Rejected,
-  Interrupted
+  Interrupted,
+  Throttled,
+  NotTaken
 }
 
 table SubmissionRowOutcome {
   /// Zero-based position in the submitted batch.
   row: uint;
   result: SubmissionRowResult = null;
-  /// Bounded and non-sensitive. Empty for Interrupted.
+  /// Bounded and non-sensitive. Empty for Interrupted, Throttled and NotTaken.
   message: string (required);
+  /// Present only for Throttled: signed nanoseconds of the DURATION to wait, non-negative.
+  retry_after_nanos: long = null;
 }
 
 /// Consecutive entries of one admitted batch's noncompleted rows, ordered by row index. All
@@ -3708,7 +4545,8 @@ enum RestoreUploadFailure : ubyte {
   SizeMismatch,
   /// The chunks do not have the declared digest.
   DigestMismatch,
-  /// The declared size exceeds what the leader stages for one archive.
+  /// The declared size exceeds the leader's whole staging area, or that area had no room for the
+  /// archive before the retry validity of the start's execution_reference ended.
   QuotaExceeded,
   /// The leader could not stage the archive.
   StagingFailed

@@ -15,7 +15,7 @@ use super::*;
 const OBSERVATION: Duration = Duration::from_secs(30);
 
 /// The rows a docstring lists, one per line with its values separated by ` | `, sorted.
-fn expected_rows(world: &ScenarioWorld, step: &Step) -> Vec<String> {
+pub(super) fn expected_rows(world: &ScenarioWorld, step: &Step) -> Vec<String> {
     let mut rows: Vec<String> = expand_placeholders(world, docstring(step))
         .lines()
         .map(str::trim)
@@ -27,7 +27,7 @@ fn expected_rows(world: &ScenarioWorld, step: &Step) -> Vec<String> {
 }
 
 /// The columns a step names, in the order it names them.
-fn column_list(columns: &str) -> Vec<String> {
+pub(super) fn column_list(columns: &str) -> Vec<String> {
     columns
         .split(',')
         .map(str::trim)
@@ -37,7 +37,7 @@ fn column_list(columns: &str) -> Vec<String> {
 }
 
 /// Waits until `read` returns exactly `expected`, failing with the last rows it saw.
-async fn eventually_rows<F, Fut>(store: &str, expected: Vec<String>, mut read: F)
+pub(super) async fn eventually_rows<F, Fut>(store: &str, expected: Vec<String>, mut read: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Vec<String>>,

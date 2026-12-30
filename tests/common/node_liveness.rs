@@ -55,7 +55,10 @@ impl ResponseKind {
             | CommandDisposition::ExecutionReferenceExpired
             | CommandDisposition::PreviewStale { .. }
             | CommandDisposition::UserNotFound(_)
-            | CommandDisposition::PasswordProfileRefused(_) => Self::Other,
+            | CommandDisposition::PasswordProfileRefused(_)
+            | CommandDisposition::Unchanged
+            | CommandDisposition::UserAccessSelfTarget(_)
+            | CommandDisposition::LastEnabledUser => Self::Other,
         }
     }
 }

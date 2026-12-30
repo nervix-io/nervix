@@ -32,7 +32,7 @@ use async_tar::{Builder as AsyncTarBuilder, EntryType, Header, HeaderMode};
 use blake3::Hasher;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, ChargedBytes, Executor, MemoryClass};
+use nervix_execution::{Cancellation, ChargedBytes, DataKind, Executor};
 use nervix_models::{
     ClusterNodeName, ResourceEntryContent, ResourceId, ResourceManifestEntry, ResourceName,
     ResourceVersion, Timestamp,
@@ -408,7 +408,7 @@ pub enum ResourceStoreError {
     #[error("resource path escapes bundle root")]
     InvalidResourcePath,
     #[error("the node has no bulk capacity for this resource version")]
-    BulkAdmission,
+    Admission,
     #[error("resource archive chunk size must be greater than zero")]
     EmptyArchiveChunk,
     #[error("reading the resource version was cancelled")]
@@ -431,6 +431,13 @@ impl ResourceArchiveReader {
     }
 
     pub async fn next_chunk(&mut self) -> Result<Option<ChargedBytes>, Report<ResourceStoreError>> {
+        self.next_chunk_for(DataKind::Source).await
+    }
+
+    pub(crate) async fn next_chunk_for(
+        &mut self,
+        kind: DataKind,
+    ) -> Result<Option<ChargedBytes>, Report<ResourceStoreError>> {
         if self.remaining == 0 {
             return Ok(None);
         }
@@ -439,9 +446,9 @@ impl ResourceArchiveReader {
             .min(self.executor.limits().bulk_chunk_bytes.as_u64());
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, wanted)
+            .reserve(kind, wanted)
             .await
-            .change_context(ResourceStoreError::BulkAdmission)?;
+            .change_context(ResourceStoreError::Admission)?;
         let file = self
             .file
             .take()
@@ -505,7 +512,7 @@ impl ResourceArchiveStager {
                 limit: self.max_archive_bytes,
             }));
         }
-        let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = self.executor.charge_nothing(DataKind::Source);
         let file = self
             .file
             .take()
@@ -552,7 +559,7 @@ impl ResourceArchiveStager {
 
     /// Flush and sync the staged file before returning its exact size and digest.
     pub async fn finish(mut self) -> Result<StagedResourceArchive, Report<ResourceStoreError>> {
-        let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = self.executor.charge_nothing(DataKind::Source);
         let path = self
             .path
             .take()
@@ -615,7 +622,7 @@ impl ResourceBundleStager {
             .as_ref()
             .assured("an unfinished resource bundle stager owns its staging tree");
         let destination = root.join(&relative);
-        let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = self.executor.charge_nothing(DataKind::Source);
         let files = self.files.clone();
         self.executor
             .run_blocking(
@@ -685,7 +692,7 @@ impl ResourceBundleStager {
             .as_ref()
             .assured("an unfinished resource bundle stager owns its staging tree");
         let destination = root.join(relative);
-        let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = self.executor.charge_nothing(DataKind::Source);
         let files = self.files.clone();
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
@@ -716,11 +723,11 @@ impl ResourceBundleStager {
         let reservation = self
             .executor
             .reserve(
-                MemoryClass::Bulk,
+                DataKind::Source,
                 self.executor.limits().bulk_chunk_bytes.as_u64(),
             )
             .await
-            .change_context(ResourceStoreError::BulkAdmission)?;
+            .change_context(ResourceStoreError::Admission)?;
         let root = self
             .root
             .take()
@@ -746,7 +753,7 @@ impl ResourceBundleStager {
 
     /// Recursively discard a partially received bundle in an ordinary blocking call.
     pub(crate) async fn abort(mut self) -> Result<(), Report<ResourceStoreError>> {
-        let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = self.executor.charge_nothing(DataKind::Source);
         let root = self
             .root
             .take()
@@ -779,7 +786,7 @@ impl Drop for ResourceBundleStager {
         drop(runtime.spawn(async move {
             let cleanup: Result<(), Report<ResourceStoreError>> = async {
                 let reservation = executor
-                    .charge_nothing(MemoryClass::Bulk);
+                    .charge_nothing(DataKind::Source);
                 executor
                     .run_blocking(reservation,
                         move |_charge, _cancellation| remove_tree_after_failure(&files, &root),
@@ -911,17 +918,27 @@ impl ResourceStore {
             .map_err(|_| Report::new(ResourceStoreError::ArchiveByteCountOverflow))?;
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, bytes_len)
+            .reserve(DataKind::Source, bytes_len)
             .await
-            .change_context(ResourceStoreError::BulkAdmission)?;
+            .change_context(ResourceStoreError::Admission)?;
         Ok(ChargedBytes::from_owned(bytes.to_vec(), reservation))
+    }
+
+    pub(crate) fn staging_chunk_bytes(&self) -> usize {
+        let bytes = self
+            .executor
+            .limits()
+            .bulk_chunk_bytes
+            .as_u64()
+            .min(self.executor.budget_capacity(DataKind::Source));
+        usize::try_from(bytes).verified("the executor's chunk size fits in usize")
     }
 
     /// Create a private temporary tree whose writes and cleanup are ordinary blocking calls.
     pub(crate) async fn create_bundle_stager(
         &self,
     ) -> Result<ResourceBundleStager, Report<ResourceStoreError>> {
-        let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = self.executor.charge_nothing(DataKind::Source);
         let parent = self.root.clone();
         let files = self.files.clone();
         let root = self
@@ -961,7 +978,7 @@ impl ResourceStore {
     pub async fn create_archive_stager(
         &self,
     ) -> Result<ResourceArchiveStager, Report<ResourceStoreError>> {
-        let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = self.executor.charge_nothing(DataKind::Source);
         let parent = self.root.clone();
         let files = self.files.clone();
         let opened = self
@@ -996,7 +1013,7 @@ impl ResourceStore {
 
     /// Remove staging paths left by a process that stopped before atomic promotion.
     pub async fn cleanup_abandoned_staging(&self) -> Result<(), Report<ResourceStoreError>> {
-        let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = self.executor.charge_nothing(DataKind::Source);
         let root = self.root.clone();
         let files = self.files.clone();
         self.executor
@@ -1022,11 +1039,11 @@ impl ResourceStore {
         let reservation = self
             .executor
             .reserve(
-                MemoryClass::Bulk,
+                DataKind::Source,
                 self.executor.limits().bulk_chunk_bytes.as_u64(),
             )
             .await
-            .change_context(ResourceStoreError::BulkAdmission)?;
+            .change_context(ResourceStoreError::Admission)?;
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 collect_manifest_entries(&content_root, cancellation)
@@ -1073,7 +1090,7 @@ impl ResourceStore {
     pub async fn remove_version(&self, id: &ResourceId) -> Result<(), Report<ResourceStoreError>> {
         let install_root = self.version_root(id);
         let staging_root = self.staging_root(id);
-        let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = self.executor.charge_nothing(DataKind::Source);
         let files = self.files.clone();
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
@@ -1090,7 +1107,7 @@ impl ResourceStore {
         &self,
         id: &ResourceId,
     ) -> Result<ResourceArchiveReader, Report<ResourceStoreError>> {
-        let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = self.executor.charge_nothing(DataKind::Source);
         let archive_path = self.archive_path(id);
         let files = self.files.clone();
         let opened = self
@@ -1138,11 +1155,11 @@ impl ResourceStore {
         let reservation = self
             .executor
             .reserve(
-                MemoryClass::Bulk,
+                DataKind::Source,
                 self.executor.limits().bulk_chunk_bytes.as_u64(),
             )
             .await
-            .change_context(ResourceStoreError::BulkAdmission)?;
+            .change_context(ResourceStoreError::Admission)?;
         let manifest_path = self.manifest_path(id);
         let chunk_bytes = usize::try_from(self.executor.limits().bulk_chunk_bytes.as_u64())
             .change_context(ResourceStoreError::ReadFile)?;
@@ -1214,24 +1231,30 @@ impl ResourceStore {
     /// `length` bytes of `archive_path` hold from `offset`, such as a section of a backup archive.
     pub async fn install_replica_from_archive_section(
         &self,
+        executor: &Executor,
         resource: ResourceVersion,
         archive_path: impl AsRef<Path>,
         offset: u64,
         length: u64,
     ) -> Result<ResourceManifest, Report<ResourceStoreError>> {
-        self.install_archive_path(
-            resource.id.clone(),
-            ArchiveSource::Section {
-                path: archive_path.as_ref().to_path_buf(),
-                offset,
-                length,
-            },
-            resource.root_checksum.clone(),
-            resource.created_by_node.clone(),
-            resource.created_at,
-            Some(resource),
-        )
-        .await
+        let store = Self {
+            executor: executor.clone(),
+            ..self.clone()
+        };
+        store
+            .install_archive_path(
+                resource.id.clone(),
+                ArchiveSource::Section {
+                    path: archive_path.as_ref().to_path_buf(),
+                    offset,
+                    length,
+                },
+                resource.root_checksum.clone(),
+                resource.created_by_node.clone(),
+                resource.created_at,
+                Some(resource),
+            )
+            .await
     }
 
     async fn install_archive_path(
@@ -1258,11 +1281,11 @@ impl ResourceStore {
         let reservation = self
             .executor
             .reserve(
-                MemoryClass::Bulk,
+                DataKind::Source,
                 self.executor.limits().bulk_chunk_bytes.as_u64(),
             )
             .await
-            .change_context(ResourceStoreError::BulkAdmission)?;
+            .change_context(ResourceStoreError::Admission)?;
         let limits = self.limits();
         let chunk_bytes = self.executor.limits().bulk_chunk_bytes.as_u64();
         self.executor
@@ -1564,7 +1587,7 @@ fn install_archive_into_staging(
     cancellation: &Cancellation,
 ) -> Result<ResourceManifest, Report<ResourceStoreError>> {
     let buffer_bytes = usize::try_from(plan.chunk_bytes)
-        .map_err(|_| Report::new(ResourceStoreError::BulkAdmission))?;
+        .map_err(|_| Report::new(ResourceStoreError::Admission))?;
     let mut buffer = vec![0_u8; buffer_bytes];
     let staged_archive_path = install.staging_root.join("archive.tar");
     let (root_checksum, archive_bytes) = copy_archive_to_staging(

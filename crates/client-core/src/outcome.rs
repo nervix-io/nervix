@@ -18,10 +18,10 @@ use nervix_client_wire::{
     UploadFailure, UploadReply,
 };
 use nervix_models::{
-    BackupArchiveSummary, ClusterStatus, CommandExecutionReference, DropReport,
-    ResourceDescription, ResourceUploadIdentity, RestoreReport, StateChangeReport, StopReport,
-    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
-    TransactionStatus,
+    BackupArchiveSummary, ClusterStatus, CommandExecutionReference, DomainMemory, DropReport,
+    MemoryWarnings, ResourceDescription, ResourceUploadIdentity, RestoreReport, StateChangeReport,
+    StopReport, SyncReport, TransactionInspection, TransactionOperationAdmission,
+    TransactionPreviewIdentity, TransactionStatus,
 };
 use url::Url;
 
@@ -75,9 +75,20 @@ pub struct CommandOutcome {
     /// each partition. Present also when the statement was cancelled or failed on part of the table,
     /// so the caller learns what stays changed.
     pub state_change: Option<Box<StateChangeReport>>,
+    /// Where the graph a change left is planned to hold more memory than its servers have room
+    /// for, or not known to. Present for a change that succeeded and whose plan does not fit, or
+    /// cannot be told to fit yet. The change is applied either way.
+    pub memory_warnings: Option<Box<MemoryWarnings>>,
+    /// What a `DESCRIBE DOMAIN` found the graph to hold on every server, beside what is planned
+    /// for it, whatever text its message renders it as. Absent when the plan of the graph could
+    /// not be calculated, which the message says.
+    pub domain_memory: Option<Box<DomainMemory>>,
     /// What `SHOW CLUSTER STATUS` says of the node that answered it: the committed graphs it
     /// loaded, and why it could not load newer ones.
     pub cluster_status: Option<Box<ClusterStatus>>,
+    /// How far each partition a `SYNC` covered came, and which state has no saved form. Present
+    /// whether the statement completed, was cancelled or failed.
+    pub sync_report: Option<Box<SyncReport>>,
     /// Typed cluster user directory, current login, single-user description, redacted creation
     /// declaration or refusal.
     pub user_inspection: Option<Box<nervix_models::UserInspection>>,
@@ -103,7 +114,10 @@ pub struct ResourceUploadOutcome {
 impl CommandOutcome {
     /// Whether the statement completed.
     pub fn succeeded(&self) -> bool {
-        matches!(self.disposition, CommandDisposition::Completed { .. })
+        matches!(
+            self.disposition,
+            CommandDisposition::Completed { .. } | CommandDisposition::Unchanged
+        )
     }
 
     /// Whether the statement found the entity it creates already present and changed nothing.
@@ -139,7 +153,10 @@ impl CommandOutcome {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            memory_warnings: None,
+            domain_memory: None,
             cluster_status: None,
+            sync_report: None,
             user_inspection: None,
         }
     }
@@ -235,9 +252,12 @@ impl CommandOutcome {
             }
             CommandDisposition::OutcomeUnknown(_) => Routing::AwaitOutcome,
             CommandDisposition::Completed { .. }
+            | CommandDisposition::Unchanged
             | CommandDisposition::Failed
             | CommandDisposition::UserNotFound(_)
             | CommandDisposition::PasswordProfileRefused(_)
+            | CommandDisposition::UserAccessSelfTarget(_)
+            | CommandDisposition::LastEnabledUser
             | CommandDisposition::TransactionTakenOver { .. }
             | CommandDisposition::ExecutionReferenceConflict(_)
             | CommandDisposition::ExecutionReferenceExpired
@@ -288,7 +308,10 @@ impl From<wire::CommandOutcome> for CommandOutcome {
             drop_report: outcome.drop_report,
             stop_report: outcome.stop_report,
             state_change: outcome.state_change,
+            memory_warnings: outcome.memory_warnings,
+            domain_memory: outcome.domain_memory,
             cluster_status: outcome.cluster_status,
+            sync_report: outcome.sync_report,
             user_inspection: outcome.user_inspection,
         }
     }

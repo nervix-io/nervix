@@ -104,7 +104,7 @@ use nervix_models::{
 use nervix_primitives::{
     collections::DashMap,
     net::TcpListener,
-    sync::{StdArc, broadcast, watch},
+    sync::{Arc, StdArc, broadcast, watch},
     time::sleep,
 };
 use node_loss::NodeLossJudge;
@@ -123,12 +123,19 @@ use tls::{
 use web_console::{serve_web_console_http, serve_web_console_https, web_console_advertise_url};
 
 use crate::{
+    ConfiguredFaultInjection, cluster,
+    memory_pressure::MemoryPressureController,
     metrics::{MaintenanceLoop, NodeObservations},
     registry::Registry,
+    resource::ResourceStore,
     resource_interconnect::{
         FetchResourceArchive, PublishResourceReplica, ResourceInterconnectError,
     },
-    runtime::{DescribeStateSnapshot, FetchStateSnapshot},
+    runtime::{
+        DescribeStateSnapshot, FetchStateSnapshot, OwnershipHandoffError, OwnershipHandoffResult,
+        Runtime, RuntimeEnvironment, RuntimeEvent,
+    },
+    task_shutdown::JoinShutdown as _,
 };
 
 mod admitted_connection;
@@ -160,8 +167,10 @@ mod continuation_secret;
 mod describe_output;
 mod domain_clock;
 mod domain_lifecycle;
+mod domain_memory;
 mod domain_start;
 mod domain_stop;
+mod domain_sync;
 mod entity_drop;
 mod entity_gate;
 mod entity_labels;
@@ -184,6 +193,7 @@ mod maintenance;
 mod member_probes;
 mod member_runs;
 mod membership_reconciliation;
+mod memory_report;
 mod model_mutation;
 mod model_validation;
 mod node_detection;
@@ -203,6 +213,7 @@ mod ownership_hold;
 mod partition_transition;
 mod placement_groups;
 mod preflight;
+mod prepared_takeovers;
 mod user_inspection;
 pub use nervix_execution::{
     RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize, RuntimeWorkerThreads,
@@ -228,6 +239,7 @@ mod listener_settings;
 mod local_database_testing;
 mod local_databases;
 mod partition_topology;
+mod websocket_input;
 pub use listener_settings::{ListenerOverrides, ListenerSettings, ListenerSettingsError};
 mod node_file_reload;
 mod node_rule_observation;
@@ -273,7 +285,6 @@ pub use command_execution::{
     CommandExecutionCapacity, CommandExecutionPolicy, CommandRetryValidity,
 };
 use join_supervision::{JoinStanding, JoinSupervision};
-use nervix_primitives::sync::Arc;
 pub use node_detection::NodeDetection;
 pub use node_file_reload::{FileReloadRequests, ReloadParticipant, ReloadRequest, ReloadVerdict};
 use node_file_reload::{NodeFileReload, ReloadParticipants};
@@ -295,16 +306,6 @@ pub use transaction::{
     TransactionMaxSourceBytes, TransactionMaxStatements, TransactionTombstoneRetention,
 };
 use typed_builder::TypedBuilder;
-
-use crate::{
-    ConfiguredFaultInjection, cluster,
-    memory_pressure::MemoryPressureController,
-    resource::ResourceStore,
-    runtime::{
-        OwnershipHandoffError, OwnershipHandoffResult, Runtime, RuntimeEnvironment, RuntimeEvent,
-    },
-    task_shutdown::JoinShutdown as _,
-};
 
 /// One node: who it is and where it is reached, the settings it runs with, where its properties
 /// come from, and the shutdown it stops within.
@@ -902,11 +903,12 @@ impl Application {
             fault_injection.clone(),
         ));
         runtime.attach_remote_dispatcher(cluster.clone(), interconnect.clone());
+        let domain_syncs = domain_sync::DomainSyncs::default();
         let node_observations = NodeObservations::new(
             runtime.executor().clone(),
-            runtime.state_memory_observations(),
             interconnect.clone(),
             consensus.observer(),
+            domain_syncs.subscribe(),
             cluster.prerequisites_view(),
         );
         runtime
@@ -929,10 +931,6 @@ impl Application {
         drop(storage_keys.keys);
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
         let health_interval = settings.operational.control_plane.health_probe_interval();
-        let restore_staging_memory_retry = settings
-            .operational
-            .control_plane
-            .restore_staging_memory_retry_interval();
         let mut background_tasks = Vec::new();
         // The node's failure detection, once initialization has started it: the one background task
         // that outlives the others, until the runtime has stopped.
@@ -1159,6 +1157,8 @@ impl Application {
                 transaction_bindings: DashMap::with_hasher(RandomState::new()),
                 command_executions: Default::default(),
                 domain_stops: Default::default(),
+                domain_syncs,
+                prepared_takeovers: Default::default(),
                 transaction_executions: DashMap::with_hasher(RandomState::new()),
                 transaction_recovery: transaction::TransactionRecovery::new(
                     settings
@@ -1170,9 +1170,8 @@ impl Application {
                 resource_upload_executions: Default::default(),
                 resource_replication_executions: DashMap::with_hasher(RandomState::new()),
                 retained_backups: Default::default(),
-                captured_backup_sections: DashMap::with_hasher(RandomState::new()),
+                coordinated_captures: Default::default(),
                 backup_stage_additions: watch::channel(0).0,
-                restored_state_uploads: DashMap::with_hasher(RandomState::new()),
                 restore_archives: Default::default(),
                 continuations: crate::state_inspection_cursor::ContinuationSeal::new(
                     consensus.proposer().local_node_id().clone(),
@@ -1290,14 +1289,14 @@ impl Application {
         };
         let http_server = serve_http(
             runtime.clone(),
-            service.inner.initialization.clone(),
+            service.clone(),
             service.inner.service_tasks.clone(),
             http_listener,
             listener_shutdown.clone(),
         );
         let https_server = serve_https(
             runtime.clone(),
-            service.inner.initialization.clone(),
+            service.clone(),
             service.inner.service_tasks.clone(),
             service.inner.https_certificates.clone(),
             https_listener,
@@ -1935,7 +1934,7 @@ impl Application {
                     let archive_bytes = reader.archive_bytes();
                     let chunks = stream::unfold(Some(reader), |reader| async move {
                         let mut reader = reader?;
-                        match reader.next_chunk().await {
+                        match reader.next_chunk_for(nervix_execution::DataKind::Transfer).await {
                             Ok(Some(chunk)) => Some((Ok(chunk), Some(reader))),
                             Ok(None) => None,
                             Err(error) => Some((Err(StreamHandlerError::with_cause(error)), None)),
@@ -2102,6 +2101,8 @@ impl Application {
                 async move { node_memory.answer().await }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
+
+        service.register_domain_memory_handlers()?;
 
         let describe_lookup_service = service.clone();
         interconnect
@@ -2385,7 +2386,6 @@ impl Application {
             maintenance::run_restore_staging_maintenance(
                 restore_maintenance_service,
                 restore_maintenance_shutdown,
-                restore_staging_memory_retry,
             )
             .await;
         }));
@@ -2617,7 +2617,7 @@ impl Application {
                         let Some(message) = message else {
                             break;
                         };
-                        debug!(
+                        tracing::trace!(
                             peer_addr = %message.peer_addr,
                             peer_node_id = %message.peer_node_id,
                             "received interconnect envelope"

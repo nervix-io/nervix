@@ -365,6 +365,16 @@ impl DomainClock {
             })
         )
     }
+
+    /// Whether this bound generation has ended on this node: the domain was removed, advanced to a
+    /// newer start generation, or committed `DomainStatus::Stopped`.
+    pub(in crate::runtime) fn generation_stopped(&self) -> bool {
+        let publication = self.inner.published.load();
+        publication.task_state.as_ref().is_none_or(|state| {
+            state.generation != self.generation
+                || state.status == nervix_models::DomainStatus::Stopped
+        })
+    }
 }
 
 impl DomainClockLifecycle {

@@ -52,6 +52,7 @@ use crate::{
 
 mod error_arms;
 mod http_responses;
+mod memory_request;
 mod processor_key;
 mod reference_role;
 
@@ -59,6 +60,9 @@ pub(crate) use error_arms::{
     alter_error_arms, alter_error_arms_operations, error_arms, error_arms_alteration,
 };
 pub(crate) use http_responses::response_arms;
+pub(crate) use memory_request::{
+    alter_host_processor_operations, memory_request, memory_request_alteration,
+};
 pub(crate) use processor_key::{
     ProcessorKeyCompletion, key_construction, processor_key, processor_key_completion,
 };
@@ -554,19 +558,26 @@ pub fn u32_value<'src>(
 ) -> impl Parser<'src, &'src [Token], u32, extra::Err<ParseError<'src>>> + Clone {
     // Each alternative carries the label for the same reason `u64_value` does: chumsky only
     // rewrites an alternative error whose position matches the start of the labelled parser.
-    choice((
+    u32_written(choice((
         select! { Token::NumberLiteral(v) => v }.labelled(label),
         word_raw().labelled(label),
-    ))
-    .try_map(|raw, span| {
-        integer_literal::<u32>(&raw).map_err(|_| {
-            Rich::custom(
-                span,
-                format!("invalid integer '{raw}'; expected 0 through {}", u32::MAX),
-            )
+    )))
+}
+
+/// The 32-bit integer `written` holds the text of.
+fn u32_written<'src>(
+    written: impl Parser<'src, &'src [Token], String, extra::Err<ParseError<'src>>> + Clone + 'src,
+) -> impl Parser<'src, &'src [Token], u32, extra::Err<ParseError<'src>>> + Clone {
+    written
+        .try_map(|raw, span| {
+            integer_literal::<u32>(&raw).map_err(|_| {
+                Rich::custom(
+                    span,
+                    format!("invalid integer '{raw}'; expected 0 through {}", u32::MAX),
+                )
+            })
         })
-    })
-    .boxed()
+        .boxed()
 }
 
 /// A 32-bit count written where zero has no meaning, parsed straight into `NonZeroU32`.
@@ -577,7 +588,26 @@ pub fn nonzero_u32_value<'src>(
     label: &'static str,
     zero_reason: &'static str,
 ) -> impl Parser<'src, &'src [Token], NonZeroU32, extra::Err<ParseError<'src>>> + Clone {
-    u32_value(label)
+    nonzero_u32(u32_value(label), zero_reason)
+}
+
+/// A 32-bit count written where zero has no meaning and a keyword can stand instead of the count.
+///
+/// Only a number is read as the count, so a word the slot does not take is reported beside
+/// everything it does take, and not as a malformed integer.
+pub fn nonzero_u32_number<'src>(
+    label: &'static str,
+    zero_reason: &'static str,
+) -> impl Parser<'src, &'src [Token], NonZeroU32, extra::Err<ParseError<'src>>> + Clone {
+    let number = select! { Token::NumberLiteral(v) => v }.labelled(label);
+    nonzero_u32(u32_written(number), zero_reason)
+}
+
+fn nonzero_u32<'src>(
+    value: impl Parser<'src, &'src [Token], u32, extra::Err<ParseError<'src>>> + Clone + 'src,
+    zero_reason: &'static str,
+) -> impl Parser<'src, &'src [Token], NonZeroU32, extra::Err<ParseError<'src>>> + Clone {
+    value
         .try_map(move |value, span| {
             NonZeroU32::new(value).ok_or_else(|| Rich::custom(span, zero_reason))
         })
@@ -1553,6 +1583,8 @@ where
             );
     let alter_error_arms = error_arms_alteration()
         .map(|alteration| AlterProcessorOperation::AlterErrorArms { alteration });
+    let alter_memory_request = memory_request_alteration()
+        .map(|alteration| AlterProcessorOperation::AlterMemoryRequest { alteration });
 
     let common = choice((
         add_from,
@@ -1571,6 +1603,7 @@ where
         replace_route,
         alter_route_error_arms,
         alter_error_arms,
+        alter_memory_request,
     ))
     .boxed();
 

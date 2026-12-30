@@ -260,12 +260,20 @@ impl PersistentCommandRequest {
         reference: &CommandExecutionReference,
         outcome: &CommandDisposition,
     ) {
-        if let PersistentCommandRequestBody::Statement {
-            statement: Statement::SetUserPassword(change),
-            ..
-        } = &self.body
-        {
-            info!(%actor, target_user = %change.name, %reference, ?outcome, "cluster user password change");
+        match &self.body {
+            PersistentCommandRequestBody::Statement {
+                statement: Statement::SetUserPassword(change),
+                ..
+            } => {
+                info!(%actor, target_user = %change.name, %reference, ?outcome, "cluster user password change");
+            }
+            PersistentCommandRequestBody::Statement {
+                statement: Statement::SetUserAccess(change),
+                ..
+            } => {
+                info!(%actor, target_user = %change.name, status = %change.status, %reference, ?outcome, "cluster user access change");
+            }
+            _ => {}
         }
     }
 
@@ -912,6 +920,21 @@ impl SessionServiceImpl {
                     .await?
             }
             PersistentCommandRequestBody::Statement {
+                statement: Statement::SetUserAccess(change),
+                ..
+            } => {
+                let Some(authenticated_at) = authenticated_at else {
+                    return Err(Box::new(command_error(
+                        "sign in to change user access".to_owned(),
+                    )));
+                };
+                CommandExecutionEffect::SetUserAccess {
+                    name: change.name.clone(),
+                    status: change.status,
+                    authenticated_at,
+                }
+            }
+            PersistentCommandRequestBody::Statement {
                 statement:
                     Statement::MutateEntityLabels(MutateEntityLabels {
                         entity: EntityLabelTarget::Administrative(target),
@@ -1118,11 +1141,22 @@ impl SessionServiceImpl {
                 Ok(CommandAdmission::Admitted(execution))
             }
             Err(error) => {
-                if let ConsensusError::Conflict(ConsensusConflict::UserPasswordTargetMissing {
-                    name,
-                }) = error.current_context()
+                if let ConsensusError::Conflict(
+                    ConsensusConflict::UserPasswordTargetMissing { name }
+                    | ConsensusConflict::UserAccessTargetMissing { name },
+                ) = error.current_context()
                 {
-                    return Err(Box::new(password_target_missing(name.clone())));
+                    return Err(Box::new(user_target_missing(name.clone())));
+                }
+                if let ConsensusError::Conflict(ConsensusConflict::UserAccessSelfTarget { name }) =
+                    error.current_context()
+                {
+                    return Err(Box::new(user_access_self_target(name.clone())));
+                }
+                if let ConsensusError::Conflict(ConsensusConflict::LastEnabledUser) =
+                    error.current_context()
+                {
+                    return Err(Box::new(last_enabled_user()));
                 }
                 if let ConsensusError::Conflict(
                     ConsensusConflict::ExecutionReferenceAdmissionRefused { refusal, .. },
@@ -1359,12 +1393,16 @@ impl SessionServiceImpl {
                         name,
                         password_credential,
                         labels,
+                        status: nervix_models::UserAccessStatus::Enabled,
                     },
                 ))
                 .await
             }
             CommandExecutionEffect::SetUserPassword { .. } => {
                 unreachable!("the admission write always finishes a password change")
+            }
+            CommandExecutionEffect::SetUserAccess { .. } => {
+                unreachable!("the admission write always finishes a user access change")
             }
             CommandExecutionEffect::EditAdministrativeLabels { target, .. } => {
                 Box::pin(self.edit_administrative_labels(&execution.reference, &target)).await
@@ -1735,6 +1773,11 @@ fn durable_command_result(
                 already_existed: *already_existed,
             }
         }
+        CommandDisposition::Unchanged => CommandExecutionDisposition::Unchanged,
+        CommandDisposition::UserAccessSelfTarget(name) => {
+            CommandExecutionDisposition::UserAccessSelfTarget { name: name.clone() }
+        }
+        CommandDisposition::LastEnabledUser => CommandExecutionDisposition::LastEnabledUser,
         CommandDisposition::PreviewStale { expected, current } => {
             CommandExecutionDisposition::PreviewStale(CommandExecutionPreviewStale {
                 expected: expected.clone(),
@@ -1779,6 +1822,7 @@ fn durable_command_result(
         restore: result.restore.as_deref().cloned(),
         drop_report: result.drop_report.as_deref().cloned(),
         stop_report: result.stop_report.as_deref().cloned(),
+        memory_warnings: result.memory_warnings.as_deref().cloned(),
     })
 }
 
@@ -1793,8 +1837,24 @@ fn durable_transaction_status(status: &TransactionStatus) -> CommandExecutionTra
 }
 
 fn password_target_missing(name: UserName) -> CommandResult {
+    user_target_missing(name)
+}
+
+fn user_target_missing(name: UserName) -> CommandResult {
     let mut result = command_error(format!("user '{}' does not exist", name.as_str()));
     result.disposition = CommandDisposition::UserNotFound(name);
+    result
+}
+
+fn user_access_self_target(name: UserName) -> CommandResult {
+    let mut result = command_error(format!("user '{}' cannot disable itself", name.as_str()));
+    result.disposition = CommandDisposition::UserAccessSelfTarget(name);
+    result
+}
+
+fn last_enabled_user() -> CommandResult {
+    let mut result = command_error("cannot disable the last enabled cluster user".to_owned());
+    result.disposition = CommandDisposition::LastEnabledUser;
     result
 }
 
@@ -1803,7 +1863,12 @@ fn command_result(result: CommandExecutionResult) -> CommandResult {
         CommandExecutionDisposition::Completed { already_existed } => {
             CommandDisposition::Completed { already_existed }
         }
+        CommandExecutionDisposition::Unchanged => CommandDisposition::Unchanged,
         CommandExecutionDisposition::Failed => CommandDisposition::Failed,
+        CommandExecutionDisposition::UserAccessSelfTarget { name } => {
+            CommandDisposition::UserAccessSelfTarget(name)
+        }
+        CommandExecutionDisposition::LastEnabledUser => CommandDisposition::LastEnabledUser,
         // A refused commit is recorded with both previews. Restoring the typed disposition is what
         // lets a recovered outcome tell a client to read the transaction again rather than only
         // that its commit failed.
@@ -1845,6 +1910,7 @@ fn command_result(result: CommandExecutionResult) -> CommandResult {
         restore: result.restore.map(Box::new),
         drop_report: result.drop_report.map(Box::new),
         stop_report: result.stop_report.map(Box::new),
+        memory_warnings: result.memory_warnings.map(Box::new),
         ..CommandResult::new(disposition, result.message)
     }
 }
@@ -1895,12 +1961,12 @@ mod tests {
     #[cfg(feature = "testing")]
     use nervix_consensus::{ConsensusTestProbe, StorageBoundary};
     use nervix_models::{
-        ClusterNodeName, CreateStatement, CreateUser, DiscardedWork, DiscardedWorkKind,
-        DomainStopReport, DropReport, ImpactPlanningBasis, ModelKind, ModelName, NodeRef,
-        NodeStopReport, ResetWasmState, StateBranchSelection, StopCutKind, StopCuts, StopEnding,
-        StopReport, StopRequestId, TransactionLifecycle, TransactionOperationAdmission,
-        TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity,
-        WasmProcessorName,
+        AwaitingMemory, ClusterNodeName, CreateStatement, CreateUser, DiscardedWork,
+        DiscardedWorkKind, DomainStopReport, DropReport, ImpactPlanningBasis, MemoryWarnings,
+        ModelKind, ModelName, NodeRef, NodeStopReport, PlanBasis, PlannedMemory, ResetWasmState,
+        StateBranchSelection, StopCutKind, StopCuts, StopEnding, StopReport, StopRequestId,
+        TransactionLifecycle, TransactionOperationAdmission, TransactionOperationNumber,
+        TransactionPosition, TransactionPreviewIdentity, WasmProcessorName,
     };
     use nervix_recovery::Discarded as _;
 
@@ -2492,7 +2558,7 @@ mod tests {
     }
 
     #[test]
-    fn the_reports_of_a_drop_and_of_a_stop_survive_the_durable_record() {
+    fn the_reports_of_a_drop_and_a_stop_and_memory_warnings_survive_the_durable_record() {
         let reorderer = NodeRef::new(
             ModelKind::Reorderer,
             ModelName::parse("held").assured("the test entity name is valid"),
@@ -2519,12 +2585,20 @@ mod tests {
                         cuts: {
                             let mut cuts = StopCuts::default();
                             cuts.add(reorderer.clone(), StopCutKind::ReordererRows, 3);
-                            cuts.add(reorderer, StopCutKind::NodeWorkInMotion, 1);
+                            cuts.add(reorderer.clone(), StopCutKind::NodeWorkInMotion, 1);
                             cuts
                         },
                     },
                 )]),
             },
+        };
+        let memory_warnings = MemoryWarnings {
+            awaiting: vec![AwaitingMemory {
+                node: reorderer,
+                planned: PlannedMemory::AtLeast(12),
+                basis: PlanBasis::Maximum,
+            }],
+            ..MemoryWarnings::default()
         };
         let completed = || {
             CommandResult::new(
@@ -2543,6 +2617,10 @@ mod tests {
                 stop_report: Some(Box::new(stop_report)),
                 ..completed()
             },
+            CommandResult {
+                memory_warnings: Some(Box::new(memory_warnings)),
+                ..completed()
+            },
             completed(),
         ] {
             let durable = durable_command_result(&result, &holder())
@@ -2550,6 +2628,10 @@ mod tests {
 
             assert_eq!(durable.drop_report.as_ref(), result.drop_report.as_deref());
             assert_eq!(durable.stop_report.as_ref(), result.stop_report.as_deref());
+            assert_eq!(
+                durable.memory_warnings.as_ref(),
+                result.memory_warnings.as_deref()
+            );
             assert_eq!(command_result(durable), result);
         }
     }

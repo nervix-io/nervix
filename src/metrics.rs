@@ -62,6 +62,8 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use strum::{AsRefStr, EnumIter, IntoEnumIterator};
 use tikv_jemalloc_ctl::{epoch, epoch_mib, stats};
 
+use crate::memory_accounts::MemoryAccounts;
+
 mod command_execution;
 mod inferencer;
 mod message_errors;
@@ -74,8 +76,10 @@ mod connector;
 mod control_plane;
 mod interconnection;
 mod maintenance;
+mod measured_memory;
 mod node_loss;
 mod physical_memory;
+mod planned_memory;
 mod restore_staging;
 mod session;
 mod state_changes;
@@ -92,9 +96,11 @@ pub use interconnection::NodeObservations;
 use interconnection::{InterconnectionCollector, InterconnectionCollectorHandle};
 pub(crate) use maintenance::MaintenanceLoop;
 use maintenance::MaintenanceMetrics;
+pub(crate) use measured_memory::MeasuredMemorySeries;
 use node_loss::NodeLossMetrics;
 pub(crate) use node_loss::{NodeLossProposalOutcome, NodeLossRuling};
 pub(crate) use physical_memory::PhysicalMemorySeries;
+pub(crate) use planned_memory::{DomainMemoryPlans, PlannedMemorySeries};
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
@@ -135,6 +141,7 @@ const INGESTOR_DECODE_REJECTIONS_TOTAL: &str = "ingestor_decode_rejections_total
 const INGESTOR_OVERSIZED_PAYLOADS_TOTAL: &str = "ingestor_oversized_payloads_total";
 const INGESTOR_HEADER_VALUES_DROPPED_TOTAL: &str = "ingestor_header_values_dropped_total";
 const INGESTOR_RATE_LIMIT_PAUSED_TOTAL: &str = "ingestor_rate_limit_paused_total";
+const INGESTOR_RATE_LIMIT_RETURNED_TOTAL: &str = "ingestor_rate_limit_returned_total";
 const INGESTOR_RATE_LIMIT_THROTTLED_TOTAL: &str = "ingestor_rate_limit_throttled_total";
 const INGESTOR_RATE_LIMIT_PAUSE_SECONDS_TOTAL: &str = "ingestor_rate_limit_pause_seconds_total";
 const INGESTOR_RATE_LIMIT_REJECTED_TOTAL: &str = "ingestor_rate_limit_rejected_total";
@@ -2295,7 +2302,8 @@ struct MetricSeries {
     message_errors: Arc<message_errors::MessageErrorMetrics>,
     state_changes: Arc<state_changes::StateChangeMetrics>,
     connector: ConnectorInteractionMetrics,
-    branches_memory: HeldLine,
+    /// Whose account the series kept for one branch count in.
+    accounts: MemoryAccounts,
     shared_keys: DashMap<MetricKey, Arc<MetricKey>>,
     live_branch_scopes: DashMap<LiveBranchScope, Arc<LiveBranchScope>>,
     counters: DashMap<MetricKey, Arc<CounterSeries>>,
@@ -2433,6 +2441,7 @@ struct PrometheusMetrics {
     ingestor_oversized_payloads_total: IntCounterVec,
     ingestor_header_values_dropped_total: IntCounterVec,
     ingestor_rate_limit_paused_total: IntCounterVec,
+    ingestor_rate_limit_returned_total: IntCounterVec,
     ingestor_rate_limit_throttled_total: IntCounterVec,
     ingestor_rate_limit_pause_seconds_total: CounterVec,
     ingestor_rate_limit_rejected_total: IntCounterVec,
@@ -2492,14 +2501,14 @@ struct JemallocMetricsCollector {
 
 impl Default for RuntimeMetrics {
     fn default() -> Self {
-        Self::with_held_memory(&HeldMemory::new())
+        Self::counting_in(MemoryAccounts::of_node(&HeldMemory::new()))
     }
 }
 
 impl RuntimeMetrics {
-    /// Metrics whose per-branch series report their retained memory on `held_memory`'s `branches`
-    /// line.
-    pub(crate) fn with_held_memory(held_memory: &HeldMemory) -> Self {
+    /// Metrics whose per-branch series report their retained memory on the `branches` line of the
+    /// account, among `accounts`, of the unit that records them.
+    pub(crate) fn counting_in(accounts: MemoryAccounts) -> Self {
         let prometheus = PrometheusMetrics::new();
         let connector = ConnectorInteractionMetrics::register(&prometheus.registry);
         let inferencer = inferencer::InferencerStateMetricSeries::register(&prometheus.registry);
@@ -2511,7 +2520,7 @@ impl RuntimeMetrics {
                 message_errors,
                 state_changes,
                 connector,
-                branches_memory: held_memory.line(HeldMemoryHolder::Branches),
+                accounts,
                 shared_keys: DashMap::new(),
                 live_branch_scopes: DashMap::new(),
                 counters: DashMap::new(),
@@ -2867,6 +2876,19 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
+        let ingestor_rate_limit_returned_total = IntCounterVec::new(
+            Opts::new(
+                INGESTOR_RATE_LIMIT_RETURNED_TOTAL,
+                "Total messages a RATE LIMIT PAUSE clause returned unconsumed to an ingestor's \
+                 transport or answered not taken.",
+            )
+            .namespace("nervix"),
+            INGESTOR_QUIESCE_PROMETHEUS_LABELS,
+        )
+        .assured(
+            "the metric name, help text and label names are constants that satisfy Prometheus \
+             naming rules",
+        );
         let ingestor_rate_limit_throttled_total = IntCounterVec::new(
             Opts::new(
                 INGESTOR_RATE_LIMIT_THROTTLED_TOTAL,
@@ -3080,6 +3102,7 @@ impl PrometheusMetrics {
             );
         for family in [
             &ingestor_rate_limit_paused_total,
+            &ingestor_rate_limit_returned_total,
             &ingestor_rate_limit_throttled_total,
             &ingestor_rate_limit_rejected_total,
             &ingestor_rate_limit_program_rejections_total,
@@ -3356,6 +3379,7 @@ impl PrometheusMetrics {
             ingestor_oversized_payloads_total,
             ingestor_header_values_dropped_total,
             ingestor_rate_limit_paused_total,
+            ingestor_rate_limit_returned_total,
             ingestor_rate_limit_throttled_total,
             ingestor_rate_limit_pause_seconds_total,
             ingestor_rate_limit_rejected_total,
@@ -4162,10 +4186,17 @@ impl RelayMetricsHandle {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum RecordingScope {
+enum RecordingScope<'a> {
     Global,
-    Branch(BranchKeyFingerprint),
-    GlobalAndBranch(BranchKeyFingerprint),
+    Branch(&'a RecordedBranch),
+    GlobalAndBranch(&'a RecordedBranch),
+}
+
+/// A branch that a unit keeps series for, and where the memory of those series counts.
+#[derive(Debug)]
+struct RecordedBranch {
+    branch: BranchKeyFingerprint,
+    memory: HeldLine,
 }
 
 pub(crate) struct NodeBatchMetricsSpec<'a> {
@@ -4185,6 +4216,8 @@ pub(crate) struct NodeBatchMetricsSpec<'a> {
 pub(crate) struct IngestorRateLimitCounters {
     /// How many times the unit paused its source for its `PAUSE` allowances.
     pub(crate) paused: IntCounter,
+    /// Messages a `PAUSE` clause returned unconsumed to the transport or answered not taken.
+    pub(crate) returned: IntCounter,
     /// Payloads consumed when a `SKIP` allowance cannot admit them now.
     pub(crate) throttled: IntCounter,
     /// How long, in seconds of the physical clock, the unit paused its source.
@@ -4210,7 +4243,9 @@ impl RuntimeMetrics {
             direction,
             branch,
         } = spec;
-        let scope = match branch {
+        let owner = NodeUnitRef::new(NodeRef::new(kind, node), unit);
+        let recorded = branch.map(|branch| self.recorded_branch(domain, &owner, branch));
+        let scope = match &recorded {
             Some(branch) => RecordingScope::GlobalAndBranch(branch),
             None => RecordingScope::Global,
         };
@@ -4286,7 +4321,22 @@ impl RuntimeMetrics {
             MESSAGES_TOTAL,
         );
         key.unit = owner.unit;
-        self.resolve_message_metrics(key, RecordingScope::Branch(branch))
+        let recorded = self.recorded_branch(domain, owner, branch);
+        self.resolve_message_metrics(key, RecordingScope::Branch(&recorded))
+    }
+
+    /// `branch` of the unit `owner`, whose series count in the unit's account.
+    fn recorded_branch(
+        &self,
+        domain: &DomainName,
+        owner: &NodeUnitRef,
+        branch: BranchKeyFingerprint,
+    ) -> RecordedBranch {
+        let memory = self.series.accounts.of_unit(domain, owner);
+        RecordedBranch {
+            branch,
+            memory: memory.line(HeldMemoryHolder::Branches),
+        }
     }
 
     pub(crate) fn resolve_node_input_metrics(
@@ -4324,7 +4374,9 @@ impl RuntimeMetrics {
             branch,
             ..
         } = spec;
-        let scope = match branch {
+        let owner = NodeUnitRef::new(NodeRef::new(kind, node), unit);
+        let recorded = branch.map(|branch| self.recorded_branch(domain, &owner, branch));
+        let scope = match &recorded {
             Some(branch) => RecordingScope::GlobalAndBranch(branch),
             None => RecordingScope::Global,
         };
@@ -4383,7 +4435,9 @@ impl RuntimeMetrics {
         direction: &'static str,
         branch: Option<BranchKeyFingerprint>,
     ) -> RelayMetricRecorders {
-        let scope = match branch {
+        let owner = NodeUnitRef::new(NodeRef::new(ModelKind::Relay, relay), unit);
+        let recorded = branch.map(|branch| self.recorded_branch(domain, &owner, branch));
+        let scope = match &recorded {
             Some(branch) => RecordingScope::GlobalAndBranch(branch),
             None => RecordingScope::Global,
         };
@@ -4412,7 +4466,7 @@ impl RuntimeMetrics {
     fn resolve_batch_metrics(
         &self,
         messages_key: MetricKey,
-        scope: RecordingScope,
+        scope: RecordingScope<'_>,
     ) -> BatchMetricsHandle {
         let recorders = self.resolve_batch_metric_recorders(messages_key, scope);
         BatchMetricsHandle {
@@ -4423,7 +4477,7 @@ impl RuntimeMetrics {
     fn resolve_batch_metric_recorders(
         &self,
         messages_key: MetricKey,
-        scope: RecordingScope,
+        scope: RecordingScope<'_>,
     ) -> BatchMetricRecorders {
         BatchMetricRecorders {
             messages: self.resolve_counter_recorders(messages_key.clone(), scope),
@@ -4438,7 +4492,7 @@ impl RuntimeMetrics {
     fn resolve_message_metrics(
         &self,
         messages_key: MetricKey,
-        scope: RecordingScope,
+        scope: RecordingScope<'_>,
     ) -> MessageMetricsHandle {
         let recorders = MessageMetricRecorders {
             messages: self.resolve_counter_recorders(messages_key.clone(), scope),
@@ -4449,7 +4503,11 @@ impl RuntimeMetrics {
         }
     }
 
-    fn resolve_counter_recorders(&self, key: MetricKey, scope: RecordingScope) -> CounterRecorders {
+    fn resolve_counter_recorders(
+        &self,
+        key: MetricKey,
+        scope: RecordingScope<'_>,
+    ) -> CounterRecorders {
         match scope {
             RecordingScope::Global => CounterRecorders {
                 primary: self.resolve_global_counter(key),
@@ -4469,7 +4527,7 @@ impl RuntimeMetrics {
     fn resolve_histogram_recorders(
         &self,
         key: MetricKey,
-        scope: RecordingScope,
+        scope: RecordingScope<'_>,
     ) -> HistogramRecorders {
         match scope {
             RecordingScope::Global => HistogramRecorders {
@@ -4523,23 +4581,16 @@ impl RuntimeMetrics {
                       an explicit lifetime boundary"
         )
     )]
-    fn resolve_branch_counter(
-        &self,
-        branch: BranchKeyFingerprint,
-        key: MetricKey,
-    ) -> CounterRecorder {
+    fn resolve_branch_counter(&self, recorded: &RecordedBranch, key: MetricKey) -> CounterRecorder {
         let key = BranchMetricKey {
-            branch,
+            branch: recorded.branch,
             key: self.series.intern_key(key),
         };
         let series = match self.series.branch_counters.entry(key) {
             Entry::Occupied(entry) => Arc::clone(&entry.get().series),
             Entry::Vacant(entry) => {
                 let series = Arc::new(CounterSeries::default());
-                let held = self
-                    .series
-                    .branches_memory
-                    .hold(branch_counter_entry_bytes());
+                let held = recorded.memory.hold(branch_counter_entry_bytes());
                 entry.insert(BranchCounterEntry {
                     series: Arc::clone(&series),
                     _held: held,
@@ -4591,12 +4642,12 @@ impl RuntimeMetrics {
     )]
     fn resolve_branch_histogram(
         &self,
-        branch: BranchKeyFingerprint,
+        recorded: &RecordedBranch,
         key: MetricKey,
     ) -> HistogramRecorder {
         let buckets = internal_buckets_for_metric(key.metric);
         let key = BranchMetricKey {
-            branch,
+            branch: recorded.branch,
             key: self.series.intern_key(key),
         };
         let series = match self.series.branch_histograms.entry(key) {
@@ -4604,12 +4655,9 @@ impl RuntimeMetrics {
             Entry::Vacant(entry) => {
                 let series = Arc::new(HistogramSeries::with_held(
                     buckets,
-                    Some(self.series.branches_memory.hold(0)),
+                    Some(recorded.memory.hold(0)),
                 ));
-                let held = self
-                    .series
-                    .branches_memory
-                    .hold(branch_histogram_entry_bytes());
+                let held = recorded.memory.hold(branch_histogram_entry_bytes());
                 entry.insert(BranchHistogramEntry {
                     series: Arc::clone(&series),
                     _held: held,
@@ -5068,6 +5116,9 @@ impl RuntimeMetrics {
             paused: prometheus
                 .ingestor_rate_limit_paused_total
                 .with_label_values(&labels),
+            returned: prometheus
+                .ingestor_rate_limit_returned_total
+                .with_label_values(&labels),
             throttled: prometheus
                 .ingestor_rate_limit_throttled_total
                 .with_label_values(&labels),
@@ -5286,6 +5337,7 @@ impl RuntimeMetrics {
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
+        unit: Unit,
         physical_node_id: Option<&ClusterNodeName>,
         fingerprint: Option<BranchKeyFingerprint>,
     ) {
@@ -5309,10 +5361,13 @@ impl RuntimeMetrics {
                 } else {
                     0
                 };
+                let owner =
+                    NodeUnitRef::new(NodeRef::new(ModelKind::Parametrizer, parametrizer), unit);
+                let memory = self.series.accounts.of_unit(domain, &owner);
                 entry.insert(BranchReferences {
                     count: 1,
                     eviction_reason: None,
-                    _held: self.series.branches_memory.hold(held_bytes),
+                    _held: memory.line(HeldMemoryHolder::Branches).hold(held_bytes),
                 });
                 self.series
                     .prometheus
@@ -5637,6 +5692,7 @@ impl RuntimeMetrics {
                 &prometheus.ingestor_oversized_payloads_total,
                 &prometheus.ingestor_header_values_dropped_total,
                 &prometheus.ingestor_rate_limit_paused_total,
+                &prometheus.ingestor_rate_limit_returned_total,
                 &prometheus.ingestor_rate_limit_throttled_total,
                 &prometheus.ingestor_rate_limit_rejected_total,
                 &prometheus.ingestor_rate_limit_program_rejections_total,
@@ -5726,9 +5782,18 @@ impl RuntimeMetrics {
         self.series.prometheus.text(Vec::new())
     }
 
-    /// [`Self::prometheus_text`] with the memory this node read for the scrape it answers.
-    pub(crate) fn prometheus_text_with_memory(&self, memory: &PhysicalMemorySeries<'_>) -> String {
-        self.series.prometheus.text(memory.families())
+    /// [`Self::prometheus_text`] with what this node read for the scrape it answers: the memories
+    /// of its server, what its graphs hold in them, and what is planned for the units it runs.
+    pub(crate) fn prometheus_text_with_memory(
+        &self,
+        physical: &PhysicalMemorySeries<'_>,
+        measured: &MeasuredMemorySeries<'_>,
+        planned: &PlannedMemorySeries<'_>,
+    ) -> String {
+        let mut families = physical.families();
+        families.append(&mut measured.families());
+        families.append(&mut planned.families());
+        self.series.prometheus.text(families)
     }
 
     /// Composition installs an independent observation collector on the node's shared registry.
@@ -6091,15 +6156,15 @@ impl RuntimeMetrics {
             self.series.branch_histograms.remove(&key);
         }
 
+        let node = NodeRef::new(kind, target);
         for counter in snapshot.counters {
             let Ok(key) = MetricKey::try_from(counter.key.clone()) else {
                 continue;
             };
+            let owner = NodeUnitRef::new(node.clone(), key.unit);
+            let recorded = self.recorded_branch(domain, &owner, branch);
             let shared = self.series.intern_key(key);
-            let held = self
-                .series
-                .branches_memory
-                .hold(branch_counter_entry_bytes());
+            let held = recorded.memory.hold(branch_counter_entry_bytes());
             self.series.branch_counters.insert(
                 BranchMetricKey {
                     branch,
@@ -6115,11 +6180,10 @@ impl RuntimeMetrics {
             let Ok(key) = MetricKey::try_from(histogram.key.clone()) else {
                 continue;
             };
+            let owner = NodeUnitRef::new(node.clone(), key.unit);
+            let recorded = self.recorded_branch(domain, &owner, branch);
             let shared = self.series.intern_key(key);
-            let held = self
-                .series
-                .branches_memory
-                .hold(branch_histogram_entry_bytes());
+            let held = recorded.memory.hold(branch_histogram_entry_bytes());
             self.series.branch_histograms.insert(
                 BranchMetricKey {
                     branch,
@@ -6128,7 +6192,7 @@ impl RuntimeMetrics {
                 BranchHistogramEntry {
                     series: Arc::new(HistogramSeries::from_snapshot_with_held(
                         &histogram,
-                        Some(self.series.branches_memory.hold(0)),
+                        Some(recorded.memory.hold(0)),
                     )),
                     _held: held,
                 },
@@ -7432,20 +7496,43 @@ impl From<&nervix_models::ClientSubmissionOutcome> for ClientSubmissionMetricKey
         use nervix_models::{ClientRowResult, ClientSubmissionOutcome};
         if let ClientSubmissionOutcome::Rows(rows) = outcome {
             // This counter continues to count batches. A failed row gives the batch its
-            // processing failure label. A batch with only interrupted rows is uncertain.
+            // processing failure label; otherwise interruption, throttling or not-taken rows
+            // decide the cause in that precedence order.
             let failure = rows.incomplete.iter().find_map(|row| match row.result {
                 ClientRowResult::Failed { failure, .. } => Some(failure),
-                ClientRowResult::Interrupted => None,
+                ClientRowResult::Interrupted
+                | ClientRowResult::Throttled { .. }
+                | ClientRowResult::NotTaken => None,
             });
-            return match failure {
-                Some(failure) => Self {
+            if let Some(failure) = failure {
+                return Self {
                     class: "processing_failed",
                     cause: (&failure).into(),
-                },
-                None => Self {
+                };
+            }
+            if rows
+                .incomplete
+                .iter()
+                .any(|row| matches!(row.result, ClientRowResult::Interrupted))
+            {
+                return Self {
                     class: "outcome_unknown",
                     cause: "interrupted",
-                },
+                };
+            }
+            if rows
+                .incomplete
+                .iter()
+                .any(|row| matches!(row.result, ClientRowResult::Throttled { .. }))
+            {
+                return Self {
+                    class: "row_outcomes",
+                    cause: "throttled",
+                };
+            }
+            return Self {
+                class: "row_outcomes",
+                cause: "not_taken",
             };
         }
         Self {
@@ -7497,10 +7584,20 @@ impl ClientSubmissionCounters {
                     cause: (&failure).into(),
                 }),
             )
-            .chain(std::iter::once(ClientSubmissionMetricKey {
-                class: "outcome_unknown",
-                cause: "interrupted",
-            }));
+            .chain([
+                ClientSubmissionMetricKey {
+                    class: "outcome_unknown",
+                    cause: "interrupted",
+                },
+                ClientSubmissionMetricKey {
+                    class: "row_outcomes",
+                    cause: "throttled",
+                },
+                ClientSubmissionMetricKey {
+                    class: "row_outcomes",
+                    cause: "not_taken",
+                },
+            ]);
         for key in keys {
             let child = vector.with_label_values(&[
                 domain.as_str(),
@@ -7767,6 +7864,10 @@ mod tests {
                 .map(|failure| single_row(ClientRowResult::failed(failure))),
         );
         outcomes.push(single_row(ClientRowResult::Interrupted));
+        outcomes.push(single_row(ClientRowResult::Throttled {
+            retry_after: nervix_models::DurationValue::from_nanoseconds(1_000_000),
+        }));
+        outcomes.push(single_row(ClientRowResult::NotTaken));
         for uncertainty in ClientOutcomeUncertainty::iter() {
             outcomes.push(ClientSubmissionOutcome::OutcomeUnknown(uncertainty));
         }
@@ -7865,6 +7966,7 @@ mod tests {
         physical_node_id: &ClusterNodeName,
         branch: BranchKeyFingerprint,
     ) -> BatchMetricsHandle {
+        let owner = NodeUnitRef::new(NodeRef::new(ModelKind::Relay, relay), Unit::SINGLE);
         metrics.resolve_batch_metrics(
             MetricKey::relay(
                 domain,
@@ -7874,7 +7976,7 @@ mod tests {
                 "received",
                 MESSAGES_TOTAL,
             ),
-            RecordingScope::Branch(branch),
+            RecordingScope::Branch(&metrics.recorded_branch(domain, &owner, branch)),
         )
     }
 
@@ -7936,6 +8038,7 @@ mod tests {
                 None,
             )
             .observe_batch(3, 128, None);
+        let owner = NodeUnitRef::new(NodeRef::new(ModelKind::Deduplicator, &node), Unit::SINGLE);
         metrics
             .resolve_batch_metrics(
                 MetricKey::node(
@@ -7947,7 +8050,11 @@ mod tests {
                     "received",
                     MESSAGES_TOTAL,
                 ),
-                RecordingScope::Branch(tenant_branch("alpha")),
+                RecordingScope::Branch(&metrics.recorded_branch(
+                    &domain,
+                    &owner,
+                    tenant_branch("alpha"),
+                )),
             )
             .observe(2, 64, None);
 
@@ -8441,7 +8548,7 @@ mod tests {
     #[test]
     fn branch_metric_series_report_on_branches_holder_and_drop_to_zero_on_removal() {
         let held = HeldMemory::new();
-        let metrics = RuntimeMetrics::with_held_memory(&held);
+        let metrics = RuntimeMetrics::counting_in(MemoryAccounts::of_node(&held));
         let domain = DomainName::parse("main").expect("valid domain");
         let relay = RelayName::parse("orders").expect("valid identifier");
         let physical = ClusterNodeName::parse("node-1").expect("valid name");
@@ -8812,12 +8919,14 @@ mod tests {
         metrics.observe_branch_created(
             &domain,
             &parametrizer,
+            Unit::SINGLE,
             Some(&ClusterNodeName::parse("node-1").expect("valid name")),
             Some(fingerprint),
         );
         metrics.observe_branch_created(
             &domain,
             &parametrizer,
+            Unit::SINGLE,
             Some(&ClusterNodeName::parse("node-1").expect("valid name")),
             Some(fingerprint),
         );

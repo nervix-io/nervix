@@ -231,6 +231,14 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 			return nil, errors.New("a password profile refusal has no reason")
 		}
 		lines = append(lines, "PASSWORD_PROFILE_REFUSED reason="+session.EnumNamesPasswordProfileRefusal[*reason])
+	case session.CommandDispositionUserAccessSelfTarget:
+		refused := new(session.UserAccessSelfTarget)
+		if err := union(outcome.Disposition, refused); err != nil {
+			return nil, err
+		}
+		lines = append(lines, "USER_ACCESS_SELF_TARGET name="+string(refused.Name()))
+	case session.CommandDispositionLastEnabledUser:
+		lines = append(lines, "LAST_ENABLED_USER")
 	case session.CommandDispositionLeaderRedirect:
 		redirect := new(session.LeaderRedirect)
 		if err := union(outcome.Disposition, redirect); err != nil {
@@ -288,12 +296,33 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 		}
 		lines = append(lines, changed...)
 	}
+	if warnings := outcome.MemoryWarnings(nil); warnings != nil {
+		warned, err := memoryWarningLines(warnings)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, warned...)
+	}
+	if memory := outcome.DomainMemory(nil); memory != nil {
+		held, err := domainMemoryLines(memory)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, held...)
+	}
 	if status := outcome.ClusterStatus(nil); status != nil {
 		answered, err := clusterStatusLines(status)
 		if err != nil {
 			return nil, err
 		}
 		lines = append(lines, answered...)
+	}
+	if report := outcome.SyncReport(nil); report != nil {
+		synced, err := syncReportLines(report)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, synced...)
 	}
 	if state := outcome.State(nil); state != nil {
 		inspected, err := stateInspectionLines(state)
@@ -401,6 +430,13 @@ func restoreReportLines(report *session.RestoreReport) ([]string, error) {
 		lines = append(lines, fmt.Sprintf(
 			"RESTORE_DOMAIN source=%s domain=%s resource_versions=%d models=%d planned_models=%s",
 			domain.Source(), domain.Domain(), domain.ResourceVersions(), domain.Models(), planned))
+		if warnings := domain.AppliedMemoryWarnings(nil); warnings != nil {
+			warned, err := memoryWarningLines(warnings)
+			if err != nil {
+				return nil, err
+			}
+			lines = append(lines, warned...)
+		}
 	}
 	for index := 0; index < report.StepsLength(); index++ {
 		step := new(session.RestoreStepReport)
@@ -650,6 +686,369 @@ func stateChangeLines(report *session.StateChangeReport) ([]string, error) {
 	return append(lines, fmt.Sprintf("STATE_CHANGE_NOT_SHOWN branches=%d", report.FailedBranchesNotShown())), nil
 }
 
+// syncReplicasText renders how many replicas of each partition a SYNC asked for.
+func syncReplicasText(kind session.SyncReplicas, read func(*flatbuffers.Table) bool) (string, error) {
+	switch kind {
+	case session.SyncReplicasCountedReplicas:
+		counted := new(session.CountedReplicas)
+		if err := union(read, counted); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("replicas:%d", counted.Count()), nil
+	case session.SyncReplicasAllReplicas:
+		return "replicas:all", nil
+	default:
+		return "", fmt.Errorf("undeclared sync replicas %d", kind)
+	}
+}
+
+// syncLevelText renders where a SYNC asked the state of every partition to be, and on what.
+func syncLevelText(report *session.SyncReport) (string, error) {
+	switch report.LevelType() {
+	case session.SyncLevelSyncDurableToOwner:
+		return "durable:owner", nil
+	case session.SyncLevelSyncDurableToReplicas:
+		level := new(session.SyncDurableToReplicas)
+		if err := union(report.Level, level); err != nil {
+			return "", err
+		}
+		replicas, err := syncReplicasText(level.ReplicasType(), level.Replicas)
+		if err != nil {
+			return "", err
+		}
+		return "durable:" + replicas, nil
+	case session.SyncLevelSyncInMemoryToReplicas:
+		level := new(session.SyncInMemoryToReplicas)
+		if err := union(report.Level, level); err != nil {
+			return "", err
+		}
+		replicas, err := syncReplicasText(level.ReplicasType(), level.Replicas)
+		if err != nil {
+			return "", err
+		}
+		return "memory:" + replicas, nil
+	default:
+		return "", fmt.Errorf("undeclared sync level %d", report.LevelType())
+	}
+}
+
+// syncEndingText renders how a SYNC ended and what called it off.
+func syncEndingText(report *session.SyncReport) (string, error) {
+	switch report.EndingType() {
+	case session.SyncEndingSyncReached:
+		return "reached", nil
+	case session.SyncEndingSyncFailed:
+		return "failed", nil
+	case session.SyncEndingSyncCancelled:
+	default:
+		return "", fmt.Errorf("undeclared sync ending %d", report.EndingType())
+	}
+	cancelled := new(session.SyncCancelled)
+	if err := union(report.Ending, cancelled); err != nil {
+		return "", err
+	}
+	switch cancelled.ByType() {
+	case session.SyncCancellationSyncCancelRequested:
+		return "cancelled by=request", nil
+	case session.SyncCancellationSyncLimitPassed:
+		limit := new(session.SyncLimitPassed)
+		if err := union(cancelled.By, limit); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("cancelled by=limit:%d", limit.AfterNanos()), nil
+	case session.SyncCancellationSyncDomainStopped:
+		return "cancelled by=stop", nil
+	case session.SyncCancellationSyncLeadershipLost:
+		return "cancelled by=leadership", nil
+	default:
+		return "", fmt.Errorf("undeclared sync cancellation %d", cancelled.ByType())
+	}
+}
+
+// ownershipStatesText renders a non-empty set of states in the order the frame lists them.
+func ownershipStatesText(length int, state func(int) session.OwnershipStateComponent) (string, error) {
+	if length == 0 {
+		return "", errors.New("a sync report names no state")
+	}
+	names := make([]string, 0, length)
+	for index := 0; index < length; index++ {
+		name, declared := session.EnumNamesOwnershipStateComponent[state(index)]
+		if !declared {
+			return "", fmt.Errorf("undeclared state %d", state(index))
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, ","), nil
+}
+
+// syncWaitText renders what an unfinished partition was still waiting for.
+func syncWaitText(cancelled *session.PartitionCancelled) (string, error) {
+	switch cancelled.WaitingForType() {
+	case session.SyncWaitSyncWaitNoOwner:
+		return "no-owner", nil
+	case session.SyncWaitSyncWaitOwner:
+		return "owner", nil
+	case session.SyncWaitSyncWaitSave:
+		save := new(session.SyncWaitSave)
+		if err := union(cancelled.WaitingFor, save); err != nil {
+			return "", err
+		}
+		states, err := ownershipStatesText(save.StatesLength(), save.States)
+		return "save:" + states, err
+	case session.SyncWaitSyncWaitCapacity:
+		capacity := new(session.SyncWaitCapacity)
+		if err := union(cancelled.WaitingFor, capacity); err != nil {
+			return "", err
+		}
+		states, err := ownershipStatesText(capacity.StatesLength(), capacity.States)
+		return "capacity:" + states, err
+	case session.SyncWaitSyncWaitServers:
+		servers := new(session.SyncWaitServers)
+		if err := union(cancelled.WaitingFor, servers); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("servers:%d", servers.Assigned()), nil
+	case session.SyncWaitSyncWaitReplicas:
+		replicas := new(session.SyncWaitReplicas)
+		if err := union(cancelled.WaitingFor, replicas); err != nil {
+			return "", err
+		}
+		if replicas.NodesLength() == 0 {
+			return "", errors.New("a sync report names no server it waited for")
+		}
+		names := make([]string, 0, replicas.NodesLength())
+		for index := 0; index < replicas.NodesLength(); index++ {
+			names = append(names, string(replicas.Nodes(index)))
+		}
+		return "replicas:" + strings.Join(names, ","), nil
+	default:
+		return "", fmt.Errorf("undeclared sync wait %d", cancelled.WaitingForType())
+	}
+}
+
+// partitionOutcomeText renders whether one partition reached the level, and why not.
+func partitionOutcomeText(partition *session.PartitionSync) (string, error) {
+	switch partition.OutcomeType() {
+	case session.PartitionSyncOutcomePartitionReached:
+		return "reached", nil
+	case session.PartitionSyncOutcomePartitionFailed:
+		failed := new(session.PartitionFailed)
+		if err := union(partition.Outcome, failed); err != nil {
+			return "", err
+		}
+		if failed.Reason() == nil {
+			return "", errors.New("a failed partition lacks its reason")
+		}
+		return "failed reason=" + session.EnumNamesSyncFailure[*failed.Reason()], nil
+	case session.PartitionSyncOutcomePartitionCancelled:
+		cancelled := new(session.PartitionCancelled)
+		if err := union(partition.Outcome, cancelled); err != nil {
+			return "", err
+		}
+		wait, err := syncWaitText(cancelled)
+		return "cancelled waiting_for=" + wait, err
+	default:
+		return "", fmt.Errorf("undeclared partition outcome %d", partition.OutcomeType())
+	}
+}
+
+// syncReportLines renders how a SYNC ended, how far each partition came and what no save covers.
+func syncReportLines(report *session.SyncReport) ([]string, error) {
+	level, err := syncLevelText(report)
+	if err != nil {
+		return nil, err
+	}
+	ending, err := syncEndingText(report)
+	if err != nil {
+		return nil, err
+	}
+	lines := []string{fmt.Sprintf("SYNC domain=%s level=%s ending=%s", report.Domain(), level, ending)}
+	for index := 0; index < report.PartitionsLength(); index++ {
+		partition := new(session.PartitionSync)
+		if !report.Partitions(partition, index) {
+			return nil, errors.New("a sync report lacks a partition")
+		}
+		entity, err := entityText(partition.Entity(nil))
+		if err != nil {
+			return nil, err
+		}
+		unit, err := statePlacement(partition.UnitType(), partition.Unit)
+		if err != nil {
+			return nil, err
+		}
+		outcome, err := partitionOutcomeText(partition)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf(
+			"SYNC_PARTITION entity=%s unit=%s owner=%s confirmed=%d asked=%d outcome=%s",
+			entity, unit, orNone(partition.Owner()), partition.Confirmed(), partition.Asked(), outcome))
+	}
+	for index := 0; index < report.UnsavedLength(); index++ {
+		unsaved := new(session.UnsavedStates)
+		if !report.Unsaved(unsaved, index) {
+			return nil, errors.New("a sync report lacks a graph node with unsaved states")
+		}
+		entity, err := entityText(unsaved.Entity(nil))
+		if err != nil {
+			return nil, err
+		}
+		states, err := ownershipStatesText(unsaved.StatesLength(), unsaved.States)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("UNSAVED entity=%s states=%s", entity, states))
+	}
+	return lines, nil
+}
+
+// controlGroupText renders one control group as its hierarchy and its path.
+func controlGroupText(group *session.ControlGroup) (string, error) {
+	if group == nil || group.Hierarchy() == nil {
+		return "", errors.New("a control group lacks its hierarchy")
+	}
+	return session.EnumNamesNodeControlGroupHierarchy[*group.Hierarchy()] + ":" + text(group.Path()), nil
+}
+
+// memoryRoomBoundText renders what bounds the room of a server.
+func memoryRoomBoundText(room *session.MemoryRoom) (string, error) {
+	switch room.BoundType() {
+	case session.MemoryRoomBoundDataRoom:
+		return "data", nil
+	case session.MemoryRoomBoundAvailableRamRoom:
+		return "available_ram", nil
+	case session.MemoryRoomBoundControlGroupRoom:
+		bound := new(session.ControlGroupRoom)
+		if err := union(room.Bound, bound); err != nil {
+			return "", err
+		}
+		return controlGroupText(bound.Group(nil))
+	default:
+		return "", fmt.Errorf("undeclared bound of a memory room %d", room.BoundType())
+	}
+}
+
+// memoryFigureText renders a figure that a server could not read.
+func memoryFigureText(missing *session.MissingMemoryFigure) (string, error) {
+	switch missing.FigureType() {
+	case session.MemoryFigureAvailableRamFigure:
+		return "available_ram", nil
+	case session.MemoryFigureControlGroupsFigure:
+		return "control_groups", nil
+	case session.MemoryFigureControlGroupFigure:
+		figure := new(session.ControlGroupFigure)
+		if err := union(missing.Figure, figure); err != nil {
+			return "", err
+		}
+		if figure.Kind() == nil {
+			return "", errors.New("a control group figure lacks its kind")
+		}
+		group, err := controlGroupText(figure.Group(nil))
+		if err != nil {
+			return "", err
+		}
+		return session.EnumNamesControlGroupFigureKind[*figure.Kind()] + ":" + group, nil
+	default:
+		return "", fmt.Errorf("undeclared memory figure %d", missing.FigureType())
+	}
+}
+
+// plannedMemoryText renders a figure of a plan: its bytes, and whether more can be needed.
+func plannedMemoryText(planned *session.PlannedMemory) (string, error) {
+	if planned == nil {
+		return "", errors.New("a planned figure is missing")
+	}
+	return fmt.Sprintf("planned=%d at_least=%t", planned.KnownBytes(), planned.AtLeast()), nil
+}
+
+// memoryShortfallLines renders a server that lacks room, and what a change adds to it.
+func memoryShortfallLines(shortfall *session.ServerShortfall) ([]string, error) {
+	room := shortfall.Room(nil)
+	if room == nil {
+		return nil, errors.New("a shortfall lacks the room of its server")
+	}
+	bound, err := memoryRoomBoundText(room)
+	if err != nil {
+		return nil, err
+	}
+	lines := []string{fmt.Sprintf("MEMORY_SHORT server=%s room=%d bound=%s", shortfall.Server(), room.Bytes(), bound)}
+	for index := 0; index < room.MissingLength(); index++ {
+		missing := new(session.MissingMemoryFigure)
+		if !room.Missing(missing, index) || missing.Reason() == nil {
+			return nil, errors.New("a missing memory figure lacks its reason")
+		}
+		figure, err := memoryFigureText(missing)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("MEMORY_ROOM_MISSING figure=%s reason=%s",
+			figure, session.EnumNamesNodeUnmeasuredReason[*missing.Reason()]))
+	}
+	for index := 0; index < shortfall.NodesLength(); index++ {
+		node := new(session.NodeShortfall)
+		if !shortfall.Nodes(node, index) || node.Basis() == nil {
+			return nil, errors.New("a graph node of a shortfall lacks its basis")
+		}
+		entity, err := entityText(node.Node(nil))
+		if err != nil {
+			return nil, err
+		}
+		planned, err := plannedMemoryText(node.Planned(nil))
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("MEMORY_SHORT_NODE entity=%s units=%d %s basis=%s elsewhere=%s",
+			entity, node.Units(), planned, session.EnumNamesPlanBasis[*node.Basis()], orNone(node.Elsewhere())))
+	}
+	return lines, nil
+}
+
+// memoryWarningLines renders what a change is planned to need that its servers lack, and what is not
+// known yet.
+func memoryWarningLines(warnings *session.MemoryWarnings) ([]string, error) {
+	var lines []string
+	for index := 0; index < warnings.ShortfallsLength(); index++ {
+		shortfall := new(session.ServerShortfall)
+		if !warnings.Shortfalls(shortfall, index) {
+			return nil, errors.New("a shortfall is missing")
+		}
+		short, err := memoryShortfallLines(shortfall)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, short...)
+	}
+	for index := 0; index < warnings.AwaitingLength(); index++ {
+		awaiting := new(session.AwaitingMemory)
+		if !warnings.Awaiting(awaiting, index) || awaiting.Basis() == nil {
+			return nil, errors.New("a graph node that awaits its partitions lacks its basis")
+		}
+		entity, err := entityText(awaiting.Node(nil))
+		if err != nil {
+			return nil, err
+		}
+		planned, err := plannedMemoryText(awaiting.Planned(nil))
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("MEMORY_AWAITING entity=%s %s basis=%s",
+			entity, planned, session.EnumNamesPlanBasis[*awaiting.Basis()]))
+	}
+	for index := 0; index < warnings.CrowdedLength(); index++ {
+		crowded := new(session.CrowdedParametrizer)
+		if !warnings.Crowded(crowded, index) {
+			return nil, errors.New("a crowded parametrizer is missing")
+		}
+		lines = append(lines, crowdedParametrizerLine(crowded))
+	}
+	return lines, nil
+}
+
+func crowdedParametrizerLine(crowded *session.CrowdedParametrizer) string {
+	return fmt.Sprintf("MEMORY_CROWDED parametrizer=%s partitions=%d max_branches=%d",
+		crowded.Parametrizer(), crowded.Partitions(), crowded.MaxBranches())
+}
+
 // uploadLines renders one frame of a resource upload stream.
 func uploadLines(frame []byte) ([]string, error) {
 	if err := frameRoot(frame, "NXUM"); err != nil {
@@ -880,23 +1279,45 @@ func submissionRowsLines(id uint64, part *session.SubmissionRowsPart) ([]string,
 		}
 		previous = entry.Row()
 		var cause string
+		var retryAfter *int64
 		switch *entry.Result() {
 		case session.SubmissionRowResultAckTimedOut:
+			if entry.RetryAfterNanos() != nil {
+				return nil, errors.New("a non-throttled row carries retry_after_nanos")
+			}
 			cause = "ack_timed_out"
 		case session.SubmissionRowResultRejected:
+			if entry.RetryAfterNanos() != nil {
+				return nil, errors.New("a non-throttled row carries retry_after_nanos")
+			}
 			cause = "rejected"
 		case session.SubmissionRowResultInterrupted:
-			if len(entry.Message()) != 0 {
-				return nil, errors.New("an interrupted row carries a message")
+			if len(entry.Message()) != 0 || entry.RetryAfterNanos() != nil {
+				return nil, errors.New("an interrupted row carries a message or retry_after_nanos")
 			}
 			cause = "interrupted"
+		case session.SubmissionRowResultThrottled:
+			if len(entry.Message()) != 0 || entry.RetryAfterNanos() == nil || *entry.RetryAfterNanos() < 0 {
+				return nil, errors.New("a throttled row requires empty message and non-negative retry_after_nanos")
+			}
+			cause = "throttled"
+			retryAfter = entry.RetryAfterNanos()
+		case session.SubmissionRowResultNotTaken:
+			if len(entry.Message()) != 0 || entry.RetryAfterNanos() != nil {
+				return nil, errors.New("a not_taken row carries a message or retry_after_nanos")
+			}
+			cause = "not_taken"
 		default:
 			return nil, fmt.Errorf("undeclared submission row result %d", *entry.Result())
 		}
 		if len(entry.Message()) > 256 {
 			return nil, errors.New("submission row message exceeds its bound")
 		}
-		lines = append(lines, fmt.Sprintf("ROW %d %s message=%s", entry.Row(), cause, text(entry.Message())))
+		if retryAfter != nil {
+			lines = append(lines, fmt.Sprintf("ROW %d %s retry_after_nanos=%d message=%s", entry.Row(), cause, *retryAfter, text(entry.Message())))
+		} else {
+			lines = append(lines, fmt.Sprintf("ROW %d %s message=%s", entry.Row(), cause, text(entry.Message())))
+		}
 	}
 	return lines, nil
 }

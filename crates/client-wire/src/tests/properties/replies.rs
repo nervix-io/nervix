@@ -59,6 +59,9 @@ impl WireValues<'_> {
                 CommandDisposition::UserNotFound(_) => {
                     CommandDisposition::UserNotFound(self.arbitrary.rule_name())
                 }
+                CommandDisposition::UserAccessSelfTarget(_) => {
+                    CommandDisposition::UserAccessSelfTarget(self.arbitrary.rule_name())
+                }
                 disposition => disposition,
             };
             let mut command = command_outcome(disposition);

@@ -173,7 +173,9 @@ impl ParametrizerPartitionService {
         if self.shows_table_of(owner) {
             return Ok(());
         }
-        news.store(owner)?;
+        if owner.needs_store_before_table() {
+            news.store(owner)?;
+        }
         self.replace_from_owner(owner, former);
         Ok(())
     }
@@ -417,8 +419,8 @@ impl Runtime {
             );
             nervix_primitives::declare_timer!(
                 retry,
-                "Retry asking for the branch table a page or a state change needs after an owner \
-                 or transport failure",
+                "Retry asking for the branch table a page of a state read needs after an owner or \
+                 transport failure",
                 setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
                     self.branch_follow_retry_interval()
                 )

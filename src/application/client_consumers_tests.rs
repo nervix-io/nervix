@@ -4,8 +4,9 @@
 //! - **Owns.** Assertions that a forwarded consumer's relay refuses every delivery its stream
 //!   contract does not allow, ends as a session that is gone once its client no longer reads,
 //!   holds the next delivery's place only once its client took the last one and withdraws what
-//!   waits for its client once its stream ended, and that a consumer on the emitter's own node
-//!   that its delivery owner ended leaves its client nothing to read and keeps no bytes.
+//!   waits for its client once its stream ended, that what it keeps of a delivery counts for the
+//!   emitter for exactly as long, and that a consumer on the emitter's own node that its delivery
+//!   owner ended leaves its client nothing to read and keeps no bytes.
 //! - **Depends on.** The production delivery relay, local route and the bounded queue their
 //!   client reads, and the emitter's delivery owner.
 //! - **Must not know.** The duplex transport, the session's frames or the graph behind the
@@ -14,7 +15,7 @@
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
-use nervix_execution::Executor;
+use nervix_execution::{HeldAccount, HeldMemory};
 use nervix_models::{AckWindow, FieldName, ParseAsType};
 
 use super::*;
@@ -30,12 +31,18 @@ const CHUNK_BYTES: u32 = 2;
 /// A relay for deliveries of at most [`DELIVERY_BYTES`] in chunks of at most [`CHUNK_BYTES`], and
 /// the queue its client reads.
 fn serving_relay() -> (DeliveryRelay, ConsumerDeliveries) {
+    counted_relay(&HeldMemory::default())
+}
+
+/// The same relay, whose deliveries count in `emitter`.
+fn counted_relay(emitter: &HeldMemory) -> (DeliveryRelay, ConsumerDeliveries) {
     let (session, received) = delivery_queue(CancellationToken::new());
     let bounds = DeliveryBounds {
         largest_delivery: u64::from(DELIVERY_BYTES),
         largest_chunk: NonZeroU32::new(CHUNK_BYTES).assured("two is not zero"),
     };
-    (DeliveryRelay::new(session, bounds), received)
+    let emitted = emitter.line(HeldMemoryHolder::Emitters);
+    (DeliveryRelay::new(session, bounds, emitted), received)
 }
 
 fn head(bytes: u32) -> DeliveryHead {
@@ -196,6 +203,61 @@ async fn a_relay_whose_stream_ended_withdraws_the_delivery_its_client_has_not_re
     assert!(received.has_ended());
 }
 
+/// The copy a serving node keeps of a forwarded delivery counts for the emitter from the moment its
+/// room is allocated, while its client has not read it and while the session still sends it, and
+/// not a byte longer.
+#[nervix_primitives::test]
+async fn a_forwarded_delivery_counts_for_its_emitter_until_the_session_has_sent_it() {
+    let node = HeldMemory::default();
+    let emitter = node.open_account();
+    let counted = || {
+        let account = emitter.account().verified("the handle opened an account");
+        assert_eq!(
+            node.report().total_bytes,
+            account.own_bytes,
+            "the node counts the emitter's copy and nothing else"
+        );
+        account.own_bytes
+    };
+    let (mut relay, received) = counted_relay(&emitter);
+    ask_for_next(&mut relay).await;
+    assert_eq!(counted(), 0, "a delivery only asked for takes no room");
+
+    assert_eq!(relay.start(head(DELIVERY_BYTES)), Ok(()));
+    assert_eq!(counted(), u64::from(DELIVERY_BYTES));
+    assert_eq!(relay.chunk(vec![1, 2], false), Ok(()));
+    assert_eq!(relay.chunk(vec![3, 4], true), Ok(()));
+    assert_eq!(
+        counted(),
+        u64::from(DELIVERY_BYTES),
+        "a delivery that waits for its client counts once"
+    );
+
+    let delivery = received
+        .next()
+        .await
+        .verified("the relay handed the delivery to its client's queue");
+    let sending = delivery.body.clone();
+    drop(delivery);
+    assert_eq!(counted(), u64::from(DELIVERY_BYTES));
+    drop(sending);
+    assert_eq!(counted(), 0);
+}
+
+/// A delivery its stream cut off is dropped with the relay, and so is what it counted.
+#[nervix_primitives::test]
+async fn a_delivery_whose_stream_ended_no_longer_counts_for_its_emitter() {
+    let emitter = HeldMemory::default().open_account();
+    let (mut relay, _received) = counted_relay(&emitter);
+    ask_for_next(&mut relay).await;
+    assert_eq!(relay.start(head(DELIVERY_BYTES)), Ok(()));
+    assert_eq!(relay.chunk(vec![1, 2], false), Ok(()));
+
+    relay.end().await;
+
+    assert_eq!(emitter.account(), Some(HeldAccount::default()));
+}
+
 fn emitter_fields() -> Vec<SchemaField> {
     vec![SchemaField {
         name: FieldName::parse("id").assured("literal field name"),
@@ -224,7 +286,6 @@ async fn a_local_consumer_ended_at_its_ack_timeout_leaves_its_client_nothing_to_
             retry_max_backoff: Duration::from_millis(8),
             give_up_after: Some(Duration::ZERO),
         },
-        Executor::default(),
         crate::metrics::RuntimeMetrics::default().client_emitter_series(
             &DomainName::parse("test").assured("literal domain name"),
             &EmitterName::parse("output").assured("literal emitter name"),

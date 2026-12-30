@@ -4018,12 +4018,15 @@ fn transaction_to_attach(status: Option<&TransactionStatus>) -> Option<String> {
 
 /// What the terminal shows when a command it sent begins to wait.
 fn waiting_line(waiting: &WaitingOperation, id: &CommandExecutionReference) -> String {
-    format!(
-        "{} waits since {} under id '{id}': CANCEL '{id}' calls it off, ENFORCE '{id}' forces it \
-         through",
+    let mut line = format!(
+        "{} waits since {} under id '{id}': CANCEL '{id}' calls it off",
         waiting.kind.statement(),
         waiting.since.as_datetime().to_rfc3339()
-    )
+    );
+    if waiting.kind.can_be_enforced() {
+        line.push_str(&format!(", ENFORCE '{id}' forces it through"));
+    }
+    line
 }
 
 /// Applies what the serving node says about the leader: that it leads itself, so it runs what the
@@ -4459,7 +4462,7 @@ fn apply_command_outcome(
         }
         CommandPurpose::EndpointPauseSettings { revision } => {
             let settings = match outcome.disposition {
-                CommandDisposition::Completed { .. } => {
+                CommandDisposition::Completed { .. } | CommandDisposition::Unchanged => {
                     EndpointPauseSettingsResponse::Configuration(outcome.message)
                 }
                 _ => EndpointPauseSettingsResponse::Refused(outcome.message),
@@ -5176,7 +5179,7 @@ fn command_outcome_lines(outcome: CommandOutcome, query: &str) -> Vec<TermLine> 
         return lines;
     }
     match disposition {
-        CommandDisposition::Completed { .. } => {
+        CommandDisposition::Completed { .. } | CommandDisposition::Unchanged => {
             let mut lines = completed_lines(message);
             if node_inspection.is_some() {
                 lines.extend(
@@ -5197,6 +5200,8 @@ fn command_outcome_lines(outcome: CommandOutcome, query: &str) -> Vec<TermLine> 
         CommandDisposition::Failed
         | CommandDisposition::UserNotFound(_)
         | CommandDisposition::PasswordProfileRefused(_)
+        | CommandDisposition::UserAccessSelfTarget(_)
+        | CommandDisposition::LastEnabledUser
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }
         | CommandDisposition::ExecutionReferenceConflict(_)
@@ -5630,9 +5635,10 @@ fn notice_line(notice: ServerNotice) -> TermLine {
 }
 
 /// The controls that end the wait of one operation: the command each sends names the operation by
-/// its id.
+/// its id. An operation that cannot be enforced is only offered to be called off.
 fn resolution_controls(
     id: CommandExecutionReference,
+    kind: nervix_models::WaitingOperationKind,
     websocket_state: RwSignal<ConsoleConnectionState>,
     run_command: impl Fn(Option<String>) + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
@@ -5654,6 +5660,14 @@ fn resolution_controls(
             </button>
         }
     };
+    let enforce = kind.can_be_enforced().then(|| {
+        resolve(
+            OperationResolution::Enforce,
+            "operation-enforce-button",
+            "Enforce",
+            "Force this operation through now; unfinished work is cut",
+        )
+    });
     view! {
         {resolve(
             OperationResolution::Cancel,
@@ -5661,12 +5675,7 @@ fn resolution_controls(
             "Cancel",
             "Call this operation off; nothing is cut",
         )}
-        {resolve(
-            OperationResolution::Enforce,
-            "operation-enforce-button",
-            "Enforce",
-            "Force this operation through now; unfinished work is cut",
-        )}
+        {enforce}
     }
 }
 
@@ -5687,7 +5696,9 @@ fn OperationControls(
                 let statement = waiting.kind.statement();
                 let controls = waiting
                     .id
-                    .map(|id| resolution_controls(id, websocket_state, run_command));
+                    .map(|id| {
+                        resolution_controls(id, waiting.kind, websocket_state, run_command)
+                    });
                 view! {
                     <span class="operation-wait" title=format!("{statement} waits since {since}")>
                         <span class="operation-wait-label">{format!("{statement} waits")}</span>
@@ -14760,6 +14771,14 @@ mod tests {
         assert!(line.contains(&format!("CANCEL '{}'", sent.execution_reference)));
         assert!(line.contains(&format!("ENFORCE '{}'", sent.execution_reference)));
         assert!(requests.newly_waiting(&own).is_empty(), "shown once");
+        let sync = WaitingOperation {
+            kind: nervix_models::WaitingOperationKind::Sync,
+            ..shown[0].clone()
+        };
+        let line = waiting_line(&sync, &sent.execution_reference);
+        assert!(line.starts_with("SYNC waits since"));
+        assert!(line.contains(&format!("CANCEL '{}'", sent.execution_reference)));
+        assert!(!line.contains("ENFORCE"), "a SYNC cannot be enforced");
     }
 
     #[test]
@@ -15081,7 +15100,10 @@ mod tests {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            memory_warnings: None,
+            domain_memory: None,
             cluster_status: None,
+            sync_report: None,
             user_inspection: None,
         }
     }
@@ -15814,5 +15836,49 @@ mod tests {
         let lines = command_outcome_lines(outcome, "SHOW CLUSTER STATUS;");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, message);
+    }
+
+    #[test]
+    fn user_access_dispositions_render_without_secret_redaction_and_preserve_history() {
+        let mut history = CommandHistory::default();
+        assert_eq!(history.push("ALTER USER sam DISABLE;"), HistoryPush::Kept);
+        assert_eq!(history.push("ALTER USER sam ENABLE;"), HistoryPush::Kept);
+        let first = history
+            .previous(String::new())
+            .expect("enable command should be recalled");
+        assert_eq!(first.command, "ALTER USER sam ENABLE;");
+        let second = history
+            .previous(String::new())
+            .expect("disable command should be recalled");
+        assert_eq!(second.command, "ALTER USER sam DISABLE;");
+
+        let unchanged = CommandOutcome {
+            disposition: CommandDisposition::Unchanged,
+            ..completed_outcome("user 'sam' is already disabled")
+        };
+        let unchanged_lines = command_outcome_lines(unchanged, "ALTER USER sam DISABLE;");
+        assert_eq!(unchanged_lines.len(), 1);
+        assert!(matches!(unchanged_lines[0].kind, TermLineKind::Output));
+        assert!(unchanged_lines[0].text.contains("already disabled"));
+
+        let self_target = CommandOutcome {
+            disposition: CommandDisposition::UserAccessSelfTarget(
+                nervix_models::UserName::parse("sam").assured("valid user name"),
+            ),
+            ..completed_outcome("cannot disable the currently authenticated user 'sam'")
+        };
+        let self_lines = command_outcome_lines(self_target, "ALTER USER sam DISABLE;");
+        assert!(!self_lines.is_empty());
+        assert!(matches!(self_lines[0].kind, TermLineKind::Error));
+        assert!(self_lines[0].text.contains("cannot disable"));
+
+        let last_enabled = CommandOutcome {
+            disposition: CommandDisposition::LastEnabledUser,
+            ..completed_outcome("cannot disable the last enabled user")
+        };
+        let last_lines = command_outcome_lines(last_enabled, "ALTER USER sam DISABLE;");
+        assert!(!last_lines.is_empty());
+        assert!(matches!(last_lines[0].kind, TermLineKind::Error));
+        assert!(last_lines[0].text.contains("last enabled"));
     }
 }

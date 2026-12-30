@@ -22,13 +22,15 @@ use bytes::Bytes;
 use futures_util::StreamExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::EmitterOpenRefusal;
+use nervix_execution::{HeldBytes, HeldLine};
 use nervix_interconnect::{
     ChargedItem, DuplexItems, DuplexResponses, HandlerRegistrationError, InterconnectDuplexRequest,
     PoolClass, RequestSubquota, StreamHandlerError, Transport,
 };
 use nervix_models::{
     AnnouncedLinkHeartbeat, ClientConsumerLimits, ClientLinkCapabilities, ClusterNodeName,
-    DomainName, EmitterName, RelayName, SchemaField, Timestamp,
+    DomainName, DomainNodeRef, DomainNodeUnitRef, EmitterName, HeldMemoryHolder, ModelKind,
+    RelayName, SchemaField, Timestamp,
 };
 use nervix_primitives::{
     stream::wrappers::ReceiverStream,
@@ -478,6 +480,7 @@ impl ClientConsumerRouter {
         // Peers rely on this node's committed relay batch bound, so the executing node splits a
         // delivery into chunks that a frame within it carries.
         let largest_chunk = self.bounds.largest_received_chunk();
+        let read = DomainNodeRef::node_in(domain.clone(), ModelKind::Emitter, &emitter);
         let opening = OpenConsumerStream {
             serving_node: self.local_node.clone(),
             heartbeat: self.settings.announced_heartbeat(),
@@ -518,11 +521,15 @@ impl ClientConsumerRouter {
             largest_delivery: limits.bytes.get().min(description.maximum_payload_bytes),
             largest_chunk,
         };
+        let emitted = self
+            .runtime
+            .unit_memory(&DomainNodeUnitRef::single(read))
+            .line(HeldMemoryHolder::Emitters);
         nervix_primitives::task::spawn(serve_forwarded(
             sender,
             receiver,
             incoming,
-            DeliveryRelay::new(handoff, bounds),
+            DeliveryRelay::new(handoff, bounds, emitted),
             self.settings,
             peer_heartbeat,
         ));
@@ -723,7 +730,7 @@ async fn serve_owner(
     largest_sent: NonZeroU32,
 ) {
     let largest_chunk = request.largest_chunk.min(largest_sent);
-    // The window reserves nothing here: each delivery is charged to this node's bulk pool when the
+    // The window reserves nothing here: each delivery is charged as Emitting work when the
     // emitter prepares it, until the application settles it.
     let opened = runtime
         .open_client_consumer(
@@ -911,7 +918,21 @@ struct Assembly {
     members: u32,
     execution_now: Timestamp,
     expected: usize,
+    body: ForwardedBody,
+}
+
+/// The body of a delivery this node keeps for the client of a forwarded consumer: a copy of its own,
+/// which counts for the emitter from the moment it is allocated until the client's session has
+/// sent it.
+struct ForwardedBody {
     bytes: Vec<u8>,
+    _held: HeldBytes,
+}
+
+impl AsRef<[u8]> for ForwardedBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl Assembly {
@@ -921,7 +942,7 @@ impl Assembly {
             reference: self.reference,
             source: self.source,
             branch_fingerprint: self.branch_fingerprint,
-            body: Bytes::from(self.bytes),
+            body: Bytes::from_owner(self.body),
             members: self.members,
             execution_now: self.execution_now,
         }
@@ -951,6 +972,8 @@ struct DeliveryRelay {
     /// Where the session reads the consumer's deliveries, with room for [`DELIVERIES_AHEAD`].
     session: DeliveryHandoff,
     bounds: DeliveryBounds,
+    /// The emitter's line, which shows what this node keeps of each delivery.
+    emitted: HeldLine,
     /// The place reserved for the delivery asked for, until that delivery arrives whole.
     asked: Option<mpsc::OwnedPermit<ConsumerDelivery>>,
     assembly: Option<Assembly>,
@@ -976,10 +999,11 @@ impl RelayEnd {
 }
 
 impl DeliveryRelay {
-    fn new(session: DeliveryHandoff, bounds: DeliveryBounds) -> Self {
+    fn new(session: DeliveryHandoff, bounds: DeliveryBounds, emitted: HeldLine) -> Self {
         Self {
             session,
             bounds,
+            emitted,
             asked: None,
             assembly: None,
         }
@@ -1045,7 +1069,10 @@ impl DeliveryRelay {
             members: head.members,
             execution_now: head.execution_now,
             expected,
-            bytes: Vec::with_capacity(expected),
+            body: ForwardedBody {
+                _held: self.emitted.hold(u64::from(head.bytes)),
+                bytes: Vec::with_capacity(expected),
+            },
         });
         Ok(())
     }
@@ -1060,6 +1087,7 @@ impl DeliveryRelay {
         if bytes.is_empty()
             || bytes.len() > largest_chunk
             || current
+                .body
                 .bytes
                 .len()
                 .checked_add(bytes.len())
@@ -1067,7 +1095,7 @@ impl DeliveryRelay {
         {
             return Err(RelayEnd::BrokenContract);
         }
-        current.bytes.extend_from_slice(&bytes);
+        current.body.bytes.extend_from_slice(&bytes);
         if !last {
             return Ok(());
         }
@@ -1075,7 +1103,7 @@ impl DeliveryRelay {
             .assembly
             .take()
             .verified("the chunk above extended the delivery being put together");
-        if complete.bytes.len() != complete.expected {
+        if complete.body.bytes.len() != complete.expected {
             return Err(RelayEnd::BrokenContract);
         }
         let place = self

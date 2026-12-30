@@ -24,18 +24,21 @@ impl ServiceOrigin<'_> {
 
 /// A partition table a test controls: the service this node keeps for one partition, either a
 /// follower's with the scheduled owner's complete table already in its view, or the owner's own.
+#[derive(Clone)]
 pub(in crate::runtime) struct TestBranchPartition {
     pub(in crate::runtime) service: Arc<ParametrizerPartitionService>,
 }
 
 impl TestBranchPartition {
     /// Applies the owner's next decisions about `changes`, as one publication of version
-    /// `version`, the way a publication from the owner reaches this node.
-    pub(in crate::runtime) fn publish(
+    /// `version`, the way a publication from the owner reaches this node. Returns `false` when the
+    /// service has already been superseded or its table no longer stands at the revision the
+    /// publication follows.
+    pub(in crate::runtime) fn try_publish(
         &self,
         version: u64,
         changes: impl IntoIterator<Item = (BranchKey, u64, BranchDecisionKind)>,
-    ) {
+    ) -> bool {
         let publication = BranchTablePublication {
             subject: self.service.subject.clone(),
             follows: self.service.view.load().version,
@@ -46,13 +49,31 @@ impl TestBranchPartition {
                     key: BranchKey::to_remote_key(&Some(key)),
                     incarnation,
                     kind,
+                    wasm: BranchWasmStates::none(),
                 })
                 .collect(),
         };
+        self.service.publish(&publication, &FormerViews::default())
+    }
+
+    /// Applies the owner's next decisions about `changes`, as one publication of version
+    /// `version`, the way a publication from the owner reaches this node.
+    pub(in crate::runtime) fn publish(
+        &self,
+        version: u64,
+        changes: impl IntoIterator<Item = (BranchKey, u64, BranchDecisionKind)>,
+    ) {
         assert!(
-            self.service.publish(&publication, &FormerViews::default()),
+            self.try_publish(version, changes),
             "the test publication applies to the table it follows"
         );
+    }
+
+    /// Has another partition take over the branch that `key` has in `incarnation`. The owner tells
+    /// this node only that the branch left, as version `version` of its table.
+    pub(in crate::runtime) fn give_away(&self, version: u64, key: &BranchKey, incarnation: u64) {
+        let steps = [BranchDecisionKind::Release, BranchDecisionKind::Remove];
+        self.publish(version, steps.map(|step| (key.clone(), incarnation, step)));
     }
 
     /// Replaces this node's view with the owner's complete table holding `branches` at
@@ -66,6 +87,21 @@ impl TestBranchPartition {
         let owner = self.service.scheduled_owner.clone();
         self.service
             .take_read_table(owners_test_table(owner, version, branches), question);
+    }
+
+    /// Replaces this node's view with the owner's complete table holding `branches` at `version`,
+    /// sharing branch work counts already held by `former` (as during a partition transition).
+    pub(in crate::runtime) fn replace_with_former(
+        &self,
+        version: u64,
+        former: &Self,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) {
+        let owner = self.service.scheduled_owner.clone();
+        self.service.replace_view(
+            owners_test_table(owner, version, branches),
+            &FormerViews::of(vec![former.service.clone()]),
+        );
     }
 
     /// The count that rows of `key`'s branch of `incarnation` get, when they reach this node before
@@ -148,6 +184,7 @@ pub(super) fn test_table(
                 key: BranchKey::to_remote_key(&Some(key)),
                 incarnation,
                 standing: BranchTableStanding::Living,
+                wasm: BranchWasmStates::none(),
             })
             .collect(),
     )
@@ -203,7 +240,7 @@ impl BranchTableView {
 impl Runtime {
     /// The clock of `domain`, or one that nobody installs when the test's runtime does not run the
     /// domain.
-    fn test_partition_clock(&self, domain: &DomainName) -> DomainClockLifecycle {
+    pub(super) fn test_partition_clock(&self, domain: &DomainName) -> DomainClockLifecycle {
         self.domain_clock_lifecycle(domain)
             .unwrap_or_else(|_| DomainClockLifecycle::new(domain.clone()))
     }
@@ -222,6 +259,35 @@ impl Runtime {
             self.install_test_branch_partition_without_table(domain, parametrizer, unit, owner);
         partition.replace(1, branches);
         partition
+    }
+
+    /// Installs the service of `parametrizer`'s partition `unit` in `domain` as this node, `owner`,
+    /// owns it, with an empty registry of up to `limit` branches, for a test whose units follow a
+    /// partition this node decides.
+    #[cfg(feature = "shuttle")]
+    pub(in crate::runtime) fn install_test_owned_branch_partition_with_limit(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        owner: ClusterNodeName,
+        limit: NonZeroUsize,
+    ) -> TestBranchPartition {
+        let subject = BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: parametrizer.clone(),
+            unit,
+            epoch: PartitionEpochNumber::FIRST,
+        };
+        let registry = ParametrizerPartition::new(
+            subject.clone(),
+            Some(limit),
+            std::time::Duration::from_secs(3600),
+            Vec::new(),
+            tenant_order(),
+            nervix_models::CheckpointLineage::new(1).into(),
+        );
+        self.install_test_partition_service(subject, Some(registry), owner)
     }
 
     /// Installs the service of `parametrizer`'s partition `unit` in `domain` as this node, `owner`,
@@ -282,13 +348,18 @@ impl Runtime {
     }
 
     /// Installs the service of the partition `subject`, which `owner` decides, with the `registry`
-    /// it decides by when that is this node.
+    /// it decides by when that is this node. A service already installed for the unit hands over
+    /// the parts its view holds, as a new epoch's service takes them in production.
     pub(super) fn install_test_partition_service(
         &self,
         subject: BranchPartitionSubject,
         registry: Option<ParametrizerPartition>,
         owner: ClusterNodeName,
     ) -> TestBranchPartition {
+        let replaced = self
+            .inner
+            .parametrizer_partitions
+            .get(&partition_key(&subject));
         let service = ParametrizerPartitionService::new(
             subject.clone(),
             registry,
@@ -296,7 +367,10 @@ impl Runtime {
             tenant_order(),
             self.next_branch_place_request(),
             self.test_partition_clock(&subject.domain),
-            ServiceOrigin::on(self, &subject),
+            ServiceOrigin {
+                replaced: replaced.as_deref(),
+                ..ServiceOrigin::on(self, &subject)
+            },
         );
         self.install_partition_service(&service);
         TestBranchPartition { service }

@@ -31,7 +31,7 @@ use std::{fmt::Debug, future::Future};
 
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_execution::{Executor, HeldBytes, HeldLine};
-use nervix_primitives::sync::{mpsc, oneshot};
+use nervix_primitives::sync::{Arc, mpsc, oneshot};
 
 use super::{
     ProcessorSnapshotRequest, RuntimeStateOperationError, RuntimeStatePlacement,
@@ -59,10 +59,13 @@ use super::{
 pub(super) trait BranchSnapshotCodec: Debug + Send + Sync + Sized + 'static {
     type Published: Debug + Send + Sync + 'static;
 
+    /// Writes the generation published after `after_lsm` and returns its revision, or nothing when
+    /// there is none. A generation too large to encode in memory goes through a file of `staging`
+    /// where that has room now, and otherwise straight into the store, so no save waits for room.
     fn persist_after(
         state: &ReplicatedBranchState<Self>,
         after_lsm: u64,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> impl Future<Output = RuntimeStateResult<Option<u64>>> + Send;
@@ -83,7 +86,7 @@ pub(super) struct ReplicatedBranchState<C: BranchSnapshotCodec> {
     catalog: Option<CatalogRegistration>,
     pub(super) held_state: Option<HeldLine>,
     state_memory: Option<super::state_memory::ObserveStateMemory>,
-    pub(super) state_observations: Option<super::state_memory::StateMemoryObservations>,
+    pub(super) state_observations: Option<super::state_memory::UnitStateObservations>,
 }
 
 impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
@@ -135,6 +138,10 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
 
     #[cfg_attr(
         nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a state owner takes the line of its unit once, as it is opened"
+        ),
         nervix::dispatch(reason = "the reader measures one immutable, published branch generation")
     )]
     pub(super) fn account(
@@ -146,16 +153,15 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
         ),
     ) -> Self {
         let read = self.generations.reader();
+        let unit = self.placement.unit_ref();
+        self.held_state = Some(runtime.state_line(&unit));
+        let observations = runtime.unit_state_observations(unit);
         self.state_memory = Some(
-            runtime
-                .inner
-                .state_memory
-                .observe(Some(self.placement.entity()), move |memory| {
-                    measure(&read.load_full(), memory)
-                }),
+            observations.observe(super::state_memory::StateReading::Kept, move |memory| {
+                measure(&read.load_full(), memory)
+            }),
         );
-        self.held_state = Some(super::state_memory::line(runtime.executor()));
-        self.state_observations = Some(runtime.state_memory_observations());
+        self.state_observations = Some(observations);
         self
     }
 
@@ -195,7 +201,6 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
     }
 
     /// Ask the branch task to publish only when its live state changed since its last publication.
-    /// `snapshot_requests` is absent once nothing of the branch task is left to ask.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -206,27 +211,37 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
     )]
     pub(super) async fn request_publication(
         &self,
-        snapshot_requests: Option<&mpsc::Sender<ProcessorSnapshotRequest>>,
+        snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,
     ) -> RuntimeStateResult<()> {
         if !self.generations.is_live_dirty() {
             return Ok(());
         }
+        self.ask_branch(snapshot_requests).await
+    }
+
+    /// Ask the branch task to publish, and wait for its answer. It answers between two of its
+    /// events, so what it has published by then holds the whole of the event it runs now.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "periodic and stopping checkpoint tasks request publication outside record \
+                      execution"
+        )
+    )]
+    pub(super) async fn ask_branch(
+        &self,
+        snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,
+    ) -> RuntimeStateResult<()> {
         let placement = &self.placement;
-        let unavailable = || {
+        let (response_tx, response_rx) = oneshot::channel();
+        snapshot_requests.send(response_tx).await.map_err(|_| {
             RuntimeStateOperationError::checkpoint(format!(
                 "{} '{}' snapshot owner is unavailable",
                 placement.kind.as_str(),
                 placement.identifier.as_str()
             ))
-        };
-        let Some(snapshot_requests) = snapshot_requests else {
-            return Err(unavailable());
-        };
-        let (response_tx, response_rx) = oneshot::channel();
-        snapshot_requests
-            .send(response_tx)
-            .await
-            .map_err(|_| unavailable())?;
+        })?;
         let response = response_rx.await.map_err(|_| {
             RuntimeStateOperationError::checkpoint(format!(
                 "{} '{}' snapshot owner dropped its response",
@@ -251,7 +266,7 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
     )]
     pub(super) async fn persist_published(
         &self,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> RuntimeStateResult<Option<u64>> {

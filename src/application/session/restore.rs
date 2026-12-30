@@ -63,7 +63,7 @@ fn upload_failure(refusal: &StagingRefusal) -> RestoreUploadFailure {
             RestoreUploadFailure::SizeMismatch
         }
         StagingRefusal::DigestMismatch => RestoreUploadFailure::DigestMismatch,
-        StagingRefusal::TooLarge { .. } | StagingRefusal::StagingFull { .. } => {
+        StagingRefusal::TooLarge { .. } | StagingRefusal::NoRoomInTime { .. } => {
             RestoreUploadFailure::QuotaExceeded
         }
         StagingRefusal::StagingFailed => RestoreUploadFailure::StagingFailed,

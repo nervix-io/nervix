@@ -16,12 +16,13 @@ use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest, EntityGatePurpose, PrepareOwnershipHandoffStateRequest,
 };
 use nervix_models::{
-    ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CoordinationIdentity, CreateRelay,
-    CreateSchema, DomainNodeRef, DomainStatus, MaterializedRelayState, ModelKind, ModelName,
-    NodeRef, NodeSchedule, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, ParseAsType, RelayName, RelayParametrization,
-    ResolvedParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
-    SettingDefinition as _, Timestamp,
+    ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CommandExecutionReference,
+    CoordinationIdentity, CreateRelay, CreateSchema, DomainNodeRef, DomainStatus,
+    MaterializedRelayState, ModelKind, ModelName, NodeRef, NodeSchedule, NodeUnitRef,
+    OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
+    OwnershipTransition, ParseAsType, RelayName, RelayParametrization, ResolvedParametrization,
+    ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName, SettingDefinition as _, Timestamp,
+    WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::{
     sync::{
@@ -75,6 +76,7 @@ impl EmptyRelayHandoffFixture {
         let relay = NodeSchedule::new(
             nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: RelayName::from(&identifier),
                 schema,
                 buffer: nonzero!(4usize),
@@ -495,6 +497,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
             NodeSchedule::new(
                 nervix_models::Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named(name),
                     schema: named("counted_event"),
                     buffer: nonzero!(4usize),
@@ -525,6 +528,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
         key: None,
         last_ingestion: Timestamp::from_unix_nanos(42),
         incarnation: 7,
+        wasm: nervix_models::BranchWasmStates::none(),
         claimed_in: None,
     }];
     let store = runtime
@@ -678,6 +682,7 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
     let mut scheduled = NodeSchedule::new(
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: RelayName::from(&identifier),
             schema,
             buffer: nonzero!(4usize),
@@ -908,6 +913,7 @@ async fn forced_recovery_recreates_state_only_for_a_complete_reset_decision() {
     let mut scheduled = NodeSchedule::new(
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: RelayName::from(&identifier),
             schema: SchemaName::from(&identifier),
             buffer: nonzero!(4usize),
@@ -1343,8 +1349,9 @@ async fn deduplicator_snapshot_task_persists_published_keys_on_interval() {
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::Deduplicator(state.clone()),
-            Some(snapshot_request_tx),
+            snapshot_request_tx,
             (),
+            &UnitSaves::default(),
         )
         .expect("persisted runtime should spawn a snapshot task");
     let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
@@ -1407,8 +1414,9 @@ async fn deduplicator_snapshot_task_persists_published_keys_after_the_branch_tas
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::Deduplicator(state.clone()),
-            Some(snapshot_request_tx),
+            snapshot_request_tx,
             (),
+            &UnitSaves::default(),
         )
         .expect("persisted runtime should spawn a snapshot task");
     let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
@@ -2489,6 +2497,7 @@ fn reinstalling_schema_fingerprints_never_exposes_a_node_without_one() {
             NodeSchedule::new(
                 nervix_models::Model::Relay(nervix_models::CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: nervix_models::RelayName::from(&identifier.clone()),
                     schema: nervix_models::SchemaName::from(&identifier.clone()),
                     buffer: nonzero!(4usize),
@@ -2637,6 +2646,7 @@ fn graph_and_schedule_key_materialized_relay_state_alike() {
         }),
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: relay.clone(),
             schema,
             buffer: nonzero!(4usize),
@@ -2701,6 +2711,7 @@ fn installing_one_nodes_identities_leaves_every_other_node_as_installed() {
             let mut node = NodeSchedule::new(
                 nervix_models::Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named(relay),
                     schema: schema.clone(),
                     buffer: nonzero!(4usize),
@@ -2872,6 +2883,7 @@ fn deduplicator_node(identifier: &ModelName, fingerprint: SchemaFingerprint) -> 
     NodeSchedule::new(
         nervix_models::Model::Deduplicator(nervix_models::CreateDeduplicator {
             labels: Default::default(),
+            memory_request: None,
             name: nervix_models::DeduplicatorName::from(identifier),
             from: nervix_models::ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: nervix_models::ProcessorOutputs::new(Vec::new()),
@@ -2904,6 +2916,7 @@ fn wasm_processor_node() -> NodeSchedule {
     NodeSchedule::new(
         nervix_models::Model::WasmProcessor(nervix_models::CreateWasmProcessor {
             labels: Default::default(),
+            memory_request: None,
             name: named("counting_guest"),
             from: nervix_models::ProcessorInputs::single(named("counted_input")),
             output_routes: nervix_models::ProcessorOutputs::single(named("counted_output")),
@@ -2950,3 +2963,6 @@ mod returned_identity_tests;
 
 #[path = "tests/placement_tests.rs"]
 mod placement_tests;
+
+#[path = "tests/staging_tests.rs"]
+mod staging_tests;

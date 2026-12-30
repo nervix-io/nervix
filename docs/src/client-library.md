@@ -89,23 +89,25 @@ as soon as the session is lost, and returns an answer that leaves the outcome un
 What A State Change Did](#read-what-a-state-change-did) says what to do then.
 
 `ExecutionHandle::with_wait_observer` takes a callback that hears the `WaitingOperation` of a command
-that waits with no time limit, such as a `STOP`, as soon as the wait begins. Its id names the
+that waits with no time limit, a `STOP` or a `SYNC`, as soon as the wait begins. Its id names the
 operation for `CANCEL '<id>'` and `ENFORCE '<id>'`, which `execute` sends beside the commands the
-client waits for, so the same client can end the wait of its own command. Cancelling the call's
-token ends only the wait; `CANCEL` ends the operation.
+client waits for, so the same client can end the wait of its own command. The operation's
+`kind.can_be_enforced()` is false for a `SYNC`. Cancelling the call's token ends only the wait;
+`CANCEL` ends the operation. A `SYNC` ends either way.
 
 `execute_prepared_with_cancellation` takes a `CancellationToken` its caller may cancel. While a
 command, `BACKUP` included, waits for its reply, cancelling the token sends `CancelRequest` for it,
 and the call keeps waiting for the reply that ends the command. A command the server cancelled
 before admitting it fails with `ClientError::RequestCancelled` at `BeforeAdmission` and had no
 effect; one it had admitted keeps running, and the call fails with `UncertainCommand` above the
-cancellation; one that finished first returns its outcome. A call cancelled while no request of it
-waits for a reply, between attempts or while it reopens a session or follows a redirect, sends
-nothing more and fails with `ClientError::CallCancelled`, beneath `UncertainCommand` when it may
-already have sent the command. A statement the client serves itself, or streams on a call of its
-own, stops where it waits, as when its caller drops the future: an upload then fails with
-`UncertainUpload`, and a restore with `UncertainCommand`. The archive download of a `BACKUP` that
-completed is not stopped.
+cancellation; one that finished first returns its outcome. A `SYNC` it had admitted ends instead,
+and the call returns its failed outcome with the [report](#read-sync-reports). A call cancelled
+while no request of it waits for a reply, between attempts or while it reopens a session or follows
+a redirect, sends nothing more and fails with `ClientError::CallCancelled`, beneath
+`UncertainCommand` when it may already have sent the command. A statement the client serves itself,
+or streams on a call of its own, stops where it waits, as when its caller drops the future: an
+upload then fails with `UncertainUpload`, and a restore with `UncertainCommand`. The archive
+download of a `BACKUP` that completed is not stopped.
 
 The client classifies a command's statements before it sends them, with the Plexus statement
 grammar. It builds the grammar once on each thread that prepares a command and keeps it for the
@@ -119,10 +121,10 @@ instead for its command wait and reply (ten minutes), shared across every domain
 reconnect. Every request asks the server for progress reports while it serves the request, and
 each report starts the request's and its call's deadlines again, so these deadlines bound how long a
 wait goes without its answer or a report rather than how long the command may run: a `STOP` that
-waits for the domain's work in motion is answered however long it takes. All deadline, retry
-backoff and restoration backoff durations must be between one millisecond and 24 hours. A call
-whose deadline passes before a command's outcome is known fails with
-`ClientError::UncertainCommand`, which names the execution reference. An `https://` server is
+waits for the domain's work in motion or a `SYNC` that waits for a replica is answered however long
+it takes. All deadline, retry backoff and restoration backoff durations must be between one
+millisecond and 24 hours. A call whose deadline passes before a command's outcome is known fails
+with `ClientError::UncertainCommand`, which names the execution reference. An `https://` server is
 verified only against `ca_certificate_pem`: the client loads no system roots, so a TLS connection
 needs the certificate authority that signed the server's certificate.
 
@@ -572,10 +574,12 @@ C and C++ clock accessors and ownership are described in the
 ## Events Across Reconnects
 
 An authenticated client keeps the credential identity it signed in with. If that credential is
-replaced, `ClientError::AuthenticationRevoked` ends automatic reconnection and handle restoration.
-Open a new `Client` with the current password. When an already sent command loses its reply, the
-client keeps its execution reference in `UncertainCommand`, so the same account can learn the
-outcome from a new session. Uploads similarly retain their upload identity.
+replaced or the account is disabled, `ClientError::AuthenticationRevoked` ends automatic
+reconnection and handle restoration. Re-enabling a disabled account never revives an earlier
+session. Open a new `Client` with the current password once the account is enabled. When an already
+sent command loses its reply, the client keeps its execution reference in `UncertainCommand`, so the
+same account can learn the outcome from a new session. Uploads similarly retain their upload
+identity.
 
 `next_subscription()`, `next_domain_clock_event()`, and `next_server_event()` read streams that
 belong to the client rather than to one session, so a reader keeps calling them across reconnects:
@@ -671,25 +675,37 @@ future never loses the batch or its outcome: `pending_submissions()` lists every
 producer holds with its outcome once it has one, `rejoin` resumes the wait without sending the batch
 again, and `release` lets go of a submission and its credit.
 
-When a submitted batch has both successes and failures, `ProducerOutcome::Rows` gives the original
-row count and an ordered list of the rows that failed or were interrupted. Indices start at zero.
-Every row absent from that list completed. If row 7 of a 20-row batch fails, the list has one entry
-with index 6. A failed row carries its typed cause and a bounded message. An interrupted row has
-an unknown outcome and may already have effects. An entirely successful batch returns
-`ProducerOutcome::Completed`.
+When a submitted batch has noncompleted rows, `ProducerOutcome::Rows` gives the original row count
+and an ordered list of those rows. Indices start at zero. Every row absent from that list
+completed. If row 7 of a 20-row batch fails or is throttled, the list has one entry with index 6.
+`ClientRowResult::Rejected` and `ClientRowResult::AckTimedOut` carry a bounded message.
+`ClientRowResult::Interrupted` has an unknown outcome and may already have effects.
+`ClientRowResult::Throttled { retry_after }` reports a row dropped by a `RATE LIMIT … SKIP` clause
+together with the clause's wait duration. `ClientRowResult::NotTaken` reports a row that never
+entered the graph because a `RATE LIMIT … PAUSE` clause stopped admission and the producer ended
+(for example after a domain `STOP` or contract change) before the client could finish sending the
+remaining rows. An entirely successful batch returns `ProducerOutcome::Completed`.
 
-The producer keeps a batch until the server admits it. While admission is suspended the batch waits,
-and one the server refused as `Suspended`, `Busy` or `Draining` is sent again after the ingestor's
-declared backoff. When the attachment ends first, because the session was lost, the ingestor moved
-to another node or its node stopped, the producer sends the batch on its next attachment. The client
-restores the session for such a batch by itself, without another call, and this wait has no limit of
-its own. `NotAdmitted` therefore reports a batch the server cannot take as it is, `InvalidBatch` or
-`CreditExceeded`, or a batch whose producer ended before the server took it, `ProducerEnded`: the
-application closed or dropped the producer, it needs a new open, the client knows no server to
-restore the session on, or a fatal failure of the client ended the session, which the outcome's
-message then names. The client never replays a batch that failed or whose outcome is unknown. A
-batch that was sent when the session ended, also through a fatal failure, is reported as
-`OutcomeUnknown` with `SubmissionUncertainty::SessionLost`. `Producer::admission()` tells whether
+The producer keeps a batch—and any `NotTaken` suffix returned by `RATE LIMIT … PAUSE`—until the
+server admits it. While admission is suspended (including during a rate-limit pause) the batch or
+continuation waits, and once admission opens again the client asks for fresh credit and sends the
+`NotTaken` suffix ahead of any later batch of that producer so later batches never overtake paused
+rows. A batch the server refused as `Suspended`, `Busy` or `Draining` is sent again after the
+ingestor's declared backoff (or immediately when admission reopens after a suspension). When the
+attachment ends first, because the session was lost, the ingestor moved to another node or its node
+stopped, the producer restores its attachment automatically and sends the batch or its held
+`NotTaken` suffix on the next attachment. If a domain `STOP` or contract change ends the producer
+while a `NotTaken` suffix is still held, `send` and `rejoin` resolve with `ProducerOutcome::Rows`
+naming the unaccepted rows as `NotTaken` (and accepted rows absent as completed) so the application
+can reopen after `START` and resend only those rows. The client restores the session for held work
+by itself, without another call, and this wait has no limit of its own. `NotAdmitted` therefore
+reports a batch the server cannot take as it is, `InvalidBatch` or `CreditExceeded`, or a batch
+whose producer ended before any row was accepted, `ProducerEnded`: the application closed or dropped
+the producer, it needs a new open, the client knows no server to restore the session on, or a fatal
+failure of the client ended the session, which the outcome's message then names. The client never
+replays a batch that failed, was throttled, or whose outcome is unknown. A batch that was sent when
+the session ended, also through a fatal failure, is reported as `OutcomeUnknown` with
+`SubmissionUncertainty::SessionLost`. `Producer::admission()` tells whether
 batches are admitted now and `Producer::end()` how the producer ended: `Closed`, `Ended` with the
 server's reason, or `ReopenRequired`. The same handle restores an attachment after reconnect only
 when the domain generation, endpoint contract, schema, policy and credit grant still match.
@@ -868,6 +884,92 @@ quota twice. The call reports `UncertainCommand` instead. A `SHOW` of the table 
 its rows have, and the application decides whether to execute the statement again. [Changing
 State](state-inspection.md#changing-state) owns what both statements guarantee.
 
+## Read Sync Reports
+
+`CommandOutcome::sync_report` says how far each partition of a domain came with its `SYNC`. It is
+present whenever the statement began, so read it from a failed outcome too:
+`CommandOutcome::succeeded` alone says whether every partition reached the level. The field is
+`None` for every other command, and for a `SYNC` that was refused before it began.
+
+Its `level` is the `SyncLevel` the statement asked for: `Durable` with a `SyncTarget`, or `InMemory`
+with `SyncReplicas`. Its `SyncEnding` is `Reached`, `Failed`, or `Cancelled` with a
+`SyncCancellation`: a request, the statement's own limit as a `Duration`, a stop of the domain, or a
+leader that lost the leadership. `SyncEnding::is_reached` tests for the first.
+
+`partitions` maps each `SyncedPartition`, a `NodeUnitRef` and the server that ran it, to a
+`PartitionSync`: how many replicas `confirmed` its whole state at the level, how many the level
+`asked` for, and a `PartitionSyncOutcome`. A partition that was `Cancelled` keeps the `SyncWait`
+that says what it still waited for, such as the states its server had yet to save or the servers
+that had not confirmed their copies, and one that `Failed` keeps its `SyncFailure`. An ingestor that
+runs on every server has one entry for each of them under one unit. `SyncReport::counts` says how
+many partitions reached the level, were cancelled and failed.
+
+`unsaved` maps each graph node that keeps a state with no saved form, such as the records an emitter
+has not sent yet, to those states. No `SYNC` covers them, and they do not keep one from succeeding.
+
+The message renders the same values. The server stores none of them, so a report comes only with the
+outcome of the call that waited for the statement. A call whose session ends while the statement
+runs sends it again as it does any command, which starts it anew, its `CANCEL AFTER` included. [Sync
+Reports](client-session-protocol.md#sync-reports) describes every ending and every wait, and [Saving
+A Domain On Request](domains-and-time.md#saving-a-domain-on-request) the statement.
+
+## Read Memory Warnings
+
+`CommandOutcome::memory_warnings` says what the servers lack of the memory planned for a change that
+was made. It is present after a `COMMIT`, or a statement that changes a graph on its own, whose plan does
+not fit or cannot be told to fit yet, and `None` for every other command. The outcome is `Completed` all
+the same ([When Nervix Warns](memory-planning.md#when-nervix-warns)).
+
+`MemoryWarnings` has three lists:
+
+- `shortfalls` holds a `ServerShortfall` for each server that lacks the room. It carries the `MemoryRoom`
+  the server had, with the `MemoryRoomBound` that left it and the figures the server could not read, and a
+  `NodeShortfall` for each graph node the change adds there. `planned` adds those up and `short_by` takes
+  the room from the sum. `NodeShortfall::elsewhere` names another server that has the room.
+- `awaiting` holds an `AwaitingMemory` for each graph node whose input has not reported how many
+  partitions it has, with what is planned for all of them together.
+- `crowded` holds a `CrowdedParametrizer` for each parametrizer whose input has more partitions than its
+  `MAX BRANCHES`.
+
+A figure is a `PlannedMemory`: `Exactly` that many bytes, or `AtLeast` that many when something it counts
+has no size limit. Its `PlanBasis` says whether it stands on the graph node's `MEMORY REQUEST` or on the
+most its declared limits let it hold.
+
+The whole plan behind the warnings is in the inspection: `DESCRIBE TRANSACTION` returns a
+`MemoryAssessment` with every graph node the transaction adds or changes, what each one holds, and each
+server's room, as [Inspecting A Transaction](#inspecting-a-transaction) shows.
+
+A restore warns for each domain it creates. `RestoredDomain::memory_warnings` gives the warnings of one
+domain, for an applied restore and for a dry run alike.
+
+## Read A Domain's Memory
+
+`CommandOutcome::domain_memory` says what the graph of a domain asks for, what limits it and what it holds
+now, on every server at once ([Read What A Graph Holds](memory-planning.md#read-what-a-graph-holds)). It is
+present after `DESCRIBE DOMAIN`. It is `None` for every other command, and when the plan could not be
+calculated, which the message then says.
+
+`DomainMemory` keeps the plan of each graph node, the live branches of each parametrizer and, in `servers`,
+what each server answered: `ServerDomainMemory::Reported` with the server's `NodeMemoryReading` and its
+`DomainHoldings`, or `Unavailable` with the reason. The figures of the whole cluster are worked out from it:
+
+- `DomainMemory::graph_nodes` puts the plan of each graph node beside what every server holds for it.
+  `GraphNodeMemory::totals` adds its servers up for each `PhysicalMemoryClass`. A `GraphNodeOnServer` shows one
+  server. It has no plan on a server that only keeps a replica, and its `HeldOnServer` is `NotKnown` when the
+  server gave no answer.
+- `DomainMemory::totals` adds up what the domain holds on all servers. It takes each server's own figure,
+  because memory that several graph nodes keep counts for each of them and once for the server.
+
+`NodeHoldings` is what one graph node holds in one memory. Its `own_bytes` are its alone, and its
+`shared_bytes` are data it keeps by reference, which other graph nodes can keep too. Each `LimitedUse` puts the
+limit of one running copy beside what the copies use. Each `BufferMemory` is a buffer of the connector, whose
+`BufferMeasurement` is `Measured`, zero included, or `Unknown` with what bounds it.
+
+A figure is a `MeasuredMemory`: `Exactly` that many bytes, or `AtLeast` that many when something it stands for
+was not measured. A `PlannedMemory` is another type, so a program can't take a plan for a measurement.
+`GraphNodeMemory::text`, `ServerDomainMemory::text` and `DomainMemory::total_text` give the lines the message
+shows.
+
 ## Transaction Handles And Attach
 
 `SHOW LABELS ON <entity> FORMAT TEXT|JSON` also returns
@@ -965,6 +1067,13 @@ does not paginate or truncate a large report, so callers that inspect transactio
 operations or large affected graphs should budget for one response proportional to the expanded
 report. A successful result always includes all operations, execution steps, topology, and recorded
 outcomes.
+
+`TransactionImpactReport::memory` holds what the transaction is planned to add to the memory of the
+servers: a `NodeMemoryPlan` for each graph node, with its limits, its branches and the servers of its
+units, and the room of every server. Each figure is a method of the plan, so
+`MemoryAssessment::planned_for` a server and `MemoryAssessment::warnings` always agree with the parts
+they add up. It is `None` while no step changes a graph. [Planning Memory For A
+Graph](./memory-planning.md) explains the figures.
 
 `CommandOutcome::transaction` keeps describing this session's own binding, so inspecting another
 transaction by id changes neither `transaction_status()` nor the selected domain. An inspection

@@ -16,7 +16,7 @@ use std::{hash::Hash, num::NonZeroUsize, time::Duration};
 
 use indexmap::{IndexMap, map::MutableKeys as _};
 use meticulous::OptionExt as _;
-use nervix_models::{PartitionEpochNumber, Timestamp};
+use nervix_models::{BranchWasmStates, PartitionEpochNumber, Timestamp};
 use nervix_primitives::sync::Arc;
 
 use crate::expiry::idle_for;
@@ -47,11 +47,16 @@ struct BranchEntry<V> {
 }
 
 impl<V> BranchEntry<V> {
-    fn recorded<K: Clone>(&self, key: &K) -> BranchSnapshotEntry<K> {
+    fn recorded_with<K: Clone>(
+        &self,
+        key: &K,
+        wasm: impl FnOnce(&V) -> BranchWasmStates,
+    ) -> BranchSnapshotEntry<K> {
         BranchSnapshotEntry {
             key: key.clone(),
             last_ingestion: self.idle_since,
             incarnation: self.incarnation,
+            wasm: wasm(&self.state),
             claimed_in: self.claimed_in,
         }
     }
@@ -65,6 +70,10 @@ pub struct BranchSnapshotEntry<K> {
     /// known to have work in hand. The order of the entries is that of their last input.
     pub last_ingestion: Timestamp,
     pub incarnation: u64,
+    /// What the lifetime records about WASM guest state: in a parametrizer partition's lifecycle,
+    /// each processor's own generation and recovery budget; in a WASM processor unit's, the
+    /// generation the branch runs. Empty for every other lifecycle.
+    pub wasm: BranchWasmStates,
     /// The partition epoch in which this unit last took the branch over from another unit, if any.
     pub claimed_in: Option<PartitionEpochNumber>,
 }
@@ -168,11 +177,19 @@ where
     /// right before the first other branch that was active later. Whoever starts from it lets the
     /// same branches leave first.
     pub fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<K>> {
+        self.snapshot_entries_with(|_| BranchWasmStates::none())
+    }
+
+    /// The lifecycle entries, each recording what `wasm` reads from its branch's state.
+    pub fn snapshot_entries_with(
+        &self,
+        wasm: impl Fn(&V) -> BranchWasmStates,
+    ) -> Vec<BranchSnapshotEntry<K>> {
         if self.pinned.is_empty() {
             return self
                 .entries
                 .iter()
-                .map(|(key, entry)| entry.recorded(key))
+                .map(|(key, entry)| entry.recorded_with(key, &wasm))
                 .collect();
         }
         let mut pinned = self.pinned.iter().collect::<Vec<_>>();
@@ -183,12 +200,12 @@ where
             while let Some((key, earlier)) =
                 pinned.next_if(|(_, pinned)| pinned.last_input < entry.last_input)
             {
-                listed.push(earlier.recorded(key));
+                listed.push(earlier.recorded_with(key, &wasm));
             }
-            listed.push(entry.recorded(key));
+            listed.push(entry.recorded_with(key, &wasm));
         }
         for (key, entry) in pinned {
-            listed.push(entry.recorded(key));
+            listed.push(entry.recorded_with(key, &wasm));
         }
         listed
     }
@@ -289,6 +306,33 @@ where
         let state = Arc::new(state);
         entry.state = state.clone();
         Some(state)
+    }
+
+    /// Replace the state of one existing branch as a change of its lifecycle: the branch keeps its
+    /// lifetime, its activity and its place in the eviction order, and the version advances, so
+    /// the lifecycle's next checkpoint records the new state.
+    pub fn record_state(&mut self, key: &K, state: V) -> Option<Arc<V>> {
+        let state = self.replace_state(key, state)?;
+        self.bump_version();
+        Some(state)
+    }
+
+    /// Replace, as a change of its lifecycle, the state of every branch for which `change` returns
+    /// a new one: each keeps its lifetime, its activity and its place in the eviction order, and
+    /// the version advances once if any state changed. Returns whether one did.
+    pub fn record_states(&mut self, mut change: impl FnMut(&V) -> Option<V>) -> bool {
+        let mut changed = false;
+        for entry in self.entries.values_mut() {
+            let Some(state) = change(&entry.state) else {
+                continue;
+            };
+            entry.state = Arc::new(state);
+            changed = true;
+        }
+        if changed {
+            self.bump_version();
+        }
+        changed
     }
 
     /// Put `state`, a state this registry held before, back as the state of one existing branch,
@@ -1552,6 +1596,48 @@ mod tests {
         assert_eq!(drained, [(3, 3), (1, 1)]);
         assert!(registry.is_empty());
         assert_eq!(registry.len(), 0);
+    }
+
+    #[test]
+    fn recording_states_changes_only_what_the_change_returns_and_advances_the_version_once() {
+        let mut registry = BranchRegistry::new();
+        registry.insert_changed("acme".to_string(), timestamp(1, 0), 1_u32);
+        registry.insert_changed("globex".to_string(), timestamp(2, 0), 2_u32);
+        registry.touch(&"acme".to_string(), timestamp(3, 0));
+        let before = registry.snapshot_entries();
+        let version = registry.version();
+
+        // A change that returns nothing for every branch changes neither a state nor the version.
+        assert!(!registry.record_states(|_| None));
+        assert_eq!(registry.version(), version);
+
+        let changed = registry.record_states(|state| {
+            if *state == 2 {
+                return Some(20);
+            }
+            None
+        });
+        assert!(changed);
+        assert_eq!(registry.version(), version + 1);
+        let globex = registry
+            .get(&"globex".to_string())
+            .verified("globex is held");
+        assert_eq!(*globex, 20);
+        let acme = registry.get(&"acme".to_string()).verified("acme is held");
+        assert_eq!(*acme, 1);
+
+        // Each branch keeps its lifetime, its activity and its place in the eviction order.
+        let after = registry.snapshot_entries();
+        assert_eq!(after.len(), before.len());
+        for (before, after) in before.iter().zip(&after) {
+            assert_eq!(after.key, before.key);
+            assert_eq!(after.incarnation, before.incarnation);
+            assert_eq!(after.last_ingestion, before.last_ingestion);
+        }
+        assert_eq!(
+            registry.ordered_keys(),
+            vec!["globex".to_string(), "acme".to_string()]
+        );
     }
 
     #[test]

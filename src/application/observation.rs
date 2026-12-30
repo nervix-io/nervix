@@ -84,6 +84,7 @@ use super::{
         placement_rule_coverage_status, placement_rule_endpoint_nodes,
         placement_rule_runtime_nodes, placement_rule_scope, runtime_ingestor_describe_to_envelope,
     },
+    memory_report::DomainMemoryText,
     model_mutation::{command_described, command_error, command_failure, command_ok},
     placement_groups::PlacementGroupHosts,
     session_service::SessionServiceImpl,
@@ -485,6 +486,7 @@ impl SessionServiceImpl {
             format!("status: {:?}", domain_state.status).to_ascii_lowercase(),
         ];
         lines.extend(self.describe_domain_stop(domain, &domain_state));
+        lines.extend(self.describe_domain_syncs(domain).await);
         lines.push(format!("start version: {}", domain_state.start_version));
         lines.push(format!("start point: {:?}", domain_state.last_start));
         if let Some(mapping) = &domain_state.clock {
@@ -543,9 +545,21 @@ impl SessionServiceImpl {
             }
         }
         lines.extend(self.describe_domain_node_rules(domain).await);
+        let domain_memory = match self.domain_memory(domain).await {
+            Ok(memory) => {
+                lines.extend(DomainMemoryText { memory: &memory }.lines());
+                Some(Box::new(memory))
+            }
+            // The reply's reporting boundary: the whole chain of contexts, on one line.
+            Err(error) => {
+                lines.push(format!("memory plan: {error:#}"));
+                None
+            }
+        };
         append_entity_label_lines(&mut lines, labels.labels());
         CommandResult {
             entity_labels: Some(Box::new(labels)),
+            domain_memory,
             ..command_ok(lines.join("\n"))
         }
     }

@@ -270,10 +270,10 @@ impl RelayRecordsChange<'_> {
         mut selected: Vec<FoundRecord>,
         page: &mut ChangePage,
     ) -> Result<(), PageCut> {
+        let executor = self.unit.executor();
         while !selected.is_empty() {
             nervix_primitives::task::consume_budget().await;
-            let executor = self.unit.runtime.executor();
-            let computed = update.compute_first(executor, self.fields, &selected);
+            let computed = update.compute_first(&executor, self.fields, &selected);
             let rows = match self.unit.until(computed, self.stop).await? {
                 Ok(rows) => rows,
                 Err(ExecutorClosed) => return Err(self.unit.cut(self.stop).await),

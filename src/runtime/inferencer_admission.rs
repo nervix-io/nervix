@@ -240,6 +240,13 @@ impl<'a> InferencerAdmission<'a> {
             .iter()
             .map(|row| mapped_rows[*row])
             .collect::<Vec<_>>();
+        // The branch publishes the state before anything the model answered leaves it, so whoever
+        // sees an output finds its state in the next save.
+        if run.advanced
+            && let Some(carried) = self.session.carried()
+        {
+            carried.publish();
+        }
         if let Some(outputs) = run.outputs.take() {
             self.dispatch(&batch, &mut acks, outputs, &accepted).await;
         }
@@ -269,11 +276,6 @@ impl<'a> InferencerAdmission<'a> {
             });
             self.handle_input_errors(&batch, rows, class, format!("{error:#}"))
                 .await;
-        }
-        if run.advanced
-            && let Some(carried) = self.session.carried()
-        {
-            carried.publish();
         }
     }
 
@@ -306,17 +308,17 @@ impl<'a> InferencerAdmission<'a> {
             resource: id,
             file: self.file.to_owned(),
         };
+        let models = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a branch takes its model's session once, before the first batch it runs the model for",
+            self.branch.runtime.models_of(&self.branch.domain)
+        );
         self.branch
             .remote_ack_timing
             .keep_alive_while_pending(
                 &*batch.acks,
-                self.session.load(
-                    &self.branch.executor,
-                    &self.branch.runtime.inner.loaded_models,
-                    &model,
-                    &path,
-                    self.prepared,
-                ),
+                self.session
+                    .load(&self.branch.executor, &models, &model, &path, self.prepared),
             )
             .await
             .change_context_lazy(|| InferencerAdmissionError::LoadModel {
@@ -468,6 +470,7 @@ impl<'a> InferencerAdmission<'a> {
             }
         };
         let handling = MessageErrorHandling {
+            executor: &self.branch.executor,
             routing: self.branch.routing_snapshot.as_deref(),
             domain: &self.branch.domain,
             node_kind: ModelKind::Inferencer,

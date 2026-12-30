@@ -1,6 +1,7 @@
 //! Layer: data plane.
 //! Owns: frozen inference publications and bounded tensor projection at a backup cut.
-//! Depends on: native tensor generations, the snapshot engine, admitted staging and raw archive values.
+//! Depends on: native tensor generations, the snapshot engine, the staged volume of a capture and raw
+//! archive values.
 //! Must not know: Models, archive paths, graph scheduling or restore placement decisions.
 
 #![cfg_attr(
@@ -15,11 +16,12 @@
 use std::io::Write;
 
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, Executor, Reservation};
 use nervix_primitives::sync::StdArc;
 
 use super::{
-    Runtime, SnapshotStagingError, StagedArtifact, StagedSnapshotWriter,
+    EncodedPart, SnapshotStagingError, StagedSnapshotWriter, StagedVolumeWriter,
+    StagingReservation,
     backup_state::stored_branch::StoredBranchCheckpoint,
     inferencer_state::{InferencerGeneration, ReplicatedInferencerState},
     published_generation::Generation,
@@ -67,10 +69,10 @@ impl CapturedInferencer {
     }
 
     /// The stored inferencer checkpoint, read and charged through `executor`, which may draw from
-    /// the capture's allowances.
+    /// the capture's allowances. The file it is read from takes `room`.
     pub(crate) async fn stored(
         checkpoint: StoredBranchCheckpoint,
-        runtime: &Runtime,
+        room: StagingReservation,
         executor: &Executor,
         limit: u64,
     ) -> Result<Option<Self>, Report<SnapshotStagingError>> {
@@ -80,7 +82,7 @@ impl CapturedInferencer {
         )
         .change_context(SnapshotStagingError::Read)?;
         let opened = checkpoint
-            .open(runtime, executor)
+            .open(room, executor)
             .await
             .change_context(SnapshotStagingError::Read)?;
         let length = u64::try_from(opened.view.length())
@@ -92,7 +94,7 @@ impl CapturedInferencer {
             .checked_mul(2)
             .ok_or_else(|| Report::new(SnapshotStagingError::Admission))?;
         let charge = executor
-            .reserve(MemoryClass::Bulk, working.max(1))
+            .reserve(nervix_execution::DataKind::Quiesce, working.max(1))
             .await
             .change_context(SnapshotStagingError::Admission)?;
         let stored_under = opened.revision;
@@ -120,25 +122,24 @@ impl CapturedInferencer {
         }))
     }
 
-    /// Only one branch is projected at a time. Staging's writer bounds and checks every write.
-    /// The staging working set is charged through `executor`, which may draw from the capture's
-    /// allowances.
-    pub(crate) async fn stage(
+    /// Writes the branch's tensor values as the next part of `volume`, whose encoder bounds and
+    /// checks every write. Only one branch is projected at a time. The staging working set is
+    /// charged through `executor`, which may draw from the capture's allowances.
+    pub(crate) async fn write_values(
         mut self,
-        runtime: &Runtime,
+        volume: &mut StagedVolumeWriter,
         executor: &Executor,
         raw_bytes: u64,
         snapshot_bytes: u64,
-    ) -> Result<(StagedArtifact, InferencerArchiveMetadata), Report<SnapshotStagingError>> {
+    ) -> Result<EncodedPart<InferencerArchiveMetadata>, Report<SnapshotStagingError>> {
         crate::inferencer_state_snapshot::check_bound(raw_bytes, snapshot_bytes)
             .change_context(SnapshotStagingError::Admission)?;
         let (charge, retained) = self.reserve_staging(executor, snapshot_bytes).await?;
         let chunk_bytes =
             usize::try_from(StagedSnapshotWriter::encoding_buffer_bytes(executor).min(raw_bytes))
                 .change_context(SnapshotStagingError::Admission)?;
-        let writer = runtime.try_stage_artifact(raw_bytes).await?;
-        writer
-            .encode_artifact_with_result(charge, move |output, cancellation| {
+        volume
+            .encode(raw_bytes, charge, move |output, cancellation| {
                 let _retained = retained;
                 self.write(output, cancellation, chunk_bytes)
             })
@@ -168,7 +169,7 @@ impl CapturedInferencer {
         };
         let charge = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 nervix_primitives::expect_lint!(
                     nervix::clamped_arithmetic,
                     "a retained charge that already covers the working set leaves nothing to add",
@@ -275,7 +276,7 @@ mod tests {
         let bits: [u32; 5] = [0, 0x8000_0000, 0x7fc0_1234, 0x7f80_0000, 0xff80_0000];
         let output = executor
             .run_blocking(
-                executor.charge_nothing(MemoryClass::Bulk),
+                executor.charge_nothing(nervix_execution::DataKind::Quiesce),
                 move |_, cancellation| {
                     let captured = CapturedInferencer {
                         revision: 1,
@@ -323,7 +324,7 @@ mod tests {
         let executor = StagedSnapshotWriter::encoding_test_executor(chunk);
         let snapshot_bytes = 1024;
         let charge = executor
-            .try_reserve(MemoryClass::Bulk, snapshot_bytes)
+            .try_reserve(nervix_execution::DataKind::Quiesce, snapshot_bytes)
             .assured("the stored tensor snapshot retains its native charge");
         let mut captured = CapturedInferencer {
             revision: 1,

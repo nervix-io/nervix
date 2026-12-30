@@ -38,7 +38,7 @@ use super::{
         state_replication::TakenOver,
     },
     ClaimProgress, ClaimedKey, InstallSettlement, KeyClaim, OfferedKey, OwnCopy,
-    ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves, is_installed,
+    ProcessorBranchSlot, ProcessorPartitionMoves, ProcessorParts, is_installed,
 };
 
 /// An offer this unit took. It travels with the claim it began, whose holder waits until the claim
@@ -139,6 +139,7 @@ impl ClaimProgress {
             Self::CatalogRead(_)
             | Self::Recorded { .. }
             | Self::Forgotten { .. }
+            | Self::CheckedTakeover { .. }
             | Self::HandedOver(_) => None,
         }
     }
@@ -160,7 +161,7 @@ impl ProcessorPartitionMoves {
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         offered: OfferedKey,
         work: NodeQuiesceWorkGuard,
     ) {
@@ -176,11 +177,11 @@ impl ProcessorPartitionMoves {
         let runtime = &context.runtime_handle;
         let domain = &context.domain;
         let claimed = self.claimant.claim_holder(&key).is_some();
-        let installed = self.has_installed(instances, &key);
+        let installed = self.has_installed(parts, &key);
         if claimed && installed && holder != self.transition.unit {
             // The holder may forget its copy only once a stored lifecycle names the key. The unit
             // saves one for the first such offer, which covers every key it installed until then.
-            let stored = self.lifecycle.await_claim(instances.version());
+            let stored = self.lifecycle.await_claim(parts.version());
             let answer = self.answer_about_copy(context, key, end);
             nervix_primitives::task::spawn(async move {
                 if stored.reached().await {
@@ -196,7 +197,7 @@ impl ProcessorPartitionMoves {
         if installed {
             let outdated = holder != self.transition.unit
                 && !self.may_owe_forgets
-                && self.runs_here(runtime, domain, instances, &key);
+                && self.runs_here(runtime, domain, parts, &key);
             if outdated {
                 nervix_primitives::task::spawn(self.answer_about_copy(context, key, end));
             } else {
@@ -258,23 +259,23 @@ impl ProcessorPartitionMoves {
         &self,
         runtime: &Runtime,
         domain: &DomainName,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         key: &BranchKey,
     ) -> bool {
-        let live = match instances.get(&Some(key.clone())) {
+        let live = match parts.get(&Some(key.clone())) {
             Some(slot) => match slot.as_ref() {
                 ProcessorBranchSlot::Live(_) => true,
                 ProcessorBranchSlot::Released(_) | ProcessorBranchSlot::Changing { .. } => false,
             },
             None => false,
         };
-        live && self.table_names(runtime, domain, instances, key)
+        live && self.table_names(runtime, domain, parts, key)
     }
 
     /// Gives up every offered claim in flight as a WASM state reset begins to replace guest state in
     /// the unit. The keys stay in their holders, where their own resets cover them, and are offered
     /// again.
-    pub(super) fn give_up_offered_claims(&mut self) {
+    pub(in crate::runtime) fn give_up_offered_claims(&mut self) {
         self.offers.given_up = self.offers.taken;
     }
 
@@ -292,12 +293,12 @@ impl ProcessorPartitionMoves {
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         claim: ClaimProgress,
     ) -> Option<ClaimProgress> {
         match claim.offered() {
             Some((_, key)) if !self.claimant.is_parked(key) => {
-                self.give_up_offer(context, template, instances, claim)
+                self.give_up_offer(context, template, parts, claim)
             }
             Some(_) | None => Some(claim),
         }
@@ -309,7 +310,7 @@ impl ProcessorPartitionMoves {
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         claim: ClaimProgress,
     ) -> Option<ClaimProgress> {
         let Some((offer, key)) = claim.offered() else {
@@ -353,7 +354,7 @@ impl ProcessorPartitionMoves {
         if usable {
             Some(claim)
         } else {
-            self.give_up_offer(context, template, instances, claim)
+            self.give_up_offer(context, template, parts, claim)
         }
     }
 
@@ -363,7 +364,7 @@ impl ProcessorPartitionMoves {
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         claim: ClaimProgress,
     ) -> Option<ClaimProgress> {
         let runtime = &context.runtime_handle;
@@ -383,13 +384,14 @@ impl ProcessorPartitionMoves {
             ClaimProgress::CatalogRead(_)
             | ClaimProgress::Recorded { .. }
             | ClaimProgress::Forgotten { .. }
+            | ClaimProgress::CheckedTakeover { .. }
             | ClaimProgress::HandedOver(_) => return Some(claim),
         };
         if !self.claimant.is_parked(&key) {
             self.claimant.abandon_offered(&key);
             self.publish();
         } else if let Some(copies) = copies {
-            let own = OwnCopy::of(&key, instances);
+            let own = OwnCopy::of(&key, parts);
             let claim = KeyClaim {
                 key,
                 copies,
@@ -413,12 +415,12 @@ impl ProcessorPartitionMoves {
         &mut self,
         runtime: &Runtime,
         domain: &DomainName,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
     ) {
         let holdings = &self.holdings;
         let settled = self
             .claimant
-            .settle_unawaited(|key| is_installed(holdings, instances, key));
+            .settle_unawaited(|key| is_installed(holdings, parts, key));
         if settled.is_empty() {
             return;
         }

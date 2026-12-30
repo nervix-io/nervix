@@ -34,6 +34,7 @@ pub(in crate::application) fn requires_request_domain(statement: &Statement) -> 
             | Statement::CreateDomain(_)
             | Statement::CreateUser(_)
             | Statement::SetUserPassword(_)
+            | Statement::SetUserAccess(_)
             | Statement::ShowUsers(_)
             | Statement::ShowCurrentUser(_)
             | Statement::DescribeUser(_)
@@ -77,6 +78,7 @@ pub(in crate::application) fn requires_existing_domain(statement: &Statement) ->
             | Statement::CreateDomain(_)
             | Statement::CreateUser(_)
             | Statement::SetUserPassword(_)
+            | Statement::SetUserAccess(_)
             | Statement::ShowUsers(_)
             | Statement::ShowCurrentUser(_)
             | Statement::DescribeUser(_)
@@ -176,6 +178,7 @@ pub(in crate::application) fn is_persistent_statement(statement: &Statement) -> 
                 | Statement::CreateDomain(_)
                 | Statement::CreateUser(_)
                 | Statement::SetUserPassword(_)
+                | Statement::SetUserAccess(_)
                 | Statement::CreateResource(_)
                 | Statement::StartDomain(_)
                 | Statement::StopDomain(_)
@@ -206,10 +209,23 @@ mod tests {
     use nervix_models::{
         AlterCluster, ChangeState, ClientName, ClusterParameterChange, ClusterParameterUpdates,
         DescribeClient, DescribeCluster, EntityLabelTarget, FieldName, InspectionFormat, ModelKind,
-        ModelName, NodeRef, RelayName, ShowLabels, StateRowChange, StateTableTarget,
+        ModelName, NodeRef, RelayName, ShowLabels, StateRowChange, StateTableTarget, SyncDomain,
+        SyncLevel, SyncTarget,
     };
 
     use super::*;
+
+    #[test]
+    fn a_sync_runs_on_the_leader_for_one_domain_and_leaves_no_durable_command() {
+        let statement = Statement::SyncDomain(SyncDomain {
+            level: SyncLevel::Durable(SyncTarget::Owner),
+            cancel_after: None,
+        });
+        assert!(requires_request_domain(&statement));
+        assert!(requires_existing_domain(&statement));
+        assert!(requires_leader(&statement));
+        assert!(!is_persistent_statement(&statement));
+    }
 
     #[test]
     fn entity_label_inspection_is_a_domain_read() {

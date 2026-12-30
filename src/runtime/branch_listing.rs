@@ -13,8 +13,8 @@
 //!   it that the list names it, finding the branches of a unit that wait for that signal, whether
 //!   the lists this node knows may decide about the branches a unit restored or took while no list
 //!   named them, and what they say about one lifetime of a key.
-//! - **Depends on.** The unit's branch registry, this node's views of a parametrizer's partitions
-//!   and their owners' confirmation of them.
+//! - **Depends on.** The parts the unit holds of its branches, this node's views of a
+//!   parametrizer's partitions and their owners' confirmation of them.
 //! - **Must not know.** What a copy holds, when a processor releases it, how a partition decides
 //!   which branches it has, or how its owner is asked.
 
@@ -36,6 +36,88 @@ use super::{
 /// answer.
 #[derive(Debug, Clone)]
 pub(super) struct BranchListing(CancellationToken);
+
+/// How a restored misplaced branch waits for its claimant's word before running its timers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchRestState {
+    /// Resting; the unit still needs to ask the claimant whether it took the key over.
+    Pending,
+    /// Resting until the claimant's forget drops the branch; no further question is needed.
+    Taken,
+    /// The claimant confirmed it does not hold the key, so the branch's timers run here.
+    Awake,
+}
+
+/// The unit's handle to a restored misplaced branch's rest.
+#[derive(Debug)]
+pub(super) struct BranchRestControl(watch::Sender<BranchRestState>);
+
+/// The branch task's wait for its unit to lift its misplaced-key rest.
+#[derive(Debug)]
+pub(super) struct BranchRestWait(watch::Receiver<BranchRestState>);
+
+/// Creates the paired control and wait handles for a restored misplaced branch that must not run
+/// its timers until its claimant confirms it did not take the key over.
+pub(super) fn branch_rest() -> (BranchRestControl, BranchRestWait) {
+    let (sender, receiver) = watch::channel(BranchRestState::Pending);
+    (BranchRestControl(sender), BranchRestWait(receiver))
+}
+
+impl BranchRestControl {
+    /// Whether the unit still needs to ask the claimant about this branch.
+    pub(super) fn needs_check(&self) -> bool {
+        *self.0.borrow() == BranchRestState::Pending
+    }
+
+    /// Whether the branch is still resting (either awaiting a check or confirmed taken).
+    pub(super) fn is_resting(&self) -> bool {
+        *self.0.borrow() != BranchRestState::Awake
+    }
+
+    /// The claimant holds the key, so this branch stays quiet until forgotten without re-asking.
+    pub(super) fn mark_taken(&self) {
+        self.0.send_if_modified(|state| {
+            if *state == BranchRestState::Pending {
+                *state = BranchRestState::Taken;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// No claimant holds the key, so this branch may run its timers here.
+    pub(super) fn wake(&self) {
+        self.0.send_if_modified(|state| {
+            if *state != BranchRestState::Awake {
+                *state = BranchRestState::Awake;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+impl BranchRestWait {
+    /// Whether the branch is still resting waiting for its claimant check.
+    pub(super) fn is_resting(&self) -> bool {
+        *self.0.borrow() != BranchRestState::Awake
+    }
+
+    /// Resolves once the unit wakes this branch. Never resolves if the unit stops without waking
+    /// it.
+    pub(super) async fn woken(&mut self) {
+        let awake = self
+            .0
+            .wait_for(|state| *state == BranchRestState::Awake)
+            .await
+            .is_ok();
+        if !awake {
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 impl BranchListing {
     /// The signal of a branch nobody has found in the list yet.
@@ -464,9 +546,9 @@ impl<'a> UnitBranchLists<'a> {
         }
     }
 
-    /// Tell each branch of `instances` that continued from a copy whether its partition's list names
-    /// it, and return whether one is still to be told: the list that decides about it is not known
-    /// here yet, or no longer names it, in which case the unit ends the branch.
+    /// Tell each branch of `parts` that continued from a copy whether its partition's list names it,
+    /// and return whether one is still to be told: the list that decides about it is not known here
+    /// yet, or no longer names it, in which case the unit ends the branch.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -475,10 +557,11 @@ impl<'a> UnitBranchLists<'a> {
                       list changes, at its maintenance cadence and before it hands them over"
         )
     )]
-    pub(super) fn confirm(&self, instances: &ProcessorBranches) -> bool {
+    pub(super) fn confirm(&self, parts: &ProcessorParts) -> bool {
         let mut waiting = false;
-        for (key, slot) in instances.branches() {
-            let Some(branch) = slot.live() else {
+        let read = parts.read();
+        for held in read.held(parts.node()) {
+            let Some(branch) = held.slot.live() else {
                 continue;
             };
             let Some(copy) = &branch.continued_copy else {
@@ -487,10 +570,7 @@ impl<'a> UnitBranchLists<'a> {
             if !copy.is_unlisted() {
                 continue;
             }
-            let incarnation = instances
-                .incarnation_of(key)
-                .verified("the registry holds the key it just listed");
-            match self.find(key, incarnation) {
+            match self.find(&held.key, held.incarnation) {
                 ListedLifetime::Named => copy.listing().confirm(),
                 ListedLifetime::Unnamed | ListedLifetime::Unknown => waiting = true,
             }

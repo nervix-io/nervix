@@ -39,6 +39,7 @@ fi
 "${script_dir}/observation-helpers-self-test.sh"
 "${script_dir}/backup-fixture-self-test.sh"
 bash "${script_dir}/bigquery-fixture-self-test.sh"
+bash "${script_dir}/elasticsearch-fixture-self-test.sh"
 "${script_dir}/verifier-self-check-self-test.sh"
 bash "${script_dir}/binding-image-self-test.sh"
 
@@ -112,12 +113,20 @@ printf '%s\n' \
 "${restart_verifier}" started "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${inspection_started}"
 
-expect_restart_failure() {
-    local case_name="$1"
-    shift
+# Requires the restart verifier to refuse CASE with STATUS: 1 for evidence that is not the target's or
+# a phase that did not take effect, 3 for a target that ended, but not in order.
+expect_restart_refusal() {
+    local expected="$1"
+    local case_name="$2"
+    shift 2
     local status=0
     "${restart_verifier}" "$@" >"${tmp_dir}/restart-failure.txt" 2>&1 || status=$?
-    [[ "${status}" -eq 1 ]] || fail "${case_name} returned ${status}, expected failure 1"
+    [[ "${status}" -eq "${expected}" ]] \
+        || fail "${case_name} returned ${status}, expected failure ${expected}"
+}
+
+expect_restart_failure() {
+    expect_restart_refusal 1 "$@"
 }
 
 jq '.[0].Config.Labels["com.docker.compose.service"] = "nervix-2"' \
@@ -127,8 +136,13 @@ expect_restart_failure 'wrong target' before "${test_run_id}" "${test_project}" 
 expect_restart_failure 'ineffective stop' stopped "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${inspection_before}" "${shutdown_log}"
 jq '.[0].State.ExitCode = 137' "${inspection_stopped}" >"${tmp_dir}/forced.json"
-expect_restart_failure 'forced SIGKILL' stopped "${test_run_id}" "${test_project}" nervix-1 \
+expect_restart_refusal 3 'forced SIGKILL' stopped "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${tmp_dir}/forced.json" "${shutdown_log}"
+grep -Fxq 'nervix-1 did not exit cleanly: exit status 137' "${tmp_dir}/restart-failure.txt" \
+    || fail 'a forced stop did not name its exit status'
+grep -v 'shutdown save phase finished' "${shutdown_log}" >"${tmp_dir}/unsaved-shutdown.log"
+expect_restart_refusal 3 'missing save phase' stopped "${test_run_id}" "${test_project}" nervix-1 \
+    "${test_image_id}" "${inspection_before}" "${inspection_stopped}" "${tmp_dir}/unsaved-shutdown.log"
 # The ended check leaves the moves to its caller: it admits an exit with status 1 exactly when the
 # node reports that its moves were disrupted, and otherwise requires what the stopped check does.
 jq '.[0].State.ExitCode = 1' "${inspection_stopped}" >"${tmp_dir}/exited-with-1.json"
@@ -138,27 +152,30 @@ sed 's/outcome=Moved/outcome=Disrupted/' "${shutdown_log}" >"${disrupted_log}"
     "${test_image_id}" "${inspection_before}" "${inspection_stopped}" "${shutdown_log}"
 "${restart_verifier}" ended "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${tmp_dir}/exited-with-1.json" "${disrupted_log}"
-# Expects the ended check to fail for the CURRENT inspection and the shutdown LOG.
-expect_ended_failure() {
-    expect_restart_failure "$1" ended "${test_run_id}" "${test_project}" nervix-1 \
-        "${test_image_id}" "${inspection_before}" "$2" "$3"
+# Expects the ended check to fail with STATUS for the CURRENT inspection and the shutdown LOG.
+expect_ended_refusal() {
+    local expected="$1"
+    local case_name="$2"
+    shift 2
+    expect_restart_refusal "${expected}" "${case_name}" ended "${test_run_id}" "${test_project}" nervix-1 \
+        "${test_image_id}" "${inspection_before}" "$1" "$2"
 }
-expect_ended_failure 'an ineffective stop that a caller judges' "${inspection_before}" "${shutdown_log}"
-expect_ended_failure 'a forced SIGKILL that a caller judges' "${tmp_dir}/forced.json" "${disrupted_log}"
-expect_ended_failure 'status 1 after complete moves' "${tmp_dir}/exited-with-1.json" "${shutdown_log}"
-expect_ended_failure 'status 0 after disrupted moves' "${inspection_stopped}" "${disrupted_log}"
-grep -v 'shutdown save phase' "${disrupted_log}" >"${tmp_dir}/unsaved-shutdown.log"
-expect_ended_failure 'a disrupted stop without its save phase' \
-    "${tmp_dir}/exited-with-1.json" "${tmp_dir}/unsaved-shutdown.log"
+expect_ended_refusal 1 'an ineffective stop that a caller judges' "${inspection_before}" "${shutdown_log}"
+expect_ended_refusal 3 'a forced SIGKILL that a caller judges' "${tmp_dir}/forced.json" "${disrupted_log}"
+expect_ended_refusal 3 'status 1 after complete moves' "${tmp_dir}/exited-with-1.json" "${shutdown_log}"
+expect_ended_refusal 3 'status 0 after disrupted moves' "${inspection_stopped}" "${disrupted_log}"
+grep -v 'shutdown save phase' "${disrupted_log}" >"${tmp_dir}/unsaved-disrupted-shutdown.log"
+expect_ended_refusal 3 'a disrupted stop without its save phase' \
+    "${tmp_dir}/exited-with-1.json" "${tmp_dir}/unsaved-disrupted-shutdown.log"
 {
     cat "${disrupted_log}"
     printf 'repeated termination signal received; abandoning graceful shutdown\n'
 } >"${tmp_dir}/abandoned-shutdown.log"
-expect_ended_failure 'an abandoned stop that a caller judges' \
+expect_ended_refusal 3 'an abandoned stop that a caller judges' \
     "${tmp_dir}/exited-with-1.json" "${tmp_dir}/abandoned-shutdown.log"
 printf '%s\n' 'shutdown move phase finished outcome=Disrupted' \
     >>"${shutdown_log}"
-expect_restart_failure 'disrupted moves' stopped "${test_run_id}" "${test_project}" nervix-1 \
+expect_restart_refusal 3 'disrupted moves' stopped "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${inspection_stopped}" "${shutdown_log}"
 jq '.[0].Mounts[0].Name = "other-volume"' \
     "${inspection_started}" >"${tmp_dir}/wrong-volume.json"
@@ -665,8 +682,8 @@ done
 # Every tool image a run starts is pinned in tool-images.sh by a registry-qualified digest.
 qualified_digest_reference='^[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$'
 mapfile -t pinned_image_variables < <(compgen -v chaos_ | grep -E '^chaos_[a-z_]+_image$' | LC_ALL=C sort)
-[[ "${pinned_image_variables[*]}" == 'chaos_aws_cli_image chaos_iceberg_catalog_image chaos_kafka_image chaos_kcat_image chaos_mosquitto_image chaos_name_server_image chaos_nettools_image chaos_nginx_image chaos_object_store_image chaos_postgres_image chaos_probe_image chaos_pumba_image chaos_python_image chaos_snowflake_image chaos_storage_image' ]] \
-    || fail "tool-images.sh does not pin exactly the AWS CLI, Iceberg catalog, Kafka, kcat, Mosquitto, name server, nettools, nginx, object store, PostgreSQL, probe, Pumba, Python, Snowflake and storage images: ${pinned_image_variables[*]}"
+[[ "${pinned_image_variables[*]}" == 'chaos_aws_cli_image chaos_iceberg_catalog_image chaos_kafka_image chaos_kcat_image chaos_mosquitto_image chaos_name_server_image chaos_nettools_image chaos_object_store_image chaos_postgres_image chaos_probe_image chaos_pumba_image chaos_python_image chaos_snowflake_image chaos_storage_image' ]] \
+    || fail "tool-images.sh does not pin exactly the AWS CLI, Iceberg catalog, Kafka, kcat, Mosquitto, name server, nettools, object store, PostgreSQL, probe, Pumba, Python, Snowflake and storage images: ${pinned_image_variables[*]}"
 for pinned_image_variable in "${pinned_image_variables[@]}"; do
     [[ "${!pinned_image_variable}" =~ ${qualified_digest_reference} ]] \
         || fail "${pinned_image_variable} is not a registry-qualified digest reference: ${!pinned_image_variable}"
@@ -873,6 +890,68 @@ jq -e --arg image "${placeholder_image}" --arg staging "${tmp_dir}/storage" \
          | all(.volumes | all(.read_only == true)))
 ' "${iceberg_compose_json}" >/dev/null \
     || fail "the iceberg-commit-drop overlay does not bind each node's staging or start its destination from pinned images"
+
+# A snowflake-appends run starts its service, the front before it, the client of the tables and the
+# posts client from their pinned images, on the run's network alone. The run's certificates and
+# access tokens reach only the front and the client of the tables, which cannot change them.
+snowflake_compose_json="${tmp_dir}/compose-snowflake.json"
+NERVIX_IMAGE="${placeholder_image}" \
+CHAOS_RUN_ID="self-test" \
+CHAOS_CLUSTER_ID="chaos-self-test" \
+CHAOS_TLS_DIR="${tmp_dir}" \
+CHAOS_PASSWORD="self-test-password" \
+CHAOS_KAFKA_IMAGE="${chaos_kafka_image}" \
+CHAOS_KCAT_IMAGE="${chaos_kcat_image}" \
+CHAOS_PROBE_IMAGE="${chaos_probe_image}" \
+CHAOS_SCRIPT_DIR="${chaos_dir}" \
+CHAOS_LOAD_FILE="${expected}" \
+CHAOS_LOAD_INTERVAL_MS="1000" \
+CHAOS_TRAFFIC_DIR="${tmp_dir}" \
+CHAOS_NODE_COUNT="3" \
+CHAOS_SUBNET="10.213.7.0/24" \
+CHAOS_DYNAMIC_RANGE="10.213.7.128/25" \
+CHAOS_NODE_1_ADDRESS="10.213.7.11" \
+CHAOS_NODE_2_ADDRESS="10.213.7.12" \
+CHAOS_NODE_3_ADDRESS="10.213.7.13" \
+CHAOS_PYTHON_IMAGE="${chaos_python_image}" \
+CHAOS_BINDING_IMAGE="${test_image_id}" \
+CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
+CHAOS_SNOWFLAKE_IMAGE="${chaos_snowflake_image}" \
+CHAOS_SNOWFLAKE_DIR="${tmp_dir}/snowflake" \
+CHAOS_ENDPOINT_DIR="${tmp_dir}" \
+CHAOS_ENDPOINT_TARGETS="nervix-1:8080,nervix-2:8080" \
+CHAOS_ANSWERS_DIR="${tmp_dir}" \
+CHAOS_RETRY_DIR="${tmp_dir}" \
+CHAOS_ENDPOINT_INTERVAL_MS="250" \
+CHAOS_STATE_LOAD_FILE="${expected}" \
+CHAOS_STATE_LOAD_INTERVAL_MS="1000" \
+CHAOS_PACED_LOAD_FILE="${expected}" \
+CHAOS_PACED_LOAD_INTERVAL_MS="250" \
+CHAOS_LIFE_LOAD_FILE="${expected}" \
+CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
+CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
+CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS="200" \
+    docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
+    -f "${chaos_dir}/compose.snowflake-appends.yaml" --profile snowflake-appends config --format json \
+    >"${snowflake_compose_json}"
+jq -e --arg snowflake "${chaos_snowflake_image}" --arg python "${chaos_python_image}" \
+    --arg secrets "${tmp_dir}/snowflake" '
+    def option(name): .entrypoint | .[index(name) + 1];
+    (.services | {"snowflake-engine", snowflake, "snowflake-tables", "snowflake-appends-load"}) as $added
+    | $added["snowflake-engine"].image == $snowflake
+    and ([$added.snowflake, $added["snowflake-tables"], $added["snowflake-appends-load"]]
+         | all(.image == $python))
+    and ($added | map_values(.labels["io.nervix.chaos.role"]))
+        == {"snowflake-engine": "destination", snowflake: "destination", "snowflake-tables": "observer",
+            "snowflake-appends-load": "load"}
+    and all($added[]; .labels["io.nervix.chaos.run"] == "self-test"
+                      and (.networks | keys) == ["chaos"] and (.ports // []) == []
+                      and all((.volumes // [])[]; .read_only == true))
+    and ([.services | to_entries[] | select(any((.value.volumes // [])[]; .source == $secrets)) | .key]
+         | sort) == ["snowflake", "snowflake-tables"]
+    and ($added["snowflake-appends-load"] | option("--targets")) == "nervix-1:8080,nervix-2:8080"
+' "${snowflake_compose_json}" >/dev/null \
+    || fail "the snowflake-appends overlay does not start its services from pinned images, or shows another one the run's secrets"
 
 # A node-settings run starts every node through the launcher, which reads only its own node's
 # directory, and changes nothing else of the deployment.
@@ -1119,6 +1198,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/rate-probe-self-test.sh"
 "${script_dir}/docker-events-self-test.sh"
 "${script_dir}/recovery-self-test.sh"
+"${script_dir}/node-stop-self-test.sh"
 "${script_dir}/node-settings-self-test.sh"
 "${script_dir}/name-server-self-test.sh"
 "${script_dir}/credential-renewal-self-test.sh"
@@ -1142,10 +1222,14 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/returning-branch-self-test.sh"
 "${script_dir}/drained-expiry-self-test.sh"
 "${script_dir}/moved-branch-self-test.sh"
+"${script_dir}/full-staging-self-test.sh"
 "${script_dir}/missed-move-self-test.sh"
 "${script_dir}/missed-inherited-move-self-test.sh"
+"${script_dir}/missed-rows-self-test.sh"
+"${script_dir}/lost-list-owner-self-test.sh"
 "${script_dir}/wasm-replica-loss-self-test.sh"
 "${script_dir}/wasm-reset-owner-loss-self-test.sh"
+"${script_dir}/wasm-change-before-failover-self-test.sh"
 "${script_dir}/replaced-owner-self-test.sh"
 "${script_dir}/returned-replica-self-test.sh"
 "${script_dir}/restarted-replica-self-test.sh"
@@ -1153,12 +1237,17 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/stopped-owner-self-test.sh"
 "${script_dir}/bound-group-stop-self-test.sh"
 "${script_dir}/replaced-state-self-test.sh"
+"${script_dir}/surviving-copy-self-test.sh"
+"${script_dir}/missing-copy-self-test.sh"
+"${script_dir}/equal-copies-self-test.sh"
+"${script_dir}/replaced-replica-self-test.sh"
 "${script_dir}/held-rows-self-test.sh"
 "${script_dir}/resumed-owner-self-test.sh"
 "${script_dir}/lost-relay-owner-self-test.sh"
 "${script_dir}/moved-relay-order-self-test.sh"
 "${script_dir}/relocated-chain-self-test.sh"
 "${script_dir}/moved-timers-self-test.sh"
+"${script_dir}/claimed-timers-self-test.sh"
 "${script_dir}/unplaced-reader-self-test.sh"
 "${script_dir}/prometheus-exposition-self-test.sh"
 "${script_dir}/observed-handoff-self-test.sh"
@@ -1171,6 +1260,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/traded-keys-self-test.sh"
 "${script_dir}/new-keys-self-test.sh"
 "${script_dir}/late-switch-self-test.sh"
+"${script_dir}/failed-swap-self-test.sh"
 "${script_dir}/grown-topic-self-test.sh"
 "${script_dir}/second-growth-self-test.sh"
 "${script_dir}/twice-grown-topic-self-test.sh"
@@ -1184,6 +1274,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/stopped-timers-self-test.sh"
 "${script_dir}/stopped-retry-self-test.sh"
 "${script_dir}/iceberg-commit-drop-self-test.sh"
+"${script_dir}/snowflake-appends-self-test.sh"
 "${script_dir}/paused-subscriber-self-test.sh"
 "${script_dir}/state-defaults-self-test.sh"
 "${script_dir}/slow-replica-self-test.sh"
@@ -1193,6 +1284,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/crowded-relays-self-test.sh"
 "${script_dir}/many-rows-self-test.sh"
 "${script_dir}/crowded-links-self-test.sh"
+"${script_dir}/binding-rate-limit-pause-self-test.sh"
 "${script_dir}/crowded-sender-self-test.sh"
 "${script_dir}/hostname-handover-self-test.sh"
 "${script_dir}/backup-fault-self-test.sh"

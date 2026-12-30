@@ -137,6 +137,8 @@ use local_database::LocalDatabaseResultExt as _;
 pub use membership_retry::MembershipRetry;
 pub use node_losses::{LedMembers, NodeLossRefusal, RecordedMember};
 pub use node_records::CommittedNodeObservations;
+mod committed_domain;
+pub use committed_domain::CommittedDomain;
 mod connectivity_fault;
 mod domain_change;
 mod domain_mutation;
@@ -159,6 +161,8 @@ mod partition_topology;
 mod planning_parameter_fence_tests;
 mod raft_record;
 mod records;
+#[cfg(test)]
+mod repeated_preview_tests;
 mod replication;
 mod restore;
 mod user_directory;
@@ -914,6 +918,14 @@ pub enum ConsensusConflict {
     UserPasswordTargetMissing { name: UserName },
     #[error("authentication has ended; sign in again to change a password")]
     UserPasswordAuthenticationSuperseded,
+    #[error("user '{name}' does not exist")]
+    UserAccessTargetMissing { name: UserName },
+    #[error("user '{name}' cannot disable itself")]
+    UserAccessSelfTarget { name: UserName },
+    #[error("cannot disable the last enabled cluster user")]
+    LastEnabledUser,
+    #[error("authentication has ended; sign in again to change user access")]
+    UserAccessAuthenticationSuperseded,
 }
 
 impl From<String> for ConsensusConflict {
@@ -929,6 +941,7 @@ pub struct UserRecord {
     pub name: UserName,
     pub password_credential: nervix_models::PasswordCredential,
     pub labels: nervix_models::EntityLabels,
+    pub status: nervix_models::UserAccessStatus,
 }
 
 /// The user record and the write that installed its credential are one stored value.
@@ -2190,11 +2203,10 @@ impl StateMachineData {
         let owner = execution
             .owner()
             .verified("a proposed password change retains its owner");
-        if self
-            .users
-            .get(owner)
-            .is_none_or(|user| user.credential_revision != authenticated_at)
-        {
+        if self.users.get(owner).is_none_or(|user| {
+            user.record.status != nervix_models::UserAccessStatus::Enabled
+                || user.credential_revision != authenticated_at
+        }) {
             return Err(ConsensusConflict::UserPasswordAuthenticationSuperseded);
         }
         let revision = self.credential_revision();
@@ -2229,11 +2241,107 @@ impl StateMachineData {
             restore: None,
             drop_report: None,
             stop_report: None,
+            memory_warnings: None,
         };
         Ok(execution
             .clone()
             .into_finished(revision.revision(), at, Box::new(result))
             .verified("a password change is only proposed as an applying command"))
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::error_boundary(
+            outcome,
+            reason = "decides the typed consensus response for a proposed user access change \
+                      without I/O"
+        )
+    )]
+    fn finish_user_access_change(
+        &mut self,
+        execution: &CommandExecution,
+        name: &UserName,
+        desired: nervix_models::UserAccessStatus,
+        authenticated_at: nervix_models::CredentialRevision,
+    ) -> Result<CommandExecution, ConsensusConflict> {
+        let owner = execution
+            .owner()
+            .verified("a proposed user access change retains its owner");
+        let actor = self
+            .users
+            .get(owner)
+            .map(|user| (user.record.status, user.credential_revision));
+        let target = self.users.get(name).map(|user| user.record.status);
+        let enabled_count = self
+            .users
+            .values()
+            .filter(|user| user.record.status == nervix_models::UserAccessStatus::Enabled)
+            .count();
+        let revision = self.credential_revision();
+        let at = execution
+            .admitted_at()
+            .verified("a proposed user access change carries its admission time");
+        let (disposition, message) = match nervix_models::decide_user_access_change(
+            actor,
+            authenticated_at,
+            target,
+            owner == name,
+            desired,
+            enabled_count,
+        ) {
+            nervix_models::UserAccessDecision::ActorSuperseded => {
+                return Err(ConsensusConflict::UserAccessAuthenticationSuperseded);
+            }
+            nervix_models::UserAccessDecision::TargetMissing => {
+                return Err(ConsensusConflict::UserAccessTargetMissing { name: name.clone() });
+            }
+            nervix_models::UserAccessDecision::SelfTarget => {
+                return Err(ConsensusConflict::UserAccessSelfTarget { name: name.clone() });
+            }
+            nervix_models::UserAccessDecision::LastEnabledUser => {
+                return Err(ConsensusConflict::LastEnabledUser);
+            }
+            nervix_models::UserAccessDecision::Unchanged => (
+                CommandExecutionDisposition::Unchanged,
+                format!("user '{name}' is already {desired}"),
+            ),
+            nervix_models::UserAccessDecision::Apply(next) => {
+                let user = self
+                    .users
+                    .get_mut(name)
+                    .verified("target existence was verified before applying access change");
+                user.record.status = next;
+                user.credential_revision = revision;
+                user.credential_change = None;
+                let verb = match next {
+                    nervix_models::UserAccessStatus::Enabled => "enabled",
+                    nervix_models::UserAccessStatus::Disabled => "disabled",
+                };
+                (
+                    CommandExecutionDisposition::Completed {
+                        already_existed: false,
+                    },
+                    format!("{verb} user '{name}'"),
+                )
+            }
+        };
+        let result = CommandExecutionResult {
+            disposition,
+            message,
+            diagnostics: Vec::new(),
+            statements: Vec::new(),
+            transaction: None,
+            transaction_admission: None,
+            backup: None,
+            restore: None,
+            drop_report: None,
+            stop_report: None,
+            memory_warnings: None,
+        };
+        Ok(execution
+            .clone()
+            .into_finished(revision.revision(), at, Box::new(result))
+            .verified("a user access change is only proposed as an applying command"))
     }
 
     fn domain_resource_planning_inputs(&self, domain: &DomainName) -> DomainResourcePlanningInputs {
@@ -2301,6 +2409,20 @@ impl StateMachineData {
         }
     }
 
+    /// The history the state of the unit `placed` belongs to: its owner's, which began when the unit
+    /// got that owner or, when that is later, when the owner's current run began. A unit without an
+    /// owner that committed a record has none.
+    fn checkpoint_lineage(
+        &self,
+        placed: &nervix_models::UnitRecord,
+    ) -> Option<nervix_models::CheckpointLineage> {
+        let owner = placed.actual.execution_node()?;
+        let admitted_run = self.node_records.get(owner)?;
+        Some(nervix_models::CheckpointLineage::new(
+            placed.owner_revision.max(admitted_run.revision),
+        ))
+    }
+
     /// The committed owner history of each placed unit. A node record for a server that owns no
     /// unit does not change any of these histories.
     fn checkpoint_lineages(
@@ -2309,10 +2431,7 @@ impl StateMachineData {
         let mut checkpoint_lineages = BTreeMap::new();
         for (domain, _) in self.schedule.schedules() {
             for (unit, placement) in self.schedule.units(domain) {
-                let Some(owner) = placement.actual.execution_node() else {
-                    continue;
-                };
-                let Some(admitted_run) = self.node_records.get(owner) else {
+                let Some(lineage) = self.checkpoint_lineage(placement) else {
                     continue;
                 };
                 let key = nervix_models::DomainNodeUnitRef::new(
@@ -2323,12 +2442,7 @@ impl StateMachineData {
                     ),
                     unit.unit,
                 );
-                checkpoint_lineages.insert(
-                    key,
-                    nervix_models::CheckpointLineage::new(
-                        placement.owner_revision.max(admitted_run.revision),
-                    ),
-                );
+                checkpoint_lineages.insert(key, lineage);
             }
         }
         checkpoint_lineages
@@ -4673,10 +4787,18 @@ impl Observer {
         let state = self.inner.store.inner.state_machine.read();
         let work = state.password_work?;
         let candidate = match user {
-            Some(name) => state.users.get(name).map(|user| AuthenticationCandidate {
-                credential: user.record.password_credential.clone(),
-                revision: user.credential_revision,
-            }),
+            Some(name) => {
+                if let Some(user) = state.users.get(name)
+                    && user.record.status == nervix_models::UserAccessStatus::Enabled
+                {
+                    Some(AuthenticationCandidate {
+                        credential: user.record.password_credential.clone(),
+                        revision: user.credential_revision,
+                    })
+                } else {
+                    None
+                }
+            }
             None => None,
         };
         Some(AuthenticationInput { candidate, work })
@@ -7527,6 +7649,24 @@ fn apply_consensus_command_at(
                     state.command_executions.insert_admitted(finished, policy);
                     return AppliedConsensusCommand::applied(changes);
                 }
+                if let Some(CommandExecutionEffect::SetUserAccess {
+                    name,
+                    status,
+                    authenticated_at,
+                }) = execution.effect()
+                {
+                    let finished = match state.finish_user_access_change(
+                        execution,
+                        name,
+                        *status,
+                        *authenticated_at,
+                    ) {
+                        Ok(finished) => finished,
+                        Err(conflict) => return AppliedConsensusCommand::conflict(conflict),
+                    };
+                    state.command_executions.insert_admitted(finished, policy);
+                    return AppliedConsensusCommand::applied(changes);
+                }
                 let owner = DomainMutationOwner::command(execution.reference.clone());
                 let admitted = match admit_domain_mutations(state, mutation_domains, &owner) {
                     Ok(admitted) => admitted,
@@ -7923,7 +8063,19 @@ fn apply_consensus_command_at(
             if let Err(error) =
                 restore::apply_restore_step(state, reference, step, effect, &mut changes)
             {
-                return AppliedConsensusCommand::conflict(format!("{error:#}"));
+                let conflict = match error.current_context() {
+                    restore::RestoreStepConflict::SelfDisable { user } => {
+                        ConsensusConflict::UserAccessSelfTarget { name: user.clone() }
+                    }
+                    restore::RestoreStepConflict::LastEnabledUser => {
+                        ConsensusConflict::LastEnabledUser
+                    }
+                    restore::RestoreStepConflict::ActorSuperseded => {
+                        ConsensusConflict::UserAccessAuthenticationSuperseded
+                    }
+                    _ => ConsensusConflict::from(format!("{error:#}")),
+                };
+                return AppliedConsensusCommand::conflict(conflict);
             }
         }
         ConsensusCommand::BeginRestoreStateInstallation {
@@ -8250,10 +8402,12 @@ fn apply_consensus_command_at(
                 preview: current_preview.clone(),
                 step_count: decision.steps.len(),
             };
+            // A repeated request joins the commit the first one admitted, whose plan stays. Its own
+            // plan of the same preview can still place a new unit on another server: which one is
+            // chosen follows the runs and the memory it saw, and the preview names neither.
             if transaction.has_commit_admission(&plan_header) {
                 if expected_preview == current_preview
                     && state.transaction_reports.matches_admitted_archive(report)
-                    && state.transaction_commit_plans.matches_admission(plan)
                 {
                     return AppliedConsensusCommand::transaction(Ok(transaction), changes);
                 }
@@ -8592,8 +8746,10 @@ fn apply_consensus_command_at(
                         );
                     }
                 };
-            if admitted_step.decision.impact.operations() != result.impact.operations()
-                || admitted_step.decision.impact.planned() != result.impact.planned()
+            let admitted_impact = &admitted_step.decision.impact;
+            if admitted_impact.operations() != result.impact.operations()
+                || admitted_impact.planned() != result.impact.planned()
+                || admitted_impact.memory() != result.impact.memory()
                 || !admitted_step.matches_effect(result.result.success, effect.as_deref())
             {
                 return AppliedConsensusCommand::transaction(
@@ -10067,6 +10223,7 @@ mod tests {
                     restore: None,
                     drop_report: None,
                     stop_report: None,
+                    memory_warnings: None,
                 }),
             },
         );
@@ -12044,6 +12201,7 @@ mod tests {
                         210000, [171; 16], [171; 64],
                     )
                     .assured("the fixed credential has a bounded iteration count"),
+                    status: nervix_models::UserAccessStatus::Enabled,
                 }),
             },
         );
@@ -12122,6 +12280,7 @@ mod tests {
                         210000, [51; 16], [51; 64],
                     )
                     .assured("the fixed credential has a bounded iteration count"),
+                    status: nervix_models::UserAccessStatus::Enabled,
                 }),
             },
         );
@@ -12176,6 +12335,7 @@ mod tests {
         };
         let ingestor = Model::Ingestor(CreateIngestor {
             labels: nervix_models::EntityLabels::default(),
+            memory_request: None,
             name: "events".try_into().assured("a valid ingestor name"),
             output_routes: ProcessorOutputs::new(Vec::new()),
             input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
@@ -12436,6 +12596,7 @@ mod tests {
             restore: None,
             drop_report: None,
             stop_report: None,
+            memory_warnings: None,
         };
         for terminal in [result.clone(), result.clone()] {
             let response = apply_consensus_command(
@@ -12722,6 +12883,7 @@ mod tests {
                     restore: None,
                     drop_report: None,
                     stop_report: None,
+                    memory_warnings: None,
                 }),
             },
         );
@@ -13006,6 +13168,7 @@ mod tests {
     fn relay_schedule(raw: &str, owner: &str) -> ScheduledDomain {
         let relay = nervix_models::Model::Relay(nervix_models::CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: nervix_models::RelayName::parse("events")
                 .assured("the test relay is an identifier-shaped literal"),
             schema: nervix_models::SchemaName::parse("event")
@@ -14505,6 +14668,7 @@ mod tests {
                         210000, [13; 16], [13; 64],
                     )
                     .assured("the fixed credential has a bounded iteration count"),
+                    status: nervix_models::UserAccessStatus::Enabled,
                 }),
             },
         );
@@ -14518,6 +14682,7 @@ mod tests {
                         210000, [14; 16], [14; 64],
                     )
                     .assured("the fixed credential has a bounded iteration count"),
+                    status: nervix_models::UserAccessStatus::Enabled,
                 }),
             },
         );

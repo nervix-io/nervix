@@ -46,7 +46,7 @@ use tracing::warn;
 
 use super::{
     authentication::{AuthenticationPacing, AuthenticationSalts},
-    backup::{CaptureSectionKey, CapturedSectionStage, ServerRetainedBackups},
+    backup::{ServerRetainedBackups, captures::CoordinatedCaptures},
     client_consumers::ClientConsumerRouter,
     client_producers::ClientProducerRouter,
     client_traffic::ClientTraffic,
@@ -58,6 +58,7 @@ use super::{
     completion::ApplicationProgressState,
     configured_choices::{ConfiguredChoices, ConfiguredQuery},
     describe_output::placement_runtime_node_ref_suggestions,
+    domain_sync::SyncCommand,
     model_mutation::command_error,
     node_memory::NodeMemoryReader,
     observability_http::ObservedNode,
@@ -71,8 +72,8 @@ use super::{
     session::admission::{CallingOff, CancelledBeforeAdmission, RequestAdmission},
     statement_grammar::with_statement_grammar,
     subscription::{
-        SessionCommandOperation, SessionSubscriptions, SessionView, SubscriptionInterests,
-        SubscriptionSampler,
+        PendingSessionCommand, SessionCommandOperation, SessionSubscriptions, SessionView,
+        SubscriptionInterests, SubscriptionSampler,
     },
     tls::HttpsListenerCertificates,
     transaction::{SessionTransactionBindingError, TransactionRecovery},
@@ -264,6 +265,10 @@ pub(in crate::application) struct SessionServiceInner {
     /// What each stop this leader owns waits for, and what each cancelled request was waiting
     /// for until its `STOP` answers.
     pub(in crate::application) domain_stops: super::domain_stop::DomainStops,
+    /// Every `SYNC` this node runs as the leader. Nothing of them is stored.
+    pub(in crate::application) domain_syncs: super::domain_sync::DomainSyncs,
+    /// The units this leader is preparing another server to take over.
+    pub(in crate::application) prepared_takeovers: super::prepared_takeovers::PreparedTakeovers,
     /// Calls adopting the same replicated transaction share one executor without serializing
     /// commits in independent domains.
     pub(in crate::application) transaction_executions:
@@ -283,18 +288,12 @@ pub(in crate::application) struct SessionServiceInner {
     /// The archives this node's backups assembled, until a download collects each or its retry
     /// validity ends.
     pub(in crate::application) retained_backups: ServerRetainedBackups,
-    /// Node-local staged state sections awaiting the coordinator's bulk fetch.
-    pub(in crate::application) captured_backup_sections:
-        DashMap<CaptureSectionKey, CapturedSectionStage, RandomState>,
-    /// Changes after every staged section or upload, so archive retention re-arms its earliest
-    /// expiry and the coordinator runs it waits for.
+    /// What this node keeps for the coordinators of backups: its shares of their cuts, and the
+    /// staging room it promised them.
+    pub(in crate::application) coordinated_captures: CoordinatedCaptures,
+    /// Changes after every capture, promised room or upload, so archive retention re-arms its
+    /// earliest expiry and the coordinator runs it waits for.
     pub(in crate::application) backup_stage_additions: watch::Sender<u64>,
-    /// Quota-charged, partially received guest saves awaiting a verified restore install.
-    pub(in crate::application) restored_state_uploads: DashMap<
-        nervix_models::CoordinationIdentity,
-        crate::application::backup::interconnect::RestoreUploadEntry,
-        RandomState,
-    >,
     /// The verified archives this node's restores read, until each restore finishes or its retry
     /// validity ends.
     pub(in crate::application) restore_archives: ServerRestoreArchives,
@@ -1191,9 +1190,11 @@ fn choices_for(request: &ChoiceLookupRequest) -> Result<Vec<Choice>, ChoiceStatu
         | ChoiceTarget::EmitterOtelTracesReference
         | ChoiceTarget::EmitterOtelMetricsReference
         | ChoiceTarget::EmitterClickHouseTableReference
+        | ChoiceTarget::EmitterElasticsearchIndexReference
         | ChoiceTarget::EmitterPostgresTableReference
         | ChoiceTarget::EmitterMySqlTableReference
         | ChoiceTarget::EmitterMongoDbCollectionReference
+        | ChoiceTarget::EmitterSnowflakeTableReference
         | ChoiceTarget::EmitterIcebergTableReference
         | ChoiceTarget::EmitterPrometheusExpositionReference
         | ChoiceTarget::EmitterIcebergCatalog
@@ -1469,9 +1470,11 @@ impl SessionServiceImpl {
             | ChoiceTarget::EmitterOtelTracesReference
             | ChoiceTarget::EmitterOtelMetricsReference
             | ChoiceTarget::EmitterClickHouseTableReference
+            | ChoiceTarget::EmitterElasticsearchIndexReference
             | ChoiceTarget::EmitterPostgresTableReference
             | ChoiceTarget::EmitterMySqlTableReference
             | ChoiceTarget::EmitterMongoDbCollectionReference
+            | ChoiceTarget::EmitterSnowflakeTableReference
             | ChoiceTarget::EmitterIcebergTableReference
             | ChoiceTarget::EmitterPrometheusExpositionReference
             | ChoiceTarget::EmitterIcebergCatalog
@@ -1750,12 +1753,14 @@ impl SessionServiceImpl {
             && client_statements.iter().any(|parsed| {
                 matches!(
                     parsed.statement,
-                    ClientStatement::Server(Statement::SetUserPassword(_))
+                    ClientStatement::Server(
+                        Statement::SetUserPassword(_) | Statement::SetUserAccess(_)
+                    )
                 )
             })
         {
             return Ok(CommandResponse::executed(command_error(
-                "submit ALTER USER SET PASSWORD as a separate command".to_owned(),
+                "submit ALTER USER as a separate command".to_owned(),
             )));
         }
 
@@ -2063,18 +2068,23 @@ impl SessionServiceImpl {
                 origin: CommandOrigin::Recovered,
             },
             None => {
-                if answers_its_cancellation {
-                    admission.admit_answering()?;
-                } else if !reads_entity_state_only {
-                    admission.admit()?;
-                }
-                let result = Box::pin(self.process_session_command_operations(
-                    operations,
-                    subscriptions,
-                    CallingOff::WithRequest(admission),
-                    output,
-                ))
-                .await;
+                let sync = requested_sync(&operations, execution_reference, &req.query);
+                let result = if let Some(sync) = sync {
+                    Box::pin(self.execute_sync(sync, admission)).await?
+                } else {
+                    if answers_its_cancellation {
+                        admission.admit_answering()?;
+                    } else if !reads_entity_state_only {
+                        admission.admit()?;
+                    }
+                    Box::pin(self.process_session_command_operations(
+                        operations,
+                        subscriptions,
+                        CallingOff::WithRequest(admission),
+                        output,
+                    ))
+                    .await
+                };
                 CommandResponse::executed(
                     self.command_with_transaction_status(result, subscriptions)
                         .await,
@@ -2091,6 +2101,31 @@ impl SessionServiceImpl {
         drop(execution_guard);
         Ok(response)
     }
+}
+
+/// The `SYNC` that `operations`, everything the request `reference` asks for, consist of, if it is
+/// one. Outside a transaction a request holds one statement, and inside one a `SYNC` is refused.
+fn requested_sync<'a>(
+    operations: &'a [SessionCommandOperation],
+    reference: &'a CommandExecutionReference,
+    query: &'a str,
+) -> Option<SyncCommand<'a>> {
+    let [
+        SessionCommandOperation::Execute(PendingSessionCommand {
+            statement: ClientStatement::Server(Statement::SyncDomain(sync)),
+            domain,
+            ..
+        }),
+    ] = operations
+    else {
+        return None;
+    };
+    Some(SyncCommand {
+        reference,
+        query,
+        domain: domain.as_ref(),
+        sync: *sync,
+    })
 }
 
 /// The answer to a request whose execution reference aged out of execution history.

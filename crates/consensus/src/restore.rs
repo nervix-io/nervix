@@ -305,6 +305,12 @@ pub(crate) enum RestoreStepConflict {
     },
     #[error("user '{user}' already exists")]
     UserExists { user: UserName },
+    #[error("user '{user}' cannot disable itself through restore")]
+    SelfDisable { user: UserName },
+    #[error("cannot restore users because no enabled cluster user would remain")]
+    LastEnabledUser,
+    #[error("authentication has ended; sign in again before restoring users")]
+    ActorSuperseded,
     #[error("domain '{domain}' already exists")]
     DomainExists { domain: DomainName },
     #[error("resource '{resource}' is already declared in domain '{domain}'")]
@@ -347,9 +353,13 @@ pub(crate) fn apply_restore_step(
             missing,
         }));
     }
+    let owner = state
+        .command_executions
+        .get(reference)
+        .and_then(|execution| execution.owner().cloned());
     let users = match (step, effect) {
         (RestoreStep::Users, RestoreStepEffect::Users { users, policy }) => {
-            Some(import_users(state, users, *policy)?)
+            Some(import_users(state, users, *policy, owner.as_ref())?)
         }
         (
             RestoreStep::CreateDomain(domain),
@@ -505,13 +515,45 @@ fn applying_restore<'state>(
     Ok(restore)
 }
 
-/// Imports `users` under `policy`. Every user is checked before any is written, so a refusal
-/// leaves every user as it was.
+/// Imports `users` under `policy`. Every user and access-safety rule is checked before any is
+/// written, so a refusal leaves every user as it was.
 fn import_users(
     state: &mut StateMachineData,
     users: &[UserRecord],
     policy: ExistingUserPolicy,
+    initiating_user: Option<&UserName>,
 ) -> Result<RestoredUsers, Report<RestoreStepConflict>> {
+    if let Some(actor) = initiating_user
+        && state
+            .users
+            .get(actor)
+            .is_some_and(|user| user.record.status != nervix_models::UserAccessStatus::Enabled)
+    {
+        return Err(Report::new(RestoreStepConflict::ActorSuperseded));
+    }
+    let existing_statuses: std::collections::BTreeMap<UserName, nervix_models::UserAccessStatus> =
+        state
+            .users
+            .iter()
+            .map(|(name, committed)| (name.clone(), committed.record.status))
+            .collect();
+    match nervix_models::decide_restore_users_safety(
+        &existing_statuses,
+        users.iter().map(|user| (&user.name, user.status)),
+        policy,
+        initiating_user,
+    ) {
+        nervix_models::RestoreUsersSafety::Allowed => {}
+        nervix_models::RestoreUsersSafety::UserExists(user) => {
+            return Err(Report::new(RestoreStepConflict::UserExists { user }));
+        }
+        nervix_models::RestoreUsersSafety::SelfDisable(user) => {
+            return Err(Report::new(RestoreStepConflict::SelfDisable { user }));
+        }
+        nervix_models::RestoreUsersSafety::LastEnabledUser => {
+            return Err(Report::new(RestoreStepConflict::LastEnabledUser));
+        }
+    }
     for user in users {
         if state.users.contains_key(&user.name) {
             if policy == ExistingUserPolicy::Fail {
@@ -672,6 +714,7 @@ mod tests {
                 210000, [seed; 16], [seed; 64],
             )
             .assured("the fixture cost is bounded"),
+            status: nervix_models::UserAccessStatus::Enabled,
         }
     }
 
@@ -929,6 +972,7 @@ mod tests {
                     restore: None,
                     drop_report: None,
                     stop_report: None,
+                    memory_warnings: None,
                 }),
             },
         )
@@ -1797,5 +1841,164 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(restore.completed, expected);
+    }
+
+    #[test]
+    fn restore_replace_rejects_self_disable_even_when_another_user_stays_enabled() {
+        let mut state = StateMachineData::default();
+        state.install_user(credentials("operator", 1));
+        state.install_user(credentials("bob", 2));
+        let reference = reference_at(20);
+        admit(
+            &mut state,
+            &reference,
+            cluster_restore(ExistingUserPolicy::Replace),
+            &[],
+        );
+        let mut disabled_operator = credentials("operator", 9);
+        disabled_operator.status = nervix_models::UserAccessStatus::Disabled;
+        let response = step(
+            &mut state,
+            &reference,
+            RestoreStep::Users,
+            RestoreStepEffect::Users {
+                users: vec![credentials("bob", 8), disabled_operator],
+                policy: ExistingUserPolicy::Replace,
+            },
+        );
+        assert!(matches!(
+            response,
+            ConsensusResponse::Conflict(crate::ConsensusConflict::UserAccessSelfTarget { name })
+                if name == user("operator")
+        ));
+        assert_eq!(
+            state
+                .users
+                .get(&user("operator"))
+                .map(|value| value.record.status),
+            Some(nervix_models::UserAccessStatus::Enabled)
+        );
+        assert_eq!(
+            state
+                .users
+                .get(&user("bob"))
+                .map(|value| value.record.password_credential.clone()),
+            Some(credentials("bob", 2).password_credential)
+        );
+        assert!(!progress(&state, &reference).is_recorded(&RestoreStep::Users));
+    }
+
+    #[test]
+    fn restore_replace_rejects_zero_enabled_users_and_disabled_actor_without_mutating() {
+        // Case 1: operator was concurrently disabled; its restore cannot disable bob.
+        let mut state = StateMachineData::default();
+        let mut disabled_operator = credentials("operator", 1);
+        disabled_operator.status = nervix_models::UserAccessStatus::Disabled;
+        state.install_user(disabled_operator);
+        state.install_user(credentials("bob", 2));
+        let reference = reference_at(21);
+        admit(
+            &mut state,
+            &reference,
+            cluster_restore(ExistingUserPolicy::Replace),
+            &[],
+        );
+        let mut disabled_bob = credentials("bob", 8);
+        disabled_bob.status = nervix_models::UserAccessStatus::Disabled;
+        let response = step(
+            &mut state,
+            &reference,
+            RestoreStep::Users,
+            RestoreStepEffect::Users {
+                users: vec![disabled_bob.clone()],
+                policy: ExistingUserPolicy::Replace,
+            },
+        );
+        assert!(matches!(
+            response,
+            ConsensusResponse::Conflict(
+                crate::ConsensusConflict::UserAccessAuthenticationSuperseded
+                    | crate::ConsensusConflict::LastEnabledUser
+            )
+        ));
+        assert_eq!(
+            state
+                .users
+                .get(&user("bob"))
+                .map(|value| value.record.status),
+            Some(nervix_models::UserAccessStatus::Enabled)
+        );
+
+        // Case 2: archive has only disabled users and no other enabled account exists.
+        let mut state = StateMachineData::default();
+        state.install_user(credentials("bob", 2));
+        let reference = reference_at(22);
+        admit(
+            &mut state,
+            &reference,
+            cluster_restore(ExistingUserPolicy::Replace),
+            &[],
+        );
+        let response = step(
+            &mut state,
+            &reference,
+            RestoreStep::Users,
+            RestoreStepEffect::Users {
+                users: vec![disabled_bob],
+                policy: ExistingUserPolicy::Replace,
+            },
+        );
+        assert!(matches!(
+            response,
+            ConsensusResponse::Conflict(crate::ConsensusConflict::LastEnabledUser)
+        ));
+        assert_eq!(
+            state
+                .users
+                .get(&user("bob"))
+                .map(|value| value.record.status),
+            Some(nervix_models::UserAccessStatus::Enabled)
+        );
+    }
+
+    #[test]
+    fn restore_skip_preserves_enabled_initiator_and_creates_disabled_absent_user() {
+        let mut state = StateMachineData::default();
+        state.install_user(credentials("operator", 1));
+        let reference = reference_at(23);
+        admit(
+            &mut state,
+            &reference,
+            cluster_restore(ExistingUserPolicy::Skip),
+            &[],
+        );
+        let mut disabled_operator = credentials("operator", 9);
+        disabled_operator.status = nervix_models::UserAccessStatus::Disabled;
+        let mut disabled_sam = credentials("sam", 7);
+        disabled_sam.status = nervix_models::UserAccessStatus::Disabled;
+        let response = step(
+            &mut state,
+            &reference,
+            RestoreStep::Users,
+            RestoreStepEffect::Users {
+                users: vec![disabled_operator, disabled_sam],
+                policy: ExistingUserPolicy::Skip,
+            },
+        );
+        assert_eq!(response, ConsensusResponse::Applied);
+        assert_eq!(
+            state
+                .users
+                .get(&user("operator"))
+                .map(|value| value.record.status),
+            Some(nervix_models::UserAccessStatus::Enabled)
+        );
+        assert_eq!(
+            state
+                .users
+                .get(&user("sam"))
+                .map(|value| value.record.status),
+            Some(nervix_models::UserAccessStatus::Disabled)
+        );
     }
 }

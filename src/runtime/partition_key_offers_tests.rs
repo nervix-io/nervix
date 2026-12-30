@@ -76,15 +76,26 @@ fn loop_holding(
     transition: &UnitPartitionTransition,
     held: impl IntoIterator<Item = (BranchKey, u64)>,
 ) -> mpsc::Sender<ProcessorUnitRead> {
-    let mut instances = ProcessorBranches::new();
+    let owner = NodeUnitRef::new(
+        NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("payments_once")),
+        transition.unit,
+    );
+    let mut instances = if runtime
+        .branch_partition_changes(domain, &transition.parametrizer, transition.unit)
+        .is_some()
+    {
+        ProcessorParts::over_named_partition(runtime, domain, &transition.parametrizer, &owner)
+    } else {
+        ProcessorParts::over_test_partition(runtime, domain, &owner)
+    };
     for (key, lifetime) in held {
         // Which branch the unit holds, and not whether it runs, decides where it is offered.
-        drop(instances.insert_restored(
+        instances.restored(
             Some(key),
             at(1),
             lifetime,
             ProcessorBranchSlot::Changing { claimed_copy: None },
-        ));
+        );
     }
     let (reads, mut questions) = mpsc::channel(1);
     let runtime = runtime.clone();

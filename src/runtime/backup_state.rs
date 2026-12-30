@@ -35,7 +35,7 @@ use std::io::{Read, Write};
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, Executor, Reservation};
 use nervix_interconnect::StatePlacementEnvelope;
 use nervix_models::{
     BranchKeyFingerprint, ConnectorKind, DomainName, DomainNodeRef, DomainStatus, ModelKind,
@@ -51,9 +51,9 @@ use stored_branch::StoredBranchCheckpoint;
 use super::{
     BranchKey, BranchSnapshotEntry, CapturedDeduplicatorKeyspace, CapturedWindow,
     MaterializedGeneration, OwnershipHandoffError, OwnershipHandoffResult,
-    ProcessorCheckpointPurpose, ReplicatedKafkaOffsetState, ReplicatedMaterializedRelayState,
-    ReplicatedWasmProcessorState, Runtime, RuntimeStateKind, RuntimeStatePlacement,
-    RuntimeStateStore, ScheduledNodeTask,
+    ReplicatedKafkaOffsetState, ReplicatedMaterializedRelayState, ReplicatedWasmProcessorState,
+    Runtime, RuntimeStateKind, RuntimeStatePlacement, RuntimeStateStore, ScheduledNodeTask,
+    UnitCheckpointPurpose,
     backup_capture_fence::{BackupCaptureFence, BackupPublication},
     branch_lru_state::{LifecycleBranches, NativeBranchLifecycle, write_branch_lru_snapshot},
     kafka_offset_state::{KafkaOffsetPositions, NativeKafkaOffsets, write_offset_payload},
@@ -61,6 +61,7 @@ use super::{
         RuntimePersistenceError, StoredPlacement,
         checkpoint_reader::{AlignedCheckpoint, ListedCheckpoint},
         generation::CheckpointMetadata,
+        restored_uploads::{RestoredUploadIdentity, UploadStart},
     },
     wasm_state::GuestSave,
 };
@@ -122,7 +123,7 @@ impl CapturedGuestSave {
     pub(crate) fn staged_bytes(&self) -> u64 {
         match &self.source {
             GuestSaveSource::Stored { stored_bytes, .. } => *stored_bytes,
-            GuestSaveSource::Memory(save) => save.bytes().len().arch_into(),
+            GuestSaveSource::Memory(save) => save.stored().len().arch_into(),
         }
     }
 
@@ -152,7 +153,7 @@ impl CapturedGuestSave {
                     .change_context(BackupStateCaptureError::Storage)?;
                 Ok((revision, Box::new(reader)))
             }
-            GuestSaveSource::Memory(save) => Ok((save.revision().get(), Box::new(save.bytes()))),
+            GuestSaveSource::Memory(save) => Ok((save.revision().get(), Box::new(save.stored()))),
         }
     }
 
@@ -227,7 +228,7 @@ pub(crate) struct CapturedNativeMetadata {
 
 impl CapturedNativeMetadata {
     /// The memory reading this checkpoint and converting it takes, which its reader's
-    /// `restore_metadata` charge must cover.
+    /// Data charge must cover.
     pub(crate) fn conversion_bytes(&self) -> error_stack::Result<u64, BackupStateCaptureError> {
         native_conversion_bytes(self.stored_bytes).ok_or_else(|| {
             Report::new(BackupStateCaptureError::Admission {
@@ -581,7 +582,7 @@ impl Runtime {
                     })?;
                     task.commands.clone()
                 };
-                ScheduledNodeTask::checkpoint_via(&commands, ProcessorCheckpointPurpose::BackupCut)
+                ScheduledNodeTask::checkpoint_via(&commands, UnitCheckpointPurpose::BackupCut)
                     .await?
             } else {
                 self.checkpoint_entrypoint_branch_lifecycle(domain, entity, member.unit)
@@ -671,14 +672,15 @@ impl Runtime {
         }
     }
 
-    /// Validates and stages one archive checkpoint without changing published runtime state.
-    pub(crate) fn stage_restored_domain_state(
+    /// Validates one archive checkpoint and starts its upload into the state store, whose chunks
+    /// follow. Published runtime state stays unchanged.
+    pub(crate) fn begin_restored_checkpoint(
         &self,
+        upload: nervix_models::CoordinationIdentity,
         authority: &nervix_models::RestoreStateAuthority,
         checkpoint: RestoredRuntimeState,
-        reader: impl Read,
         cancellation: &Cancellation,
-    ) -> error_stack::Result<(), BackupStateCaptureError> {
+    ) -> error_stack::Result<UploadStart, BackupStateCaptureError> {
         #[cfg(feature = "testing")]
         {
             use crate::fault_injection::RestoreStagingKind;
@@ -704,9 +706,7 @@ impl Runtime {
                 return Err(Report::new(BackupStateCaptureError::Storage));
             }
         }
-        let Some(store) = self.inner.state_store.as_ref() else {
-            return Err(Report::new(BackupStateCaptureError::Unavailable));
-        };
+        let store = self.restore_store()?;
         let placement = RuntimeStatePlacement::from_remote(checkpoint.placement)
             .change_context(BackupStateCaptureError::Placement)?;
         if placement.branch_key.as_ref().map(BranchKey::fingerprint)
@@ -715,7 +715,8 @@ impl Runtime {
             return Err(Report::new(BackupStateCaptureError::BranchFingerprint));
         }
         store
-            .stage_restored_checkpoint(
+            .begin_restored_checkpoint(
+                upload,
                 authority,
                 &placement,
                 CheckpointMetadata {
@@ -724,15 +725,60 @@ impl Runtime {
                     length: checkpoint.length,
                     digest: checkpoint.digest,
                 },
-                reader,
                 || {
                     cancellation
                         .check()
                         .change_context(RuntimePersistenceError::Cancelled)
                 },
             )
-            .change_context(BackupStateCaptureError::Storage)?;
-        Ok(())
+            .change_context(BackupStateCaptureError::Storage)
+    }
+
+    /// Writes `chunk`, the bytes of `upload`'s checkpoint from `offset` on, into the state store.
+    pub(crate) fn append_restored_chunk(
+        &self,
+        upload: &RestoredUploadIdentity,
+        offset: u64,
+        chunk: &[u8],
+    ) -> error_stack::Result<(), BackupStateCaptureError> {
+        self.restore_store()?
+            .append_restored_chunk(upload, offset, chunk)
+            .change_context(BackupStateCaptureError::Storage)
+    }
+
+    /// Completes `upload`, whose checkpoint then waits in the state store for the publication of its
+    /// installation.
+    pub(crate) fn finish_restored_checkpoint(
+        &self,
+        upload: &RestoredUploadIdentity,
+    ) -> error_stack::Result<(), BackupStateCaptureError> {
+        self.restore_store()?
+            .finish_restored_checkpoint(upload)
+            .change_context(BackupStateCaptureError::Storage)
+    }
+
+    fn restore_store(
+        &self,
+    ) -> error_stack::Result<&super::Arc<RuntimeStateStore>, BackupStateCaptureError> {
+        self.inner
+            .state_store
+            .as_ref()
+            .ok_or_else(|| Report::new(BackupStateCaptureError::Unavailable))
+    }
+
+    /// The restored checkpoints the state store takes in now.
+    pub(crate) fn restored_uploads_in_progress(&self) -> Vec<RestoredUploadIdentity> {
+        match self.inner.state_store.as_ref() {
+            Some(store) => store.restored_uploads_in_progress(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Ends `upload`, which nothing can continue, if it is still in progress.
+    pub(crate) fn end_restored_upload(&self, upload: &RestoredUploadIdentity) {
+        if let Some(store) = self.inner.state_store.as_ref() {
+            store.end_restored_upload(upload);
+        }
     }
 
     /// The caller holds the applied installation authority across this synchronous publication.
@@ -743,12 +789,7 @@ impl Runtime {
         inventory: nervix_interconnect::backup::RestoreStateInventory,
         cancellation: &Cancellation,
     ) -> error_stack::Result<(), BackupStateCaptureError> {
-        let store = self
-            .inner
-            .state_store
-            .as_ref()
-            .ok_or_else(|| Report::new(BackupStateCaptureError::Unavailable))?;
-        store
+        self.restore_store()?
             .publish_restored_state(domain, authority, inventory, || {
                 cancellation
                     .check()
@@ -1170,10 +1211,10 @@ impl Runtime {
         Ok(materialized)
     }
 
-    /// The restore-metadata share a backup starts from. Native checkpoints convert one at a time,
-    /// so only the largest known conversion is needed initially. The actual cut checks its own
-    /// descriptors and retries with the measured shortfall if a publication changed or another
-    /// reader needs more.
+    /// The initial reservation for a backup's conversion metadata. Native checkpoints convert one
+    /// at a time, so only the largest known conversion is needed initially. The actual cut checks
+    /// its own descriptors and retries with the measured shortfall if a publication changed or
+    /// another reader needs more.
     pub(crate) async fn backup_capture_metadata_bytes(
         &self,
         domain: &DomainName,
@@ -1195,7 +1236,7 @@ impl Runtime {
         let runtime = self.clone();
         let domain = domain.clone();
         let executor = self.executor();
-        let charge = executor.charge_nothing(MemoryClass::RestoreMetadata);
+        let charge = executor.charge_nothing(nervix_execution::DataKind::Quiesce);
         let estimate = executor
             .run_blocking(charge, move |_, cancellation| {
                 let placements =
@@ -1215,7 +1256,7 @@ impl Runtime {
         let Some(stored_bytes) = largest else {
             return Ok(0);
         };
-        let capacity = executor.memory(MemoryClass::RestoreMetadata).capacity_bytes;
+        let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
         let bytes = match native_conversion_bytes(stored_bytes) {
             Some(bytes) if bytes <= capacity => bytes,
             _ => 0,
@@ -1271,9 +1312,9 @@ impl Runtime {
         })
     }
 
-    /// The bulk share a backup capture of `domain` starts from: the live materialized generations
-    /// the cut of `primaries` would hold, and the staging working set beside them, up to the whole
-    /// class. A capture that needs more is cut again within a larger share.
+    /// The initial reservation for the live materialized generations the cut of `primaries` holds
+    /// and its staging working set, up to the node's memory ceiling for the capture. A capture
+    /// that needs more is cut again within a larger reservation.
     pub(crate) fn backup_capture_bulk_bytes(
         &self,
         domain: &DomainName,
@@ -1300,7 +1341,10 @@ impl Runtime {
                 bytes.saturating_add(held.max(1))
             );
         }
-        bytes.min(self.executor().memory(MemoryClass::Bulk).capacity_bytes)
+        bytes.min(
+            self.executor()
+                .budget_capacity(nervix_execution::DataKind::Quiesce),
+        )
     }
 
     /// Whether a stored checkpoint of `domain` is state its entity's current identity names.
@@ -1316,9 +1360,7 @@ impl Runtime {
         let Some(assignment) = slot.load_full() else {
             return false;
         };
-        assignment
-            .identity
-            .names(stored.state, stored.branch.as_ref())
+        assignment.identity.names(stored.state)
     }
 
     /// The typed keys of the `needed` branches, read from the captured lifecycles of `current`.
@@ -1368,7 +1410,7 @@ impl Runtime {
             // The cut runs in a blocking call, which cannot wait: the charge is drawn from the
             // capture's share, and a share without room for it fails with the share it needs.
             let _charge = executor
-                .try_reserve(MemoryClass::RestoreMetadata, conversion)
+                .try_reserve(nervix_execution::DataKind::Quiesce, conversion)
                 .change_context_lazy(|| BackupStateCaptureError::Admission {
                     entity: stored.identifier.clone(),
                 })?;
@@ -1592,10 +1634,7 @@ impl Runtime {
                 placement.unit,
             ))?;
         let assignment = slot.load_full()?;
-        if !assignment
-            .identity
-            .names(placement.state, identity.branch.as_ref())
-        {
+        if !assignment.identity.names(placement.state) {
             return None;
         }
         Some(identity)
@@ -1874,10 +1913,7 @@ mod tests {
         work: impl FnOnce(&Cancellation) -> T + Send + 'static,
     ) -> T {
         let executor = runtime.executor().clone();
-        let reservation = executor
-            .reserve_admission(MemoryClass::Bulk)
-            .await
-            .assured("the storage job is admitted");
+        let reservation = executor.charge_nothing(nervix_execution::DataKind::Source);
         executor
             .run_blocking(reservation, move |_charge, cancellation| work(cancellation))
             .await
@@ -2024,6 +2060,7 @@ mod tests {
                 1_000 + i64::try_from(incarnation).assured("a small incarnation fits"),
             ),
             incarnation,
+            wasm: nervix_models::BranchWasmStates::none(),
             claimed_in: None,
         }
     }
@@ -2099,7 +2136,7 @@ mod tests {
         // without room for one fails at once with the share the capture needs, and never waits.
         let share = runtime
             .executor()
-            .reserve_allowance(MemoryClass::RestoreMetadata, 1)
+            .reserve_allowance(nervix_execution::DataKind::Quiesce, 1)
             .await
             .assured("the untouched class grants a one-byte share");
         let alpha = super::super::string_branch_key("tenant", "alpha");
@@ -2114,8 +2151,13 @@ mod tests {
                 | CapturedBranchStateKind::StoredWindow(checkpoint) => checkpoint,
                 _ => panic!("the stopped cut retains its unopened stored checkpoint"),
             };
+            let room = runtime
+                .snapshot_staging()
+                .reserve(checkpoint.stored_bytes())
+                .await
+                .assured("the untouched staging area has room for a small checkpoint");
             let refusal = {
-                let mut opening = std::pin::pin!(checkpoint.open(&runtime, &share));
+                let mut opening = std::pin::pin!(checkpoint.open(room, &share));
                 let polled = std::future::poll_fn(|context| {
                     std::task::Poll::Ready(std::future::Future::poll(opening.as_mut(), context))
                 })
@@ -2141,24 +2183,13 @@ mod tests {
                 "the refusal names the share the capture needs"
             );
             assert_eq!(
-                runtime
-                    .executor()
-                    .snapshot()
-                    .restore_metadata_memory
-                    .reserved_bytes,
+                runtime.executor().data_memory().total_bytes,
                 1,
                 "only the share is held"
             );
         }
         drop(share);
-        assert_eq!(
-            runtime
-                .executor()
-                .snapshot()
-                .restore_metadata_memory
-                .reserved_bytes,
-            0
-        );
+        assert_eq!(runtime.executor().data_memory().total_bytes, 0);
     }
 
     #[nervix_primitives::test]
@@ -2206,12 +2237,10 @@ mod tests {
         // refused. The replica's copy is never read, so it cannot refuse a cut.
         let budget = runtime
             .executor()
-            .snapshot()
-            .restore_metadata_memory
-            .capacity_bytes;
+            .budget_capacity(nervix_execution::DataKind::Quiesce);
         let occupied = runtime
             .executor()
-            .try_reserve(MemoryClass::RestoreMetadata, budget)
+            .try_reserve(nervix_execution::DataKind::Quiesce, budget)
             .assured("the test occupies conversion admission");
         let no_primaries = primaries([]);
         assert_eq!(
@@ -2332,6 +2361,7 @@ mod tests {
             super::super::window_state::WindowPublishedSnapshot::Live(
                 super::super::WindowProcessorStateSnapshot {
                     live_private_bytes: 0,
+                    charge: None,
                     retained: None,
                     private: None,
                     entries: Vec::new(),
@@ -2602,7 +2632,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_lifecycle_the_restore_metadata_class_cannot_hold_refuses_the_cut() {
+    async fn a_lifecycle_without_admitted_room_reports_the_cut_shortfall() {
         let dir = tempfile::tempdir().assured("state directory opens");
         let runtime = persisted_runtime(dir.path());
         let store = runtime
@@ -2628,12 +2658,10 @@ mod tests {
             .assured("the guest persists");
         let capacity = runtime
             .executor()
-            .snapshot()
-            .restore_metadata_memory
-            .capacity_bytes;
+            .budget_capacity(nervix_execution::DataKind::Quiesce);
         let held = runtime
             .executor()
-            .try_reserve(MemoryClass::RestoreMetadata, capacity)
+            .try_reserve(nervix_execution::DataKind::Quiesce, capacity)
             .assured("the test holds the whole class");
         let failure = capture(&runtime, &domain, scheduled.clone())
             .await
@@ -2649,11 +2677,7 @@ mod tests {
             .assured("the same cut is admitted once the class has room");
         assert_eq!(captured.guest_saves.len(), 1);
         assert_eq!(
-            runtime
-                .executor()
-                .snapshot()
-                .restore_metadata_memory
-                .reserved_bytes,
+            runtime.executor().data_memory().total_bytes,
             0,
             "the lifecycle charge ends with its read"
         );

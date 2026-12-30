@@ -20,7 +20,9 @@ use serde_json::Value;
 
 use crate::{
     ScenarioWorld, docstring, expand_placeholders,
-    materialized_state_inspection::{DescribedCounts, describe_entity, table_cell_json},
+    materialized_state_inspection::{
+        DescribedCounts, describe_entity, named_state_entity, table_cell_json,
+    },
     state_reads_in_key_order::reply,
 };
 
@@ -470,6 +472,86 @@ fn table_rows_count(outcome: &CommandOutcome) -> Option<u64> {
     Some(table.rows)
 }
 
+/// How many rows a step waits for a processor to hold.
+#[derive(Clone, Copy, Debug)]
+enum AwaitedRows {
+    Exactly(u64),
+    AtLeast(u64),
+}
+
+impl AwaitedRows {
+    fn are_held_by(self, rows: u64) -> bool {
+        match self {
+            Self::Exactly(awaited) => rows == awaited,
+            Self::AtLeast(awaited) => rows >= awaited,
+        }
+    }
+}
+
+impl std::fmt::Display for AwaitedRows {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exactly(rows) => write!(formatter, "{rows} rows"),
+            Self::AtLeast(rows) => write!(formatter, "at least {rows} rows"),
+        }
+    }
+}
+
+/// One read of a processor's rows.
+struct HeldRows {
+    /// How many it holds in all branches, once its answer carries a table.
+    count: Option<u64>,
+    outcome: CommandOutcome,
+}
+
+async fn read_held_rows(world: &ScenarioWorld, client: &str, kind: &str, name: &str) -> HeldRows {
+    let statement = format!(
+        "SHOW {} {name} STATE {} FORMAT JSON;",
+        statement_kind(kind),
+        primary_table(kind)
+    );
+    let outcome = execute(world, client, statement).await;
+    let mut count = table_rows_count(&outcome);
+    // A correlator keeps the records of each of its two sides in a table of its own.
+    if kind == "correlator"
+        && let Some(left) = count
+    {
+        let statement = format!("SHOW CORRELATOR {name} STATE right FORMAT JSON;");
+        let right = execute(world, client, statement).await;
+        count = table_rows_count(&right).map(|right| left + right);
+    }
+    HeldRows { count, outcome }
+}
+
+async fn until_processor_holds(
+    world: &mut ScenarioWorld,
+    within: &str,
+    client: &str,
+    kind: &str,
+    name: &str,
+    awaited: AwaitedRows,
+) {
+    let bound = parse_duration_text(within).assured("the scenario names a valid bound");
+    let name = expand_placeholders(world, name);
+    let deadline = Instant::now() + bound;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let held = read_held_rows(world, client, kind, &name).await;
+        if let Some(count) = held.count
+            && awaited.are_held_by(count)
+        {
+            record(world, held.outcome);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{kind} {name:?} never held {awaited} within the bound; last: {}",
+            held.outcome.message
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[then(expr = "within {string} client {string} sees {word} {string} hold {int} rows")]
 async fn holds(
     world: &mut ScenarioWorld,
@@ -479,35 +561,146 @@ async fn holds(
     name: String,
     rows: u64,
 ) {
+    until_processor_holds(
+        world,
+        &duration,
+        &client,
+        &kind,
+        &name,
+        AwaitedRows::Exactly(rows),
+    )
+    .await;
+}
+
+/// Waits for a number of rows that the processor's input may already have passed, as a number a
+/// placeholder kept or a load that goes on reaches.
+#[then(expr = "within {string} client {string} sees {word} {string} hold at least {string} rows")]
+async fn holds_at_least(
+    world: &mut ScenarioWorld,
+    duration: String,
+    client: String,
+    kind: String,
+    name: String,
+    rows: String,
+) {
+    let rows = expand_placeholders(world, &rows)
+        .parse()
+        .assured("the scenario names a number of rows");
+    until_processor_holds(
+        world,
+        &duration,
+        &client,
+        &kind,
+        &name,
+        AwaitedRows::AtLeast(rows),
+    )
+    .await;
+}
+
+/// Keeps how many rows a processor holds now, while its input may go on.
+#[then(
+    expr = "the rows client {string} sees {word} {string} hold are saved as placeholder {string}"
+)]
+async fn held_rows_are_saved(
+    world: &mut ScenarioWorld,
+    client: String,
+    kind: String,
+    name: String,
+    placeholder: String,
+) {
+    let name = expand_placeholders(world, &name);
+    let held = read_held_rows(world, &client, &kind, &name).await;
+    let Some(count) = held.count else {
+        panic!(
+            "{kind} {name:?} answers with its rows: {}",
+            held.outcome.message
+        );
+    };
+    world.placeholders.insert(placeholder, count.to_string());
+    record(world, held.outcome);
+}
+
+/// How long a processor that holds every payload of an ended load keeps being watched for one that
+/// comes a second time.
+const REPEAT_WATCH: Duration = Duration::from_secs(1);
+
+/// Requires a processor that keeps every row it takes to hold each payload of the ended load once.
+/// It holds fewer rows for a payload that was lost, and more for one that came twice.
+#[then(
+    expr = "within {string} client {string} sees {word} {string} hold one row for each payload \
+            the HTTP load got admitted"
+)]
+async fn holds_every_load_payload_once(
+    world: &mut ScenarioWorld,
+    duration: String,
+    client: String,
+    kind: String,
+    name: String,
+) {
+    let admitted = world.admitted_by_ended_http_load();
+    until_processor_holds(
+        world,
+        &duration,
+        &client,
+        &kind,
+        &name,
+        AwaitedRows::Exactly(admitted),
+    )
+    .await;
+    sleep(REPEAT_WATCH).await;
+    let name = expand_placeholders(world, &name);
+    let held = read_held_rows(world, &client, &kind, &name).await;
+    assert_eq!(
+        held.count,
+        Some(admitted),
+        "{kind} {name:?} holds every payload once: {}",
+        held.outcome.message
+    );
+    record(world, held.outcome);
+}
+
+/// Reads the primary table of `kind` until it holds `rows` and `DESCRIBE` counts `branches`.
+///
+/// A branch part exists from the moment its partition creates the branch, so a branch no row has
+/// reached yet counts in `DESCRIBE` while the table, which lists rows, has nothing of it.
+#[then(
+    expr = "within {string} client {string} sees {word} {string} hold {int} rows in {int} branches"
+)]
+async fn holds_in_branches(
+    world: &mut ScenarioWorld,
+    duration: String,
+    client: String,
+    kind: String,
+    name: String,
+    rows: u64,
+    branches: u64,
+) {
     let duration = parse_duration_text(&duration).assured("the scenario names a valid bound");
-    let resolved_name = expand_placeholders(world, &name);
-    let statement_primary = format!(
-        "SHOW {} {} STATE {} FORMAT JSON;",
+    let name = expand_placeholders(world, &name);
+    let statement = format!(
+        "SHOW {} {name} STATE {} FORMAT JSON;",
         statement_kind(&kind),
-        resolved_name,
         primary_table(&kind)
     );
-    let statement_right = (kind == "correlator")
-        .then(|| format!("SHOW CORRELATOR {resolved_name} STATE right FORMAT JSON;"));
     let deadline = Instant::now() + duration;
     loop {
         nervix_primitives::task::consume_budget().await;
-        let outcome = execute(world, &client, statement_primary.clone()).await;
-        let held = match (table_rows_count(&outcome), &statement_right) {
-            (Some(primary), Some(right_query)) => {
-                let right_outcome = execute(world, &client, right_query.clone()).await;
-                table_rows_count(&right_outcome).map(|right| primary + right)
+        let outcome = execute(world, &client, statement.clone()).await;
+        let held = table_rows_count(&outcome);
+        let described = match outcome.state.as_deref() {
+            Some(state) if held == Some(rows) => {
+                Some(describe_entity(world, &state.entity).await.branches)
             }
-            (held, None) => held,
-            (None, Some(_)) => None,
+            _ => None,
         };
-        if held == Some(rows) {
+        if described == Some(branches) {
             record(world, outcome);
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "{kind} {name:?} never held {rows} rows within the bound; last: {}",
+            "{statement} never held {rows} rows in {branches} branches within the bound; last \
+             rows {held:?}, branches {described:?}: {}",
             outcome.message
         );
         sleep(Duration::from_millis(100)).await;
@@ -916,8 +1109,8 @@ async fn read_at_default_limit(
     client: &str,
     kind: &str,
     name: &str,
+    limit: usize,
 ) -> DefaultLimitRead {
-    let limit = default_row_bound();
     let stmt_kind = statement_kind(kind);
     let table_name = primary_table(kind);
     let mut rows = Vec::new();
@@ -1009,23 +1202,28 @@ async fn every_node_holds(
 
 /// Reads a processor's state from a client of each cluster node at the node's default row bound,
 /// and requires each read to return every row once although its owner answered it in several pages.
-/// A page whose rows the owner's bulk memory cannot hold whole carries what fits, and the read goes
-/// on with the next page, whether the owner presents the rows or sends them to another node.
+/// A page carries the rows that fit its bounds. The read goes on with the next page, whether the
+/// owner presents the rows locally or sends them to another node.
 #[then(
-    expr = "a client of every node reads {word} {string} state at the default limit with every \
-            row once from more than one page of its owner"
+    expr = "a client of every node reads {word} {string} state at the default limit of {int} rows \
+            with every row once from more than one page of its owner"
 )]
-async fn every_node_reads_in_owner_pages(world: &mut ScenarioWorld, kind: String, name: String) {
+async fn every_node_reads_in_owner_pages(
+    world: &mut ScenarioWorld,
+    kind: String,
+    name: String,
+    limit: usize,
+) {
     let name = expand_placeholders(world, &name);
-    let entity = last_state(world)
-        .entity
+    let entity = named_state_entity(world, &kind, &name);
+    let entity = entity
         .domain_node()
         .assured("a processor inspection names a domain node")
         .clone();
     for node in world.cluster().node_ids() {
         let client = node_reader(world, &node).await;
         world.fault_injection.count_examined_state(entity.clone());
-        let read = read_at_default_limit(world, &client, &kind, &name).await;
+        let read = read_at_default_limit(world, &client, &kind, &name, limit).await;
         let examined = world.fault_injection.examined_state(&entity);
         assert!(
             examined.pages > 1,
@@ -1045,7 +1243,7 @@ async fn every_node_reads_every_row(world: &mut ScenarioWorld, kind: String, nam
     let name = expand_placeholders(world, &name);
     for node in world.cluster().node_ids() {
         let client = node_reader(world, &node).await;
-        let read = read_at_default_limit(world, &client, &kind, &name).await;
+        let read = read_at_default_limit(world, &client, &kind, &name, default_row_bound()).await;
         read.assert_every_row_once(&client);
     }
 }
@@ -1068,7 +1266,7 @@ async fn owner_reads_in_one_page(world: &mut ScenarioWorld, kind: String, name: 
     world
         .fault_injection
         .count_examined_state(read_entity.clone());
-    let read = read_at_default_limit(world, &client, &kind, &name).await;
+    let read = read_at_default_limit(world, &client, &kind, &name, default_row_bound()).await;
     let examined = world.fault_injection.examined_state(&read_entity);
     assert_eq!(examined.pages, 1, "the complete page fits on its owner");
     read.assert_every_row_once(&client);
@@ -1088,7 +1286,9 @@ async fn away_from_processor_owner(world: &mut ScenarioWorld, name: String) {
 /// Holds every byte of bulk memory but `room` on the node that owns the one unit of the processor
 /// the last read inspected, so that node's pages end where its memory runs out while every node
 /// that reads them keeps the room it takes to receive them.
-#[when(expr = "bulk memory on the owner of the last read processor keeps only {string} bytes free")]
+#[when(
+    expr = "commands memory on the owner of the last read processor keeps only {string} bytes free"
+)]
 async fn owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: String) {
     let room = expand_placeholders(world, &room)
         .parse::<u64>()
@@ -1099,7 +1299,7 @@ async fn owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: String) {
         .single_or_first_owner();
     world.fault_injection.hold_memory_leaving_room_on(
         &owner,
-        nervix_execution::MemoryClass::Bulk,
+        nervix_execution::MemoryClass::Commands,
         room,
     );
 }

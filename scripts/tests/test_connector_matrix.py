@@ -38,7 +38,9 @@ def declarations():
             "answers": {"class": "classified",
                         "meaning": "the outcomes the entity declares classify the answers they name"},
             "bounds": {
-                "buffers": [{"holds": "messages prefetched per partition", "bound": "driver default: queued.min.messages 100000; holds the peer back when full"}],
+                "buffers": [{"name": "prefetch_queue", "counting": "not measured",
+                             "holds": "messages prefetched per partition",
+                             "bound": "driver default: queued.min.messages 100000; holds the peer back when full"}],
                 "waits": [{"wait": "connection setup", "bound": "driver default: socket.connection.setup.timeout.ms, 30 s"}],
                 "driver_limits": ["receive.message.max.bytes 100000000"],
                 "deadline_keys": [],
@@ -329,7 +331,8 @@ class ConnectorMatrixTests(unittest.TestCase):
                       "kafka_topic", "ACK SEQUENTIAL ACK TIMEOUT 5s", "unpooled", "driver",
                       "producer reports", "no AMQP or MQTT",
                       "sasl.password", "driver; best effort", "all driver property names", "Reserved keys: `group.id`",
-                      "messages prefetched per partition: driver default: queued.min.messages 100000",
+                      "`prefetch_queue` (not measured): messages prefetched per partition: driver default: "
+                      "queued.min.messages 100000",
                       "receive.message.max.bytes 100000000", "produce request: `timeout_ms`",
                       "`STALLED PEER timeout_ms`", "holds no buffer between its transport",
                       "no client deadline key bounds a wait",
@@ -501,6 +504,14 @@ class ConnectorMatrixTests(unittest.TestCase):
                 matrix.documents(root, surface, reasons(), policy)
 
     def test_rate_limit_text_states_where_the_declaration_takes_the_clause(self):
+        self.assertEqual(
+            matrix.rate_limit_text({
+                "class": "pause_and_skip_return", "pause": ["NO ACK"], "skip": ["NO ACK"],
+                "refused": [], "pause_refusal": None,
+                "return_guarantee": "seeks each partition back to its earliest returned record",
+            }),
+            "Accepts `PAUSE` in `NO ACK`; accepts `SKIP` in `NO ACK`. "
+            "Returns read messages on `PAUSE`: seeks each partition back to its earliest returned record.")
         self.assertEqual(
             matrix.rate_limit_text({
                 "class": "pause_and_skip", "pause": ["NO ACK"], "skip": ["NO ACK"],

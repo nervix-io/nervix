@@ -106,9 +106,8 @@ fn a_schedule_racing_the_round_that_reads_of_its_state() {
                 let assignment = installed
                     .load_full()
                     .expect("the node published an assignment before the task started");
-                let fingerprint = step.branch.as_ref().map(|branch| branch.fingerprint());
                 let mut outcome = StepOutcome::Unscheduled;
-                if assignment.identity.names(step.state, fingerprint.as_ref()) {
+                if assignment.identity.names(step.state) {
                     fetched.push(step.target);
                     outcome = StepOutcome::Settled(Held::Revision(step.target));
                 }

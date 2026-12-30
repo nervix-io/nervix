@@ -48,19 +48,17 @@ use nonzero_ext::nonzero;
 use super::{
     branch::{BranchStateChange, ChangeEnd, ForgottenKeys, SelectedKeys, change_ticket},
     judge::tests::{binary, column, field},
-    lookup::PageLookup,
     *,
 };
 use crate::{
     runtime::{
-        BranchKey, DomainRoutingSnapshot, ProcessorBranchHandoff, ProcessorCheckpointPurpose,
-        ProcessorRuntimeContext, RelayBroadcast, RelayPartitioning, RelayRecordBatch,
-        RelayRuntimeFanIn, RuntimeEnvironment, RuntimeSettings, RuntimeState,
-        RuntimeStatePlacement, TaskStopWait,
+        BranchKey, DomainRoutingSnapshot, ProcessorBranchHandoff, ProcessorRuntimeContext,
+        RelayBroadcast, RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn, RuntimeEnvironment,
+        RuntimeSettings, RuntimeState, RuntimeStatePlacement, TaskStopWait, UnitCheckpointPurpose,
         entity_gate::shuttle_tests::held_drain,
         materialized_partition_moves::{RowHolderRequest, RowHolderStep},
         materialized_state::{MaterializedRelayStateOriginator, MaterializedRelayStateRead},
-        parametrizer_partition::TestBranchPartition,
+        parametrizer_partition::{BranchTableView, TestBranchPartition},
         partition_holdings::ask_holder,
         processor_branch_task::{
             ProcessorBranchCommand, ProcessorBranchStopMode,
@@ -173,7 +171,8 @@ fn rows_where(name: &str, value: i64) -> SelectedRows {
     }
 }
 
-/// Changes `rows` in the first page of the branches of `unit` that follow `after`.
+/// Changes `rows` in the first page of the branches of `unit` that follow `after`, once the owner of
+/// the unit's branch table confirmed it, as the run of a statement does.
 async fn change_page(
     unit: &StateChangeUnit,
     rows: &SelectedRows,
@@ -184,8 +183,26 @@ async fn change_page(
         after,
         through: None,
     };
-    unit.change_placed_page(rows, &range, &Arc::new(RangeVisits::of(&[])), stop)
-        .await
+    let visits = Arc::new(RangeVisits::of(&[]));
+    let mut confirmed = None;
+    loop {
+        consume_budget().await;
+        let mut page = unit
+            .change_placed_page(rows, &range, &visits, confirmed.as_ref(), stop)
+            .await;
+        if page.next != NextPage::Unconfirmed {
+            return page;
+        }
+        page.next = match unit.confirm_branch_tables(stop).await {
+            TablesConfirmation::Confirmed(tables) => {
+                confirmed = Some(tables);
+                continue;
+            }
+            TablesConfirmation::Stopped => NextPage::Stopped,
+            TablesConfirmation::UnitEnded => NextPage::UnitEnded { after: range.after },
+        };
+        return page;
+    }
 }
 
 /// Changes `rows` in a page of `unit` on a task of its own, as the run of a statement does.
@@ -542,56 +559,11 @@ impl DeduplicatorNode {
             .unit_quiesce_counters(&self.domain, Self::unit_ref())
     }
 
-    /// Starts the unit, which goes on with the branches of `handoffs` and begins one for each
-    /// further key its records bring.
-    ///
-    /// A unit that follows its partition tells the partition's owner of every record it takes, over
-    /// the node's connections, and no model has any. This one decides about its branches itself.
+    /// Starts the unit, which follows this node's partition, goes on with the branches of
+    /// `handoffs`, and runs each branch the partition holds.
     fn start(&self, handoffs: Vec<ProcessorBranchHandoff>) -> RunningUnit {
-        self.run(None, handoffs)
-    }
-
-    /// Hands the branches of `unit` to a unit that follows the partition, each in the lifetime the
-    /// partition gave its key. The unit takes no record from then on.
-    ///
-    /// A unit hears of the decisions its partition publishes once it runs, so this returns only after
-    /// the unit answered.
-    async fn follow_partition(&self, unit: RunningUnit) -> RunningUnit {
-        let mut handoffs = unit
-            .task
-            .handoff()
-            .await
-            .assured("the unit hands its branches over");
-        for handoff in &mut handoffs {
-            let key = handoff
-                .key
-                .as_ref()
-                .assured("the check's records are of tenants");
-            handoff.incarnation = self.lifetime(key);
-        }
-        let unit = self.run(Some(by_tenant()), handoffs);
-        let visited = VisitedKeys::Placed(Arc::new(RangeVisits::default()));
-        let (response, places) = oneshot::channel();
-        unit.task
-            .reads
-            .send(ProcessorUnitRead::LocateBranches(PageLookup::new(
-                visited,
-                [acme()],
-                response,
-            )))
-            .await
-            .discarded("a unit that ended drops the question, which the answer below shows");
-        places.await.assured("the unit answers while it runs");
-        unit
-    }
-
-    fn run(
-        &self,
-        parametrizer: Option<ParametrizerName>,
-        handoffs: Vec<ProcessorBranchHandoff>,
-    ) -> RunningUnit {
         let mut template = unique_users();
-        template.parametrizer = parametrizer;
+        template.parametrizer = Some(by_tenant());
         let orders = RelayBroadcast::with_capacity(nonzero_capacity(2));
         let input = RelayRuntimeFanIn::new(orders.new_receiver());
         let (shutdown, _) = watch::channel(false);
@@ -854,7 +826,6 @@ fn a_statement_beside_the_removal_of_a_branch() {
         unit.take(acme(), CHOSEN).await;
         unit.take(beta(), CHOSEN).await;
         unit.take(beta(), KEPT).await;
-        let unit = node.follow_partition(unit).await;
 
         let statement = spawn_page(
             node.changed_unit(&unit),
@@ -911,7 +882,9 @@ fn a_statement_beside_a_planned_move(deadline: Instant) {
         // The move captures the unit's state for its next owner, and ends the unit's task.
         ScheduledNodeTask::checkpoint_via(
             &unit.task.commands,
-            ProcessorCheckpointPurpose::OwnershipHandoff,
+            UnitCheckpointPurpose::OwnershipHandoff {
+                coordination: hold.coordination.clone(),
+            },
         )
         .await
         .assured("the frozen unit answers the move's checkpoint");
@@ -946,7 +919,7 @@ fn a_statement_beside_a_planned_move(deadline: Instant) {
                 assert!(rest.failed.is_empty(), "{rest:?}");
                 counts.add(rest.counts);
             }
-            next @ (NextPage::After(_) | NextPage::Stopped) => {
+            next @ (NextPage::Unconfirmed | NextPage::After(_) | NextPage::Stopped) => {
                 panic!("a page of two branches nobody called off ends with {next:?}")
             }
         }

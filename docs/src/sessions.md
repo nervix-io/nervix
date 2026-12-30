@@ -442,18 +442,20 @@ itself, which leaves nothing changed:
 | Refused `InvalidStatement` | The start does not name exactly one `RESTORE` statement. |
 | Refused `SizeMismatch` | The chunks add up to more, or fewer, bytes than the start declares. |
 | Refused `DigestMismatch` | The archive's bytes do not have the digest the start declares. |
-| Refused `QuotaExceeded` | The archive is larger than the leader's whole staging quota, or the leader's staging area cannot hold it now. |
+| Refused `QuotaExceeded` | The archive is larger than the leader's whole staging area, or that area had no room for it before the retry validity of the execution reference ended. |
 | Refused `StagingFailed` | The leader could not write the archive to its staging area. |
 | A redirect outcome | The node is not the leader. |
 | An outcome at once | A restore under the reference already finished, which answers with its recorded outcome, or still applies on this node, which answers `OutcomeUnknown` with the `StillApplying` cause. |
 | The restore's outcome | The archive arrived, and the restore was refused, failed at a step, or completed. |
 
-A refusal is not recorded: sending the stream again stages the archive again. The leader stages
-the archive only as fast as the client sends it and refuses, rather than queues, an archive its
-staging area cannot hold now. The call is not bounded by the request timeout, because an archive
-may take far longer to send than a command takes to run; the Rust client bounds each frame by it
-instead, and then the wait for the reply once the last frame was sent. A call that ends before the
-last frame arrived changes nothing and releases what the leader staged for it. Once the whole
+A refusal is not recorded: sending the stream again stages the archive again. While the leader's
+staging area has no room for the archive, the leader reads no chunk and the stream waits; after that
+it stages the archive as fast as the client sends it. The call is not bounded by the request
+timeout, because an archive may take far longer to send than a command takes to run; the Rust client
+bounds each frame by it instead, and then the wait for the reply once the last frame was sent. When
+such a bound ends a call that waits for room, the client sends the stream again and waits again. A
+call that ends before the last frame arrived changes nothing and releases what the leader staged for
+it. Once the whole
 archive arrived, the restore goes on without the call.
 [Backup And Restore](backup-and-restore.md#restoring) describes restores.
 
@@ -591,6 +593,23 @@ stays changed. The client sends a `DELETE` again on its next session, and leaves
 caller, because running one twice could correct a row twice. See
 [Changing State](./state-inspection.md#changing-state) and [State Change
 Report](./client-session-protocol.md#state-change-report).
+
+## Memory Warnings
+
+A `COMMIT`, or a statement that changes a graph on its own, returns the typed
+`CommandOutcome.memory_warnings` when the memory planned for the change does not fit a server or is not
+known yet. The change is made all the same, and the warnings are part of the recorded outcome, so a client
+that asks again under the same execution reference gets the same ones. See [When Nervix
+Warns](./memory-planning.md#when-nervix-warns) and [Memory
+Warnings](./client-session-protocol.md#memory-warnings).
+
+## Domain Memory
+
+`DESCRIBE DOMAIN` returns the typed `CommandOutcome.domain_memory`: what is planned for the domain's graph
+beside what every server measured for it. A server that gave no answer is named with the reason. The report is
+a read, so nothing records it, and each `DESCRIBE DOMAIN` asks the servers again. See [Read What A Graph
+Holds](./memory-planning.md#read-what-a-graph-holds) and [Domain
+Memory](./client-session-protocol.md#domain-memory).
 
 ## Listener Lifetimes
 

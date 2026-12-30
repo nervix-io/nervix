@@ -29,9 +29,12 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Detected or overridden node CPU/memory, committed capability rolls, negotiated peer receive bounds and proportional placement | `Node Settings` → `Committed Node Capabilities`, then `Placement` → `Capacity At The Load Tier` |
 | Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), the FIPS image's model library policy, operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
 | How much more memory a node can take now and which limit leaves the least, in `DESCRIBE CLUSTER`, `SHOW NODES` and the `nervix_physical_memory_*` metrics | `Sizing A Node` → `How Much Room A Server Has` |
+| What each graph node can hold by its declared limits, `MEMORY REQUEST`, how a server is chosen by it, the warnings of a `COMMIT` that does not fit, and the `memory plan:` of `DESCRIBE TRANSACTION` and `DESCRIBE DOMAIN` | `Planning Memory For A Graph` |
+| What a graph and each of its nodes hold now, beside the request and the limit, what is shared, which connector buffers nobody measures and why a figure reads `at least`, in the `memory now:` of `DESCRIBE DOMAIN` and in Prometheus | `Planning Memory For A Graph` → `Read What A Graph Holds`, then `Metrics And Observability` → `Measured Memory Of A Graph` |
 | Which memories a server has, how two equal GPUs are told apart, GPU partitions and GPUs that use the server's RAM | `Node Settings` → `Physical Memory` |
 | Executor CPU semaphore permits, memory ceilings, runtime threads and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |
+| Cluster-wide WebSocket endpoint frame and message limits, startup checks and Data backpressure | `Node Settings` → `Listener Bounds`, then `Ingestors` → `WEBSOCKETS ENDPOINT` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
 | Preparing or moving the secret used for private lookups, including HashiCorp Vault Transit and Azure Key Vault wrapping | `Storage Keys` → `Protecting The Metadata Secret` |
 | Internal/wire schemas, schema evolution, codecs, JAQ, Protobuf, and type mapping | `Schemas And Codecs` and `Control Plane` |
@@ -56,12 +59,13 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Processor and emitter input attachment, its body-clause position and default | `Runtime Nodes` → `Shared input and parametrization contracts`, and `Emitters` → `Statement heads and external names` |
 | Timed generation from materialized state | `Plexus Overview` and `Examples` |
 | Emitter transports, publishing modes, confirmation windows/timeouts, retry pacing, headers, direct values, flush/commit, and ACK behavior | `Emitters` |
-| Concurrent requests shared by emitters of a named HTTP or ClickHouse client, changing `MAX REQUESTS`, and when a deadline starts | `Database Client Connection Pools` → `Limiting active requests` |
+| Concurrent requests shared by emitters of a named HTTP, ClickHouse, Elasticsearch or Snowflake client, changing `MAX REQUESTS`, and when a deadline starts | `Database Client Connection Pools` → `Limiting active requests` |
 | Emitter batching legality, compatible membership, encoded limits, native containers, retained retries and measured sizing | `Emitters` → `Batching`, then [Emitter Batching](../../../../docs/src/emitter-batching.md) and `Metrics And Observability` → `Emitter payload preparation` |
 | Emitter envelope clauses and `PROPERTIES`: timestamps, flags, delays, reply targets and message identities a transport carries beside each payload | `Emitters` → `Envelope clauses`, then `Connector Capabilities` |
 | MongoDB collection names and implicit creation on the first write, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
 | MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
+| Snowflake names and their case, grants, access tokens and their rotation, the check of the table and its columns, value types and native arrays, request size and list limits, lost answers and request IDs, and which codes reject a row, show the emitter as misconfigured or retry | `Emitters` → `Snowflake`, `Database Client Connection Pools`, then `Connector Capabilities` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
 | Domain `PROMETHEUS ENDPOINT` scraping, `PROMETHEUS EXPOSITION EMITTER` (`COUNTER`, `GAUGE`, `HISTOGRAM BUCKETS`), `MAX SERIES`, unquoted `VALUES { value = ... }`, `LABELS`, failover counter resets and `DESCRIBE EMITTER` `exposition_series` | `Metrics And Observability` → `Domain Prometheus Endpoints`, `Emitters` → `Prometheus`, then `Connector Capabilities` → `PROMETHEUS EXPOSITION` |
 | Partition declarations, execution units, ingestor and emitter instances, hop classes and repartitioning | `Partitioned Branches` |
@@ -169,7 +173,7 @@ Use separate execution phases so transaction and active-domain rules stay clear.
    mixed `CREATE`, supported model `ALTER`, and `DROP`. Each statement is preflighted against the
    queued prefix without applying its effect; a rejection can be corrected before commit. Queued
    model mutations report their own preflighted quiesce levels, and `COMMIT` reports only the
-   maximum level actually executed. `CREATE DOMAIN`, `CREATE USER`, `START`, `STOP`, other
+   maximum level actually executed. `CREATE DOMAIN`, `CREATE USER`, `START`, `STOP`, `SYNC`, other
    read-only statements, subscriptions, domain clock attachment, uploads, backups, restores, and
    node administration remain outside the transaction.
    `DESCRIBE TRANSACTION;` and `SHOW TRANSACTIONS;` run on their own beside an open transaction;
@@ -389,26 +393,26 @@ connection, retry and deadline limits.
   [Finishing an emitter](../../../../docs/src/connector-contract.md#finishing-an-emitter).
   For NATS client authentication, secret inspection and mounted credentials, read
   [Ingestors → NATS](../../../../docs/src/ingestors.md#nats) before choosing a client CONFIG key.
-- CLIENT, ClickHouse, Postgres, MySQL, and MongoDB emitters declare `BATCH MAX MESSAGES <n> MAX SIZE
-  <bytes>` before `FLUSH`; other supported emitters may, with `MAX MESSAGES` from 1 to 65,536, a positive
-  whole-unit `MAX SIZE`, at most `1MiB` for SQS, `ON EMITTING BATCH` in a batching Sentry
-  emitter's codec, and `BATCH MESSAGE` in a batching emitter's protobuf codec. A batching Kafka,
-  Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS, Sentry or Syslog emitter publishes each run of
-  compatible records from successive Arrow carriers in one flush, one source relay and one exact
-  branch (or unparametrized source) as one payload. For JAQ JSON and CBOR, use `ON INGESTION '.'`
-  to read each object in a value sequence as a message. Use `ON EMITTING BATCH` when the receiver
-  expects one wrapper value. Choose the program for the codec's
-  [batch container](../../../../docs/src/schemas-and-codecs.md#batch-containers).
-  `MAX SIZE` is the exact encoded payload length, including
-  escaping, the container and any transformation expansion; an oversize candidate is halved, and a
-  record that alone exceeds it goes to the emitter's error arms as a `validation` error, so leave
-  headroom for the largest record rather than sizing it to a typical one. A failing `ON EMITTING
-  BATCH` rejects every member of that batch with one shared error reference. A payload whose outcome
-  is unknown is retried with the same bytes and members, so consumers deduplicating a retry see a
-  whole repeated batch, never a regrouped one. Keep `MAX SIZE` below the destination's own message
-  limit with room for the key, headers or attributes written around the payload: a batch message
-  over a limit the client can see (Kafka, MQTT, NATS, Pulsar, SQS) is rejected with every member as
-  a `refused` `publish` error, as is one a Pulsar topic's own `maxMessageSize` refuses under `MODE
+- CLIENT, ClickHouse, Postgres, MySQL, MongoDB, Elasticsearch and Snowflake emitters declare `BATCH
+  MAX MESSAGES <n> MAX SIZE <bytes>` before `FLUSH`; other supported emitters may, with `MAX
+  MESSAGES` from 1 to 65,536, a positive whole-unit `MAX SIZE`, at most `1MiB` for SQS,
+  `ON EMITTING BATCH` in a batching Sentry emitter's codec, and `BATCH MESSAGE` in a batching
+  emitter's protobuf codec. A batching Kafka, Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS,
+  Sentry or Syslog emitter publishes each run of compatible records from successive Arrow carriers
+  in one flush, one source relay and one exact branch (or unparametrized source) as one payload. For
+  JAQ JSON and CBOR, use `ON INGESTION '.'` to read each object in a value sequence as a message.
+  Use `ON EMITTING BATCH` when the receiver expects one wrapper value. Choose the program for the
+  codec's [batch container](../../../../docs/src/schemas-and-codecs.md#batch-containers). `MAX SIZE`
+  is the exact encoded payload length, including escaping, the container and any transformation
+  expansion; an oversize candidate is halved, and a record that alone exceeds it goes to the
+  emitter's error arms as a `validation` error, so leave headroom for the largest record rather than
+  sizing it to a typical one. A failing `ON EMITTING BATCH` rejects every member of that batch with
+  one shared error reference. A payload whose outcome is unknown is retried with the same bytes and
+  members, so consumers deduplicating a retry see a whole repeated batch, never a regrouped one.
+  Keep `MAX SIZE` below the destination's own message limit with room for the key, headers or
+  attributes written around the payload: a batch message over a limit the client can see (Kafka,
+  MQTT, NATS, Pulsar, SQS) is rejected with every member as a `refused` `publish` error, as is one a
+  Pulsar topic's own `maxMessageSize` refuses under `MODE
   ACK` and one whose body RabbitMQ refuses as larger than its `max_message_size`. RabbitMQ counts
   the body alone, so a `MAX SIZE` no larger than `max_message_size` suffices there; see
   [Emitters](../../../../docs/src/emitters.md#broker-and-message-emitters). A ClickHouse, Postgres,
@@ -417,12 +421,13 @@ connection, retry and deadline limits.
   statement text and bound values, or the member documents — is at most `MAX SIZE`; a row that alone
   exceeds it goes to the emitter's error arms as a `validation` error. MySQL also caps each insert
   at the rows whose placeholders fit 65,535, and a MongoDB document above 16 MiB is rejected before
-  its write; see [Database writes](../../../../docs/src/emitters.md#database-writes). A batching
-  OTEL emitter bounds each export request by the number of successfully mapped source records and
-  the exact uncompressed protobuf size, including resource and scope. An oversized candidate is
-  divided and an oversized singleton goes to the emitter's error arms; without the clause,
-  OTEL keeps one export request per pending Arrow batch. Unlike the database emitters, an OTEL
-  request never combines records of two Arrow batches, with or without the clause. A receiver's
+  its write. A Snowflake insert counts its whole JSON request and holds at most 200,000 elements of
+  one list column; see [Database writes](../../../../docs/src/emitters.md#database-writes). A
+  batching OTEL emitter bounds each export request by the number of successfully mapped source
+  records and the exact uncompressed protobuf size, including resource and scope. An oversized
+  candidate is divided and an oversized singleton goes to the emitter's error arms; without the
+  clause, OTEL keeps one export request per pending Arrow batch. Unlike the database emitters, an
+  OTEL request never combines records of two Arrow batches, with or without the clause. A receiver's
   HTTP `413` is not retried or divided, so keep `MAX SIZE` within the receiver's limit. With or
   without the clause, a request whose outcome is unknown, such as one that timed out or lost its
   response, is retried with the same bytes and records rather than prepared again. A batching
@@ -978,7 +983,7 @@ Choose checks relevant to the configured graph:
   After a terminal failed restore, restore into a fresh target name.
   Restore metadata preparation has a separate per-node `restore_metadata` memory grant, defaulting
   to 2 GiB and admitted before decoding or planning. Native lifecycle, Kafka, deduplicator and
-  window checkpoints stream through quota-owned files and 64 KiB windows with a fixed 2 MiB bulk
+  window checkpoints are converted on disk and sent in 64 KiB chunks with a fixed 2 MiB bulk
   I/O grant per operation, so a keyspace or window larger than the 32 MiB bulk budget restores; a
   deduplicator conversion also charges its resident keyspace to `restore_metadata` while it runs.
   Observe `nervix_execution_memory_reserved_bytes` by class; database and runtime `START` memory
@@ -994,6 +999,8 @@ Choose checks relevant to the configured graph:
   `DESCRIBE DOMAIN` inspect placement coverage, hop classes, effective policies, exact unit
   groups, their hosts, and domain-wide scope, and for a node rule its selector, the nodes it
   matches, each unit's satisfaction and the units violating or waiting for it.
+- `DESCRIBE DOMAIN;` also shows what is planned for each graph node under `memory plan:`, and under
+  `memory now:` what it holds on every server, whichever node answers.
 - `DESCRIBE RELOCATION ...;` shows the unit, quiesce level, gated relays, corridor coverage, and
   unsatisfied preferences a `RELOCATE` with the same clauses would execute, without moving
   anything.
@@ -1041,11 +1048,11 @@ Choose checks relevant to the configured graph:
   joins, or by its startup checks, names the setting and both values; read
   [Node Settings](https://docs.nervix.io/node-settings.html) directly for the rules, which is
   outside the curated Plexus index.
-- `SHOW OPERATIONS;` lists every operation that waits with no time limit, such as a `STOP`, with the
-  id `CANCEL '<id>';` and `ENFORCE '<id>';` end it by. A `DELETE ... STATE` or `UPDATE ... STATE` that
-  waits is not listed: Ctrl-C in the CLI, the end of its session or its `CANCEL AFTER <duration>` ends
-  it. Write one when a host library or the web console sends the statement, which cannot end it
-  otherwise.
+- `SHOW OPERATIONS;` lists every operation that waits with no time limit, a `STOP` or a `SYNC`, with
+  the id that ends it: `CANCEL '<id>';` calls either off, and `ENFORCE '<id>';` forces a `STOP`
+  through. A `DELETE ... STATE` or `UPDATE ... STATE` that waits is not listed: Ctrl-C in the CLI,
+  the end of its session or its `CANCEL AFTER <duration>` ends it. Write one when a host library or
+  the web console sends the statement, which cannot end it otherwise.
 - `SHOW TRANSACTIONS;` checks open/committing progress and retained commit, revert, failure, or
   expiry outcomes.
 - Recover an interrupted command under its original execution reference. A transaction's state

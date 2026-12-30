@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -151,6 +151,8 @@ const KAFKA_CLIENT_THREAD_START: DeclaredWait = DeclaredWait {
 const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("unadmitted_position"),
+            counting: BufferCounting::NoData,
             holds: "an inherited consumer group's unadmitted native partition position",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
@@ -161,6 +163,8 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("read_failure"),
+            counting: BufferCounting::NoData,
             holds: "a read failure report after a gathered prefix",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
@@ -171,6 +175,8 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("prefetch_queue"),
+            counting: BufferCounting::Unknown,
             holds: "messages librdkafka prefetches for one consumer across its partitions: \
                     queued.max.messages.kbytes (default 65536 KiB of 1000 bytes) and \
                     queued.min.messages per partition (default 100000); a fetch sent below the \
@@ -183,6 +189,8 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("rebalance"),
+            counting: BufferCounting::NoData,
             holds: "a consumer-group rebalance taken from the driver before its native reply",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
@@ -196,6 +204,8 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         // group commit at a time; an emitter's producer looks its partitions up one publish at a
         // time; a client's destruction runs only once those jobs gave its last handle back.
         DeclaredBuffer {
+            name: BufferName::new("control_jobs"),
+            counting: BufferCounting::NoData,
             holds: "admitted synchronous control jobs waiting for or holding a connector worker",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
@@ -292,6 +302,8 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("metadata_response"),
+            counting: BufferCounting::Unknown,
             holds: "native topic metadata response for verification or PARTITION FROM BRANCH, at \
                     most receive.message.max.bytes (default 100000000)",
             bound: BufferBound::Bounded {
@@ -300,6 +312,8 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("send_queue"),
+            counting: BufferCounting::Unknown,
             holds: "records the producer queues under ACK: queue.buffering.max.kbytes (default \
                     1048576 KiB) and queue.buffering.max.messages (default 100000)",
             bound: BufferBound::Bounded {
@@ -308,6 +322,8 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("send_queue"),
+            counting: BufferCounting::Unknown,
             holds: "records the producer queues under NO ACK: queue.buffering.max.kbytes (default \
                     1048576 KiB) and queue.buffering.max.messages (default 100000)",
             bound: BufferBound::Bounded {
@@ -316,6 +332,8 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("unconfirmed_records"),
+            counting: BufferCounting::NoData,
             holds: "records awaiting confirmation under ACK",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("ACK PARALLEL MAX"),
@@ -575,9 +593,16 @@ impl IngestorDeclaration for KafkaTopicIngestor {
             DeclaredDelivery::ACK_PARALLEL,
         ],
         quiesce: &[DeclaredQuiesce::SUSPEND],
-        // The broker keeps every record until the consumer fetches it, so the host reads only what
-        // its allowance admits.
-        rate_limit: crate::RateLimitDeclaration::PauseAndSkip,
+        // Each returned partition seeks back to its earliest returned record and pauses fetching
+        // until the pause ends; no offset at or past the stop is stored or committed.
+        rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
+            returns: crate::RateLimitReturn::Return {
+                guarantee: "each assigned returned partition has been paused and sought back to \
+                            its earliest returned record, consumer-group return floors hold that \
+                            position across reassignments until a commit passes it, and no offset \
+                            at or past the stop is stored or committed",
+            },
+        },
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",
             name: LocatorName::External(KafkaTopicName::DECLARATION),

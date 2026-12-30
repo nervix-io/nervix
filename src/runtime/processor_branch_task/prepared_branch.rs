@@ -60,7 +60,6 @@ impl ProcessorBranchLifetime {
         }
     }
 }
-
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -75,6 +74,7 @@ pub(in crate::runtime) async fn spawn_processor_branch_task(
     pending_materialized: VecDeque<PendingMaterializedBatch>,
     lifetime: ProcessorBranchLifetime,
     incarnation: u64,
+    wasm_generation: BranchWasmGeneration,
 ) -> error_stack::Result<ProcessorBranchTask, ProcessorBranchTaskError> {
     // A WASM reset's rebuilds build branches whose guest their task instantiates later, so a build
     // here waits for no capacity in the unit's loop; the record path and a partition move build
@@ -85,10 +85,11 @@ pub(in crate::runtime) async fn spawn_processor_branch_task(
         key,
         lifetime,
         incarnation,
+        wasm_generation,
         &RetainedStateOpening::OnNodeExecutor,
     )
     .await?;
-    Ok(branch.start(pending_materialized))
+    Ok(branch.start(pending_materialized, None))
 }
 
 /// A processor branch built from its plan and not started yet.
@@ -139,6 +140,7 @@ impl PreparedProcessorBranch {
         key: Option<BranchKey>,
         lifetime: ProcessorBranchLifetime,
         incarnation: u64,
+        wasm_generation: BranchWasmGeneration,
         opening: &RetainedStateOpening,
     ) -> error_stack::Result<Self, ProcessorBranchTaskError> {
         let published_template = if matches!(lifetime, ProcessorBranchLifetime::Appeared) {
@@ -166,6 +168,7 @@ impl PreparedProcessorBranch {
                 &context.domain,
                 key,
                 incarnation,
+                wasm_generation,
                 opening,
             )
             .await
@@ -178,7 +181,7 @@ impl PreparedProcessorBranch {
         if let ProcessorBranchLifetime::Appeared = lifetime
             && let Some(node) = branch.processors.get_mut(&processor)
         {
-            node.begin_branch_state(context.runtime_handle.executor())
+            node.begin_branch_state(&branch.executor)
                 .change_context_lazy(|| ProcessorBranchTaskError::InitializeWindow {
                     branch: BranchScope::from(&branch_key),
                 })?;
@@ -215,6 +218,7 @@ impl PreparedProcessorBranch {
     pub(in crate::runtime) fn start(
         self,
         pending_materialized: VecDeque<PendingMaterializedBatch>,
+        claim_rest: Option<(BranchRestControl, BranchRestWait)>,
     ) -> ProcessorBranchTask {
         let Self {
             context,
@@ -224,15 +228,25 @@ impl PreparedProcessorBranch {
             claimed,
             claimed_copy,
         } = self;
+        let (claim_rest_control, claim_rest_wait) = match claim_rest {
+            Some((control, wait)) => (Some(control), Some(wait)),
+            None => (None, None),
+        };
         let processor = branch.owner.node.identifier.clone();
+        let mut wasm_generation = None;
         if let Some(node) = branch.processors.get_mut(&processor) {
             node.pending_materialized = pending_materialized;
+            wasm_generation = node.wasm_generation();
         }
         let (input_tx, input_rx) = mpsc::channel(PROCESSOR_HANDOFF_CAPACITY);
         let (command_tx, command_rx) = mpsc::channel(PROCESSOR_HANDOFF_CAPACITY);
         let (snapshot_shutdown_tx, _) = watch::channel(false);
         let spawned = match branch.processors.get(&processor) {
-            Some(node) => node.spawn_snapshot_task(&context.runtime_handle, &snapshot_shutdown_tx),
+            Some(node) => node.spawn_snapshot_task(
+                &context.runtime_handle,
+                &snapshot_shutdown_tx,
+                &context.saves,
+            ),
             None => SpawnedSnapshotTask {
                 task: None,
                 requests: None,
@@ -270,8 +284,11 @@ impl PreparedProcessorBranch {
             context,
             identity,
             branch,
-            input_rx,
-            commands,
+            BranchTaskChannels {
+                input: input_rx,
+                commands,
+                claim_rest: claim_rest_wait,
+            },
             quiesce_counters,
             snapshot_task,
         ));
@@ -281,6 +298,8 @@ impl PreparedProcessorBranch {
             delivery_lifetime,
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: awaited_listing.map(ContinuedCopy::HeldRows),
+            wasm_generation,
+            claim_rest: claim_rest_control,
             claimed,
             claimed_copy,
         }

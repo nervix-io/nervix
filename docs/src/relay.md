@@ -372,13 +372,15 @@ ALTER RELAY notifications
 ```
 
 The available operations are `SET CAPACITY`, `SET SCHEMA`, `SET PARAMETRIZED BY`, `SET UNPARAMETRIZED`,
-`SET MATERIALIZED STATE LAST BY TIMESTAMP`, and `DROP MATERIALIZED STATE`. Dropping materialized
-state when it is not configured is an error. The registry validates the complete resulting graph,
+`SET MATERIALIZED STATE LAST BY TIMESTAMP`, `DROP MATERIALIZED STATE`, `SET MEMORY REQUEST <bytes>` and
+`DROP MEMORY REQUEST`. Dropping materialized state when it is not configured is an error. Dropping a
+memory request that is not written changes nothing. The registry validates the complete resulting graph,
 so schema or parametrization changes must be submitted in the same transaction as every dependent model
 change needed to make the candidate graph valid.
 
 Capacity changes are dynamically applied to a running domain without replacing the owner buffer
-or its buffered batches. Schema and parametrization changes use domain pause because Arrow schemas and
+or its buffered batches. A memory request changes only what is [planned](memory-planning.md) for the
+relay, so its change touches nothing that runs. Schema and parametrization changes use domain pause because Arrow schemas and
 parametrizations are compiled into producers and consumers. Materialized-state add/drop uses entity
 pause: Nervix gates and drains the relay, changes the relay's state-replica membership without
 replacing its owner buffer, advances the state epoch observed by readers, and releases the gate.
@@ -627,8 +629,8 @@ Current semantics:
   [dependency policy](processors.md#materialized-relay-state) decides what happens then:
   `REQUIRED WAIT` holds the record until the entry is there, `REQUIRED SKIP` drops it, and `DEFAULT`
   binds its constants
-- materialized state is persisted to Fjall
-- persisted snapshots are replicated to scheduler-selected state replicas
+- the owner saves the entries to its disk and copies each save to the relay's state replicas, as
+  [Saving State](shutdown.md#saving-state) describes
 - when the parametrizer partition removes a branch, by its TTL or by the limit, Nervix deletes the
   branch's materialized entry and replicates that deletion
 - [`DELETE RELAY ... MATERIALIZED STATE record`](#delete-materialized-records) deletes entries while
@@ -780,7 +782,8 @@ the domain is stopped and for a partition whose node is gone. Ctrl-C, the end of
 `CANCEL AFTER <duration>` ends it early. The records that went by then stay deleted, and the reply
 names the partitions that did not finish. The records go from memory at once and from the saved
 state with the next snapshot, so a record can come back when the node that ran the partition is lost
-before that. [Changing State](state-inspection.md#changing-state) describes this, alterations and
+before that. A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) after the statement saves the
+change at once. [Changing State](state-inspection.md#changing-state) describes this, alterations and
 moves that meet the statement, and the complete reply. The statement cannot be part of a `BEGIN ...
 COMMIT` transaction.
 
@@ -819,9 +822,10 @@ branch by fingerprint, and the other branches are corrected. [What A `SET` List
 Writes](state-inspection.md#what-a-set-list-writes) has the complete rules.
 
 In everything else the statement works as [`DELETE`](#delete-materialized-records) does: the
-condition, the reply with one line for each partition, the waits, the three ways to end it early, and
-no place in a transaction. A correction that was not saved yet goes with the node that ran the
-partition when that node is lost.
+condition, the reply with one line for each partition, the waits, the three ways to end it early,
+and no place in a transaction. A correction that was not saved yet goes with the node that ran the
+partition when that node is lost. A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) after
+the statement saves and copies it at once.
 
 ### Describe A Relay's State
 
@@ -851,7 +855,9 @@ This is still recovery-oriented state, not transactional exactly-once storage.
 
 ## Runtime Capacity And Snapshots
 
-Nervix resolves materialized row-view metadata against Data at both capture and restore. The same bound applies to branch identity metadata; streamed record sections remain
-independently charged and bounded. Temporary snapshots use the node's validated staging quotas,
-and chunk readers and writers use the executor bulk chunk bound. Configure these capacities and
+Nervix resolves materialized row-view metadata against Data at both capture and restore. The same
+bound applies to branch identity metadata; streamed record sections remain independently charged and
+bounded. Temporary snapshots use the node's [staging
+area](backup-and-restore-architecture.md#staging-room), and chunk readers and writers use the
+executor bulk chunk bound. Configure these capacities and
 remote delivery timing through [Node Settings](node-settings.md#data-plane-runtime-policy-and-capacity).

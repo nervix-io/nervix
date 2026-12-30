@@ -156,7 +156,6 @@ impl ConnectionFailureReason {
             | TransportError::StaleRoute { .. }
             | TransportError::InvalidServerName(_)
             | TransportError::InvalidOptions { .. }
-            | TransportError::BulkReceiveWindowUnbacked { .. }
             | TransportError::Encode(_)
             | TransportError::Decode(_)
             | TransportError::RemoteRejected { .. }
@@ -221,7 +220,6 @@ impl StreamResetReason {
             | TransportError::Decode(_)
             | TransportError::Http(_)
             | TransportError::InvalidOptions { .. }
-            | TransportError::BulkReceiveWindowUnbacked { .. }
             | TransportError::InvalidServerName(_)
             | TransportError::Settings
             | TransportError::InvalidConnectionSlot { .. }

@@ -23,13 +23,15 @@ use nervix_models::{
     ClientBatchDefect, ClientConsumerLimits, ClientOutcomeUncertainty, ClientProcessingFailure,
     ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
     ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome,
-    ClientSubmissionRefusal, ClusterStatus, CommandExecutionReference, DomainClockObservation,
-    DomainClockObservedState, DomainClockTickObservation, DropReport, MessageErrorClass, ModelKind,
-    ModelName, NodeRef, NodeStopReport, ParseAsType, PartitionChangeOutcome, PlacementPolicy,
+    ClientSubmissionRefusal, ClusterStatus, CommandExecutionReference, ControlGroup,
+    CrowdedParametrizer, DomainClockObservation, DomainClockObservedState,
+    DomainClockTickObservation, DropReport, MemoryFigure, MemoryRoom, MemoryRoomBound,
+    MemoryWarnings, MessageErrorClass, ModelKind, ModelName, NodeRef, NodeShortfall,
+    NodeStopReport, ParseAsType, PartitionChangeOutcome, PlacementPolicy, PlanBasis, PlannedMemory,
     ReportedError, RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive, RestoreMode,
     RestoreReport, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
-    RestoredUsers, SchemaField, StateChangeReport, StopEnding, StopReport, StopRequestId,
-    Timestamp,
+    RestoredUsers, SchemaField, ServerShortfall, StateChangeReport, StopEnding, StopReport,
+    StopRequestId, SyncCancellation, SyncEnding, SyncLevel, SyncReplicas, SyncTarget, Timestamp,
 };
 
 use super::{
@@ -63,6 +65,9 @@ use crate::{
     UploadDisposition, UploadFailure, UploadFrame, UploadMessage, UploadReply, UploadReplyFrame,
     UploadStart, VerifiedFrame, producer::wire_refusal, restore::RestoreChunk, wire,
 };
+
+mod domain_memory;
+mod sync_report;
 
 /// The corpus opening's pacing: values distinct from every default and from each other, and a
 /// retry validity the node may not know yet.
@@ -115,6 +120,22 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             id,
             ReplyBody::Command(Box::new(command_outcome(disposition))),
         )
+    };
+    let two = NonZeroU32::new(2).assured("literal nonzero");
+    let sync = |id: u64, level: SyncLevel, ending: SyncEnding| {
+        let disposition = if ending.is_reached() {
+            CommandDisposition::Completed {
+                already_existed: false,
+            }
+        } else {
+            CommandDisposition::Failed
+        };
+        let mut outcome = command_outcome(disposition);
+        // Nothing of a SYNC is recorded, so no reply reads its outcome back from a record.
+        outcome.origin = OutcomeOrigin::Executed;
+        let report = crate::command_reports::sync_report::tests::sync_example(level, ending);
+        outcome.sync_report = Some(Box::new(report));
+        reply(id, ReplyBody::Command(Box::new(outcome)))
     };
     let client = |index: usize| {
         client_messages()[index]
@@ -570,6 +591,19 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         (
+            "server_command_domain_memory.nxsm",
+            reply(
+                50,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.domain_memory = Some(Box::new(crate::domain_memory::tests::example()));
+                    outcome
+                })),
+            ),
+        ),
+        (
             "server_command_drop_report.nxsm",
             reply(
                 32,
@@ -604,6 +638,21 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
         (
             "server_command_user_not_found.nxsm",
             command(1, CommandDisposition::UserNotFound(name("operator"))),
+        ),
+        (
+            "server_command_unchanged.nxsm",
+            command(1, CommandDisposition::Unchanged),
+        ),
+        (
+            "server_command_user_access_self_target.nxsm",
+            command(
+                1,
+                CommandDisposition::UserAccessSelfTarget(name("operator")),
+            ),
+        ),
+        (
+            "server_command_last_enabled_user.nxsm",
+            command(1, CommandDisposition::LastEnabledUser),
         ),
         (
             "server_command_inferencer_state.nxsm",
@@ -705,6 +754,20 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                             crate::StateInspectionRejection::NotReady.into(),
                         ),
                     }));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_memory_warnings.nxsm",
+            reply(
+                49,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.memory_warnings =
+                        Some(Box::new(crate::memory_plan::tests::warnings_example()));
                     outcome
                 })),
             ),
@@ -1012,6 +1075,56 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                     ));
                     outcome
                 })),
+            ),
+        ),
+        (
+            "server_command_sync_cancelled_after_limit.nxsm",
+            sync(
+                36,
+                SyncLevel::InMemory(SyncReplicas::Count(NonZeroU32::MAX)),
+                SyncEnding::Cancelled(SyncCancellation::Limit {
+                    after: Duration::new(90, 1),
+                }),
+            ),
+        ),
+        (
+            "server_command_sync_cancelled_by_leadership_loss.nxsm",
+            sync(
+                37,
+                SyncLevel::Durable(SyncTarget::Owner),
+                SyncEnding::Cancelled(SyncCancellation::LeadershipLost),
+            ),
+        ),
+        (
+            "server_command_sync_cancelled_by_stop.nxsm",
+            sync(
+                38,
+                SyncLevel::InMemory(SyncReplicas::All),
+                SyncEnding::Cancelled(SyncCancellation::DomainStopped),
+            ),
+        ),
+        (
+            "server_command_sync_cancelled_on_request.nxsm",
+            sync(
+                39,
+                SyncLevel::Durable(SyncTarget::Replicas(SyncReplicas::Count(two))),
+                SyncEnding::Cancelled(SyncCancellation::Requested),
+            ),
+        ),
+        (
+            "server_command_sync_failed.nxsm",
+            sync(
+                40,
+                SyncLevel::Durable(SyncTarget::Replicas(SyncReplicas::All)),
+                SyncEnding::Failed,
+            ),
+        ),
+        (
+            "server_command_sync_reached.nxsm",
+            sync(
+                41,
+                SyncLevel::Durable(SyncTarget::Owner),
+                SyncEnding::Reached,
             ),
         ),
         (
@@ -1405,8 +1518,8 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             reply(
                 20,
                 ReplyBody::SubmissionRowsPart(Box::new(crate::SubmissionRowsPart {
-                    row_count: std::num::NonZeroU32::new(5).unwrap(),
-                    total_results: std::num::NonZeroU32::new(3).unwrap(),
+                    row_count: std::num::NonZeroU32::new(7).unwrap(),
+                    total_results: std::num::NonZeroU32::new(5).unwrap(),
                     offset: 0,
                     incomplete: vec![
                         ClientRowOutcome {
@@ -1420,6 +1533,18 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                         ClientRowOutcome {
                             row: 4,
                             result: ClientRowResult::Interrupted,
+                        },
+                        ClientRowOutcome {
+                            row: 5,
+                            result: ClientRowResult::Throttled {
+                                retry_after: nervix_models::DurationValue::from_nanoseconds(
+                                    250_000_000,
+                                ),
+                            },
+                        },
+                        ClientRowOutcome {
+                            row: 6,
+                            result: ClientRowResult::NotTaken,
                         },
                     ],
                 })),
@@ -1966,8 +2091,8 @@ fn backup_archive() -> BackupArchiveSummary {
     }
 }
 
-/// A restore report of every step kind and outcome, user counts at the edges of their range, and
-/// a domain restored under another name.
+/// A restore report of every step kind and outcome, user counts at the edges of their range, a
+/// domain restored under another name, and what a server lacked for it.
 fn restore_report() -> RestoreReport {
     RestoreReport {
         mode: RestoreMode::Apply,
@@ -1990,6 +2115,24 @@ fn restore_report() -> RestoreReport {
                 status: nervix_models::DomainStatus::Stopped,
                 start_version: 4,
                 planned_models: None,
+                applied_memory_warnings: Some(MemoryWarnings {
+                    shortfalls: vec![ServerShortfall {
+                        server: name("node-1"),
+                        room: MemoryRoom {
+                            bytes: 0,
+                            bound: MemoryRoomBound::AvailableRam,
+                            missing: Vec::new(),
+                        },
+                        nodes: vec![NodeShortfall {
+                            node: NodeRef::new(ModelKind::Relay, name::<ModelName>("orders")),
+                            units: non_zero(2),
+                            planned: PlannedMemory::AtLeast(1 << 20),
+                            basis: PlanBasis::Maximum,
+                            elsewhere: None,
+                        }],
+                    }],
+                    ..MemoryWarnings::default()
+                }),
             },
             RestoredDomain {
                 source: name("analytics"),
@@ -1999,6 +2142,7 @@ fn restore_report() -> RestoreReport {
                 status: nervix_models::DomainStatus::Stopped,
                 start_version: 4,
                 planned_models: None,
+                applied_memory_warnings: None,
             },
         ],
         steps: vec![
@@ -2116,9 +2260,12 @@ fn cells(values: CellsView<'_>, fields: &[SchemaField]) -> String {
 fn disposition(disposition: &CommandDisposition) -> &'static str {
     match disposition {
         CommandDisposition::Completed { .. } => "completed",
+        CommandDisposition::Unchanged => "unchanged",
         CommandDisposition::Failed => "failed",
         CommandDisposition::UserNotFound(_) => "user_not_found",
         CommandDisposition::PasswordProfileRefused(_) => "password_profile_refused",
+        CommandDisposition::UserAccessSelfTarget(_) => "user_access_self_target",
+        CommandDisposition::LastEnabledUser => "last_enabled_user",
         CommandDisposition::NotLeader(_) => "not_leader",
         CommandDisposition::TransactionDetached { .. } => "transaction_detached",
         CommandDisposition::TransactionTakenOver { .. } => "transaction_taken_over",
@@ -2423,18 +2570,33 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
                         part.row_count, part.total_results, part.offset
                     ));
                     for row in &part.incomplete {
-                        let (cause, message) = match &row.result {
+                        let (cause, message, retry_after) = match &row.result {
                             ClientRowResult::Failed {
                                 failure: ClientProcessingFailure::AckTimedOut,
                                 message,
-                            } => ("ack_timed_out", message.as_str()),
+                            } => ("ack_timed_out", message.as_str(), None),
                             ClientRowResult::Failed {
                                 failure: ClientProcessingFailure::Rejected,
                                 message,
-                            } => ("rejected", message.as_str()),
-                            ClientRowResult::Interrupted => ("interrupted", ""),
+                            } => ("rejected", message.as_str(), None),
+                            ClientRowResult::Interrupted => ("interrupted", "", None),
+                            ClientRowResult::Throttled { retry_after } => {
+                                ("throttled", "", Some(retry_after.nanoseconds()))
+                            }
+                            ClientRowResult::NotTaken => ("not_taken", "", None),
                         };
-                        lines.push(format!("ROW {} {cause} message={}", row.row, text(message)));
+                        match retry_after {
+                            Some(nanos) => lines.push(format!(
+                                "ROW {} {cause} retry_after_nanos={nanos} message={}",
+                                row.row,
+                                text(message)
+                            )),
+                            None => lines.push(format!(
+                                "ROW {} {cause} message={}",
+                                row.row,
+                                text(message)
+                            )),
+                        }
                     }
                 }
                 ReplyBody::CloseIngestor(outcome) => {
@@ -2845,6 +3007,12 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
         CommandDisposition::PasswordProfileRefused(reason) => {
             lines.push(format!("PASSWORD_PROFILE_REFUSED reason={reason:?}"));
         }
+        CommandDisposition::UserAccessSelfTarget(name) => {
+            lines.push(format!("USER_ACCESS_SELF_TARGET name={name}"));
+        }
+        CommandDisposition::LastEnabledUser => {
+            lines.push("LAST_ENABLED_USER".to_string());
+        }
         CommandDisposition::NotLeader(LeaderRedirect {
             leader: Some(leader),
         }) => {
@@ -2903,8 +3071,17 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
     if let Some(report) = &outcome.state_change {
         render_state_change(report, lines);
     }
+    if let Some(warnings) = &outcome.memory_warnings {
+        render_memory_warnings(warnings, lines);
+    }
+    if let Some(memory) = &outcome.domain_memory {
+        domain_memory::render_domain_memory(memory, lines);
+    }
     if let Some(status) = &outcome.cluster_status {
         render_cluster_status(status, lines);
+    }
+    if let Some(report) = &outcome.sync_report {
+        sync_report::render_sync_report(report, lines);
     }
     if let Some(state) = &outcome.state {
         render_state_inspection(state, lines);
@@ -2917,55 +3094,60 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
     }
     if let Some(inspection) = &outcome.node_inspection {
         for row in &inspection.nodes {
-            lines.push(format!(
-                "NODE name={} live={} voter={} cordoned={} terminating={}",
-                row.name, row.live, row.voter, row.cordoned, row.terminating
-            ));
-            if let Some(loss) = &row.lost {
-                lines.push(format!(
-                    "NODE_LOSS incarnation={} since={} term={}",
-                    loss.incarnation,
-                    loss.since.unix_nanos(),
-                    loss.term
-                ));
-            }
-            match &row.memory {
-                Some(nervix_models::InspectedNodeMemory::Reported(reading)) => {
-                    render_node_memory(reading, lines);
-                }
-                Some(nervix_models::InspectedNodeMemory::Unavailable { reason }) => {
-                    lines.push(format!("NODE_MEMORY unavailable={}", text(reason)));
-                }
-                None => {}
-            }
-            let Some(record) = &row.record else {
-                lines.push("NODE_RECORD none".to_string());
-                continue;
-            };
-            let number = |value: Option<std::num::NonZeroU64>| {
-                value.map_or_else(|| "none".to_string(), |value| value.to_string())
-            };
-            lines.push(format!(
-                "NODE_RECORD revision={} incarnation={} cpu_count={} memory_limit={} \
-                 host_memory={} architecture={}",
-                record.revision,
-                record.incarnation,
-                number(record.cpu_count),
-                number(record.memory_limit),
-                number(record.host_memory),
-                text(record.properties.architecture.as_str())
-            ));
-            for device in record.properties.gpus.devices() {
-                render_node_gpu(device, lines);
-            }
-            for (key, value) in record.tags.iter() {
-                lines.push(format!(
-                    "NODE_TAG key={} value={}",
-                    text(key.as_str()),
-                    text(value.as_str())
-                ));
-            }
+            render_inspected_node(row, lines);
         }
+    }
+}
+
+/// The lines of one node of an inspection.
+fn render_inspected_node(row: &nervix_models::NodeInspectionRow, lines: &mut Vec<String>) {
+    lines.push(format!(
+        "NODE name={} live={} voter={} cordoned={} terminating={}",
+        row.name, row.live, row.voter, row.cordoned, row.terminating
+    ));
+    if let Some(loss) = &row.lost {
+        lines.push(format!(
+            "NODE_LOSS incarnation={} since={} term={}",
+            loss.incarnation,
+            loss.since.unix_nanos(),
+            loss.term
+        ));
+    }
+    match &row.memory {
+        Some(nervix_models::InspectedNodeMemory::Reported(reading)) => {
+            render_node_memory(reading, lines);
+        }
+        Some(nervix_models::InspectedNodeMemory::Unavailable { reason }) => {
+            lines.push(format!("NODE_MEMORY unavailable={}", text(reason)));
+        }
+        None => {}
+    }
+    let Some(record) = &row.record else {
+        lines.push("NODE_RECORD none".to_string());
+        return;
+    };
+    let number = |value: Option<std::num::NonZeroU64>| {
+        value.map_or_else(|| "none".to_string(), |value| value.to_string())
+    };
+    lines.push(format!(
+        "NODE_RECORD revision={} incarnation={} cpu_count={} memory_limit={} host_memory={} \
+         architecture={}",
+        record.revision,
+        record.incarnation,
+        number(record.cpu_count),
+        number(record.memory_limit),
+        number(record.host_memory),
+        text(record.properties.architecture.as_str())
+    ));
+    for device in record.properties.gpus.devices() {
+        render_node_gpu(device, lines);
+    }
+    for (key, value) in record.tags.iter() {
+        lines.push(format!(
+            "NODE_TAG key={} value={}",
+            text(key.as_str()),
+            text(value.as_str())
+        ));
     }
 }
 
@@ -3089,6 +3271,9 @@ fn render_restore_report(report: &RestoreReport, lines: &mut Vec<String>) {
             domain.resource_versions,
             domain.models
         ));
+        if let Some(warnings) = &domain.applied_memory_warnings {
+            render_memory_warnings(warnings, lines);
+        }
     }
     for step in &report.steps {
         let (kind, domain) = match &step.step {
@@ -3229,6 +3414,85 @@ fn render_state_change(report: &StateChangeReport, lines: &mut Vec<String>) {
         "STATE_CHANGE_NOT_SHOWN branches={}",
         report.failed_branches.not_shown()
     ));
+}
+
+/// What a change is planned to need that its servers lack, and what is not known yet.
+fn render_memory_warnings(warnings: &MemoryWarnings, lines: &mut Vec<String>) {
+    for shortfall in &warnings.shortfalls {
+        let bound = match &shortfall.room.bound {
+            MemoryRoomBound::Data => "data".to_string(),
+            MemoryRoomBound::AvailableRam => "available_ram".to_string(),
+            MemoryRoomBound::ControlGroup(group) => control_group(group),
+        };
+        lines.push(format!(
+            "MEMORY_SHORT server={} room={} bound={bound}",
+            shortfall.server, shortfall.room.bytes
+        ));
+        for missing in &shortfall.room.missing {
+            let figure = match &missing.figure {
+                MemoryFigure::AvailableRam => "available_ram".to_string(),
+                MemoryFigure::ControlGroups => "control_groups".to_string(),
+                MemoryFigure::ControlGroupLimit(group) => format!("Limit:{}", control_group(group)),
+                MemoryFigure::ControlGroupUsage(group) => format!("Usage:{}", control_group(group)),
+                MemoryFigure::ControlGroupFileCache(group) => {
+                    format!("FileCache:{}", control_group(group))
+                }
+            };
+            lines.push(format!(
+                "MEMORY_ROOM_MISSING figure={figure} reason={}",
+                schema_name(wire::NodeUnmeasuredReason::from(missing.reason).variant_name())
+            ));
+        }
+        for node in &shortfall.nodes {
+            let elsewhere = match &node.elsewhere {
+                Some(server) => server.as_str(),
+                None => "none",
+            };
+            lines.push(format!(
+                "MEMORY_SHORT_NODE entity={:?}/{} units={} {} basis={:?} elsewhere={elsewhere}",
+                node.node.kind,
+                node.node.identifier,
+                node.units,
+                planned_memory(node.planned),
+                node.basis
+            ));
+        }
+    }
+    for awaiting in &warnings.awaiting {
+        lines.push(format!(
+            "MEMORY_AWAITING entity={:?}/{} {} basis={:?}",
+            awaiting.node.kind,
+            awaiting.node.identifier,
+            planned_memory(awaiting.planned),
+            awaiting.basis
+        ));
+    }
+    for crowded in &warnings.crowded {
+        lines.push(crowded_parametrizer(crowded));
+    }
+}
+
+fn crowded_parametrizer(crowded: &CrowdedParametrizer) -> String {
+    format!(
+        "MEMORY_CROWDED parametrizer={} partitions={} max_branches={}",
+        crowded.parametrizer, crowded.partitions, crowded.max_branches
+    )
+}
+
+fn planned_memory(planned: PlannedMemory) -> String {
+    format!(
+        "planned={} at_least={}",
+        planned.known_bytes(),
+        planned.is_partial()
+    )
+}
+
+fn control_group(group: &ControlGroup) -> String {
+    format!(
+        "{}:{}",
+        schema_name(wire::NodeControlGroupHierarchy::from(group.hierarchy).variant_name()),
+        text(&group.path)
+    )
 }
 
 fn render_upload(message: &UploadMessage, lines: &mut Vec<String>) {
@@ -3956,7 +4220,7 @@ fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines:
             reset.reset.request().as_str(),
             reset.reset.phase(),
             reset.reset.reason(),
-            reset.generation,
+            reset.generation(),
             reset.readiness
         ));
     }

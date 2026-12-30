@@ -26,9 +26,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType as ArrowDataType, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{
-    ChargedBytes, CooperativeUnits, CpuSemaphore, Executor, MemoryClass, Reservation,
-};
+use nervix_execution::{ChargedBytes, CooperativeUnits, CpuSemaphore, Executor, Reservation};
 use nervix_models::{CorrelatorSide, Timestamp};
 use nervix_primitives::sync::{Arc, StdArc};
 
@@ -259,18 +257,24 @@ impl PlannedSection {
         self.rows.len()
     }
 
+    pub(super) fn bound(&self) -> u64 {
+        self.encoding.encoded
+    }
+
+    /// The section and the encoder that writes it.
+    pub(super) fn working_bytes(&self) -> Option<u64> {
+        self.encoding.working()?.checked_add(self.encoding.encoded)
+    }
+
     /// The section's rows as one Arrow section.
     pub(super) async fn encode(
-        self,
+        &self,
         executor: &Executor,
     ) -> Result<ChargedBytes, Report<CorrelatorSnapshotError>> {
-        let Self {
-            table,
-            rows,
-            encoding,
-        } = self;
+        let table = self.table.clone();
+        let rows = self.rows.clone();
         let part = table.part();
-        RuntimeRecordBatch::encode_arrow_snapshot_projection(executor, encoding, move || {
+        RuntimeRecordBatch::encode_arrow_snapshot_projection(executor, self.encoding, move || {
             table.batch(rows.clone())
         })
         .await
@@ -584,7 +588,7 @@ impl OpenedSection {
             .checked_add(encoded)
             .ok_or_else(too_large)?;
         let charge = executor
-            .reserve(MemoryClass::Bulk, total)
+            .reserve(nervix_execution::DataKind::Quiesce, total)
             .await
             .change_context(CorrelatorSnapshotError::Admission)?;
         let (body, charge) = charge

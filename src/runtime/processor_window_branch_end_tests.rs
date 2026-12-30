@@ -203,11 +203,12 @@ async fn a_window_at_rest_keeps_its_branch_until_its_result_has_left() {
         branch.key.clone(),
         ProcessorBranchLifetime::Restored { claimed_copy: None },
         incarnation,
+        BranchWasmGeneration::Recorded,
         &RetainedStateOpening::OnNodeExecutor,
     )
     .await
     .expect("the window branch builds")
-    .start(VecDeque::new());
+    .start(VecDeque::new(), None);
     assert!(
         work.read().accepted,
         "the due result counts as soon as the branch is back"

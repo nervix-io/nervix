@@ -7,12 +7,18 @@
 
 #[path = "whole_nodes_turmoil/blocked_replica.rs"]
 mod blocked_replica;
+#[path = "whole_nodes_turmoil/branch_counts.rs"]
+mod branch_counts;
 #[path = "whole_nodes_turmoil/broken_transfer.rs"]
 mod broken_transfer;
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
 #[path = "whole_nodes_turmoil/delayed_answer.rs"]
 mod delayed_answer;
+#[path = "whole_nodes_turmoil/domain_memory.rs"]
+mod domain_memory;
+#[path = "whole_nodes_turmoil/domain_sync.rs"]
+mod domain_sync;
 #[path = "whole_nodes_turmoil/guest_replica.rs"]
 mod guest_replica;
 #[path = "whole_nodes_turmoil/hostname_handover.rs"]
@@ -54,6 +60,7 @@ use std::{
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use broken_transfer::BrokenTransfer;
+use domain_sync::SyncFault;
 use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
 use moved_read::MovedReadFault;
@@ -173,6 +180,23 @@ fn whole_nodes_end_a_superseded_sign_in_when_the_isolated_node_installs_a_snapsh
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::PasswordRotation)
+    });
+}
+
+#[test]
+fn whole_nodes_revoke_a_suspended_and_restored_session_after_a_partition_and_snapshot() {
+    Scenario {
+        name: "user suspension and re-enablement revoke a session across snapshot catch-up",
+        fault_plan: "isolate the follower holding an open session, disable and re-enable the user \
+                     across a leader transfer on the majority, compact the missed log, heal the \
+                     follower so it installs the snapshot skipping the disable, and verify the \
+                     earlier session ends while a fresh sign-in succeeds",
+        seeds: &[43],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::UserAccess)
     });
 }
 
@@ -703,9 +727,8 @@ fn whole_nodes_count_on_through_a_partition_of_a_guests_replica() {
 fn whole_nodes_forward_consumers_both_ways_between_two_full_nodes() {
     Scenario {
         name: "consumers forwarded both ways between two full nodes",
-        fault_plan: "none; a client emitter on node-1 and one on node-2 fill their nodes' bulk \
-                     pools with deliveries for a consumer that reads each through the other node, \
-                     then both consumers read every delivery",
+        fault_plan: "hold Data full on node-1 and node-2 after each emitter retains its \
+                     deliveries, then read each consumer through the other node",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -878,6 +901,68 @@ fn whole_nodes_release_a_parked_message_through_its_held_question_across_link_lo
 }
 
 #[test]
+fn whole_nodes_sync_a_domain_across_broken_links_to_its_owner_and_replica() {
+    for (name, fault, fault_plan) in [
+        (
+            "a sync goes on across broken links between the leader and the owner",
+            SyncFault::LeaderLink,
+            "cut the leader's link to the server that runs every partition before that server is \
+             asked, while it holds the question, and once the copies are complete while its \
+             answer cannot cross, mending it each time, then cut it until the server is recorded \
+             lost; that server cannot campaign",
+        ),
+        (
+            "a sync goes on across broken links between the owner and its replica",
+            SyncFault::ReplicaLink,
+            "cut the owner's link to its replica before the replica is asked and once its answer \
+             cannot cross, restart the replica while it holds the question, cut the link again \
+             while the replica's copy is behind, and crash the owner right after the last answer",
+        ),
+    ] {
+        Scenario {
+            name,
+            fault_plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Sync(fault))
+        });
+    }
+}
+
+#[test]
+fn whole_nodes_never_report_a_sync_level_that_was_not_reached() {
+    for (name, fault, fault_plan) in [
+        (
+            "a sync claims nothing for a server that is lost after it saved",
+            SyncFault::LostOwner,
+            "cut the deduplicator's owner off from its replica for good, let a statement that \
+             asks for the copy run into its limit, then cut the owner off from the leader too \
+             once it saved the deduplicator and the statement waits for another server",
+        ),
+        (
+            "a sync claims nothing for a server that starts again with the question",
+            SyncFault::RestartedOwner,
+            "crash the server that runs every partition while it holds the question, and restart \
+             it at once",
+        ),
+    ] {
+        Scenario {
+            name,
+            fault_plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Sync(fault))
+        });
+    }
+}
+
+#[test]
 fn whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost() {
     Scenario {
         name: "a failover names the messages no replica keeps and continues what replicas keep",
@@ -1025,6 +1110,12 @@ fn whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or
              wait to be changed, let them be changed, and repair the link",
         ),
         (
+            StateChangeFault::LostLists,
+            "break the link between the units' owner and the node that keeps their branch lists, \
+             ask the leader for the statement, look on while nobody can confirm the lists, and \
+             repair the link",
+        ),
+        (
             StateChangeFault::OwnerRestart,
             "crash the units' owner while both units wait to be changed, and start it again with \
              its own files",
@@ -1082,6 +1173,39 @@ fn whole_nodes_never_show_a_memory_reading_for_another_run_of_its_node() {
     });
 }
 
+#[test]
+fn whole_nodes_count_every_live_branch_or_name_the_partitions_nobody_counted() {
+    Scenario {
+        name: "a count of a domain's branches is whole or names what it lacks",
+        fault_plan: "hold the link between a node that describes the domain and the node that \
+                     runs both partitions of its parametrizer, release it, hold it again and \
+                     crash that node before it can answer, and restart it with its own files",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::BranchCounts)
+    });
+}
+
+#[test]
+fn whole_nodes_add_up_what_a_domain_holds_or_name_the_server_they_miss() {
+    Scenario {
+        name: "what a domain holds is added up from current answers or names the server it misses",
+        fault_plan: "hold the link between the node that describes the domain and a server that \
+                     keeps rows for it, release it, crash that server after it answered one \
+                     question that still waits for the leader and before it answers another, and \
+                     restart it with its own files before the leader answers",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::DomainMemory)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -1119,6 +1243,7 @@ enum Check {
     ResourceJoin,
     ForwardedConsumers,
     ForwardedProducerRows(producer_rows::ResultLink),
+    ForwardedProducerPausePartition,
     Placement,
     OneWayLoss(OneWayLossTarget),
     BackupOwnerDeparture,
@@ -1137,6 +1262,7 @@ enum Check {
     SlowLink,
     CredentialReload,
     PasswordRotation,
+    UserAccess,
     FilteredStateTable,
     StateChange(StateChangeFault),
     CalledOffStateChange,
@@ -1145,20 +1271,22 @@ enum Check {
     WaitingRecords,
     RemoteWait(RemoteWaitFault),
     MovedRead(MovedReadFault),
+    Sync(SyncFault),
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
     Registry(RegistryFault),
     Handover(HandoverFault),
     ReplannedCommit,
     MemoryReading,
+    BranchCounts,
+    DomainMemory,
 }
 
 impl Check {
     fn bootstrap_replica_count(self) -> Option<usize> {
         match self {
-            // In Disrupt, the leader coordinates the move without holding its state. The
-            // forwarding case fills each node's bulk pool with client deliveries, and the state
-            // change restart recovers from the owner's own files.
+            // Disrupt moves state from its owner, ForwardedConsumers exercises delivery between
+            // full nodes, and the state change restart recovers from the owner's own files.
             Self::Disrupt
             | Self::ForwardedConsumers
             | Self::StateChange(StateChangeFault::OwnerRestart) => Some(0),
@@ -1491,6 +1619,7 @@ impl Fixture {
             | Check::ResourceJoin
             | Check::BackupOwnerDeparture
             | Check::ForwardedProducerRows(_)
+            | Check::ForwardedProducerPausePartition
             | Check::Placement
             | Check::ReplicaFreshness
             | Check::ReturnedOwner
@@ -1507,6 +1636,7 @@ impl Fixture {
             | Check::SlowLink
             | Check::CredentialReload
             | Check::PasswordRotation
+            | Check::UserAccess
             | Check::FilteredStateTable
             | Check::StateChange(_)
             | Check::CalledOffStateChange
@@ -1515,12 +1645,15 @@ impl Fixture {
             | Check::WaitingRecords
             | Check::RemoteWait(_)
             | Check::MovedRead(_)
+            | Check::Sync(_)
             | Check::Listener(_)
             | Check::ClockAttachment(_)
             | Check::Registry(_)
             | Check::Handover(_)
             | Check::ReplannedCommit
-            | Check::MemoryReading => run.simulate_with_control(setup, move |simulation| {
+            | Check::MemoryReading
+            | Check::BranchCounts
+            | Check::DomainMemory => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -1588,12 +1721,11 @@ impl Fixture {
                     Some(RETIREMENT_SNAPSHOT_INTERVAL);
             }
         }
-        if check == Check::ForwardedConsumers {
-            settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
-        }
         if matches!(
             check,
-            Check::Registry(RegistryFault::SnapshotCatchUp) | Check::PasswordRotation
+            Check::Registry(RegistryFault::SnapshotCatchUp)
+                | Check::PasswordRotation
+                | Check::UserAccess
         ) {
             settings.raft_retention = nervix_consensus::RaftRetentionSettings::resolve(
                 nervix_consensus::RaftRetentionBounds {
@@ -1667,6 +1799,24 @@ impl Fixture {
             // Only a partition's owner has its rows, so the node the read goes through has none.
             settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(0))
                 .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if let Check::Sync(_) = check {
+            // One follower keeps the only copy of what the other runs. Within a run only a state's
+            // first change and a `SYNC` save anything or hand it to that copy.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
+                Some(domain_sync::QUIET_INTERVAL),
+                None,
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
+            settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
+                nervix_models::DataPlaneSettingOverrides {
+                    state_publication_interval: Some(domain_sync::QUIET_INTERVAL),
+                    ..Default::default()
+                },
+            )
+            .map_err(|report| io::Error::other(format!("{report:#}")))?;
         }
         if matches!(check, Check::BranchFollowing | Check::DelayedAnswer) {
             settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
@@ -1786,7 +1936,7 @@ async fn exercise(
             .await;
         }
         Check::ForwardedConsumers => {
-            return forwarded_consumers_plan(trace, &first, &second).await;
+            return forwarded_consumers_plan(trace, &first, &second, &pauses).await;
         }
         Check::ForwardedProducerRows(link) => {
             return producer_rows::exercise(
@@ -1795,6 +1945,15 @@ async fn exercise(
                 &faults,
                 &leader,
                 link,
+            )
+            .await;
+        }
+        Check::ForwardedProducerPausePartition => {
+            return producer_rows::exercise_pause_partition(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &leader,
             )
             .await;
         }
@@ -1966,6 +2125,17 @@ async fn exercise(
             )
             .await;
         }
+        Check::Sync(fault) => {
+            return domain_sync::sync_fault_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+                fault,
+            )
+            .await;
+        }
         Check::Admission(_) => unreachable!("admission starts the newcomer after the fault"),
         Check::Barrier(fault) => {
             return barrier_fault_plan(
@@ -1995,6 +2165,9 @@ async fn exercise(
         Check::PasswordRotation => {
             return password_rotation_plan(trace, faults, pauses, leader).await;
         }
+        Check::UserAccess => {
+            return user_access_plan(trace, faults, pauses, leader).await;
+        }
         Check::Handover(fault) => {
             return hostname_handover::hostname_handover_plan(trace, faults, pauses, leader, fault)
                 .await;
@@ -2011,6 +2184,20 @@ async fn exercise(
         }
         Check::MemoryReading => {
             return memory_reading::memory_reading_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
+        }
+        Check::BranchCounts => {
+            let sessions = [&first, &second, &third];
+            return branch_counts::branch_count_plan(trace, sessions, &faults, &leader).await;
+        }
+        Check::DomainMemory => {
+            return domain_memory::domain_memory_plan(
                 trace,
                 [&first, &second, &third],
                 &faults,
@@ -3198,6 +3385,134 @@ async fn password_rotation_plan(
     Ok(())
 }
 
+async fn user_access_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    use futures_util::FutureExt as _;
+
+    let leader_host = host_name(&leader)?;
+    let mut followers = NODES.into_iter().filter(|host| *host != leader_host);
+    let isolated_host = followers.next().assured("three voters leave two followers");
+    let majority_host = followers
+        .next()
+        .assured("the other follower stays on the majority side");
+    let isolated_name = isolated_host
+        .parse()
+        .assured("the fixture names its follower");
+    let majority_name = majority_host
+        .parse()
+        .assured("the fixture names its remaining voter");
+    let administrator = ready(leader_host).await?;
+    command(
+        &administrator,
+        "CREATE USER sam WITH PASSWORD 'sam-turmoil-password' LABELS { 'team' = 'ops' };",
+    )
+    .await?;
+    let origin = format!("http://{isolated_host}:{SESSION_PORT}");
+    let sign_in = || ConnectOptions::default().with_basic_auth("sam", "sam-turmoil-password");
+    let held = Client::connect_with_options(&origin, None, sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    let isolated = controls.consensus_observer(&isolated_name);
+    let cutoff = isolated.raft_log_retention().last_log_index;
+    request(&faults, Fault::Partition(isolated_host)).await?;
+    command(&administrator, "ALTER USER sam DISABLE;").await?;
+    controls.request_leadership_transfer(leader.clone(), majority_name);
+    let successor = observe_leader(&administrator, Some(&leader)).await?;
+    command(&administrator, "ALTER USER sam ENABLE;").await?;
+    trace.record(
+        "observer",
+        "the quorum disabled and re-enabled sam across failover while the follower stayed isolated",
+    );
+
+    let retention = controls.consensus_observer(&successor);
+    timeout(READY, async {
+        let mut round = 0_u64;
+        while retention.raft_log_retention().purged_index <= cutoff {
+            consume_budget().await;
+            round = round
+                .checked_add(1)
+                .assured("the test runs within its simulation budget");
+            command(
+                &administrator,
+                &format!("SET LABELS ON USER sam {{ 'note' = 'round-{round}' }};"),
+            )
+            .await?;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("the majority never compacted the isolated follower's missing log")
+    })??;
+
+    let mut ending = std::pin::pin!(async {
+        loop {
+            consume_budget().await;
+            if let Err(report) = held.next_server_event().await {
+                return report;
+            }
+        }
+    });
+    assert!(
+        ending.as_mut().now_or_never().is_none(),
+        "the isolated follower has applied neither access change"
+    );
+    request(&faults, Fault::Repair(isolated_host)).await?;
+    let outcome = timeout(READY, ending).await.map_err(|_| {
+        io::Error::other("the isolated follower never revoked the suspended-and-restored session")
+    })?;
+    assert!(
+        matches!(
+            outcome.current_context(),
+            ClientError::AuthenticationRevoked
+        ),
+        "{outcome:#}"
+    );
+    assert!(
+        isolated.raft_log_retention().snapshot_index > cutoff,
+        "the follower skipped the missing log and installed the snapshot"
+    );
+
+    let fresh = Client::connect_with_options(&origin, None, sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    command(&fresh, "SHOW CLUSTER STATUS;").await?;
+    command(&administrator, "ALTER USER sam DISABLE;").await?;
+    let fresh_ending = std::pin::pin!(async {
+        loop {
+            consume_budget().await;
+            if let Err(report) = fresh.next_server_event().await {
+                return report;
+            }
+        }
+    });
+    let second_revocation = timeout(READY, fresh_ending).await.map_err(|_| {
+        io::Error::other("disabling sam after healing did not revoke its fresh session")
+    })?;
+    assert!(
+        matches!(
+            second_revocation.current_context(),
+            ClientError::AuthenticationRevoked
+        ),
+        "{second_revocation:#}"
+    );
+    let refused = Client::connect_with_options(&origin, None, sign_in()).await;
+    assert!(
+        refused.is_err(),
+        "a disabled account cannot open a new session after healing"
+    );
+    trace.record(
+        "observer",
+        "the follower revoked the skipped suspension session, accepted fresh sign-in, and \
+         enforced subsequent suspension",
+    );
+    Ok(())
+}
+
 async fn registry_admission_plan(
     trace: SemanticTrace,
     faults: mpsc::Sender<FaultRequest>,
@@ -3581,24 +3896,16 @@ async fn check_session_response_date(node: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The bulk pool of every node in the forwarded consumer check: the smallest whole number of
-/// mebibytes that holds a sealed snapshot section's working set beside one body chunk, which every
-/// node's startup preflight requires, and eight of its deliveries fill it.
-const FORWARDED_BULK_MIB: u64 = 17;
 /// The padding of each row, so that a delivery of one row takes two mebibytes.
 const FORWARDED_PADDING_BYTES: usize = 2 * 1024 * 1024;
-/// The rows each producer sends, more than one node's bulk pool holds deliveries of, which its
-/// ingestor's route collects into one relay batch within the relay batch bound.
+/// The rows each producer sends, collected into one relay batch by its ingestor.
 const FORWARDED_ROWS: i64 = 10;
-/// The deliveries one node's bulk pool holds: eight two-mebibyte payloads and their Arrow framing
-/// fit seventeen mebibytes, and a ninth does not.
-const FORWARDED_FULL: &str = "retained batches: 8";
 
 /// Two client emitters, each sending one row per delivery and keeping several attempts outstanding.
 /// Each ingestor's route collects what its producer submits into one relay batch: an emitter that
 /// waits for its application's ACK takes the next batch of its relay only once every message of the
 /// one before is confirmed, and one submission carries no more than one session frame, so only a
-/// relay batch of many submissions brings an emitter more deliveries than its node's bulk pool holds.
+/// relay batch of many submissions puts all these deliveries in flight together.
 const FORWARDED_GRAPH: &str = "
     CREATE SCHEMA reading ( reading_id I64, padding STRING );
     CREATE RELAY east SCHEMA reading UNPARAMETRIZED;
@@ -3633,14 +3940,14 @@ fn reading_fields() -> Vec<SchemaField> {
 }
 
 /// Runs `east_out` on node-1 and `west_out` on node-2 and reads each through the other node, so
-/// each node serves a consumer of the emitter the other runs. Both emitters fill their nodes' bulk
-/// pools with deliveries before either consumer reads; the east consumer then reads all of its
-/// deliveries while node-2's pool is still full of west's, and the west consumer after it. Every
-/// row arrives once, and every batch the producers sent completes.
+/// each node serves a consumer of the emitter the other runs. Once both emitters hold their rows,
+/// the test fills Data on both nodes. Both readers must receive every row once and both producers
+/// must receive their acknowledgements while those holds are active.
 async fn forwarded_consumers_plan(
     trace: SemanticTrace,
     first: &Client,
     second: &Client,
+    pauses: &ConfiguredFaultInjection,
 ) -> io::Result<()> {
     command(first, "CREATE UNPACED DOMAIN replay_domain;").await?;
     first.set_domain(Some(domain())).await;
@@ -3667,11 +3974,28 @@ async fn forwarded_consumers_plan(
     );
     let (east_producer, east_sent) = send_rows(first, "east_in").await?;
     let (west_producer, west_sent) = send_rows(second, "west_in").await?;
-    wait_for_description(first, "east_out", FORWARDED_FULL).await?;
-    wait_for_description(first, "west_out", FORWARDED_FULL).await?;
+    let retained = format!("retained batches: {FORWARDED_ROWS}");
+    wait_for_description(first, "east_out", &retained).await?;
+    wait_for_description(first, "west_out", &retained).await?;
+    let held = [NODES[0], NODES[1]]
+        .into_iter()
+        .map(|node| {
+            let node = ClusterNodeName::parse(node).assured("the fixture node name is valid");
+            let executor = pauses.executor_on(&node);
+            let kind = nervix_execution::DataKind::Source;
+            let reservation = executor
+                .try_reserve(kind, executor.data_memory().available_bytes(kind))
+                .map_err(|error| io::Error::other(error.into_error()))?;
+            assert_eq!(
+                executor.data_memory().total_bytes,
+                executor.data_limits().data.as_u64()
+            );
+            Ok(reservation)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     trace.record(
         "observer",
-        "both emitters hold as many deliveries as their nodes' bulk pools allow",
+        "both nodes hold Data full with all deliveries outstanding",
     );
     let east_read = read_every_row(&east).await?;
     trace.record(
@@ -3703,6 +4027,7 @@ async fn forwarded_consumers_plan(
             }
         }
     }
+    drop(held);
     trace.record("observer", "every batch both producers sent completed");
     Ok(())
 }

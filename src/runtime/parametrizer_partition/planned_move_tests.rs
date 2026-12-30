@@ -207,6 +207,7 @@ impl Registry {
                 key: entry.key.expect("a partition's branches have keys"),
                 last_ingestion: entry.last_ingestion,
                 incarnation: entry.incarnation,
+                wasm: entry.wasm,
                 claimed_in: entry.claimed_in,
             }));
         }
@@ -1055,6 +1056,7 @@ impl NextOwner {
                         }
                         PartitionTransitionRequest::Locate { .. }
                         | PartitionTransitionRequest::CatalogShard { .. }
+                        | PartitionTransitionRequest::ClaimStatus { .. }
                         | PartitionTransitionRequest::Takeover { .. } => {
                             panic!("a declared count says which partition holds a key")
                         }

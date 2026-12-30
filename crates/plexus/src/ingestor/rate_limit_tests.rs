@@ -228,28 +228,22 @@ fn disallowed_pause_is_refused_at_the_pause_word_with_its_entity_reason() {
              pushes every message and keeps none",
         ),
         (
-            "CREATE CLIENT PRODUCER INGESTOR c FROM SCHEMA s MODE ACK SEQUENTIAL ACK TIMEOUT 5s \
-             RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE \
-             SUSPEND TO events UNPARAMETRIZED FLUSH IMMEDIATE;",
-            "CLIENT PRODUCER ingestors in MODE ACK SEQUENTIAL do not support RATE LIMIT PAUSE: \
-             Its batches cannot be answered per row yet",
-        ),
-        (
             "ALTER ZEROMQ PULL INGESTOR z SET RATE LIMIT 10 PER 1s BURST 10 PAUSE;",
             "ZEROMQ PULL ingestors do not support RATE LIMIT PAUSE: A message that was read \
              cannot go back to its sender",
         ),
         (
-            "CREATE KAFKA TOPIC INGESTOR k FROM broker TOPIC 't' OFFSET BY DOMAIN MODE NO ACK \
-             RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING \
-             codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;",
-            "KAFKA TOPIC ingestors cannot return a read message yet, so a measured RATE LIMIT \
+            "CREATE RABBITMQ QUEUE INGESTOR r FROM broker QUEUE 'q' MODE ACK SEQUENTIAL ACK \
+             TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 OF payload.bytes PER 1s \
+             BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH \
+             IMMEDIATE;",
+            "RABBITMQ QUEUE ingestors cannot return a read message yet, so a measured RATE LIMIT \
              clause cannot use PAUSE",
         ),
         (
-            "ALTER KAFKA TOPIC INGESTOR k SET RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 \
+            "ALTER RABBITMQ QUEUE INGESTOR r SET RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 \
              PAUSE;",
-            "KAFKA TOPIC ingestors cannot return a read message yet, so a measured RATE LIMIT \
+            "RABBITMQ QUEUE ingestors cannot return a read message yet, so a measured RATE LIMIT \
              clause cannot use PAUSE",
         ),
     ] {
@@ -273,6 +267,76 @@ fn disallowed_pause_is_refused_at_the_pause_word_with_its_entity_reason() {
 }
 
 #[test]
+fn client_producer_accepts_pause_and_skip_and_refuses_batch_payload_measures() {
+    for mode in [
+        "ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s",
+        "ACK PARALLEL MAX 4 ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s",
+    ] {
+        for behavior in ["PAUSE", "SKIP"] {
+            let statement = format!(
+                "CREATE CLIENT PRODUCER INGESTOR c FROM SCHEMA s MODE {mode} RATE LIMIT 5 PER 1s \
+                 BURST 5 {behavior} ON QUIESCE SUSPEND TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
+            );
+            let parsed = parse_statement(&statement).unwrap_or_else(|error| {
+                panic!("CLIENT PRODUCER should accept {statement}: {error:#}")
+            });
+            assert_reads_back_canonically(&parsed);
+        }
+        let count_head =
+            format!("CREATE CLIENT PRODUCER INGESTOR c FROM SCHEMA s MODE {mode} RATE LIMIT 5 ");
+        assert_offers_exactly(&count_head, &["PER"]);
+        let head = format!(
+            "CREATE CLIENT PRODUCER INGESTOR c FROM SCHEMA s MODE {mode} RATE LIMIT 5 PER 1s \
+             BURST 5 "
+        );
+        assert_offers_exactly(&head, &["PAUSE", "SKIP"]);
+    }
+
+    for alter in [
+        "ALTER CLIENT PRODUCER INGESTOR c SET RATE LIMIT 5 PER 1s BURST 5 PAUSE;",
+        "ALTER CLIENT PRODUCER INGESTOR c SET RATE LIMIT 5 PER 1s BURST 5 SKIP;",
+    ] {
+        let parsed = parse_statement(alter).unwrap_or_else(|error| {
+            panic!("CLIENT PRODUCER alter should accept {alter}: {error:#}")
+        });
+        assert_reads_back_canonically(&parsed);
+    }
+
+    for (field, measure) in [
+        ("rows", "payload.rows"),
+        ("bytes", "payload.bytes"),
+        ("rows", "payload.rows + CAST::<U64>(1)"),
+        ("bytes", "payload.bytes + CAST::<U64>(1)"),
+    ] {
+        for behavior in ["SKIP", "PAUSE"] {
+            let create = format!(
+                "CREATE CLIENT PRODUCER INGESTOR c FROM SCHEMA s MODE ACK SEQUENTIAL ACK TIMEOUT \
+                 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 5 OF {measure} PER 1s BURST 5 \
+                 {behavior} ON QUIESCE SUSPEND TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
+            );
+            let messages = refusal_messages(&create);
+            assert!(
+                messages.iter().any(|message| {
+                    message.contains(&format!("payload.{field} describes a batch"))
+                }),
+                "{create}: {messages:?}"
+            );
+            let alter = format!(
+                "ALTER CLIENT PRODUCER INGESTOR c SET RATE LIMIT 5 OF {measure} PER 1s BURST 5 \
+                 {behavior};"
+            );
+            let alter_messages = refusal_messages(&alter);
+            assert!(
+                alter_messages.iter().any(|message| {
+                    message.contains(&format!("payload.{field} describes a batch"))
+                }),
+                "{alter}: {alter_messages:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn completion_walks_a_clause_keyword_by_keyword() {
     let head = "CREATE KAFKA TOPIC INGESTOR limited FROM broker TOPIC 'orders' OFFSET BY DOMAIN \
                 MODE NO ACK ";
@@ -291,6 +355,23 @@ fn completion_walks_a_clause_keyword_by_keyword() {
     );
     assert_offers_exactly(
         &format!("{head}RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 "),
+        &["PAUSE", "SKIP"],
+    );
+    assert_offers_exactly(
+        "CREATE PULSAR TOPIC INGESTOR limited FROM broker TOPIC 'orders' SUBSCRIPTION 'readers' \
+         PROVISIONED TYPE SHARED MODE NO ACK RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 ",
+        &["PAUSE", "SKIP"],
+    );
+    assert_offers_exactly(
+        "CREATE NATS STREAM INGESTOR limited FROM broker STREAM 'orders' CONSUMER 'readers' MODE \
+         ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 OF \
+         payload.bytes PER 1s BURST 10 ",
+        &["PAUSE", "SKIP"],
+    );
+    assert_offers_exactly(
+        "CREATE RABBITMQ QUEUE INGESTOR limited FROM broker QUEUE 'orders' MODE ACK SEQUENTIAL \
+         ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 OF payload.bytes PER 1s \
+         BURST 10 ",
         &["SKIP"],
     );
     assert_offers_exactly(
@@ -383,6 +464,7 @@ fn set_rate_limit_replaces_every_clause_and_drop_rate_limit_removes_them() {
 #[test]
 fn the_alterations_read_back_canonically() {
     for operations in [
+        "SET RATE LIMIT 16MiB OF payload.bytes PER 1s BURST 64MiB PAUSE",
         "SET RATE LIMIT 16MiB OF payload.bytes PER 1s BURST 64MiB SKIP",
         "SET RATE LIMIT 2 PER 1s BURST 2 PAUSE RATE LIMIT 30 PER 1m BURST 5 SKIP",
         "DROP RATE LIMIT",
@@ -394,6 +476,42 @@ fn the_alterations_read_back_canonically() {
         };
         assert_reads_back_canonically(&parsed);
     }
+}
+
+#[test]
+fn kafka_accepts_measured_pause_in_create_and_alter() {
+    let created = kafka("RATE LIMIT 1KiB OF payload.bytes PER 1s BURST 2KiB PAUSE");
+    let parsed = parse_statement(&created).expect("Kafka accepts measured PAUSE");
+    assert_reads_back_canonically(&parsed);
+    let limits = rate_limits(&created);
+    assert_eq!(limits.clauses().len(), 1);
+    assert_eq!(
+        limits.clauses()[0].behavior,
+        nervix_models::RateLimitBehavior::Pause
+    );
+    assert!(limits.clauses()[0].measure.is_some());
+}
+
+#[test]
+fn sqs_accepts_measured_pause_in_create_and_alter() {
+    let created = "CREATE SQS QUEUE INGESTOR limited FROM sqs_main QUEUE 'orders' MODE ACK \
+                   SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 1KiB OF \
+                   payload.bytes PER 1s BURST 2KiB PAUSE ON QUIESCE SUSPEND DECODE USING codec TO \
+                   events UNPARAMETRIZED FLUSH IMMEDIATE;";
+    let parsed = parse_statement(created).expect("SQS accepts measured PAUSE on CREATE");
+    assert_reads_back_canonically(&parsed);
+    let limits = rate_limits(created);
+    assert_eq!(limits.clauses().len(), 1);
+    assert_eq!(
+        limits.clauses()[0].behavior,
+        nervix_models::RateLimitBehavior::Pause
+    );
+    assert!(limits.clauses()[0].measure.is_some());
+
+    let altered = "ALTER SQS QUEUE INGESTOR limited SET RATE LIMIT 1KiB OF payload.bytes PER 1s \
+                   BURST 2KiB PAUSE;";
+    let parsed_alter = parse_statement(altered).expect("SQS accepts measured PAUSE on ALTER");
+    assert_reads_back_canonically(&parsed_alter);
 }
 
 #[test]

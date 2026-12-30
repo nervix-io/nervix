@@ -1,11 +1,13 @@
 //! Restores: every frame of the stream that carries an archive, the reply that answers it, and the
 //! report a restore's outcome carries.
 
+use std::num::NonZeroU16;
+
 use flatbuffers::FlatBufferBuilder;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    ArchiveDigest, RestoreArchive, RestoreMode, RestoreReport, RestoreStep, RestoreStepOutcome,
-    RestoreStepReport, RestoredDomain, RestoredUsers, Timestamp,
+    ArchiveDigest, CrowdedParametrizer, MemoryWarnings, RestoreArchive, RestoreMode, RestoreReport,
+    RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, Timestamp,
 };
 
 use super::{
@@ -40,11 +42,22 @@ fn start() -> RestoreStart {
     }
 }
 
-/// A report of every step outcome, both user counts at their extremes, and a planned model run.
+/// A report of every step outcome and both user counts at their extremes, with a planned model run
+/// for a dry run and a warning of its memory for a restore that applied.
 fn report(mode: RestoreMode) -> RestoreReport {
-    let planned_models = match mode {
-        RestoreMode::Apply => None,
-        RestoreMode::DryRun => Some(impact_report()),
+    let (planned_models, applied_memory_warnings) = match mode {
+        RestoreMode::Apply => (
+            None,
+            Some(MemoryWarnings {
+                crowded: vec![CrowdedParametrizer {
+                    parametrizer: name("by_tenant"),
+                    partitions: NonZeroU16::MAX,
+                    max_branches: non_zero(3),
+                }],
+                ..MemoryWarnings::default()
+            }),
+        ),
+        RestoreMode::DryRun => (Some(impact_report()), None),
     };
     RestoreReport {
         mode,
@@ -64,6 +77,7 @@ fn report(mode: RestoreMode) -> RestoreReport {
                 status: nervix_models::DomainStatus::Stopped,
                 start_version: 4,
                 planned_models,
+                applied_memory_warnings,
             },
             RestoredDomain {
                 source: name("analytics"),
@@ -73,6 +87,7 @@ fn report(mode: RestoreMode) -> RestoreReport {
                 status: nervix_models::DomainStatus::Stopped,
                 start_version: 4,
                 planned_models: None,
+                applied_memory_warnings: None,
             },
         ],
         steps: vec![

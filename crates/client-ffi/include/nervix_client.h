@@ -83,7 +83,8 @@ typedef enum {
     NX_USER_INSPECTION_REFUSED = 5
 } nx_user_inspection_kind;
 typedef enum {
-    NX_USER_ACCESS_ENABLED = 1
+    NX_USER_ACCESS_ENABLED = 1,
+    NX_USER_ACCESS_DISABLED = 2
 } nx_user_access_status;
 typedef enum {
     NX_USER_INSPECTION_REFUSAL_INVALID_LIMIT = 1,
@@ -93,7 +94,10 @@ typedef enum {
 typedef struct nx_drop_report nx_drop_report;
 typedef struct nx_stop_report nx_stop_report;
 typedef struct nx_state_change_report nx_state_change_report;
+typedef struct nx_memory_warnings nx_memory_warnings;
+typedef struct nx_domain_memory nx_domain_memory;
 typedef struct nx_cluster_status nx_cluster_status;
+typedef struct nx_sync_report nx_sync_report;
 typedef enum {
     NX_ENTITY_LABEL_VIEW_COMMITTED = 1,
     NX_ENTITY_LABEL_VIEW_STAGED = 2
@@ -237,7 +241,10 @@ typedef enum nx_disposition {
     NX_DISPOSITION_PREVIEW_STALE = 9,
     NX_DISPOSITION_USER_NOT_FOUND = 10,
     NX_DISPOSITION_PASSWORD_TOO_SHORT = 11,
-    NX_DISPOSITION_PASSWORD_TOO_LONG = 12
+    NX_DISPOSITION_PASSWORD_TOO_LONG = 12,
+    NX_DISPOSITION_UNCHANGED = 13,
+    NX_DISPOSITION_USER_ACCESS_SELF_TARGET = 14,
+    NX_DISPOSITION_LAST_ENABLED_USER = 15
 } nx_disposition;
 
 /* Why a resource upload failed. */
@@ -555,14 +562,20 @@ typedef enum nx_batch_defect {
     NX_DEFECT_INVALID_DATA = 8
 } nx_batch_defect;
 
-/* What happened to an admitted row that did not complete. */
+/* What happened to a submitted row that did not complete. */
 typedef enum nx_submission_row_result {
     /* No progress within the ingestor's ACK TIMEOUT; the admitted work may still complete. */
     NX_SUBMISSION_ROW_ACK_TIMED_OUT = 1,
     /* A route, a policy, a downstream node or a consumer's rejection failed the row. */
     NX_SUBMISSION_ROW_REJECTED = 2,
     /* The execution or producer ended before this row's acknowledgement was established. */
-    NX_SUBMISSION_ROW_INTERRUPTED = 3
+    NX_SUBMISSION_ROW_INTERRUPTED = 3,
+    /* A RATE LIMIT SKIP clause refused the row; read the wait with
+       nx_submission_outcome_row_retry_after. */
+    NX_SUBMISSION_ROW_THROTTLED = 4,
+    /* A RATE LIMIT PAUSE clause stopped the batch at or before this row; it never entered the
+       graph and stays with the producer to send again once admission opens. */
+    NX_SUBMISSION_ROW_NOT_TAKEN = 5
 } nx_submission_row_result;
 
 /* Why no outcome could be established for a batch. */
@@ -693,6 +706,166 @@ typedef enum nx_state_change_failure {
      * was. */
     NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED = 5
 } nx_state_change_failure;
+
+/* The safety a SYNC asked for: where the state of every partition had to be. */
+typedef enum nx_sync_level {
+    /* On the disk of the server that runs the partition. */
+    NX_SYNC_LEVEL_DURABLE_TO_OWNER = 1,
+    /* On the disk of the server that runs the partition, and on the disks of as many replicas as
+     * the statement named. */
+    NX_SYNC_LEVEL_DURABLE_TO_REPLICAS = 2,
+    /* On the disk of the server that runs the partition, and on the disks of as many replicas as
+     * the cluster keeps of every partition. */
+    NX_SYNC_LEVEL_DURABLE_TO_ALL_REPLICAS = 3,
+    /* On as many replicas as the statement named, at least in memory. */
+    NX_SYNC_LEVEL_IN_MEMORY_TO_REPLICAS = 4,
+    /* On as many replicas as the cluster keeps of every partition, at least in memory. */
+    NX_SYNC_LEVEL_IN_MEMORY_TO_ALL_REPLICAS = 5
+} nx_sync_level;
+
+/* How a SYNC ended. */
+typedef enum nx_sync_ending {
+    /* Every partition reached the level. */
+    NX_SYNC_REACHED = 1,
+    /* CANCEL from any session, or the interruption of the one that waited, called it off. */
+    NX_SYNC_CANCELLED_BY_REQUEST = 2,
+    /* Its own CANCEL AFTER passed. */
+    NX_SYNC_CANCELLED_BY_LIMIT = 3,
+    /* The domain began to stop, which never waits for a SYNC. */
+    NX_SYNC_CANCELLED_BY_STOP = 4,
+    /* The server that ran it no longer leads the cluster, and the new leader does not go on with
+     * it. */
+    NX_SYNC_CANCELLED_BY_LEADERSHIP_LOSS = 5,
+    /* A partition can no longer reach the level, so it ended without waiting for the others. */
+    NX_SYNC_FAILED = 6
+} nx_sync_ending;
+
+/* Whether one partition reached the level a SYNC asked for. */
+typedef enum nx_partition_sync_outcome {
+    /* Everything the partition held at the request is where the level asks for it. */
+    NX_PARTITION_SYNC_REACHED = 1,
+    /* The statement ended while the partition still waited. */
+    NX_PARTITION_SYNC_CANCELLED = 2,
+    /* The partition can no longer reach the level for what it held at the request. */
+    NX_PARTITION_SYNC_FAILED = 3
+} nx_partition_sync_outcome;
+
+/* What a cancelled partition was waiting for. */
+typedef enum nx_sync_wait_kind {
+    /* A server to run it: none did. */
+    NX_SYNC_WAIT_NO_OWNER = 1,
+    /* The server that runs it, which had not begun to save it: it took the partition over, started
+     * it, handed it to another server, was being replaced by one, or could not be reached. */
+    NX_SYNC_WAIT_OWNER = 2,
+    /* The server that runs it, which was saving some of its states. */
+    NX_SYNC_WAIT_SAVE = 3,
+    /* Memory or a free worker on the server that runs it, to save some of its states with. */
+    NX_SYNC_WAIT_CAPACITY = 4,
+    /* More servers to keep a copy: the cluster has fewer than the level asks for. */
+    NX_SYNC_WAIT_SERVERS = 5,
+    /* Replicas that had not confirmed their copies yet. */
+    NX_SYNC_WAIT_REPLICAS = 6
+} nx_sync_wait_kind;
+
+/* Why a partition can no longer reach the level. */
+typedef enum nx_sync_failure {
+    /* The server that ran the partition was lost. The copy that took its place may lack what
+     * changed before the request. */
+    NX_SYNC_FAILURE_OWNER_LOST = 1,
+    /* The server that runs the partition could not save its state. */
+    NX_SYNC_FAILURE_SAVE_FAILED = 2
+} nx_sync_failure;
+
+/* A state a graph node keeps. */
+typedef enum nx_ownership_state_component {
+    /* The metrics a graph node aggregates over its branches. */
+    NX_OWNERSHIP_STATE_BRANCH_AGGREGATED = 1,
+    /* The branches a graph node has, which name the branches whose own states it keeps. */
+    NX_OWNERSHIP_STATE_BRANCH_LIFECYCLE = 2,
+    /* The keys a deduplicator has seen within its time. */
+    NX_OWNERSHIP_STATE_DEDUPLICATOR = 3,
+    /* The positions a Kafka topic ingestor has read, which the domain keeps. */
+    NX_OWNERSHIP_STATE_KAFKA_OFFSETS = 4,
+    /* The rows of a relay's materialized state. */
+    NX_OWNERSHIP_STATE_MATERIALIZED_RELAY = 5,
+    /* What a WASM processor's guest saved. */
+    NX_OWNERSHIP_STATE_WASM_PROCESSOR = 6,
+    /* The windows a window processor has open. */
+    NX_OWNERSHIP_STATE_WINDOW_PROCESSOR = 7,
+    /* The tensors an inferencer carries from one message to the next. */
+    NX_OWNERSHIP_STATE_INFERENCER = 8,
+    /* Rows a reorderer holds until their release time. */
+    NX_OWNERSHIP_STATE_REORDERER_ROWS = 9,
+    /* Records a correlator holds until their partner arrives. */
+    NX_OWNERSHIP_STATE_CORRELATOR_RECORDS = 10,
+    /* Messages a REQUIRED WAIT retains until their state is present. */
+    NX_OWNERSHIP_STATE_REQUIRED_WAIT_MESSAGES = 11,
+    /* Records an emitter has not completed at its completion point: the publish confirmation, or
+     * the commit. */
+    NX_OWNERSHIP_STATE_EMITTER_UNCOMMITTED_RECORDS = 12,
+    /* Rows an Iceberg emitter staged for its next commit. */
+    NX_OWNERSHIP_STATE_ICEBERG_STAGED_ROWS = 13,
+    /* What an ingestor's RATE LIMIT still allows. */
+    NX_OWNERSHIP_STATE_RATE_LIMIT_ALLOWANCES = 14
+} nx_ownership_state_component;
+
+/* Which kind of execution unit of its entity a partition is. */
+typedef enum nx_unit_kind {
+    /* The entity's only unit. */
+    NX_UNIT_SINGLE = 1,
+    /* One of the partitions the entity's branches are divided into. */
+    NX_UNIT_PARTITION = 2,
+    /* One of the instances an ingestor or an emitter runs as. */
+    NX_UNIT_INSTANCE = 3
+} nx_unit_kind;
+
+/* What a planned memory figure stands on. */
+typedef enum nx_plan_basis {
+    /* The MEMORY REQUEST the graph node declares. */
+    NX_PLAN_BASIS_REQUEST = 1,
+    /* The most the graph node can hold by the limits its graph declares. */
+    NX_PLAN_BASIS_MAXIMUM = 2
+} nx_plan_basis;
+
+/* What bounds the room a server has for more memory. */
+typedef enum nx_memory_room_bound {
+    /* Data, the limit on what the server's graphs hold. */
+    NX_MEMORY_ROOM_BOUND_DATA = 1,
+    /* The RAM the operating system reports as available on the whole server. */
+    NX_MEMORY_ROOM_BOUND_AVAILABLE_RAM = 2,
+    /* The memory limit of a control group. */
+    NX_MEMORY_ROOM_BOUND_CONTROL_GROUP = 3
+} nx_memory_room_bound;
+
+/* A class of physical memory. */
+typedef enum nx_physical_memory_class {
+    /* The RAM of a server. */
+    NX_PHYSICAL_MEMORY_CLASS_HOST = 1,
+    /* The memory a GPU has of its own. */
+    NX_PHYSICAL_MEMORY_CLASS_GPU = 2
+} nx_physical_memory_class;
+
+/* What a limit of a graph node applies to. */
+typedef enum nx_limited_resource {
+    /* The state of a window, which MAX STATE SIZE limits. */
+    NX_LIMITED_RESOURCE_WINDOW_STATE = 1,
+    /* The state an inferencer carries from message to message, which its STATE SCHEMA sizes. */
+    NX_LIMITED_RESOURCE_CARRIED_STATE = 2,
+    /* The linear memory of a WASM guest, which MAX MEMORY limits. */
+    NX_LIMITED_RESOURCE_GUEST_MEMORY = 3,
+    /* The tables of a WASM guest, which MAX TABLE ELEMENTS limits. */
+    NX_LIMITED_RESOURCE_GUEST_TABLES = 4
+} nx_limited_resource;
+
+/* Why nobody counted the branches of some partitions. */
+typedef enum nx_uncounted_reason {
+    /* No server runs them. */
+    NX_UNCOUNTED_REASON_WITHOUT_SERVER = 1,
+    /* The server that runs them gave no answer. */
+    NX_UNCOUNTED_REASON_UNANSWERED = 2,
+    /* The server that is to run them has yet to install them. */
+    NX_UNCOUNTED_REASON_NOT_INSTALLED = 3
+} nx_uncounted_reason;
 
 /* ---- Errors ------------------------------------------------------------------------------- */
 
@@ -901,7 +1074,7 @@ nx_error *nx_inspection_table_schema(const nx_inspection *inspection, nx_schema 
 nx_error *nx_inspection_table_row_frame(const nx_inspection *inspection, size_t frame, const uint8_t **data, size_t *len);
 void nx_inspection_free(nx_inspection *inspection);
 
-/* ---- Drop and stop reports ---------------------------------------------------------------- */
+/* ---- Drop, stop and sync reports ---------------------------------------------------------- */
 
 /* Retain what dropping entities discarded, independently of outcome. A DROP, or the COMMIT of a
    transaction, that dropped an entity that runs on nodes reports it; every other outcome fails with
@@ -1003,14 +1176,289 @@ bool nx_state_change_report_failed_branch_fingerprint(const nx_state_change_repo
 uint64_t nx_state_change_report_failed_branches_not_shown(const nx_state_change_report *report);
 void nx_state_change_report_free(nx_state_change_report *report);
 
-/* ---- Cluster status ----------------------------------------------------------------------- */
+/* Retain how a SYNC ended and how far each partition came, independently of outcome. A SYNC that
+   ran reports it whether it completed, was cancelled or failed; every other outcome fails with
+   NX_ERROR_INVALID_ARGUMENT. Free with nx_sync_report_free. */
+nx_error *nx_outcome_sync_report(const nx_outcome *outcome, nx_sync_report **out);
+/* The domain whose state the statement saved. */
+void nx_sync_report_domain(const nx_sync_report *report, const uint8_t **domain,
+                           size_t *domain_len);
+nx_sync_level nx_sync_report_level(const nx_sync_report *report);
+/* Whether the level names a number of replicas for each partition, and that number, at least one,
+   when it does. */
+bool nx_sync_report_level_replicas(const nx_sync_report *report, uint32_t *replicas);
+nx_sync_ending nx_sync_report_ending(const nx_sync_report *report);
+/* Whether the statement's own CANCEL AFTER ended it, and that limit when it did. */
+bool nx_sync_report_cancel_after(const nx_sync_report *report, uint64_t *nanos);
+/* Every partition whose state is saved, once each, ordered by its entity's kind's text, such as
+   window_processor, then by the entity's name, then by the unit and then by the owner. One server
+   runs a unit of a graph node, so a unit is one partition. The exception is a graph node that runs
+   on every server, such as an HTTP endpoint's ingestor: its unit is a partition on each of them. */
+size_t nx_sync_report_partition_count(const nx_sync_report *report);
+/* One partition's entity, its kind as Plexus names it, such as WINDOW PROCESSOR, and its name; how
+   the partition ended; and how many replicas confirmed its whole state at the level, and how many
+   had to: as many as the level asks for, and none for a graph node that runs on every server.
+   Returns false when index is outside the list. The bytes borrow the report. */
+bool nx_sync_report_partition(const nx_sync_report *report, size_t index,
+                              const uint8_t **entity_kind, size_t *entity_kind_len,
+                              const uint8_t **entity, size_t *entity_len,
+                              nx_partition_sync_outcome *outcome, uint32_t *confirmed,
+                              uint32_t *asked);
+/* Which execution unit of its entity a partition is. The number among the entity's partitions or
+   instances is written only for those two kinds. Returns false when index is outside the list. */
+bool nx_sync_report_partition_unit(const nx_sync_report *report, size_t index, nx_unit_kind *kind,
+                                   uint64_t *number);
+/* The server that ran a partition last, its new one after a move and the lost one after a loss.
+   Returns false when none did or index is outside the list. The bytes borrow the report. */
+bool nx_sync_report_partition_owner(const nx_sync_report *report, size_t index,
+                                    const uint8_t **owner, size_t *owner_len);
+/* Why a partition can no longer reach the level. Returns false unless the partition failed. */
+bool nx_sync_report_partition_failure(const nx_sync_report *report, size_t index,
+                                      nx_sync_failure *failure);
+/* What a partition was waiting for, and how many states and how many servers that names, zero for a
+   kind that names none. Returns false unless the partition was cancelled. */
+bool nx_sync_report_partition_wait(const nx_sync_report *report, size_t index,
+                                   nx_sync_wait_kind *kind, size_t *states, size_t *nodes);
+/* How many servers keep a copy of a partition, fewer than the level asks for. Returns false unless
+   the partition waited for more of them. */
+bool nx_sync_report_partition_wait_assigned(const nx_sync_report *report, size_t index,
+                                            uint32_t *assigned);
+/* One state that still had to be saved, in the order nx_ownership_state_component declares them.
+   Returns false when either index is outside its list. */
+bool nx_sync_report_partition_wait_state(const nx_sync_report *report, size_t index,
+                                         size_t state_index, nx_ownership_state_component *state);
+/* One server that keeps a copy and had not confirmed it, in name order. Returns false when either
+   index is outside its list. The bytes borrow the report. */
+bool nx_sync_report_partition_wait_node(const nx_sync_report *report, size_t index,
+                                        size_t node_index, const uint8_t **name,
+                                        size_t *name_len);
+/* Every graph node that keeps a state with no saved form, so neither a SYNC nor the regular schedule
+   saves it, ordered by its kind's text and then by its name. */
+size_t nx_sync_report_unsaved_count(const nx_sync_report *report);
+/* One such graph node's kind as Plexus names it, such as REORDERER, its name and how many of those
+   states it keeps, at least one. Returns false when index is outside the list. The bytes borrow the
+   report. */
+bool nx_sync_report_unsaved(const nx_sync_report *report, size_t index,
+                            const uint8_t **entity_kind, size_t *entity_kind_len,
+                            const uint8_t **entity, size_t *entity_len, size_t *states);
+/* One of those states, in the order nx_ownership_state_component declares them. Returns false when
+   either index is outside its list. */
+bool nx_sync_report_unsaved_state(const nx_sync_report *report, size_t index, size_t state_index,
+                                  nx_ownership_state_component *state);
+void nx_sync_report_free(nx_sync_report *report);
 
-/* Which execution-unit shape an under-replicated unit has. */
-typedef enum nx_unit_kind {
-    NX_UNIT_SINGLE = 1,
-    NX_UNIT_PARTITION = 2,
-    NX_UNIT_INSTANCE = 3
-} nx_unit_kind;
+/* ---- Memory warnings ---------------------------------------------------------------------- */
+
+/* Retain what the servers lack of the memory planned for the change the command made, independently
+   of outcome. The change was made all the same. A command without such a warning fails with
+   NX_ERROR_INVALID_ARGUMENT. Free with nx_memory_warnings_free.
+
+   A planned figure is a number of bytes. It is only a lower bound when something it counts has no
+   size limit, and then its at_least is written as true. */
+nx_error *nx_outcome_memory_warnings(const nx_outcome *outcome, nx_memory_warnings **out);
+/* The servers that lack the room for what the change adds to them, in name order. A command that
+   makes several changes warns of each in turn, so a server can be listed more than once. */
+size_t nx_memory_warnings_shortfall_count(const nx_memory_warnings *warnings);
+/* One server's name, what the change is planned to add to it in all, how much more that is than it
+   has room for, and how many graph nodes the change adds to it. Returns false when index is outside
+   the list. The bytes borrow the warnings. */
+bool nx_memory_warnings_shortfall(const nx_memory_warnings *warnings, size_t index,
+                                  const uint8_t **server, size_t *server_len,
+                                  uint64_t *planned_bytes, bool *planned_at_least,
+                                  uint64_t *short_by_bytes, bool *short_by_at_least,
+                                  size_t *nodes);
+/* The room that server had when the change was planned, what bounds it, and whether the server read
+   every figure its room depends on. A figure it could not read may bound the room more tightly.
+   Returns false when index is outside the list. */
+bool nx_memory_warnings_shortfall_room(const nx_memory_warnings *warnings, size_t index,
+                                       uint64_t *bytes, nx_memory_room_bound *bound,
+                                       bool *complete);
+/* The path of the control group that bounds that room. Returns false for every other bound and when
+   index is outside the list. The bytes borrow the warnings. */
+bool nx_memory_warnings_shortfall_control_group(const nx_memory_warnings *warnings, size_t index,
+                                                const uint8_t **path, size_t *path_len);
+/* One graph node the change adds to one of those servers: its kind as Plexus names it, such as
+   DEDUPLICATOR, its name, how many of its partitions or instances the server gets, what these are
+   planned to hold together and what that figure stands on. A graph node that runs as one unit counts
+   as one. Returns false when either index is outside its list. The bytes borrow the warnings. */
+bool nx_memory_warnings_shortfall_node(const nx_memory_warnings *warnings, size_t shortfall,
+                                       size_t index, const uint8_t **entity_kind,
+                                       size_t *entity_kind_len, const uint8_t **entity,
+                                       size_t *entity_len, uint64_t *units,
+                                       uint64_t *planned_bytes, bool *planned_at_least,
+                                       nx_plan_basis *basis);
+/* Another server that has the room for that graph node and that its placement rules allow. Returns
+   false when there is none and when either index is outside its list. The bytes borrow the
+   warnings. */
+bool nx_memory_warnings_shortfall_node_elsewhere(const nx_memory_warnings *warnings,
+                                                 size_t shortfall, size_t index,
+                                                 const uint8_t **server, size_t *server_len);
+/* The graph nodes that are planned before their input has reported how many partitions it has,
+   ordered by kind and name. */
+size_t nx_memory_warnings_awaiting_count(const nx_memory_warnings *warnings);
+/* One of them: its kind as Plexus names it, its name, what is planned for it in all and what that
+   figure stands on. What one partition of it is planned to hold is not known yet. Returns false when
+   index is outside the list. The bytes borrow the warnings. */
+bool nx_memory_warnings_awaiting(const nx_memory_warnings *warnings, size_t index,
+                                 const uint8_t **entity_kind, size_t *entity_kind_len,
+                                 const uint8_t **entity, size_t *entity_len,
+                                 uint64_t *planned_bytes, bool *planned_at_least,
+                                 nx_plan_basis *basis);
+/* The parametrizers whose input has more partitions than MAX BRANCHES, in name order. */
+size_t nx_memory_warnings_crowded_count(const nx_memory_warnings *warnings);
+/* One of them: its name, its partitions and its MAX BRANCHES. Every partition holds at least one
+   branch, so the parametrizer can hold more than MAX BRANCHES of them. Returns false when index is
+   outside the list. The bytes borrow the warnings. */
+bool nx_memory_warnings_crowded(const nx_memory_warnings *warnings, size_t index,
+                                const uint8_t **parametrizer, size_t *parametrizer_len,
+                                uint32_t *partitions, uint64_t *max_branches);
+void nx_memory_warnings_free(nx_memory_warnings *warnings);
+
+/* ---- Domain memory ------------------------------------------------------------------------ */
+
+/* Retain what a DESCRIBE DOMAIN found the graph to hold on every server, beside what is planned for
+   it, independently of outcome. Every other outcome fails with NX_ERROR_INVALID_ARGUMENT, and so does
+   one whose message says that the plan of the graph could not be calculated. Free with
+   nx_domain_memory_free.
+
+   A figure of what is held is a measured number of bytes. Its at_least is written as true when
+   something it stands for was not measured, so that more can be held. A list a function reads is
+   addressed by the indexes of the lists around it, and every function returns false when one of them
+   is outside its list. The bytes a function writes borrow the memory. */
+nx_error *nx_outcome_domain_memory(const nx_outcome *outcome, nx_domain_memory **out);
+/* What the domain holds on all of its servers together, one figure for each class of memory, the RAM
+   first. */
+size_t nx_domain_memory_total_count(const nx_domain_memory *memory);
+bool nx_domain_memory_total(const nx_domain_memory *memory, size_t index,
+                            nx_physical_memory_class *memory_class, uint64_t *bytes,
+                            bool *at_least);
+/* Every server that runs a part of the graph or holds something for it, in name order. */
+size_t nx_domain_memory_server_count(const nx_domain_memory *memory);
+/* One server's name, and how many of its memories the domain holds something in, its RAM always
+   among them. A server that gave no answer has none. */
+bool nx_domain_memory_server(const nx_domain_memory *memory, size_t index, const uint8_t **server,
+                             size_t *server_len, size_t *memories);
+/* Why a server gave no answer, in words. Returns false for a server that answered. */
+bool nx_domain_memory_server_unavailable(const nx_domain_memory *memory, size_t index,
+                                         const uint8_t **reason, size_t *reason_len);
+/* What the server holds for all of its domains, the limit on what its graphs hold, the room it has
+   for more, what bounds that room, and whether the server read every figure its room depends on.
+   Returns false for a server that gave no answer. */
+bool nx_domain_memory_server_reading(const nx_domain_memory *memory, size_t index,
+                                     uint64_t *held_bytes, uint64_t *data_limit_bytes,
+                                     uint64_t *room_bytes, nx_memory_room_bound *room_bound,
+                                     bool *room_complete);
+/* The path of the control group that bounds that room. Returns false for every other bound. */
+bool nx_domain_memory_server_control_group(const nx_domain_memory *memory, size_t index,
+                                           const uint8_t **path, size_t *path_len);
+/* What the domain holds in one memory of a server, every allocation once however many graph nodes
+   keep it. */
+bool nx_domain_memory_server_memory(const nx_domain_memory *memory, size_t server, size_t index,
+                                    nx_physical_memory_class *memory_class, uint64_t *bytes,
+                                    bool *at_least);
+/* Which GPU that memory belongs to, whether it is the memory of one instance of a divided GPU, and
+   the number of that instance, which is written only for one. Returns false for the RAM. */
+bool nx_domain_memory_server_memory_gpu(const nx_domain_memory *memory, size_t server,
+                                        size_t index, const uint8_t **gpu, size_t *gpu_len,
+                                        bool *is_instance, uint32_t *instance);
+/* Every graph node with a plan, in the order the graph is planned, and then every other one a server
+   holds something for. */
+size_t nx_domain_memory_graph_node_count(const nx_domain_memory *memory);
+/* One graph node's kind as Plexus names it, such as DEDUPLICATOR, its name, and the lengths of the
+   lists of its totals and of its servers. */
+bool nx_domain_memory_graph_node(const nx_domain_memory *memory, size_t index,
+                                 const uint8_t **entity_kind, size_t *entity_kind_len,
+                                 const uint8_t **entity, size_t *entity_len, size_t *totals,
+                                 size_t *servers);
+/* What is planned for all copies the graph node can run, what that figure stands on, and the most
+   those copies can hold by the limits the graph declares. A planned figure is only a lower bound when
+   something it counts has no size limit, and then its at_least is written as true. Returns false for
+   a graph node nothing is planned for. */
+bool nx_domain_memory_graph_node_plan(const nx_domain_memory *memory, size_t index,
+                                      uint64_t *planned_bytes, bool *planned_at_least,
+                                      nx_plan_basis *basis, uint64_t *maximum_bytes,
+                                      bool *maximum_at_least);
+/* The MEMORY REQUEST of each copy of the graph node. Returns false when it declares none. */
+bool nx_domain_memory_graph_node_request(const nx_domain_memory *memory, size_t index,
+                                         uint64_t *bytes);
+/* What the graph node holds on its servers together in one class of memory, the RAM first. */
+bool nx_domain_memory_graph_node_total(const nx_domain_memory *memory, size_t graph_node,
+                                       size_t index, nx_physical_memory_class *memory_class,
+                                       uint64_t *bytes, bool *at_least);
+/* One server that runs a part of the graph node or holds something for it, in name order: its name,
+   whether it answered, and in how many of its memories the graph node holds something. A server that
+   answered with none measured nothing for the graph node. */
+bool nx_domain_memory_graph_node_server(const nx_domain_memory *memory, size_t graph_node,
+                                        size_t index, const uint8_t **server, size_t *server_len,
+                                        bool *answered, size_t *holdings);
+/* What is planned for the part of the graph node that server runs. Returns false when it is to run
+   none, and keeps a replica or only still holds something. */
+bool nx_domain_memory_graph_node_server_planned(const nx_domain_memory *memory, size_t graph_node,
+                                                size_t index, uint64_t *bytes, bool *at_least);
+/* What the graph node holds in one memory of that server: what it alone holds, the messages it holds
+   by reference, which every graph node that holds them shows and the domain counts once, whether it
+   can hold more than these two, and the lengths of the lists of its limits and of its connector's
+   buffers. */
+bool nx_domain_memory_holdings(const nx_domain_memory *memory, size_t graph_node, size_t server,
+                               size_t index, nx_physical_memory_class *memory_class,
+                               uint64_t *own_bytes, uint64_t *shared_bytes, bool *at_least,
+                               size_t *limits, size_t *buffers);
+/* Which GPU that memory belongs to, as nx_domain_memory_server_memory_gpu tells it. */
+bool nx_domain_memory_holdings_gpu(const nx_domain_memory *memory, size_t graph_node, size_t server,
+                                   size_t index, const uint8_t **gpu, size_t *gpu_len,
+                                   bool *is_instance, uint32_t *instance);
+/* One limit of the graph node beside its use: the most one copy may use, how many copies run now,
+   what they use together and what the fullest of them uses. */
+bool nx_domain_memory_holdings_limit(const nx_domain_memory *memory, size_t graph_node,
+                                     size_t server, size_t holdings, size_t index,
+                                     nx_limited_resource *resource, uint64_t *limit_bytes,
+                                     uint64_t *copies, uint64_t *used_bytes,
+                                     uint64_t *fullest_bytes);
+/* One buffer between an external system and the graph node: the connector and its entity as Plexus
+   names them, such as PULSAR and TOPIC, and the buffer's name, such as receive_queue. */
+bool nx_domain_memory_holdings_buffer(const nx_domain_memory *memory, size_t graph_node,
+                                      size_t server, size_t holdings, size_t index,
+                                      const uint8_t **connector, size_t *connector_len,
+                                      const uint8_t **entity, size_t *entity_len,
+                                      const uint8_t **buffer, size_t *buffer_len);
+/* The bytes in that buffer, a part of what the graph node alone holds. Returns false when nobody
+   measures it. */
+bool nx_domain_memory_holdings_buffer_held(const nx_domain_memory *memory, size_t graph_node,
+                                           size_t server, size_t holdings, size_t index,
+                                           uint64_t *bytes);
+/* What bounds a buffer nobody measures, in words. A bound is no measurement, and some count messages
+   rather than bytes. Returns false for a measured buffer. */
+bool nx_domain_memory_holdings_buffer_bounded_by(const nx_domain_memory *memory, size_t graph_node,
+                                                 size_t server, size_t holdings, size_t index,
+                                                 const uint8_t **bounded_by,
+                                                 size_t *bounded_by_len);
+/* The live branches of each parametrizer, in name order. */
+size_t nx_domain_memory_branches_count(const nx_domain_memory *memory);
+/* One parametrizer's name, its MAX BRANCHES, whether the domain runs, how many of its branches live,
+   which is zero while the domain is stopped, and in how many entries partitions follow that nobody
+   counted. While there are any, more branches can live. */
+bool nx_domain_memory_branches(const nx_domain_memory *memory, size_t index,
+                               const uint8_t **parametrizer, size_t *parametrizer_len,
+                               uint64_t *max_branches, bool *running, uint64_t *counted,
+                               size_t *uncounted);
+/* Why nobody counted some partitions of that parametrizer, and how many they are. */
+bool nx_domain_memory_uncounted(const nx_domain_memory *memory, size_t branches, size_t index,
+                                nx_uncounted_reason *reason, uint64_t *partitions);
+/* The server those partitions are on. Returns false when they have none. */
+bool nx_domain_memory_uncounted_server(const nx_domain_memory *memory, size_t branches,
+                                       size_t index, const uint8_t **server, size_t *server_len);
+/* Why that server gave no answer, in words. Returns false for every other reason. */
+bool nx_domain_memory_uncounted_detail(const nx_domain_memory *memory, size_t branches,
+                                       size_t index, const uint8_t **detail, size_t *detail_len);
+/* The parametrizers whose input has more partitions than MAX BRANCHES, as
+   nx_memory_warnings_crowded tells them. */
+size_t nx_domain_memory_crowded_count(const nx_domain_memory *memory);
+bool nx_domain_memory_crowded(const nx_domain_memory *memory, size_t index,
+                              const uint8_t **parametrizer, size_t *parametrizer_len,
+                              uint32_t *partitions, uint64_t *max_branches);
+void nx_domain_memory_free(nx_domain_memory *memory);
+
+/* ---- Cluster status ----------------------------------------------------------------------- */
 
 /* Retain what SHOW CLUSTER STATUS says of the node that answered it and the cluster schedule,
    independently of outcome. Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with
@@ -1494,6 +1942,11 @@ size_t nx_submission_outcome_incomplete_count(const nx_submission_outcome *outco
 nx_error *nx_submission_outcome_row(const nx_submission_outcome *outcome, size_t position,
                                     uint32_t *row, nx_submission_row_result *result,
                                     const uint8_t **message, size_t *message_len);
+/* The wait duration in signed nanoseconds (a Nervix DURATION) for a NX_SUBMISSION_ROW_THROTTLED
+   entry at `position`. Fails with NX_ERROR_TYPE for any other row result or an out-of-range
+   position. */
+nx_error *nx_submission_outcome_row_retry_after(const nx_submission_outcome *outcome,
+                                                size_t position, int64_t *retry_after_nanos);
 nx_error *nx_submission_outcome_uncertainty(const nx_submission_outcome *outcome,
                                             nx_submission_uncertainty *uncertainty);
 void nx_submission_outcome_free(nx_submission_outcome *outcome);

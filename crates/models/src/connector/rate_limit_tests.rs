@@ -80,12 +80,14 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
 
     for kind in [
         IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic),
-        IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic),
         IngestorEntityKind::Nats(NatsIngestorEntity::Stream),
+        IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic),
+        IngestorEntityKind::Client(ClientIngestorEntity::Producer),
         IngestorEntityKind::Sqs(SqsIngestorEntity::Queue),
     ] {
         let capabilities = crate::IngestorEntityCapabilities::of(kind);
         let declaration = capabilities.rate_limit;
+        assert!(declaration.supports_return_in_some_mode(), "{kind}");
         for delivery in capabilities.delivery {
             assert_eq!(
                 declaration.allowed_behaviors(delivery.kind),
@@ -93,13 +95,14 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
                 "{kind} {}",
                 delivery.kind.phrase()
             );
+            assert!(declaration.supports_return(delivery.kind), "{kind}");
             assert_eq!(
                 declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, false),
                 None
             );
             assert_eq!(
                 declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, true),
-                Some(RateLimitRefusal::MeasuredPauseUnsupported { entity: kind })
+                None
             );
             assert_eq!(
                 declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Skip, true),
@@ -110,6 +113,16 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
 
     let rabbit = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
     let rabbit_decl = crate::IngestorEntityCapabilities::of(rabbit).rate_limit;
+    assert!(!rabbit_decl.supports_return_in_some_mode(), "{rabbit}");
+    assert_eq!(
+        rabbit_decl.behavior_refusal(
+            rabbit,
+            IngestDeliveryKind::AckSequential,
+            RateLimitBehavior::Pause,
+            true
+        ),
+        Some(RateLimitRefusal::MeasuredPauseUnsupported { entity: rabbit })
+    );
     assert_eq!(
         rabbit_decl.allowed_behaviors(IngestDeliveryKind::AckSequential),
         &[RateLimitBehavior::Pause, RateLimitBehavior::Skip]
@@ -160,10 +173,6 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
         (
             IngestorEntityKind::Websockets(WebsocketsIngestorEntity::Connection),
             RateLimitPauseRefusal::ServerPushesWithoutKeeping,
-        ),
-        (
-            IngestorEntityKind::Client(ClientIngestorEntity::Producer),
-            RateLimitPauseRefusal::BatchesNotAnsweredPerRow,
         ),
     ] {
         let capabilities = crate::IngestorEntityCapabilities::of(kind);

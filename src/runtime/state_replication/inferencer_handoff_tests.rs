@@ -227,7 +227,7 @@ async fn forced_recovery_resets_an_inferencer_branch_without_surviving_tensors_t
     let limit = executor.limits().snapshot_section_bytes.as_u64();
     let charge = executor
         .reserve(
-            nervix_execution::MemoryClass::Bulk,
+            nervix_execution::DataKind::Quiesce,
             crate::inferencer_state_snapshot::footprint([])
                 .expect("an empty generation has a footprint"),
         )

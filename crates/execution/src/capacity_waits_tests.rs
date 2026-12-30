@@ -47,7 +47,7 @@ impl BusySemaphore {
             submitting
                 .run_behind(
                     semaphore,
-                    submitting.charge_nothing(MemoryClass::Bulk),
+                    submitting.charge_nothing(MemoryClass::Commands),
                     |_, _| (),
                 )
                 .await
@@ -88,7 +88,7 @@ async fn waits_for_a_permit_of(semaphore: CpuSemaphore) {
         reporting
             .run_behind(
                 semaphore,
-                reporting.charge_nothing(MemoryClass::Bulk),
+                reporting.charge_nothing(MemoryClass::Commands),
                 |_, _| (),
             )
             .await
@@ -191,7 +191,7 @@ async fn only_a_job_that_actually_waits_tells_its_owner_and_dropping_it_ends_the
     reporting
         .run_behind(
             CpuSemaphore::Control,
-            reporting.charge_nothing(MemoryClass::Bulk),
+            reporting.charge_nothing(MemoryClass::Commands),
             |_, _| (),
         )
         .await
@@ -206,7 +206,7 @@ async fn only_a_job_that_actually_waits_tells_its_owner_and_dropping_it_ends_the
 
     let waiting = Box::pin(reporting.run_behind(
         CpuSemaphore::Control,
-        reporting.charge_nothing(MemoryClass::Bulk),
+        reporting.charge_nothing(MemoryClass::Commands),
         |_, _| panic!("a job dropped while it waits never runs"),
     ));
     let (waiting, pending) = first_poll(waiting).await;

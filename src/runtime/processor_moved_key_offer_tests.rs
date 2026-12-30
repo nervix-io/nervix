@@ -136,7 +136,7 @@ async fn replicas_hear_of_a_forgotten_key_with_the_holders_next_regular_snapshot
 #[nervix_primitives::test]
 async fn replicas_get_the_list_saved_for_an_installed_claim_at_once() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let beta = tenant("beta");
     assert!(claims.admit(&beta, 20).is_none());
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
@@ -211,7 +211,7 @@ async fn a_list_too_large_for_its_own_save_brings_the_snapshot_forward_only_for_
     assert_eq!(forgotten.now_or_never(), Some(true));
 
     let claiming = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let mut claims = DrivenClaims::begin(&claiming, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&claiming, claiming.parts());
     assert!(claims.admit(&beta, 20).is_none());
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
     claims.install(&beta, 4).await;
@@ -326,7 +326,7 @@ async fn a_unit_that_moved_during_a_transition_tells_its_replicas_of_the_list_it
 }
 
 /// Only a unit that other units may have had forget keys can have stored a list its replicas were
-/// not told of. Any other one goes on without another write of a list that has not changed.
+/// not told of. Any other one tells them of the list it restored at once.
 #[nervix_primitives::test]
 async fn only_a_unit_that_may_have_given_keys_away_tells_its_restored_list_again() {
     let mut unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);

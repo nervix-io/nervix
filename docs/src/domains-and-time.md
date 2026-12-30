@@ -140,6 +140,8 @@ Domain lifecycle commands apply to the active domain:
 - `STOP;`
 - `STOP ENFORCE AFTER <duration>;`
 - `STOP CANCEL AFTER <duration>;`
+- `SYNC <level> [CANCEL AFTER <duration>];`, with a level of [Saving A Domain On
+  Request](#saving-a-domain-on-request)
 - `CANCEL '<id>';`
 - `ENFORCE '<id>';`
 - `SHOW OPERATIONS;`
@@ -201,23 +203,27 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
    the resting units wake up with the domain and send what fell due meanwhile, once.
 3. **Held work is cut and reported.** Work that cannot move on does not hold the stop open: messages
    a `REQUIRED WAIT` retains, records an emitter holds for a retry with those that waited behind
-   them, and rows a reorderer or correlator holds until their time or their partner. Until each kind
-   has a saved form, the stop cuts it as stopping always has: its sources hear "not processed", so
-   an acknowledged source delivers it again after `START` and a `MODE NO ACK` source loses it. The
-   rows a window retains are not held work: the window confirmed each as it admitted it, so they
-   stay in its saved state, nothing about them is cut and no source sends them again. Because
-   windows and WASM guests rest once confirmation begins, a result that falls due between
-   confirmation and teardown stays in that saved state too, so the stop cuts nothing for it and
-   `START` sends it once. A reorderer
-   saves the rows it holds only so that a crash does not lose them: the stop cuts them, and its last
-   copy is an empty one, so no row returns beside the one its source sends again. What an
+   them, and rows a reorderer or correlator holds until their time or their partner. The stop cuts
+   all of it: its sources hear "not processed", so an acknowledged source delivers it again after
+   `START` and a `MODE NO ACK` source loses it. The rows a window retains are not held work: the
+   window confirmed each as it admitted it, so they stay in its saved state, nothing about them is
+   cut and no source sends them again. Because windows and WASM guests rest once confirmation
+   begins, a result that falls due between confirmation and teardown stays in that saved state too,
+   so the stop cuts nothing for it and `START` sends it once. A reorderer and a correlator save what
+   they hold only so that a crash does not lose it: the stop cuts it, and the last copy of each of
+   their branches is empty, so nothing returns beside what its source sends again. What an
    ingestor's pause buffer still retains at the stop is discarded.
 4. **The domain's tasks end** and the final snapshot is written. Apart from what step 3 cuts, a
    graceful stop negatively acknowledges nothing and drops nothing.
 
 `STOP ENFORCE AFTER <duration>;` ends the domain's tasks at once once its time has passed: work
 still in motion is answered "not processed", the last snapshot of every processor's branch state is
-left as it was, and the answer says the stop was enforced and lists what it cut. A request or a
+left as it was, and the answer says the stop was enforced and lists what it cut. For a Kafka
+ingestor with `OFFSET BY DOMAIN`, enforcement also ends any wait for state replicas to confirm a
+committed reading position (in both `MODE NO ACK` and `MODE ACK SEQUENTIAL`): a position the
+replicas do not already hold counts as not confirmed, while a position they already hold still
+counts as confirmed. A planned `STOP` without `ENFORCE` continues waiting for live replicas on a
+unit its node still owns. A request or a
 client batch that an ingestor still has in hand is cut too, and its client hears that the outcome is
 unknown, because some of its records can have reached the graph already. A window branch continues
 from that snapshot after `START`, without the rows it confirmed after it ([Window Acknowledgements
@@ -240,31 +246,47 @@ is called off, and the refusal names every waiting request with the two commands
 
 #### Ending A Waiting Operation By Hand
 
-A `STOP` that waits can be ended at any time, from any session, by the id of its request. The id is
-the execution reference the statement was sent under. It is printed as soon as the statement begins
-to wait, and `SHOW OPERATIONS`, `DESCRIBE DOMAIN`, `SHOW CLUSTER STATUS` and the domain record that
-clients receive list it with since when it waits.
+A `STOP` or a [`SYNC`](#saving-a-domain-on-request) that waits can be ended at any time, from any
+session, by the id of its request. The id is the execution reference the statement was sent under.
+It is printed as soon as the statement begins to wait, and `SHOW OPERATIONS`, `DESCRIBE DOMAIN`,
+`SHOW CLUSTER STATUS` and the domain record that clients receive list it with since when it waits.
+Only the leader runs a `SYNC`, so only a session on the leader finds one in these lists.
 
-- `CANCEL '<id>';` withdraws that request, as its `CANCEL AFTER` would. Other requests of the same
+- `CANCEL '<id>';` withdraws a `STOP`, as its `CANCEL AFTER` would. Other requests of the same
   stop keep waiting. Once no request is left the stop is called off: the domain runs on, intake
   resumes and nothing is cut. The withdrawn `STOP` fails, names the `CANCEL` that withdrew it and
   what it was still waiting for.
 - `ENFORCE '<id>';` ends the stop at once, as an `ENFORCE AFTER` that came due would. Every request
   of that stop answers, names the request that was enforced and lists what was cut. The `ENFORCE`
   itself answers with the same typed stop report.
+- `CANCEL '<id>';` calls off a `SYNC`, and only that one. The `SYNC` fails at once and says how far
+  each partition came, and what was saved stays saved. The `CANCEL` answers with what the statement
+  was waiting for. Its own answer comes once [every live node has applied
+  it](command-completion.md#all-live-node-barriers), as for every durable command, so it can take
+  longer while a server that was just lost still counts as live. `ENFORCE '<id>';` refuses a `SYNC`,
+  because a copy that is missing cannot be forced.
 
 Each id ends exactly once: a cancel, an enforce and the stop's own completion are decided in one
 order by the cluster, and a command that comes after the decision is refused because the operation
-is not waiting. An unknown id, a command that finished and a command that waits for nothing are
-refused the same way. The licensing stop has no id, so nothing calls it off. `CANCEL` and `ENFORCE`
+is not waiting. The leader that runs a `SYNC` decides in the same way between a cancel and the
+statement's own end. An unknown id, a command that finished and a command that waits for nothing
+are refused the same way, and the refusal says which it is. A `SYNC` leaves no record, so the id of
+one that ended is refused as unknown: `no command with the id '<id>' is known, and a SYNC that ended
+leaves no record`. The licensing stop has no id, so nothing calls it off. `CANCEL` and `ENFORCE`
 run as durable commands under execution references of their own, so a leader change neither loses
 nor repeats them, and they never run inside a transaction.
 
 `SHOW OPERATIONS;` lists every waiting request of the cluster, then what each waiting operation
-still has in motion per node and entity. It is served by the leader, which knows what a stop waits
-for. Its typed result has two sections: `operations` with `id` (absent for the licensing stop),
-`kind` (`stop`), `domain`, `since` and `clause`, and `waits` with `domain`, `node`, `entity_kind`,
-`entity`, `waits_for` and `items`.
+still waits for per node and entity. It is served by the leader, which knows what a stop waits for
+and runs every `SYNC`. Its typed result has two sections:
+
+- `operations` has `id` (absent for the licensing stop), `kind` (`stop` or `sync`), `domain`,
+  `since` and `clause`.
+- `waits` has `id`, `domain`, `node`, `entity_kind`, `entity`, `waits_for` and `items`. The `id`
+  names the one `SYNC` that waits, and is absent for what every request of a domain's stop waits
+  for. The `node` is absent while no server runs a partition that a `SYNC` waits for. `items` counts
+  the work in motion a stop waits for, and for a `SYNC` the partitions of the entity that wait for
+  the same there.
 
 Every answer says how the stop ended and what it cut, node by node and entity by entity. A stop
 that cut nothing answers `stopped domain '<domain>': every message in motion finished`; an enforced
@@ -472,8 +494,9 @@ polls and generators during quiescing do not stop or re-anchor the cadence.
 `COLLECT FOR`, `FLUSH EACH`, and the Iceberg `COMMIT EACH` are domain-logical durations, in
 emitters exactly as in every other flush-based node. A paced domain's `TIME RATE` therefore
 accelerates or slows them, and a stopped clock cannot silently turn any of them into a wall-clock
-wait. Each source relay and branch owns its collection deadline; each concrete output
-branch owns its route deadline. A deadline starts only when data enters an empty buffer and is
+wait. A processor's collection deadline belongs to one source relay in one branch, and a
+reingestor's or emitter's to one source relay with all of its branches; each concrete output branch
+owns its route deadline. A deadline starts only when data enters an empty buffer and is
 cleared when that buffer is released by time, size, force flush, shutdown, or error handling. For
 `COMMIT EACH` that buffer is the Iceberg emitter's staged rows: its deadline starts when a flush
 stages rows while none are staged, not at the domain time those rows' batch was accepted at, and a
@@ -492,6 +515,72 @@ real wait an external system asked for. A failed attempt keeps the emitter's pen
 acknowledgements, and its unchanged cadence deadline; while a retry is scheduled the emitter waits
 for the retry instead of the cadence, and a forced flush or drain still releases the buffer. The
 maximum batch size releases a buffer that has reached it as soon as no retry is pending.
+
+### Saving A Domain On Request
+
+A running domain saves what it remembers, and copies it to other servers, on a schedule. A crash can
+lose what changed last. `SYNC` has the state of the active domain saved and copied now, and answers
+once all of it is as safe as the statement asks. Use it before work that could cut a server off
+without warning, or when what the domain remembers now must survive a crash:
+
+```plexus,ignore
+SYNC { DURABLE | IN MEMORY } TO { OWNER | <n> REPLICAS | ALL REPLICAS } [CANCEL AFTER <duration>];
+```
+
+For example, `SYNC DURABLE TO 1 REPLICAS;` answers once the server that runs each partition, its
+owner, and at least one of the servers that keep a copy of it, its replicas, have the partition's
+state on disk. That state then survives a power failure of both servers and the loss of either one.
+
+[Saving State](shutdown.md#saving-state) describes saving from end to end: [what each level protects
+against](shutdown.md#what-each-level-protects-against), [what a `SYNC`
+covers](shutdown.md#what-a-sync-covers), [which state has no saved
+form](shutdown.md#what-has-no-saved-form), [what the statement waits
+for](shutdown.md#what-a-sync-waits-for) and [how it ends](shutdown.md#how-a-sync-ends).
+
+Both parts of the level are always written, since neither has a default. `ALL REPLICAS` asks for as
+many replicas as the cluster keeps of every partition, its
+[`RUNTIME_STATE_REPLICA_COUNT`](sizing.md#membership-and-replication). There is no `IN MEMORY TO
+OWNER`, because the owner's memory is where the state already is.
+
+The domain runs on while a `SYNC` waits, for as long as that takes. `CANCEL AFTER <duration>` calls
+the statement off once its time has passed, counted from when it was admitted, and [`CANCEL
+'<id>'`](#ending-a-waiting-operation-by-hand) does so at any time.
+
+A `SYNC` that can never succeed is refused at once:
+
+- `domain '<domain>' is not running: SYNC saves what a running domain holds`, or `is stopping`. A
+  domain that another command has paused for a moment counts as running.
+- `SYNC asks for 2 replicas of every partition, and the cluster keeps 1
+  (RUNTIME_STATE_REPLICA_COUNT)`
+- `SYNC asks for all replicas, and the cluster keeps none (RUNTIME_STATE_REPLICA_COUNT is 0)`.
+  `DURABLE TO OWNER` is the only level such a cluster can reach.
+
+It never runs inside a transaction. Queuing one is refused with `SYNC cannot be queued in a
+transaction`, and the open transaction keeps its other statements. It takes no `ENFORCE AFTER`, and
+`ENFORCE '<id>'` refuses it, because a copy that is missing cannot be forced.
+
+The answer has one line for the partitions of a graph node that ended alike on one server:
+
+```text
+synced domain 'payments' DURABLE TO 1 REPLICAS: 4 partitions reached it
+  deduplicator 'ledger' on 'node-1': confirmed by 1 replica (asked for 1)
+  relay 'payments' partition 1 on 'node-1': confirmed by 2 replicas (asked for 1)
+  relay 'payments' partitions 0, 3 on 'node-2': confirmed by 2 replicas (asked for 1)
+not saved, because it has no saved form: emitter 'receipts' (emitter_uncommitted_records)
+```
+
+One that was called off names the cause, and what each partition still waited for:
+
+```text
+the SYNC DURABLE TO 1 REPLICAS of domain 'payments' was cancelled, because its CANCEL AFTER 30s passed; 1 of 3 partitions had reached it, and what was saved stays saved
+  deduplicator 'ledger' on 'node-1': confirmed by 1 replica (asked for 1)
+  ingestor 'orders' without a server: waited for a server to run it; confirmed by 0 replicas (asked for 1)
+  relay 'payments' on 'node-2': waited for replicas on node-3; confirmed by 0 replicas (asked for 1)
+```
+
+The command's outcome carries the same facts as a typed [sync
+report](client-session-protocol.md#sync-reports), so a program reads them without reading the
+answer's text.
 
 ## Following A Domain Clock
 

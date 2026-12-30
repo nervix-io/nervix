@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Exclusive branch records and immutable row and membership publications,
-//!   assignment-fenced installation, exact branch-generation capture and sealed artifact retention.
+//!   assignment-fenced installation and exact branch-generation capture. Its `offers` module saves
+//!   a captured generation and offers it to other nodes.
 //! - **Depends on.** Typed placements, assignment fences, Arrow row views, codecs and admission.
 //! - **Must not know.** Models, Plexus text, archive layouts or consensus restore policies.
 
@@ -25,7 +26,7 @@ use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::ClaimOrigin;
 use nervix_checkpoint_replication::CheckpointReplication;
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, Reservation};
 use nervix_models::{
     CheckpointLineage, CheckpointRevision, ClusterNodeName, InheritedCopyStanding,
 };
@@ -40,15 +41,21 @@ use nervix_primitives::{
 
 use super::{
     BranchKey, RuntimeStateOperationError, RuntimeStatePlacement, StateAssignmentAuthority,
-    StateAssignmentToken, StateCapability, StateReplicationRoles,
+    StateAssignmentBinding, StateAssignmentToken, StateCapability, StateRebinding,
+    StateReplicationRoles,
     branch_listing::ConfirmationTurn,
     lsm_sequence::LsmSequence,
     materialized_snapshot::{
         MaterializedGeneration, MaterializedGenerationRecord, MaterializedSnapshotError,
-        RestoredMaterializedSnapshot, SealedMaterializedSnapshot,
+        RestoredMaterializedSnapshot,
     },
 };
 use crate::runtime_schema::RuntimeRow;
+
+mod offers;
+
+use offers::OfferedGeneration;
+pub(super) use offers::OfferedSource;
 
 #[cfg(test)]
 #[path = "materialized_state_publication_tests.rs"]
@@ -227,15 +234,11 @@ pub(super) struct ReplicatedMaterializedRelayState {
     publications: StdArc<MaterializedPublications>,
     held_state: Option<nervix_execution::HeldLine>,
     arrow: Option<crate::runtime_schema::HeldArrowPool>,
-    observations: Option<super::state_memory::StateMemoryObservations>,
+    observations: Option<super::state_memory::UnitStateObservations>,
     _observe: Option<super::state_memory::ObserveStateMemory>,
     /// Advances whenever a branch appears in or leaves this state. A capture records it, so a
     /// snapshot sealed before an eviction cannot resurrect the branch that eviction dropped.
     branch_generation: AtomicU64,
-    /// The highest ownership fence whose snapshot has been installed here. A snapshot sealed under
-    /// an assignment the owner has already left behind arrives stale, and installing it would undo
-    /// what the current assignment published.
-    installed_fence: AtomicU64,
     /// The owner history that numbers the rows held here: the one whose snapshot was restored or
     /// installed last. An owner that goes on in a later history keeps numbering on in this one.
     installed_lineage: AtomicU64,
@@ -256,13 +259,15 @@ pub(super) struct ReplicatedMaterializedRelayState {
     /// branches, until each branch keeps its row in its own part and the wake moves there with it:
     /// <https://app.clickup.com/t/86bd1z3bd>.
     held_branch_changes: HeldBranchChanges,
-    /// The most recent generation sealed here, retained so that a requester already holding this
-    /// revision, or a second requester arriving for it, is answered without scanning or encoding
-    /// the state again. Exactly one generation is retained, so no build pins unbounded history;
-    /// a reader that took a copy keeps its own charge until it releases it.
-    sealed: nervix_primitives::sync::blocking::Mutex<Option<SealedMaterializedSnapshot>>,
+    /// The generation saved or described last here, retained so that a requester already holding
+    /// this revision, or a second requester arriving for it, is answered without scanning or
+    /// encoding the state again. Exactly one generation is retained, so no build pins unbounded
+    /// history, and its file only for as long as nobody waits for the staging room it takes; a
+    /// reader that took a copy keeps its own charge until it releases it.
+    offered: nervix_primitives::sync::blocking::Mutex<Option<OfferedGeneration>>,
     /// Admits one snapshot build per placement. Requesters that arrive while a build is running
-    /// wait for its result instead of starting a second scan of the same state.
+    /// wait for its result instead of starting a second scan of the same state. A build never
+    /// waits for staging room, so nobody waits for that behind it.
     build: nervix_primitives::sync::Mutex<()>,
     /// What each replica reported holding and the offer of the newest snapshot to them while this
     /// node originates the state, and the owner's announcements while it replicates it.
@@ -448,17 +453,20 @@ impl ReplicatedMaterializedRelayState {
     }
 
     fn account(mut self, runtime: &super::Runtime) -> Self {
-        let measures = runtime.state_memory_observations();
         let read = StdArc::downgrade(&self.publications);
-        self._observe = Some(
-            measures.observe(Some(self.placement.entity()), move |memory| {
+        let unit = self.placement.unit_ref();
+        let memory = runtime.unit_memory(&unit);
+        self.held_state = Some(memory.line(nervix_models::HeldMemoryHolder::State));
+        self.arrow = Some(crate::runtime_schema::HeldArrowPool::new(memory));
+        let measures = runtime.unit_state_observations(unit);
+        self._observe = Some(measures.observe(
+            super::state_memory::StateReading::Kept,
+            move |memory| {
                 if let Some(publications) = read.upgrade() {
                     publications.measure_memory(memory);
                 }
-            }),
-        );
-        self.held_state = Some(super::state_memory::line(runtime.executor()));
-        self.arrow = Some(crate::runtime_schema::HeldArrowPool::of(runtime.executor()));
+            },
+        ));
         self.observations = Some(measures);
         self
     }
@@ -487,9 +495,6 @@ impl ReplicatedMaterializedRelayState {
         state
             .branch_generation
             .store(restored.branch_generation, Ordering::SeqCst);
-        state
-            .installed_fence
-            .store(restored.fence, Ordering::SeqCst);
         state
             .installed_lineage
             .store(restored.lineage.raft_index(), Ordering::SeqCst);
@@ -545,13 +550,12 @@ impl ReplicatedMaterializedRelayState {
             observations: None,
             _observe: None,
             branch_generation: AtomicU64::new(0),
-            installed_fence: AtomicU64::new(0),
             installed_lineage: AtomicU64::new(nothing.lineage.raft_index()),
             current_lsm: LsmSequence::restored(nothing.lsm),
             saves: watch::Sender::new(SaveProgress::restored(nothing)),
             requested_saves: watch::Sender::new(RequestedRevisions::up_to(nothing)),
             held_branch_changes: HeldBranchChanges::new(),
-            sealed: nervix_primitives::sync::blocking::Mutex::new(None),
+            offered: nervix_primitives::sync::blocking::Mutex::new(None),
             build: nervix_primitives::sync::Mutex::new(()),
             replication: CheckpointReplication::new(),
         }
@@ -568,13 +572,40 @@ impl ReplicatedMaterializedRelayState {
         &self.replication
     }
 
+    /// Rows this node applied itself belong to the owner run it applied them in. Once `rebinding`
+    /// ends that, they are the copy this node holds, and a copy of the next owner's run supersedes
+    /// them whatever its number.
+    fn keep_originated_run(&self, rebinding: StateRebinding) {
+        if rebinding.ends_origination() {
+            self.installed_lineage.store(
+                self.placement.checkpoint_lineage.current().raft_index(),
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    /// The owner run the rows this node holds under `binding` were applied in: the run its
+    /// installed copy came from on a replica, whichever run the owner is in by now, and this
+    /// placement's own run anywhere else.
+    fn held_run(&self, binding: StateAssignmentBinding) -> nervix_models::CheckpointLineage {
+        if binding.installs_copies() {
+            nervix_models::CheckpointLineage::new(self.installed_lineage.load(Ordering::SeqCst))
+        } else {
+            self.placement.checkpoint_lineage.current()
+        }
+    }
+
     pub(super) fn bind(
         state: &Arc<Self>,
         roles: StateReplicationRoles,
         local_node: Option<&ClusterNodeName>,
         parallelism: usize,
     ) -> MaterializedRelayStateAssignment {
-        let binding = state.assignment.rebind(roles, local_node, parallelism);
+        let binding = state
+            .assignment
+            .rebind(roles, local_node, parallelism, |rebinding| {
+                state.keep_originated_run(rebinding);
+            });
         let read = MaterializedRelayStateRead {
             state: state.clone(),
         };
@@ -743,8 +774,8 @@ impl MaterializedRelayStateRead {
         self.state.assignment.roles().primary_node.clone()
     }
 
-    /// Take one immutable generation of this state: its records, the revision they stand at, the
-    /// assignment that owns them, and the branch lifecycle they belong to.
+    /// Take one immutable generation of this state: its records, the revision they stand at, and the
+    /// branch lifecycle they belong to.
     ///
     /// The barrier excludes every change to which branches exist, so the records and the branch
     /// lifecycle describe the same moment exactly. Replacing an existing branch's record is
@@ -765,7 +796,7 @@ impl MaterializedRelayStateRead {
     pub(super) fn capture(&self) -> MaterializedGeneration {
         self.state
             .assignment
-            .serialize_with(|binding| self.capture_generation(binding.fence()))
+            .serialize(|| self.capture_generation())
     }
 
     /// What [`Self::capture_for_backup`] would charge now: the row-view and grouping arrays of
@@ -780,12 +811,12 @@ impl MaterializedRelayStateRead {
 
     /// Admit the row-view and grouping arrays before capturing a backup cut. Carrier columns and
     /// branch identities remain shared; the charge follows the immutable generation until its
-    /// archive sections have been staged. One capture cannot monopolize the bulk memory budget.
+    /// archive sections have been staged. The charge counts against the node's total.
     pub(super) fn capture_for_backup(
         &self,
         executor: &Executor,
     ) -> Result<(MaterializedGeneration, Reservation), Report<MaterializedSnapshotError>> {
-        self.state.assignment.serialize_with(|binding| {
+        self.state.assignment.serialize(|| {
             let bytes = self
                 .state
                 .publications
@@ -803,9 +834,9 @@ impl MaterializedRelayStateRead {
                 return Err(Report::new(MaterializedSnapshotError::MetadataTooLarge));
             }
             let charge = executor
-                .try_reserve(MemoryClass::Bulk, bytes.max(1))
+                .try_reserve(nervix_execution::DataKind::Quiesce, bytes.max(1))
                 .map_err(|error| error.change_context(MaterializedSnapshotError::Admission))?;
-            Ok((self.capture_generation(binding.fence()), charge))
+            Ok((self.capture_generation(), charge))
         })
     }
 
@@ -816,7 +847,7 @@ impl MaterializedRelayStateRead {
             reason = "snapshot callers hold the assignment barrier while sharing branch row views"
         )
     )]
-    fn capture_generation(&self, fence: u64) -> MaterializedGeneration {
+    fn capture_generation(&self) -> MaterializedGeneration {
         let revision = self.state.current_lsm.current();
         let branch_generation = self.state.branch_generation.load(Ordering::SeqCst);
         let entries = self.state.publications.entries.load();
@@ -836,7 +867,6 @@ impl MaterializedRelayStateRead {
         });
         MaterializedGeneration::new(
             revision,
-            fence,
             branch_generation,
             self.state.schema.clone(),
             records,
@@ -845,164 +875,6 @@ impl MaterializedRelayStateRead {
             self.state.held_state.as_ref(),
             self.state.observations.as_ref(),
         )
-    }
-
-    /// Seal a generation of this state that is newer than `after_revision`, or report that the
-    /// requester already holds the current one.
-    ///
-    /// One build runs per placement: a requester arriving while another build is in flight waits
-    /// for it and takes its result when it covers the same revision. A requester that is already
-    /// current causes no scan of the entries and no encoding at all.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "the retained materialized assignment serializes snapshot publication",
-            key = "materialized state assignment and sealed revision",
-            bound = "one assignment builds or installs one monotonically selected sealed \
-                     generation"
-        )
-    )]
-    pub(super) async fn seal_after(
-        &self,
-        executor: &Executor,
-        staging: &super::snapshot_staging::SnapshotStaging,
-        after_revision: Option<nervix_models::CheckpointRevision>,
-    ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
-        self.seal_after_in_line(
-            executor,
-            staging,
-            after_revision,
-            self.state.placement.checkpoint_lineage.current(),
-        )
-        .await
-    }
-
-    pub(super) async fn seal_after_installed(
-        &self,
-        executor: &Executor,
-        staging: &super::snapshot_staging::SnapshotStaging,
-        after_revision: Option<nervix_models::CheckpointRevision>,
-    ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
-        self.seal_after_in_line(
-            executor,
-            staging,
-            after_revision,
-            self.current_revision().lineage,
-        )
-        .await
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "the retained materialized assignment serializes snapshot publication",
-            key = "materialized state assignment and sealed revision",
-            bound = "one assignment builds or installs one monotonically selected sealed \
-                     generation"
-        )
-    )]
-    async fn seal_after_in_line(
-        &self,
-        executor: &Executor,
-        staging: &super::snapshot_staging::SnapshotStaging,
-        after_revision: Option<nervix_models::CheckpointRevision>,
-        lineage: nervix_models::CheckpointLineage,
-    ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
-        if let Some(usable) = self.usable_sealed(after_revision, lineage) {
-            return Ok(usable.sealed);
-        }
-        let _build = self.state.build.lock().await;
-        // A build that finished while this requester waited may already answer it.
-        if let Some(usable) = self.usable_sealed(after_revision, lineage) {
-            return Ok(usable.sealed);
-        }
-        let generation = self.capture();
-        if after_revision.is_some_and(|after| {
-            nervix_models::CheckpointRevision::new(lineage, generation.revision()) <= after
-        }) {
-            return Ok(None);
-        }
-        let mut sealed = generation.seal(executor, staging).await?;
-        sealed.descriptor.lineage = lineage;
-        // Sealing runs outside the barrier, so the assignment that authorized this capture may
-        // have been superseded while it ran. Serving that generation would present state this
-        // node no longer owns as current.
-        let fence = self.state.assignment.current_binding().fence();
-        if fence != generation.fence() {
-            return Err(Report::new(MaterializedSnapshotError::OwnershipChanged {
-                captured: generation.fence(),
-                current: fence,
-            }));
-        }
-        *self.state.sealed.lock() = Some(sealed.clone());
-        Ok(Some(sealed))
-    }
-
-    /// The retained sealed generation, when it is exactly the one asked for.
-    ///
-    /// A transfer names the revision it was described, so an owner that has moved on refuses
-    /// instead of substituting a different generation under that description.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "the retained materialized assignment serializes snapshot publication",
-            key = "materialized state assignment and sealed revision",
-            bound = "one assignment builds or installs one monotonically selected sealed \
-                     generation"
-        )
-    )]
-    pub(super) fn sealed_at(
-        &self,
-        revision: nervix_models::CheckpointRevision,
-    ) -> Option<SealedMaterializedSnapshot> {
-        self.state.sealed.lock().clone().filter(|sealed| {
-            nervix_models::CheckpointRevision::new(
-                sealed.descriptor.lineage,
-                sealed.descriptor.revision,
-            ) == revision
-        })
-    }
-
-    /// What the retained generation answers for `after_revision`, when it answers at all.
-    ///
-    /// It answers only while it is still the current revision. A retained generation older than
-    /// the live state would report stale contents as current, so it is rebuilt instead.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "the retained materialized assignment serializes snapshot publication",
-            key = "materialized state assignment and sealed revision",
-            bound = "one assignment builds or installs one monotonically selected sealed \
-                     generation"
-        )
-    )]
-    fn usable_sealed(
-        &self,
-        after_revision: Option<nervix_models::CheckpointRevision>,
-        lineage: nervix_models::CheckpointLineage,
-    ) -> Option<UsableSealedSnapshot> {
-        let sealed = self.state.sealed.lock().clone()?;
-        if sealed.descriptor.lineage != lineage
-            || sealed.descriptor.revision != self.state.current_lsm.current()
-            || sealed.descriptor.fence != self.state.assignment.current_binding().fence()
-        {
-            return None;
-        }
-        if after_revision.is_some_and(|after| {
-            nervix_models::CheckpointRevision::new(
-                sealed.descriptor.lineage,
-                sealed.descriptor.revision,
-            ) <= after
-        }) {
-            return Some(UsableSealedSnapshot { sealed: None });
-        }
-        Some(UsableSealedSnapshot {
-            sealed: Some(sealed),
-        })
     }
 
     /// Every record this state holds, each with the branch it belongs to.
@@ -1140,12 +1012,6 @@ impl MaterializedRelayStateRead {
         });
         with(entries.len(), &mut rows)
     }
-}
-
-/// Whether the retained generation answers a requester, and with what. An answer of `None` inside
-/// means the requester is already current: no scan, no encoding, nothing to send.
-struct UsableSealedSnapshot {
-    sealed: Option<SealedMaterializedSnapshot>,
 }
 
 impl MaterializedRelayStateOriginator {
@@ -1648,15 +1514,6 @@ impl MaterializedRelaySnapshotInstaller {
                         },
                     ));
                 }
-                let installed_fence = self.read.state.installed_fence.load(Ordering::SeqCst);
-                if restored.lineage == installed_lineage && restored.fence < installed_fence {
-                    return Err(Report::new(
-                        RuntimeStateOperationError::MaterializedSnapshotFence {
-                            received: restored.fence,
-                            current: installed_fence,
-                        },
-                    ));
-                }
                 // Within one owner run a branch generation names one set of branches, so only a
                 // snapshot of another generation or of another run may hold other branches than
                 // the one it replaces.
@@ -1680,10 +1537,9 @@ impl MaterializedRelaySnapshotInstaller {
                 }
                 self.read.state.publications.entries.store(StdArc::new(entries));
                 self.read.state.branch_generation.store(restored.branch_generation, Ordering::SeqCst);
-                self.read.state.installed_fence.store(restored.fence, Ordering::SeqCst);
                 self.read.state.installed_lineage.store(restored.lineage.raft_index(), Ordering::SeqCst);
                 self.read.state.current_lsm.adopt(restored.revision);
-                *self.read.state.sealed.lock() = None;
+                *self.read.state.offered.lock() = None;
                 Ok(held_branches_changed)
             },
         );
@@ -1710,10 +1566,19 @@ impl MaterializedRelayStatePersistence {
 
     /// Whether this state holds a revision it has not persisted yet.
     pub(super) fn is_dirty(&self) -> bool {
-        nervix_models::CheckpointRevision::new(
-            self.read.placement().checkpoint_lineage.current(),
-            self.read.state.current_lsm.current(),
-        ) > self.last_persisted_revision()
+        self.held_revision() > self.last_persisted_revision()
+    }
+
+    /// The revision a save of this state writes now: how far the rows it holds have come in the
+    /// owner run that applied them.
+    fn held_revision(&self) -> nervix_models::CheckpointRevision {
+        let state = &self.read.state;
+        state.assignment.serialize_with(|binding| {
+            nervix_models::CheckpointRevision::new(
+                state.held_run(binding),
+                state.current_lsm.current(),
+            )
+        })
     }
 
     pub(super) fn last_persisted_revision(&self) -> nervix_models::CheckpointRevision {

@@ -37,6 +37,8 @@ use thiserror::Error;
 
 mod application_progress;
 mod authentication;
+mod branch_counts;
+pub use branch_counts::{CountBranchesRequest, CountBranchesResponse, PartitionBranchCount};
 mod branch_ownership;
 pub use branch_ownership::{
     AskedStanding, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
@@ -49,7 +51,9 @@ pub mod backup;
 mod capability_publication;
 mod client_endpoints;
 mod client_producer_rows;
+mod domain_memory;
 pub mod domain_stop;
+pub mod domain_sync;
 pub mod entity_drop;
 mod relay_message_span;
 mod relay_parts_memory;
@@ -104,9 +108,11 @@ pub use connection::IncomingQueue;
 pub use connection::{
     AcknowledgementUnderWay, ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver,
     DuplexResponses, DuplexSendProgress, DuplexSender, EncodedMessage, IncomingByteStream,
-    IncomingEnvelopes, MemberLink, RelayAdmission, RelayCancellationGuard, RelayQuestion,
-    RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun, relay_channel_watermark_bytes,
+    IncomingEnvelopes, MemberLink, ReceivedChunk, RelayAdmission, RelayCancellationGuard,
+    RelayQuestion, RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun,
+    relay_channel_watermark_bytes,
 };
+pub use domain_memory::{DescribeDomainMemoryRequest, DescribeDomainMemoryResponse};
 pub use entropy::TransportEntropy;
 pub use handoff_releases::{
     HandoffRelease, HandoffReleaseCount, HandoffReleasesAnswer, HandoffReleasesRequest,
@@ -138,11 +144,11 @@ pub use partition_transition::{
     PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
     PartitionHoldingsResponse, PartitionKeyDemandRequest, PartitionKeyDemandResponse,
     PartitionKeyLocation, PartitionKeyOfferEnd, PartitionKeyOfferRequest,
-    PartitionKeyOfferResponse, PartitionReleaseTime, PartitionTransitionAnswer,
-    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
-    PartitionTransitionResponse, ProcessorClaimRequest, ProcessorForgetRequest, ReleasedBranch,
-    ReleasedCheckpoint, ReleasedKey, ReleasedRow, StateClaimRequest, UnitHoldingsRevision,
-    UnitPartitionHoldings,
+    PartitionKeyOfferResponse, PartitionKeyTakeover, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionDrainRequest, PartitionTransitionDrainStatus,
+    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
+    ProcessorForgetRequest, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
@@ -221,7 +227,7 @@ pub struct TransportOptions {
     pub initial_connection_window_bytes: u32,
     /// The receive window each stream of a bulk connection grants its sender. A bulk connection
     /// grants all of its streams this window at once, and every stream it leases backs its window
-    /// with a `bulk_window` reservation for as long as it is open.
+    /// with a Transfer reservation for as long as it is open.
     pub max_header_bytes: u32,
     pub connection_setup_timeout: Duration,
     pub reconnect_backoff: Duration,
@@ -862,6 +868,8 @@ pub enum TransportPositionEnvelope {
 pub struct IngestorRateLimitDescribeEnvelope {
     /// How many times the unit paused its source.
     pub paused_total: u64,
+    /// Messages returned unconsumed to their transport or answered not taken by a `PAUSE` clause.
+    pub returned_total: u64,
     /// Payloads consumed because a `SKIP` allowance had no room at arrival.
     pub throttled_total: u64,
     /// How long it paused its source, in milliseconds of the physical clock.
@@ -1174,6 +1182,11 @@ pub enum DrainWatch {
     /// Settles once the node carried out one step of the rehearsal of a failed partition topology
     /// publication, while its ingestors kept running.
     PublicationRehearsal(publication_rehearsal::PublicationRehearsalRequest),
+    /// Stands: how far the node is with saving a unit it owns and having the unit's replicas copy
+    /// it. It settles only when the node can no longer answer for the unit.
+    UnitSync(domain_sync::UnitSyncRequest),
+    /// Stands: whether the node's copy of a unit has reached what the unit's owner saved.
+    UnitCopy(domain_sync::UnitCopyRequest),
 }
 
 impl DrainWatch {
@@ -1190,7 +1203,9 @@ impl DrainWatch {
             | Self::StopReport(_)
             | Self::PartitionTransition(_)
             | Self::RecordDelivery(_)
-            | Self::PublicationRehearsal(_) => None,
+            | Self::PublicationRehearsal(_)
+            | Self::UnitSync(_)
+            | Self::UnitCopy(_) => None,
         }
     }
 
@@ -1206,6 +1221,8 @@ impl DrainWatch {
             Self::RecordDelivery(request) => &request.coordination,
             Self::StateChange(request) => &request.coordination,
             Self::PublicationRehearsal(request) => &request.coordination,
+            Self::UnitSync(request) => &request.coordination,
+            Self::UnitCopy(request) => &request.coordination,
         }
     }
 
@@ -1221,6 +1238,8 @@ impl DrainWatch {
             Self::RecordDelivery(request) => &request.domain,
             Self::StateChange(request) => &request.domain,
             Self::PublicationRehearsal(request) => &request.domain,
+            Self::UnitSync(request) => &request.domain,
+            Self::UnitCopy(request) => &request.domain,
         }
     }
 }
@@ -1245,6 +1264,8 @@ pub enum DrainStatus {
     StateChange(state_change::StateChangeRunAnswer),
     /// The node carried out the step it was asked for.
     PublicationRehearsal,
+    UnitSync(domain_sync::UnitSyncStatus),
+    UnitCopy(domain_sync::UnitCopyStatus),
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -1561,7 +1582,7 @@ impl Transport {
         self.inner.stream_slots_for_class(class)
     }
 
-    /// Concurrent bulk transfer streams this transport's `bulk_window` budget backs per peer.
+    /// Concurrent bulk transfer slots per peer, bounded by the node's transfer memory and HTTP/2.
     pub fn bulk_transfer_stream_capacity(&self) -> usize {
         self.inner.bulk_transfer_streams()
     }
@@ -2000,11 +2021,6 @@ pub enum TransportError {
         peer: ClusterNodeName,
         deadline: ExchangeDeadlineKind,
     },
-    #[error(
-        "a {window}-byte bulk receive window does not fit the {budget}-byte bulk_window memory \
-         budget that backs it"
-    )]
-    BulkReceiveWindowUnbacked { window: u64, budget: u64 },
     #[error("no bulk receive window was reserved for a stream to node '{peer}'")]
     BulkReceiveWindowRefused { peer: ClusterNodeName },
     #[error("transport is shutting down")]
@@ -2177,7 +2193,6 @@ impl TransportError {
             | Self::Http(_)
             | Self::PayloadTooLarge { .. }
             | Self::RelayRowDescriptions { .. }
-            | Self::BulkReceiveWindowUnbacked { .. }
             | Self::Http2StreamCapacity { .. }
             | Self::InvalidConnectionSlot { .. }
             | Self::InvalidHandshake(_)

@@ -127,6 +127,13 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "CLIENT PRODUCER INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A client producer with PAUSE keeps rows over the limit with the client library and delivers all 20 once in order on <cluster_size> nodes" },
+]
+
+[[capability]]
 capability = "metadata.user"
 entity = "CLIENT PRODUCER INGESTOR"
 scenarios = [
@@ -445,6 +452,14 @@ capability = "OFFSET BY DOMAIN"
 entity = "KAFKA TOPIC INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/domain_kafka_pacing.feature", scenario = "Domain-owned Kafka offsets reset on START AT NOW" },
+]
+
+[[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "KAFKA TOPIC INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A Kafka ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every record once in order" },
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A Kafka ingestor honors a measured bytes PAUSE clause across delivery and offset modes without losing or throttling records" },
 ]
 
 [[capability]]
@@ -768,6 +783,14 @@ capability = "STALLED PEER timeout_ms"
 entity = "NATS STREAM INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/nats_ingestion.feature", scenario = "A stalled NATS STREAM pull release reports the client deadline and lets STOP finish" },
+]
+
+[[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "NATS STREAM INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A NATS STREAM ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every message once" },
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A NATS STREAM ingestor honors a measured bytes PAUSE clause without losing or throttling messages" },
 ]
 
 [[capability]]
@@ -1281,6 +1304,14 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "PULSAR TOPIC INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A Pulsar ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every message once" },
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A Pulsar ingestor honors a measured bytes PAUSE clause across delivery modes without losing or throttling messages" },
+]
+
+[[capability]]
 capability = "BATCH"
 entity = "RABBITMQ EXCHANGE EMITTER"
 scenarios = [
@@ -1665,6 +1696,14 @@ entity = "SQS QUEUE INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/sqs_ingestion.feature", scenario = "SQS ingestor delivers JSON payloads to a subscribed relay" },
   { feature = "tests/features/runtime/sqs_ingestion.feature", scenario = "An SQS message its ingestor rejects returns on its RETRY POLICY instead of the queue's visibility timeout" },
+]
+
+[[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "SQS QUEUE INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "An SQS ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every message once" },
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "An SQS ingestor honors a measured bytes PAUSE clause without losing or throttling messages" },
 ]
 
 [[capability]]
@@ -2873,4 +2912,130 @@ capability = "METRIC HISTOGRAM"
 entity = "PROMETHEUS EXPOSITION EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/prometheus_exposition_emitter.feature", scenario = "Histogram families with explicit BUCKETS are served on the owning node and empty on non-owners on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "BATCH"
+entity = "ELASTICSEARCH INDEX EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "An Elasticsearch bulk response settles each document independently" },
+]
+
+[[capability]]
+capability = "MODE ACK"
+entity = "ELASTICSEARCH INDEX EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "An Elasticsearch bulk response settles each document independently" },
+]
+
+[[capability]]
+capability = "PROVISIONED"
+entity = "ELASTICSEARCH INDEX EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "An Elasticsearch bulk response settles each document independently" },
+]
+
+[[capability]]
+capability = "DOCUMENT ID"
+entity = "ELASTICSEARCH INDEX EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "An Elasticsearch bulk response settles each document independently" },
+]
+
+[[capability]]
+capability = "error.external_code"
+entity = "ELASTICSEARCH INDEX EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "An Elasticsearch bulk response settles each document independently" },
+]
+
+[[capability]]
+capability = "EVENT elasticsearch_create_with_shard_shortfall"
+entity = "ELASTICSEARCH INDEX EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "An Elasticsearch bulk response settles each document independently" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "ELASTICSEARCH INDEX EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "Only unanswered Elasticsearch creates follow the lost in flight action" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "ELASTICSEARCH INDEX EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "Only unanswered Elasticsearch creates follow the lost in flight action" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "ELASTICSEARCH INDEX EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "Only unanswered Elasticsearch creates follow the lost in flight action" },
+]
+
+[[capability]]
+capability = "STALLED PEER connect_timeout_ms"
+entity = "ELASTICSEARCH INDEX EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "Elasticsearch verification reports a stalled TLS connection" },
+]
+
+[[capability]]
+capability = "STALLED PEER timeout_ms"
+entity = "ELASTICSEARCH INDEX EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "Elasticsearch applies the operation deadline and gives up a refused document" },
+]
+
+[[capability]]
+capability = "GIVE UP AFTER"
+entity = "ELASTICSEARCH INDEX EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_emission.feature", scenario = "Elasticsearch applies the operation deadline and gives up a refused document" },
+]
+
+[[capability]]
+capability = "BATCH"
+entity = "SNOWFLAKE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/snowflake_rows.feature", scenario = "Snowflake inserts carry as many rows as both BATCH limits allow on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "GIVE UP AFTER"
+entity = "SNOWFLAKE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/snowflake_outcomes.feature", scenario = "A Snowflake emitter gives up its rows once GIVE UP AFTER passes on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "MODE ACK"
+entity = "SNOWFLAKE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/snowflake_emission.feature", scenario = "Two device readings append two Snowflake rows" },
+]
+
+[[capability]]
+capability = "STALLED PEER connect_timeout_ms"
+entity = "SNOWFLAKE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/snowflake_outcomes.feature", scenario = "A Snowflake account that completes no secure connection is reported within connect_timeout_ms on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "STALLED PEER timeout_ms"
+entity = "SNOWFLAKE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/snowflake_outcomes.feature", scenario = "A Snowflake insert without an answer ends at timeout_ms and is asked about again on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "error.external_code"
+entity = "SNOWFLAKE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/snowflake_rows.feature", scenario = "A row Snowflake cannot keep is refused alone, also when the refusal gets lost, on <cluster_size> nodes" },
 ]

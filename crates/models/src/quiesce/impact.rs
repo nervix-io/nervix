@@ -31,7 +31,7 @@ use super::{ModelChangeAspect, QuiesceLevel, StatePurge};
 #[cfg(test)]
 use crate::ModelName;
 use crate::{
-    ClusterNodeName, DomainName, ModelKind, NodeRef, ParametrizerName, RelayName,
+    ClusterNodeName, DomainName, MemoryAssessment, ModelKind, NodeRef, ParametrizerName, RelayName,
     RequestedResourceVersion, ResourceName, Unit,
 };
 
@@ -1618,9 +1618,12 @@ pub struct ExecutionStepImpactReport {
     operations: TransactionOperationRange,
     planned: PlannedExecutionStepImpact,
     actual: ActualExecutionStepImpact,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory: Option<MemoryAssessment>,
 }
 
 impl ExecutionStepImpactReport {
+    /// A step whose effect on the memory of the servers is not assessed.
     pub fn new(
         operations: TransactionOperationRange,
         planned: PlannedExecutionStepImpact,
@@ -1630,7 +1633,13 @@ impl ExecutionStepImpactReport {
             operations,
             planned,
             actual,
+            memory: None,
         }
+    }
+
+    pub fn with_memory(mut self, memory: Option<MemoryAssessment>) -> Self {
+        self.memory = memory;
+        self
     }
 
     pub const fn operations(&self) -> TransactionOperationRange {
@@ -1639,6 +1648,16 @@ impl ExecutionStepImpactReport {
 
     pub const fn planned(&self) -> &PlannedExecutionStepImpact {
         &self.planned
+    }
+
+    /// What the transaction, up to and including this step, adds to the memory of its servers.
+    /// Absent when the step was planned without asking them for their room, and when it changes no
+    /// graph.
+    ///
+    /// It is no part of [`Self::planned`]: the room is an observation, which the planning basis does
+    /// not identify, so two plans of one basis can differ in it.
+    pub const fn memory(&self) -> Option<&MemoryAssessment> {
+        self.memory.as_ref()
     }
 
     pub const fn actual(&self) -> &ActualExecutionStepImpact {
@@ -1750,6 +1769,15 @@ impl TransactionImpactReport {
 
     pub const fn summary(&self) -> &TransactionImpactSummary {
         &self.summary
+    }
+
+    /// What the whole transaction is planned to add to the memory of its servers. A step's
+    /// assessment covers the steps before it too, so the last one answers for all of them.
+    pub fn memory(&self) -> Option<&MemoryAssessment> {
+        self.execution_steps
+            .iter()
+            .rev()
+            .find_map(ExecutionStepImpactReport::memory)
     }
 
     fn validate_operations(

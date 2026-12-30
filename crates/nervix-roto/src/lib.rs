@@ -1382,7 +1382,7 @@ impl UdfExecutor {
         // Roto's compiler allocates the code it generates itself and the executor keeps it for as
         // long as the domain does, which no transient budget can stand for, so the compilation
         // takes only the admission token behind the control semaphore.
-        let reservation = match executor.reserve_admission(MemoryClass::Bulk).await {
+        let reservation = match executor.reserve_admission(MemoryClass::Commands).await {
             Ok(reservation) => reservation,
             Err(error) => return Err(error.change_context(UdfError::CompileExecution)),
         };
@@ -2809,6 +2809,6 @@ test counts_to_its_limit {
         let snapshot = executor.snapshot();
         assert_eq!(snapshot.control.admitted, 1);
         assert_eq!(snapshot.control.completed, 1);
-        assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+        assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
     }
 }

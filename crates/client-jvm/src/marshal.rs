@@ -118,7 +118,8 @@ codes!(field_kind(host::FieldType) {
 codes!(disposition(host::Disposition) {
     Completed=1,Failed=2,NotLeader=3,TransactionDetached=4,TransactionTakenOver=5,OutcomeUnknown=6,
     ExecutionReferenceConflict=7,ExecutionReferenceExpired=8,PreviewStale=9,
-    UserNotFound=10,PasswordTooShort=11,PasswordTooLong=12,
+    UserNotFound=10,PasswordTooShort=11,PasswordTooLong=12,Unchanged=13,UserAccessSelfTarget=14,
+    LastEnabledUser=15,
 });
 codes!(upload_failure(host::UploadFailure) {
     InvalidStream=1,ResourceNotDeclared=2,SizeMismatch=3,QuotaExceeded=4,
@@ -151,6 +152,31 @@ codes!(state_change_cancellation(host::StateChangeCancellation) {
 codes!(state_change_failure(host::StateChangeFailure) {
     ConditionFailed=1,RowsTooLarge=2,Interrupted=3,Refused=4,AssignmentFailed=5,
 });
+codes!(sync_level(host::SyncLevel) {
+    DurableToOwner=1,DurableToReplicas=2,DurableToAllReplicas=3,InMemoryToReplicas=4,
+    InMemoryToAllReplicas=5,
+});
+codes!(sync_ending(host::SyncEnding) {
+    Reached=1,CancelledByRequest=2,CancelledByLimit=3,CancelledByStop=4,CancelledByLeadershipLoss=5,
+    Failed=6,
+});
+codes!(partition_sync_outcome(host::PartitionSyncOutcome) {Reached=1,Cancelled=2,Failed=3});
+codes!(sync_wait_kind(host::SyncWaitKind) {
+    NoOwner=1,Owner=2,Save=3,Capacity=4,Servers=5,Replicas=6,
+});
+codes!(sync_failure(host::SyncFailure) {OwnerLost=1,SaveFailed=2});
+codes!(ownership_state_component(host::OwnershipStateComponent) {
+    BranchAggregated=1,BranchLifecycle=2,Deduplicator=3,KafkaOffsets=4,MaterializedRelay=5,
+    WasmProcessor=6,WindowProcessor=7,Inferencer=8,ReordererRows=9,CorrelatorRecords=10,
+    RequiredWaitMessages=11,EmitterUncommittedRecords=12,IcebergStagedRows=13,RateLimitAllowances=14,
+});
+codes!(plan_basis(host::PlanBasis) {Request=1,Maximum=2});
+codes!(memory_room_bound(host::MemoryRoomBound) {Data=1,AvailableRam=2,ControlGroup=3});
+codes!(physical_memory_class(host::PhysicalMemoryClass) {Host=1,Gpu=2});
+codes!(limited_resource(host::LimitedResource) {
+    WindowState=1,CarriedState=2,GuestMemory=3,GuestTables=4,
+});
+codes!(uncounted_reason(host::UncountedReason) {WithoutServer=1,Unanswered=2,NotInstalled=3});
 codes!(event_kind(host::EventKind) {
     Rows=1,DeliveryLost=2,RowsSkipped=3,Ended=4,Interrupted=5,ConsumerOverflow=6,RestorationFailed=7,
 });
@@ -237,7 +263,7 @@ pub(crate) fn fields<'local>(
 
 codes!(submission_refusal(host::SubmissionRefusal) {InvalidBatch=1,Suspended=2,Busy=3,Draining=4,ProducerEnded=5,CreditExceeded=6});
 codes!(batch_defect(host::BatchDefect) {Malformed=1,UnexpectedMessage=2,Compressed=3,SchemaMismatch=4,NotOneBatch=5,TooManyRows=6,TooLarge=7,InvalidData=8});
-codes!(submission_row_result(host::SubmissionRowResult) {AckTimedOut=1,Rejected=2,Interrupted=3});
+codes!(submission_row_result(host::SubmissionRowResult) {AckTimedOut=1,Rejected=2,Interrupted=3,Throttled=4,NotTaken=5});
 codes!(uncertainty(host::Uncertainty) {OwnerLost=2,SessionLost=3});
 codes!(completion_status(host::CompletionStatus) {Ready=1,MissingContext=2,StaleContext=3,LookupFailed=4});
 codes!(completion_kind(host::CompletionKind) {Text=1,LocalDirectoryLookup=2});

@@ -721,17 +721,18 @@ impl SessionServiceImpl {
                         format!("failed to read uploaded file chunk: {error}"),
                     )
                 })? {
-                    nervix_primitives::task::consume_budget().await;
-                    let chunk = self
-                        .inner
-                        .resource_store
-                        .admit_staging_bytes(&chunk)
-                        .await
-                        .map_err(web_console_bundle_error)?;
-                    staging
-                        .write_chunk(chunk)
-                        .await
-                        .map_err(web_console_bundle_error)?;
+                    let store = &self.inner.resource_store;
+                    for piece in chunk.chunks(store.staging_chunk_bytes()) {
+                        nervix_primitives::task::consume_budget().await;
+                        let chunk = store
+                            .admit_staging_bytes(piece)
+                            .await
+                            .map_err(web_console_bundle_error)?;
+                        staging
+                            .write_chunk(chunk)
+                            .await
+                            .map_err(web_console_bundle_error)?;
+                    }
                 }
             }
             Ok(())

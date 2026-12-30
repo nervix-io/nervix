@@ -685,6 +685,8 @@ Feature: Resource-backed lookups
     # Data holds two relay operations and two HTTP bodies with their read scratch, so a 1 MiB Data
     # takes small ones.
     Given every node starts with execution-data-memory-bytes = 1MiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And every node starts with execution-relay-encoded-bytes = 128KiB
     And every node starts with execution-relay-decoded-bytes = 128KiB
     And every node starts with execution-relay-scratch-bytes = 64KiB

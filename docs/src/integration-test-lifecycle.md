@@ -120,9 +120,9 @@ answers during retirement, observes occupied connector permits, delivers through
 HTTP ingestor and waits for every executor job to drain.
 
 A memory-admission fixture constructs its stress payload at the boundary it tests. The Iceberg
-whole-bulk-class case sends a small two-row batch and expands both strings in the emitter after
-relay transfer. Its one-byte collection threshold releases that whole batch, and its assertions
-retain the large staged-byte charge, blocked commit and exact rows after admission is released.
+large-commit case sends a small two-row batch and expands both strings in the emitter after relay
+transfer. The scenario holds Emitting room after staging, observes the pending admission, and
+checks the exact rows after releasing the hold.
 
 A scenario retaining a background command across a leadership transfer awaits its terminal
 outcome after releasing the held owner, while its peers can still answer it. The successor's
@@ -843,7 +843,7 @@ phase accounts for every retention example within the selection's workload budge
 
 The [diagnostic lane](#diagnostic-lane) also selects the ordinary `@restore_installation`,
 `@client_ingestor_alter_drain`, `@memory_pressure_pause`, `@client_io_03_consumer_restore`,
-`@client_io_03_generation`, `@udf_column_builder`, `@vhost_tls_rebinding` and
+`@client_io_03_generation`, `@udf_column_builder`, `@vhost_tls_rebinding`, `@staging_room` and
 `@inferencer_branch_batches` scenarios and the local `@deadlock_reports`
 inspection/export/triage workflow. They exercise
 the blocking applied-state guard through interrupted checkpoint staging, complete publication and
@@ -851,7 +851,8 @@ runtime handle clearing, including a delayed coordinator after leadership transf
 successor's START, the memory-pressure pause of starting and running ingestors, Rust client
 consumers restored after a cluster restart and closed by a domain stop, a Roto function's column
 builder, the HTTPS listener's TLS configuration as a VHOST's bundle is rebound under HTTPS
-ingestion, and a batched inferencer's ONNX session across interleaved branches. The report tool is
+ingestion, the staging area's locks as backups, restores and a node's last saves meet a full area,
+and a batched inferencer's ONNX session across interleaved branches. The report tool is
 an ordinary local executable, even when the scenario process
 selects order analysis. Potential findings remain recorded without ending the process; any
 unreviewed workload finding prevents diagnostic qualification. Real server children and the
@@ -871,16 +872,12 @@ then polls within the step's single deadline until the class can admit the 176-b
 call. It reports both last observations on timeout and allows the retirement reservation of a live
 Kafka consumer. This assertion preserves the ingestor's existing readiness and error deadlines.
 
-The measured restore and backup steps sample each node's public bulk and restore-metadata
-executor gauges every 20 milliseconds while the ordinary CLI runs. They also record the harness
-process's jemalloc allocated and resident bytes. The executor measurements separate the fixed
-checkpoint I/O and publication grant from retained archive descriptions, typed native values and
-planning allocations. Process measurements include every in-process node, dependency fixture and
-harness allocation; isolated one-node and three-node runs provide attributable comparisons.
-Sampled peaks are observations, not continuous maxima, and allocator resident bytes exclude
-mappings outside jemalloc. The scenarios also compare bulk refusal counters before and after each
-restore, and a measured backup's check compares them and every node's sampled bulk peak with that
-node's published bulk budget.
+Measured restore and backup steps sample each node's held graph memory, Data, the extras, and
+admission refusals every 20 milliseconds while the CLI runs. The sampler retains the baseline
+and sampled peak for each node and records the harness process's jemalloc allocated and resident
+bytes. Process measurements include the in-process nodes, fixtures and harness, so an isolated
+one-node or three-node run gives an attributable comparison. The sampler checks each node's
+refusal counter and compares its observed peak with its Data limit plus the extras.
 The large-native-metadata oracle stops the cluster after public restore and exact replay, then
 opens each node's database through the production snapshot reader. It compares every lifecycle
 key, timestamp, incarnation, revision and Kafka topic/partition/offset on primary and replica
@@ -907,7 +904,7 @@ reached 77 of 80 inputs at the former 30-second bound, while the exact same bina
 inputs and preserved every branch in the focused four-case replay. This condition ends as soon as
 the exact expected count is observed; it retains the complete output, state and branch assertions.
 
-The deduplicator keyspace and window fixture above the bulk budget posts its payments through an
+The fixture for a large deduplicator keyspace and window posts its payments through an
 acknowledged HTTP endpoint, `MODE ACK MAX 8 ACK TIMEOUT 60s` with `ON QUIESCE REJECT RETRY AFTER
 1s`, and repeats a payment the endpoint answers with 503 until it answers 200 with a completed
 outcome, for at most 300 seconds per payment. Under `MODE NO ACK` the endpoint answers 202 before
@@ -934,7 +931,7 @@ first. The slow busy relay outline uses it to post 20 metrics one at a time whil
 waits three seconds, so the relay needs a minute to deliver them. An unacknowledged post of the
 same rows finishes within seconds and leaves most of them queued past the console's wait.
 
-The fixture of guest saves above the bulk budget feeds its WASM processor from a Kafka ingestor in
+The fixture for large guest saves feeds its WASM processor from a Kafka ingestor in
 `MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest save in the owner's memory. The disk
 writes and replica copies of earlier saves share the runner's CPU, memory and disk with the input
 that follows them, so every wait after published input is bounded at 300 seconds. A sent total
@@ -1938,7 +1935,7 @@ The harness keeps these boundaries explicit.
   and complete report. A scenario whose subject is what a restore did, rather than how the
   protocol answered one stream, learns the restore's outcome through that probe: the deduplicator
   and window conversions refused for room, the idle lifetime of restored materialized branches,
-  and the resume of materialized generations larger than the bulk budget. In a cluster of more
+  and the resume of materialized generations larger than Data. In a cluster of more
   than one node a single stream can be answered `OutcomeUnknown` with cause `LeadershipLost`
   without any election, when a loaded runner delays the heartbeats that confirm the leader's lease
   as it records the outcome; a single-node leader is its own quorum, and its lease never lapses. A
@@ -1994,11 +1991,12 @@ The harness keeps these boundaries explicit.
   the status path described below is harness-owned, and it is a separate test-only boundary: it
   opens its own session and never redirects, reconnects, or retries by itself, so it adds no second
   client policy.
-- **Node-local inspection.** `DESCRIBE DOMAIN`, and `DESCRIBE INGESTOR` of an ingestor that runs on
-  every live node, are answered from the metric state of the node that receives them, and the node
-  that leads can change between two steps, through a move the scenario requests or an election on
-  a loaded runner. A step that asserts one node's counters therefore sends the command to that node
-  rather than to the leader. The domain and ingestor metrics outlines post their payloads to node-1
+- **Node-local inspection.** The traffic in `DESCRIBE DOMAIN`, and `DESCRIBE INGESTOR` of an ingestor
+  that runs on every live node, come from the metric state of the node that receives the command, and
+  the node that leads can change between two steps, through a move the scenario requests or an election
+  on a loaded runner. A step that asserts one node's counters therefore sends the command to that node
+  rather than to the leader. The memory in `DESCRIBE DOMAIN` covers every server whichever node answers,
+  so its scenarios ask a node that holds nothing itself where the cluster has one. The domain and ingestor metrics outlines post their payloads to node-1
   and describe them on node-1 after moving leadership: on three nodes one example moves it to
   node-1 and another to node-2, so node-1 answers both as the leader and as a follower. A step that
   totals a counter across the cluster sends `DESCRIBE DOMAIN` to every node and keeps, for each
@@ -2867,7 +2865,9 @@ its leading dashes and the value is written as the command line reads it, for ex
 cluster's own from that node's next launch on, in the order the scenario named them, by rendering
 the node's settings as options, appending the named ones and reading the result with the server's
 own options groups, so a later setting of the same name replaces an earlier one and no setting
-needs a step of its own.
+needs a step of its own. A member of a real-process cluster takes its named settings as options of
+its command line, at its first launch and at every restart, so a scenario names them before the step
+that starts the cluster.
 
 A setting the node refuses fails its launch before the node is spawned, with the refusal's whole
 report, and that failure is terminal. A scenario whose subject is the refusal starts the node with
@@ -3714,6 +3714,61 @@ identity and production performance require their own evidence. The
 [packaged-image fixture](./cluster-chaos.md#bigquery-fixture) uses the same image pins and proxy
 configuration.
 
+### Elasticsearch
+
+`just test-environment --test elasticsearch_contract` runs the local Elasticsearch contract. It
+starts the pinned container lazily on demand. Run the same command with
+`NERVIX_TESTCONTAINERS_MODE=reusable` to exercise reattachment to the same container. The
+[fixture image pin](https://github.com/nervix-io/nervix/blob/main/docker/elasticsearch/images.json)
+selects `docker.elastic.co/elasticsearch/elasticsearch` `9.6.0` by digest
+(`sha256:af6b869f3145a0f58406a780a6a212e50f54ab52f7eee94b402790d45858cb17`) with its built-in Basic
+license, single-node discovery, a 1 GiB container limit (`-Xms512m -Xmx512m`), machine learning and
+the GeoIP downloader disabled, and explicit HTTP TLS and security enabled.
+
+The container runs on an isolated Docker network and publishes only HTTPS port `9200` on a random
+`127.0.0.1` loopback port. It presents the disposable test authority's certificate for `localhost`,
+and the contract checks both untrusted-root rejection and wrong-hostname rejection. Synthetic
+credentials are generated per run from AWS-LC randomness (`nervix-crypto`) and wrapped in a
+redacting type so passwords, API keys and private keys never appear in logs, traces or error
+messages. Under the shared startup budget, readiness requires three live checks together: an
+authenticated root response, healthy primary shards (`green` or `yellow` with active primary shards
+and zero initializing shards), and an active `basic` license (a cold start can report cluster
+health before license readiness). A startup budget failure tears down any ephemeral container before
+returning its diagnostic error.
+
+Each attempt runs inside a unique `Fixture::with_scope` prefix that provisions and tears down its
+own indices (strict mappings, stored `_source`, one primary, zero replicas), standard data streams
+and index templates (`date_nanos` `@timestamp`), explicit refreshes, and scoped API keys—including
+when a setup fails or a future is cancelled. The fixture administrator is used only for setup,
+admin-only observation (such as reading backing indices directly after a rollover), and cleanup.
+Application operations run under independent clients with separate limited roles: a writer role
+(`create_doc` + `view_index_metadata`) that can append and inspect mappings but cannot search or
+multi-get, and a reader role (`read` + `view_index_metadata`) that can read and inspect mappings
+but cannot append. Denied requests leave stored data unchanged, and concurrent scopes cannot read,
+overwrite or delete each other's indices.
+
+The contract verifies mixed newline-delimited `_bulk` creates (`201`, `400`, `201`, `409` inside
+HTTP `200`, exact `_source` shape and order across Unicode, escapes, binary octets, `u64::MAX`,
+`date_nanos`, triples, nested pairs, repeated tags, empty, missing and null values, plus distinct
+server-assigned IDs), the refresh visibility distinction (`_mget` returning `[5, 4, 2, 5]` in order
+with missing position and duplicate copies immediately while `_search` returns zero hits until
+explicit refresh), `_msearch` with `allow_partial_search_results: false` in each sub-request header
+(bounded stably sorted text hits, empty miss in position, exact match, and a `400` subresponse
+inside HTTP `200`), and standard data stream rollover (a missing `@timestamp` rejected between
+accepted writes, pre-rollover `409` conflict, fixture-triggered rollover, and a post-rollover `201`
+for the same ID verified across both backing indices).
+
+`DependencyEnvironment::start_elasticsearch_fault_proxy` places a local verified-HTTPS proxy in
+front of the real Elasticsearch node to exercise a lost connection after acceptance (verified by an
+independent reader before closing the writer, with `409` on supplied-ID replay and `201` on
+generated-ID replay), truncated bulk `items` arrays, deterministic delays, and injected service
+errors while recording sanitized original requests. The proxy never converts a real upstream failure
+into a synthetic success. Evidence limits: this single-node Basic-license fixture validates local
+transport, security-role, mapping, visibility, rollover and failure semantics; multi-node cluster
+distribution, Elastic Cloud features and production performance require their own evidence. The
+[packaged-image fixture](./cluster-chaos.md#elasticsearch-fixture) uses the same pinned image and
+settings.
+
 ### Broker and store fixtures
 
 The RabbitMQ fixture publishes its management HTTP port beside the AMQP endpoints. Its AMQP TLS
@@ -3864,8 +3919,9 @@ listening on container port `8443` mapped to a dynamic loopback port (`https://l
 The proxy presents the test certificate authority's leaf certificate for `localhost` and
 `*.nervix.test`, disables request and response buffering (`proxy_buffering off` and
 `proxy_request_buffering off`), and forwards requests without rewriting or stripping bodies or
-parameters. Unrelated suites never start the fixture, and `scripts/chaos/tool-images.sh` pins the
-same image digests for downstream Snowflake chaos scenarios.
+parameters. Unrelated suites never start the fixture. `scripts/chaos/tool-images.sh` pins the same
+Fakesnow image for the [snowflake-appends](./cluster-chaos.md#snowflake-appends) chaos scenario,
+which puts an HTTPS front of its own before it.
 
 Because Fakesnow logs nothing on startup and returns HTTP `404` on `/health`, startup readiness is
 verified through the TLS front by sending an authenticated HTTPS `POST /api/v2/statements` running
@@ -3903,6 +3959,26 @@ instead by the independent in-process scripted HTTPS peer (`ScriptedSnowflakeSer
   element fields, `INFORMATION_SCHEMA.ELEMENT_TYPES`, query-bound `DESCRIBE RESULT '<handle>'`,
   and exact decimal JSON array tokens, alongside negative checks proving that `variant` metadata or
   silently rounded decimals cannot qualify.
+
+The Snowflake emitter's scenarios reach the service through `SnowflakeFront`, a second HTTPS server
+in the test process with a certificate authority of its own. It passes every request on and the
+service's answer back, and it keeps a record of both, with the time a request arrived and the
+number of rows an insert appended. Its certificate names `localhost`, `127.0.0.1` and
+`snowflake.nervix.test`, so a scenario can publish it under that name in the nodes' DNS, or under
+another one to see its certificate refused. Beside that it does only what Fakesnow leaves out:
+
+- It accepts the access tokens a scenario names and refuses any other with HTTP `401`, so a token
+  can be replaced or revoked while a graph runs.
+- It shows the element types of a list column in the answer to `DESCRIBE TABLE`, as the scenario
+  created the table. Without them the product has to refuse the table, which a scenario checks.
+- It shows the parameter `AUTOCOMMIT`, which Fakesnow does not know, as the scenario sets it. It
+  does not imitate what `FALSE` does to an insert.
+- It interferes with inserts: it loses the answer to one the service has carried out, calls one
+  running until the scenario finishes it or its client cancels it, answers one with a refusal such as
+  HTTP `429`, or leaves inserts without an answer for a while.
+
+The emitter's unit tests run it against the scripted peer instead, which can also break a
+connection, stay silent or stop in the middle of a body.
 
 Run the standalone contract suite with:
 
@@ -4797,7 +4873,7 @@ with the lane instrumenting workspace crates only and running 55 scenario exampl
 once. The first run in which both selections passed, on 2026-10-06 with 97 and 105 workloads and
 49 scenario runs, took 30m27s and 23m18s in the lane's step. The six scenario runs and seven
 conformance checks added between those runs fit inside their variation. A `deloxide-order` run
-that included the one-node restore of a deduplicator keyspace and a window above the bulk budget,
+that included the one-node restore of a deduplicator keyspace and a window above 32 MiB,
 together with its three-node example, took 21m47s in the lane's step with 107 workloads and 51
 scenario runs before those six scenario runs and seven conformance checks were added. The table
 predates the four remote ACK examples and the order-mode per-example process split, so its

@@ -223,19 +223,22 @@ impl SessionServiceImpl {
             if let Err(error) = store.validate_archive_bytes(next_received) {
                 return Ok(identity.failed(UploadFailure::QuotaExceeded, error.to_string(), None));
             }
-            let charged = match store.admit_staging_bytes(bytes).await {
-                Ok(charged) => charged,
-                Err(error) => {
-                    return Ok(identity.failed(
-                        UploadFailure::QuotaExceeded,
-                        error.to_string(),
-                        None,
-                    ));
+            for piece in bytes.chunks(store.staging_chunk_bytes()) {
+                nervix_primitives::task::consume_budget().await;
+                let charged = match store.admit_staging_bytes(piece).await {
+                    Ok(charged) => charged,
+                    Err(error) => {
+                        return Ok(identity.failed(
+                            UploadFailure::QuotaExceeded,
+                            error.to_string(),
+                            None,
+                        ));
+                    }
+                };
+                if let Err(error) = archive.write_chunk(charged).await {
+                    let message = format!("failed to write an upload chunk: {error}");
+                    return Ok(identity.failed(UploadFailure::InstallationFailed, message, None));
                 }
-            };
-            if let Err(error) = archive.write_chunk(charged).await {
-                let message = format!("failed to write an upload chunk: {error}");
-                return Ok(identity.failed(UploadFailure::InstallationFailed, message, None));
             }
             received = next_received;
         }

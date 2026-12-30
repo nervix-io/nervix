@@ -1067,10 +1067,8 @@ fn merge_existing_schedule_data_preserves_matching_ingestor_assignment() {
     let mut next = ScheduledDomain::new(
         domain.clone(),
         vec![
-            scheduled_node("ingest_notifications", ModelKind::Ingestor).placed_on(
-                Some(node_named("node-1")),
-                vec![node_named("node-2"), node_named("node-3")],
-            ),
+            scheduled_node("ingest_notifications", ModelKind::Ingestor)
+                .placed_on(Some(node_named("node-2")), vec![node_named("node-2")]),
         ],
         Vec::new(),
     );
@@ -1097,6 +1095,82 @@ fn merge_existing_schedule_data_preserves_matching_ingestor_assignment() {
     assert_eq!(
         single_unit(&next, 0).assigned_nodes,
         vec![named::<ClusterNodeName>("node-1")]
+    );
+}
+
+/// A deduplicator's committed assignment, and the one the scheduler would give it now.
+struct ReplicaMerge {
+    existing: &'static [&'static str],
+    desired: &'static [&'static str],
+}
+
+impl ReplicaMerge {
+    fn schedule(assigned: &[&str]) -> ScheduledDomain {
+        let owner = assigned.first().map(|owner| node_named(owner));
+        let assigned = assigned.iter().map(|node| node_named(node)).collect();
+        ScheduledDomain::new(
+            named::<DomainName>("payments"),
+            vec![scheduled_node("ledger", ModelKind::Deduplicator).placed_on(owner, assigned)],
+            Vec::new(),
+        )
+    }
+
+    /// The assignment that is published while all three servers are live.
+    fn published(&self) -> Vec<ClusterNodeName> {
+        let mut next = Self::schedule(self.desired);
+        SessionServiceImpl::merge_existing_schedule_data(
+            &mut next,
+            Some(&Self::schedule(self.existing)),
+            &["node-1", "node-2", "node-3"].map(node_named),
+        );
+        let unit = single_unit(&next, 0);
+        assert_eq!(
+            unit.primary_node.as_ref(),
+            self.existing
+                .first()
+                .map(|owner| node_named(owner))
+                .as_ref(),
+            "a unit never changes its owner to gain a replica"
+        );
+        unit.assigned_nodes.clone()
+    }
+}
+
+#[test]
+fn a_unit_gains_the_replicas_it_lacks_beside_its_owner_and_those_it_has() {
+    let first_replica = ReplicaMerge {
+        existing: &["node-1"],
+        desired: &["node-2", "node-3"],
+    };
+    assert_eq!(
+        first_replica.published(),
+        ["node-1", "node-2"].map(node_named)
+    );
+    let second_replica = ReplicaMerge {
+        existing: &["node-1", "node-3"],
+        desired: &["node-2", "node-3", "node-1"],
+    };
+    assert_eq!(
+        second_replica.published(),
+        ["node-1", "node-3", "node-2"].map(node_named)
+    );
+}
+
+#[test]
+fn a_unit_with_every_replica_asked_for_keeps_its_assignment() {
+    let elsewhere = ReplicaMerge {
+        existing: &["node-1", "node-3"],
+        desired: &["node-2", "node-1"],
+    };
+    assert_eq!(elsewhere.published(), ["node-1", "node-3"].map(node_named));
+    let fewer = ReplicaMerge {
+        existing: &["node-1", "node-3", "node-2"],
+        desired: &["node-2", "node-1"],
+    };
+    assert_eq!(
+        fewer.published(),
+        ["node-1", "node-3", "node-2"].map(node_named),
+        "asking for fewer replicas takes none away"
     );
 }
 
@@ -1390,6 +1464,80 @@ fn failover_relocates_a_require_group_to_one_target() {
             .nodes()
             .all(|(_, node)| node.single_unit().primary_node.as_ref() == Some(group_host))
     );
+}
+
+/// The domain of a hard group whose deduplicators are placed as `first` and `second` say. The first
+/// name of each is the owner.
+fn deduplicators_together(first: &[&str], second: &[&str]) -> ScheduledDomain {
+    let mut nodes = Vec::new();
+    for (name, assigned) in [("first_seen", first), ("second_seen", second)] {
+        let assigned = assigned.iter().copied().map(node_named).collect::<Vec<_>>();
+        nodes.push(
+            scheduled_node(name, ModelKind::Deduplicator)
+                .placed_on(assigned.first().cloned(), assigned),
+        );
+    }
+    ScheduledDomain::new(
+        named("payments"),
+        nodes,
+        vec![placement_group(vec![
+            placement_member("first_seen", ModelKind::Deduplicator),
+            placement_member("second_seen", ModelKind::Deduplicator),
+        ])],
+    )
+}
+
+/// Node-2 ran the group. The second member joined it after the loss, so it runs on another node. No
+/// copy of either member decides against that one: moving the member off it would leave behind what
+/// it has seen since its last copy.
+#[test]
+fn failover_sends_the_lost_members_of_a_group_to_the_one_that_runs() {
+    let live = ["node-1", "node-3", "node-4"].map(node_named);
+    let live = BTreeSet::from(live);
+    let targets = super::UnitTargets::unconstrained(live.clone());
+    for (lost, runs) in [
+        // Node-4 has a copy of both.
+        (vec!["node-2", "node-4"], vec!["node-1", "node-4"]),
+        (vec!["node-2", "node-4"], vec!["node-3", "node-4"]),
+        // No node has a copy of both, or of either.
+        (vec!["node-2", "node-4"], vec!["node-3", "node-1"]),
+        (vec!["node-2"], vec!["node-3"]),
+    ] {
+        for (first, second) in [(&lost, &runs), (&runs, &lost)] {
+            let before = deduplicators_together(first, second);
+            let mut after = before.clone();
+            let moves = SessionServiceImpl::failover_unavailable_scheduled_nodes(
+                &mut after, None, &live, &targets,
+            );
+            assert_eq!(moves.len(), 1, "the group moves once");
+            let server = node_named(runs[0]);
+            for (position, assigned) in [first, second].into_iter().enumerate() {
+                let unit = placement(&after, position).single_unit();
+                assert_eq!(unit.primary_node.as_ref(), Some(&server), "{assigned:?}");
+                let transition = unit.ownership_transition.as_ref();
+                assert_eq!(
+                    transition.map(|transition| (&transition.source, &transition.destination)),
+                    (assigned == &lost).then_some((&node_named("node-2"), &server)),
+                    "{assigned:?}: only the member that was lost changes its owner"
+                );
+            }
+        }
+    }
+}
+
+/// The node of the running member takes no new unit, so the group goes to one that does.
+#[test]
+fn failover_takes_a_group_off_a_node_that_does_not_take_its_lost_members() {
+    let live = BTreeSet::from(["node-1", "node-3"].map(node_named));
+    let mut schedule = deduplicators_together(&["node-2"], &["node-3"]);
+    let moves = SessionServiceImpl::failover_unavailable_scheduled_nodes(
+        &mut schedule,
+        None,
+        &live,
+        &super::UnitTargets::unconstrained(BTreeSet::from([node_named("node-1")])),
+    );
+    assert_eq!(moves.len(), 1);
+    assert_eq!(group_host(&schedule), Some(&node_named("node-1")));
 }
 
 #[test]

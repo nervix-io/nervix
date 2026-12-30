@@ -32,12 +32,16 @@ pub enum Disposition {
     UserNotFound = 10,
     PasswordTooShort = 11,
     PasswordTooLong = 12,
+    Unchanged = 13,
+    UserAccessSelfTarget = 14,
+    LastEnabledUser = 15,
 }
 
 impl From<&CommandDisposition> for Disposition {
     fn from(disposition: &CommandDisposition) -> Self {
         match disposition {
             CommandDisposition::Completed { .. } => Self::Completed,
+            CommandDisposition::Unchanged => Self::Unchanged,
             CommandDisposition::Failed => Self::Failed,
             CommandDisposition::UserNotFound(_) => Self::UserNotFound,
             CommandDisposition::PasswordProfileRefused(
@@ -46,6 +50,8 @@ impl From<&CommandDisposition> for Disposition {
             CommandDisposition::PasswordProfileRefused(
                 nervix_client_core::wire::PasswordProfileRefusal::TooLong,
             ) => Self::PasswordTooLong,
+            CommandDisposition::UserAccessSelfTarget(_) => Self::UserAccessSelfTarget,
+            CommandDisposition::LastEnabledUser => Self::LastEnabledUser,
             CommandDisposition::NotLeader(_) => Self::NotLeader,
             CommandDisposition::TransactionDetached { .. } => Self::TransactionDetached,
             CommandDisposition::TransactionTakenOver { .. } => Self::TransactionTakenOver,
@@ -176,6 +182,26 @@ impl Outcome {
             .map(crate::StateChangeReport::new)
     }
 
+    /// What the servers lack of the memory planned for the change the command made, retained
+    /// independently of this outcome. The change was made all the same. `None` for a command
+    /// without such a warning.
+    pub fn memory_warnings(&self) -> Option<crate::MemoryWarnings> {
+        self.outcome
+            .memory_warnings
+            .as_deref()
+            .map(crate::MemoryWarnings::new)
+    }
+
+    /// What a `DESCRIBE DOMAIN` found the graph to hold on every server, beside what is planned for
+    /// it, retained independently of this outcome. `None` for every other command, and when the plan
+    /// of the graph could not be calculated, which the message says.
+    pub fn domain_memory(&self) -> Option<crate::DomainMemory> {
+        self.outcome
+            .domain_memory
+            .as_deref()
+            .map(crate::DomainMemory::new)
+    }
+
     /// What a cluster status says of the node that answered it, retained independently of this
     /// outcome. `None` for every other command.
     pub fn cluster_status(&self) -> Option<crate::ClusterStatus> {
@@ -184,6 +210,16 @@ impl Outcome {
             .as_deref()
             .cloned()
             .map(crate::ClusterStatus::new)
+    }
+
+    /// How the `SYNC` the command ran ended and how far each partition came, retained independently
+    /// of this outcome. Present whether it completed, was cancelled or failed, and `None` for every
+    /// other command.
+    pub fn sync_report(&self) -> Option<crate::SyncReport> {
+        self.outcome
+            .sync_report
+            .as_deref()
+            .map(crate::SyncReport::new)
     }
 
     pub fn command(&self) -> &CommandOutcome {

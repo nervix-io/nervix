@@ -148,11 +148,18 @@ fn publish_assignment(
 }
 
 /// An owner of which every copy arrives damaged.
-struct DamagingOwner(ClusterNodeName);
+struct DamagingOwner {
+    owner: ClusterNodeName,
+    replica: ClusterNodeName,
+}
 
 impl StateOwner for DamagingOwner {
     fn node(&self) -> &ClusterNodeName {
-        &self.0
+        &self.owner
+    }
+
+    fn replica(&self) -> &ClusterNodeName {
+        &self.replica
     }
 
     async fn checkpoint_after(
@@ -163,7 +170,7 @@ impl StateOwner for DamagingOwner {
         Err(
             Report::new(CheckpointTransferError::DigestMismatch { lsm: 1 }).change_context(
                 StateReplicationError::Request {
-                    target: self.0.clone(),
+                    target: self.owner.clone(),
                     placement: placement.clone(),
                 },
             ),
@@ -251,7 +258,10 @@ impl ReplicaAndOwner {
         }
         self.runtime
             .catch_up_replica_branches(
-                &DamagingOwner(self.owner.clone()),
+                &DamagingOwner {
+                    owner: self.owner.clone(),
+                    replica: self.replica.clone(),
+                },
                 &branches,
                 &lifecycle,
                 &mut ReplicaBranchCheckpoints::default(),

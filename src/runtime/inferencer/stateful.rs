@@ -22,9 +22,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_branches::{BranchLifetime, PublishedLifetime, StateOpening, StateRemoval};
-use nervix_execution::{
-    Cancellation, CpuForm, CpuSemaphore, Executor, HeldBytes, HeldLine, MemoryClass,
-};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, HeldBytes, HeldLine};
 use nervix_models::{InferencerStateInitial, InferencerTensorDimension, Timestamp};
 use nervix_primitives::sync::{Arc, StdArc, blocking::Mutex};
 use nervix_roto::UdfExecutor;
@@ -106,7 +104,10 @@ impl PreparedInitial {
             });
         }
         let reservation = executor
-            .reserve(MemoryClass::Bulk, state.bytes_per_branch.max(1))
+            .reserve(
+                nervix_execution::DataKind::Source,
+                state.bytes_per_branch.max(1),
+            )
             .await
             .change_context(InferencerError::InitialExecution)?;
         let state = state.clone();
@@ -263,14 +264,10 @@ impl NativeGeneration {
 
     /// Counts a generation a run of a session that keeps its working memory returned: its tensors
     /// live in that session's `pool`, whose count holds their memory in the node's total, so they
-    /// count in `line` alone, and the generation keeps the pool's count for as long as it lives.
-    pub(super) fn account_in_pool(
-        mut self,
-        line: &HeldLine,
-        bytes: u64,
-        pool: StdArc<SessionPool>,
-    ) -> Self {
-        self.held = Some(line.hold_shared(bytes));
+    /// only show in the line for state, and the generation keeps the pool's count for as long as it
+    /// lives.
+    pub(super) fn account_in_pool(mut self, bytes: u64, pool: StdArc<SessionPool>) -> Self {
+        self.held = Some(pool.hold_state(bytes));
         self.pool = Some(pool);
         self
     }
