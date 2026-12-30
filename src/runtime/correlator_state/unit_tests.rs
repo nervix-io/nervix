@@ -217,6 +217,7 @@ impl TakingOver {
                 key: correlator.branch,
                 last_ingestion: received_at,
                 incarnation: left.incarnation,
+                wasm: nervix_models::BranchWasmStates::none(),
                 claimed_in: None,
             });
         }

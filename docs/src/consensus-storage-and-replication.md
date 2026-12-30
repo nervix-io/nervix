@@ -730,9 +730,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_e4c91f2a708b63d5_logs`,
-`raft_e4c91f2a708b63d5_meta`, `raft_e4c91f2a708b63d5_state` and
-`raft_e4c91f2a708b63d5_snapshots`, named by the stored-shape marker `e4c91f2a708b63d5` ([Keyspace
+owns exactly four current keyspaces: `raft_bf5ac50cfbf8a878_logs`,
+`raft_bf5ac50cfbf8a878_meta`, `raft_bf5ac50cfbf8a878_state` and
+`raft_bf5ac50cfbf8a878_snapshots`, named by the stored-shape marker `bf5ac50cfbf8a878` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -781,7 +781,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 127. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 130. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function
@@ -844,7 +844,7 @@ each under a generation that rises with every write of it:
 | Tag | Key | Value |
 |---|---|---|
 | `s` | The domain | The domain's Models: each node's Model, resolved parametrization and schema fingerprint, the hard colocation groups, the partition epochs and the partition topology |
-| `U` | The domain, the node and the unit | Where the unit is: its primary and assigned nodes, its ownership transition, and a WASM processor's guest-state generations, resets and recovery attempts |
+| `U` | The domain, the node and the unit | Where the unit is: its primary and assigned nodes, its ownership transition, and a WASM processor's guest-state generations, its latest reset and its unparametrized execution's recovery attempt; a branch's own generation and attempt are its partition entry's |
 | `M` | The domain | The MQTT session retirements its ingestor instances owe: each instance unit with the generation of the Models write the debt arose at |
 
 The Models say nothing about where a unit runs, and a Model nothing schedules, such as a schema, has

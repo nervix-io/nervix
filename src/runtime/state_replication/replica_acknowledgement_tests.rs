@@ -792,6 +792,7 @@ async fn a_prepared_branch_list_and_its_states_remain_one_confirmed_selection() 
             key: alpha.branch_key.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1),
             incarnation: 1,
+            wasm: nervix_models::BranchWasmStates::none(),
             claimed_in: None,
         }];
         if include_beta {
@@ -799,6 +800,7 @@ async fn a_prepared_branch_list_and_its_states_remain_one_confirmed_selection() 
                 key: beta.branch_key.clone(),
                 last_ingestion: Timestamp::from_unix_nanos(2),
                 incarnation: 1,
+                wasm: nervix_models::BranchWasmStates::none(),
                 claimed_in: None,
             });
         }

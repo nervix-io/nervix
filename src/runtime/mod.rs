@@ -366,6 +366,7 @@ mod node_settings;
 mod observability;
 mod ownership_handoff_error;
 mod parametrizer_partition;
+pub(crate) use parametrizer_partition::BranchWasmLifetime;
 mod partition_claims;
 mod partition_holdings;
 mod partition_key_handover;
@@ -379,9 +380,11 @@ pub mod processor_branch_benchmark;
 mod processor_branch_events;
 mod processor_branch_restore;
 mod processor_branch_task;
+mod processor_creation;
 mod processor_key_columns;
 mod processor_output;
 mod processor_partition_moves;
+mod processor_parts;
 mod processor_plan_binding;
 mod processor_state_inspection;
 mod processor_template;
@@ -499,8 +502,8 @@ pub(crate) use branch_key_order::BranchKeyOrder;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_listing::{ContinuedCopy, ListConfirmation, ListedLifetime, UnitBranchLists};
 use branch_lru_state::{
-    BranchLruSnapshotError, ClaimedCopy, ListedBranch, StoredBranch, StoredLifecycle,
-    StoredTransition, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
+    BranchLifecycle, BranchLruSnapshotError, ClaimedCopy, ListedBranch, StoredBranch,
+    StoredLifecycle, StoredTransition, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
 };
 use branch_runtime::{
     BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedDomainHandles,
@@ -712,13 +715,15 @@ pub(in crate::runtime) use processor_branch_task::{
     ProcessorRuntimeContext, spawn_processor_node_runtime,
     spawn_processor_node_runtime_with_handoffs,
 };
+use processor_creation::{Followed, FollowedDecisions};
 use processor_output::{
     PendingProcessorOutputBatch, PendingProcessorOutputMessageError, ProcessorMaterializedState,
     ProcessorOutputBatchScope, ProcessorOutputDispatchContext, ProcessorOutputError,
     dispatch_processor_output, dispatch_processor_outputs, flush_all_processor_outputs,
     flush_due_processor_outputs, pending_output_batches_by_key,
 };
-use processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches};
+use processor_partition_moves::ProcessorBranchSlot;
+use processor_parts::{HeldBranch, ProcessorBranchesRead, ProcessorParts};
 pub(crate) use processor_state_inspection::{
     BranchStateReadError, ProcessorStatePageError, ProcessorStateTableFilter,
 };
@@ -727,8 +732,9 @@ use processor_state_inspection::{
     answer_branch_state,
 };
 use processor_template::{
-    MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
-    RetainedStateOpening, wasm_guest_call_schemas, wasm_instance_next_deadline,
+    BranchWasmGeneration, MaterializedDependencyResolution, ProcessorInputFilterKind,
+    ProcessorTemplateError, RetainedStateOpening, wasm_guest_call_schemas,
+    wasm_instance_next_deadline,
 };
 use processors::{
     BranchTemplate, CompiledCorrelatorKeyProgram, CompiledCorrelatorKeyPrograms,
@@ -881,8 +887,8 @@ use wasm_checkpoint::{
 };
 pub(crate) use wasm_guest_state_reset::GuestWasmStateResetRequest;
 use wasm_guest_state_reset::{
-    PendingGuestWasmStateResets, WasmGuestStateResetContext, WasmGuestStateResetFence,
-    refuse_fenced_wasm_branch_input, request_wasm_guest_state_reset,
+    PendingGuestWasmStateResets, WaitingWasmRequest, WasmGuestStateResetContext,
+    WasmGuestStateResetFence, refuse_fenced_wasm_branch_input, request_wasm_guest_state_reset,
 };
 use wasm_output::{
     WasmCallbackOutput, WasmMaterializedOutput, WasmOutputContext, WasmOutputDispatch,
@@ -898,7 +904,6 @@ use wasm_state::{
 pub(crate) use wasm_state_description::{
     WasmDescriptionPlan, WasmDescriptionSize, WasmDescriptionSource,
 };
-use wasm_state_recovery::RaisedWasmStateRecoveries;
 pub(crate) use wasm_state_recovery::WasmStateRecoveryRequest;
 pub(crate) use wasm_state_reset::WasmStateResetPreparation;
 use wasm_state_reset::{
@@ -912,7 +917,7 @@ pub(crate) use window_archive::{
     WindowArgumentsBuilder, WindowCheckpointBuilder, WindowConversion, WindowDelayedRemoval,
 };
 use window_processor::{
-    WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
+    LastWindowCopy, WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
     WindowRecoveries, evaluate_window_arguments, flush_ready_window_processor, message_timestamp,
     publish_window_processor_live_state, window_next_deadline,
 };
@@ -944,6 +949,13 @@ pub mod wasm_checkpoint_benchmark;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub use state_replication::benchmark::{ReplicaCatchUpBenchmark, StateReplicationBenchmark};
+mod wasm_guest_save;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod wasm_guest_save_properties;
 mod wasm_guest_state_reset;
 mod wasm_output;
 mod wasm_processor;

@@ -237,7 +237,7 @@ impl AskedForget {
 impl<'unit> DrivenClaims<'unit> {
     /// The moves of `unit`, which has no branch yet, once it read that its holder names `keys`.
     fn of_named(unit: &'unit RepartitionedUnit, keys: &[&BranchKey]) -> Self {
-        let mut claims = Self::begin(unit, ProcessorBranches::new());
+        let mut claims = Self::begin(unit, unit.parts());
         claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(keys))));
         claims
     }

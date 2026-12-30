@@ -6,10 +6,22 @@ use nervix_execution::MemoryClass;
 use super::*;
 use crate::runtime::{string_branch_key, test_fixtures::counting_guest::CountingGuest};
 
+/// The lifetime of the branch every save of these tests names.
+const LIFETIME: nervix_branches::BranchLifetime = nervix_branches::BranchLifetime::new(Some(1));
+
+/// What the store holds for the guest bytes `guest`: the save sealed with [`LIFETIME`].
+fn sealed(guest: &[u8]) -> Vec<u8> {
+    crate::runtime::wasm_guest_save::SealedGuestSave::seal(guest.to_vec(), LIFETIME)
+        .assured("a test save seals")
+}
+
 /// One guest's save as the archive takes it from a cut.
 struct ArchivedSave {
     revision: u64,
+    /// The guest's bytes of the archived save.
     payload: Vec<u8>,
+    /// The length of the save as the archive stages it.
+    staged: usize,
     /// Whether the cut took the save from the branch's memory.
     in_memory: bool,
 }
@@ -35,33 +47,38 @@ async fn archived_save(
         .is_none();
     let room = usize::try_from(save.staged_bytes()).assured("a small save fits");
     let archived = in_storage_job(runtime, move |cancellation| {
-        let mut payload = Vec::new();
+        let mut stored = Vec::new();
         let revision = save
-            .write(&mut payload, cancellation, None)
+            .write(&mut stored, cancellation, None)
             .assured("the save streams from the cut");
+        let staged = stored.len();
+        let opened = crate::runtime::wasm_guest_save::SealedGuestSave::open(&stored)
+            .assured("the archive holds the save exactly as it is stored");
         ArchivedSave {
             revision,
-            payload,
+            payload: opened.guest.to_vec(),
+            staged,
             in_memory,
         }
     })
     .await;
     assert!(
-        room >= archived.payload.len(),
+        room >= archived.staged,
         "the staged section has room for the save of '{tenant}'"
     );
     archived
 }
 
-/// Writes the newest save of `guest` to `store` and lets it leave memory, as an eviction does.
-async fn store_and_leave(guest: &ReplicatedWasmProcessorState, store: &RuntimeStateStore) {
+/// Writes the newest save of `guest` to `store` and ends its in-memory save, leaving only the
+/// stored copy behind.
+async fn store_and_end(guest: &ReplicatedWasmProcessorState, store: &RuntimeStateStore) {
     guest.offer_newest();
     guest
         .store_offered(store)
         .await
         .assured("the save persists");
-    guest.leave_memory();
-    assert_eq!(guest.held_revision(), None, "the stored save left memory");
+    guest.end_lifetime();
+    assert_eq!(guest.held_revision(), None, "the ended save left memory");
 }
 
 /// A cut of a domain that goes on running while the cut is taken.
@@ -110,16 +127,20 @@ async fn a_cut_takes_each_guests_newest_save_from_memory_or_the_store() {
         )
         .assured("lifecycle persists");
     store
-        .publish_sealed_snapshot(&guest_of(&lifecycle, "ahead"), 1, b"stored earlier")
+        .publish_sealed_snapshot(
+            &guest_of(&lifecycle, "ahead"),
+            1,
+            &sealed(b"stored earlier"),
+        )
         .assured("the earlier save persists");
     let guest = |tenant: &str| {
         runtime
             .replicated_wasm_processor_state(guest_of(&lifecycle, tenant))
             .assured("the guest's stored copy reads")
     };
-    guest("ahead").save(b"in memory alone".to_vec());
+    guest("ahead").save(b"in memory alone".to_vec(), LIFETIME);
     let stored = guest("stored");
-    stored.save(b"in memory and stored".to_vec());
+    stored.save(b"in memory and stored".to_vec(), LIFETIME);
     stored.offer_newest();
     stored
         .store_offered(store)
@@ -127,7 +148,7 @@ async fn a_cut_takes_each_guests_newest_save_from_memory_or_the_store() {
         .assured("the save persists");
     let moved = guest("moved");
     for stale in [b"first", b"later"] {
-        moved.save(stale.to_vec());
+        moved.save(stale.to_vec(), LIFETIME);
     }
     store
         .publish_sealed_snapshot(
@@ -136,12 +157,12 @@ async fn a_cut_takes_each_guests_newest_save_from_memory_or_the_store() {
                 ..guest_of(&lifecycle, "moved")
             },
             1,
-            b"from a later owner",
+            &sealed(b"from a later owner"),
         )
         .assured("the later owner's copy persists");
     let evicted = guest("evicted");
-    evicted.save(b"left with its branch".to_vec());
-    store_and_leave(&evicted, store).await;
+    evicted.save(b"left with its branch".to_vec(), LIFETIME);
+    store_and_end(&evicted, store).await;
 
     let mut captured = capture(&runtime, &domain, scheduled)
         .await
@@ -202,7 +223,7 @@ async fn a_quiesced_cut_waits_for_a_guest_that_is_saving() {
     let state = runtime
         .replicated_wasm_processor_state(guest_of(&lifecycle, "saving"))
         .assured("a new guest state starts empty");
-    state.save(b"before the callback".to_vec());
+    state.save(b"before the callback".to_vec(), LIFETIME);
     // The guest takes one more page of memory in each save. It waits in there, with its callback
     // over, for as long as the class that holds guests is full.
     let executor = runtime.executor();
@@ -272,7 +293,7 @@ async fn a_guest_saves_only_after_a_cut_that_asked_before_it() {
     let state = runtime
         .replicated_wasm_processor_state(guest_of(&lifecycle, "saving"))
         .assured("a new guest state starts empty");
-    state.save(b"before the result".to_vec());
+    state.save(b"before the result".to_vec(), LIFETIME);
     let before_the_result = state.held_revision();
     let guest = CountingGuest::compile(
         runtime.executor(),
@@ -357,7 +378,7 @@ async fn a_live_cut_reads_every_guests_save_after_the_offsets() {
         let guest = runtime
             .replicated_wasm_processor_state(guest_of(&lifecycle, tenant))
             .assured("the guest's stored copy reads");
-        guest.save(inputs.to_vec());
+        guest.save(inputs.to_vec(), LIFETIME);
         offsets
             .apply_committed_offset(&nervix_connector::DomainOffsetPosition {
                 topic: "orders".to_owned(),
@@ -382,7 +403,7 @@ async fn a_live_cut_reads_every_guests_save_after_the_offsets() {
     .await;
     handle("busy", b"two inputs", 3);
     let leaving = handle("leaving", b"two inputs", 4);
-    store_and_leave(&leaving, store).await;
+    store_and_end(&leaving, store).await;
     handle("fresh", b"its first input", 5);
     let capturing = runtime.clone();
     let mut captured = in_storage_job(&runtime, move |cancellation| {

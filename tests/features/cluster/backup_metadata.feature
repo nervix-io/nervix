@@ -166,7 +166,11 @@ Feature: Large native restore metadata
     When round 4 of Kafka messages for <branches> restore tenants is published to topic "backup_wasm_in_{{test_id}}"
     Then within "120s" DESCRIBE WASM PROCESSOR "filter_even_rows" on the leader node contains
       """
-      state structures: <branches>
+      state structures: 1026
+      """
+    And within "120s" DESCRIBE WASM PROCESSOR "filter_even_rows" on the leader node contains
+      """
+      guests: <branches>
       """
     Then within "120s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "raw_metrics" across physical nodes totals <restored_inputs>
     And within "120s" DESCRIBE DOMAIN section "processed" metric "messages_total" "sent" relay "filtered_metrics" across physical nodes totals <branches>
@@ -186,7 +190,7 @@ Feature: Large native restore metadata
       | cluster_size | save_mib | branches | restored_inputs | restore_owners |
       | 3            | 1        | 2        | 4               | 2              |
 
-  # This archive adds 1,024 live branches to the parametrizer and ingestor lifecycle records.
+  # This archive adds 1,024 live branches to the parametrizer, ingestor, and processor lifecycle records.
   @long_running
   Scenario Outline: A backup preserves native lifecycle and Kafka records across 1,024 branches on <cluster_size> nodes
     Given Kafka is running

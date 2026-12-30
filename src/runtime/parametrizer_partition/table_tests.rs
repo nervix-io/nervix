@@ -27,7 +27,7 @@ use nonzero_ext::nonzero;
 
 use super::{
     expiry::AskedBranch,
-    linked_branches::LinkedBranches,
+    linked_branches::{LinkedBranches, LinkedViewBranches},
     tests::{at, clock_at, subject},
     transition_tests::{begin_transition, changed_epoch, first_epoch, inherited},
     *,
@@ -155,7 +155,7 @@ fn shown_table(table: &LinkedBranches<BranchTableEntry>) -> Vec<Shown> {
 }
 
 /// The decided branches of a view's `table` in the order it holds them.
-fn shown_view(table: &LinkedBranches<BranchViewEntry>) -> Vec<Shown> {
+fn shown_view(table: &LinkedViewBranches) -> Vec<Shown> {
     let mut branches = Vec::new();
     for (key, entry) in table.checked() {
         let entry = entry
@@ -579,6 +579,15 @@ fn listed<E: Clone>(table: &LinkedBranches<E>) -> Vec<String> {
     keys
 }
 
+/// The canonical texts of the decided keys of a view's `table`, in the order it holds them.
+fn listed_view(table: &LinkedViewBranches) -> Vec<String> {
+    let mut keys = Vec::new();
+    for (key, _) in table.checked() {
+        keys.push(key.as_str().to_owned());
+    }
+    keys
+}
+
 /// A partition of many branches, which both maps of its table keep in more than one of their nodes,
 /// holds them in the order of their keys while others take their places and while they expire.
 #[test]
@@ -601,7 +610,7 @@ fn a_table_of_many_branches_keeps_their_order_while_most_of_them_go() {
         }
         registered.sort_unstable();
         assert_eq!(listed(&owner.table.branches), registered);
-        assert_eq!(listed(&follower.branches), registered);
+        assert_eq!(listed_view(&follower.branches), registered);
         registered.len()
     };
     let mut now = 0;
@@ -714,6 +723,7 @@ fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
         key,
         incarnation: 7,
         standing: BranchTableStanding::Living,
+        wasm: BranchWasmStates::none(),
     };
     let sent = |key: &BranchKey| entry(BranchKey::to_remote_key(&Some(key.clone())));
     let of_entries = |entries| BranchTable::from_wire(order(), 1, sent_entries(entries));
@@ -735,12 +745,14 @@ fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
                 BranchDecisionKind::Keep,
                 BranchDecisionKind::Drain,
                 BranchDecisionKind::Release,
+                BranchDecisionKind::Record,
                 BranchDecisionKind::Remove,
             ] {
                 let change = |key: RemoteBranchKey, kind| BranchDecisionChange {
                     key,
                     incarnation: 7,
                     kind,
+                    wasm: BranchWasmStates::none(),
                 };
                 let publication = BranchTablePublication {
                     subject: subject(),
@@ -758,7 +770,8 @@ fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
                     BranchDecisionKind::Create | BranchDecisionKind::Remove => declared.is_some(),
                     BranchDecisionKind::Keep
                     | BranchDecisionKind::Drain
-                    | BranchDecisionKind::Release => declared.as_ref().is_some_and(holds),
+                    | BranchDecisionKind::Release
+                    | BranchDecisionKind::Record => declared.as_ref().is_some_and(holds),
                 };
                 assert_eq!(taken.is_some(), applies, "{kind:?} of {key:?}");
             }
@@ -784,6 +797,7 @@ fn wire_entries_within_budget_pages_large_keys_without_overbuilding() {
             key: BranchKey::to_remote_key(&Some(key)),
             incarnation: index + 1,
             standing: BranchTableStanding::Living,
+            wasm: nervix_models::BranchWasmStates::none(),
         });
     }
     let view = BranchTableView::of_ordered_test_table(order(), owning(), entries.clone());

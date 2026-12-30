@@ -40,9 +40,9 @@ use nervix_models::{
     ResolvedParametrization, ResolvedStateBranchSelection, ScheduledUnit, SchemaFingerprint,
     ShowWasmProcessorState, StateInspectionBranchSelection, StateInspectionCounts,
     StateInspectionOrigin, StateInspectionRejection, StateInspectionStage, StatePartitioning, Unit,
-    WasmBranchStateInspection, WasmCheckpointInspection, WasmProcessorName, WasmStateBinding,
-    WasmStateEntryKey, WasmStateInspectionError, WasmStateInspectionFormat, WasmUnitDescription,
-    WasmUnitGuests, WasmUnitStateInspection, WasmUnitStateSelection,
+    WasmBranchRecovery, WasmBranchStateInspection, WasmCheckpointInspection, WasmProcessorName,
+    WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError, WasmStateInspectionFormat,
+    WasmUnitDescription, WasmUnitGuests, WasmUnitStateInspection, WasmUnitStateSelection,
 };
 use nervix_primitives::time::{Instant, timeout_at};
 
@@ -294,15 +294,18 @@ fn wasm_origin(
     }
 }
 
-/// The lifetimes of one unit and its counts over all of the branches `checkpoints` name, without
-/// branch entries.
+/// The lifetimes of one unit and its counts over all of the branches `checkpoints` name, with the
+/// recovery attempts `branch_recoveries` its branches' partition entries record, without branch
+/// entries.
 fn unit_state(
     scheduled: &ScheduledUnit,
     checkpoints: Vec<WasmCheckpointInspection>,
+    branch_recoveries: Vec<WasmBranchRecovery>,
 ) -> Result<WasmUnitStateInspection, WasmStateInspectionError> {
     let selection = WasmUnitStateSelection::of_unit(
         scheduled,
         checkpoints,
+        branch_recoveries,
         StateInspectionBranchSelection::All,
     )?;
     Ok(selection.page(None, 0).state)
@@ -317,8 +320,8 @@ struct WasmOwnerReport {
 
 impl WasmOwnerReport {
     /// What `owner` reports of `placed`: the lines of its `metrics`, and for each unit it executes
-    /// the unit's lifetimes, its counts over the branches whose `checkpoints` the unit holds, and
-    /// what its live `guests` hold.
+    /// the unit's lifetimes, its counts over the branches whose `checkpoints` the unit holds and the
+    /// `recoveries` its branches' partition entries record, and what its live `guests` hold.
     ///
     /// A branch counts in the unit that holds its state, whichever unit its key belongs to. While
     /// a partition count changes, a key's state stays in its former unit until its new one claims
@@ -330,6 +333,7 @@ impl WasmOwnerReport {
         owner: &ClusterNodeName,
         metrics: Vec<String>,
         mut checkpoints: BTreeMap<Unit, Vec<WasmCheckpointInspection>>,
+        mut recoveries: BTreeMap<Unit, Vec<WasmBranchRecovery>>,
         mut guests: BTreeMap<Unit, WasmUnitGuests>,
     ) -> Result<Self, WasmStateInspectionError> {
         let mut units = Vec::new();
@@ -339,10 +343,11 @@ impl WasmOwnerReport {
             }
             // A unit whose execution does not run holds no branch and no guest.
             let held = checkpoints.remove(unit).unwrap_or_default();
+            let branch_recoveries = recoveries.remove(unit).unwrap_or_default();
             let guests = guests.remove(unit).unwrap_or_default();
             units.push(WasmUnitDescription {
                 unit: *unit,
-                state: unit_state(scheduled, held)?,
+                state: unit_state(scheduled, held, branch_recoveries)?,
                 guests,
             });
         }
@@ -398,7 +403,7 @@ impl<'a> WasmReports<'a> {
                 Some(reported) => reported,
                 None => WasmUnitDescription {
                     unit: *unit,
-                    state: unit_state(scheduled, Vec::new())?,
+                    state: unit_state(scheduled, Vec::new(), Vec::new())?,
                     guests: WasmUnitGuests::default(),
                 },
             };
@@ -481,6 +486,7 @@ impl SessionServiceImpl {
             self.inner.consensus.local_node_id(),
             self.local_metrics(domain, ModelKind::WasmProcessor, processor),
             runtime.wasm_checkpoints_by_unit(domain, processor),
+            runtime.wasm_branch_recoveries_by_unit(domain, processor),
             runtime.wasm_unit_guests_for(domain, processor),
         )
     }
@@ -930,8 +936,19 @@ impl SessionServiceImpl {
                 sources.push(sample.source);
             }
         }
-        let selection = WasmUnitStateSelection::of_unit(scheduled, checkpoints, request.selection)
-            .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
+        let branch_recoveries = self
+            .inner
+            .runtime
+            .wasm_branch_recoveries_by_unit(&request.domain, &processor)
+            .remove(&request.unit)
+            .unwrap_or_default();
+        let selection = WasmUnitStateSelection::of_unit(
+            scheduled,
+            checkpoints,
+            branch_recoveries,
+            request.selection,
+        )
+        .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
         let origin = wasm_origin(local, &selection);
         let executor = self.inner.runtime.inspection_executor();
         let replicas = scheduled.replica_nodes().len();

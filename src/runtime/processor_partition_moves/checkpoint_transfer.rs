@@ -30,14 +30,23 @@ pub(super) async fn describe_released_checkpoints(
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
     key: &Option<BranchKey>,
+    wasm_generation: Option<WasmStateGeneration>,
 ) -> Result<Vec<ReleasedCheckpoint>, RemoteOperationFailure> {
     let runtime = &context.runtime_handle;
     let processor = ModelName::from(&template.owner.node.identifier);
     let subject = || {
         RemoteOperationSubject::entity(&context.domain, template.owner.node.kind, processor.clone())
     };
-    let placement = runtime
-        .owner_state_placement_for_unit(
+    let placement = if template.owner.node.kind == ModelKind::WasmProcessor {
+        runtime.owner_wasm_state_placement_for_branch(
+            &context.domain,
+            processor.clone(),
+            template.owner.unit,
+            key.clone(),
+            wasm_generation,
+        )
+    } else {
+        runtime.owner_state_placement_for_unit(
             &context.domain,
             processor_state_kind(template.owner.node.kind),
             template.owner.node.kind,
@@ -45,7 +54,8 @@ pub(super) async fn describe_released_checkpoints(
             template.owner.unit,
             key.clone(),
         )
-        .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
+    }
+    .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
     if runtime.inner.state_store.is_none() && template.owner.node.kind == ModelKind::WindowProcessor
     {
         let existing = runtime
@@ -94,10 +104,10 @@ pub(super) async fn describe_released_checkpoints(
     }])
 }
 
-/// The generations of one key's WASM guest state in the two units that its claim moves it between,
-/// as one installed revision names them.
+/// The generations of WASM guest state in the two units that a claim moves a key between, as one
+/// installed revision names them.
 struct ClaimedGuestGenerations {
-    holder: WasmStateGeneration,
+    holder: nervix_models::WasmStateGenerations,
     claimant: WasmStateGeneration,
 }
 
@@ -404,19 +414,19 @@ impl Runtime {
     ) -> error_stack::Result<(), PartitionClaimError> {
         let unit = subject.holder;
         let branch = BranchScope::from(&Some(key.clone()));
-        let Some(installed) = self.installed_guest_generations(subject, key) else {
+        let Some(installed) = self.installed_guest_generations(subject) else {
             return Err(Report::new(PartitionClaimError::UnappliedLifetime {
                 unit,
                 branch,
             }));
         };
-        if released < installed.holder {
+        if released < installed.holder.default_generation() {
             return Err(Report::new(PartitionClaimError::ReplacedLifetime {
                 unit,
                 branch,
             }));
         }
-        if released > installed.holder || target != installed.claimant {
+        if released > installed.holder.latest() || target != installed.claimant {
             return Err(Report::new(PartitionClaimError::UnappliedLifetime {
                 unit,
                 branch,
@@ -425,27 +435,22 @@ impl Runtime {
         Ok(())
     }
 
-    /// The generations the installed revision names for the guest state of `key` in the two units of
+    /// The generations the installed revision names for the guest state of the two units of
     /// `subject`. Absent while the revision that places both units is not installed here.
     fn installed_guest_generations(
         &self,
         subject: &PartitionClaimSubject,
-        key: &BranchKey,
     ) -> Option<ClaimedGuestGenerations> {
         let execution = self.inner.executions.get(&subject.domain)?;
         let processor = execution.revision.nodes.get(&subject.entity)?;
-        let key = key.fingerprint();
         let holder = processor.units.get(&subject.holder)?;
         let claimant = processor.units.get(&subject.claimant)?;
         Some(ClaimedGuestGenerations {
-            holder: holder
-                .wasm_state_generations
-                .as_ref()?
-                .of_branch(Some(&key)),
+            holder: holder.wasm_state_generations.clone()?,
             claimant: claimant
                 .wasm_state_generations
                 .as_ref()?
-                .of_branch(Some(&key)),
+                .default_generation(),
         })
     }
 
@@ -481,16 +486,28 @@ impl Runtime {
         domain: &DomainName,
         template: &BranchTemplate,
         key: &Option<BranchKey>,
+        wasm_generation: Option<WasmStateGeneration>,
     ) {
-        let state = processor_state_kind(template.owner.node.kind);
-        let placement = self.owner_state_placement_for_unit(
-            domain,
-            state,
-            template.owner.node.kind,
-            ModelName::from(&template.owner.node.identifier),
-            template.owner.unit,
-            key.clone(),
-        );
+        let processor = ModelName::from(&template.owner.node.identifier);
+        let placement = if template.owner.node.kind == ModelKind::WasmProcessor {
+            self.owner_wasm_state_placement_for_branch(
+                domain,
+                processor,
+                template.owner.unit,
+                key.clone(),
+                wasm_generation,
+            )
+        } else {
+            let state = processor_state_kind(template.owner.node.kind);
+            self.owner_state_placement_for_unit(
+                domain,
+                state,
+                template.owner.node.kind,
+                processor,
+                template.owner.unit,
+                key.clone(),
+            )
+        };
         match placement {
             Ok(placement) => self.drop_retained_branch_state(&placement),
             Err(error) => {

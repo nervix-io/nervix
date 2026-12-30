@@ -274,7 +274,7 @@ at every key of the branch.
 | Inferencer | The record generation the branch published last | `state` and `header`: one row each | The declared fields' bytes of each branch |
 | Reorderer | What the branch task held at the end of its last event | `pending`: route by route, and the rows of a route as they arrived. A row is named by its route and its arrival number, and one held for two routes is two rows | The logical Arrow bytes each route charges against `MAX BATCH SIZE` |
 | Correlator | What the branch task held at the end of its last event | `left` and `right`: the pending records of that side as the side took them. A record is named by its number among those the side ever took | The batches the pending records keep alive, each counted once |
-| WASM processor | The unit's committed guest-state lifetimes, latest reset and recoveries, the newest save each branch published with how far its copies have come, and a scratch render of each returned save | No rows: `LIMIT` counts branch entries, `branches` counts the selected branches and `rows` is zero | Zero |
+| WASM processor | The unit's committed guest-state lifetimes and latest reset, the recoveries its schedule and its branches' partition entries record, the newest save each branch published with how far its copies have come, and a scratch render of each returned save | No rows: `LIMIT` counts branch entries, `branches` counts the selected branches and `rows` is zero | Zero |
 | License | The published licensing policy revision and its committed usage | The rows of its three sections, always one complete page without a continuation | The sections' bytes |
 
 Published generations are immutable, so a read of a deduplicator, window, inferencer or

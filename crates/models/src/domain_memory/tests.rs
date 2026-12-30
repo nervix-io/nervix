@@ -58,6 +58,7 @@ pub(super) fn plan(node: NodeRef, servers: &[&str]) -> NodeMemoryPlan {
             runs: vec![PlannedUnitRun {
                 range: PlannedUnitRange::Single,
                 branches: BTreeMap::new(),
+                partitions: BTreeMap::new(),
                 servers,
             }],
         },

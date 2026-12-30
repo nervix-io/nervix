@@ -250,6 +250,7 @@ impl FollowingNode {
                 key: BranchKey::to_remote_key(&Some(self.key.clone())),
                 incarnation: lifetime,
                 kind: decision,
+                wasm: BranchWasmStates::none(),
             }],
         });
         let held = self

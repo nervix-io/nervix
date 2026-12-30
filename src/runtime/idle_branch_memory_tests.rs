@@ -416,6 +416,7 @@ async fn idle_junction_branch_task_allocation_is_bounded_and_counted() {
             key.clone(),
             ProcessorBranchLifetime::Appeared,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await

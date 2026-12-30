@@ -375,7 +375,7 @@ async fn encode_lifecycle(
     let mut cooperative = CooperativeUnits::new();
     for branch in &branches {
         cooperative.item().await;
-        footprint.add(&branch.key).ok_or_else(too_large)?;
+        footprint.add(branch).ok_or_else(too_large)?;
     }
     if let Some(transition) = &transition {
         footprint.add_transition(transition).ok_or_else(too_large)?;

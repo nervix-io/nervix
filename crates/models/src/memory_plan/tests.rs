@@ -61,6 +61,51 @@ fn branches(count: u64) -> BTreeMap<ParametrizerName, u64> {
     BTreeMap::from([(parametrizer("by_tenant"), count)])
 }
 
+/// An emitter that gathers up to 8 MiB of each partition it reads and 1 MiB of records it sends.
+fn emitter(request: Option<MemoryRequest>, units: PlannedUnits) -> NodeMemoryPlanParts {
+    NodeMemoryPlanParts {
+        node: NodeRef::new(
+            ModelKind::Emitter,
+            crate::ModelName::parse("send_notifications").expect("the test node name is valid"),
+        ),
+        request,
+        copies: RunningCopies {
+            parametrizers: BTreeSet::new(),
+            outside_branches: true,
+        },
+        holdings: vec![
+            PlannedHolding {
+                kind: PlannedHoldingKind::CollectedInput {
+                    relay: relay("notifications"),
+                },
+                per: HeldPer::Partition {
+                    parametrizer: parametrizer("by_tenant"),
+                },
+                limit: HoldingLimit::Bytes(8 * MIB),
+            },
+            PlannedHolding {
+                kind: PlannedHoldingKind::Emission,
+                per: HeldPer::Unit,
+                limit: HoldingLimit::Bytes(MIB),
+            },
+        ],
+        units,
+    }
+}
+
+/// Instance `index` of an emitter, which reads `partitions` partitions of `by_tenant`.
+fn instance(index: u64, partitions: u64) -> PlannedUnitRun {
+    PlannedUnitRun {
+        range: PlannedUnitRange::Instances {
+            first: index,
+            last: index,
+        },
+        branches: BTreeMap::new(),
+        partitions: BTreeMap::from([(parametrizer("by_tenant"), partitions)]),
+        servers: on(&[("node-1", NonZeroU64::MIN, 1)]),
+    }
+}
+
 fn on(servers: &[(&str, NonZeroU64, u64)]) -> BTreeMap<ClusterNodeName, UnitsOnServer> {
     servers
         .iter()
@@ -110,6 +155,7 @@ fn partitioned(
             PlannedUnitRun {
                 range,
                 branches: branches(group.share.get()),
+                partitions: BTreeMap::new(),
                 servers: on(&[("node-1", units, units.get())]),
             }
         })
@@ -171,7 +217,7 @@ fn a_request_is_planned_for_every_branch_of_a_partition_and_comes_to_one_total()
     );
     assert_eq!(runs(&two).len(), 1);
     assert_eq!(
-        two.unit_planned(&runs(&two)[0].branches),
+        two.unit_planned(&runs(&two)[0]),
         PlannedMemory::Exactly(2_000 * MIB),
         "each of two partitions serves 1,000 branches"
     );
@@ -190,7 +236,7 @@ fn a_request_is_planned_for_every_branch_of_a_partition_and_comes_to_one_total()
         vec![output(per_branch())],
     );
     assert_eq!(
-        four.unit_planned(&runs(&four)[0].branches),
+        four.unit_planned(&runs(&four)[0]),
         PlannedMemory::Exactly(1_000 * MIB)
     );
     assert_eq!(
@@ -205,7 +251,7 @@ fn an_uneven_share_plans_the_first_partitions_with_one_branch_more() {
     let plan = partitioned(nonzero!(10u64), 4, Some(request(1)), Vec::new());
     let planned = runs(&plan)
         .iter()
-        .map(|run| (run.range, plan.unit_planned(&run.branches)))
+        .map(|run| (run.range, plan.unit_planned(run)))
         .collect::<Vec<_>>();
     assert_eq!(
         planned,
@@ -333,6 +379,7 @@ fn an_instance_that_serves_no_partition_holds_nothing_for_a_branch() {
             runs: vec![PlannedUnitRun {
                 range: PlannedUnitRange::Instances { first: 2, last: 3 },
                 branches: branches(0),
+                partitions: BTreeMap::new(),
                 servers: BTreeMap::new(),
             }],
         },
@@ -342,6 +389,38 @@ fn an_instance_that_serves_no_partition_holds_nothing_for_a_branch() {
         PlannedMemory::Exactly(2 * MIB),
         "keys without a limit are not held for branches that never come"
     );
+}
+
+#[test]
+fn what_an_instance_gathers_counts_for_each_partition_it_reads() {
+    let units = PlannedUnits::Scheduled {
+        runs: vec![instance(0, 2), instance(1, 1), instance(2, 0)],
+    };
+    let calculated = NodeMemoryPlan::new(emitter(None, units.clone()))
+        .expect("the plan counts the partitions it names");
+    let planned = |plan: &NodeMemoryPlan, index| {
+        plan.planned_for(Unit::try_instance(index).expect("the test instance is addressable"))
+    };
+    assert_eq!(
+        planned(&calculated, 0),
+        Some(PlannedMemory::Exactly(17 * MIB)),
+        "it gathers each of its two partitions on its own"
+    );
+    assert_eq!(
+        planned(&calculated, 1),
+        Some(PlannedMemory::Exactly(9 * MIB))
+    );
+    assert_eq!(
+        planned(&calculated, 2),
+        Some(PlannedMemory::Exactly(MIB)),
+        "an instance no partition is dealt to gathers nothing"
+    );
+    assert_eq!(calculated.planned(), PlannedMemory::Exactly(27 * MIB));
+
+    let requested = NodeMemoryPlan::new(emitter(Some(request(2)), units))
+        .expect("the plan counts the partitions it names");
+    assert_eq!(requested.planned(), PlannedMemory::Exactly(6 * MIB));
+    assert_eq!(requested.maximum(), PlannedMemory::Exactly(27 * MIB));
 }
 
 #[test]
@@ -373,6 +452,7 @@ fn work_outside_every_branch_is_requested_once() {
             runs: vec![PlannedUnitRun {
                 range: PlannedUnitRange::Single,
                 branches: BTreeMap::new(),
+                partitions: BTreeMap::new(),
                 servers: on(&[("node-1", NonZeroU64::MIN, 1)]),
             }],
         },
@@ -387,6 +467,7 @@ fn a_node_every_server_runs_is_planned_on_each_of_them() {
     let run = PlannedUnitRun {
         range: PlannedUnitRange::Single,
         branches: branches(10),
+        partitions: BTreeMap::new(),
         servers: on(&[
             ("node-1", NonZeroU64::MIN, 1),
             ("node-2", NonZeroU64::MIN, 1),
@@ -412,6 +493,7 @@ fn a_unit_no_server_runs_yet_is_part_of_the_total_and_of_no_server() {
     let run = PlannedUnitRun {
         range: PlannedUnitRange::Partitions { first: 0, last: 2 },
         branches: branches(5),
+        partitions: BTreeMap::new(),
         servers: on(&[("node-1", NonZeroU64::MIN, 1)]),
     };
     assert_eq!(run.unplaced(), 2);
@@ -498,61 +580,36 @@ fn a_node_that_holds_nothing_has_nothing_pending() {
 
 #[test]
 fn an_emitter_that_waits_for_its_partitions_already_knows_how_many_instances_it_has() {
-    let emitter = |request, holdings| {
-        NodeMemoryPlan::new(NodeMemoryPlanParts {
-            node: NodeRef::new(
-                ModelKind::Emitter,
-                crate::ModelName::parse("send_notifications").expect("the test node name is valid"),
-            ),
-            request,
-            copies: RunningCopies {
-                parametrizers: BTreeSet::new(),
-                outside_branches: true,
-            },
-            holdings,
-            units: PlannedUnits::AwaitingPartitions {
-                units: Some(nonzero!(3u64)),
-                branches: branches(3_000),
-            },
-        })
-        .expect("the test plan is complete")
+    let waiting = |request| {
+        let units = PlannedUnits::AwaitingPartitions {
+            units: Some(nonzero!(3u64)),
+            branches: BTreeMap::new(),
+        };
+        NodeMemoryPlan::new(emitter(request, units)).expect("the test plan is complete")
     };
     let instance = Unit::try_instance(1).expect("the test instance is addressable");
-    let holdings = vec![
-        PlannedHolding {
-            kind: PlannedHoldingKind::CollectedInput {
-                relay: relay("notifications"),
-            },
-            per: per_branch(),
-            limit: HoldingLimit::Bytes(MIB),
-        },
-        PlannedHolding {
-            kind: PlannedHoldingKind::Emission,
-            per: HeldPer::Unit,
-            limit: HoldingLimit::Bytes(MIB),
-        },
-    ];
 
-    let calculated = emitter(None, holdings.clone());
+    let calculated = waiting(None);
     assert_eq!(
         calculated.planned(),
-        PlannedMemory::Exactly(3_003 * MIB),
-        "the instances collect for 3,000 branches between them and each has a buffer of its own"
+        PlannedMemory::AtLeast(11 * MIB),
+        "each of three instances has a buffer of its own, and between them they gather one \
+         partition at least"
     );
     assert_eq!(
         calculated.planned_for(instance),
         None,
-        "how many of the branches reach one instance follows the partitions"
+        "how many of the partitions reach one instance is not known"
     );
 
-    let requested = emitter(Some(request(2)), holdings);
+    let requested = waiting(Some(request(2)));
     assert_eq!(requested.planned(), PlannedMemory::Exactly(6 * MIB));
     assert_eq!(
         requested.planned_for(instance),
         Some(PlannedMemory::Exactly(2 * MIB)),
         "a request for one instance is the same whatever it serves"
     );
-    assert_eq!(requested.maximum(), PlannedMemory::Exactly(3_003 * MIB));
+    assert_eq!(requested.maximum(), PlannedMemory::AtLeast(11 * MIB));
 
     let per_branch_request = plan(
         Some(request(2)),
@@ -624,6 +681,7 @@ fn a_later_change_finds_the_room_this_one_leaves() {
     let run = PlannedUnitRun {
         range: PlannedUnitRange::Partitions { first: 0, last: 3 },
         branches: branches(100),
+        partitions: BTreeMap::new(),
         servers: on(&[
             ("node-1", nonzero!(1u64), 1),
             ("node-2", nonzero!(2u64), 2),
@@ -667,6 +725,7 @@ fn a_warning_names_what_the_change_adds_and_the_server_with_room_for_it() {
     let run = PlannedUnitRun {
         range: PlannedUnitRange::Partitions { first: 0, last: 3 },
         branches: branches(500),
+        partitions: BTreeMap::new(),
         servers: on(&[("node-1", nonzero!(3u64), 2), ("node-2", nonzero!(1u64), 0)]),
     };
     let plan = plan(
@@ -763,6 +822,7 @@ fn a_plan_that_contradicts_itself_is_refused() {
     let nameless = one_run(PlannedUnitRun {
         range: PlannedUnitRange::Single,
         branches: BTreeMap::new(),
+        partitions: BTreeMap::new(),
         servers: BTreeMap::new(),
     });
     assert_eq!(
@@ -782,10 +842,28 @@ fn a_plan_that_contradicts_itself_is_refused() {
             parametrizer: parametrizer("by_tenant"),
         }
     );
+    let uncounted = emitter(
+        None,
+        one_run(PlannedUnitRun {
+            partitions: BTreeMap::new(),
+            ..instance(0, 1)
+        }),
+    );
+    let sender = uncounted.node.clone();
+    assert_eq!(
+        NodeMemoryPlan::new(uncounted)
+            .expect_err("the plan names a parametrizer whose partitions it does not count")
+            .current_context(),
+        &MemoryPlanError::PartitionsMissing {
+            node: sender,
+            parametrizer: parametrizer("by_tenant"),
+        }
+    );
     let backwards = PlannedUnitRange::Partitions { first: 3, last: 2 };
     let reversed = one_run(PlannedUnitRun {
         range: backwards,
         branches: branches(1),
+        partitions: BTreeMap::new(),
         servers: BTreeMap::new(),
     });
     assert_eq!(
@@ -798,6 +876,7 @@ fn a_plan_that_contradicts_itself_is_refused() {
     let crowded = one_run(PlannedUnitRun {
         range: PlannedUnitRange::Single,
         branches: branches(1),
+        partitions: BTreeMap::new(),
         servers: on(&[("node-1", NonZeroU64::MIN, 2)]),
     });
     assert_eq!(
@@ -870,6 +949,21 @@ fn json_carries_every_figure_that_follows_from_the_plan() {
     assert_eq!(run["planned_for_each"]["bytes"], 2_000 * MIB);
     assert_eq!(run["unplaced"], 0);
     assert_eq!(run["servers"]["node-1"]["units"], 2);
+    let sender = emitter(
+        None,
+        PlannedUnits::Scheduled {
+            runs: vec![instance(0, 2)],
+        },
+    );
+    let sender = NodeMemoryPlan::new(sender).expect("the plan counts the partitions it names");
+    let json = serde_json::to_value(&sender).expect("a plan is plain JSON");
+    let run = &json["units"]["Scheduled"]["runs"][0];
+    assert_eq!(run["partitions"]["by_tenant"], 2);
+    assert_eq!(run["maximum_for_each"]["bytes"], 17 * MIB);
+    assert_eq!(
+        serde_json::from_value::<NodeMemoryPlan>(json).expect("the plan reads back"),
+        sender
+    );
 
     let NodeMemoryPlanParts {
         node,

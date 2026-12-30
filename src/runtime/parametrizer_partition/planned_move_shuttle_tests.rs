@@ -218,6 +218,7 @@ impl MovingPartition {
                 ordered(&key),
                 entry.last_ingestion,
                 entry.incarnation,
+                entry.wasm,
                 entry.claimed_in,
             );
         }
@@ -427,6 +428,7 @@ impl SwitchingPartition {
                 ordered(&entry.key),
                 entry.last_ingestion,
                 entry.incarnation,
+                entry.wasm,
                 entry.claimed_in,
             );
         }

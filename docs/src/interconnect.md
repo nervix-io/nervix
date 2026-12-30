@@ -3013,6 +3013,15 @@ The protocol also carries requests that take only an already drained place, and 
 request whose entry point stopped. The ownership-handoff poll interval supplies the retry cadence
 after an owner becomes unavailable.
 
+Three requests change what one branch lifetime records about a WASM processor's guest state: the
+processor unit that commits a reset of the branch asks the owner to record the generation the reset
+began, and the processor unit that raised a refused lifetime asks it to admit the refusal's recovery
+attempt and later to settle it. Each names the branch's lifetime, the owner answers one whose
+lifetime ended without changing anything, and it saves its registry and publishes the changed entry
+as a `Record` decision of the same lifetime before it answers. Every table revision and page carries
+each entry's record. [WASM State And Recovery](wasm-state.md#generations) owns what the record
+means.
+
 An owner whose partition a planned move is taking to another node decides nothing from the copy of
 its registry to the end of the move ([Moving a parametrizer
 partition](data-plane-concurrency.md#moving-a-parametrizer-partition)). It refuses places, activity

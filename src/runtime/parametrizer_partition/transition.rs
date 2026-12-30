@@ -232,7 +232,7 @@ impl OwnerTransition {
         subject: &BranchPartitionSubject,
         unit: UnitPartitionTransition,
         keepers: Arc<BranchStateKeepers>,
-        registry: &BranchRegistry<BranchKey, ()>,
+        registry: &BranchRegistry<BranchKey, BranchWasmStates>,
     ) -> Self {
         Self::begin_with_given(
             runtime,
@@ -252,7 +252,7 @@ impl OwnerTransition {
         subject: &BranchPartitionSubject,
         unit: UnitPartitionTransition,
         keepers: Arc<BranchStateKeepers>,
-        registry: &BranchRegistry<BranchKey, ()>,
+        registry: &BranchRegistry<BranchKey, BranchWasmStates>,
         given: impl IntoIterator<Item = (BranchKey, GivenKey)>,
     ) -> Self {
         let holdings = HoldingsTracker::begin_with_given(
@@ -437,7 +437,7 @@ impl OwnerTransition {
     /// Numbers the lifetime that begins next in `registry`, this owner's, above every lifetime given
     /// before the change. While records of a key can reach several partitions, another one of them may
     /// go on with the branch the key had before, and the two are told apart by their numbers.
-    pub(super) fn number_next_branch(&self, registry: &mut BranchRegistry<BranchKey, ()>) {
+    pub(super) fn number_next_branch<S>(&self, registry: &mut BranchRegistry<BranchKey, S>) {
         if self.unit.needs_key_lookup() {
             registry.number_from(EpochLifetimes::of(self.unit.epoch).first());
         }
@@ -866,6 +866,9 @@ impl Runtime {
         let Some(service) = self.inner.parametrizer_partitions.get(partition) else {
             return;
         };
+        // Its followers on this node end with the revision; waking them lets each notice that its
+        // partition unit no longer runs here.
+        service.supersede();
         self.inner
             .previous_parametrizer_partitions
             .insert((partition.clone(), service.subject.epoch), service);
@@ -953,7 +956,8 @@ impl Runtime {
                 ),
                 BranchDecisionKind::Keep
                 | BranchDecisionKind::Release
-                | BranchDecisionKind::Drain => {}
+                | BranchDecisionKind::Drain
+                | BranchDecisionKind::Record => {}
             }
         }
         self.settle_claim_step(service, owner, Some(&publication))

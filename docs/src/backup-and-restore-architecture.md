@@ -493,8 +493,7 @@ need not describe one quiesced moment. Capture then runs as one storage job:
    save that leaves memory between the two reads is stored by then, so the second snapshot holds it.
 5. A branch lifecycle is read only when a WASM, deduplicator, window or inferencer branch of its entity needs a
    typed key, one lifecycle at a time, and only the needed keys are kept. A branch its lifecycle no
-   longer holds was evicted and contributes nothing, even when its checkpoint remains for local
-   reappearance.
+   longer holds was evicted and contributes nothing.
    A guest in memory names its branch itself, so a live cut also takes the save of a branch that is
    too new for the lifecycle it read.
 6. A running or paused domain contributes the deduplicator keyspaces, windows and inference tensors its branch tasks

@@ -22,7 +22,6 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use fjall::Database;
-use meticulous::ResultExt as _;
 use nervix_checkpoint_replication::SaveAnswer;
 use nervix_interconnect::{StateCheckpointRead, StateSnapshotEnvelope};
 use nervix_model_harness::shuttle::{check_interleavings, check_random_and_pct};
@@ -40,7 +39,7 @@ use crate::runtime::{
     BranchKey, PreparedWasmStateResetBranch, ProcessorSnapshotRequest, RuntimeStateKind,
     ScheduledStateIdentity, UnitSaves,
     state_assignment::{CheckpointOwners, ScheduledStateAssignment},
-    state_replication::{PublishedBranchState, ResumedCopy, routing::StateReplicationRequest},
+    state_replication::{PublishedBranchState, routing::StateReplicationRequest},
 };
 
 const MODEL_TASK_JOINS: &str =
@@ -75,9 +74,20 @@ struct OwnedBranch {
     state: Arc<ReplicatedWasmProcessorState>,
 }
 
-/// What the guest returns from its save number `saved`.
+/// The lifetime of the branch of [`TENANT`], which every save of a check names.
+const LIFETIME: BranchLifetime = BranchLifetime::new(Some(1));
+
+/// What the guest returns from its save number `saved`, with the spare capacity its seal takes, as
+/// the host asks a guest for it.
 fn guest_bytes(saved: u8) -> Vec<u8> {
-    vec![saved; SAVE_BYTES]
+    let mut bytes = Vec::with_capacity(SAVE_BYTES + SealedGuestSave::SEAL_CAPACITY);
+    bytes.resize(SAVE_BYTES, saved);
+    bytes
+}
+
+/// What the node stores for the guest's save number `saved`: its bytes sealed with [`LIFETIME`].
+fn stored_bytes(saved: u8) -> Vec<u8> {
+    SealedGuestSave::seal(guest_bytes(saved), LIFETIME).assured("a check's save seals")
 }
 
 /// Check that `copy` is the whole save of its own revision.
@@ -85,7 +95,7 @@ fn guest_bytes(saved: u8) -> Vec<u8> {
 /// Non-security BLAKE3: compares a checkpoint's description with the save it must describe.
 fn assert_describes_its_save(copy: &StateSnapshotEnvelope) {
     let saved = u8::try_from(copy.lsm).assured("a check saves a handful of times");
-    let bytes = guest_bytes(saved);
+    let bytes = stored_bytes(saved);
     assert_eq!(
         usize::try_from(copy.length),
         Ok(bytes.len()),
@@ -173,7 +183,7 @@ impl OwnedBranch {
     /// Save as the guest's callback number `saved` does.
     fn save(&self, saved: u8) {
         assert_eq!(
-            self.state.save(guest_bytes(saved)),
+            self.state.save(guest_bytes(saved), LIFETIME),
             u64::from(saved),
             "each save takes the next revision"
         );
@@ -188,7 +198,8 @@ impl OwnedBranch {
             .report()
             .bytes_of(HeldMemoryHolder::State)
             .assured("a node reports every kind of holder");
-        let save = u64::try_from(SAVE_BYTES).assured("one save's length fits u64");
+        let save = u64::try_from(SAVE_BYTES + SealedGuestSave::SEAL_CAPACITY)
+            .assured("one stored save's allocation fits u64");
         assert_eq!(held % save, 0, "the node counts a part of a save");
         held / save
     }
@@ -221,19 +232,44 @@ impl OwnedBranch {
 
     /// What this node admits a replica's request for the branch's state as.
     fn admitted_request(&self) -> StateReplicationRequest {
+        self.try_admitted_request()
+            .assured("the node owns the branch in the lifetime it asks for")
+    }
+
+    /// What this node admits a replica's request for the branch's state as, or `None` while the
+    /// branch's route is ending or its lifetime has been replaced (matching production
+    /// `resolve_state_replication_request`).
+    fn try_admitted_request(&self) -> Option<StateReplicationRequest> {
         self.runtime
             .inner
             .state_replication_routing
             .assigned_request(&self.placement, &named(OWNER))
-            .assured("the node owns the branch in the lifetime it asks for")
     }
 
     /// Ask for the state as a replica does that already holds `after`, and check that the answer
     /// is one whole save.
     async fn describe(&self, after: Option<CheckpointRevision>) -> Option<StateSnapshotEnvelope> {
+        self.describe_request(self.admitted_request(), after).await
+    }
+
+    /// Ask for the state through production request admission: a request refused while the route
+    /// is ending answers nothing, just as `StateSync` returns `Rejected`.
+    async fn describe_if_admitted(
+        &self,
+        after: Option<CheckpointRevision>,
+    ) -> Option<StateSnapshotEnvelope> {
+        let admitted = self.try_admitted_request()?;
+        self.describe_request(admitted, after).await
+    }
+
+    async fn describe_request(
+        &self,
+        admitted: StateReplicationRequest,
+        after: Option<CheckpointRevision>,
+    ) -> Option<StateSnapshotEnvelope> {
         let described = self
             .runtime
-            .answer_state_sync_request(self.admitted_request(), after)
+            .answer_state_sync_request(admitted, after)
             .await
             .assured("the state store takes every write of the check")?
             .describe()
@@ -250,7 +286,7 @@ impl OwnedBranch {
             .assured("a stored checkpoint reads back whole")?;
         let saved = u8::try_from(stored.lsm).assured("a check saves a handful of times");
         assert!(
-            stored.payload == guest_bytes(saved),
+            stored.payload == stored_bytes(saved),
             "the disk holds other bytes at revision {saved}"
         );
         Some(saved)
@@ -263,10 +299,10 @@ impl OwnedBranch {
             .newest_save()
             .assured("the branch runs, so its newest save is in memory")?;
         let first = *newest
-            .bytes()
+            .stored()
             .first()
             .assured("no save of the checks is empty");
-        assert!(newest.bytes() == guest_bytes(first));
+        assert!(newest.stored() == stored_bytes(first));
         Some((newest.revision().get(), first))
     }
 }
@@ -578,9 +614,11 @@ fn shuttle_a_branch_holds_its_newest_save_and_at_most_the_one_being_written() {
     );
 }
 
-/// The branch leaves its unit while a replica asks for its state, and its key returns. The replica
-/// is answered with the last save whether memory or only the disk still holds it, nothing of the
-/// branch stays in memory while it is away, and the returned key goes on from its last save.
+/// The branch is evicted while its snapshot task writes and a replica asks for its state, and its
+/// key returns afterwards. Eviction ends the save in memory before the snapshot task ends, then
+/// withdraws the branch's route, in-memory entry and stored checkpoint. Once eviction completes,
+/// nothing of the branch remains in memory or on disk, no replica is answered for it, and the
+/// returning key starts empty.
 async fn an_evicted_branch_beside_a_replica(branch: OwnedBranch) {
     const LAST: u8 = 2;
     let snapshots = branch.start_snapshot_task();
@@ -591,14 +629,16 @@ async fn an_evicted_branch_beside_a_replica(branch: OwnedBranch) {
     let replica = spawn({
         let branch = branch.clone();
         async move {
-            branch.describe(None).await;
-            branch.describe(None).await
+            branch.describe_if_admitted(None).await;
+            branch.describe_if_admitted(None).await
         }
     });
+    branch.state.end_lifetime();
     snapshots.finish().await;
     branch
         .runtime
-        .release_departed_branch_state(&branch.placement);
+        .retire_removed_wasm_guest_state(&branch.state, nervix_branches::StateRemoval::Withdraw)
+        .assured("removing the evicted branch's guest state succeeds");
     let described = replica.await.assured(MODEL_TASK_JOINS);
     if let Some(described) = described {
         assert!(described.lsm <= u64::from(LAST));
@@ -606,44 +646,58 @@ async fn an_evicted_branch_beside_a_replica(branch: OwnedBranch) {
     assert_eq!(
         branch.saves_in_memory(),
         0,
-        "a branch that left its unit keeps its save in memory"
+        "an evicted branch keeps no save in memory"
     );
-    let described = branch
-        .describe(None)
-        .await
-        .assured("the disk holds the last save of a branch that left");
-    assert_eq!(described.lsm, u64::from(LAST));
+    assert_eq!(
+        branch.stored_save(),
+        None,
+        "an evicted branch leaves no stored checkpoint behind"
+    );
+    assert!(
+        !branch
+            .runtime
+            .inner
+            .replicated_wasm_processor_states
+            .contains_key(&branch.placement),
+        "an evicted branch leaves no retained guest state entry"
+    );
+    assert!(
+        branch.describe_if_admitted(None).await.is_none(),
+        "an evicted branch answers no replica"
+    );
 
     let copy = branch
         .runtime
         .read_guest_copy(&branch.placement)
         .await
-        .assured("the state store reads what it holds");
+        .assured("the state store reads cleanly");
     assert!(
-        copy.is_some(),
-        "a key that returns reads the save its branch left on the disk"
+        copy.is_none(),
+        "a key that returns after eviction finds no stored save"
     );
-    let (entry, charge) = ResumedCopy::into_parts(copy);
     let state = branch
         .runtime
-        .resumed_wasm_processor_state(branch.placement.clone(), entry)
-        .assured("the copy was read before");
-    drop(charge);
+        .resumed_wasm_processor_state(branch.placement.clone(), None)
+        .assured("the returning branch opens fresh state");
     let returned = OwnedBranch {
         state,
         ..branch.clone()
     };
     assert_eq!(
         returned.restorable_save(),
-        Some((u64::from(LAST), LAST)),
-        "the returned key starts from another save"
+        None,
+        "the returning key starts empty"
     );
-    returned.save(SAVES);
-    assert_eq!(returned.restorable_save(), Some((u64::from(SAVES), SAVES)));
+    assert_eq!(
+        returned.state.save(guest_bytes(SAVES), LIFETIME),
+        1,
+        "the returning branch starts fresh at revision 1"
+    );
+    assert_eq!(returned.restorable_save(), Some((1, SAVES)));
 }
 
 #[test]
-fn shuttle_an_evicted_branch_answers_its_replica_and_returns_from_its_last_save() {
+fn shuttle_an_evicted_branch_ends_its_save_and_returns_empty() {
     check_a_branch(check_random_and_pct, an_evicted_branch_beside_a_replica);
 }
 
@@ -675,7 +729,7 @@ async fn a_reset_beside_the_lifetime_it_ends(former: OwnedBranch) {
     let runtime = former.runtime.clone();
     let key = former.placement.branch_key.clone();
     let mut generations = WasmStateGenerations::first();
-    generations.begin_reset(&WasmStateResetScope::AllBranches);
+    let generation = generations.begin_reset(&WasmStateResetScope::AllBranches);
     assign(&runtime, generations);
     assert!(
         runtime.check_wasm_state_authority(&former.state).is_err(),
@@ -691,13 +745,20 @@ async fn a_reset_beside_the_lifetime_it_ends(former: OwnedBranch) {
     );
     let mut fresh = PreparedWasmStateResetBranch {
         key: key.clone(),
-        incarnation: Some(1),
+        incarnation: LIFETIME.incarnation(),
+        lifetime: LIFETIME,
         initial_state: Some(guest_bytes(FRESH)),
         previous: None,
     };
     let domain: DomainName = domain(DOMAIN);
     runtime
-        .save_fresh_wasm_state(&domain, &named(PROCESSOR), Unit::SINGLE, &mut fresh)
+        .save_fresh_wasm_state(
+            &domain,
+            &named(PROCESSOR),
+            Unit::SINGLE,
+            &mut fresh,
+            generation,
+        )
         .assured("the node owns the branch in its new lifetime");
     let placement = OwnedBranch::current_placement(&runtime, key);
     let state = runtime
@@ -728,7 +789,7 @@ async fn a_reset_beside_the_lifetime_it_ends(former: OwnedBranch) {
         .assured("the new lifetime's task wrote its first save as it stopped");
     assert_eq!(stored.lsm, 1);
     assert!(
-        stored.payload == guest_bytes(FRESH),
+        stored.payload == stored_bytes(FRESH),
         "the disk holds an ended lifetime's save as the new one's"
     );
     assert_eq!(

@@ -526,12 +526,13 @@ impl Runtime {
         // the only time this node holds all of it.
         self.verify_replica_copy(owner, placement, lifecycle)?;
         if placement.branch_key.is_some() {
-            let named = lifecycle
-                .names(placement.branch_key.as_ref())
+            let held = lifecycle
+                .holds(placement)
                 .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
-            if !named {
+            if !held {
                 return Err(RuntimeStateOperationError::replication(
-                    "runtime state checkpoint belongs to an evicted branch",
+                    "runtime state checkpoint belongs to an evicted branch or a replaced \
+                     generation",
                 ));
             }
         }
@@ -686,8 +687,8 @@ impl Runtime {
         let branches = held
             .branches()
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
-        lifecycle.prune_passive_checkpoints(branches);
-        Ok(())
+        let ended = lifecycle.prune_passive_checkpoints(branches);
+        self.retire_ended_replica_wasm_guest_states(&ended)
     }
 
     /// Wait for what should make a replica task synchronize again: its first synchronization, the
@@ -1103,14 +1104,7 @@ impl Runtime {
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
             {
                 let placement = self
-                    .owner_state_placement_for_unit(
-                        domain,
-                        state_kind,
-                        node.kind(),
-                        node.identifier.clone(),
-                        unit,
-                        entry.key,
-                    )
+                    .owner_branch_state_placement_for_entry(domain, state_kind, node, unit, &entry)
                     .change_context_lazy(unplaceable)?;
                 expected.insert(placement);
             }

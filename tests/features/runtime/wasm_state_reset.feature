@@ -1799,7 +1799,8 @@ Feature: Coordinated WASM processor state reset
       | 3            | 1             |
 
   # The replica takes no copy from the reset until the owner is gone, so the only guest state it
-  # holds for alpha belongs to the lifetime the reset replaced.
+  # holds belongs to the lifetime the reset replaced. Consensus committed the new every-branch
+  # generation, so the promoted replica starts both branches empty in generation 2.
   Scenario: A reset whose owner is lost before its first copy starts the new lifetime empty
     Given runtime replication is configured with replica count 1 and snapshot interval "10m"
     And the production sticky scheduler is configured
@@ -1824,12 +1825,12 @@ Feature: Coordinated WASM processor state reset
     When runtime state replica installations fail on every node
     And these Plexus commands begin executing in the background
       """
-      RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' };
+      RESET WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;
       """
     Then within "10s" the background Plexus execution reaches a successful outcome
     And within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
       """
-      state reset: READY, branch, generation 2
+      state reset: READY, all branches, generation 2
       """
     When node "{{lost_owner}}" is stopped
     Then node "{{promoted_replica}}" eventually observes a stable leader
@@ -1843,17 +1844,19 @@ Feature: Coordinated WASM processor state reset
       """
       {"tenant":"beta","sequence":2}
       """
-    Then within "10s" the relay subscription receives exactly one payload for each fragment set
-      """
-      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
-      """
+    Then the relay subscription does not receive a payload within "1500ms"
     When http payload is posted to node "{{promoted_replica}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":3}
       """
+    And http payload is posted to node "{{promoted_replica}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":3}
+      """
     Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
       key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
       """
 
   # Each lifetime counts its saves from the start. When alpha's new lifetime is saved for the second

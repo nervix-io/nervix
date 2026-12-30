@@ -676,13 +676,14 @@ pub use vhost_hostnames::{
     HostnameClaim, HostnameOwner, HostnameOwners, comparable_hostname, vhosts_among,
 };
 pub use wasm_state_generation::{
-    InvalidWasmStateGeneration, WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations,
-    WasmStateRecoveries, WasmStateRecovery, WasmStateRecoveryAdmission, WasmStateRecoveryOutcome,
-    WasmStateReset, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
+    BranchWasmState, BranchWasmStates, InvalidWasmStateGeneration, WasmSavedStateRejection,
+    WasmStateGeneration, WasmStateGenerations, WasmStateRecovery, WasmStateRecoveryAdmission,
+    WasmStateRecoveryBudget, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetPhase,
+    WasmStateResetReason, WasmStateResetScope,
 };
 pub use wasm_state_inspection::{
-    WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection, WasmCheckpointState,
-    WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
+    WasmBranchRecovery, WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection,
+    WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
     WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts, WasmRecoveryInspection,
     WasmReplicaProgress, WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError,
     WasmStateProgress, WasmStateResetInspection, WasmStateResetReadiness, WasmUnitDescription,
