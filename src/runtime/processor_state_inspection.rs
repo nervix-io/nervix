@@ -459,18 +459,18 @@ impl SelectedStateBranch {
     /// step of the unit is changing, since its task is stopping for that step.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(reason = "the branch registry's iterator walks its own index map of \
-                                   live and released instances, once per count of the unit and \
-                                   bounded by its branches, and acquires nothing")
+        nervix::dispatch(
+            reason = "the read walks the partition's published view once per count of the unit, \
+                      bounded by the partition's branches, and takes each branch's short lock"
+        )
     )]
-    fn all_running(instances: &ProcessorBranches) -> Vec<Self> {
+    fn all_running(parts: &ProcessorParts) -> Vec<Self> {
         let mut branches = Vec::new();
-        for (key, slot) in instances.branches() {
+        let read = parts.read();
+        for branch in read.held(parts.node()) {
+            let HeldBranch { key, slot, .. } = branch;
             if slot.live().is_some() {
-                branches.push(Self {
-                    key: key.clone(),
-                    slot: slot.clone(),
-                });
+                branches.push(Self { key, slot });
             }
         }
         branches
@@ -481,13 +481,13 @@ impl SelectedStateBranch {
     /// an incomplete state as complete.
     pub(super) fn answer_all(
         response: oneshot::Sender<error_stack::Result<Vec<Self>, BranchStateReadError>>,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         restore_pending: bool,
     ) {
         let answer = if restore_pending {
             Err(Report::new(BranchStateReadError::Unrestored))
         } else {
-            Ok(Self::all_running(instances))
+            Ok(Self::all_running(parts))
         };
         response
             .send(answer)

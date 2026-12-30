@@ -164,7 +164,7 @@ DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206
 DIAGNOSTIC span=none message=str:
 DOMAIN_MEMORY plans=5 crowded=1 branches=3 servers=3
 MEMORY_PLAN entity=Deduplicator/first_seen request=2097152 copies_for_branches_of=[by_tenant] outside_branches=false holdings=3
-MEMORY_PLAN entity=Emitter/archive request=none copies_for_branches_of=[] outside_branches=true holdings=0
+MEMORY_PLAN entity=Emitter/archive request=none copies_for_branches_of=[] outside_branches=true holdings=1
 MEMORY_PLAN entity=Ingestor/orders request=2097152 copies_for_branches_of=[by_tenant] outside_branches=false holdings=0
 MEMORY_PLAN entity=Ingestor/payments request=2097152 copies_for_branches_of=[by_tenant] outside_branches=false holdings=0
 MEMORY_PLAN entity=WasmProcessor/guest request=none copies_for_branches_of=[] outside_branches=true holdings=17

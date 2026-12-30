@@ -11,7 +11,6 @@ use ahash::HashMap;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_branches::BranchRegistry;
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
     CorrelatorMatchPolicy, FieldName, InferencerExecutionMode, InferencerTensorDeclaration,
@@ -37,12 +36,12 @@ use super::{
     BranchRuntime, BranchScope, BranchWork, CompiledDeduplicatorKeyProgram,
     CompiledProgramWithMaterializedInterest, CorrelatorBranchState, CorrelatorStateLayout,
     DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererBatch, HeldRowSchemas,
-    HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, ListedBranch,
-    PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
-    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RowAcks, RuntimeFlushPolicy,
-    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming, StoredTransition,
-    UnitCourse, WaitingRecordsPublisher, WasmGuestStateResetFence, WasmLiveInstance,
-    WindowAccumulatorPlan, WindowProcessorState, WorkOrigin,
+    HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
+    RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
+    ReplicatedWindowProcessorState, RowAcks, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
+    RuntimeInputCollector, SharedRemoteAckTiming, StoredTransition, UnitCourse,
+    WaitingRecordsPublisher, WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan,
+    WindowProcessorState, WorkOrigin,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -304,12 +303,17 @@ pub(super) struct BranchTemplate {
 impl BranchTemplate {
     /// What the lifecycle that names the branches of `instances`, the unit's own, says about the
     /// partition transition the unit takes part in.
-    pub(super) fn stored_transition<V: ListedBranch>(
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "reads the claimed copy of each branch in one unit's \
+                                   lifecycle once per stored lifecycle; it waits for nothing")
+    )]
+    pub(super) fn stored_transition(
         &self,
-        instances: &BranchRegistry<Option<BranchKey>, V>,
+        instances: &impl super::branch_lru_state::BranchLifecycle,
     ) -> Option<StoredTransition> {
         let transition = self.partition_transition.as_ref()?;
-        Some(StoredTransition::naming(transition.epoch, instances))
+        Some(instances.stored_transition(transition.epoch))
     }
 
     /// Whether another unit has the newest state of `key`, so that a lifecycle this processor unit
@@ -577,6 +581,9 @@ pub(super) enum RelayProcessorOperationNode {
         compiled: Option<WasmCompiledBranchProcessor>,
         instance: Option<Box<WasmLiveInstance>>,
         replicated_state: Arc<ReplicatedWasmProcessorState>,
+        /// The lifetime of this branch, which every save of its guest names. Unparametrized work
+        /// names none.
+        lifetime: nervix_branches::BranchLifetime,
         /// The inputs the guest holds undecided, which the branch's end answers as not processed.
         ack_map: WasmHeldInputs,
         next_ack_token: u64,
@@ -1611,6 +1618,7 @@ pub(super) struct WasmFlushContext<'a> {
     pub(super) limits: nervix_models::WasmProcessorLimits,
     pub(super) rejected_state_policy: nervix_models::WasmRejectedStatePolicy,
     pub(super) replicated_state: &'a ReplicatedWasmProcessorState,
+    pub(super) lifetime: nervix_branches::BranchLifetime,
     pub(super) result_roots: &'a NewRowRoots,
     pub(super) execution_now: Timestamp,
 }

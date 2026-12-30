@@ -186,6 +186,7 @@ mod tests {
                 runs: vec![PlannedUnitRun {
                     range: PlannedUnitRange::Single,
                     branches: BTreeMap::new(),
+                    partitions: BTreeMap::new(),
                     servers: BTreeMap::from([(
                         server(),
                         UnitsOnServer {

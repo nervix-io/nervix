@@ -24,6 +24,7 @@
 )]
 
 use error_stack::ResultExt as _;
+use nervix_branches::BranchLifetime;
 
 use super::{
     parametrizer_partition::BranchTableView,
@@ -57,7 +58,7 @@ impl<'a> ProcessorWasmStateResetContext<'a> {
 pub(super) fn processor_reset_targets(
     processor: &ModelName,
     template: &BranchTemplate,
-    instances: &ProcessorBranches,
+    parts: &ProcessorParts,
     scope: WasmStateResetScope,
     branch_key: Option<BranchKey>,
     published_view: Option<&BranchTableView>,
@@ -69,7 +70,7 @@ pub(super) fn processor_reset_targets(
     }
     match (template.parametrizer.as_ref(), scope, branch_key) {
         (None, WasmStateResetScope::Unparametrized, None) => {
-            return Ok(vec![ResetTarget::of(instances, published_view, None)]);
+            return Ok(vec![ResetTarget::of(parts, published_view, None)]);
         }
         (Some(_), WasmStateResetScope::Branch(selected), Some(branch))
             if branch.fingerprint() == selected =>
@@ -79,8 +80,8 @@ pub(super) fn processor_reset_targets(
                 Some(view) => begins_from_view(template, view, &branch),
                 None => false,
             };
-            if begins_here || instances.contains_key(&branch) {
-                return Ok(vec![ResetTarget::of(instances, published_view, branch)]);
+            if begins_here || parts.contains_key(&branch) {
+                return Ok(vec![ResetTarget::of(parts, published_view, branch)]);
             }
             return Err(Report::new(WasmStateResetRuntimeError::BranchUnavailable {
                 processor: processor.clone(),
@@ -94,9 +95,9 @@ pub(super) fn processor_reset_targets(
         }
     }
     let mut targets = Vec::new();
-    for entry in instances.snapshot_entries() {
+    for entry in parts.snapshot_entries() {
         if scope.contains(entry.key.as_ref().map(BranchKey::fingerprint).as_ref()) {
-            targets.push(ResetTarget::of(instances, published_view, entry.key));
+            targets.push(ResetTarget::of(parts, published_view, entry.key));
         }
     }
     let Some(view) = published_view else {
@@ -107,8 +108,8 @@ pub(super) fn processor_reset_targets(
             continue;
         }
         let branch = Some(branch.clone());
-        if !instances.contains_key(&branch) && begins_from_view(template, view, &branch) {
-            targets.push(ResetTarget::of(instances, published_view, branch));
+        if !parts.contains_key(&branch) && begins_from_view(template, view, &branch) {
+            targets.push(ResetTarget::of(parts, published_view, branch));
         }
     }
     Ok(targets)
@@ -139,7 +140,7 @@ fn begins_from_view(
 async fn restore_processor_wasm_state_reset_branches(
     unit: &ProcessorRuntimeContext,
     template: &BranchTemplate,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     branches: VecDeque<PreparedWasmStateResetBranch>,
 ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
     let ProcessorRuntimeContext {
@@ -150,7 +151,7 @@ async fn restore_processor_wasm_state_reset_branches(
     let processor = ModelName::from(&template.owner.node.identifier);
     // No step ends the slots once a restore fails, so none of them outlives this one.
     for branch in &branches {
-        instances.remove(&branch.key);
+        parts.remove(&branch.key);
     }
     for branch in branches {
         nervix_primitives::task::consume_budget().await;
@@ -161,6 +162,7 @@ async fn restore_processor_wasm_state_reset_branches(
         let ProcessorBranchHandoff {
             restored_at,
             incarnation,
+            wasm_generation,
             claimed_in,
             claimed_copy,
             pending_materialized,
@@ -177,6 +179,9 @@ async fn restore_processor_wasm_state_reset_branches(
                 pending_materialized,
                 ProcessorBranchLifetime::Restored { claimed_copy },
                 incarnation,
+                // An aborted reset was never published, so its partition recorded nothing and the
+                // branch resumes the generation it ran.
+                BranchWasmGeneration::AtLeast(wasm_generation),
             )
         )
         .await
@@ -188,10 +193,10 @@ async fn restore_processor_wasm_state_reset_branches(
             "the branch creation transition registers its one metric identity",
             runtime.observe_branch_created(domain, template.parametrizer.as_ref(), &key)
         );
-        instances.insert_external_changed_claimed(
-            key,
-            restored_at,
+        parts.install_changed_claimed(
+            &key,
             incarnation,
+            restored_at,
             claimed_in,
             ProcessorBranchSlot::Live(task),
         );
@@ -248,7 +253,6 @@ pub(super) struct ResetPreparationRequest {
     request: CommandExecutionReference,
     scope: WasmStateResetScope,
     published: bool,
-    reason: nervix_models::WasmStateResetReason,
     then: AfterPreparation,
 }
 
@@ -263,14 +267,14 @@ pub(super) struct ResetTarget {
 
 impl ResetTarget {
     fn of(
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         published_view: Option<&BranchTableView>,
         key: Option<BranchKey>,
     ) -> Self {
         Self {
-            incarnation: Self::kept_incarnation(instances, published_view, &key),
-            claimed_in: instances.claimed_in_of(&key),
-            slot: instances.get(&key),
+            incarnation: Self::kept_incarnation(parts, published_view, &key),
+            claimed_in: parts.claimed_in_of(&key),
+            slot: parts.get(&key),
             key,
         }
     }
@@ -279,15 +283,26 @@ impl ResetTarget {
     /// the one its partition names when the unit has no such branch. None for unparametrized work
     /// that is not running, whose incarnation no partition decides.
     fn kept_incarnation(
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         published_view: Option<&BranchTableView>,
         key: &Option<BranchKey>,
     ) -> Option<u64> {
-        if let Some(held) = instances.incarnation_of(key) {
+        if let Some(held) = parts.incarnation_of(key) {
             return Some(held);
         }
         let entry = published_view?.entry(key.as_ref()?)?;
         Some(entry.incarnation)
+    }
+}
+
+impl ResetTarget {
+    /// The lifetime of the branch, which the reset keeps: its fresh guest's saves name it.
+    /// Unparametrized work has none.
+    fn lifetime(&self) -> BranchLifetime {
+        match &self.key {
+            Some(_) => BranchLifetime::new(self.incarnation),
+            None => BranchLifetime::new(None),
+        }
     }
 }
 
@@ -319,6 +334,44 @@ pub(super) enum PreparationStart {
     Waits(PreparationAsked),
 }
 
+/// The branches a reset in progress fences: their input waits until the reset is ready. A
+/// preparation fences its scope before the reset publishes a generation, and a published reset
+/// until it is ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WasmStateResetFence {
+    request: CommandExecutionReference,
+    scope: WasmStateResetScope,
+}
+
+impl WasmStateResetFence {
+    /// The fence of a reset this unit prepared, before its generation is published.
+    pub(super) fn preparing(
+        request: CommandExecutionReference,
+        scope: WasmStateResetScope,
+    ) -> Self {
+        Self { request, scope }
+    }
+
+    /// The fence of `reset`, while it is published and not ready yet.
+    pub(super) fn of_published(reset: Option<&nervix_models::WasmStateReset>) -> Option<Self> {
+        let reset = reset?;
+        if reset.phase() != nervix_models::WasmStateResetPhase::Publishing {
+            return None;
+        }
+        Some(Self::preparing(reset.request().clone(), *reset.scope()))
+    }
+
+    /// The scope of the reset this fence covers.
+    pub(super) fn scope(&self) -> WasmStateResetScope {
+        self.scope
+    }
+
+    /// Whether the fence belongs to the reset `request` of `scope`.
+    fn is_for(&self, request: &CommandExecutionReference, scope: &WasmStateResetScope) -> bool {
+        &self.request == request && &self.scope == scope
+    }
+}
+
 /// What the unit does once a reset's preparation has ended.
 pub(super) enum PreparationEnd {
     /// The request is answered; a preparation that succeeded fences the reset's scope while the
@@ -326,7 +379,7 @@ pub(super) enum PreparationEnd {
     Answered {
         response: ResetResponse,
         result: error_stack::Result<(), WasmStateResetRuntimeError>,
-        fence: Option<nervix_models::WasmStateReset>,
+        fence: Option<WasmStateResetFence>,
         /// Who waits for the answer, as the debug record of an answer nobody took names it.
         requester: &'static str,
     },
@@ -344,7 +397,7 @@ impl PreparationEnd {
     fn of(
         then: AfterPreparation,
         result: error_stack::Result<(), WasmStateResetRuntimeError>,
-        fence: nervix_models::WasmStateReset,
+        fence: WasmStateResetFence,
     ) -> Self {
         match (then, result) {
             (AfterPreparation::Answer(response), Ok(())) => Self::Answered {
@@ -378,18 +431,14 @@ impl ProcessorWasmStateResetContext<'_> {
     /// The unit keeps the input of its other branches flowing meanwhile.
     pub(super) fn begin_prepare(
         &self,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         steps: &mut UnitSteps,
         prepared: &mut Option<PreparedWasmStateReset>,
         asked: PreparationAsked,
     ) -> PreparationStart {
         let PreparationAsked { preparation, then } = asked;
         let processor = ModelName::from(&self.template.owner.node.identifier);
-        let fence = nervix_models::WasmStateReset::publishing(
-            preparation.request.clone(),
-            preparation.scope,
-            preparation.reason,
-        );
+        let fence = WasmStateResetFence::preparing(preparation.request.clone(), preparation.scope);
         if let Some(current) = prepared.as_mut() {
             let result = if current.matches(&preparation.request, preparation.scope) {
                 current.published |= preparation.published;
@@ -435,7 +484,7 @@ impl ProcessorWasmStateResetContext<'_> {
         let targets = match processor_reset_targets(
             &processor,
             self.template,
-            instances,
+            parts,
             preparation.scope,
             preparation.branch_key.clone(),
             published_view.as_deref(),
@@ -456,9 +505,7 @@ impl ProcessorWasmStateResetContext<'_> {
         for target in targets {
             if let Some(slot) = &target.slot {
                 match slot.as_ref() {
-                    ProcessorBranchSlot::Live(_) => {
-                        instances.replace_state(&target.key, slot.changing());
-                    }
+                    ProcessorBranchSlot::Live(_) => {}
                     // A released key's state moves to the unit claiming it, whose own reset covers
                     // it. A changing one kept the preparation waiting above.
                     ProcessorBranchSlot::Released(_) | ProcessorBranchSlot::Changing { .. } => {
@@ -466,20 +513,32 @@ impl ProcessorWasmStateResetContext<'_> {
                     }
                 }
             }
+            // A branch's partition numbers its lifetime, and its fresh guest's first save names it.
+            // A key the partition no longer holds has no lifetime to keep.
+            if target.key.is_some() && target.incarnation.is_none() {
+                let error = Report::new(WasmStateResetRuntimeError::BranchUnavailable {
+                    processor: processor.clone(),
+                });
+                return PreparationStart::Ended(PreparationEnd::of(then, Err(error), fence));
+            }
             reached.push(target);
+        }
+        // Every target is checked before any is marked, so a refusal leaves the branches running.
+        for target in &reached {
+            if let Some(slot) = &target.slot {
+                parts.replace_slot(&target.key, Arc::new(slot.changing()));
+            }
         }
         let WasmStateResetPreparation {
             request,
             scope,
             published,
-            reason,
             ..
         } = preparation;
         let request = ResetPreparationRequest {
             request,
             scope,
             published,
-            reason,
             then,
         };
         let runtime = self.unit.runtime_handle.clone();
@@ -496,16 +555,16 @@ impl ProcessorWasmStateResetContext<'_> {
     /// command to wait with when a running step changes a branch the reset reaches.
     pub(super) async fn start_preparation(
         &self,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         steps: &mut UnitSteps,
         prepared: &mut Option<PreparedWasmStateReset>,
-        fence: &mut Option<nervix_models::WasmStateReset>,
+        fence: &mut Option<WasmStateResetFence>,
         asked: PreparationAsked,
     ) -> Option<ProcessorNodeCommand> {
-        match self.begin_prepare(instances, steps, prepared, asked) {
+        match self.begin_prepare(parts, steps, prepared, asked) {
             PreparationStart::Started => None,
             PreparationStart::Ended(end) => {
-                self.apply_preparation_end(instances, prepared, fence, end)
+                self.apply_preparation_end(parts, steps, prepared, fence, end)
                     .await;
                 None
             }
@@ -518,9 +577,10 @@ impl ProcessorWasmStateResetContext<'_> {
     /// needed it.
     pub(super) async fn apply_preparation_end(
         &self,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
+        steps: &mut UnitSteps,
         prepared: &mut Option<PreparedWasmStateReset>,
-        fence: &mut Option<nervix_models::WasmStateReset>,
+        fence: &mut Option<WasmStateResetFence>,
         end: PreparationEnd,
     ) {
         match end {
@@ -536,7 +596,7 @@ impl ProcessorWasmStateResetContext<'_> {
                 response.send(result).means_peer_left(requester);
             }
             PreparationEnd::Commit { reset, response } => {
-                self.commit_prepared(instances, reset, prepared, response)
+                self.commit_prepared(parts, steps, reset, prepared, response)
                     .await;
             }
         }
@@ -549,7 +609,7 @@ impl ProcessorWasmStateResetContext<'_> {
     /// with the lifetime it handed over, and puts back the branches it never reached.
     pub(super) async fn finish_prepare(
         &self,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         prepared: &mut Option<PreparedWasmStateReset>,
         done: PreparedReset,
     ) -> PreparationEnd {
@@ -558,7 +618,6 @@ impl ProcessorWasmStateResetContext<'_> {
             request,
             scope,
             published,
-            reason,
             then,
         } = request;
         let result = match outcome {
@@ -572,16 +631,16 @@ impl ProcessorWasmStateResetContext<'_> {
                 });
                 Ok(())
             }
-            Err(shortfall) => self.put_back(instances, shortfall).await,
+            Err(shortfall) => self.put_back(parts, shortfall).await,
         };
-        let fence = nervix_models::WasmStateReset::publishing(request, scope, reason);
+        let fence = WasmStateResetFence::preparing(request, scope);
         PreparationEnd::of(then, result, fence)
     }
 
     /// Puts back what a preparation that stopped short took, and returns why it stopped.
     async fn put_back(
         &self,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         shortfall: PreparationShortfall,
     ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
         let PreparationShortfall {
@@ -593,12 +652,12 @@ impl ProcessorWasmStateResetContext<'_> {
         let restored = restore_processor_wasm_state_reset_branches(
             self.unit,
             self.template,
-            instances,
+            parts,
             stopped.into(),
         )
         .await;
         if let Some(ended) = ended {
-            instances.remove(&ended.key);
+            parts.remove(&ended.key);
         }
         // A branch the preparation never reached kept running and its metric identity: it only
         // takes its input again.
@@ -606,7 +665,7 @@ impl ProcessorWasmStateResetContext<'_> {
             let Some(running) = target.slot else {
                 continue;
             };
-            instances.restore_state(&target.key, running);
+            parts.replace_slot(&target.key, running);
         }
         restored?;
         Err(error)
@@ -683,11 +742,17 @@ async fn prepare_reset_targets(
             nervix::lifecycle_call,
             "the state-generation reset constructs its one fresh guest before publishing the \
              replacement save",
-            template.prepare_fresh_wasm_state(runtime, domain, target.key.clone())
+            template.prepare_fresh_wasm_state(
+                runtime,
+                domain,
+                target.key.clone(),
+                target.lifetime()
+            )
         )
         .await;
         match initial_state {
             Ok(initial_state) => branches.push(PreparedWasmStateResetBranch {
+                lifetime: target.lifetime(),
                 key: target.key,
                 incarnation: target.incarnation,
                 initial_state: Some(initial_state),
@@ -695,6 +760,7 @@ async fn prepare_reset_targets(
             }),
             Err(error) => {
                 branches.push(PreparedWasmStateResetBranch {
+                    lifetime: target.lifetime(),
                     key: target.key,
                     incarnation: target.incarnation,
                     initial_state: None,
@@ -715,7 +781,7 @@ async fn prepare_reset_targets(
 pub(super) async fn abort_processor_wasm_state_reset(
     unit: &ProcessorRuntimeContext,
     template: &BranchTemplate,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     request: &CommandExecutionReference,
     prepared: &mut Option<PreparedWasmStateReset>,
 ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
@@ -731,7 +797,7 @@ pub(super) async fn abort_processor_wasm_state_reset(
     let current = prepared
         .take()
         .verified("the reset preparation was observed immediately before this take");
-    restore_processor_wasm_state_reset_branches(unit, template, instances, current.unstarted).await
+    restore_processor_wasm_state_reset_branches(unit, template, parts, current.unstarted).await
 }
 
 /// How a published reset's commit goes on.
@@ -741,15 +807,28 @@ pub(super) enum CommitStart {
     Prepare(PreparationAsked),
     /// The commit ended and was answered.
     Answered,
+    /// The partition owner records the generation of each branch a reset of one branch began, as a
+    /// step, and the commit goes on once it has.
+    Recording,
+}
+
+/// What a reset's record at the partition owner reports once it has ended.
+pub(super) struct RecordedReset {
+    reset: nervix_models::WasmStateReset,
+    response: ResetResponse,
+    records: BranchGenerationRecords,
+    result: error_stack::Result<(), WasmStateResetRuntimeError>,
 }
 
 impl ProcessorWasmStateResetContext<'_> {
     /// Commits a published reset: saves the first state of each fresh guest it prepared in memory,
     /// starts the guest's branch, and answers the command, all in the unit's loop, as it waits for
-    /// no copy of the state.
+    /// no copy of the state. A reset of one branch first has the branch's partition owner record
+    /// the generation it began, as a step.
     pub(super) async fn begin_commit(
         &self,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
+        steps: &mut UnitSteps,
         reset: nervix_models::WasmStateReset,
         prepared: &mut Option<PreparedWasmStateReset>,
         response: ResetResponse,
@@ -760,28 +839,144 @@ impl ProcessorWasmStateResetContext<'_> {
                 scope: *reset.scope(),
                 branch_key: None,
                 published: true,
-                reason: reset.reason(),
             };
             return CommitStart::Prepare(PreparationAsked {
                 preparation,
                 then: AfterPreparation::Commit { reset, response },
             });
         }
-        self.commit_prepared(instances, reset, prepared, response)
-            .await;
-        CommitStart::Answered
+        self.commit_prepared(parts, steps, reset, prepared, response)
+            .await
     }
 
-    /// Commits a reset the unit has prepared, and answers the command.
+    /// Commits a reset the unit has prepared, and answers the command. A reset of one branch
+    /// starts the record of the generations it began as a step, and goes on once it ends.
     pub(super) async fn commit_prepared(
         &self,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
+        steps: &mut UnitSteps,
         reset: nervix_models::WasmStateReset,
         prepared: &mut Option<PreparedWasmStateReset>,
         response: ResetResponse,
+    ) -> CommitStart {
+        let records = match prepared.as_ref() {
+            Some(current) if current.matches(reset.request(), *reset.scope()) => {
+                self.branch_generation_records(&reset, current)
+            }
+            Some(_) | None => None,
+        };
+        let Some(records) = records else {
+            let result = self.start_fresh_branches(parts, &reset, prepared).await;
+            response.send(result).means_peer_left(PUBLICATION_REQUESTER);
+            return CommitStart::Answered;
+        };
+        let runtime = self.unit.runtime_handle.clone();
+        let domain = self.unit.domain.clone();
+        let processor = ModelName::from(&self.template.owner.node.identifier);
+        steps.start_unit_step(StepReach::Reset(*reset.scope()), async move {
+            let result = records
+                .record(&runtime, &domain, &processor, reset.generation())
+                .await;
+            StepDone::Recorded(RecordedReset {
+                reset,
+                response,
+                records,
+                result,
+            })
+        });
+        CommitStart::Recording
+    }
+
+    /// Goes on from a reset's record at the partition owner that ended: starts the fresh branches
+    /// once every generation is recorded, then ends on this owner the generations the reset
+    /// replaced, and answers the command.
+    pub(super) async fn finish_record(
+        &self,
+        parts: &mut ProcessorParts,
+        prepared: &mut Option<PreparedWasmStateReset>,
+        recorded: RecordedReset,
     ) {
-        let result = self.start_fresh_branches(instances, &reset, prepared).await;
+        let RecordedReset {
+            reset,
+            response,
+            records,
+            result,
+        } = recorded;
+        let started = match result {
+            Ok(()) => self.start_fresh_branches(parts, &reset, prepared).await,
+            Err(error) => Err(error),
+        };
+        let result = match started {
+            Ok(()) => {
+                let processor = ModelName::from(&self.template.owner.node.identifier);
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "the state-generation reset ends the generations its started branches \
+                     replaced once",
+                    records.retire_superseded(
+                        &self.unit.runtime_handle,
+                        &processor,
+                        reset.generation()
+                    )
+                )
+            }
+            Err(error) => Err(error),
+        };
         response.send(result).means_peer_left(PUBLICATION_REQUESTER);
+    }
+
+    /// What the partition records for a reset of one branch: the lifetime each fresh branch runs
+    /// in, and the placement of the generation it replaces, which ends once the fresh branch runs.
+    /// A reset of every branch or of unparametrized execution records nothing per branch: its
+    /// generation is every branch's, which the schedule publishes.
+    fn branch_generation_records(
+        &self,
+        reset: &nervix_models::WasmStateReset,
+        current: &PreparedWasmStateReset,
+    ) -> Option<BranchGenerationRecords> {
+        let WasmStateResetScope::Branch(_) = reset.scope() else {
+            return None;
+        };
+        let parametrizer = self
+            .template
+            .parametrizer
+            .clone()
+            .verified("preparation refuses a branch reset of an unparametrized processor");
+        let processor = ModelName::from(&self.template.owner.node.identifier);
+        let mut branches = Vec::with_capacity(current.unstarted.len());
+        for branch in &current.unstarted {
+            let (Some(key), Some(incarnation)) = (branch.key.clone(), branch.incarnation) else {
+                continue;
+            };
+            let own = self.unit.runtime_handle.recorded_branch_wasm_generation(
+                &self.unit.domain,
+                &parametrizer,
+                self.template.owner.unit,
+                &key,
+                incarnation,
+                &processor,
+            );
+            let superseded = self
+                .unit
+                .runtime_handle
+                .run_wasm_state_placement_for_branch(
+                    &self.unit.domain,
+                    processor.clone(),
+                    self.template.owner.unit,
+                    Some(key.clone()),
+                    own,
+                )
+                .ok();
+            branches.push(BranchGenerationRecord {
+                key,
+                incarnation,
+                superseded,
+            });
+        }
+        Some(BranchGenerationRecords {
+            parametrizer,
+            branches,
+        })
     }
 
     /// Starts each branch the reset prepared and has not started yet again, with a fresh guest and
@@ -796,7 +991,7 @@ impl ProcessorWasmStateResetContext<'_> {
     /// start a branch goes on from that branch when the reset is applied again.
     async fn start_fresh_branches(
         &self,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         reset: &nervix_models::WasmStateReset,
         prepared: &mut Option<PreparedWasmStateReset>,
     ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
@@ -836,12 +1031,18 @@ impl ProcessorWasmStateResetContext<'_> {
                 nervix::lifecycle_call,
                 "the state-generation reset saves the first state of its one fresh guest before \
                  the guest's branch starts from it",
-                runtime.save_fresh_wasm_state(domain, &processor, template.owner.unit, branch)
+                runtime.save_fresh_wasm_state(
+                    domain,
+                    &processor,
+                    template.owner.unit,
+                    branch,
+                    reset.generation(),
+                )
             )?;
             let key = branch.key.clone();
             let incarnation = match branch.incarnation {
                 Some(kept) => kept,
-                None => instances.next_incarnation(),
+                None => parts.next_lifetime(),
             };
             let task = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
@@ -854,6 +1055,7 @@ impl ProcessorWasmStateResetContext<'_> {
                     VecDeque::new(),
                     ProcessorBranchLifetime::Appeared,
                     incarnation,
+                    BranchWasmGeneration::Begun(reset.generation()),
                 )
             )
             .await
@@ -865,11 +1067,11 @@ impl ProcessorWasmStateResetContext<'_> {
             );
             // The fresh branch takes the place its key kept while the reset replaced it, as one
             // that appears: its replicas hold nothing of its new lifetime yet.
-            instances.remove(&key);
-            instances.insert_external_changed(
-                key,
-                execution_now,
+            parts.remove(&key);
+            parts.install_changed(
+                &key,
                 incarnation,
+                execution_now,
                 ProcessorBranchSlot::Live(task),
             );
             // The branch runs, so nothing of the guest it replaces is needed any more.
@@ -880,23 +1082,109 @@ impl ProcessorWasmStateResetContext<'_> {
             nervix::lifecycle_call,
             "one published reset offers the lifecycle of the fresh branches it just installed, \
              once for all of them",
-            template.offer_appeared_lifecycle(runtime, domain, instances)
+            template.offer_appeared_lifecycle(runtime, domain, parts)
         );
         Ok(())
     }
+}
+
+/// The branches a reset of one branch began a generation for, at the partition that records it.
+struct BranchGenerationRecords {
+    parametrizer: ParametrizerName,
+    branches: Vec<BranchGenerationRecord>,
+}
+
+impl BranchGenerationRecords {
+    /// Has the partition owner record each branch's new `generation`, save it and publish it, so
+    /// a later owner of the branch's unit, and the partition's own successor, run that generation.
+    /// The reset of the branch is final once the owner has saved it.
+    async fn record(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        processor: &ModelName,
+        generation: WasmStateGeneration,
+    ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
+        for record in &self.branches {
+            nervix_primitives::task::consume_budget().await;
+            runtime
+                .record_branch_wasm_generation(
+                    BranchWasmLifetime {
+                        domain,
+                        parametrizer: &self.parametrizer,
+                        key: &record.key,
+                        incarnation: record.incarnation,
+                        processor: processor.clone(),
+                    },
+                    generation,
+                )
+                .await
+                .change_context_lazy(|| WasmStateResetRuntimeError::RecordBranchGeneration {
+                    processor: processor.clone(),
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Ends, on this owner, the guest state of the generation each branch ran before `generation`.
+    /// Each replica ends its copy when it installs the lifecycle that names the new one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed reset of one branch ends the generations it replaced once"
+        )
+    )]
+    fn retire_superseded(
+        self,
+        runtime: &Runtime,
+        processor: &ModelName,
+        generation: WasmStateGeneration,
+    ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
+        for record in self.branches {
+            let Some(superseded) = record.superseded else {
+                continue;
+            };
+            let RuntimeState::WasmProcessor {
+                generation: previous,
+                ..
+            } = superseded.state
+            else {
+                continue;
+            };
+            if previous == generation {
+                continue;
+            }
+            runtime
+                .retire_superseded_wasm_guest_state(&superseded)
+                .change_context_lazy(|| WasmStateResetRuntimeError::RetireSupersededGeneration {
+                    processor: processor.clone(),
+                })?;
+        }
+        Ok(())
+    }
+}
+
+/// One branch a reset of that branch alone began a generation for.
+struct BranchGenerationRecord {
+    key: BranchKey,
+    incarnation: u64,
+    /// The placement of the generation the branch ran before, which ends once the new one runs.
+    /// `None` when the branch ran none this node could place.
+    superseded: Option<RuntimeStatePlacement>,
 }
 
 /// Ends a reset that is ready. A branch it stopped here and never started, on a node that applied
 /// only the ready reset, begins afresh with its next input.
 pub(super) fn complete_processor_wasm_state_reset(
     processor: &ModelName,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     reset: &nervix_models::WasmStateReset,
-    fence: &mut Option<nervix_models::WasmStateReset>,
+    fence: &mut Option<WasmStateResetFence>,
     prepared: &mut Option<PreparedWasmStateReset>,
 ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
     if let Some(current) = fence.as_ref()
-        && (current.request() != reset.request() || current.scope() != reset.scope())
+        && !current.is_for(reset.request(), reset.scope())
     {
         return Err(Report::new(WasmStateResetRuntimeError::RequestConflict {
             processor: processor.clone(),
@@ -911,7 +1199,7 @@ pub(super) fn complete_processor_wasm_state_reset(
     }
     if let Some(ended) = prepared.take() {
         for branch in ended.unstarted {
-            instances.remove(&branch.key);
+            parts.remove(&branch.key);
         }
     }
     *fence = None;

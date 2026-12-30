@@ -11,7 +11,10 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use nervix_interconnect::HandoffRelease;
 use nervix_recovery::Discarded as _;
@@ -41,6 +44,9 @@ struct ScheduledPartition<'revision> {
     /// kept from an earlier layout that takes no new keys.
     limit: Option<NonZeroUsize>,
     ttl: Duration,
+    /// The WASM processors the parametrizer divides. A branch's record of any other one belongs
+    /// to a processor that left the schedule.
+    wasm_processors: BTreeSet<ModelName>,
 }
 
 impl<'revision> ScheduledPartition<'revision> {
@@ -68,6 +74,19 @@ impl<'revision> ScheduledPartition<'revision> {
                 .partition_transition
                 .as_ref()
                 .map(|transition| RelayPartitioning::of_partitions(transition.previous));
+            let wasm_processors = revision
+                .nodes
+                .values()
+                .filter(|divided| {
+                    divided.identity.kind == ModelKind::WasmProcessor
+                        && divided
+                            .resolved_parametrization
+                            .as_ref()
+                            .and_then(|parametrization| parametrization.parametrizer())
+                            == Some(&declaration.name)
+                })
+                .map(|divided| divided.identifier.clone())
+                .collect::<BTreeSet<_>>();
             for unit in node.units.keys().copied() {
                 // The declaration is one total. Each scheduled owner enforces only its share,
                 // including a retiring unit that still holds keys from the previous layout. A
@@ -100,6 +119,7 @@ impl<'revision> ScheduledPartition<'revision> {
                     order: order.clone(),
                     limit,
                     ttl,
+                    wasm_processors: wasm_processors.clone(),
                 });
             }
         }
@@ -292,6 +312,8 @@ impl Runtime {
 
     /// Makes `service` this node's service of its partition in place of any other, and wakes the
     /// questions that wait for a move to end: the next one goes to the owner this service names.
+    /// The followers of `replaced`, the service it takes the place of, wake too, so that each finds
+    /// this one, whose view holds the same parts.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -300,9 +322,14 @@ impl Runtime {
         )
     )]
     pub(super) fn install_partition_service(&self, service: &Arc<ParametrizerPartitionService>) {
-        self.inner
+        if let Some(replaced) = self
+            .inner
             .parametrizer_partitions
-            .insert(partition_key(&service.subject), service.clone());
+            .insert(partition_key(&service.subject), service.clone())
+            && !Arc::ptr_eq(&replaced, service)
+        {
+            replaced.supersede();
+        }
         service.parametrizer_changes.announce_rescan();
         self.announce_partition_services();
     }
@@ -408,6 +435,7 @@ impl Runtime {
                     key,
                     last_ingestion,
                     incarnation,
+                    wasm,
                     claimed_in,
                 } = &branch.lifetime;
                 let key = key
@@ -416,7 +444,13 @@ impl Runtime {
                 let Some(key) = owner.table.ordered(key) else {
                     return Err(Report::new(BranchOwnershipError::Restore));
                 };
-                owner.restore_entry(key, *last_ingestion, *incarnation, *claimed_in);
+                owner.restore_entry(
+                    key,
+                    *last_ingestion,
+                    *incarnation,
+                    wasm.clone(),
+                    *claimed_in,
+                );
             }
             owner.finish_restore(lsm);
             owner.last_persisted_lsm = lsm;
@@ -541,15 +575,19 @@ impl Runtime {
             key,
             last_ingestion,
             incarnation,
+            wasm,
             claimed_in,
-        } in former.registry.snapshot_entries()
+        } in former
+            .registry
+            .snapshot_entries_with(nervix_models::BranchWasmStates::clone)
         {
             let Some(key) = owner.table.ordered(key) else {
                 return Err(Report::new(BranchOwnershipError::Restore));
             };
-            owner.restore_entry(key, last_ingestion, incarnation, claimed_in);
+            owner.restore_entry(key, last_ingestion, incarnation, wasm, claimed_in);
         }
         owner.finish_restore(former.registry.version());
+        owner.must_persist_lsm = former.must_persist_lsm;
         if former.transition_epoch() != transition {
             owner.renew_registry();
         }
@@ -603,6 +641,7 @@ impl Runtime {
                 if runs_here && let Some(current) = current.as_mut() {
                     current.limit = partition.limit;
                     current.ttl = partition.ttl;
+                    current.forget_wasm_records_except(&partition.wasm_processors);
                     // An ingress node can keep using an existing branch without another place
                     // request. Keep its publication subscription across a revision that leaves this
                     // owner in place.
@@ -649,6 +688,7 @@ impl Runtime {
                 former.as_deref().and_then(Option::as_ref),
                 stage_for_swap,
             )?;
+            owner.forget_wasm_records_except(&partition.wasm_processors);
             if replaces_epoch {
                 owner.awaiting_activation = true;
             }

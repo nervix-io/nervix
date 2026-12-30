@@ -1283,7 +1283,7 @@ mod tests {
                 ownership_transition: None,
                 wasm_state_generations: Some(WasmStateGenerations::first()),
                 wasm_state_reset: None,
-                wasm_state_recoveries: Some(nervix_models::WasmStateRecoveries::empty()),
+                wasm_state_recovery: None,
             },
         );
         current_node.placement.units.insert(
@@ -1294,7 +1294,7 @@ mod tests {
                 ownership_transition: None,
                 wasm_state_generations: Some(WasmStateGenerations::first()),
                 wasm_state_reset: None,
-                wasm_state_recoveries: Some(nervix_models::WasmStateRecoveries::empty()),
+                wasm_state_recovery: None,
             },
         );
         let mut planned_node = scheduled_node("counting_guest", ModelKind::WasmProcessor);
@@ -1307,7 +1307,7 @@ mod tests {
                 ownership_transition: None,
                 wasm_state_generations: Some(WasmStateGenerations::first()),
                 wasm_state_reset: None,
-                wasm_state_recoveries: Some(nervix_models::WasmStateRecoveries::empty()),
+                wasm_state_recovery: None,
             },
         );
         planned_node.placement.units.insert(
@@ -1318,7 +1318,7 @@ mod tests {
                 ownership_transition: None,
                 wasm_state_generations: Some(WasmStateGenerations::first()),
                 wasm_state_reset: None,
-                wasm_state_recoveries: Some(nervix_models::WasmStateRecoveries::empty()),
+                wasm_state_recovery: None,
             },
         );
         let identity = current_node.node.identity();

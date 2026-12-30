@@ -41,8 +41,9 @@ use super::{
         partition_claims::{ForgetAwaitedBy, LocatedKey},
         partition_holdings::HeldKeyClaim,
         partition_key_handover::{DemandedKey, KeyHandover},
+        processor_parts::ProcessorParts,
     },
-    ClaimProgress, ProcessorBranchInput, ProcessorBranches, ProcessorPartitionMoves, TakenOffer,
+    ClaimProgress, ProcessorBranchInput, ProcessorPartitionMoves, TakenOffer,
 };
 
 impl ProcessorPartitionMoves {
@@ -51,13 +52,13 @@ impl ProcessorPartitionMoves {
     pub(super) fn copy_for_another(
         &self,
         context: &ProcessorRuntimeContext,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         key: &BranchKey,
     ) -> Option<HeldCopy> {
         if !self.transition.needs_key_lookup() {
             return None;
         }
-        let copy = HeldCopy::Branch(instances.incarnation_of(&Some(key.clone()))?);
+        let copy = HeldCopy::Branch(parts.incarnation_of(&Some(key.clone()))?);
         let home = context
             .runtime_handle
             .copy_home(&context.domain, &self.transition, key, copy);
@@ -113,7 +114,7 @@ impl ProcessorPartitionMoves {
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         demanded: DemandedKey,
     ) {
         let DemandedKey { epoch, key, holder } = demanded;
@@ -127,7 +128,7 @@ impl ProcessorPartitionMoves {
             self.holder_waits = true;
             return;
         }
-        if !self.has_installed(instances, &key) {
+        if !self.has_installed(parts, &key) {
             self.holder_waits = true;
             self.demand(runtime, domain, template, &key);
             return;
@@ -137,7 +138,7 @@ impl ProcessorPartitionMoves {
             // holder forgets its copy once a stored lifecycle names the key.
             self.holder_waits = true;
             self.claimant.await_claim(key.clone());
-            self.spawn_recorded(key, instances.version(), LocatedKey::only_in(claimed_from));
+            self.spawn_recorded(key, parts.version(), LocatedKey::only_in(claimed_from));
             self.publish();
             return;
         }
@@ -145,14 +146,14 @@ impl ProcessorPartitionMoves {
         // it has yet to take up the forget, which can wait behind others that no input waits for.
         let outdated = holder != self.transition.unit
             && !self.may_owe_forgets
-            && self.runs_here(runtime, domain, instances, &key);
+            && self.runs_here(runtime, domain, parts, &key);
         if outdated {
             let copies = LocatedKey::only_in(holder);
             self.spawn_forgets(
                 runtime,
                 domain,
                 key,
-                instances.version(),
+                parts.version(),
                 copies,
                 ForgetAwaitedBy::HolderInput,
             );
@@ -185,13 +186,13 @@ impl ProcessorPartitionMoves {
     pub(super) fn keeps_branch(
         &mut self,
         context: &ProcessorRuntimeContext,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         claimant: Unit,
         key: &Option<BranchKey>,
         live: bool,
         step: PartitionClaimStep,
     ) -> bool {
-        let (Some(branch), Some(incarnation)) = (key, instances.incarnation_of(key)) else {
+        let (Some(branch), Some(incarnation)) = (key, parts.incarnation_of(key)) else {
             return false;
         };
         let disposition = self.holdings.keeps(
@@ -216,7 +217,7 @@ impl ProcessorPartitionMoves {
                     .runtime_handle
                     .key_in_use(&context.domain, &self.transition, own, branch)
             {
-                instances.replace_key(Some(in_use.key));
+                parts.follow_origin(&Some(in_use.key));
             }
             self.holdings.confirmed_here(key);
             self.publish();

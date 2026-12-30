@@ -97,6 +97,7 @@ fn run(
     PlannedUnitRun {
         range,
         branches: of_parametrizer,
+        partitions: BTreeMap::new(),
         servers: on(servers),
     }
 }

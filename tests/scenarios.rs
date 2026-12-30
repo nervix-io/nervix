@@ -10700,6 +10700,23 @@ async fn given_parametrized_state_counting_wasm_reset_graph_is_running(world: &m
     configure_wasm_state_reset_graph(world, WasmStateResetGraph::parametrized()).await;
 }
 
+#[given(
+    expr = "a parametrized state-counting WASM reset graph with branch TTL {string} is running"
+)]
+async fn given_parametrized_state_counting_wasm_reset_graph_with_branch_ttl_is_running(
+    world: &mut ScenarioWorld,
+    branch_ttl: String,
+) {
+    configure_wasm_state_reset_graph(
+        world,
+        WasmStateResetGraph {
+            branch_ttl,
+            ..WasmStateResetGraph::parametrized()
+        },
+    )
+    .await;
+}
+
 #[given(expr = "a parametrized state-counting WASM reset graph is running on host {string}")]
 async fn given_parametrized_state_counting_wasm_reset_graph_is_running_on_host(
     world: &mut ScenarioWorld,
@@ -10838,6 +10855,8 @@ struct WasmStateResetGraph {
     /// The hostname the graph's VHOST serves, when it is not `wasm-reset-{{test_id}}.example.com`.
     /// A second domain's graph needs its own, because a hostname routes to one domain's endpoint.
     host: Option<String>,
+    /// The parametrizer's idle lifetime, as its `TTL` clause writes it.
+    branch_ttl: String,
 }
 
 impl WasmStateResetGraph {
@@ -10850,6 +10869,7 @@ impl WasmStateResetGraph {
             create_domain: true,
             second_wasm_usage: false,
             host: None,
+            branch_ttl: "5m".to_string(),
         }
     }
 }
@@ -10863,6 +10883,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
         create_domain,
         second_wasm_usage,
         host,
+        branch_ttl,
     } = graph;
     let host = match host {
         Some(host) => host,
@@ -10945,7 +10966,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
     let branch_schema = if parametrized {
         format!(
             "CREATE SCHEMA tenant_branch ( tenant STRING );\nCREATE PARAMETRIZER by_tenant SCHEMA \
-             tenant_branch TTL 5m PARTITIONS {partitions} MAX BRANCHES 1024 EVICT LRU;"
+             tenant_branch TTL {branch_ttl} PARTITIONS {partitions} MAX BRANCHES 1024 EVICT LRU;"
         )
     } else {
         String::new()
@@ -33206,7 +33227,7 @@ fn then_last_client_outcome_reports_wasm_reset(
     );
     for reset in resets {
         assert_eq!(reset.reset.phase().as_ref(), phase);
-        assert_eq!(u64::from(reset.generation), generation);
+        assert_eq!(u64::from(reset.generation()), generation);
     }
 }
 

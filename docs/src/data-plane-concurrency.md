@@ -1303,12 +1303,11 @@ the loop:
   runs here again ([Partition transitions and key claims](#partition-transitions-and-key-claims));
 - the save of the unit's lifecycle that installed claims and forgets wait for ([Settling an
   installed claim](#settling-an-installed-claim), [Confirming a forget](#confirming-a-forget));
-- the branch stops of an expiry scan and of an eviction to the branch limit;
-- the stop of a branch that its parametrizer partition removed, or whose key the partition began
-  anew.
+- the unit's part of each branch the parametrizer partition created;
+- the stops of the branches the parametrizer partition removed, or whose key it began anew.
 
-When a step starts, the loop marks the branches it changes as changing, in their own entries of
-the unit's branch list, and hands the step the running branches it stops. When the step ends, the
+When a step starts, the loop marks the branches it changes as changing, in the unit's own part of
+each branch, and hands the step the running branches it stops. When the step ends, the
 loop applies what it reports and answers the command that started it. A step that fails puts back
 what it took: a reset's preparation that stops short restarts every branch it stopped, and a
 release that fails leaves the key's branch where it was. While a step runs, the loop goes on:
@@ -1344,15 +1343,25 @@ release that fails leaves the key's branch where it was. While a step runs, the 
 
 A checkpoint visits every branch, so it waits for every running step and runs alone, and the unit
 takes no input until it ends. One that a planned move asks for visits only branches that move [still
-wants](#ownership-handoff-drain-before-freeze). An eviction to the branch limit holds the unit's
-input until the branches it stops have stopped, as the loop held it while it stopped them itself. A
-stop, a handoff or a drop, and the end of the domain's clock, wait for every running step and are
-handled once they have ended, while the loop keeps answering reads: a step's branch is never cut
-short by its unit's end. A drop shortens one wait. A branch that its partition removed can still
-have [a result to send](#ownership-handoff-drain-before-freeze) and wait for its relay to take it,
-but a drop waits for nothing the unit holds. So the unit's course says that it is dropped before the
-command is sent, and the step that stops the branch then ends the branch's deliveries. The course
-reaches the step also while the loop takes no command, because a batch waits for that step.
+wants](#ownership-handoff-drain-before-freeze). The removal of branches holds the unit's input until
+the branches it stops have stopped. A stop, a handoff or a drop, and the end of the domain's clock,
+wait for every running step and are handled once they have ended, while the loop keeps answering
+reads: a step's branch is never cut short by its unit's end. A drop shortens one wait. A branch that
+its partition removed can still have [a result to send](#ownership-handoff-drain-before-freeze) and
+wait for its relay to take it, but a drop waits for nothing the unit holds. So the unit's course
+says that it is dropped before the command is sent, and the step that stops the branch then ends the
+branch's deliveries. The course reaches the step also while the loop takes no command, because a
+batch waits for that step.
+
+A unit follows its partition by comparing the view it last followed with the current one, which
+visits only the branches that differ, so admitting many keys costs each of them once. The step
+builds an empty part for every created branch while the loop goes on handing input to the branches
+that have theirs, and a batch for a branch the step has not reached builds that part itself. The
+step leaves out a key whose earlier part has not ended yet, and the unit visits that key again once
+it has. A branch the partition removes while its part is being built is in no entry of the view any
+more, and the next step ends that part. A pass that met only creations starts no check of the parts
+the unit holds, since that check visits all of them. A checkpoint, a reset and the unit's end wait
+for the step, and it waits for them.
 
 The loop runs three other heavy steps as attempts, each of which can wait for a CPU permit or
 for room in a memory class:
@@ -1379,8 +1388,8 @@ Once it waits, the loop answers its commands beside it:
   Meanwhile the loop takes no new input. It answers the unit's reads and runs its lifecycle
   snapshots and claim retries beside the build. Every other event follows the build, in the order it
   arrived: input a drain delivers, and every command that drains input, changes the unit's branches
-  or dispatches input. An expiry scan and the end of a running step wait too, since each would
-  change the branch registry the build's lifetime was allocated from. A stop or a handoff waits for
+  or dispatches input. The check of the branches the partition removed and the end of a running step
+  wait too, since each would change the parts of the unit the build adds to. A stop or a handoff waits for
   the build, which holds a batch the unit accepted.
 
 The save of the unit's lifecycle that an installed claim waits for ([Settling an installed
@@ -2474,7 +2483,8 @@ that reads its report, and a finish's wait against the last report.
 
 ### Branch processor state
 
-A partitioned processor has one supervisor and local branch handles per `NodeUnitRef`. The
+A partitioned processor has one supervisor per `NodeUnitRef`, which reaches its branch parts
+[through its partition's view](./branch-owned-runtime.md#where-a-branchs-parts-live). The
 parametrizer partition holds the one mutable branch registry for the partition. It serializes
 place requests in arrival order, publishes one immutable revision for each removal and creation,
 and supplies one view per cluster node through typed interconnect messages. Only the partition
@@ -2638,9 +2648,15 @@ delivering.
 
 Each branch has one dispatch lane and one mutable processor runtime. The lane admits one
 batch for that branch and queues later batches, which preserves processor order. Different branches
-have different runtimes and execute independently. Expiry and eviction first detach a branch from
-the instance registry and then take ownership of its runtime, so registry access is not nested over
-branch execution.
+have different runtimes and execute independently. A unit takes its part out of a branch before it
+ends the part's runtime, so the branch's lock is not nested over branch execution.
+
+The branch's lock is a bounded protocol on the batch path. Its key is one lifetime of one branch on
+this node, and only the units serving that branch here take it, each for one synchronous access to
+its own part; no guard crosses an await, and no unit takes another branch's lock while it holds one.
+Dropping the links to earlier lifetimes that hold nothing takes a newer lifetime's lock before an
+older one of the same key, never the reverse. A unit reaches the lock through the branch it
+resolved, never through a collection of branches.
 
 ### Deduplicator keys
 
@@ -4980,8 +4996,9 @@ and a materialized relay's holding unit has a state task but no owner task.
 
 Each unit's owner publishes its holdings as one immutable value, replaced when the set changes,
 never per record: every key it holds that the current count places in another unit, keyed by
-fingerprint in a persistent ordered map, with that unit; the keys it claimed in the epoch; the
-claims it has in flight; and the keys whose input it parks. A key it gave away stays among those it
+fingerprint in a persistent ordered map, with that unit and whether the unit released it to its
+claimant; the keys it claimed in the epoch; the claims it has in flight; and the keys whose input it
+parks. A key it gave away stays among those it
 holds until its node [has stored that](#confirming-a-forget). The last count changes when a key's
 first input parks and when its parked input is released, never for a further input of a key that
 already waits, so a parked batch publishes nothing. Claimants read catalog pages from that

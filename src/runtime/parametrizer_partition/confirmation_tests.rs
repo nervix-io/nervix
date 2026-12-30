@@ -81,6 +81,7 @@ impl TestBranchPartition {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation,
             standing: BranchTableStanding::Released,
+            wasm: BranchWasmStates::none(),
         };
         let table = OwnersTable {
             owner: self.service.scheduled_owner.clone(),

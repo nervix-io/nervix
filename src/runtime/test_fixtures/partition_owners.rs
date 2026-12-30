@@ -125,6 +125,7 @@ impl SilentOwner {
                 key: BranchKey::to_remote_key(&Some(key)),
                 incarnation,
                 standing: BranchTableStanding::Living,
+                wasm: nervix_models::BranchWasmStates::none(),
             });
         }
         let total = u64::try_from(entries.len()).expect("a test table has few branches");

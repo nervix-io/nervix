@@ -446,7 +446,7 @@ async fn a_wasm_processor_created_again_saves_its_guest_state() {
         .replicated_wasm_processor_state(placement.clone())
         .expect("the guest state starts");
     assert!(runtime.check_wasm_state_authority(&dropped).is_ok());
-    dropped.save(vec![1]);
+    dropped.save(vec![1], nervix_branches::BranchLifetime::new(Some(1)));
     assert!(dropped.held_revision().is_some());
 
     runtime.install_schedule_state_identities(&schedule(Vec::new()));

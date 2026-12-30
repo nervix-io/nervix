@@ -801,7 +801,7 @@ unit that left the server is absent from its next one. `physical_node_id` is the
   `MEMORY REQUEST` of one running copy. A graph node that writes none has no sample.
 - `nervix_graph_node_planned_branches{domain,kind,node,partition,instance,physical_node_id,parametrizer}`:
   how many branches of `parametrizer` the unit is planned for, its share of `MAX BRANCHES`. A graph
-  node without branches has no sample.
+  node that holds nothing for a branch has no sample, such as an emitter that only collects its input.
 - `nervix_graph_node_planned_memory_bytes{domain,kind,node,partition,instance,physical_node_id,memory_class,basis,coverage}`:
   what is planned for the unit. `basis` is `request` where a `MEMORY REQUEST` gives the figure and
   `maximum` where it is the most the unit can hold.

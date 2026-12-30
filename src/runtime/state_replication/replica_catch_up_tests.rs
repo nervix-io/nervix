@@ -686,12 +686,7 @@ async fn a_schedule_installed_while_a_round_runs_starts_the_next_one() {
     let reset = string_branch_key("tenant", "reset");
     let replica = GuestReplica::naming(&[kept.clone(), reset.clone()]);
     let mut generations = WasmStateGenerations::first();
-    let started = generations.begin_branch(
-        reset
-            .as_ref()
-            .expect("a tenant has a branch key")
-            .fingerprint(),
-    );
+    let started = generations.begin_branch();
     let catalog = BranchCheckpointCatalog::with_epoch(1);
     let first = GuestReplica::guest_state(WasmStateGeneration::FIRST);
     let _kept_state = catalog.register(kept.clone(), first, 5);
