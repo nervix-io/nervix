@@ -330,7 +330,7 @@ impl SnowflakeTableEmitter {
                         Ok(room) => room,
                         Err(refused) => {
                             let error = refused.change_context(EncodeError::Memory);
-                            return Settlement::Unanswered(not_sent(error));
+                            return Settlement::Unanswered(not_asked(error));
                         }
                     };
                     (StatementQuestion::Status(handle), AnswerRoom::new(room))
@@ -344,7 +344,7 @@ impl SnowflakeTableEmitter {
                     let encoded = encode(&self.executor, source, context, answer_room).await;
                     let request = match encoded {
                         Ok(request) => request,
-                        Err(error) if was_sent => return Settlement::Unanswered(not_sent(error)),
+                        Err(error) if was_sent => return Settlement::Unanswered(not_asked(error)),
                         Err(error) => {
                             self.unsettled = None;
                             return self.unwritable(write, error);
@@ -492,8 +492,19 @@ fn more_room(executor: &Executor, current: u64, needed: u64) -> Option<u64> {
 
 /// The failure of an insert whose request was not sent.
 fn not_sent(error: Report<EncodeError>) -> Report<EmitterWriteError> {
-    let connector = SNOWFLAKE.keyword();
     let reason = format!("{SNOWFLAKE} insert was not sent: {error:#}");
+    unpublished(error, reason)
+}
+
+/// The failure to ask again about an insert that was sent before.
+fn not_asked(error: Report<EncodeError>) -> Report<EmitterWriteError> {
+    let reason =
+        format!("{SNOWFLAKE} insert has no answer yet, and asking again failed: {error:#}");
+    unpublished(error, reason)
+}
+
+fn unpublished(error: Report<EncodeError>, reason: String) -> Report<EmitterWriteError> {
+    let connector = SNOWFLAKE.keyword();
     error
         .change_context(EmitterWriteError::Publish { connector })
         .attach_printable(reason)

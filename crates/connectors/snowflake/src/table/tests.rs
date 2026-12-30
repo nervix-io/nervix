@@ -528,6 +528,35 @@ async fn a_table_that_changed_is_read_again_before_the_rows_are_written() {
     assert_ne!(first.body, second.body);
 }
 
+/// The host divides rows and writes them one write after the other, and the emitter may have read
+/// the table again in between.
+#[nervix_primitives::test]
+async fn rows_the_table_takes_no_longer_are_not_sent_and_divided_again() {
+    let narrow = ShownTable::with(vec![
+        ShownColumn::number("Id", 19, 0).required(),
+        ShownColumn::text("Note", 2),
+    ]);
+    let lookups = narrow.lookups().to_vec();
+    let policy = limits(1_000, "1MiB");
+    let mut fixture = Fixture::open(lookups, &narrow, policy, Executor::default()).await;
+    fixture.verify().await.expect("the table takes the values");
+    let key = EmitterRowWriteKey::issue();
+    let failure = fixture.publish(&two_rows(), key).await.not_written();
+    assert_eq!(failure.outcome(), ConnectorOutcome::Transient);
+    let message = failure.message();
+    assert!(
+        message.starts_with(
+            "SNOWFLAKE insert was not sent: the table does not take a value of the rows"
+        ),
+        "{message}"
+    );
+    assert!(fixture.inserts(LOOKUPS).is_empty());
+    assert!(
+        fixture.emitter.needs_resume(),
+        "the rows are divided for the definition the table has now"
+    );
+}
+
 #[nervix_primitives::test]
 async fn a_repeated_write_keeps_its_statement_whatever_the_table_is_by_now() {
     let changed = ShownTable {
@@ -803,6 +832,14 @@ async fn an_answer_too_long_for_a_large_insert_holds_back_no_later_attempt() {
     let key = EmitterRowWriteKey::issue();
     let open = fixture.publish(&rows, key).await.unanswered();
     assert_eq!(open.outcome(), ConnectorOutcome::Transient);
+    let message = open.message();
+    assert!(
+        message.starts_with(
+            "SNOWFLAKE insert has no answer yet, and asking again failed: the node gave no memory \
+             for the request"
+        ),
+        "{message}"
+    );
     assert_eq!(fixture.inserts(LOOKUPS).len(), 1);
     fixture.publish(&rows, key).await.delivered();
     let inserts = fixture.inserts(LOOKUPS);
