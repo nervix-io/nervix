@@ -1166,12 +1166,6 @@ impl Statement {
                 show.page.as_ref(),
                 show.format.as_ref(),
             ),
-            Self::ShowWasmProcessorState(show) => state_inspection_text(
-                format!("SHOW WASM PROCESSOR {} STATE", show.processor.as_str()),
-                show.selection.as_ref(),
-                show.page.as_ref(),
-                show.format.as_ref(),
-            ),
             Self::ChangeState(change) => change.to_canonical_plexus(),
             Self::ShowClusterStatus(_) => Ok("SHOW CLUSTER STATUS;".to_string()),
             Self::ShowNodes(show) => {
@@ -1271,29 +1265,6 @@ fn state_table_text(
     if let Some(condition) = where_clause {
         text.push_str(" WHERE ");
         text.push_str(&expression_to_plexus(condition)?);
-    }
-    if let Some(page) = page {
-        text.push_str(&format!(" LIMIT {}", page.limit));
-        if let Some(after) = &page.after {
-            text.push_str(&format!(" AFTER {}", string_literal(after)));
-        }
-    }
-    text.push_str(" FORMAT ");
-    text.push_str(format);
-    text.push(';');
-    Ok(text)
-}
-
-/// A state inspection statement's head followed by the clauses every such statement takes, in
-/// their declared order, with the format always written.
-fn state_inspection_text(
-    mut text: String,
-    selection: Option<&crate::StateBranchSelection>,
-    page: Option<&crate::StateInspectionPageRequest>,
-    format: &str,
-) -> error_stack::Result<String, CanonicalPlexusError> {
-    if let Some(selection) = selection {
-        text.push_str(&format!(" FOR {}", selection.to_canonical_plexus()?));
     }
     if let Some(page) = page {
         text.push_str(&format!(" LIMIT {}", page.limit));

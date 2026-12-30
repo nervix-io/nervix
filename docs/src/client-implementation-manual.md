@@ -1828,30 +1828,12 @@ identity and followed by the one terminal outcome. Its report prints each part w
 so a reader that drops a part, files one under another request, or takes one for the answer does
 not reproduce it.
 
-A `SHOW WASM PROCESSOR ... STATE` read sends `WasmStateRecord` replies before the terminal
-command outcome. Clients MUST keep the request open through those records and apply them in order.
-Each branch belongs to the preceding unit and has a continuation that can be saved as soon as the
-record arrives. A completed read supplies complete counts and may be folded into the typed page.
-On an interruption, keep the records the reader received. Once a streaming caller has received a
-record, it uses the continuation to resume rather than automatically replaying the command.
-
-Clients MUST decode the read's `WasmStateBinding` and every unit's `WasmUnitStateFacts` into typed values:
-the default generation, the latest reset with its request reference, scope union, phase, reason,
-generation and readiness, the complete entry, checkpoint and recovery-outcome counts, the unit's
-newest published, persisted and replica revisions, and every returned branch entry in order with its
-optional fingerprint, checkpoint, recovery and guest-state description. A checkpoint holds its
-generation, its optional published and persisted revisions, every assigned replica in schedule order
-with the revision it reported, if any, and whether the latest save failed. An absent revision means
-that nothing reached that copy yet; clients MUST NOT show it as zero. A description holds the
-restored generation and optional revision, and either the sections with their
-names, fields and row counts or the failed render's stage and diagnostic. Guest state is always
-sensitive: clients MUST present every guest section field as withheld and MUST NOT expect a value.
-Clients MUST refuse a zero generation or revision, an unordered or stateless entry, more returned
-entries than the complete count, a description beside no checkpoint, a guest section field that is
-not sensitive, and undeclared enum values or union members, as for every other table. An
-absent fingerprint is the unparametrized execution, never an empty or zero fingerprint. Resume a WASM
-continuation with the same domain, processor and selector; a refused resume starts a new read, and
-entries of the abandoned sequence are not combined with the new one.
+A `SHOW WASM PROCESSOR ... STATE <table>` read uses the same flat `StateTablePage` reply on
+`CommandOutcome` as every other `SHOW ... STATE` statement. Clients MUST also decode the optional
+`branch_failures` vector on `StateTablePage` into typed values (optional 32-byte
+`branch_fingerprint`, typed `StateTableBranchFailureReason`, and optional non-empty `detail`),
+refusing unknown enum values and empty `detail` strings. An absent `branch_fingerprint` identifies
+the unparametrized execution, never an empty or zero fingerprint.
 
 Inferencer inspections use that same contract. Clients preserve the `header` table's metadata and
 the `state` table, one row per branch with one column per state schema field, typed as the schema

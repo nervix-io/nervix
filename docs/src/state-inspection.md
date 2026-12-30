@@ -6,8 +6,8 @@ A running graph holds state: the latest row of every branch of a materialized re
 deduplicator remembers, the rows a window retains, the rows a reorderer holds back, the records a
 correlator waits to match, the named state an inferencer carries and the saves of a WASM guest.
 State inspection lets an operator and a program read that state while the graph runs. One family
-of Plexus statements, `SHOW <kind> <name> [MATERIALIZED] STATE`, reads it. A complete read has a
-typed `StateInspection` value. WASM state reaches the reader as records while the command runs.
+of Plexus statements, `SHOW <kind> <name> [MATERIALIZED] STATE <table>`, reads it. Every complete
+read returns one typed `StateInspection` value carrying a flat `StateTablePage`.
 A second family changes rows that a read lists, while the graph keeps running: `DELETE <kind> <name>
 [MATERIALIZED] STATE` removes them, and `UPDATE <kind> <name> [MATERIALIZED] STATE` corrects them.
 [Changing State](#changing-state) describes both.
@@ -30,22 +30,22 @@ operations between nodes, [Branch-Owned Runtime](./branch-owned-runtime.md#the-b
 the branch table a read walks, [Data-Plane
 Concurrency](./data-plane-concurrency.md#state-table-reads) owns how an owner reads state beside the
 work that changes it, [Node Settings](./node-settings.md#state-inspection-capabilities) owns the
-bounds, [WASM Processor Guests](./wasm-processor-guests.md#state-description) owns the guest's
-description export and [WASM State And Recovery](./wasm-state.md#observability) the guest-state
-facts.
+bounds, [WASM Processor Guests](./wasm-processor-guests.md#state-tables) owns the guest's
+table declaration and scan exports and [WASM State And Recovery](./wasm-state.md#observability) the
+guest-state facts.
 
 ## Ownership By Layer
 
 | Layer | Owner | What it owns |
 | --- | --- | --- |
 | Vocabulary | State inspection models | Complete counts for `DESCRIBE` and WASM reads, flat state-table column scopes (`Partition`, `Branch`, `State`, `OrderingKey`), the positions of a state table (its lane, a branch by the order of its key's values, and a row in the order of its kind), the read origin and its `live` or `stored` stage, the typed refusal reasons (including `unknown_table`, `unknown_column`, `invalid_condition` with optional detail), the section/table identities of every processor kind, a WASM read's resolved selector, which keeps only a branch fingerprint, the key catalog a materialized relay's counts compare while keys move, and the three inspection capabilities' setting definitions. |
-| Language | Plexus | The `SHOW ... STATE` heads and the clauses they share: required `<table>`, optional `WHERE <condition>`, `LIMIT` with its `AFTER` continuation and `FORMAT` for the six flat state-table kinds (`ShowRelayMaterializedState`, `ShowProcessorState`), and the `FOR` selector for `ShowWasmProcessorState`. |
+| Language | Plexus | The `SHOW ... STATE` heads and the clauses they share: required `<table>`, optional `WHERE <condition>`, `LIMIT` with its `AFTER` continuation and `FORMAT TEXT | FORMAT JSON` for every inspected kind (`ShowRelayMaterializedState`, `ShowProcessorState`, including `SHOW WASM PROCESSOR <name> STATE <table>`). |
 | Engines and infrastructure | The VM frontend and runtime | Lowering `WHERE <condition>` under the state-table scope policy (`partition: U32`, `branch.<field>`, `state.<column>`, `ordering_key.<field>`, `correlation_key.<field>`) with Rust-style numeric literal type inference, compiling once before planning, and applying the predicate over the projected Arrow columns of at most 1,024 rows and keys at a time. Lowering a `SET` list over the fields of one row (`state.<column>`, `branch.<field>`), and computing its values over the records of one chunk behind `CpuSemaphore::DataPath`. |
 | Engines and infrastructure | The client wire | The `StateInspection` FlatBuffers tables (`StateInspectionPage`, `StateTablePage`, and `StateInspectionRefused` with optional detail), the Row sections written straight from Arrow columns by the shared Row encoder, and the text and JSON projections of the same value. |
 | Engines and infrastructure | The interconnect | The operations a coordinator asks a unit's owner with: one bounded page of a state table for every kind that has one, the WASM state page, and the counts and key catalogs of `DESCRIBE`. |
 | Engines and infrastructure | The continuation codec | The canonical encoding of a read's cursor, per inspected kind, and the sealing that binds it to its read: the key each node derives from the cluster's continuation secret, the sealed token's layout, and opening a token only for the read it was sealed for. |
 | Engines and infrastructure | Consensus | The cluster's continuation secret: 256 random bits replicated to every node, installed when the cluster is first formed and replaced by `ROTATE CONTINUATION SECRET`. |
-| Engines and infrastructure | The WASM host and the guest protocol | Rendering a guest's description of its newest save on a scratch instance, and the `StateDescription` payload the guest returns. |
+| Engines and infrastructure | The WASM host and the guest protocol | Reading a guest's fixed `StateTablesDeclaration` before commit, and scanning one branch's newest save in memory on a scratch instance through `StateScanRequest` and `StateScanReply`. |
 | Vocabulary | The state declaration | For every kind of graph node, each state it keeps, whether the node's work built it or its rows are messages that wait to be sent, the tables it is read as, and the changes each table accepts. |
 | Decisions | The target and the turns of a change | Which units a statement concerns, whether a later schedule still holds the target it was planned for, and the order in which units take their turns while branches move between partitions. |
 | Data plane | The owners of the state | Answering a bounded read: walking the branches of one unit in key order through its partition's branch table, judging the condition, and listing one branch's rows from the materialized relay state, the deduplicator, window and inferencer generations a branch publishes, or the reorderer and correlator branch tasks; and what a WASM processor's branches publish of their guest state. Changing the rows of one page of a unit's branches, each branch by the task that keeps its rows, and computing the values a `SET` list gives them beforehand. |
@@ -62,30 +62,26 @@ SHOW REORDERER <reorderer> STATE <table> <table_clauses>
 SHOW CORRELATOR <correlator> STATE <table> <table_clauses>
 SHOW WINDOW PROCESSOR <window_processor> STATE <table> <table_clauses>
 SHOW INFERENCER <inferencer> STATE <table> <table_clauses>
-SHOW WASM PROCESSOR <wasm_processor> STATE <wasm_clauses>
+SHOW WASM PROCESSOR <wasm_processor> STATE <table> <table_clauses>
 
 <table_clauses> :=
   [ WHERE <condition> ]
   [ LIMIT <n> [ AFTER '<continuation>' ] ]
   [ FORMAT TEXT | FORMAT JSON ]
-
-<wasm_clauses> :=
-  [ FOR ALL BRANCHES | FOR UNPARAMETRIZED | FOR BRANCH KEY { <field> = <literal>, ... } ]
-  [ LIMIT <n> [ AFTER '<continuation>' ] ]
-  [ FORMAT TEXT | FORMAT JSONL ]
 ```
 
 The head names the inspected entity by its Model kind, as every addressing statement does; a relay
-adds `MATERIALIZED` because materialized state is the one state a relay has. The six non-WASM
-statements require the table name (even for a kind with one table), accept an optional `WHERE`
-condition in place of `FOR`, and return one flat `StateTablePage`. Completion offers the tables of
-the named kind and the `WHERE` scopes (`partition`, `branch.`, `state.`, `ordering_key.` on a
-reorderer's `pending` table, and `correlation_key.` on a correlator's `left` and `right` tables). A
-statement reads the session's active domain and fails without one. Any node serves it: the node a
-session is attached to coordinates the read and asks the owners, so a state read is never forwarded
-to the leader. `DESCRIBE LICENSE` returns `StateInspectionPage` on the same envelope for the
-cluster's licensing state, and `SHOW OPERATIONS` for its waiting operations, both with no domain and
-no clauses. `SHOW OPERATIONS` is served by the leader.
+adds `MATERIALIZED` because materialized state is the one state a relay has. Every statement
+requires the table name (even for a kind with one table), accepts an optional `WHERE` condition,
+and returns one flat `StateTablePage`. Completion offers the tables of the named kind (including
+`header` plus the tables declared by the bound module for a WASM processor) and the `WHERE` scopes
+(`partition`, `branch.`, `state.`, `ordering_key.` on a reorderer's `pending` table, and
+`correlation_key.` on a correlator's `left` and `right` tables). A statement reads the session's
+active domain and fails without one. Any node serves it: the node a session is attached to
+coordinates the read and asks the owners, so a state read is never forwarded to the leader.
+`DESCRIBE LICENSE` returns `StateInspectionPage` on the same envelope for the cluster's licensing
+state, and `SHOW OPERATIONS` for its waiting operations, both with no domain and no clauses.
+`SHOW OPERATIONS` is served by the leader.
 
 | Statement | State it reads | Tables / sections |
 | --- | --- | --- |
@@ -95,7 +91,7 @@ no clauses. `SHOW OPERATIONS` is served by the leader.
 | `SHOW CORRELATOR ... STATE <table>` | The records each side of a branch waits to match, each with the key it waits under | `left`, `right` |
 | `SHOW WINDOW PROCESSOR ... STATE <table>` | The inputs and metadata each branch's window retains | `rows`, `header`, `accumulators` |
 | `SHOW INFERENCER ... STATE <table>` | The record of state schema fields each branch carries | `header`; `state`, one row per branch with one typed column per state field |
-| `SHOW WASM PROCESSOR ... STATE` | The guest-state facts of each branch, with the revisions of its newest save and of the copies on the disk and each replica, and the guest's description of that save | None: typed WASM facts on `StateInspectionPage` |
+| `SHOW WASM PROCESSOR ... STATE <table>` | The built-in lifecycle/replication metadata and the state tables the bound WASM guest declares | `header` (built-in read-only metadata) plus every table declared by `nervix_state_tables`; per-branch scan failures appear in `branch_failures` on `StateTablePage` |
 | `DESCRIBE LICENSE` | The published licensing policy | `summary`, `capabilities`, `transitions` (`StateInspectionPage`) |
 | `SHOW OPERATIONS` | The requests for an operation that still wait, and what each waits for | `operations`, `waits` (`StateInspectionPage`) |
 
@@ -169,18 +165,17 @@ match, and neither does one on which the condition fails, as `100 / state.readin
 reading of zero. A read leaves such rows out. A change treats the failure differently, because it
 cannot tell whether the row was meant: [What A Condition Selects](#what-a-condition-selects).
 
-`SHOW WASM PROCESSOR ... STATE` and `RESET WASM PROCESSOR ... STATE` continue to use `FOR ALL
-BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY { <field> = <literal>, ... }`.
+`RESET WASM PROCESSOR ... STATE` continues to use `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED`, and
+`FOR BRANCH KEY { <field> = <literal>, ... }`.
 
 ### Limits and formats
 
 `LIMIT n` bounds the data rows of one reply and must be positive. Without `LIMIT`, a read returns at
 most the serving node's `state-inspection-max-rows`, or the session's collection bound when that is
 smaller; a larger `n` is refused as `invalid_limit`. A reply can hold fewer rows than its limit, or
-none, and still carry a [continuation](#continuations). A WASM read counts entries instead of rows.
-The default format is text. Ordinary state reads offer `FORMAT JSON` for one document. WASM state
-offers `FORMAT JSONL` for independently readable lines. Both WASM formats use the same typed
-records, and a client can fold a completed sequence into the usual page.
+none, and still carry a [continuation](#continuations). The default format is text (`FORMAT TEXT`);
+`FORMAT JSON` renders one JSON document carrying the same typed `StateTablePage` (including any
+per-branch `branch_failures` reported during a WASM guest table scan).
 
 ## How A Read Is Answered
 
@@ -679,33 +674,38 @@ schedule's output schemas for any result conversion whose type comes from the as
 - A selector's key values stay in the statement: the read keeps only their fingerprint.
 - A continuation names the values of a branch key, sensitive ones too, and holds them only under its
   [seal](#sealing).
-- Guest state is always sensitive. Nervix cannot tell which part of a guest's state derives from
-  sensitive data, and a guest can hold anything, private keys it derived itself included, so a
-  WASM read reports each described section's name, fields, types and row count and never a value.
-  Every guest section field is marked sensitive on the wire, and a decoder refuses one that is not.
+- A WASM guest's declared state-table schema is a trusted sensitivity boundary. Nervix passes each
+  input field's `sensitive` flag to the guest at initialization and redacts every state column the
+  guest declares as `sensitive` in `SHOW WASM PROCESSOR ... STATE <table>` replies (while `WHERE`
+  conditions may still test those columns). Preventing a guest from copying sensitive input into a
+  column it declares as non-sensitive is the guest author's responsibility. The built-in `header`
+  table carries only non-sensitive lifecycle and replication metadata.
 
 There is no clause that reveals a redacted value: no inspection statement accepts a leakage
-exception, and a separate permission to read guest-state values will come later.
+exception.
 
-## The Guest's Description
+## WASM Guest State Tables
 
-The bytes a guest saves are opaque to Nervix, so a guest describes its own state through the
-required `nervix_describe_state` export, which writes a `StateDescription`: named sections, each a
-schema and one Arrow IPC batch. For each branch entry a WASM read returns, the branch's owner
-creates a scratch instance from the pinned module, initializes it with the branch's `BranchInit`,
-restores the branch's newest save, asks for the description and discards the instance.
-The render runs behind the node's data-path semaphore, under the processor's `MAX FUEL`, `MAX MEMORY` and
-`MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's deadline. It never runs on the
-live instance, so it cannot change, delay or fail the branch, and the description lags the live
-instance by at most the callback in progress.
+The bytes a guest saves are opaque to Nervix, so a guest declares its own state tables through the
+required `nervix_state_tables` export and serves paged Arrow batches through the required
+`nervix_scan_state_table` export. Every WASM processor also offers the built-in read-only `header`
+table with its lifecycle, revision, replica and recovery facts. For each selected branch of a
+guest-declared table, the branch's owner creates a scratch instance from the pinned module,
+initializes it with the branch's `BranchInit`, restores the branch's newest save in memory, scans
+batches within bounds, applies `WHERE` in the VM and `LIMIT`, and discards the scratch instance.
+Each scan runs behind the node's data-path semaphore, under the processor's `MAX FUEL`,
+`MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit, state-read memory admission
+and the read's deadline. It never runs on the live instance, so it cannot change, delay or fail the
+branch, and reflects the newest save in memory.
 
-A render that fails is reported in its branch's entry, with the `state description` failure stage,
-or the stage of the operation that failed before it, and its diagnostic. It never latches the live
-instance, fails a save, reaches the processor's error arms or reaches a session as a runtime
-error.
-[WASM Processor Guests](./wasm-processor-guests.md#state-description) owns the export, the payload
-and its validation; [Rust WASM Guest SDK](./wasm-guest-sdk.md#describing-state) owns
-`Processor::describe_state` and its empty default.
+A branch scan that traps, exhausts a limit, refuses the scan, or returns an invalid or
+schema-mismatching batch skips only that branch, continues scanning other branches, and reports the
+failed branch by fingerprint, typed failure reason and diagnostic in `branch_failures` on the same
+`StateTablePage` reply. It never stops the node, latches the live instance, fails a save, reaches
+the processor's error arms or reaches a session as a runtime error.
+[WASM Processor Guests](./wasm-processor-guests.md#state-tables) owns the exports, payloads,
+sensitivity responsibility and validation; [Rust WASM Guest SDK](./wasm-guest-sdk.md#declaring-and-scanning-state-tables)
+owns `Processor::state_tables`, `Processor::scan_state_table` and their defaults.
 
 ## Summaries In DESCRIBE
 
@@ -1185,8 +1185,7 @@ states what an implementation must do, the [Rust Client Library](./client-librar
 and the host guides show the typed objects, and [Client Host
 Bindings](./client-host-bindings.md#typed-inspection) owns how a binding retains frames and their
 bytes. The CLI's standalone `--command` mode prints exactly one JSON document for a single
-`SHOW ... STATE` statement with `FORMAT JSON`. For WASM, `FORMAT JSONL` writes each record as it
-arrives. The web console displays those lines as they arrive too. See
+`SHOW ... STATE` statement with `FORMAT JSON` (including `SHOW WASM PROCESSOR ... STATE`). See
 [Command Line Client](./client-tools-cli.md#session-and-transaction-statements).
 
 ## Evidence
@@ -1196,7 +1195,7 @@ arrives. The web console displays those lines as they arrive too. See
 | Cucumber | One- and three-node public scenarios, most of them with interleaved keys of two branches: `tests/features/runtime/state_reads_in_key_order.feature`, which reads the state of every kind to its end in small replies while records arrive and holds each table to its complete rows, checks the order, the branches a condition examines, what ends a continuation, a read that takes many time limits, and a reply that finds a partition moved to another node, one its new node has yet to take over, with a `DESCRIBE` beside it, or a partition count change ended; `state_table_inspection.feature`, `materialized_state_inspection.feature`, `processor_state_inspection.feature`, `published_processor_state_inspection.feature`, `inferencer_state_inspection.feature`, `wasm_state_inspection.feature`, `partition_state_inspection.feature`, `native_binding_inspection.feature` and `state_inspection_continuations.feature`, which hands a continuation back through another node and after its issuer restarts, changes each of its characters, shortens it, uses it with another read and rotates the secret, and looks for every spelling of the secret, before and after a rotation, in command output, every node's metrics and a backup archive. `describe_summary_stream.feature` has a `DESCRIBE` wait for a node that has only just started, for longer than a read may take. `returned_server_outdated_list.feature` has a read and a delete wait on a node that took over with an outdated table of branches, until it has the current one, and a read wait on a node that keeps a relay's record of a branch it has not heard of yet. `state_table_changes.feature` deletes keys and records of interleaved branches while events keep arriving, checks that leading-key and range conditions examine only the selected branches on one and three nodes, calls statements off half way, and runs them beside an alteration, a stop of the domain, a move, a change of the partition count and a stop of the unit's node. It sends one through the CLI, which Ctrl-C ends, and one through the web console. `state_table_updates.feature` corrects records of interleaved branches: processors and a generator read the corrected value from their next batch on, an older record of the source leaves it and a newer one replaces it, a list the record cannot take is refused before anything changes, a record the list fails on stays while the others change, and an update that ends early leaves the records it did not reach |
 | Shuttle | Continuations sealed while a rotation replaces the secret: each is sealed under one generation, at least its read's, opens under it and no other, and the seal never returns to an earlier secret, so the rotated key is derived once and counts every continuation sealed under it (`shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation`); the branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`); reads racing the end of a reorderer's key, before its handoff or before its rows arrive as during a domain pause's drain, while every held row leaves once in the order of the key that admitted it and a key that continues keeps them (`shuttle_a_branch_whose_key_ends_releases_every_held_row_once_in_the_order_that_admitted_it`); a partition's table read page by page on its owner's node and on a follower while branches begin, are evicted and expire, which passes a branch that lives throughout exactly once (`shuttle_a_read_in_pages_passes_a_lasting_branch_once_while_others_come_and_go`); a page that waits until its node has taken over the unit it reads and shows the branch tables it walks, whenever each of them comes and also when a move replaces one of the partitions (`shuttle_a_page_goes_on_once_its_node_shows_the_tables_it_walks`), and that lists nothing by a table that may lack a branch its unit restored (`shuttle_a_page_lists_nothing_by_a_table_that_may_lack_a_restored_branch`); a relay's unit that keeps the record of a branch its node's table does not name, so that whoever finds the record has to wait for the owner's next table (`shuttle_a_kept_row_is_never_found_beside_a_table_that_lacks_its_branch`). The checks of `runtime::state_change::shuttle_tests` run a delete over the production branch task, supervisor and relay state task beside a batch, a publication, the removal of a branch, a planned move, a pause of the domain, the take-over of a record by its new unit, a commit and its own cancellation, and hold it to removing each row at most once and counting exactly the rows that went. An update runs over the relay state task beside a newer and an older record, the removal of the branch, the take-over of a record by its new unit and the end of the task: no correction replaces a newer record or is lost to an older one, each record is corrected at most once, and the count is exactly the records that changed. [Data-Plane Concurrency](./data-plane-concurrency.md#protocols-and-their-checks) lists them |
 | Turmoil | Materialized pages recovering after a partition and lost stream chunks (`materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks`); between whole nodes, a relay read to its end in small replies while one of its partitions moves, when the reading node learns of the move later than the former owner and when it can no longer reach that former owner (`whole_nodes_read_a_partitioned_relay_to_its_end_while_a_partition_moves`). A delete whose owner is cut off from the node that asked, starts again, or gives the units away reports each key once (`whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or_gives_it_away`), and one that is called off ends while its owner cannot be reached (`whole_nodes_end_a_called_off_delete_while_the_rows_owner_cannot_be_reached`) |
-| Bolero | The order of branch keys against a reference model, their positions and the ranges a condition seeks (`branch-key-order`, `branch-key-order-conformance`, `branch-key-position`, `branch-key-range`, `branch-table-order`, `branch-table-key-conformance`); pages that together hold every row of a unit once (`state-table-pages`), also while its keys move to the units of another partition count, whoever places them (`state-table-moving-keys`), and every key a deduplicator remembers, also when keys around them are forgotten between two pages (`deduplicator-key-order`); and lossless round trips of the envelope, the published processor sections, both cursor kinds, the page and count messages, the guest's state description on both sides, the host views and the Python enums, with malformed input refused by type (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `wasm-state-inspection-cursor`, `state-inspection-sealed-continuation`, `state-inspection-sealed-continuation-malformed`, `interconnect-state-table-page`, `interconnect-state-table-page-malformed`, `interconnect-state-table-descriptor-room`, `interconnect-state-counts`, `interconnect-state-counts-malformed`, `interconnect-wasm-state-inspection`, `interconnect-wasm-state-inspection-malformed`, `wasm-state-descriptions`, `wasm-host-state-descriptions`, `client-host-inspection-views`, `client-python-inspection-enums`). For a change: the report through the wire, the shared host runtime and the Python and JVM bindings, the messages between nodes, wire and messages with damaged input too, the pages a unit walks in key order against a reference model while keys move between pages, and the rounds a statement makes over the units of a partition transition against a model of the keys (`client-wire-state-change`, `client-wire-state-change-malformed`, `client-host-state-change`, `client-python-state-change`, `client-jvm-state-change`, `interconnect-state-change`, `interconnect-state-change-malformed`, `state-change-pages`, `state-change-rounds`) |
+| Bolero | The order of branch keys against a reference model, their positions and the ranges a condition seeks (`branch-key-order`, `branch-key-order-conformance`, `branch-key-position`, `branch-key-range`, `branch-table-order`, `branch-table-key-conformance`); pages that together hold every row of a unit once (`state-table-pages`), also while its keys move to the units of another partition count, whoever places them (`state-table-moving-keys`), and every key a deduplicator remembers, also when keys around them are forgotten between two pages (`deduplicator-key-order`); and lossless round trips of the envelope, the published processor sections, the state-table cursor, the page and count messages, the guest's state-table declarations, scan requests/replies and checked batches on both sides, the host views and the Python enums, with malformed input refused by type (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `state-inspection-sealed-continuation`, `state-inspection-sealed-continuation-malformed`, `interconnect-state-table-page`, `interconnect-state-table-page-malformed`, `interconnect-state-table-descriptor-room`, `interconnect-state-counts`, `interconnect-state-counts-malformed`, `interconnect-wasm-state-inspection`, `interconnect-wasm-state-inspection-malformed`, `wasm-state-tables`, `wasm-host-state-tables`, `wasm-guest-checked-batch-malformed`, `client-host-inspection-views`, `client-python-inspection-enums`). For a change: the report through the wire, the shared host runtime and the Python and JVM bindings, the messages between nodes, wire and messages with damaged input too, the pages a unit walks in key order against a reference model while keys move between pages, and the rounds a statement makes over the units of a partition transition against a model of the keys (`client-wire-state-change`, `client-wire-state-change-malformed`, `client-host-state-change`, `client-python-state-change`, `client-jvm-state-change`, `interconnect-state-change`, `interconnect-state-change-malformed`, `state-change-pages`, `state-change-rounds`) |
 | Kani | The decision about a branch whose state moved between two units while a change ran, or of which two units each have a state of their own, for up to three visits of its key and every pair of starts: a state is changed exactly when no visit changed it before, and no branch is passed over that nobody changed (`moved-key-claimed`, `moved-key-own`, `moved-key-unknown-origin`, `moved-key-without-state`) |
 | Chaos | Every `SHOW ... STATE` family read through the packaged CLI while the three-node `owner-crash` fault kills the state owner and it recovers ([State Inspection During Failover](./cluster-chaos.md#state-inspection-during-failover)) |
 | Benchmark | `just bench-state-inspection`: the cost a concurrent reader adds to a materialized relay owner and a window branch, at the default row bound and near the session transfer bound; `just bench-processor-branches`: what a junction's, a reorderer's and a correlator's branch task spends on each batch, the ready copy included; `just bench-state-units`: what a whole deduplicator unit and a whole materialized relay unit spend on each batch while no change runs on them |

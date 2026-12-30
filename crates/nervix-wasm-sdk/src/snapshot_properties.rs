@@ -143,6 +143,7 @@ fn bolero_sdk_snapshots_restore_every_byte_and_preserve_branch_isolation() {
                                 name: "extra".into(),
                                 ty: nervix_wasm_protocol::ProcessorType::Bool,
                                 optional: true,
+                                sensitive: false,
                             }),
                         _ => other.output_schemas.push(other.input_schema.clone()),
                     }

@@ -73,6 +73,10 @@ rows_for() {
         elif $family == "correlator" then
             if $stage == "milestone" then held_rows("left"; $held)
             elif $stage == "failover" then [] else held_rows("left"; $recovered) end
+        elif $family == "wasm" then
+            [branches as $branch | {section: "header", branch: $branch,
+              fields: {default_generation: 1, generation: 1, published_revision: 5, persisted_revision: 5,
+                       replicated_revisions: "node-2:5", latest_save_failed: false}}]
         elif $family == "inferencer" then
             [branches as $branch | {section: "header", branch: $branch, fields: {branch_name: $branch}}]
         else [] end'
@@ -120,9 +124,9 @@ jq -e '.status == "table" and .table == "pending" and .rows_count == 8
 # own sequence and holds its negation: a row keeps the value it arrived with.
 jq -e '[.rows[].fields.sequence] | sort == [1, 1, 2, 2, 3, 3, 4, 4]' "${tmp_dir}/normalized-table.json" >/dev/null \
     || fail 'the normalizer reported a key field in place of the held row field of the same name'
-observe milestone "$(spec_for wasm milestone node-3 13 '["node-2"]')" "${tmp_dir}/normalized-page"
-jq -e '.status == "page" and .units[0].owner == "node-3" and .units[0].origin.incarnation == 13' "${tmp_dir}/normalized-page.json" >/dev/null \
-    || fail 'the normalizer did not keep the WASM page and its owner'
+observe milestone "$(spec_for wasm milestone node-3 13 '["node-2"]')" "${tmp_dir}/normalized-wasm"
+jq -e '.status == "table" and .table == "header" and .rows_count == 2' "${tmp_dir}/normalized-wasm.json" >/dev/null \
+    || fail 'the normalizer did not keep the WASM header table and its rows'
 observe outage '{"family":"relay","rejection":"owner_unavailable"}' "${tmp_dir}/normalized-refusal"
 jq -e '.status == "rejected" and .rejection == "owner_unavailable"' "${tmp_dir}/normalized-refusal.json" >/dev/null \
     || fail 'the normalizer did not keep a typed refusal'
@@ -132,28 +136,6 @@ jq -n --slurpfile document "${tmp_dir}/no-answer.document.json" --arg family rel
     -f "${normalizer}" >"${tmp_dir}/no-answer.json"
 jq -e '.status == "unreadable"' "${tmp_dir}/no-answer.json" >/dev/null \
     || fail 'the normalizer did not read a transcript without an answer as unreadable'
-
-# A complete record stream gives the verifier one observation. A cut stream without a terminal
-# document is incomplete, and a typed refusal after a prefix supplies the refusal's own reason.
-cat >"${tmp_dir}/wasm.jsonl" <<'JSONL'
-{"type":"read","statement":0,"entity":{"domain":"tenant","kind":"WasmProcessor","name":"chaos_counter"},"unit_count":1}
-{"type":"unit","unit":{"unit":"Single","wasm":{"branches":[]}}}
-{"type":"branch","unit":"Single","entry":{"checkpoint":{"published_revision":5}},"continuation":"position"}
-JSONL
-wasm_page() {
-    jq -cs -L "${chaos_dir}" 'include "wasm-state-records"; wasm_state_page'
-}
-[[ -z "$(wasm_page <"${tmp_dir}/wasm.jsonl")" ]] || fail 'a cut record stream became a page'
-{
-    cat "${tmp_dir}/wasm.jsonl"
-    printf '%s\n' '{"scope":"domain_node","outcome":"rejected","rejection":"deadline"}'
-} | wasm_page | jq -e '.outcome == "rejected" and .rejection == "deadline"' >/dev/null \
-    || fail 'the record stream did not keep the typed deadline refusal'
-{
-    cat "${tmp_dir}/wasm.jsonl"
-    printf '%s\n' '{"type":"complete","counts":{"branches":1,"rows":0,"bytes":0},"continuation":null}'
-} | wasm_page | jq -e '.outcome == "page" and .counts.branches == 1 and .units[0].wasm.branches[0].checkpoint.published_revision == 5' >/dev/null \
-    || fail 'the record stream did not give the verifier the completed branch entry'
 
 # Passing evidence: node-3 owned the state with node-2 as its replica, was killed, and node-2 took
 # it over. node-3 restarted in incarnation 14 while node-2 kept the state.
@@ -234,29 +216,20 @@ expect_failure() {
 }
 
 expect_pass 'the passing inspection evidence'
-jq -e '.verdict == "pass" and .owners.failover.wasm == ["node-2"] and .stages.failover.wasm == ["live"]
-       and .outage.relay.rejection == "owner_unavailable" and .failover_refusals.wasm == ["not_ready"]
+jq -e '.verdict == "pass" and .outage.relay.rejection == "owner_unavailable"
+       and .failover_refusals.wasm == ["not_ready"]
        and .resumed_continuation == {status: "table", rejection: null, keys: 4}' "${tmp_dir}/verdict.json" >/dev/null \
-    || fail "the passing verdict did not record owners, stages and refusals: $(cat "${tmp_dir}/verdict.json")"
+    || fail "the passing verdict did not record refusals and continuation: $(cat "${tmp_dir}/verdict.json")"
 
-expect_failure 'a failover WASM page served by the killed owner' 'names the killed node node-3' failover \
-    "$(spec_for wasm failover node-3 13 '["node-2"]')" "${evidence}/failover/reads/wasm-2"
 expect_failure 'an outage read refused with an untyped outage reason' 'refused as unknown_entity' outage \
     '{"family":"reorderer","rejection":"unknown_entity"}' "${evidence}/outage/reads/reorderer"
 expect_failure 'an outage read the CLI could not answer' \
     'the outage read of correlator was unreadable: request_failed: connection reset' outage \
     '{"family":"correlator","error":{"code":"request_failed","message":"connection reset"}}' \
     "${evidence}/outage/reads/correlator"
-expect_failure 'a WASM page naming a stale process incarnation' 'names incarnation 13 of node-2' recovered \
-    "$(spec_for wasm recovered node-2 13 '["node-3"]')" "${evidence}/recovered/reads/wasm"
-expect_failure 'running WASM state described as stored' 'reports a "stored" read of running state' failover \
-    "$(spec_for wasm failover node-2 12 '["node-1"]' stored)" "${evidence}/failover/reads/wasm-2"
-expect_failure 'an owner listed among its replicas' 'lists its owner among its replicas' recovered \
-    "$(spec_for wasm recovered node-2 12 '["node-2"]')" "${evidence}/recovered/reads/wasm"
-expect_failure 'a WASM report naming another owner than DESCRIBE' 'names node-1 as its owner where DESCRIBE names node-2' \
-    recovered "$(spec_for wasm recovered node-1 11 '["node-3"]')" "${evidence}/recovered/reads/wasm"
-expect_failure 'a milestone WASM read away from the state owner' 'not the state owner node-3' milestone \
-    "$(spec_for wasm milestone node-2 12 '["node-3"]')" "${evidence}/milestone/reads/wasm"
+expect_failure 'a WASM header table reporting a failed guest save' 'reports a failed guest save' recovered \
+    "$(spec_for wasm recovered node-2 12 '["node-3"]' | jq -c '.units[0].rows[0].fields.latest_save_failed = true')" \
+    "${evidence}/recovered/reads/wasm"
 lost_keys="$(spec_for deduplicator recovered node-2 12 '["node-3"]' \
     | jq -c '.units[0].rows |= map(select(.fields.dedup_key != "key-2"))')"
 expect_failure 'a deduplicator key lost after the fault' 'no longer remembers 2 keys durable at the milestone' \
@@ -289,12 +262,9 @@ foreign="$(spec_for correlator recovered node-2 12 '["node-3"]' \
     | jq -c '.units[0].rows += [{section: "left", branch: "beta", fields: {event_id: "x", branch_name: "beta", sequence: 99, received_at: 1}}]')"
 expect_failure 'a correlator holding a row its input never carried' 'holds beta/99 in left' recovered \
     "${foreign}" "${evidence}/recovered/reads/correlator"
-expect_failure 'a milestone guest page without both branches' 'lists the guest state of 0 branches' milestone \
+expect_failure 'a milestone guest table without both branches' 'lists the guest state of 0 branches' milestone \
     '{"family":"wasm","units":[{"unit":"single","owner":"node-3","replicas":["node-2"],"origin":{"node":"node-3","incarnation":13,"stage":"live"},"rows":[]}]}' \
     "${evidence}/milestone/reads/wasm"
-expect_failure 'a WASM page served by a node other than its owner' 'was served by node-1, not by its owner node-2' recovered \
-    "$(spec_for wasm recovered node-2 12 '["node-3"]' | jq -c '.units[0].origin.node = "node-1" | .units[0].origin.incarnation = 11')" \
-    "${evidence}/recovered/reads/wasm"
 expect_failure 'a failover attempt refused with an untyped reason before its page' \
     'a failover read of reorderer before its page was rejected as reply_too_large' failover \
     '{"family":"reorderer","rejection":"reply_too_large"}' "${evidence}/failover/reads/reorderer-1"
@@ -388,34 +358,12 @@ reply_report_first() {
 capture_dir="${tmp_dir}/capture"
 mkdir -p "${capture_dir}"
 compose_warning='time="2026-12-10T18:00:00Z" level=warning msg="Found orphan containers"'
-# The guest's page with both branches, as JSON Lines records.
+# The guest's flat header table with both branches, as JSON.
 jq -n --argjson spec "$(spec_for wasm milestone node-3 13 '["node-2"]')" -f "${fixture}" \
-    | jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" >"${capture_dir}/wasm-records.jsonl"
-# A JSON Lines read refused after it wrote its first records. The CLI reports the typed refusal on
-# stderr after them, then the report, and both land inside the unit record.
-reply_wasm_refused_after_records() {
-    local refusal unit
-    refusal="$(jq -nc --argjson spec '{"family":"wasm","rejection":"deadline"}' -f "${fixture}")"
-    unit="$(sed -n 2p "${capture_dir}/wasm-records.jsonl")"
-    sed -n 1p "${capture_dir}/wasm-records.jsonl"
-    printf '%s' "${unit:0:40}"
-    printf '%s\n' "${refusal}" >&2
-    failure_report "${refusal}" >&2
-    printf '%s\n' "${unit:40}"
-    return 1
-}
-# A completed JSON Lines read with a line of Compose's own on stderr inside each branch record.
-reply_wasm_page() {
-    local record
-    while IFS= read -r record; do
-        if [[ "${record}" == '{"type":"branch"'* ]]; then
-            printf '%s' "${record:0:40}"
-            printf '%s\n' "${compose_warning}" >&2
-            printf '%s\n' "${record:40}"
-        else
-            printf '%s\n' "${record}"
-        fi
-    done <"${capture_dir}/wasm-records.jsonl"
+    >"${capture_dir}/wasm-table.json"
+reply_wasm_table() {
+    printf '%s\n' "${compose_warning}" >&2
+    cat "${capture_dir}/wasm-table.json"
 }
 # DESCRIBE CLUSTER with a line of Compose's own on stderr between a node and its incarnation.
 reply_cluster() {
@@ -446,17 +394,13 @@ expect_read 'a refusal whose report lands inside its document' relay reply_repor
     '.status == "rejected" and .rejection == "deadline" and .cli_status == 1' 'Error: transaction inspection failed'
 expect_read 'a refusal whose report comes first' window reply_report_first \
     '.status == "rejected" and .rejection == "owner_unavailable" and .cli_status == 1' 'Error: transaction inspection failed'
-expect_read 'a JSON Lines refusal reported on stderr after its records' wasm reply_wasm_refused_after_records \
-    '.status == "rejected" and .rejection == "deadline" and .cli_status == 1' 'Error: transaction inspection failed'
-expect_read 'a JSON Lines page with Compose output inside its records' wasm reply_wasm_page \
-    '.status == "page" and ([.units[].wasm.checkpoints[].published_revision] == [5, 6])
-     and all(.units[].wasm.checkpoints[]; .persisted_revision == .published_revision
-             and .replicas == [{node: "node-2", replicated_revision: .published_revision}]
-             and .latest_save_failed == false)' 'level=warning'
+expect_read 'a WASM header table with Compose output on stderr' wasm reply_wasm_table \
+    '.status == "table" and .table == "header" and .rows_count == 2
+     and all(.rows[]; .fields.published_revision == 5 and .fields.latest_save_failed == false)' 'level=warning'
 grep -Fxq 'http://nervix-1:47391 SHOW RELAY chaos_profiles MATERIALIZED STATE record FORMAT JSON;' "${tmp_dir}/cli-requests.txt" \
     || fail "a read did not reach the selected node with its statement: $(cat "${tmp_dir}/cli-requests.txt")"
-grep -Fxq 'http://nervix-1:47391 SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' "${tmp_dir}/cli-requests.txt" \
-    || fail "the guest read did not ask for JSON Lines: $(cat "${tmp_dir}/cli-requests.txt")"
+grep -Fxq 'http://nervix-1:47391 SHOW WASM PROCESSOR chaos_counter STATE header FORMAT JSON;' "${tmp_dir}/cli-requests.txt" \
+    || fail "the guest read did not ask for header JSON: $(cat "${tmp_dir}/cli-requests.txt")"
 [[ "${cli_host}" == nervix-2 ]] || fail 'a read did not restore the selected CLI host'
 cli_reply=reply_cluster
 inspection_cluster_incarnations nervix-1 "${capture_dir}/cluster" node-1 node-2 node-3 \

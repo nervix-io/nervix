@@ -89,7 +89,9 @@ cat <<WAT
   (func (export "nervix_reset_state") (result i32)
     i64.const 0 global.set \$batches
     i32.const 0)
-  (func (export "nervix_describe_state") (result i32)
+  (func (export "nervix_state_tables") (result i32)
     i32.const 0)
+  (func (export "nervix_scan_state_table") (param i32 i32) (result i32)
+    i32.const -5)
 )
 WAT

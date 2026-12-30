@@ -17,8 +17,8 @@ use std::{mem::size_of, num::NonZeroU64, time::Duration};
 use meticulous::ResultExt as _;
 use nervix_models::{
     BranchKeyPosition, ClusterNodeIdentity, DomainName, Expression, RemoteBranchKey,
-    SchemaFingerprint, StateInspectionRejection, StatePartitioning, StateTableBranchPosition,
-    StateTableReach, StateTableRef, StateTableRowPositions, Unit,
+    SchemaFingerprint, StateInspectionRejection, StatePartitioning, StateTableBranchFailure,
+    StateTableBranchPosition, StateTableReach, StateTableRef, StateTableRowPositions, Unit,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -122,6 +122,9 @@ pub struct StateTablePageDescriptor {
     /// The identities of the Arrow bodies that hold the rows, in row order, each within the owner's
     /// snapshot section bound. A page without rows has none.
     pub bodies: Vec<StatePageBody>,
+    /// Branches whose WASM guest scan failed during this page read while other branches continued;
+    /// always empty for native state tables.
+    pub branch_failures: Vec<StateTableBranchFailure>,
 }
 
 /// One branch of a page.
@@ -172,12 +175,14 @@ pub struct StateTableDescriptorRoom {
     limit: u64,
     /// The rows of a body that carries more row bytes than this are divided between two.
     body_bytes: u64,
-    /// The message without its branches, rows, bodies and position.
+    /// The message without its branches, rows, bodies, failures and position.
     fixed: u64,
     runs: u64,
     rows: u64,
     /// The longest position of a branch the page has come to.
     position: u64,
+    /// Archived bytes taken by per-branch scan failure records.
+    failures: u64,
 }
 
 impl StateTableDescriptorRoom {
@@ -200,12 +205,12 @@ impl StateTableDescriptorRoom {
     const PADDING_BYTES: u64 = 16;
 
     /// The lists of a descriptor, each of which begins aligned: its runs, row positions, position
-    /// bytes and bodies.
+    /// bytes, bodies, and per-branch failures.
     #[cfg_attr(
         nervix_lint,
-        nervix::constant(fixed, reason = "a page descriptor holds four lists")
+        nervix::constant(fixed, reason = "a page descriptor holds five lists")
     )]
-    const LISTS: u64 = 4;
+    const LISTS: u64 = 5;
 
     /// The room of an empty page in a descriptor of at most `limit` bytes. The owner halves the
     /// rows of every body that carries more than `body_bytes` row bytes.
@@ -219,8 +224,26 @@ impl StateTableDescriptorRoom {
             runs: 0,
             rows: 0,
             position: 0,
+            failures: 0,
         };
         room.holding(0)
+    }
+
+    /// The room left once the page records one per-branch scan failure, with rows of `row_bytes`
+    /// on the page.
+    pub fn with_branch_failure(
+        self,
+        failure: &StateTableBranchFailure,
+        row_bytes: u64,
+    ) -> Option<Self> {
+        let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(failure)
+            .assured("an in-memory branch failure encodes");
+        let added = length(encoded.len()).checked_add(Self::PADDING_BYTES)?;
+        let next = Self {
+            failures: self.failures.checked_add(added)?,
+            ..self
+        };
+        next.holding(row_bytes)
     }
 
     /// The room left once the page comes to a branch whose position takes `position` bytes, with
@@ -275,7 +298,7 @@ impl StateTableDescriptorRoom {
             .most_bodies(row_bytes)?
             .checked_mul(bytes_of::<rkyv::Archived<StatePageBody>>())?;
         let mut bytes = self.fixed;
-        for part in [self.runs, positions, self.position, bodies] {
+        for part in [self.runs, positions, self.position, bodies, self.failures] {
             bytes = bytes.checked_add(part)?;
         }
         Some(bytes)
@@ -352,8 +375,15 @@ mod tests {
     }
 
     fn table(arbitrary: &mut Arbitrary<'_>) -> StateTableRef {
-        if arbitrary.entropy().flag() {
-            return StateTableRef::Relay(arbitrary.name());
+        match arbitrary.entropy().byte() % 3 {
+            0 => return StateTableRef::Relay(arbitrary.name()),
+            1 => {
+                return StateTableRef::WasmTable {
+                    processor: arbitrary.name(),
+                    table: arbitrary.name(),
+                };
+            }
+            _ => {}
         }
         let (kind, section) = arbitrary.entropy().pick([
             (ModelKind::Reorderer, ProcessorStateSection::Pending),
@@ -367,6 +397,7 @@ mod tests {
                 ProcessorStateSection::Accumulators,
             ),
             (ModelKind::Inferencer, ProcessorStateSection::State),
+            (ModelKind::WasmProcessor, ProcessorStateSection::Header),
         ]);
         StateTableRef::Processor {
             processor: NodeRef::new(kind, arbitrary.name::<ModelName>()),
@@ -433,11 +464,34 @@ mod tests {
         } else {
             StateTableReach::End
         };
+        let mut branch_failures = Vec::new();
+        for _ in 0..arbitrary.entropy().count(2) {
+            let reason = arbitrary.entropy().pick([
+                nervix_models::StateTableBranchFailureReason::ModuleCompilation,
+                nervix_models::StateTableBranchFailureReason::Instantiation,
+                nervix_models::StateTableBranchFailureReason::Initialization,
+                nervix_models::StateTableBranchFailureReason::StateRestore,
+                nervix_models::StateTableBranchFailureReason::Trap,
+                nervix_models::StateTableBranchFailureReason::LimitExceeded,
+                nervix_models::StateTableBranchFailureReason::InvalidReply,
+                nervix_models::StateTableBranchFailureReason::GuestRefused,
+                nervix_models::StateTableBranchFailureReason::Deadline,
+            ]);
+            branch_failures.push(StateTableBranchFailure {
+                branch_fingerprint: arbitrary
+                    .entropy()
+                    .flag()
+                    .then(|| nervix_models::BranchKeyFingerprint::new(arbitrary.digest())),
+                reason,
+                detail: arbitrary.entropy().flag().then(|| arbitrary.name_text()),
+            });
+        }
         StateTablePageDescriptor {
             runs,
             positions: arbitrary.state_table_row_positions(rows),
             reached,
             bodies,
+            branch_failures,
         }
     }
 
@@ -579,6 +633,7 @@ mod tests {
                     positions: arbitrary.state_table_row_positions(rows.len()),
                     reached: StateTableReach::Branch(position),
                     bodies,
+                    branch_failures: Vec::new(),
                 };
                 let reply: StateTablePageReply = Ok(descriptor);
                 let counted = room

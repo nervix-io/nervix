@@ -8,7 +8,7 @@
 use std::{cell::UnsafeCell, ops::Range, panic::AssertUnwindSafe};
 
 use error_stack::{FrameKind, Report, Result, ResultExt as _};
-use nervix_wasm_protocol::BranchInit;
+use nervix_wasm_protocol::{BranchInit, StateScanRequest};
 
 use crate::{
     context::{BranchContext, GuestContext, TimeoutHandle},
@@ -17,6 +17,7 @@ use crate::{
         ERR_ERROR_STATE, ERR_INVALID_SIZE, ERR_OUT_OF_BOUNDS, GuestError, RejectedSnapshot, SUCCESS,
     },
     processor::Processor,
+    state_tables::encode_state_tables,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -159,12 +160,12 @@ impl RuntimeCore {
         rejected.current_context().verdict().code()
     }
 
-    /// Reports why the processor could not describe its state and returns the code that classifies
-    /// the failure.
+    /// Reports why a state-table scan could not be served and returns the code that classifies the
+    /// failure.
     ///
     /// Like a rejected saved state, the reason goes on the global-error channel and nothing is
-    /// latched: the host describes state only on a scratch instance it discards afterwards.
-    fn refuse_description(&mut self, refused: &Report<GuestError>) -> i32 {
+    /// latched: the host scans state only on a scratch instance it discards afterwards.
+    fn refuse_state_scan(&mut self, refused: &Report<GuestError>) -> i32 {
         self.global_error.clear();
         self.global_error
             .extend_from_slice(format!("{refused:#}").as_bytes());
@@ -443,32 +444,46 @@ pub fn load_state<P: Processor>(slot: &InstanceSlot<P>, ptr: i32, size: i32) -> 
     })
 }
 
-/// Encodes what the processor describes of its state into the reusable buffer and returns its size,
-/// or zero when it describes no state.
+/// Encodes the processor's declared state tables into the reusable buffer and returns its size, or
+/// zero when the processor declares no table.
 ///
-/// A processor that cannot describe its state fails the call with its reason on the global-error
-/// channel, without latching error state, because the host only ever describes the state of a
-/// scratch instance it discards afterwards.
-pub fn describe_state<P: Processor>(slot: &InstanceSlot<P>) -> i32 {
+/// The declaration is fixed for a module version, so the host may call this on a freshly
+/// instantiated scratch instance without calling `nervix_init` first.
+pub fn state_tables<P: Processor>() -> i32 {
+    guarded(false, |core| {
+        let Some(encoded) = encode_state_tables(P::state_tables()) else {
+            return Ok(0);
+        };
+        core.buffer = encoded;
+        i32::try_from(core.buffer.len()).map_err(|_| Report::new(GuestError::InvalidSize))
+    })
+}
+
+/// Decodes a `StateScanRequest` from the guest buffer, asks the processor to scan the requested
+/// table, and writes the `StateScanReply` back into the reusable buffer.
+///
+/// A processor that refuses the scan reports its reason on the global-error channel without
+/// latching error state, because scanning runs on a scratch instance the host discards afterwards.
+pub fn scan_state_table<P: Processor>(slot: &InstanceSlot<P>, ptr: i32, size: i32) -> i32 {
     guarded(false, |core| {
         if core.branch.is_none() {
             return Err(Report::new(GuestError::NotInitialized));
         }
-        let described = slot.with(|instance| {
+        let raw = core.read_buffer(ptr, size)?;
+        let request = StateScanRequest::decode(&raw).change_context(GuestError::Protocol)?;
+        let max_rows =
+            usize::try_from(request.max_rows).map_err(|_| Report::new(GuestError::InvalidSize))?;
+        let scanned = slot.with(|instance| {
             let Some(instance) = instance.as_ref() else {
                 return Err(Report::new(GuestError::NotInitialized));
             };
-            instance.describe_state()
+            instance.scan_state_table(&request.table, request.position.as_deref(), max_rows)
         });
-        let description = match described {
-            Ok(description) => description,
-            Err(refused) => return Ok(core.refuse_description(&refused)),
+        let batch = match scanned {
+            Ok(batch) => batch,
+            Err(refused) => return Ok(core.refuse_state_scan(&refused)),
         };
-        let Some(encoded) = description.encode() else {
-            // A zero size writes nothing: the processor describes no state.
-            return Ok(0);
-        };
-        core.buffer = encoded;
+        core.buffer = batch.encode();
         i32::try_from(core.buffer.len()).map_err(|_| Report::new(GuestError::InvalidSize))
     })
 }
@@ -521,19 +536,19 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_description_reports_its_reason_without_latching() {
-        let refused = Report::new(GuestError::StateSectionNulls {
-            section: "tenants".to_string(),
+    fn a_refused_scan_reports_its_reason_without_latching() {
+        let refused = Report::new(GuestError::StateTableNulls {
+            table: "tenants".to_string(),
             field: "tenant".to_string(),
         });
         let mut core = RuntimeCore::new();
 
-        let code = core.refuse_description(&refused);
+        let code = core.refuse_state_scan(&refused);
 
         assert_eq!(code, refused.current_context().abi_code());
         assert_eq!(
             String::from_utf8(core.global_error).expect("the refusal reason is text"),
-            "state section 'tenants' holds a null in field 'tenant', which is not optional"
+            "state table 'tenants' holds a null in field 'tenant', which is not optional"
         );
         assert!(core.error_state.is_none());
     }

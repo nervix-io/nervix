@@ -33,20 +33,19 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::{ApproxInto as _, CheckedApproxInto as _};
 use nervix_client_wire::{
     AttachDisposition, AttachDomainClockRequest, AttachOutcome, AttachTransactionRequest,
-    BufferedWasmStateRead, CancellationStage, ChoiceLookupRequest, ClientMessage, ClientRequest,
-    ClusterObserved, CommandDisposition, CommandOutcome, CommandRequest, DetachDomainClockRequest,
-    Diagnostic, DomainClockAttachDisposition, DomainClockAttachOutcome,
-    DomainClockDetachDisposition, DomainClockDetachOutcome, DomainEntity, DomainInfo,
-    DomainSelection, DomainSnapshotObserved, InspectTransactionRequest, InspectionOutcome,
-    LeaderRedirect, Leadership, MAX_IN_FLIGHT_REQUESTS, NoticeKind, NoticeLevel, RefusedOpenKind,
-    ReplyBody, RequestCancelled, RequestId, RowBatchView, RowSchema, SelectDomainRequest,
-    ServerEvent, ServerFrame, ServerMessage, ServerNotice, SessionEndReason, SessionLimits,
-    StatementDisposition, StatementOutcome, SubscribeDisposition, SubscribeOutcome,
-    SubscribeRequest, SubscriptionEnded, SubscriptionHandle, SubscriptionOpened, SubscriptionRows,
-    SubscriptionType, SuggestRequest, Suggestion as WireSuggestion, SuggestionKind,
-    SuggestionStatus, TextEdit, TransferAssembly, TransferError, TransferPart,
-    UnsubscribeDisposition, UnsubscribeOutcome, UnsubscribeRequest, VerifiedFrame,
-    WaitingOperation, WasmStateReadSequence, WasmStateRecord, WireDecodeError,
+    CancellationStage, ChoiceLookupRequest, ClientMessage, ClientRequest, ClusterObserved,
+    CommandDisposition, CommandOutcome, CommandRequest, DetachDomainClockRequest, Diagnostic,
+    DomainClockAttachDisposition, DomainClockAttachOutcome, DomainClockDetachDisposition,
+    DomainClockDetachOutcome, DomainEntity, DomainInfo, DomainSelection, DomainSnapshotObserved,
+    InspectTransactionRequest, InspectionOutcome, LeaderRedirect, Leadership,
+    MAX_IN_FLIGHT_REQUESTS, NoticeKind, NoticeLevel, RefusedOpenKind, ReplyBody, RequestCancelled,
+    RequestId, RowBatchView, RowSchema, SelectDomainRequest, ServerEvent, ServerFrame,
+    ServerMessage, ServerNotice, SessionEndReason, SessionLimits, StatementDisposition,
+    StatementOutcome, SubscribeDisposition, SubscribeOutcome, SubscribeRequest, SubscriptionEnded,
+    SubscriptionHandle, SubscriptionOpened, SubscriptionRows, SubscriptionType, SuggestRequest,
+    Suggestion as WireSuggestion, SuggestionKind, SuggestionStatus, TextEdit, TransferAssembly,
+    TransferError, TransferPart, UnsubscribeDisposition, UnsubscribeOutcome, UnsubscribeRequest,
+    VerifiedFrame, WaitingOperation,
     websocket::{CONSOLE_SESSION_PATH, ClientWebSocketCodec, WebSocketData},
 };
 use nervix_dataflow_graph::{
@@ -927,23 +926,8 @@ enum Routed {
     Untracked,
     /// A part of a reply that is still arriving.
     Pending,
-    WasmLine(String),
     /// The lines of a part of a streamed `DESCRIBE`, shown as soon as it arrives.
     DescribeLines(Vec<String>),
-}
-
-#[derive(Default)]
-struct ConsoleWasmRead {
-    sequence: WasmStateReadSequence,
-    text: BufferedWasmStateRead,
-    displayed: bool,
-}
-
-impl ConsoleWasmRead {
-    fn finish(self, outcome: &mut CommandOutcome) -> Result<(), Report<WireDecodeError>> {
-        self.sequence.finish(outcome)?;
-        self.text.finish(outcome)
-    }
 }
 
 /// A request and the terminal reply that answers it.
@@ -1076,7 +1060,6 @@ struct SessionRequests {
     in_flight: BTreeMap<RequestId, SentRequest>,
     /// The replies too large for one frame whose parts are still arriving.
     transfers: BTreeMap<RequestId, TransferAssembly>,
-    wasm_reads: BTreeMap<RequestId, ConsoleWasmRead>,
     /// The commands that streamed part of a `DESCRIBE`, whose final reply repeats what is shown.
     describe_streams: BTreeSet<RequestId>,
     /// The latest completion request. An earlier one is no longer awaited, so its stale
@@ -1120,7 +1103,6 @@ impl SessionRequests {
             replay_waits_for_opening: None,
             in_flight: BTreeMap::new(),
             transfers: BTreeMap::new(),
-            wasm_reads: BTreeMap::new(),
             describe_streams: BTreeSet::new(),
             latest_suggestion: None,
             latest_choices: BTreeMap::new(),
@@ -1558,21 +1540,6 @@ impl SessionRequests {
 
     fn route_reply(&mut self, mut reply: nervix_client_wire::Reply) -> Routed {
         let request_id = reply.request_id;
-        if matches!(reply.body, ReplyBody::WasmStateRecord(_))
-            && matches!(
-                self.in_flight.get(&request_id),
-                Some(SentRequest {
-                    awaited: Some(IssuedRequest {
-                        request: ConsoleRequest::Command { .. },
-                        ..
-                    }),
-                    ..
-                })
-            )
-            && let ReplyBody::WasmStateRecord(record) = reply.body
-        {
-            return self.route_wasm_record(request_id, *record);
-        }
         if matches!(reply.body, ReplyBody::DescribeRecord(_))
             && matches!(
                 self.in_flight.get(&request_id),
@@ -1596,12 +1563,6 @@ impl SessionRequests {
         {
             outcome.message.clear();
         }
-        if let Some(read) = self.wasm_reads.remove(&request_id)
-            && let ReplyBody::Command(outcome) = &mut reply.body
-            && let Err(error) = read.finish(outcome)
-        {
-            return Routed::Unreadable(error.change_context(TransferError::InvalidReply));
-        }
         match self.answer(request_id) {
             Some(request) => Routed::Reply(Box::new(AnsweredRequest {
                 request_id,
@@ -1609,27 +1570,6 @@ impl SessionRequests {
                 body: reply.body,
             })),
             None => Routed::Untracked,
-        }
-    }
-
-    fn route_wasm_record(&mut self, request: RequestId, record: WasmStateRecord) -> Routed {
-        let limits = self
-            .limits
-            .assured("replies follow the verified session opening");
-        let read = self.wasm_reads.entry(request).or_default();
-        match read.sequence.accept(&record, &limits) {
-            Ok(nervix_models::WasmStateInspectionFormat::Jsonl) => {
-                read.displayed = true;
-                Routed::WasmLine(record.json_line())
-            }
-            Ok(nervix_models::WasmStateInspectionFormat::Text) => match read
-                .text
-                .push(record, &limits)
-            {
-                Ok(()) => Routed::Pending,
-                Err(error) => Routed::Unreadable(error.change_context(TransferError::InvalidReply)),
-            },
-            Err(error) => Routed::Unreadable(error.change_context(TransferError::InvalidReply)),
         }
     }
 
@@ -1726,13 +1666,6 @@ impl SessionRequests {
         let handoff = self.last_handoff.take();
         let in_flight = std::mem::take(&mut self.in_flight);
         for (request_id, request) in in_flight {
-            if self
-                .wasm_reads
-                .remove(&request_id)
-                .is_some_and(|read| read.displayed)
-            {
-                continue;
-            }
             // A DESCRIBE whose parts were shown is not sent again, so no part is shown twice.
             if self.describe_streams.remove(&request_id) {
                 continue;
@@ -1758,7 +1691,6 @@ impl SessionRequests {
             .retain(|_, request| !request.belongs_to_connection());
         self.connection_held.clear();
         self.transfers.clear();
-        self.wasm_reads.clear();
         self.next_request_id = NonZeroU64::MIN;
         self.latest_suggestion = None;
         self.latest_choices.clear();
@@ -3696,12 +3628,6 @@ fn receive_frame(
         Routed::Unreadable(error) => {
             let reason = format!("failed to reassemble a reply: {error:#}");
             signals.interrupt_unreadable_session(&reason)
-        }
-        Routed::WasmLine(line) => {
-            signals
-                .terminal_lines
-                .update(|lines| lines.push(TermLine::output(line)));
-            SessionStep::Continue
         }
         Routed::DescribeLines(described) => {
             signals.terminal_lines.update(|lines| {
@@ -13578,6 +13504,7 @@ mod tests {
                 frames: vec![frame],
                 rows: 1,
                 continuation: None,
+                branch_failures: Vec::new(),
             }),
         };
         let rendered = state.display_text().assured("state table text");

@@ -365,10 +365,10 @@ impl OwnershipStateComponent {
                 StateTable::Section(Section::Header),
                 StateTable::Section(Section::State),
             ],
+            Self::WasmProcessor => &[StateTable::Section(Section::Header)],
             Self::BranchAggregated
             | Self::BranchLifecycle
             | Self::KafkaOffsets
-            | Self::WasmProcessor
             | Self::RequiredWaitMessages
             | Self::EmitterUncommittedRecords
             | Self::IcebergStagedRows

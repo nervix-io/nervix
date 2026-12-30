@@ -264,16 +264,16 @@ stateful_guest_saves_copied() {
     cli_host="${host}"
     # A refused read (an owner failing over, a deadline) fails the command and is sampled again. The
     # records come from the CLI's stdout alone, apart from its stderr.
-    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' "${output%.json}.stderr" \
+    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE header FORMAT JSON;' "${output%.json}.stderr" \
         >"${output%.json}.txt" || return 1
-    sed -n '/^{.*}$/p' "${output%.json}.txt" \
-        | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' >"${output}"
+    sed -n '/^{/,$p' "${output%.json}.txt" | jq -c -n 'input' >"${output}"
     local active_units=1
     if ((stateful_partitions > 1)); then active_units=2; fi
     jq -e -L "${script_dir}" --argjson replicas "${CHAOS_REPLICA_COUNT:-0}" --argjson active_units "${active_units}" '
         include "wasm-state-records";
         wasm_saves_copied(2; $replicas)
-        and ([.units[] | select(.wasm.checkpoints.total > 0)] | length) == $active_units
+        and (if $active_units == 1 then true
+             else ([wasm_header_rows[].partition | select(. != null)] | unique | length) == $active_units end)
     ' "${output}" >/dev/null 2>&1
 }
 
@@ -454,7 +454,7 @@ stateful_recover() {
     stateful_recovered_ms="$(( $(epoch_ms) - node_fault_started_ms ))"
     cli_host="${node_hosts[0]}"
     cli_command 'SHOW CLUSTER STATUS;' >"${case_dir}/recovered/cluster-status.txt" 2>&1 || true
-    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' \
+    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE header FORMAT JSON;' \
         >"${case_dir}/recovered/wasm-saves.txt" 2>&1 || true
     stateful_profiles_at "${stateful_profile_milestone}" "${node_hosts[0]}" "${case_dir}/recovered/profiles" || true
 }

@@ -872,6 +872,16 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_inspection_column_scope, NX_INSPECTION_COLUMN_PARTITION, NX_INSPECTION_COLUMN_BRANCH,
         NX_INSPECTION_COLUMN_STATE, NX_INSPECTION_COLUMN_ORDERING_KEY,
         NX_INSPECTION_COLUMN_CORRELATION_KEY);
+    DOMAIN(nx_inspection_branch_failure_reason,
+        NX_INSPECTION_BRANCH_FAILURE_MODULE_COMPILATION,
+        NX_INSPECTION_BRANCH_FAILURE_INSTANTIATION,
+        NX_INSPECTION_BRANCH_FAILURE_INITIALIZATION,
+        NX_INSPECTION_BRANCH_FAILURE_STATE_RESTORE,
+        NX_INSPECTION_BRANCH_FAILURE_TRAP,
+        NX_INSPECTION_BRANCH_FAILURE_LIMIT_EXCEEDED,
+        NX_INSPECTION_BRANCH_FAILURE_INVALID_REPLY,
+        NX_INSPECTION_BRANCH_FAILURE_GUEST_REFUSED,
+        NX_INSPECTION_BRANCH_FAILURE_DEADLINE);
     DOMAIN(nx_settlement, NX_SETTLEMENT_CONFIRMED, NX_SETTLEMENT_STALE_REFERENCE,
         NX_SETTLEMENT_WRONG_CONSUMER, NX_SETTLEMENT_INVALID_REASON, NX_SETTLEMENT_CONSUMER_ENDED);
     DOMAIN(nx_discarded_work_kind, NX_DISCARDED_UNDELIVERED_RECORDS, NX_DISCARDED_HELD_ROWS,
@@ -2107,6 +2117,15 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
     suite_kind(nx_inspection_table_row_frame(inspection, 1, &frame, &frame_len),
                NX_ERROR_INVALID_ARGUMENT);
     suite_kind(nx_inspection_table_column(inspection, 13, &scope, &col_name, &col_name_len),
+               NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(nx_inspection_table_branch_failure_count(inspection) == 0);
+    const uint8_t *failure_fp = NULL;
+    size_t failure_fp_len = 0;
+    nx_inspection_branch_failure_reason failure_reason = NX_INSPECTION_BRANCH_FAILURE_TRAP;
+    const uint8_t *failure_detail = NULL;
+    size_t failure_detail_len = 0;
+    suite_kind(nx_inspection_table_branch_failure(inspection, 0, &failure_fp, &failure_fp_len,
+                   &failure_reason, &failure_detail, &failure_detail_len),
                NX_ERROR_INVALID_ARGUMENT);
     suite_drop(inspection);
     size_t fields = 0;

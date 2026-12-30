@@ -483,7 +483,7 @@ repartition_milestone() {
           snapshot_interval_ms: $interval_ms,
           held_ms: ($released_ms - $drained_ms),
           required_hold_ms: ($interval_ms * $publications),
-          wasm_saves: [$saves[0].units[].wasm | {checkpoints, branches: [.branches[].checkpoint]}],
+          wasm_saves: $saves[0],
           materialized_profiles: $profiles[0],
           evidence: ["milestone/state-acknowledged.txt", "milestone/outputs.json",
                      "milestone/outputs-after-hold.json", "milestone/wasm-saves.txt",

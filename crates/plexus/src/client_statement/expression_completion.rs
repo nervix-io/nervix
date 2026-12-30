@@ -189,7 +189,8 @@ impl<'a> ExpressionCompletion<'a> {
             }
             StateInspectedProcessor::Inferencer(_)
             | StateInspectedProcessor::Deduplicator(_)
-            | StateInspectedProcessor::WindowProcessor(_) => return None,
+            | StateInspectedProcessor::WindowProcessor(_)
+            | StateInspectedProcessor::WasmProcessor(_) => return None,
         };
         Some((scope, fields))
     }
@@ -198,10 +199,19 @@ impl<'a> ExpressionCompletion<'a> {
         let Some(statement) = &self.state_table else {
             return Vec::new();
         };
-        statement
+        let mut expectations: Vec<CompletionExpectation> = statement
             .tables()
             .map(|table| CompletionExpectation::Literal(table.name().to_string()))
-            .collect()
+            .collect();
+        if let StateTableTarget::Processor(StateInspectedProcessor::WasmProcessor(name)) =
+            &statement.target
+            && statement.change.is_none()
+        {
+            expectations.push(CompletionExpectation::Semantic(
+                SemanticReference::WasmStateTable(name.clone()),
+            ));
+        }
+        expectations
     }
 
     fn functions(&self) -> Vec<CompletionExpectation> {

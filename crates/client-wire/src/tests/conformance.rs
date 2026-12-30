@@ -1478,26 +1478,21 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             .into_bytes(),
         ),
     ];
-    let records = crate::state_inspection::tests::wasm_records(
-        crate::state_inspection::tests::wasm_inspection(),
-        nervix_models::WasmStateInspectionFormat::Jsonl,
-        0,
-        "branch-position",
-    );
-    let names = [
-        "server_command_wasm_state_started.nxsm",
-        "server_command_wasm_state_unit.nxsm",
-        "server_command_wasm_state_described_branch.nxsm",
-        "server_command_wasm_state_failed_render.nxsm",
-        "server_command_wasm_state_completed.nxsm",
-    ];
-    assert_eq!(records.len(), names.len());
-    frames.extend(names.into_iter().zip(records).map(|(name, record)| {
-        (
-            name,
-            reply(27, ReplyBody::WasmStateRecord(Box::new(record))),
-        )
-    }));
+    frames.push((
+        "server_command_wasm_state_table.nxsm",
+        reply(
+            27,
+            ReplyBody::Command(Box::new({
+                let mut outcome = command_outcome(CommandDisposition::Completed {
+                    already_existed: false,
+                });
+                outcome.state = Some(Box::new(
+                    crate::state_inspection::tests::wasm_state_table_inspection(),
+                ));
+                outcome
+            })),
+        ),
+    ));
     frames.extend(
         describe_streams()
             .into_iter()
@@ -2158,9 +2153,6 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
             match &reply.body {
                 ReplyBody::Command(outcome) => {
                     render_command(&format!("REPLY {id} COMMAND"), outcome, lines);
-                }
-                ReplyBody::WasmStateRecord(record) => {
-                    render_wasm_state_record(id.get(), record, lines);
                 }
                 ReplyBody::DescribeRecord(record) => {
                     render_describe_record(id.get(), record, lines);
@@ -3319,6 +3311,23 @@ fn render_state_inspection(state: &crate::StateInspection, lines: &mut Vec<Strin
                     lines.push(format!("ROW [] {}", cells(row, &fields)));
                 }
             }
+            for failure in &table.branch_failures {
+                let branch = match &failure.branch_fingerprint {
+                    Some(fingerprint) => fingerprint.to_string(),
+                    None => "unparametrized".to_string(),
+                };
+                match &failure.detail {
+                    Some(detail) => lines.push(format!(
+                        "BRANCH_FAILURE branch={branch} reason={:?} detail={}",
+                        failure.reason,
+                        text(detail)
+                    )),
+                    None => lines.push(format!(
+                        "BRANCH_FAILURE branch={branch} reason={:?} detail=none",
+                        failure.reason
+                    )),
+                }
+            }
             return;
         }
         crate::StateInspectionResult::Page(_) => {}
@@ -3431,68 +3440,6 @@ fn render_state_unit_header(unit: &crate::StateInspectionUnit, lines: &mut Vec<S
         unit.counts.rows,
         unit.counts.bytes
     ));
-}
-
-fn render_wasm_state_record(id: u64, record: &crate::WasmStateRecord, lines: &mut Vec<String>) {
-    use crate::WasmStateRecord;
-
-    match record {
-        WasmStateRecord::Started {
-            entity,
-            binding,
-            unit_count,
-            statement,
-            format,
-        } => {
-            lines.push(format!(
-                "REPLY {id} WASM_STATE_STARTED statement={statement} format={format:?} \
-                 units={unit_count}"
-            ));
-            lines.push(format!(
-                "STATE domain={} kind={:?} name={}",
-                entity.domain,
-                entity.kind(),
-                entity.identifier()
-            ));
-            lines.push(format!(
-                "STATE_WASM_BINDING resource={} version={} file={}",
-                binding.resource, binding.version, binding.file
-            ));
-        }
-        WasmStateRecord::Unit(unit) => {
-            lines.push(format!("REPLY {id} WASM_STATE_UNIT"));
-            render_state_unit_header(unit, lines);
-            render_wasm_unit_state(
-                unit.wasm
-                    .as_ref()
-                    .assured("a streamed unit carries WASM facts"),
-                lines,
-            );
-        }
-        WasmStateRecord::Branch {
-            unit,
-            entry,
-            continuation,
-        } => {
-            lines.push(format!(
-                "REPLY {id} WASM_STATE_BRANCH placement={} continuation={continuation}",
-                state_placement(*unit)
-            ));
-            render_wasm_branch(entry, lines);
-        }
-        WasmStateRecord::Completed {
-            counts,
-            continuation,
-        } => {
-            lines.push(format!(
-                "REPLY {id} WASM_STATE_COMPLETED branches={} rows={} bytes={} continuation={}",
-                counts.branches,
-                counts.rows,
-                counts.bytes,
-                continuation.as_deref().unwrap_or("none")
-            ));
-        }
-    }
 }
 
 /// One part of a streamed `DESCRIBE`: its kind under the request it answers, the typed facts it
@@ -3625,135 +3572,6 @@ fn describe_lines(shown: &[String], lines: &mut Vec<String>) {
             .iter()
             .map(|line| format!("DESCRIBE_LINE {}", text(line))),
     );
-}
-
-fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines: &mut Vec<String>) {
-    let counts = &state.checkpoints;
-    lines.push(format!(
-        "STATE_WASM_UNIT default_generation={} entries={} total={} empty={} awaiting_storage={} \
-         awaiting_replicas={} failed={} published={} persisted={} replicas={} attempted={} \
-         recovered={} recovery_failed={}",
-        state.default_generation,
-        state.entries,
-        counts.total,
-        counts.empty,
-        counts.awaiting_storage,
-        counts.awaiting_replicas,
-        counts.failed,
-        optional_text(state.progress.published_revision),
-        optional_text(state.progress.persisted_revision),
-        wasm_replicas(&state.progress.replicas),
-        state.recoveries.attempted,
-        state.recoveries.recovered,
-        state.recoveries.failed
-    ));
-    if let Some(reset) = &state.reset {
-        let scope = match reset.reset.scope() {
-            nervix_models::WasmStateResetScope::Unparametrized => "unparametrized".to_string(),
-            nervix_models::WasmStateResetScope::Branch(branch) => format!("branch:{branch}"),
-            nervix_models::WasmStateResetScope::AllBranches => "all_branches".to_string(),
-        };
-        lines.push(format!(
-            "STATE_WASM_RESET request={} scope={scope} phase={:?} reason={:?} generation={} \
-             readiness={:?}",
-            reset.reset.request().as_str(),
-            reset.reset.phase(),
-            reset.reset.reason(),
-            reset.generation,
-            reset.readiness
-        ));
-    }
-}
-
-/// The replicas of a unit or of a branch's newest save, each with the revision it reported.
-fn wasm_replicas(replicas: &[nervix_models::WasmReplicaProgress]) -> String {
-    replicas
-        .iter()
-        .map(|replica| {
-            format!(
-                "{}:{}",
-                replica.node.as_str(),
-                optional_text(replica.replicated_revision)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn render_wasm_branch(entry: &nervix_models::WasmBranchStateInspection, lines: &mut Vec<String>) {
-    let branch = match &entry.branch {
-        Some(branch) => branch.to_string(),
-        None => "unparametrized".to_string(),
-    };
-    if let Some(checkpoint) = &entry.checkpoint {
-        lines.push(format!(
-            "STATE_WASM_CHECKPOINT branch={branch} generation={} published={} persisted={} \
-             replicas={} latest_save_failed={}",
-            checkpoint.generation,
-            optional_text(checkpoint.published_revision),
-            optional_text(checkpoint.persisted_revision),
-            wasm_replicas(&checkpoint.replicas),
-            checkpoint.latest_save_failed
-        ));
-    }
-    if let Some(recovery) = &entry.recovery {
-        lines.push(format!(
-            "STATE_WASM_RECOVERY branch={branch} generation={} rejection={:?} request={} \
-             outcome={:?}",
-            recovery.generation,
-            recovery.rejection,
-            recovery.request.as_str(),
-            recovery.outcome
-        ));
-    }
-    if let Some(description) = &entry.description {
-        render_wasm_description(&branch, description, lines);
-    }
-}
-
-/// A guest-state description: its restored generation and revision, then either its sections,
-/// each with its fields, or the stage and diagnostic of its failed render.
-fn render_wasm_description(
-    branch: &str,
-    description: &nervix_models::WasmGuestStateDescription,
-    lines: &mut Vec<String>,
-) {
-    let restored = format!(
-        "STATE_WASM_DESCRIPTION branch={branch} generation={} revision={}",
-        description.generation,
-        optional_text(description.revision)
-    );
-    match &description.render {
-        nervix_models::WasmGuestStateRender::Described { sections } => {
-            lines.push(format!(
-                "{restored} outcome=described sections={}",
-                sections.len()
-            ));
-            for section in sections {
-                lines.push(format!(
-                    "STATE_WASM_SECTION branch={branch} name={} rows={} fields={}",
-                    section.name.as_str(),
-                    section.rows,
-                    section.fields.len()
-                ));
-                for field in &section.fields {
-                    let row_field = SchemaField {
-                        name: field.name.clone(),
-                        ty: field.ty.clone(),
-                        optional: field.optional,
-                        sensitive: true,
-                    };
-                    lines.push(field_line("STATE_WASM_FIELD", &row_field));
-                }
-            }
-        }
-        nervix_models::WasmGuestStateRender::Failed { stage, diagnostic } => {
-            lines.push(format!(
-                "{restored} outcome=failed stage={stage:?} diagnostic={}",
-                text(diagnostic)
-            ));
-        }
-    }
 }
 
 fn optional_text(value: Option<impl std::fmt::Display>) -> String {

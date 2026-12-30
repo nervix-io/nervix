@@ -1273,7 +1273,7 @@ jq -n '{outcome: "page", continuation: null, units: [range(0;4) | . as $unit | {
     >"${tmp_dir}/saves-copied.json"
 cp "${tmp_dir}/saves-copied.json" "${tmp_dir}/saves-current.json"
 domain_cli_command() {
-    [[ "$1" == 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' \
+    [[ "$1" == 'SHOW WASM PROCESSOR chaos_counter STATE header FORMAT JSON;' \
         && "${2:-}" == "${tmp_dir}/saves-evidence.stderr" ]] || return 1
     jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" "${tmp_dir}/saves-current.json"
 }

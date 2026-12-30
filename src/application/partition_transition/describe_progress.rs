@@ -154,9 +154,7 @@ mod tests {
         });
         let mut received = Vec::new();
         let mut output = |record, _| -> futures_util::future::BoxFuture<'_, _> {
-            let CommandRecord::Describe(record) = record else {
-                panic!("parametrizer progress only sends DESCRIBE records");
-            };
+            let CommandRecord::Describe(record) = record;
             let reply = Reply {
                 request_id: RequestId::new(NonZeroU64::MIN),
                 body: ReplyBody::DescribeRecord(Box::new(record.clone())),

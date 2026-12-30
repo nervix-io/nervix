@@ -24,7 +24,18 @@ use std::{fmt, ops::Range};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-use crate::{ProcessorStateSection, StateTable, Timestamp, Unit};
+use crate::{ProcessorStateSection, StateTable, StateTableRef, Timestamp, Unit};
+
+/// Maximum length in bytes of a WASM guest's opaque state-scan continuation position.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "matches MAX_STATE_SCAN_POSITION_BYTES in nervix-wasm-protocol so sealed \
+                  continuation tokens stay bounded"
+    )
+)]
+pub const MAX_GUEST_ROW_POSITION_BYTES: usize = 1024;
 
 /// One stretch of a state table that is read in key order. A read takes the lanes of a table in
 /// this order, and each one to its end before the next.
@@ -188,19 +199,61 @@ pub struct SeenKeyPosition {
     pub key: SeenKeyDigest,
 }
 
+/// An opaque position returned by a WASM guest's `nervix_scan_state_table`, paired with a
+/// monotonic per-branch scan step ordinal so ordered-read checks can verify strict forward
+/// progress without interpreting the guest's bytes.
+///
+/// The guest's position bytes may reflect guest state, so `Debug` prints only the step and length.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestRowPosition {
+    pub step: u64,
+    #[serde(with = "position_hex")]
+    position: Vec<u8>,
+}
+
+impl GuestRowPosition {
+    /// Builds a guest row position if `position` fits within [`MAX_GUEST_ROW_POSITION_BYTES`].
+    pub fn new(step: u64, position: Vec<u8>) -> Option<Self> {
+        (position.len() <= MAX_GUEST_ROW_POSITION_BYTES).then_some(Self { step, position })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.position
+    }
+}
+
+impl fmt::Debug for GuestRowPosition {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "GuestRowPosition(step={}, {} bytes)",
+            self.step,
+            self.position.len()
+        )
+    }
+}
+
+/// Position metadata for one row emitted from a WASM guest's state-table scan batch.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct GuestBatchRow {
+    /// Monotonic 1-based scan step within this branch's read.
+    pub step: u64,
+    /// 0-based index of this row within that scan batch.
+    pub row_in_batch: u32,
+    /// Set on the last row of a non-final guest scan batch to the opaque `next_position` returned
+    /// by the guest; `None` on interior rows of a batch or on the final batch of the branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_end: Option<GuestRowPosition>,
+}
+
 /// A row's position among the rows its branch keeps: a value the row holds for as long as it
 /// exists. A kind of state that keeps one row for each branch needs none.
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum StateTableRowPosition {
     /// A row a window retains, by the sequence number its branch admitted it under.
@@ -211,18 +264,21 @@ pub enum StateTableRowPosition {
     HeldRecord(u64),
     HeldRow(HeldRowPosition),
     SeenKey(SeenKeyPosition),
+    /// An opaque continuation position returned by a WASM guest's table scan.
+    Guest(GuestRowPosition),
 }
 
 impl StateTableRowPosition {
     /// Whether this row stands after `earlier` in their branch. Rows of two kinds of state have no
     /// order.
-    fn follows(self, earlier: Self) -> bool {
+    fn follows(&self, earlier: &Self) -> bool {
         match (self, earlier) {
             (Self::Sequence(row), Self::Sequence(earlier))
             | (Self::HeldRecord(row), Self::HeldRecord(earlier)) => row > earlier,
             (Self::Accumulator(row), Self::Accumulator(earlier)) => row > earlier,
             (Self::HeldRow(row), Self::HeldRow(earlier)) => row > earlier,
             (Self::SeenKey(row), Self::SeenKey(earlier)) => row > earlier,
+            (Self::Guest(row), Self::Guest(earlier)) => row.step > earlier.step,
             _ => false,
         }
     }
@@ -230,16 +286,7 @@ impl StateTableRowPosition {
 
 /// Which rows of one branch a read has examined.
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum StateTableBranchRows {
     /// Every row the branch kept when its turn came.
@@ -250,7 +297,7 @@ pub enum StateTableBranchRows {
 
 impl StateTableBranchRows {
     /// Whether these are more rows of a branch than `fewer`.
-    pub fn exceed(self, fewer: Self) -> bool {
+    pub fn exceed(&self, fewer: &Self) -> bool {
         match (self, fewer) {
             (_, Self::All) => false,
             (Self::All, Self::Through(_)) => true,
@@ -277,7 +324,7 @@ impl StateTableBranchPosition {
     pub fn follows(&self, earlier: &Self) -> bool {
         match (&self.branch, &earlier.branch) {
             (Some(branch), Some(previous)) if branch != previous => branch > previous,
-            (Some(_), Some(_)) | (None, None) => self.rows.exceed(earlier.rows),
+            (Some(_), Some(_)) | (None, None) => self.rows.exceed(&earlier.rows),
             (Some(_), None) | (None, Some(_)) => false,
         }
     }
@@ -316,6 +363,9 @@ pub enum StateTableRowPositions {
     HeldRecords(Vec<u64>),
     HeldRows(Vec<HeldRowPosition>),
     SeenKeys(Vec<SeenKeyPosition>),
+    /// Rows from one or more WASM guest scan batches; continuation tokens only seal batch
+    /// boundaries (`batch_end`).
+    GuestRows(Vec<GuestBatchRow>),
 }
 
 impl StateTableRowPositions {
@@ -341,6 +391,15 @@ impl StateTableRowPositions {
         }
     }
 
+    /// Whether the rows of `table` (static built-in or guest-declared WASM table) have positions
+    /// of this kind.
+    pub fn are_of_ref(&self, table: &StateTableRef) -> bool {
+        match table.table() {
+            Some(static_table) => self.are_of(static_table),
+            None => matches!(self, Self::GuestRows(_)),
+        }
+    }
+
     /// Whether `rows` of the page, all of one branch, stand in the order of their branch, each
     /// after the one before it. A branch that keeps one row has no second one to stand there, and
     /// a row the page does not have stands nowhere.
@@ -357,6 +416,19 @@ impl StateTableRowPositions {
             Self::Accumulators(positions) => ascending(positions, rows),
             Self::HeldRows(positions) => ascending(positions, rows),
             Self::SeenKeys(positions) => ascending(positions, rows),
+            Self::GuestRows(positions) => match positions.get(rows) {
+                Some(slice) => {
+                    slice.is_sorted_by(|earlier, later| {
+                        (earlier.step, earlier.row_in_batch) < (later.step, later.row_in_batch)
+                    }) && slice.iter().all(|row| {
+                        row.batch_end.as_ref().is_none_or(|end| {
+                            end.step == row.step
+                                && end.as_bytes().len() <= MAX_GUEST_ROW_POSITION_BYTES
+                        })
+                    })
+                }
+                None => false,
+            },
         }
     }
 
@@ -369,11 +441,13 @@ impl StateTableRowPositions {
             Self::Accumulators(rows) => Some(rows.len()),
             Self::HeldRows(rows) => Some(rows.len()),
             Self::SeenKeys(rows) => Some(rows.len()),
+            Self::GuestRows(rows) => Some(rows.len()),
         }
     }
 
     /// What a read that examined its branch through the page's row `index` has examined of it, or
-    /// nothing for a row the page does not have.
+    /// nothing for a row the page does not have (or for an interior row of a WASM guest batch that
+    /// is not a resumable batch boundary).
     pub fn through(&self, index: usize) -> Option<StateTableBranchRows> {
         let position = match self {
             Self::OnePerBranch => return Some(StateTableBranchRows::All),
@@ -382,8 +456,88 @@ impl StateTableRowPositions {
             Self::HeldRecords(rows) => StateTableRowPosition::HeldRecord(*rows.get(index)?),
             Self::HeldRows(rows) => StateTableRowPosition::HeldRow(*rows.get(index)?),
             Self::SeenKeys(rows) => StateTableRowPosition::SeenKey(*rows.get(index)?),
+            Self::GuestRows(rows) => {
+                StateTableRowPosition::Guest(rows.get(index)?.batch_end.clone()?)
+            }
         };
         Some(StateTableBranchRows::Through(position))
+    }
+
+    /// Whether the page's row at `index` starts strictly after `after` within the same branch.
+    pub fn row_follows(&self, index: usize, after: &StateTableBranchRows) -> bool {
+        match self {
+            Self::GuestRows(rows) => {
+                let Some(row) = rows.get(index) else {
+                    return false;
+                };
+                match after {
+                    StateTableBranchRows::All => false,
+                    StateTableBranchRows::Through(StateTableRowPosition::Guest(earlier)) => {
+                        row.step > earlier.step
+                    }
+                    StateTableBranchRows::Through(_) => false,
+                }
+            }
+            _ => self.through(index).is_some_and(|first| first.exceed(after)),
+        }
+    }
+
+    /// Whether a branch reach `end` has come at least as far as row `last_index` of that branch.
+    pub fn reached_past_row(&self, last_index: usize, end: &StateTableBranchRows) -> bool {
+        match self {
+            Self::GuestRows(rows) => {
+                let Some(last) = rows.get(last_index) else {
+                    return false;
+                };
+                match end {
+                    StateTableBranchRows::All => true,
+                    StateTableBranchRows::Through(StateTableRowPosition::Guest(end_pos)) => {
+                        if end_pos.step > last.step {
+                            return true;
+                        }
+                        end_pos.step == last.step
+                            && last.batch_end.as_ref().is_some_and(|b| b == end_pos)
+                    }
+                    StateTableBranchRows::Through(_) => false,
+                }
+            }
+            _ => self
+                .through(last_index)
+                .is_some_and(|held| *end == held || end.exceed(&held)),
+        }
+    }
+
+    /// Given `taken_count` rows taken starting at `first_row` of a branch, returns the largest
+    /// resumable prefix `(keep_count, rows)` within `1..=taken_count`. For native tables this is
+    /// always `(taken_count, through(first_row + taken_count - 1))`; for `GuestRows` it rolls back
+    /// to the last completed guest batch boundary (`batch_end.is_some()`), or `None` if no batch
+    /// boundary was reached yet.
+    pub fn resumable_prefix(
+        &self,
+        first_row: usize,
+        taken_count: usize,
+    ) -> Option<(usize, StateTableBranchRows)> {
+        if taken_count == 0 {
+            return None;
+        }
+        match self {
+            Self::GuestRows(rows) => {
+                for keep in (1..=taken_count).rev() {
+                    let index = first_row.checked_add(keep - 1)?;
+                    if let Some(end) = rows.get(index)?.batch_end.clone() {
+                        return Some((
+                            keep,
+                            StateTableBranchRows::Through(StateTableRowPosition::Guest(end)),
+                        ));
+                    }
+                }
+                None
+            }
+            _ => {
+                let index = first_row.checked_add(taken_count - 1)?;
+                Some((taken_count, self.through(index)?))
+            }
+        }
     }
 }
 
@@ -472,7 +626,7 @@ mod tests {
         for (index, position) in positions.iter().enumerate() {
             for (other, earlier) in positions.iter().enumerate() {
                 assert_eq!(
-                    position.exceed(*earlier),
+                    position.exceed(earlier),
                     index > other,
                     "{position:?} against {earlier:?}"
                 );
@@ -570,5 +724,46 @@ mod tests {
         let records = StateTableRowPositions::OnePerBranch;
         assert!(records.ascend(7..8));
         assert!(!records.ascend(0..2), "a branch keeps one record");
+
+        let pos1 = GuestRowPosition::new(1, b"opaque-1".to_vec()).expect("valid guest pos");
+        assert_eq!(format!("{pos1:?}"), "GuestRowPosition(step=1, 8 bytes)");
+        assert!(GuestRowPosition::new(1, vec![0; MAX_GUEST_ROW_POSITION_BYTES + 1]).is_none());
+        let guest_rows = StateTableRowPositions::GuestRows(vec![
+            GuestBatchRow {
+                step: 1,
+                row_in_batch: 0,
+                batch_end: None,
+            },
+            GuestBatchRow {
+                step: 1,
+                row_in_batch: 1,
+                batch_end: Some(pos1.clone()),
+            },
+            GuestBatchRow {
+                step: 2,
+                row_in_batch: 0,
+                batch_end: None,
+            },
+        ]);
+        assert!(guest_rows.ascend(0..3));
+        assert_eq!(guest_rows.through(0), None);
+        assert_eq!(
+            guest_rows.through(1),
+            Some(StateTableBranchRows::Through(StateTableRowPosition::Guest(
+                pos1.clone()
+            )))
+        );
+        assert_eq!(
+            guest_rows.resumable_prefix(0, 3),
+            Some((
+                2,
+                StateTableBranchRows::Through(StateTableRowPosition::Guest(pos1.clone()))
+            ))
+        );
+        assert_eq!(guest_rows.resumable_prefix(0, 1), None);
+        assert!(guest_rows.row_follows(
+            2,
+            &StateTableBranchRows::Through(StateTableRowPosition::Guest(pos1))
+        ));
     }
 }

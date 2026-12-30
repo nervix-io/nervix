@@ -125,7 +125,7 @@ async fn a_stored_copy_is_walked_as_the_branch_table_is() {
     for place in places {
         for rows in [
             StateTableBranchRows::All,
-            StateTableBranchRows::Through(row),
+            StateTableBranchRows::Through(row.clone()),
         ] {
             begins.push(Some(StateTableBranchPosition {
                 branch: Some(position(place)),
@@ -159,7 +159,7 @@ async fn a_stored_copy_is_walked_as_the_branch_table_is() {
                     .assured("the copy holds the unit's own keys");
                 let continued = |page: &PageBranches| {
                     let row = page.after.as_ref()?;
-                    Some((row.branch.clone(), row.row))
+                    Some((row.branch.clone(), row.row.clone()))
                 };
                 assert_eq!(continued(&from_copy), continued(&from_table));
                 assert_eq!(

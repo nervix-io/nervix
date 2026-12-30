@@ -787,9 +787,12 @@ connection, retry and deadline limits.
   `nervix_dump_state` saves only durable computation state, never buffered input, ACK tokens,
   pending output, timeout handles, or latched error state, and reports a failed save with a
   negative code, after which Nervix keeps the state saved last. It exports the required
-  `nervix_describe_state`, which the SDK's `Processor::describe_state` provides; a module without
-  it fails `instantiation` naming the export, and a failed description is reported only in the
-  inspected branch's entry under the `state description` stage. Its `nervix_load_state` rejects
+  `nervix_state_tables` and `nervix_scan_state_table`, which the SDK's `Processor::state_tables`
+  and `Processor::scan_state_table` provide (defaulting to no tables and refusing unknown tables);
+  a module missing either export or returning an invalid declaration is refused before commit, and
+  a per-branch scan failure during `SHOW WASM PROCESSOR ... STATE <table>` is reported by branch
+  fingerprint and typed reason in `branch_failures` on the `StateTablePage` without affecting other
+  branches or the live guest. Its `nervix_load_state` rejects
   unusable saved state only with the reserved `-7` or `-8` codes; read a WASM failure by its
   `<stage> failed` diagnostic, and treat only `snapshot envelope decoding` and `application state
   restoration` as a verdict on the saved state, which Nervix keeps unless the processor declares
@@ -854,12 +857,12 @@ Choose checks relevant to the configured graph:
   `DESCRIBE RELAY <relay> WHERE (...);` is owner-authoritative for branch state and names
   the key's partition and its owner.
 - `SHOW RELAY <relay> MATERIALIZED STATE record [WHERE <condition>] [LIMIT <n> [AFTER '<token>']] [FORMAT TEXT|JSON];`
-  and `SHOW <DEDUPLICATOR|REORDERER|CORRELATOR|WINDOW PROCESSOR|INFERENCER> <name> STATE <table> [WHERE <condition>] ...;`
+  and `SHOW <DEDUPLICATOR|REORDERER|CORRELATOR|WINDOW PROCESSOR|INFERENCER|WASM PROCESSOR> <name> STATE <table> [WHERE <condition>] ...;`
   inspect one flat state table (`record`, `keys`, `pending`, `left`/`right`, `rows`/`header`/`accumulators`,
-  `header`/`state`) with optional `WHERE` filtering over `partition` (`U32`), `branch.<field>`,
-  and `state.<column>`, masking `SENSITIVE` payload fields and branch-key fields in returned rows.
-  `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY` apply only to `SHOW WASM PROCESSOR`
-  and `RESET WASM PROCESSOR`.
+  `header`/`state`, or `header`/guest-declared tables for a WASM processor) with optional `WHERE`
+  filtering over `partition` (`U32`), `branch.<field>`, and `state.<column>`, masking `SENSITIVE`
+  payload fields, branch-key fields, and guest-declared sensitive state columns in returned rows.
+  `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY` apply only to `RESET WASM PROCESSOR`.
 - `DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];`,
   `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`,
   and `DELETE INFERENCER <name> STATE state [WHERE <condition>] [CANCEL AFTER <duration>];`
@@ -875,11 +878,12 @@ Choose checks relevant to the configured graph:
   watermarks cannot be set, and `header` stays read-only. Look at the values with a `SHOW` before
   you repeat an `UPDATE` whose answer was lost: no client sends it again by itself, because a
   second `SET quota = state.quota + 1` raises a quota twice.
-- `SHOW WASM PROCESSOR <processor> STATE;` reads guest-state lifetimes, resets, recoveries and, at
-  each unit's owner, how far every selected branch's newest save has been copied to the owner's disk
-  and to each replica, with the same selection and paging clauses, and the guest's own description
-  of that save: section names, fields, types and row counts, never a value, because guest state is
-  always sensitive.
+- `SHOW WASM PROCESSOR <processor> STATE header [WHERE <condition>] [LIMIT <n> [AFTER '<token>']] [FORMAT TEXT|JSON];`
+  reads guest-state lifetimes, revisions, replica progress, state byte sizes, and recorded
+  recoveries; `SHOW WASM PROCESSOR <processor> STATE <table> ...;` scans a guest-declared state
+  table on scratch instances restored from each branch's newest save in memory, redacting columns
+  the guest declared `SENSITIVE` and reporting any per-branch scan failure in `branch_failures`
+  without interrupting other branches or live processing.
 - `DESCRIBE INGESTOR`, `DESCRIBE JUNCTION`, other processor-specific `DESCRIBE` commands, and
   `DESCRIBE EMITTER` inspect runtime state and edge metrics. `SHOW INGESTORS;` lists every ingestor
   with the connector and entity it reads (`from=<CONNECTOR> <ENTITY>`), its owner and state, and a

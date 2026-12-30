@@ -976,20 +976,12 @@ few rows, or none, and still carry it.
 memory remain in `DESCRIBE`. See [Runtime Nodes](processors.md#inspect-remembered-keys) and
 [State Inspection](state-inspection.md).
 
-`SHOW WASM PROCESSOR guest STATE FOR ALL BRANCHES LIMIT 10;` fills the same envelope with typed WASM
-guest-state facts instead of row sections: the page's `wasm_binding` holds the pinned module, and
-each unit's `wasm` holds its `WasmUnitStateInspection` with the default generation, the latest reset
-with its request reference, scope, phase, reason, generation and readiness, the complete counts of
-selected entries, of the branches whose copies lag or whose latest save failed, and of recovery
-outcomes, the newest published and persisted revision with each replica's, and the returned
-`branches` in branch order. Each branch entry names its opaque fingerprint, absent for the
-unparametrized execution, and carries how far the saves and copies of its current lifetime have
-come, its recorded recovery, or both.
-
-Use `Client::execute_with_wasm_state_records` to consume each typed record as it arrives without
-assembling a page. The callback runs on the session reader, so keep it short. A terminal refusal
-ends the call and leaves the records the callback received available. Each branch record has a
-continuation for the next read. `FORMAT JSONL` renders one complete JSON object per record.
+`SHOW WASM PROCESSOR guest STATE <table> [WHERE ...] [LIMIT 10];` returns the same flat
+`StateTablePage` through `StateInspectionResult::Table` — for the built-in `header` table as well
+as every guest-declared table. When one or more branches fail during a WASM guest table scan
+(trap, limit exceeded, refusal, invalid batch, or deadline), `table.branch_failures` lists each
+failed branch's optional fingerprint, typed `StateTableBranchFailureReason`, and optional
+diagnostic detail alongside the healthy branches' rows.
 
 `DESCRIBE LICENSE;` returns the same typed envelope with `StateInspectionEntity::ClusterLicense`
 and its `summary`, `capabilities` and `transitions` sections, including when no domain is

@@ -1126,18 +1126,21 @@ impl SessionServiceImpl {
                     planned
                 }
             };
-            if let Err(error) = Box::pin(self.validate_changed_model_bindings(
+            let validated_bindings = match Box::pin(self.validate_changed_model_bindings(
                 &domain,
                 domain_state.config.pace,
                 &planned,
             ))
             .await
             {
-                return command_error(
-                    super::model_validation::client_validation_message(&error)
-                        .unwrap_or_else(|| format!("{error:#}")),
-                );
-            }
+                Ok(validated) => validated,
+                Err(error) => {
+                    return command_error(
+                        super::model_validation::client_validation_message(&error)
+                            .unwrap_or_else(|| format!("{error:#}")),
+                    );
+                }
+            };
             // The UDFs compile under the parameter record the batch was planned against.
             let planning_parameters = match (&transaction_step, &direct_plan, &captured_inputs) {
                 (Some(step), _, _) => step.change.reads.parameters(),
@@ -1206,7 +1209,8 @@ impl SessionServiceImpl {
                     ScheduleTransition::default()
                 } else {
                     let mut prepared_schedule = decision.schedule.clone();
-                    let change = match (&transaction_step, &direct_plan) {
+                    validated_bindings.apply_to_schedule(&mut prepared_schedule);
+                    let mut change = match (&transaction_step, &direct_plan) {
                         (Some(step), _) => Some(step.change.clone()),
                         (None, Some(plan)) => {
                             if let Some(prepared_schedule) = prepared_schedule.as_mut() {
@@ -1220,6 +1224,7 @@ impl SessionServiceImpl {
                         }
                         (None, None) => None,
                     };
+                    validated_bindings.apply_to_change(&mut change);
                     let captured_schedule_inputs = match (&transaction_step, &direct_plan) {
                         (Some(_), _) => None,
                         (None, Some(plan)) => Some(plan.schedule_inputs.clone()),
@@ -1263,6 +1268,7 @@ impl SessionServiceImpl {
                         );
                     }
                 };
+                validated_bindings.apply_to_schedule(&mut prepared.schedule);
                 if let Some(prepared_schedule) = prepared.schedule.as_mut() {
                     mark_complete_ownership_transitions(
                         prepared.inputs.scheduled(),
@@ -2528,12 +2534,6 @@ impl SessionServiceImpl {
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
                 self.show_processor_state(domain, show).await
-            }
-            Statement::ShowWasmProcessorState(show) => {
-                let domain = domain
-                    .as_ref()
-                    .verified("this statement requires a request domain, which was resolved above");
-                self.show_wasm_processor_state(domain, show, output).await
             }
             Statement::ShowUdfs(_) => {
                 let domain = domain

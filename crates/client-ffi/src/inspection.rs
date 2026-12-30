@@ -11,7 +11,8 @@
 )]
 
 use nervix_client_host::{
-    Failure, FailureKind, Inspection, InspectionColumnScope, Outcome, Schema,
+    Failure, FailureKind, Inspection, InspectionBranchFailureReason, InspectionColumnScope,
+    Outcome, Schema,
 };
 
 use crate::abi;
@@ -35,6 +36,37 @@ impl From<InspectionColumnScope> for NxInspectionColumnScope {
             InspectionColumnScope::State => Self::State,
             InspectionColumnScope::OrderingKey => Self::OrderingKey,
             InspectionColumnScope::CorrelationKey => Self::CorrelationKey,
+        }
+    }
+}
+
+/// Why one branch's guest state-table scan failed (`nx_inspection_branch_failure_reason`).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NxInspectionBranchFailureReason {
+    ModuleCompilation = 1,
+    Instantiation = 2,
+    Initialization = 3,
+    StateRestore = 4,
+    Trap = 5,
+    LimitExceeded = 6,
+    InvalidReply = 7,
+    GuestRefused = 8,
+    Deadline = 9,
+}
+
+impl From<InspectionBranchFailureReason> for NxInspectionBranchFailureReason {
+    fn from(reason: InspectionBranchFailureReason) -> Self {
+        match reason {
+            InspectionBranchFailureReason::ModuleCompilation => Self::ModuleCompilation,
+            InspectionBranchFailureReason::Instantiation => Self::Instantiation,
+            InspectionBranchFailureReason::Initialization => Self::Initialization,
+            InspectionBranchFailureReason::StateRestore => Self::StateRestore,
+            InspectionBranchFailureReason::Trap => Self::Trap,
+            InspectionBranchFailureReason::LimitExceeded => Self::LimitExceeded,
+            InspectionBranchFailureReason::InvalidReply => Self::InvalidReply,
+            InspectionBranchFailureReason::GuestRefused => Self::GuestRefused,
+            InspectionBranchFailureReason::Deadline => Self::Deadline,
         }
     }
 }
@@ -305,6 +337,76 @@ pub unsafe extern "C" fn nx_inspection_table_row_frame(
             abi::require_out(len, "len")?;
             let frame = abi::handle(inspection, "inspection")?.table_frame(frame)?;
             abi::write_bytes(data, len, frame.bytes());
+            Ok(())
+        })())
+    })
+}
+
+/// # Safety
+/// `inspection` is live. Returns 0 when not a flat state table or when no branch failed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_inspection_table_branch_failure_count(
+    inspection: *const Inspection,
+) -> usize {
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        (unsafe { abi::accessor(inspection) })
+            .table_branch_failures()
+            .len()
+    })
+}
+
+/// # Safety
+/// `inspection` is live; non-null out-parameters are writable. Fingerprint and detail bytes borrow
+/// this handle (`NULL` and length `0` when absent).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_inspection_table_branch_failure(
+    inspection: *const Inspection,
+    index: usize,
+    fingerprint: *mut *const u8,
+    fingerprint_len: *mut usize,
+    reason: *mut NxInspectionBranchFailureReason,
+    detail: *mut *const u8,
+    detail_len: *mut usize,
+) -> *mut Failure {
+    abi::guarded(None, || {
+        abi::outcome((|| unsafe {
+            abi::require_out(fingerprint, "fingerprint")?;
+            abi::require_out(fingerprint_len, "fingerprint_len")?;
+            abi::require_out(reason, "reason")?;
+            abi::require_out(detail, "detail")?;
+            abi::require_out(detail_len, "detail_len")?;
+            let inspection = abi::handle(inspection, "inspection")?;
+            let table = inspection.table().ok_or_else(|| {
+                Failure::new(
+                    FailureKind::InvalidArgument,
+                    "the inspection is not a flat state table",
+                )
+            })?;
+            let failure = table.branch_failures.get(index).ok_or_else(|| {
+                Failure::new(
+                    FailureKind::InvalidArgument,
+                    "the state table has no branch failure at that index",
+                )
+            })?;
+            match &failure.branch_fingerprint {
+                Some(fp) => abi::write_bytes(fingerprint, fingerprint_len, fp.fingerprint()),
+                None => {
+                    abi::write(fingerprint, std::ptr::null());
+                    abi::write(fingerprint_len, 0);
+                }
+            }
+            abi::write(
+                reason,
+                NxInspectionBranchFailureReason::from(failure.reason),
+            );
+            match &failure.detail {
+                Some(text) => abi::write_bytes(detail, detail_len, text.as_bytes()),
+                None => {
+                    abi::write(detail, std::ptr::null());
+                    abi::write(detail_len, 0);
+                }
+            }
             Ok(())
         })())
     })

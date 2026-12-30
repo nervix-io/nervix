@@ -720,6 +720,7 @@ checks = [
   "runtime::wasm_state::shuttle_tests::shuttle_an_ownership_move_takes_the_last_save_beside_the_snapshot_task",
   "runtime::wasm_state::shuttle_tests::shuttle_guest_saves_reach_the_disk_whole_and_in_order",
   "runtime::wasm_state::shuttle_tests::shuttle_replicas_fetch_the_save_they_were_described_while_the_guest_goes_on",
+  "runtime::wasm_state::shuttle_tests::shuttle_scratch_state_read_sees_whole_newest_save_beside_live_callbacks_and_saves",
   "runtime::window_state::restore_tests::shuttle_checks::shuttle_windows_restored_beside_each_other_all_end",
   "runtime_ack::shuttle_tests::a_confirmed_root_stays_counted_until_its_owner_confirms_and_releases_once",
   "runtime_ack::shuttle_tests::attachment_losing_its_reservation_to_completion_parks_no_share",

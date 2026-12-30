@@ -128,6 +128,12 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
     table = inspection.table
     assert isinstance(table, nx.InspectionTable)
     assert table.name == "record" and table.rows == 1 and table.continuation is None
+    assert table.branch_failures == []
+    for failure in table.branch_failures:
+        assert isinstance(failure, nx.InspectionBranchFailure)
+        assert failure.branch_fingerprint is None or isinstance(failure.branch_fingerprint, bytes)
+        assert isinstance(failure.reason, nx.InspectionBranchFailureReason)
+        assert failure.detail is None or isinstance(failure.detail, str)
     columns = table.columns
     assert isinstance(columns[0], nx.InspectionColumn)
     assert columns[0].scope == nx.InspectionColumnScope.STATE

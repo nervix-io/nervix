@@ -225,6 +225,7 @@ mod tests {
                     name: "value".to_string(),
                     ty: ProcessorType::I32,
                     optional: false,
+                    sensitive: false,
                 }],
             },
             output_schemas: vec![ProcessorSchema {
@@ -296,12 +297,15 @@ mod tests {
     }
 
     #[test]
-    fn a_processor_that_keeps_no_state_describes_none_by_default() {
-        let description = Stateless
-            .describe_state()
-            .expect("the default description must succeed");
-
-        assert_eq!(description.encode(), None);
+    fn a_processor_that_keeps_no_state_declares_no_tables_and_refuses_scans_by_default() {
+        assert!(Stateless::state_tables().is_empty());
+        let error = Stateless
+            .scan_state_table("progress", None, 10)
+            .expect_err("the default scan refuses unknown tables");
+        assert!(matches!(
+            error.current_context(),
+            GuestError::UnknownStateTable { table } if table == "progress"
+        ));
     }
 
     #[test]

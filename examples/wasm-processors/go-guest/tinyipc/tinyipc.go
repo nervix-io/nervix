@@ -5,6 +5,7 @@ package tinyipc
 import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/internal/flatbuf"
+	flatbuffers "github.com/google/flatbuffers/go"
 )
 
 const (
@@ -224,6 +225,86 @@ func EmptyLike(data []byte) ([]byte, bool) {
 	}
 	template.Rows = nil
 	return stream.EncodeBatches([]Batch{template})
+}
+
+// EncodeUint64Column encodes a single non-nullable UInt64 column named fieldName
+// as a complete Arrow IPC stream containing one schema message, one record batch,
+// and the end-of-stream marker.
+func EncodeUint64Column(fieldName string, values []uint64) []byte {
+	schemaBuilder := flatbuffers.NewBuilder(256)
+	nameOffset := schemaBuilder.CreateString(fieldName)
+	flatbuf.IntStart(schemaBuilder)
+	flatbuf.IntAddBitWidth(schemaBuilder, 64)
+	flatbuf.IntAddIsSigned(schemaBuilder, false)
+	intType := flatbuf.IntEnd(schemaBuilder)
+
+	flatbuf.FieldStartChildrenVector(schemaBuilder, 0)
+	children := schemaBuilder.EndVector(0)
+
+	flatbuf.FieldStart(schemaBuilder)
+	flatbuf.FieldAddName(schemaBuilder, nameOffset)
+	flatbuf.FieldAddNullable(schemaBuilder, false)
+	flatbuf.FieldAddTypeType(schemaBuilder, flatbuf.TypeInt)
+	flatbuf.FieldAddType(schemaBuilder, intType)
+	flatbuf.FieldAddChildren(schemaBuilder, children)
+	field := flatbuf.FieldEnd(schemaBuilder)
+
+	flatbuf.SchemaStartFieldsVector(schemaBuilder, 1)
+	schemaBuilder.PrependUOffsetT(field)
+	fields := schemaBuilder.EndVector(1)
+
+	flatbuf.SchemaStart(schemaBuilder)
+	flatbuf.SchemaAddEndianness(schemaBuilder, flatbuf.EndiannessLittle)
+	flatbuf.SchemaAddFields(schemaBuilder, fields)
+	schema := flatbuf.SchemaEnd(schemaBuilder)
+
+	flatbuf.MessageStart(schemaBuilder)
+	flatbuf.MessageAddVersion(schemaBuilder, flatbuf.MetadataVersionV5)
+	flatbuf.MessageAddHeaderType(schemaBuilder, flatbuf.MessageHeaderSchema)
+	flatbuf.MessageAddHeader(schemaBuilder, schema)
+	flatbuf.MessageAddBodyLength(schemaBuilder, 0)
+	schemaMsg := flatbuf.MessageEnd(schemaBuilder)
+	schemaBuilder.Finish(schemaMsg)
+	schemaMeta := append([]byte(nil), schemaBuilder.FinishedBytes()...)
+
+	body := make([]byte, len(values)*8)
+	for i, value := range values {
+		writeInt64(body[i*8:], int64(value))
+	}
+	bodyLen := int64(len(body))
+	rowCount := int64(len(values))
+
+	batchBuilder := flatbuffers.NewBuilder(256)
+	flatbuf.RecordBatchStartNodesVector(batchBuilder, 1)
+	flatbuf.CreateFieldNode(batchBuilder, rowCount, 0)
+	nodes := batchBuilder.EndVector(1)
+
+	flatbuf.RecordBatchStartBuffersVector(batchBuilder, 2)
+	flatbuf.CreateBuffer(batchBuilder, 0, bodyLen)
+	flatbuf.CreateBuffer(batchBuilder, 0, 0)
+	buffers := batchBuilder.EndVector(2)
+
+	flatbuf.RecordBatchStart(batchBuilder)
+	flatbuf.RecordBatchAddLength(batchBuilder, rowCount)
+	flatbuf.RecordBatchAddNodes(batchBuilder, nodes)
+	flatbuf.RecordBatchAddBuffers(batchBuilder, buffers)
+	recordBatch := flatbuf.RecordBatchEnd(batchBuilder)
+
+	flatbuf.MessageStart(batchBuilder)
+	flatbuf.MessageAddVersion(batchBuilder, flatbuf.MetadataVersionV5)
+	flatbuf.MessageAddHeaderType(batchBuilder, flatbuf.MessageHeaderRecordBatch)
+	flatbuf.MessageAddHeader(batchBuilder, recordBatch)
+	flatbuf.MessageAddBodyLength(batchBuilder, bodyLen)
+	batchMsg := flatbuf.MessageEnd(batchBuilder)
+	batchBuilder.Finish(batchMsg)
+	batchMeta := append([]byte(nil), batchBuilder.FinishedBytes()...)
+
+	output := make([]byte, 0, len(schemaMeta)+len(batchMeta)+len(body)+48)
+	output = appendArrowMessage(output, schemaMeta, nil)
+	output = appendArrowMessage(output, batchMeta, body)
+	output = append(output, continuationMarker...)
+	output = append(output, 0, 0, 0, 0)
+	return output
 }
 
 func parseMessageMetadata(data []byte) (messageMetadata, bool) {

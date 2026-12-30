@@ -19,8 +19,8 @@ use meticulous::OptionExt as _;
 use nervix_client_wire::StateRowFrame;
 use nervix_execution::Cancellation;
 use nervix_models::{
-    BranchKeyPosition, StateTableBranchPosition, StateTableBranchRows, StateTableReach,
-    StateTableRowPositions,
+    BranchKeyPosition, StateTableBranchFailure, StateTableBranchPosition, StateTableBranchRows,
+    StateTableReach, StateTableRowPositions,
 };
 
 use super::lanes::CopyRank;
@@ -34,6 +34,8 @@ pub(super) struct FramedPage {
     pub(super) positions: StateTableRowPositions,
     /// How far the lane is examined in the unit, as far as `branches` holds the rows.
     pub(super) reached: StateTableReach,
+    /// Per-branch WASM guest scan failures observed on this page.
+    pub(super) branch_failures: Vec<StateTableBranchFailure>,
 }
 
 /// One unit's copy of a branch, and the rows a page holds of it.
@@ -58,6 +60,8 @@ pub(super) struct ReplyRoom {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MergedRound {
     pub(super) frames: Vec<StateRowFrame>,
+    /// Per-branch WASM guest scan failures observed during this round.
+    pub(super) branch_failures: Vec<StateTableBranchFailure>,
     /// What the reply may take after these rows.
     pub(super) room: ReplyRoom,
     pub(super) reached: StateTableReach,
@@ -112,13 +116,20 @@ pub(super) fn merged(
 ) -> error_stack::Result<Option<MergedRound>, MergeError> {
     let mut ends = Vec::with_capacity(pages.len());
     let mut copies = Vec::new();
+    let mut branch_failures = Vec::new();
     let mut bound: Option<StateTableBranchPosition> = None;
     for (page, framed) in pages.into_iter().enumerate() {
         let FramedPage {
             branches,
             positions,
             reached,
+            branch_failures: page_failures,
         } = framed;
+        for failure in page_failures {
+            if !branch_failures.contains(&failure) {
+                branch_failures.push(failure);
+            }
+        }
         let end = match reached {
             StateTableReach::End => None,
             StateTableReach::Branch(end) => Some(end),
@@ -140,6 +151,7 @@ pub(super) fn merged(
     let mut copies = copies.into_iter().peekable();
     let mut round = Round {
         frames: Vec::new(),
+        branch_failures,
         room,
         reached: None,
     };
@@ -163,6 +175,7 @@ pub(super) fn merged(
     };
     Ok(Some(MergedRound {
         frames: round.frames,
+        branch_failures: round.branch_failures,
         room: round.room,
         reached,
     }))
@@ -171,6 +184,7 @@ pub(super) fn merged(
 /// A round while its branches come together.
 struct Round {
     frames: Vec<StateRowFrame>,
+    branch_failures: Vec<StateTableBranchFailure>,
     room: ReplyRoom,
     /// How far the reply has the lane, or nothing until it has come past a branch or a row.
     reached: Option<StateTableBranchPosition>,
@@ -186,23 +200,53 @@ impl Round {
             frames,
             ..
         } = copy;
-        let mut taken = None;
-        for (index, frame) in frames.into_iter().enumerate() {
+        let branch_start = self.frames.len();
+        let mut taken_in_branch = 0_usize;
+        for frame in frames {
             let Some(room) = self.room.after(frame.bytes().len()) else {
-                if let Some(rows) = taken {
+                if let Some((keep, rows)) =
+                    page.positions.resumable_prefix(first_row, taken_in_branch)
+                {
+                    let keep_end = branch_start
+                        .checked_add(keep)
+                        .assured("kept prefix stays within frames");
+                    for dropped in self.frames.drain(keep_end..) {
+                        self.room.rows = self
+                            .room
+                            .rows
+                            .checked_add(1)
+                            .assured("restoring dropped row count fits usize");
+                        self.room.bytes = self
+                            .room
+                            .bytes
+                            .checked_add(dropped.bytes().len())
+                            .assured("restoring dropped row bytes fits usize");
+                    }
                     self.reached = Some(StateTableBranchPosition { branch: key, rows });
+                } else {
+                    for dropped in self.frames.drain(branch_start..) {
+                        self.room.rows = self
+                            .room
+                            .rows
+                            .checked_add(1)
+                            .assured("restoring dropped row count fits usize");
+                        self.room.bytes = self
+                            .room
+                            .bytes
+                            .checked_add(dropped.bytes().len())
+                            .assured("restoring dropped row bytes fits usize");
+                    }
                 }
                 return false;
             };
             self.room = room;
             self.frames.push(frame);
-            let row = first_row
-                .checked_add(index)
-                .assured("the rows of a page are counted by its frames in memory");
-            taken = page.positions.through(row);
+            taken_in_branch = taken_in_branch
+                .checked_add(1)
+                .assured("branch frame count fits usize");
         }
         let rows = match &page.end {
-            Some(end) if end.branch == key => end.rows,
+            Some(end) if end.branch == key => end.rows.clone(),
             _ => StateTableBranchRows::All,
         };
         self.reached = Some(StateTableBranchPosition { branch: key, rows });
@@ -213,6 +257,7 @@ impl Round {
     fn ended(self) -> Option<MergedRound> {
         Some(MergedRound {
             frames: self.frames,
+            branch_failures: self.branch_failures,
             room: self.room,
             reached: StateTableReach::Branch(self.reached?),
         })
@@ -312,6 +357,7 @@ mod tests {
             branches: framed,
             positions: StateTableRowPositions::Sequences(positions),
             reached,
+            branch_failures: Vec::new(),
         }
     }
 
@@ -505,6 +551,7 @@ mod tests {
             }],
             positions: StateTableRowPositions::Sequences(vec![1, 2]),
             reached: StateTableReach::End,
+            branch_failures: Vec::new(),
         };
         let round = put_together(vec![page], ReplyRoom { rows: 1, ..ROOM })
             .assured("the first row has room");

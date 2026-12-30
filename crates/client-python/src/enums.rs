@@ -137,6 +137,18 @@ host_enum! { InspectionColumnScope from InspectionColumnScope {
     CorrelationKey = 5 as "CORRELATION_KEY",
 } }
 
+host_enum! { InspectionBranchFailureReason from InspectionBranchFailureReason {
+    ModuleCompilation = 1 as "MODULE_COMPILATION",
+    Instantiation = 2 as "INSTANTIATION",
+    Initialization = 3 as "INITIALIZATION",
+    StateRestore = 4 as "STATE_RESTORE",
+    Trap = 5 as "TRAP",
+    LimitExceeded = 6 as "LIMIT_EXCEEDED",
+    InvalidReply = 7 as "INVALID_REPLY",
+    GuestRefused = 8 as "GUEST_REFUSED",
+    Deadline = 9 as "DEADLINE",
+} }
+
 host_enum! { InspectionStage from InspectionStage {
     Live = 1 as "LIVE",
     Stored = 2 as "STORED",
@@ -499,6 +511,7 @@ fn register_inspection_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<EntityLabelViewKind>()?;
     module.add_class::<InspectionRejection>()?;
     module.add_class::<InspectionColumnScope>()?;
+    module.add_class::<InspectionBranchFailureReason>()?;
     module.add_class::<InspectionStage>()?;
     module.add_class::<InspectionUnitKind>()?;
     Ok(())

@@ -200,7 +200,7 @@ replaced_state_observe() {
         >"${case_dir}/deduplicator-state-${label}.txt" 2>&1 || true
     branch_saves_cli 'SHOW INFERENCER rebound_inferencer STATE state LIMIT 100 FORMAT JSON;' \
         >"${case_dir}/inferencer-state-${label}.txt" 2>&1 || true
-    branch_saves_cli 'SHOW WASM PROCESSOR reset_guest STATE FOR ALL BRANCHES;' \
+    branch_saves_cli 'SHOW WASM PROCESSOR reset_guest STATE header;' \
         >"${case_dir}/guest-state-${label}.txt" 2>&1 || true
 }
 

@@ -83,7 +83,6 @@ fn the_table_names_every_request_and_gives_every_outcome_to_exactly_one_of_them(
             reply,
             ReplyBodyKind::Cancelled
                 | ReplyBodyKind::Rejected
-                | ReplyBodyKind::WasmStateRecord
                 | ReplyBodyKind::DescribeRecord
                 | ReplyBodyKind::SubmissionRowsPart
         );

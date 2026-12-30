@@ -1567,7 +1567,7 @@ The deployment keeps one state replica, so every guest save stages on an owner a
 The run prepares the restore in order:
 
 1. It starts the load, publishes one record for each of the three branches to
-   `chaos_padded_input`, and waits until `SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSONL`
+   `chaos_padded_input`, and waits until `SHOW WASM PROCESSOR chaos_padded STATE header FORMAT JSON`
    lists every branch on one page, with its newest save on its owner's disk and on its replica.
 2. It takes a quiesced backup under the load and verifies it offline, as in
    [Backup Under Load](#backup-under-load). The archive must also hold a 2 MiB guest save of every
@@ -2522,7 +2522,7 @@ the Kafka consumers in place.
    - the stateful consumer group committed through all 100 records, and the profile group through
      its end
    - every stateful output unchanged
-   - `SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL` listing both branches on one page, each
+   - `SHOW WASM PROCESSOR chaos_counter STATE header FORMAT JSON` listing both branches on one page, each
      with its newest save on its owner's disk and on every assigned replica
    - the materialized relay showing version 2 for both branches
 4. The run then holds the drained state for five configured snapshot intervals, read from Docker

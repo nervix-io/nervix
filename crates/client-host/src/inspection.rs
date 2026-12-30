@@ -13,10 +13,12 @@
 use arch_into::ArchInto as _;
 use nervix_client_core::wire::{
     StateInspection, StateInspectionCounts, StateInspectionEntity, StateInspectionResult,
-    StateInspectionSection, StateInspectionUnit, StateRowFrame, StateTableColumn, StateTablePage,
+    StateInspectionSection, StateInspectionUnit, StateRowFrame, StateTableBranchFailure,
+    StateTableColumn, StateTablePage,
 };
 pub use nervix_client_core::wire::{
     StateInspectionRejection as InspectionRejection, StateInspectionStage as InspectionStage,
+    StateTableBranchFailureReason as InspectionBranchFailureReason,
     StateTableColumnScope as InspectionColumnScope,
 };
 use nervix_models::UnitKind;
@@ -103,6 +105,12 @@ impl Inspection {
     pub fn table_columns(&self) -> &[StateTableColumn] {
         match self.table() {
             Some(table) => table.columns.as_slice(),
+            None => &[],
+        }
+    }
+    pub fn table_branch_failures(&self) -> &[StateTableBranchFailure] {
+        match self.table() {
+            Some(table) => table.branch_failures.as_slice(),
             None => &[],
         }
     }

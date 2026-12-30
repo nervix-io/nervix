@@ -126,6 +126,13 @@ module RubySuite
         assert_equal 'record', table.name
         assert_equal 1, table.rows
         assert_nil table.continuation
+        assert_empty table.branch_failures
+        table.branch_failures.each do |failure|
+          assert_instance_of NX::InspectionBranchFailure, failure
+          assert_kind_of String, failure.branch_fingerprint unless failure.branch_fingerprint.nil?
+          assert_kind_of Integer, failure.reason
+          assert_kind_of String, failure.detail unless failure.detail.nil?
+        end
         col0 = table.columns.fetch(0)
         assert_instance_of NX::InspectionColumn, col0
         assert_equal NX::InspectionColumnScope::STATE, col0.scope

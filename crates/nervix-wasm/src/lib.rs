@@ -52,7 +52,7 @@ use nervix_primitives::sync::{
 use nervix_primitives::unmodeled::{sync::OnceLock, thread::Thread, time::Instant as EpochInstant};
 use nervix_recovery::NoReceiver as _;
 use nervix_wasm_protocol as protocol;
-pub use nervix_wasm_protocol::SavedStateRejection;
+pub use nervix_wasm_protocol::{MAX_STATE_TABLE_COLUMNS, MAX_STATE_TABLES, SavedStateRejection};
 pub use settings::{
     WASM_HOST_STACK_BYTES, WasmEngineSettingOverrides, WasmEngineSettings, WasmEngineSettingsError,
     WasmMemoryGrowthReservationBytes, WasmMemoryGuardBytes, WasmMemoryReservationBytes,
@@ -225,10 +225,13 @@ pub enum WasmGuestOperation {
     /// `nervix_reset_state`.
     #[strum(serialize = "state reset")]
     StateReset,
-    /// `nervix_describe_state`, which a state inspection calls on a scratch instance it restored
-    /// from the branch's newest save, and decoding what it wrote.
-    #[strum(serialize = "state description")]
-    StateDescription,
+    /// `nervix_state_tables`, which returns the state tables a module version declares.
+    #[strum(serialize = "state tables declaration")]
+    StateTablesDeclaration,
+    /// `nervix_scan_state_table`, which a state inspection calls on a scratch instance restored
+    /// from the branch's newest save to read one batch of rows.
+    #[strum(serialize = "state table scan")]
+    StateTableScan,
     /// `nervix_current_domain_time_nanos`.
     #[strum(serialize = "domain-time read")]
     DomainTimeRead,
@@ -246,7 +249,8 @@ impl WasmGuestOperation {
             Self::QuiesceFlush => Some("nervix_flush"),
             Self::StateSnapshot => Some("nervix_dump_state"),
             Self::StateReset => Some("nervix_reset_state"),
-            Self::StateDescription => Some("nervix_describe_state"),
+            Self::StateTablesDeclaration => Some("nervix_state_tables"),
+            Self::StateTableScan => Some("nervix_scan_state_table"),
             Self::DomainTimeRead => Some("nervix_current_domain_time_nanos"),
         }
     }
@@ -306,8 +310,10 @@ pub enum WasmGuestCallError {
     GlobalError { reason: String },
     #[error("wasm guest emitted an output envelope the host cannot decode")]
     InvalidEmission,
-    #[error("wasm guest wrote a state description the host cannot decode")]
-    InvalidStateDescription,
+    #[error("wasm guest wrote a state tables declaration the host cannot decode")]
+    InvalidStateTablesDeclaration,
+    #[error("wasm guest wrote a state scan reply the host cannot decode")]
+    InvalidStateScanReply,
     #[error("failed to write guest memory")]
     MemoryWrite(#[source] wasmtime::MemoryAccessError),
     #[error("failed to read guest memory")]
@@ -420,7 +426,8 @@ impl WasmGuestCallError {
             Self::Instantiate(_)
             | Self::ResetFuel { .. }
             | Self::GlobalError { .. }
-            | Self::InvalidStateDescription
+            | Self::InvalidStateTablesDeclaration
+            | Self::InvalidStateScanReply
             | Self::MemoryWrite(_)
             | Self::MemoryRead(_)
             | Self::InvalidOffset(_)
@@ -1167,6 +1174,7 @@ pub struct WasmProcessorField {
     pub name: String,
     pub ty: WasmProcessorType,
     pub optional: bool,
+    pub sensitive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1196,21 +1204,36 @@ pub enum WasmProcessorType {
     },
 }
 
-/// What a guest described of its state: its sections in its order, each a schema naming the
-/// section and its columns and one Arrow IPC stream of its rows.
+/// The state tables a guest module declares, fixed for a module version.
 ///
-/// The host has only decoded the guest's message. The caller validates names, types and rows
-/// against the rules of the read that asked, because only the caller knows them.
+/// The host has only decoded the guest's message. The caller validates names, distinctness,
+/// reserved names (`header`), types and counts before committing a statement referencing the module.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WasmStateDescription {
-    pub sections: Vec<WasmStateSection>,
+pub struct WasmStateTablesDeclaration {
+    pub tables: Vec<WasmStateTableDeclaration>,
 }
 
-/// One section a guest described of its state.
+/// One state table a guest module declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WasmStateSection {
+pub struct WasmStateTableDeclaration {
     pub schema: WasmProcessorSchema,
+    pub allows_delete: bool,
+    pub allows_update: bool,
+}
+
+/// One bounded scan step the host asks a scratch guest instance for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmStateScanRequest {
+    pub table: String,
+    pub position: Option<Vec<u8>>,
+    pub max_rows: u32,
+}
+
+/// One batch of rows returned by `nervix_scan_state_table`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmStateScanReply {
     pub arrow_ipc_batch: Vec<u8>,
+    pub next_position: Option<Vec<u8>>,
 }
 
 /// Why a type a guest declared names no Nervix type.
@@ -1228,17 +1251,37 @@ pub enum WasmProcessorTypeError {
     EmptyArray,
 }
 
-impl WasmStateDescription {
-    fn from_protocol(description: protocol::StateDescription) -> Self {
+impl WasmStateTablesDeclaration {
+    fn from_protocol(declaration: protocol::StateTablesDeclaration) -> Self {
         Self {
-            sections: description
-                .sections
+            tables: declaration
+                .tables
                 .into_iter()
-                .map(|section| WasmStateSection {
-                    schema: WasmProcessorSchema::from_protocol(section.schema),
-                    arrow_ipc_batch: section.arrow_ipc_batch,
+                .map(|table| WasmStateTableDeclaration {
+                    schema: WasmProcessorSchema::from_protocol(table.schema),
+                    allows_delete: table.allows_delete,
+                    allows_update: table.allows_update,
                 })
                 .collect(),
+        }
+    }
+}
+
+impl WasmStateScanRequest {
+    fn to_protocol(&self) -> protocol::StateScanRequest {
+        protocol::StateScanRequest {
+            table: self.table.clone(),
+            position: self.position.clone(),
+            max_rows: self.max_rows,
+        }
+    }
+}
+
+impl WasmStateScanReply {
+    fn from_protocol(reply: protocol::StateScanReply) -> Self {
+        Self {
+            arrow_ipc_batch: reply.arrow_ipc_batch,
+            next_position: reply.next_position,
         }
     }
 }
@@ -1254,6 +1297,7 @@ impl WasmProcessorSchema {
                     name: field.name,
                     ty: WasmProcessorType::from_protocol(field.ty),
                     optional: field.optional,
+                    sensitive: field.sensitive,
                 })
                 .collect(),
         }
@@ -1343,6 +1387,7 @@ impl From<&nervix_models::SchemaField> for WasmProcessorField {
             name: field.name.as_str().to_string(),
             ty: WasmProcessorType::from(&field.ty),
             optional: field.optional,
+            sensitive: field.sensitive,
         }
     }
 }
@@ -1519,6 +1564,7 @@ impl WasmProcessorField {
             name: self.name.clone(),
             ty: self.ty.to_protocol(),
             optional: self.optional,
+            sensitive: self.sensitive,
         }
     }
 }
@@ -2305,6 +2351,27 @@ impl CompiledWasmProcessor {
         Ok(branch)
     }
 
+    /// Instantiates a fresh scratch instance without calling `nervix_init`, resolves all required
+    /// exports, and asks the module for its fixed state-table declarations via
+    /// `nervix_state_tables`.
+    pub async fn declare_state_tables(
+        &self,
+        executor: &Executor,
+        limits: WasmProcessorLimits,
+        context: WasmExecutionContext,
+    ) -> StackResult<WasmStateTablesDeclaration, WasmGuestError> {
+        let mut guest = match self.instantiate_store(executor, limits, None).await {
+            Ok(guest) => guest,
+            Err(cause) => {
+                return Err(WasmGuestError::failed(
+                    WasmGuestOperation::Instantiation,
+                    cause,
+                ));
+            }
+        };
+        guest.state_tables_in_context(context).await
+    }
+
     /// The bytes a fresh guest of this module holds before its first call: its memory's initial
     /// pages and its table's initial slots. A module whose initial sizes outgrow a byte count gets
     /// `u64::MAX`, more than any memory class holds.
@@ -2370,7 +2437,8 @@ pub struct BranchWasmGuest {
     dump_state: TypedFunc<(), i32>,
     load_state: TypedFunc<(i32, i32), i32>,
     reset_state: TypedFunc<(), i32>,
-    describe_state: TypedFunc<(), i32>,
+    state_tables: TypedFunc<(), i32>,
+    scan_state_table: TypedFunc<(i32, i32), i32>,
     read_emit: TypedFunc<(), i32>,
     current_domain_time_nanos: TypedFunc<(), i64>,
     buffer_ptr: TypedFunc<(), i32>,
@@ -2411,7 +2479,8 @@ impl BranchWasmGuest {
             dump_state: typed_export(&mut store, &instance, "nervix_dump_state")?,
             load_state: typed_export(&mut store, &instance, "nervix_load_state")?,
             reset_state: typed_export(&mut store, &instance, "nervix_reset_state")?,
-            describe_state: typed_export(&mut store, &instance, "nervix_describe_state")?,
+            state_tables: typed_export(&mut store, &instance, "nervix_state_tables")?,
+            scan_state_table: typed_export(&mut store, &instance, "nervix_scan_state_table")?,
             read_emit: typed_export(&mut store, &instance, "nervix_read_emit")?,
             current_domain_time_nanos: typed_export(
                 &mut store,
@@ -2775,19 +2844,19 @@ impl BranchWasmGuest {
         self.reset_state(context).await
     }
 
-    /// Asks the guest to describe its state. `nervix_describe_state` returns the size of the
-    /// `StateDescription` it wrote, zero when it describes no state, or a negative code when it
-    /// cannot describe its state. A description of no state has no sections.
-    async fn describe_state(
+    /// Asks the guest module for its declared state tables. `nervix_state_tables` returns the size
+    /// of the `StateTablesDeclaration` it wrote, zero when it declares no table, or a negative
+    /// code on failure.
+    async fn state_tables(
         &mut self,
         context: WasmExecutionContext,
-    ) -> StackResult<WasmStateDescription, WasmGuestError> {
-        let description = INVOCATION_NOW
+    ) -> StackResult<WasmStateTablesDeclaration, WasmGuestError> {
+        let declared = INVOCATION_NOW
             .scope(context.now(), async {
-                let export = "nervix_describe_state";
+                let export = "nervix_state_tables";
                 self.begin_operation()?;
                 let size = self
-                    .describe_state
+                    .state_tables
                     .call_async(&mut self.store, ())
                     .await
                     .map_err(|source| WasmGuestCallError::call(self.limits, export, source))?;
@@ -2801,25 +2870,67 @@ impl BranchWasmGuest {
                     }));
                 }
                 if size == 0 {
-                    return Ok(WasmStateDescription {
-                        sections: Vec::new(),
-                    });
+                    return Ok(WasmStateTablesDeclaration { tables: Vec::new() });
                 }
                 let message = self.read_guest_buffer(size).await?;
-                let decoded = protocol::StateDescription::decode(&message)
-                    .change_context(WasmGuestCallError::InvalidStateDescription)?;
-                Ok(WasmStateDescription::from_protocol(decoded))
+                let decoded = protocol::StateTablesDeclaration::decode(&message)
+                    .change_context(WasmGuestCallError::InvalidStateTablesDeclaration)?;
+                Ok(WasmStateTablesDeclaration::from_protocol(decoded))
             })
             .await;
-        description
-            .map_err(|cause| WasmGuestError::failed(WasmGuestOperation::StateDescription, cause))
+        declared.map_err(|cause| {
+            WasmGuestError::failed(WasmGuestOperation::StateTablesDeclaration, cause)
+        })
     }
 
-    pub async fn describe_state_in_context(
+    pub async fn state_tables_in_context(
         &mut self,
         context: WasmExecutionContext,
-    ) -> StackResult<WasmStateDescription, WasmGuestError> {
-        self.describe_state(context).await
+    ) -> StackResult<WasmStateTablesDeclaration, WasmGuestError> {
+        self.state_tables(context).await
+    }
+
+    /// Scans one batch of rows from a guest-declared state table on a scratch instance.
+    async fn scan_state_table(
+        &mut self,
+        request: &WasmStateScanRequest,
+        context: WasmExecutionContext,
+    ) -> StackResult<WasmStateScanReply, WasmGuestError> {
+        let scanned = INVOCATION_NOW
+            .scope(context.now(), async {
+                let export = "nervix_scan_state_table";
+                self.begin_operation()?;
+                let encoded = request.to_protocol().encode();
+                let (ptr, size) = self.write_to_guest_buffer(&encoded).await?;
+                let reply_size = self
+                    .scan_state_table
+                    .call_async(&mut self.store, (ptr, size))
+                    .await
+                    .map_err(|source| WasmGuestCallError::call(self.limits, export, source))?;
+                if reply_size < 0 {
+                    if let Some(reason) = self.take_global_error().await? {
+                        return Err(Report::new(WasmGuestCallError::GlobalError { reason }));
+                    }
+                    return Err(Report::new(WasmGuestCallError::ErrorCode {
+                        export,
+                        code: reply_size,
+                    }));
+                }
+                let message = self.read_guest_buffer(reply_size).await?;
+                let decoded = protocol::StateScanReply::decode(&message)
+                    .change_context(WasmGuestCallError::InvalidStateScanReply)?;
+                Ok(WasmStateScanReply::from_protocol(decoded))
+            })
+            .await;
+        scanned.map_err(|cause| WasmGuestError::failed(WasmGuestOperation::StateTableScan, cause))
+    }
+
+    pub async fn scan_state_table_in_context(
+        &mut self,
+        request: &WasmStateScanRequest,
+        context: WasmExecutionContext,
+    ) -> StackResult<WasmStateScanReply, WasmGuestError> {
+        self.scan_state_table(request, context).await
     }
 
     pub fn timeout_requests(&self) -> &[WasmTimeoutRequest] {
@@ -3379,8 +3490,10 @@ mod tests {
                 global.set $emit_len
                 i32.const 0)
 
-            (func (export "nervix_describe_state") (result i32)
+            (func (export "nervix_state_tables") (result i32)
                 i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32)
+                i32.const -5)
         )
     "#;
 
@@ -3443,8 +3556,10 @@ mod tests {
             (func (export "nervix_reset_state") (result i32)
                 i32.const 0)
 
-            (func (export "nervix_describe_state") (result i32)
+            (func (export "nervix_state_tables") (result i32)
                 i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32)
+                i32.const -5)
         )
     "#;
 
@@ -3468,7 +3583,8 @@ mod tests {
             (func (export "nervix_dump_state") (result i32) i32.const 0)
             (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
             (func (export "nervix_reset_state") (result i32) i32.const 0)
-            (func (export "nervix_describe_state") (result i32) i32.const 0)
+            (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
         )
     "#;
 
@@ -3856,6 +3972,7 @@ mod tests {
                         name: "value".to_string(),
                         ty: WasmProcessorType::I32,
                         optional: false,
+                        sensitive: false,
                     },
                     WasmProcessorField {
                         name: "tags".to_string(),
@@ -3863,6 +3980,7 @@ mod tests {
                             element: Box::new(WasmProcessorType::String),
                         },
                         optional: true,
+                        sensitive: false,
                     },
                 ],
             }
@@ -3909,7 +4027,8 @@ mod tests {
                 (func (export "nervix_dump_state") (result i32) {dump_state_body})
                 (func (export "nervix_load_state") (param i32 i32) (result i32) {load_state_body})
                 (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
+                (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
                 (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
                 (func (export "nervix_global_error_len") (result i32) global.get $reason_len)
                 (func (export "nervix_clear_global_error") (result i32)
@@ -3982,7 +4101,11 @@ mod tests {
                 (func (export "nervix_dump_state") (result i32) i32.const 0)
                 (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
                 (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32)
+                (func (export "nervix_state_tables") (result i32)
+                    i32.const 8192
+                    global.set $read_ptr
+                    {describe_body})
+                (func (export "nervix_scan_state_table") (param i32 i32) (result i32)
                     i32.const 8192
                     global.set $read_ptr
                     {describe_body})
@@ -3997,9 +4120,27 @@ mod tests {
         )
     }
 
-    async fn described(
+    async fn declared_tables(
         wasm: impl AsRef<[u8]>,
-    ) -> StackResult<WasmStateDescription, WasmGuestError> {
+    ) -> StackResult<WasmStateTablesDeclaration, WasmGuestError> {
+        let runtime = runtime();
+        let compiled = runtime
+            .compile_processor(&Executor::default(), wasm)
+            .await
+            .expect("module should compile");
+        compiled
+            .declare_state_tables(
+                &Executor::default(),
+                limits(),
+                WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
+            )
+            .await
+    }
+
+    async fn scanned_table(
+        wasm: impl AsRef<[u8]>,
+        request: &WasmStateScanRequest,
+    ) -> StackResult<WasmStateScanReply, WasmGuestError> {
         let runtime = runtime();
         let compiled = runtime
             .compile_processor(&Executor::default(), wasm)
@@ -4016,72 +4157,85 @@ mod tests {
             .await
             .expect("the branch must come up");
         branch
-            .describe_state_in_context(WasmExecutionContext::new(Timestamp::from_unix_nanos(0)))
+            .scan_state_table_in_context(
+                request,
+                WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
+            )
             .await
     }
 
     #[nervix_primitives::test]
-    async fn a_described_state_reaches_the_host_section_by_section_in_the_guests_order() {
-        let message = protocol::StateDescription {
-            sections: vec![
-                protocol::StateSection {
+    async fn declared_state_tables_reach_the_host_in_the_guests_order_with_sensitivity_and_flags() {
+        let message = protocol::StateTablesDeclaration {
+            tables: vec![
+                protocol::StateTableDeclaration {
                     schema: protocol::ProcessorSchema {
                         name: "progress".into(),
                         fields: vec![protocol::ProcessorField {
                             name: "processed_rows".into(),
                             ty: protocol::ProcessorType::U64,
                             optional: false,
+                            sensitive: false,
                         }],
                     },
-                    arrow_ipc_batch: vec![1, 2, 3],
+                    allows_delete: false,
+                    allows_update: false,
                 },
-                protocol::StateSection {
+                protocol::StateTableDeclaration {
                     schema: protocol::ProcessorSchema {
-                        name: "windows".into(),
+                        name: "profiles".into(),
                         fields: vec![protocol::ProcessorField {
-                            name: "opened".into(),
+                            name: "risk_note".into(),
                             ty: protocol::ProcessorType::Vec {
                                 element: Box::new(protocol::ProcessorType::Datetime),
                             },
                             optional: true,
+                            sensitive: true,
                         }],
                     },
-                    arrow_ipc_batch: Vec::new(),
+                    allows_delete: true,
+                    allows_update: true,
                 },
             ],
         }
         .encode();
         let wasm = describing_wasm(&format!("i32.const {}", message.len()), &message);
 
-        let description = described(wasm).await.expect("a valid description decodes");
+        let declared = declared_tables(wasm)
+            .await
+            .expect("a valid declaration decodes");
 
         assert_eq!(
-            description,
-            WasmStateDescription {
-                sections: vec![
-                    WasmStateSection {
+            declared,
+            WasmStateTablesDeclaration {
+                tables: vec![
+                    WasmStateTableDeclaration {
                         schema: WasmProcessorSchema {
                             name: "progress".into(),
                             fields: vec![WasmProcessorField {
                                 name: "processed_rows".into(),
                                 ty: WasmProcessorType::U64,
                                 optional: false,
+                                sensitive: false,
                             }],
                         },
-                        arrow_ipc_batch: vec![1, 2, 3],
+                        allows_delete: false,
+                        allows_update: false,
                     },
-                    WasmStateSection {
+                    WasmStateTableDeclaration {
                         schema: WasmProcessorSchema {
-                            name: "windows".into(),
+                            name: "profiles".into(),
                             fields: vec![WasmProcessorField {
-                                name: "opened".into(),
+                                name: "risk_note".into(),
                                 ty: WasmProcessorType::Vec {
                                     element: Box::new(WasmProcessorType::Datetime),
                                 },
                                 optional: true,
+                                sensitive: true,
                             }],
                         },
-                        arrow_ipc_batch: Vec::new(),
+                        allows_delete: true,
+                        allows_update: true,
                     },
                 ],
             }
@@ -4089,75 +4243,121 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_guest_that_describes_no_state_reaches_the_host_without_sections() {
+    async fn a_guest_that_declares_no_state_tables_reaches_the_host_empty() {
         let wasm = describing_wasm("i32.const 0", &[]);
 
-        let description = described(wasm).await.expect("describing no state succeeds");
+        let declared = declared_tables(wasm)
+            .await
+            .expect("declaring no tables succeeds");
 
-        assert!(description.sections.is_empty());
+        assert!(declared.tables.is_empty());
     }
 
     #[nervix_primitives::test]
-    async fn a_refused_description_fails_the_state_description_with_the_guest_reason() {
-        let wasm = describing_wasm("i32.const 32 global.set $reason_len i32.const -6", &[]);
+    async fn a_state_scan_reply_reaches_the_host_with_its_batch_and_position() {
+        let message = protocol::StateScanReply {
+            arrow_ipc_batch: vec![1, 2, 3],
+            next_position: Some(b"cursor-1".to_vec()),
+        }
+        .encode();
+        let wasm = describing_wasm(&format!("i32.const {}", message.len()), &message);
+        let request = WasmStateScanRequest {
+            table: "profiles".to_string(),
+            position: None,
+            max_rows: 10,
+        };
 
-        let error = described(wasm)
+        let reply = scanned_table(wasm, &request)
             .await
-            .expect_err("a refused description fails");
+            .expect("a valid scan reply decodes");
 
-        assert_eq!(error.export(), Some("nervix_describe_state"));
-        assert!(matches!(
-            call_failure(&error, WasmGuestOperation::StateDescription),
-            WasmGuestCallError::GlobalError { reason } if reason == LIFECYCLE_REASON
-        ));
         assert_eq!(
-            error.current_context().to_string(),
-            "wasm guest state description failed"
+            reply,
+            WasmStateScanReply {
+                arrow_ipc_batch: vec![1, 2, 3],
+                next_position: Some(b"cursor-1".to_vec()),
+            }
         );
     }
 
     #[nervix_primitives::test]
-    async fn a_negative_description_code_without_a_reason_names_the_code() {
-        let wasm = describing_wasm("i32.const -6", &[]);
+    async fn a_refused_declaration_fails_with_the_guest_reason() {
+        let wasm = describing_wasm("i32.const 32 global.set $reason_len i32.const -6", &[]);
 
-        let error = described(wasm).await.expect_err("a negative code fails");
+        let error = declared_tables(wasm)
+            .await
+            .expect_err("a refused declaration fails");
+
+        assert_eq!(error.export(), Some("nervix_state_tables"));
+        assert!(matches!(
+            call_failure(&error, WasmGuestOperation::StateTablesDeclaration),
+            WasmGuestCallError::GlobalError { reason } if reason == LIFECYCLE_REASON
+        ));
+        assert_eq!(
+            error.current_context().to_string(),
+            "wasm guest state tables declaration failed"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_negative_scan_code_without_a_reason_names_the_code() {
+        let wasm = describing_wasm("i32.const -5", &[]);
+        let request = WasmStateScanRequest {
+            table: "missing".to_string(),
+            position: None,
+            max_rows: 10,
+        };
+
+        let error = scanned_table(wasm, &request)
+            .await
+            .expect_err("a negative scan code fails");
 
         assert!(matches!(
-            call_failure(&error, WasmGuestOperation::StateDescription),
+            call_failure(&error, WasmGuestOperation::StateTableScan),
             WasmGuestCallError::ErrorCode {
-                export: "nervix_describe_state",
-                code: -6
+                export: "nervix_scan_state_table",
+                code: -5
             }
         ));
     }
 
     #[nervix_primitives::test]
-    async fn a_description_the_host_cannot_decode_fails_the_state_description() {
+    async fn a_declaration_the_host_cannot_decode_fails_typed() {
         let wasm = describing_wasm("i32.const 16", &[0xff; 16]);
 
-        let error = described(wasm).await.expect_err("undecodable bytes fail");
+        let error = declared_tables(wasm)
+            .await
+            .expect_err("undecodable bytes fail");
 
-        assert_eq!(error.export(), Some("nervix_describe_state"));
+        assert_eq!(error.export(), Some("nervix_state_tables"));
         assert!(matches!(
-            call_failure(&error, WasmGuestOperation::StateDescription),
-            WasmGuestCallError::InvalidStateDescription
+            call_failure(&error, WasmGuestOperation::StateTablesDeclaration),
+            WasmGuestCallError::InvalidStateTablesDeclaration
         ));
     }
 
     #[nervix_primitives::test]
-    async fn a_module_without_the_state_description_export_fails_instantiation_naming_it() {
-        let export = r#"(func (export "nervix_describe_state") (result i32) i32.const 0)"#;
+    async fn a_module_without_the_state_table_exports_fails_instantiation_naming_each() {
         let complete = lifecycle_wasm("i32.const 0", "i32.const 0", "i32.const 0");
-        assert!(complete.contains(export));
-        let wasm = complete.replace(export, "");
-
-        let error = failed_instantiation(wasm, limits(), None).await;
-
-        assert_eq!(error.export(), Some("nervix_describe_state"));
-        assert!(matches!(
-            call_failure(&error, WasmGuestOperation::Instantiation),
-            WasmGuestCallError::MissingExport("nervix_describe_state")
-        ));
+        for (name, snippet) in [
+            (
+                "nervix_state_tables",
+                r#"(func (export "nervix_state_tables") (result i32) i32.const 0)"#,
+            ),
+            (
+                "nervix_scan_state_table",
+                r#"(func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)"#,
+            ),
+        ] {
+            assert!(complete.contains(snippet));
+            let wasm = complete.replace(snippet, "");
+            let error = failed_instantiation(wasm, limits(), None).await;
+            assert_eq!(error.export(), Some(name));
+            assert!(matches!(
+                call_failure(&error, WasmGuestOperation::Instantiation),
+                WasmGuestCallError::MissingExport(missing) if *missing == name
+            ));
+        }
     }
 
     #[nervix_primitives::test]
@@ -4352,7 +4552,8 @@ mod tests {
                 (func (export "nervix_dump_state") (result i32) i32.const 0)
                 (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
                 (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
+                (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
             )
             "#
         )
@@ -4377,7 +4578,8 @@ mod tests {
                 (func (export "nervix_dump_state") (result i32) {dump_state_body})
                 (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
                 (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
+                (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
             )
             "#
         )
@@ -4681,7 +4883,8 @@ mod tests {
                 (func (export "nervix_dump_state") (result i32) i32.const 0)
                 (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
                 (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
+                (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
             )
         "#;
         let runtime = runtime();
@@ -4735,7 +4938,8 @@ mod tests {
                 (func (export "nervix_dump_state") (result i32) i32.const 0)
                 (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
                 (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
+                (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
                 (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
                 (func (export "nervix_global_error_len") (result i32) global.get $err_len)
                 (func (export "nervix_clear_global_error") (result i32)
@@ -4813,7 +5017,8 @@ mod tests {
                 (func (export "nervix_dump_state") (result i32) i32.const 0)
                 (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
                 (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
+                (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
             )
         "#;
         let runtime = runtime();
@@ -4853,7 +5058,8 @@ mod tests {
                 (func (export "nervix_dump_state") (result i32) i32.const 0)
                 (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
                 (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
+                (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
             )
         "#;
         let runtime = runtime();
@@ -4929,7 +5135,6 @@ mod tests {
                 "nervix_buffer_ptr",
                 "nervix_clear_global_error",
                 "nervix_current_domain_time_nanos",
-                "nervix_describe_state",
                 "nervix_dump_state",
                 "nervix_flush",
                 "nervix_global_error_len",
@@ -4940,6 +5145,8 @@ mod tests {
                 "nervix_process_batch",
                 "nervix_read_emit",
                 "nervix_reset_state",
+                "nervix_scan_state_table",
+                "nervix_state_tables",
             ],
             "{} must export the Nervix guest functions",
             path.display()
@@ -4954,6 +5161,7 @@ mod tests {
                     DecimalType::new(precision, scale).assured("the test declares valid digits"),
                 ),
                 optional,
+                sensitive: false,
             };
             branch_init.input_schema.fields.push(field.clone());
             branch_init.output_schemas[0].fields.push(field);
@@ -6419,7 +6627,8 @@ mod tests {
                 (func (export "nervix_dump_state") (result i32) i32.const 0)
                 (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
                 (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
+                (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
             )
             "#
         )
@@ -6512,7 +6721,8 @@ mod tests {
             (func (export "nervix_dump_state") (result i32) i32.const 0)
             (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
             (func (export "nervix_reset_state") (result i32) i32.const 0)
-            (func (export "nervix_describe_state") (result i32) i32.const 0)
+            (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
         )
     "#;
 
@@ -6664,7 +6874,8 @@ mod tests {
             (func (export "nervix_dump_state") (result i32) i32.const 0)
             (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
             (func (export "nervix_reset_state") (result i32) i32.const 0)
-            (func (export "nervix_describe_state") (result i32) i32.const 0)
+            (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
         )
     "#;
 
@@ -6791,7 +7002,8 @@ mod tests {
                 (func (export "nervix_dump_state") (result i32) i32.const 0)
                 (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
                 (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
+                (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
             )
             "#
         )
@@ -7196,7 +7408,8 @@ mod tests {
             (func (export "nervix_dump_state") (result i32) i32.const 0)
             (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
             (func (export "nervix_reset_state") (result i32) i32.const 0)
-            (func (export "nervix_describe_state") (result i32) i32.const 0)
+            (func (export "nervix_state_tables") (result i32) i32.const 0)
+            (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
         )
     "#;
 

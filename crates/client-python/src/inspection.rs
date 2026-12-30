@@ -9,8 +9,8 @@ use std::ffi::c_int;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::wire::{
-    StateInspectionCounts, StateInspectionSection, StateInspectionUnit, StateTableColumn,
-    StateTablePage,
+    StateInspectionCounts, StateInspectionSection, StateInspectionUnit, StateTableBranchFailure,
+    StateTableColumn, StateTablePage,
 };
 use nervix_client_host as host;
 use nervix_primitives::sync::Arc;
@@ -21,7 +21,10 @@ use pyo3::{
 };
 
 use crate::{
-    enums::{InspectionColumnScope, InspectionRejection, InspectionStage, InspectionUnitKind},
+    enums::{
+        InspectionBranchFailureReason, InspectionColumnScope, InspectionRejection, InspectionStage,
+        InspectionUnitKind,
+    },
     errors,
     schema::Schema,
     values,
@@ -397,6 +400,55 @@ impl InspectionTable {
             Ok(frames)
         })
     }
+    #[getter]
+    fn branch_failures(&self) -> PyResult<Vec<InspectionBranchFailure>> {
+        crate::errors::guarded_value(None, || {
+            self.data()
+                .branch_failures
+                .iter()
+                .enumerate()
+                .map(|(failure, _)| InspectionBranchFailure {
+                    owner: self.owner.clone(),
+                    failure,
+                })
+                .collect()
+        })
+    }
+}
+
+#[pyclass(frozen, module = "nervix_client")]
+pub(crate) struct InspectionBranchFailure {
+    owner: Arc<host::Inspection>,
+    failure: usize,
+}
+
+impl InspectionBranchFailure {
+    fn data(&self) -> &StateTableBranchFailure {
+        self.owner
+            .table_branch_failures()
+            .get(self.failure)
+            .assured("the view enumerated this immutable state table's branch failures")
+    }
+}
+
+#[pymethods]
+impl InspectionBranchFailure {
+    #[getter]
+    fn branch_fingerprint<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        crate::errors::guarded_value(None, || {
+            self.data()
+                .branch_fingerprint
+                .map(|fp| PyBytes::new(py, fp.fingerprint()))
+        })
+    }
+    #[getter]
+    fn reason(&self) -> PyResult<InspectionBranchFailureReason> {
+        crate::errors::guarded_value(None, || self.data().reason.into())
+    }
+    #[getter]
+    fn detail(&self) -> PyResult<Option<&str>> {
+        crate::errors::guarded_value(None, || self.data().detail.as_deref())
+    }
 }
 
 #[pyclass(frozen, module = "nervix_client")]
@@ -437,6 +489,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<InspectionSection>()?;
     module.add_class::<InspectionTable>()?;
     module.add_class::<InspectionColumn>()?;
+    module.add_class::<InspectionBranchFailure>()?;
     module.add_class::<InspectionFrame>()?;
     Ok(())
 }

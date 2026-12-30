@@ -2715,13 +2715,16 @@ impl SessionServiceImpl {
             placement,
         } = scheduled;
 
-        for (identity, node) in &schedule.nodes {
+        for (identity, node) in &mut schedule.nodes {
             let Some(existing_node) = existing.schedule.nodes.get(identity) else {
                 continue;
             };
             let Some(rebound) = node.rebinds_wasm_module_of(existing_node) else {
                 continue;
             };
+            if !rebound && node.wasm_state_tables.is_empty() {
+                node.wasm_state_tables = existing_node.wasm_state_tables.clone();
+            }
             if let Some(node_placement) = placement.of_mut(identity) {
                 node_placement
                     .continue_wasm_state_generations_of(existing.placement.of(identity), rebound);

@@ -532,6 +532,7 @@ impl ProcessorStatePageError {
 }
 
 /// Compiled `WHERE` filter context for owner-side processor state-table reads.
+#[derive(Clone)]
 pub(crate) struct ProcessorStateTableFilter {
     pub(crate) filter: CompiledStateTableFilter,
     pub(crate) partition: u32,

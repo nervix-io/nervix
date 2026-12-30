@@ -253,8 +253,8 @@ class InventoryTests(unittest.TestCase):
             "state-inspection-sealed-continuation-malformed",
             "interconnect-wasm-state-inspection",
             "interconnect-wasm-state-inspection-malformed",
+            "wasm-guest-checked-batch-malformed",
             "dataflow-node-status-wire",
-            "wasm-state-inspection-cursor",
             "completion-page-continuations",
             "completion-page-cursors-malformed",
             "choice-page-continuations",
@@ -467,10 +467,10 @@ class InventoryTests(unittest.TestCase):
             "wasm-branch-metadata",
             "wasm-envelopes",
             "wasm-snapshots",
-            "wasm-state-descriptions",
+            "wasm-state-tables",
             "wasm-abi-codes",
             "wasm-host-schema",
-            "wasm-host-state-descriptions",
+            "wasm-host-state-tables",
             "wasm-host-envelopes",
             "wasm-sdk-snapshots",
             "wasm-sdk-rejections",
@@ -881,8 +881,7 @@ class InventoryTests(unittest.TestCase):
         for name, version in (
             ("client-state-inspection", 34),
             ("state-inspection-cursor", 33),
-            ("interconnect-wasm-state-inspection", 27),
-            ("wasm-state-inspection-cursor", 22),
+            ("interconnect-wasm-state-inspection", 28),
             ("client-published-processor-sections", 8),
         ):
             with self.subTest(target=name):

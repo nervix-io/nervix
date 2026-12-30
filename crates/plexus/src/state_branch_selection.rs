@@ -99,10 +99,7 @@ pub(crate) fn branch_fields<'src>()
 mod tests {
     use crate::statement::{parse_statement, suggest_statement};
 
-    const HEADS: [&str; 2] = [
-        "RESET WASM PROCESSOR counter STATE",
-        "SHOW WASM PROCESSOR counter STATE",
-    ];
+    const HEADS: [&str; 1] = ["RESET WASM PROCESSOR counter STATE"];
 
     #[test]
     fn every_state_command_completes_the_composed_branch_key_phrase() {

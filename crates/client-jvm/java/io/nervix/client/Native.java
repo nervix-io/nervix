@@ -189,6 +189,10 @@ final class Native {
     static native long inspectionTableSchema(long handle);
     static native int inspectionTableFramesLen(long handle);
     static native long inspectionTableFrame(long handle, int frame);
+    static native int inspectionTableBranchFailuresLen(long handle);
+    static native byte[] inspectionTableBranchFailureFingerprint(long handle, int failure);
+    static native int inspectionTableBranchFailureReason(long handle, int failure);
+    static native String inspectionTableBranchFailureDetail(long handle, int failure);
     static native Object inspectionCounts(long handle);
     static native Object inspectionUnitCount(long handle);
     static native String inspectionContinuation(long handle);

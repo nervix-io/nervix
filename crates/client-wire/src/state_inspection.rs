@@ -13,8 +13,9 @@
 use nervix_models::{ClusterNodeName, FieldName, ParseAsType, Unit};
 pub use nervix_models::{
     ResidentStateMemory, StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin,
-    StateInspectionRefusal, StateInspectionRejection, StateInspectionStage, StateTableColumn,
-    StateTableColumnScope, WasmStateBinding, WasmUnitStateInspection,
+    StateInspectionRefusal, StateInspectionRejection, StateInspectionStage,
+    StateTableBranchFailure, StateTableBranchFailureReason, StateTableColumn,
+    StateTableColumnScope, WasmUnitStateInspection,
 };
 
 use crate::{RowSchema, StateRowFrame};
@@ -22,13 +23,9 @@ mod codec;
 mod describe;
 mod presentation;
 pub use presentation::BoundedRendering;
-mod stream;
 mod wasm;
 pub use describe::{DescribeRecord, DescribeUnitResult, ParametrizerUnitReport};
-pub use stream::{BufferedWasmStateRead, WasmStateReadSequence, WasmStateRecord};
-pub use wasm::{
-    encoded_wasm_branch_entry_bytes, max_encoded_wasm_branch_entry_bytes, wasm_unit_summary_lines,
-};
+pub use wasm::wasm_unit_summary_lines;
 
 /// One read, with either a page from its captured generations, a flat state table page, or a
 /// typed refusal.
@@ -53,6 +50,7 @@ pub struct StateTablePage {
     pub frames: Vec<StateRowFrame>,
     pub rows: u64,
     pub continuation: Option<String>,
+    pub branch_failures: Vec<StateTableBranchFailure>,
 }
 
 impl StateTablePage {
@@ -156,8 +154,6 @@ pub struct StateInspectionPage {
     pub unit_count: u64,
     pub units: Vec<StateInspectionUnit>,
     pub continuation: Option<String>,
-    /// The pinned module of an inspected WASM processor; other kinds have none.
-    pub wasm_binding: Option<WasmStateBinding>,
 }
 
 /// One execution unit's exact owner, replicas and captured read origin.
@@ -169,13 +165,6 @@ pub struct StateInspectionUnit {
     pub origin: StateInspectionOrigin,
     pub counts: StateInspectionCounts,
     pub sections: Vec<StateInspectionSection>,
-    /// A WASM processor unit's guest-state lifetimes, counts and page of branch entries; other
-    /// kinds have none.
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "wasm::serialize_unit"
-    )]
-    pub wasm: Option<WasmUnitStateInspection>,
 }
 
 /// A section's frames retain typed cells and their independently verified backing bytes.

@@ -1002,6 +1002,21 @@ class InspectionColumnScope:
     def __hash__(self) -> int: ...
 
 @final
+class InspectionBranchFailureReason:
+    MODULE_COMPILATION: ClassVar[InspectionBranchFailureReason]
+    INSTANTIATION: ClassVar[InspectionBranchFailureReason]
+    INITIALIZATION: ClassVar[InspectionBranchFailureReason]
+    STATE_RESTORE: ClassVar[InspectionBranchFailureReason]
+    TRAP: ClassVar[InspectionBranchFailureReason]
+    LIMIT_EXCEEDED: ClassVar[InspectionBranchFailureReason]
+    INVALID_REPLY: ClassVar[InspectionBranchFailureReason]
+    GUEST_REFUSED: ClassVar[InspectionBranchFailureReason]
+    DEADLINE: ClassVar[InspectionBranchFailureReason]
+    def __int__(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
 class InspectionStage:
     LIVE: ClassVar[InspectionStage]
     STORED: ClassVar[InspectionStage]
@@ -1112,6 +1127,17 @@ class InspectionTable:
     def schema(self) -> Schema: ...
     @property
     def frames(self) -> list[InspectionFrame]: ...
+    @property
+    def branch_failures(self) -> list[InspectionBranchFailure]: ...
+
+@final
+class InspectionBranchFailure:
+    @property
+    def branch_fingerprint(self) -> bytes | None: ...
+    @property
+    def reason(self) -> InspectionBranchFailureReason: ...
+    @property
+    def detail(self) -> str | None: ...
 
 @final
 class InspectionColumn:

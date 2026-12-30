@@ -2349,7 +2349,4 @@ pub use state_table_read::{
 };
 
 mod wasm_state_inspection;
-pub use wasm_state_inspection::{
-    DescribeWasmProcessorUnits, ReadWasmStatePage, WasmProcessorDescriptionFrame,
-    WasmStatePageFrame,
-};
+pub use wasm_state_inspection::{DescribeWasmProcessorUnits, WasmProcessorDescriptionFrame};

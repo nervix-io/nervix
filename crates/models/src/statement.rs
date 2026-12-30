@@ -48,9 +48,9 @@ use crate::{
     ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput, ProcessorOutputs,
     RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense, ReordererName,
     RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions, ResourceName,
-    Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState,
-    SignalingProtocolName, SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName,
-    Unit, UserName, VhostName, WindowProcessorName, WireSchemaName,
+    Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, SignalingProtocolName,
+    SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName, Unit, UserName, VhostName,
+    WasmProcessorName, WindowProcessorName, WireSchemaName,
 };
 
 #[derive(
@@ -127,7 +127,6 @@ pub enum Statement {
     ShowPlacements(ShowPlacements),
     ShowRelayMaterializedState(ShowRelayMaterializedState),
     ShowProcessorState(ShowProcessorState),
-    ShowWasmProcessorState(ShowWasmProcessorState),
     ChangeState(crate::ChangeState),
     ShowClusterStatus(ShowClusterStatus),
     ShowTransactions(ShowTransactions),
@@ -240,7 +239,6 @@ impl Statement {
             | Self::ShowPlacements(_)
             | Self::ShowRelayMaterializedState(_)
             | Self::ShowProcessorState(_)
-            | Self::ShowWasmProcessorState(_)
             | Self::ChangeState(_)
             | Self::ShowClusterStatus(_)
             | Self::ShowNodes(_)
@@ -609,6 +607,7 @@ pub enum StateInspectedProcessor {
     Correlator(CorrelatorName),
     Deduplicator(DeduplicatorName),
     WindowProcessor(WindowProcessorName),
+    WasmProcessor(WasmProcessorName),
 }
 
 impl StateInspectedProcessor {
@@ -619,6 +618,7 @@ impl StateInspectedProcessor {
             Self::Correlator(_) => ModelKind::Correlator,
             Self::Deduplicator(_) => ModelKind::Deduplicator,
             Self::WindowProcessor(_) => ModelKind::WindowProcessor,
+            Self::WasmProcessor(_) => ModelKind::WasmProcessor,
         }
     }
 
@@ -629,6 +629,7 @@ impl StateInspectedProcessor {
             Self::Correlator(name) => NodeRef::new(ModelKind::Correlator, name.clone()),
             Self::Deduplicator(name) => NodeRef::new(ModelKind::Deduplicator, name.clone()),
             Self::WindowProcessor(name) => NodeRef::new(ModelKind::WindowProcessor, name.clone()),
+            Self::WasmProcessor(name) => NodeRef::new(ModelKind::WasmProcessor, name.clone()),
         }
     }
 }

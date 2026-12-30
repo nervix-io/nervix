@@ -246,12 +246,13 @@ nervix_read_emit() -> i32
 nervix_dump_state() -> i32
 nervix_load_state(ptr: i32, size: i32) -> i32
 nervix_reset_state() -> i32
-nervix_describe_state() -> i32
+nervix_state_tables() -> i32
+nervix_scan_state_table(ptr: i32, size: i32) -> i32
 ```
 
 A guest can also expose the three functions of the [optional global-error channel](#batch-envelope).
 
-Return `0` from fallible functions on success. Return a negative code on guest rejection. Nervix treats negative codes as runtime errors: a failed callback is a [guest failure](#guest-failures), which the processor's own error arms handle. `nervix_dump_state` returns the size of the snapshot it wrote, or a negative code when it cannot serialize its state; Nervix then keeps the state saved last. `nervix_describe_state` returns the size of the [state description](#state-description) it wrote, `0` when it describes no state, or a negative code when it cannot describe its state; Nervix calls it only to answer a state inspection, on a scratch instance it discards afterwards.
+Return `0` from fallible functions on success. Return a negative code on guest rejection. Nervix treats negative codes as runtime errors: a failed callback is a [guest failure](#guest-failures), which the processor's own error arms handle. `nervix_dump_state` returns the size of the snapshot it wrote, or a negative code when it cannot serialize its state; Nervix then keeps the state saved last. `nervix_state_tables` returns the size of the [state tables declaration](#state-tables) it wrote, `0` when it declares no table, or a negative code on failure; Nervix calls it on a scratch instance before committing any statement that creates, alters or rebinds the processor. `nervix_scan_state_table` takes a `StateScanRequest` from guest memory and returns the size of the `StateScanReply` it wrote, or a negative code on failure; Nervix calls it only to answer a `SHOW WASM PROCESSOR ... STATE <table>` read, on a scratch instance restored from the branch's newest save in memory that is discarded afterwards.
 
 Nervix resolves `nervix_reset_state` when it instantiates a branch but never calls it: every new
 state lifetime starts in a newly instantiated guest that is initialized without a restore. A guest
@@ -286,9 +287,9 @@ The guest owns one reusable byte buffer in linear memory.
 4. Because FlatBuffers builds backwards, the completed message may occupy a suffix of the
    allocation. Host calls `nervix_process_batch(ptr, size)` with that exact range.
 5. Guest writes pending output or state back into the same buffer.
-6. On success, `nervix_read_emit()`, `nervix_dump_state()` and `nervix_describe_state()` return the
-   number of bytes written. The host reads that many bytes at the offset returned by
-   `nervix_buffer_ptr()`.
+6. On success, `nervix_read_emit()`, `nervix_dump_state()`, `nervix_state_tables()`, and
+   `nervix_scan_state_table(ptr, size)` return the number of bytes written. The host reads that
+   many bytes at the offset returned by `nervix_buffer_ptr()`.
 
 If the capacity estimate is too small, the host finishes the message in temporary spill storage,
 releases its linear-memory borrow, calls `nervix_alloc` again with a larger capacity, and copies the
@@ -314,7 +315,7 @@ immutable base independently visible to every route. The authoritative cross-lan
   "input_schema": {
     "name": text,
     "fields": [
-      { "name": text, "ty": WasmProcessorType, "optional": bool }
+      { "name": text, "ty": WasmProcessorType, "optional": bool, "sensitive": bool }
     ]
   },
   "output_schemas": [
@@ -359,8 +360,8 @@ ProcessorType { kind: Decimal, decimal_precision: u8, decimal_scale: u8 }
 `Bytes` values are Arrow `Binary` arrays and retain arbitrary octets without UTF-8 conversion.
 Treat nanosecond integers as a boundary format and convert them to your guest's
 typed timestamp or duration representation immediately after decoding. A guest returns a
-`DURATION` the same way, as a `Duration(Nanosecond)` column, and may declare one in a section of its
-[state description](#state-description).
+`DURATION` the same way, as a `Duration(Nanosecond)` column, and may declare one in a column of its
+[state tables](#state-tables).
 
 For `DECIMAL<p, s>`, precision `p` is the total number of digits and scale `s` is how many
 follow the point. Precision ranges from 1 to 76 and scale from 0 through precision. Arrow carries
@@ -522,8 +523,8 @@ nervix_clear_global_error() -> i32
 
 If any of these exports exists, all three must exist. After host calls into the guest
 (`nervix_init`, `nervix_process_batch`, `nervix_on_timeout`, `nervix_flush`, and emit reads), and
-after a negative result from `nervix_dump_state`, `nervix_load_state`, `nervix_describe_state`, or
-an emit read, it checks `nervix_global_error_len()`. A positive length means
+after a negative result from `nervix_dump_state`, `nervix_load_state`, `nervix_state_tables`,
+`nervix_scan_state_table`, or an emit read, it checks `nervix_global_error_len()`. A positive length means
 `nervix_global_error_ptr()` points at UTF-8 error bytes. The host reads the bytes, calls
 `nervix_clear_global_error()`, and reports them as the reason for the failure. Failures of
 initialization, restore, input processing, timeout callbacks, quiesce flush, and output validation
@@ -934,50 +935,71 @@ A branch holds back the acknowledgements of one callback at a time, until its gu
 node's save at shutdown waits for that callback as work in motion; see [Shutdown And
 Restart](./wasm-state.md#shutdown-and-restart).
 
-## State Description
+## State Tables
 
-The bytes a guest saves are opaque to Nervix, so only the guest can say what its state holds.
-`nervix_describe_state` lets it: the guest writes a `StateDescription` message into its buffer and
-returns its size, or returns `0` to describe no state. A `StateDescription` lists named sections in
-order; each section is a `ProcessorSchema`, whose name is the section's name and whose fields are
-the section's columns, and one Arrow IPC stream holding exactly one batch of rows in exactly those
-types. A column must carry the Arrow type its field declares, as in [Batch Envelope](#batch-envelope),
-and a field that is not optional holds no null. Section and field names follow the Plexus name rules:
-at most 128 ASCII letters, digits, `-`, `_`, `~` and `.`, reported in lower case.
+The bytes a guest saves are opaque to Nervix, so only the guest can say what its state holds. A
+guest declares its state as a fixed list of typed tables with `nervix_state_tables`, and serves
+paged scans of those tables with `nervix_scan_state_table`:
 
-Nervix calls the export only to answer `SHOW WASM PROCESSOR <processor> STATE`, never on the
-instance that processes input. For each branch entry the read returns, the owner of the branch
-creates a scratch instance from the pinned module, initializes it with the branch's `BranchInit`,
-restores the branch's newest save with `nervix_load_state`, calls `nervix_describe_state`,
-and discards the instance. The scratch instance runs under the processor's `MAX FUEL`,
-`MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's deadline, behind
-the node's data-path semaphore.
-It requests no timeouts that are ever delivered, and `nervix_request_state_reset` is refused there.
-The description reflects the newest save, which lags the live instance by at most the
-callback in progress. [State Inspection](./state-inspection.md#the-guests-description) describes
-the read that carries it.
+1. **Table declaration (`nervix_state_tables() -> i32`).** The guest writes a
+   `StateTablesDeclaration` FlatBuffers message into its reusable buffer and returns its byte size,
+   or returns `0` when it declares no table. Each `StateTableDeclaration` carries a
+   `ProcessorSchema` (the table's name and ordered columns, each with its `ProcessorType`,
+   `optional` flag, and `sensitive` flag) and two capability flags: `allows_delete` and
+   `allows_update` (both `false` by default). Table and column names follow the Plexus name rules:
+   at most 128 ASCII letters, digits, `-`, `_`, `~` and `.`, compared and reported in lower case.
+   The table name `header` is reserved for the built-in read-only metadata table. Table and column
+   names must be distinct, every table must declare at least one column, every type must name a
+   valid Nervix type, and counts are bounded. Nervix reads and validates this declaration on a
+   scratch instance (without calling `nervix_init`) before any statement that creates, alters or
+   rebinds the processor commits; a module missing `nervix_state_tables` or
+   `nervix_scan_state_table` or returning an invalid declaration is refused before commit.
+2. **Table scan (`nervix_scan_state_table(ptr: i32, size: i32) -> i32`).** Nervix writes a
+   `StateScanRequest` carrying the requested `table_name`, an optional opaque `position` (at most
+   1,024 bytes; `null` on the first call for a branch), and `max_rows`. The guest writes a
+   `StateScanReply` containing one Arrow IPC stream holding exactly one record batch of at most
+   `max_rows` rows matching the table's declared schema (exact column count, Arrow types and
+   nullability, with no nulls in non-optional columns) and an optional opaque `next_position` (at
+   most 1,024 bytes, absent at end of table; when present, the batch must be non-empty and
+   `next_position` must advance past the requested `position`).
 
-Guest state is always sensitive: Nervix cannot tell which part of a guest's state derives from
-sensitive data, and a guest may hold anything, such as private keys it derived itself. An inspection
-therefore reports each section's name, its fields and their types, and its row count, and never a
-value. A separate permission to read guest-state values will come later.
+Nervix calls `nervix_scan_state_table` only to answer
+`SHOW WASM PROCESSOR <processor> STATE <table> [WHERE ...] [LIMIT <n> [AFTER '<token>']]`, never on
+the live instance that processes input. For each selected branch, the branch's owner creates a
+scratch instance from the pinned module, initializes it with the branch's `BranchInit`, restores
+the branch's newest save in memory with `nervix_load_state`, calls `nervix_scan_state_table` in
+bounded batches, applies the `WHERE` predicate in the VM and applies `LIMIT`, and discards the
+scratch instance. Each scratch scan runs behind the node's data-path semaphore under the
+processor's `MAX FUEL`, `MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit,
+state-read memory admission and the read's deadline. A scan never changes guest state, never holds
+up the live guest, delivers no timeouts, and refuses `nervix_request_state_reset`. The scanned
+state reflects the branch's newest save in memory, which lags the live instance by at most the
+callback in progress. [State Inspection](./state-inspection.md) describes the unified table read.
 
-A render that fails reports the `state description` stage, or the stage of the operation that failed
-before it, in the branch's entry of the inspection, in the [diagnostic shape](#failure-diagnostics).
-It never latches the live instance, fails a save, reaches the processor's error arms or
-reaches a session as a runtime error. A failure before the guest's initialization, such as the
-node's data-path semaphore or state-read memory refusing the render, is the `instantiation` stage.
-These are `state description` failures:
+### Sensitivity Boundary
 
-- a payload that is not a valid `StateDescription`;
-- a section or field name outside the name rules, two sections of one name, two fields of one name
-  in a section, or a section without a field;
-- a type that names no Nervix type, such as an `ARRAY` of zero elements;
-- rows that are not exactly one Arrow IPC batch whose columns carry exactly the declared types and
-  optionality, or a null in a field that is not optional;
-- a description that does not fit one read, because it carries more sections than the node's
-  `state-inspection-max-sections` or more bytes than one reply holds;
-- a render that the read's deadline ended.
+Nervix passes every input field's `sensitive` attribute to the guest in `BranchInit`, and trusts
+the `sensitive` flag the guest declares on each column of its state tables:
+
+- Columns marked `sensitive: true` are redacted in `SHOW WASM PROCESSOR ... STATE` replies, while
+  `WHERE` conditions may still test them just like native state tables.
+- **Guest author responsibility:** A guest's declared table schema is a trusted sensitivity
+  boundary. Nervix cannot inspect opaque guest memory to determine how a state column was computed.
+  A guest that copies or derives data from a sensitive input field into a state column it declares
+  as `sensitive: false` discloses that value to operators reading that table. Preventing such
+  disclosure is the guest author's responsibility.
+
+### Per-Branch Scan Failures
+
+If one branch's scratch scan fails — because the module fails to compile, the scratch instance
+fails to instantiate, initialize or restore its saved state, the guest traps, exhausts `MAX FUEL`,
+`MAX MEMORY`, `MAX TABLE ELEMENTS` or the host's guest buffer/state-read memory limit, returns a
+negative refusal code, returns a malformed `StateScanReply` or an Arrow batch that violates the
+declared schema or advancing-position contract, or exceeds the read's deadline — Nervix skips only
+that branch, continues scanning the remaining branches, and returns both the healthy branches' rows
+and a typed `branch_failures` entry naming the failed branch by its fingerprint, failure reason,
+and diagnostic detail on the same `StateTablePage` reply. A scan failure never stops the node,
+never latches the live instance, never fails a save, and never reaches the processor's error arms.
 
 ## Timeouts
 
@@ -1101,11 +1123,19 @@ func nervixReadEmit() int32 {
     return int32(len(buffer))
 }
 
-//export nervix_describe_state
-func nervixDescribeState() int32 {
-    // This sketch describes no state: it writes nothing and returns zero. A guest that describes
-    // its state writes a StateDescription message into buffer and returns its size.
+//export nervix_state_tables
+func nervixStateTables() int32 {
+    // This sketch declares no state tables: it writes nothing and returns zero. A guest that
+    // exposes state tables writes a StateTablesDeclaration message into buffer and returns its size.
     return 0
+}
+
+//export nervix_scan_state_table
+func nervixScanStateTable(ptr int32, size int32) int32 {
+    // This sketch declares no state tables, so any scan request is refused. A guest that declares
+    // tables decodes StateScanRequest from buffer[ptr:ptr+size], encodes one Arrow IPC batch and
+    // optional next_position into a StateScanReply in buffer, and returns its byte size.
+    return -1
 }
 ```
 
@@ -1185,6 +1215,12 @@ GOTOOLCHAIN="$(sed -n 's/^toolchain //p' go.mod)" tinygo build \
   .
 ```
 
+Because Nervix calls only the `nervix_*` exports and never calls TinyGo's `_initialize` reactor
+entry point, a TinyGo guest must initialize TinyGo's heap once before its first heap allocation
+(for example when `nervix_state_tables` runs on a fresh scratch instance before `nervix_alloc` or
+`nervix_init`). The Go reference guest links `_initialize` with `//go:linkname` and invokes it once
+at entry to `nervix_state_tables` and `nervix_alloc`.
+
 ## Common Mistakes
 
 - Do not use WASI imports. The host does not provide WASI.
@@ -1235,7 +1271,8 @@ another node reaches the session unchanged.
 | `quiesce flush` | `nervix_flush` and the emit reads that follow it. |
 | `output emission` | An emitted envelope the host cannot decode, or output that fails validation. |
 | `state snapshot` | `nervix_dump_state`. Nervix keeps the state saved last. |
-| `state description` | `nervix_describe_state` on the scratch instance a state inspection renders, or a description the host cannot read. Reported in the branch's entry of the inspection only. |
+| `state tables declaration` | `nervix_state_tables` on the scratch instance validated before commit, or a declaration that violates name, uniqueness, type or count bounds. |
+| `state table scan` | `nervix_scan_state_table` on the scratch instance a state inspection scans, or a scan reply or Arrow batch that violates the declared schema or position rules. Reported in `branch_failures` on the `StateTablePage` reply only. |
 | `state authority check` | This node no longer holds the state: the branch's state generation or ownership moved on, so the guest is not asked to save, or not restored. |
 
 For example, the branch keyed by tenant `alpha` whose guest rejects its saved counters after an

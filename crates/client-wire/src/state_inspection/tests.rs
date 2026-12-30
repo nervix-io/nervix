@@ -7,14 +7,9 @@ use std::num::NonZeroU64;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, CommandExecutionReference,
-    DomainNodeRef, MAX_NAME_LEN, ModelKind, ParseAsType, SchemaField, Timestamp, Unit,
-    WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointState,
-    WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
-    WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts, WasmRecoveryInspection,
-    WasmReplicaProgress, WasmSavedStateRejection, WasmStateGeneration, WasmStateInspectionFormat,
-    WasmStateProgress, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetInspection,
-    WasmStateResetReadiness, WasmStateResetReason, WasmStateResetScope,
+    BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, DomainNodeRef, ModelKind,
+    ParseAsType, SchemaField, Timestamp, Unit, WasmCheckpointCounts, WasmRecoveryCounts,
+    WasmReplicaProgress, WasmStateGeneration, WasmStateProgress,
 };
 
 use super::*;
@@ -102,50 +97,14 @@ pub(crate) fn inspection(value: u64) -> StateInspection {
                     omitted_rows: 1,
                     watermarks: Some(StateWatermarkColumns { low: 3, high: 4 }),
                 }],
-                wasm: None,
             }],
             continuation: Some("one-opaque-position".to_string()),
-            wasm_binding: None,
         }),
     }
 }
 
-fn reference(text: &str) -> CommandExecutionReference {
-    CommandExecutionReference::parse(text).assured("the fixture reference follows the rule")
-}
-
 fn generation(value: u64) -> WasmStateGeneration {
     WasmStateGeneration::try_from(value).assured("the fixture generation is positive")
-}
-
-/// The diagnostic of the fixture's failed render.
-pub(crate) const WASM_RENDER_DIAGNOSTIC: &str =
-    "wasm processor 'counting_guest' state description failed (branch \
-     0202020202020202020202020202020202020202020202020202020202020202, resource \
-     'wasm_reset_guest' version 1 file 'processors/filter_even.wasm', export \
-     'nervix_describe_state', saved state revision 3): wasm guest state description failed: wasm \
-     guest reported global error: guest cannot describe its state";
-
-/// The described section of the fixture's first branch: a required counter and an optional list.
-pub(crate) fn wasm_guest_section() -> WasmGuestStateSection {
-    WasmGuestStateSection {
-        name: name("counters"),
-        fields: vec![
-            WasmGuestStateField {
-                name: name("count"),
-                ty: ParseAsType::U32,
-                optional: false,
-            },
-            WasmGuestStateField {
-                name: name("window"),
-                ty: ParseAsType::Vec {
-                    element: Box::new(ParseAsType::Datetime),
-                },
-                optional: true,
-            },
-        ],
-        rows: 1,
-    }
 }
 
 fn replica(node: &str, revision: u64) -> WasmReplicaProgress {
@@ -155,270 +114,78 @@ fn replica(node: &str, revision: u64) -> WasmReplicaProgress {
     }
 }
 
-/// A WASM processor's state read: one partition unit with two replicas whose latest reset of one
-/// branch is ready. One branch's newest save is on its owner's disk and on one replica, and its
-/// guest describes one section. The other branch's is on its way to the disk and to both replicas,
-/// one of which holds nothing yet; its guest could not save after its last callback, its render
-/// failed and it recorded a recovery.
-pub(crate) fn wasm_inspection() -> StateInspection {
-    let mut reset = WasmStateReset::publishing(
-        reference("0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44"),
-        WasmStateResetScope::Branch(BranchKeyFingerprint::new([1; 32])),
-        WasmStateResetReason::Transaction,
-    );
-    reset.mark_ready();
-    let counts = StateInspectionCounts {
-        branches: 3,
-        rows: 0,
-        bytes: 0,
-        resident_memory: None,
-    };
+/// A WASM processor's flat state table with a redacted sensitive column and two branch failures:
+/// one named by branch fingerprint with a diagnostic detail, and one unparametrized without detail.
+pub(crate) fn wasm_state_table_inspection() -> StateInspection {
+    let limits = SessionLimits::DEFAULT;
+    let columns = vec![
+        StateTableColumn::partition(),
+        StateTableColumn {
+            scope: StateTableColumnScope::Branch,
+            field: SchemaField {
+                name: name("tenant"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: false,
+            },
+        },
+        StateTableColumn {
+            scope: StateTableColumnScope::State,
+            field: SchemaField {
+                name: name("entry_id"),
+                ty: ParseAsType::U64,
+                optional: false,
+                sensitive: false,
+            },
+        },
+        StateTableColumn {
+            scope: StateTableColumnScope::State,
+            field: SchemaField {
+                name: name("secret_tag"),
+                ty: ParseAsType::String,
+                optional: true,
+                sensitive: true,
+            },
+        },
+    ];
+    let mut encoder = StateRowsEncoder::unparametrized(&limits);
+    encoder
+        .push_row(|writer| {
+            writer.push_u32(1)?;
+            writer.push_string("alpha")?;
+            writer.push_u64(7)?;
+            writer.push_redacted()
+        })
+        .assured("flat wasm state table row encodes");
+    let frame = encoder
+        .finish(&limits)
+        .assured("flat wasm state table frame finishes");
     StateInspection {
-        entity: DomainNodeRef::node_in(
+        entity: StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
             name("sales"),
             ModelKind::WasmProcessor,
             name::<nervix_models::WasmProcessorName>("counting_guest"),
-        )
-        .into(),
-        result: StateInspectionResult::Page(StateInspectionPage {
-            counts,
-            unit_count: 1,
-            units: vec![StateInspectionUnit {
-                unit: Unit::partition(1),
-                owner: name("node_a"),
-                replicas: vec![name("node_b"), name("node_c")],
-                origin: StateInspectionOrigin {
-                    node: ClusterNodeIdentity::new(name("node_a"), ClusterNodeIncarnation::new(17)),
-                    fingerprint: [41; 32],
-                    generation: 2,
-                    revision: 4,
-                    stage: StateInspectionStage::Live,
+        )),
+        result: StateInspectionResult::Table(StateTablePage {
+            table: name("entries"),
+            columns,
+            frames: vec![frame],
+            rows: 1,
+            continuation: Some("next-wasm-token".to_string()),
+            branch_failures: vec![
+                StateTableBranchFailure::new(
+                    Some(BranchKeyFingerprint::new([2; 32])),
+                    StateTableBranchFailureReason::Trap,
+                    "guest trapped during scan",
+                ),
+                StateTableBranchFailure {
+                    branch_fingerprint: None,
+                    reason: StateTableBranchFailureReason::LimitExceeded,
+                    detail: None,
                 },
-                counts,
-                sections: Vec::new(),
-                wasm: Some(WasmUnitStateInspection {
-                    default_generation: generation(1),
-                    reset: Some(WasmStateResetInspection {
-                        reset,
-                        generation: generation(2),
-                        readiness: WasmStateResetReadiness::Ready,
-                    }),
-                    entries: 3,
-                    checkpoints: WasmCheckpointCounts {
-                        total: 2,
-                        empty: 0,
-                        awaiting_storage: 1,
-                        awaiting_replicas: 2,
-                        failed: 1,
-                    },
-                    progress: WasmStateProgress {
-                        published_revision: NonZeroU64::new(4),
-                        persisted_revision: NonZeroU64::new(4),
-                        replicas: vec![replica("node_b", 4), replica("node_c", 3)],
-                    },
-                    recoveries: WasmRecoveryCounts {
-                        recovered: 1,
-                        ..WasmRecoveryCounts::default()
-                    },
-                    branches: vec![
-                        WasmBranchStateInspection {
-                            branch: Some(BranchKeyFingerprint::new([1; 32])),
-                            checkpoint: Some(WasmCheckpointState {
-                                generation: generation(2),
-                                published_revision: NonZeroU64::new(4),
-                                persisted_revision: NonZeroU64::new(4),
-                                replicas: vec![replica("node_b", 4), replica("node_c", 3)],
-                                latest_save_failed: false,
-                            }),
-                            recovery: None,
-                            description: Some(WasmGuestStateDescription {
-                                generation: generation(2),
-                                revision: NonZeroU64::new(4),
-                                render: WasmGuestStateRender::Described {
-                                    sections: vec![wasm_guest_section()],
-                                },
-                            }),
-                        },
-                        WasmBranchStateInspection {
-                            branch: Some(BranchKeyFingerprint::new([2; 32])),
-                            checkpoint: Some(WasmCheckpointState {
-                                generation: generation(1),
-                                published_revision: NonZeroU64::new(3),
-                                persisted_revision: NonZeroU64::new(2),
-                                replicas: vec![replica("node_b", 2), replica("node_c", 0)],
-                                latest_save_failed: true,
-                            }),
-                            recovery: Some(WasmRecoveryInspection {
-                                generation: generation(1),
-                                rejection: WasmSavedStateRejection::ApplicationState,
-                                request: reference("recovery-0001"),
-                                outcome: WasmStateRecoveryOutcome::Recovered,
-                            }),
-                            description: Some(WasmGuestStateDescription {
-                                generation: generation(1),
-                                revision: NonZeroU64::new(3),
-                                render: WasmGuestStateRender::Failed {
-                                    stage: WasmGuestStateRenderStage::StateDescription,
-                                    diagnostic: WASM_RENDER_DIAGNOSTIC.to_string(),
-                                },
-                            }),
-                        },
-                    ],
-                }),
-            }],
-            continuation: Some("next-wasm-position".to_string()),
-            wasm_binding: Some(WasmStateBinding {
-                resource: name("wasm_reset_guest"),
-                version: 1,
-                file: "processors/filter_even.wasm".to_string(),
-            }),
+            ],
         }),
     }
-}
-
-/// The current wire records of a typed WASM read, for reply round trips and peer validation tests.
-pub(crate) fn wasm_records(
-    state: StateInspection,
-    format: WasmStateInspectionFormat,
-    statement: u64,
-    cursor: &str,
-) -> Vec<WasmStateRecord> {
-    let StateInspectionEntity::DomainNode(entity) = state.entity else {
-        panic!("WASM entity")
-    };
-    let StateInspectionResult::Page(page) = state.result else {
-        panic!("WASM page")
-    };
-    let mut records = vec![WasmStateRecord::Started {
-        entity,
-        binding: page.wasm_binding.assured("WASM binding"),
-        unit_count: page.unit_count,
-        statement,
-        format,
-    }];
-    for mut unit in page.units {
-        let unit_id = unit.unit;
-        let state = unit.wasm.as_mut().assured("WASM unit");
-        let entries = std::mem::take(&mut state.branches);
-        records.push(WasmStateRecord::Unit(Box::new(unit)));
-        records.extend(entries.into_iter().map(|entry| WasmStateRecord::Branch {
-            unit: unit_id,
-            entry: Box::new(entry),
-            continuation: cursor.to_owned(),
-        }));
-    }
-    records.push(WasmStateRecord::Completed {
-        counts: page.counts,
-        continuation: page.continuation,
-    });
-    records
-}
-
-fn round_trip_wasm_state(state: StateInspection) -> crate::CommandOutcome {
-    let mut buffered = BufferedWasmStateRead::default();
-    let limits = SessionLimits::DEFAULT;
-    for record in wasm_records(
-        state,
-        WasmStateInspectionFormat::Jsonl,
-        0,
-        "each-entry-position",
-    ) {
-        let body = ReplyBody::WasmStateRecord(Box::new(record));
-        let decoded = round_trip_reply(&Reply {
-            request_id: request(1),
-            body: body.clone(),
-        });
-        assert_eq!(decoded.body, body);
-        let ReplyBody::WasmStateRecord(record) = decoded.body else {
-            panic!("a state record")
-        };
-        buffered
-            .push(*record, &limits)
-            .assured("the complete read is ordered and bounded");
-    }
-    let mut outcome = command_outcome(CommandDisposition::Completed {
-        already_existed: false,
-    });
-    outcome.statements.clear();
-    buffered
-        .finish(&mut outcome)
-        .assured("the terminal result completes the read");
-    outcome
-}
-
-#[test]
-fn a_wasm_read_announces_its_requested_presentation() {
-    for &format in super::stream::ALL_WASM_INSPECTION_FORMATS {
-        let records = wasm_records(wasm_inspection(), format, 7, "position");
-        let body = ReplyBody::WasmStateRecord(Box::new(records[0].clone()));
-        let reply = Reply {
-            request_id: request(1),
-            body,
-        };
-        assert_eq!(round_trip_reply(&reply), reply);
-    }
-}
-
-#[test]
-fn a_stream_checks_branch_order_and_counts_without_buffering_the_page() {
-    let records = wasm_records(
-        wasm_inspection(),
-        WasmStateInspectionFormat::Jsonl,
-        0,
-        "resume",
-    );
-    let [started, unit, first, second, completed] = records.as_slice() else {
-        panic!("the sample has one unit and two returned branches");
-    };
-    let limits = SessionLimits::DEFAULT;
-    let mut read = WasmStateReadSequence::default();
-    assert!(read.accept(first, &limits).is_err());
-    for record in [started, unit, second] {
-        read.accept(record, &limits)
-            .assured("an ordered read prefix");
-    }
-    assert!(read.accept(first, &limits).is_err());
-    let wrong_counts = WasmStateRecord::Completed {
-        counts: StateInspectionCounts::default(),
-        continuation: None,
-    };
-    assert!(read.accept(&wrong_counts, &limits).is_err());
-    read.accept(completed, &limits)
-        .assured("a completed page keeps complete counts even when a branch was omitted");
-    assert!(read.accept(completed, &limits).is_err());
-}
-
-#[test]
-fn a_cut_wasm_read_keeps_its_completed_records_and_typed_refusal() {
-    let state = wasm_inspection();
-    let mut read = BufferedWasmStateRead::default();
-    let records = wasm_records(state.clone(), WasmStateInspectionFormat::Jsonl, 0, "resume");
-    for record in records.into_iter().take(3) {
-        read.push(record, &SessionLimits::DEFAULT)
-            .assured("the read delivered its first branch");
-    }
-    let refusal = StateInspection {
-        entity: state.entity,
-        result: StateInspectionResult::Rejected(StateInspectionRejection::Deadline.into()),
-    };
-    let mut terminal = command_outcome(CommandDisposition::Failed);
-    terminal.statements.clear();
-    terminal.message = serde_json::to_string(&refusal).assured("a refusal is one JSON line");
-    terminal.state = Some(Box::new(refusal.clone()));
-    read.finish(&mut terminal)
-        .assured("the terminal refusal completes the command");
-    assert_eq!(terminal.state.as_deref(), Some(&refusal));
-    let records: Vec<serde_json::Value> = terminal
-        .message
-        .lines()
-        .map(|line| serde_json::from_str(line).assured("each complete record parses independently"))
-        .collect();
-    assert_eq!(records.len(), 4);
-    assert_eq!(records[0]["type"], "read");
-    assert_eq!(records[1]["type"], "unit");
-    assert_eq!(records[2]["type"], "branch");
-    assert_eq!(records[2]["continuation"], "resume");
-    assert_eq!(records[3]["rejection"], "deadline");
 }
 
 fn outcome(state: StateInspection) -> crate::CommandOutcome {
@@ -486,10 +253,8 @@ fn license_page(section: StateInspectionSection, rows: usize) -> StateInspection
                 },
                 counts,
                 sections: vec![section],
-                wasm: None,
             }],
             continuation: None,
-            wasm_binding: None,
         }),
     }
 }
@@ -601,7 +366,7 @@ fn a_license_summary_renders_one_line_per_typed_cell() {
 fn a_projection_within_a_limit_is_whole_when_it_fits_and_stops_at_the_limit_otherwise() {
     let pages = [
         inspection(u64::MAX),
-        wasm_inspection(),
+        wasm_state_table_inspection(),
         license_capabilities(&[("licensing.dummy", "enabled", None)]),
     ];
     for state in pages {
@@ -752,7 +517,7 @@ fn bolero_state_inspection_envelope_round_trips() {
                     arbitrary.name::<nervix_models::RelayName>(),
                 )),
             };
-            match arbitrary.entropy().byte() % 5 {
+            match arbitrary.entropy().byte() % 6 {
                 0 => {
                     let reason = codec::ALL_STATE_INSPECTION_REJECTIONS[arbitrary.entropy().index(
                         std::num::NonZeroUsize::new(codec::ALL_STATE_INSPECTION_REJECTIONS.len())
@@ -791,6 +556,33 @@ fn bolero_state_inspection_envelope_round_trips() {
                             .entropy()
                             .flag()
                             .then(|| arbitrary.non_empty_string());
+                    }
+                }
+                4 => {
+                    state = wasm_state_table_inspection();
+                    if let StateInspectionResult::Table(table) = &mut state.result {
+                        let reason = codec::ALL_STATE_TABLE_BRANCH_FAILURE_REASONS[arbitrary
+                            .entropy()
+                            .index(
+                                std::num::NonZeroUsize::new(
+                                    codec::ALL_STATE_TABLE_BRANCH_FAILURE_REASONS.len(),
+                                )
+                                .assured("the branch failure reason catalog is nonempty"),
+                            )];
+                        let branch_fingerprint = arbitrary.entropy().flag().then(|| {
+                            BranchKeyFingerprint::new(std::array::from_fn(|_| {
+                                arbitrary.entropy().byte()
+                            }))
+                        });
+                        let detail = arbitrary
+                            .entropy()
+                            .flag()
+                            .then(|| arbitrary.non_empty_string());
+                        table.branch_failures = vec![StateTableBranchFailure {
+                            branch_fingerprint,
+                            reason,
+                            detail,
+                        }];
                     }
                 }
                 _ => {
@@ -878,855 +670,81 @@ fn watermark_positions_must_name_distinct_required_public_datetime_columns() {
 }
 
 #[test]
-fn a_wasm_state_stream_round_trips_every_typed_fact_beside_its_json_lines_and_text() {
-    let original = wasm_inspection();
-    let decoded = round_trip_wasm_state(original.clone());
-    let lines: Vec<serde_json::Value> = decoded
-        .message
-        .lines()
-        .map(|line| serde_json::from_str(line).assured("every complete line is one JSON document"))
-        .collect();
+fn wasm_state_table_branch_failures_round_trip_and_render() {
+    let state = wasm_state_table_inspection();
+    let original = outcome(state.clone());
+    let decoded = round_trip_reply(&Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(original.clone())),
+    });
+    assert_eq!(decoded.body, ReplyBody::Command(Box::new(original)));
+
+    let text = state.display_text().assured("WASM table renders text");
+    assert!(text.contains("table: entries\n"), "{text}");
+    assert!(text.contains("\"state.secret_tag\":\"<masked>\""), "{text}");
+    assert!(
+        text.contains(&format!(
+            "branch failure: branch={} reason=trap: guest trapped during scan\n",
+            "02".repeat(32)
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("branch failure: branch=unparametrized reason=limit_exceeded\n"),
+        "{text}"
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_str(&state.to_json()).assured("WASM table renders JSON");
+    assert_eq!(json["outcome"], "table");
     assert_eq!(
-        lines
-            .iter()
-            .map(|value| value["type"].as_str().assured("a record type"))
-            .collect::<Vec<_>>(),
-        ["read", "unit", "branch", "branch", "complete"]
-    );
-    assert_eq!(lines[2]["continuation"], "each-entry-position");
-    assert_eq!(lines[4]["continuation"], "next-wasm-position");
-    let state = decoded.state.assured("the command inspected state");
-    assert_eq!(*state, original);
-    let json: serde_json::Value = serde_json::from_str(&state.to_json())
-        .assured("a typed read can be projected as one document");
-    assert_eq!(json["wasm_binding"]["resource"], "wasm_reset_guest");
-    assert_eq!(json["wasm_binding"]["version"], 1);
-    let wasm = &json["units"][0]["wasm"];
-    assert_eq!(wasm["default_generation"], 1);
-    assert_eq!(wasm["entries"], 3);
-    assert_eq!(wasm["reset"]["scope"]["kind"], "branch");
-    assert_eq!(wasm["reset"]["scope"]["branch"], "01".repeat(32));
-    assert_eq!(wasm["reset"]["phase"], "ready");
-    assert_eq!(wasm["reset"]["reason"], "transaction");
-    assert_eq!(wasm["reset"]["readiness"], "ready");
-    assert_eq!(
-        wasm["checkpoints"],
-        serde_json::json!({
-            "total": 2,
-            "empty": 0,
-            "awaiting_storage": 1,
-            "awaiting_replicas": 2,
-            "failed": 1,
-        })
-    );
-    assert_eq!(wasm["published_revision"], 4);
-    assert_eq!(wasm["persisted_revision"], 4);
-    assert_eq!(
-        wasm["replicas"],
-        serde_json::json!([
-            { "node": "node_b", "replicated_revision": 4 },
-            { "node": "node_c", "replicated_revision": 3 },
-        ])
-    );
-    assert_eq!(wasm["recoveries"]["recovered"], 1);
-    assert_eq!(wasm["branches"][0]["recovery"], serde_json::Value::Null);
-    assert_eq!(
-        wasm["branches"][1]["checkpoint"],
-        serde_json::json!({
-            "generation": 1,
-            "published_revision": 3,
-            "persisted_revision": 2,
-            "replicas": [
-                { "node": "node_b", "replicated_revision": 2 },
-                { "node": "node_c", "replicated_revision": null },
-            ],
-            "latest_save_failed": true,
-        })
-    );
-    assert_eq!(
-        wasm["branches"][1]["recovery"]["rejection"],
-        "application_state"
-    );
-    assert_eq!(wasm["branches"][1]["recovery"]["outcome"], "recovered");
-    let described = &wasm["branches"][0]["description"];
-    assert_eq!(described["generation"], 2);
-    assert_eq!(described["revision"], 4);
-    assert_eq!(described["outcome"], "described");
-    assert_eq!(described["failure"], serde_json::Value::Null);
-    let section = &described["sections"][0];
-    assert_eq!(section["name"], "counters");
-    assert_eq!(section["rows"], 1);
-    assert_eq!(section["fields"][0]["name"], "count");
-    assert_eq!(section["fields"][0]["type"], "U32");
-    assert_eq!(section["fields"][0]["optional"], false);
-    assert_eq!(section["fields"][0]["sensitive"], true);
-    assert_eq!(section["fields"][1]["type"], "VEC<DATETIME>");
-    assert_eq!(section["fields"][1]["optional"], true);
-    assert_eq!(section["fields"][1]["sensitive"], true);
-    let failed = &wasm["branches"][1]["description"];
-    assert_eq!(failed["generation"], 1);
-    assert_eq!(failed["revision"], 3);
-    assert_eq!(failed["outcome"], "failed");
-    assert_eq!(failed["sections"], serde_json::Value::Null);
-    assert_eq!(failed["failure"]["stage"], "state_description");
-    assert_eq!(failed["failure"]["diagnostic"], WASM_RENDER_DIAGNOSTIC);
-    let text = state.display_text().assured("WASM facts render");
-    let described_line = format!(
-        "guest state branch={} generation=2 revision=4: values withheld, guest state is always \
-         sensitive",
-        "01".repeat(32)
-    );
-    let section_line = format!(
-        "guest section branch={} name=counters rows=1 fields=count U32, window VEC<DATETIME> \
-         OPTIONAL",
-        "01".repeat(32)
-    );
-    let failed_line = format!(
-        "guest state branch={} generation=1 revision=3: render failed at STATE_DESCRIPTION: \
-         {WASM_RENDER_DIAGNOSTIC}",
+        json["branch_failures"][0]["branch_fingerprint"],
         "02".repeat(32)
     );
-    for line in [
-        "binding: resource=wasm_reset_guest version=1 file=processors/filter_even.wasm",
-        "state default generation: 1\nstate reset: READY, branch, generation 2\nstate reset \
-         reason: TRANSACTION\nstate reset readiness: READY",
-        "rejected state recoveries: attempted=0 recovered=1 failed=0\nstate structures: 2",
-        "checkpoints awaiting local storage: 1\ncheckpoints awaiting replicas: 2\nfailed \
-         checkpoints: 1",
-        "published revision: 4\npersisted revision: 4\nreplica node_b replicated revision: \
-         4\nreplica node_c replicated revision: 3",
-        "generation=2 published_revision=4 persisted_revision=4 \
-         replicated_revisions=node_b:4,node_c:3 latest_save_failed=false",
-        "generation=1 published_revision=3 persisted_revision=2 \
-         replicated_revisions=node_b:2,node_c:none latest_save_failed=true",
-        "generation=1, application state rejected, recovered",
-        &described_line,
-        &section_line,
-        &failed_line,
-        "continuation: next-wasm-position",
-    ] {
-        assert!(text.contains(line), "{line} in {text}");
-    }
-}
-
-#[test]
-fn every_render_stage_has_a_lossless_wire_variant_and_a_section_keeps_every_field() {
-    let mut cases = Vec::new();
-    for &stage in wasm::ALL_WASM_GUEST_STATE_RENDER_STAGES {
-        let mut state = wasm_inspection();
-        let StateInspectionResult::Page(page) = &mut state.result else {
-            panic!("page");
-        };
-        let unit = page.units[0].wasm.as_mut().assured("WASM facts");
-        unit.branches[0].description = Some(WasmGuestStateDescription {
-            generation: generation(2),
-            revision: None,
-            render: WasmGuestStateRender::Failed {
-                stage,
-                diagnostic: "render failed".to_string(),
-            },
-        });
-        cases.push(state);
-    }
-    let mut every_type = wasm_inspection();
-    let StateInspectionResult::Page(page) = &mut every_type.result else {
-        panic!("page");
-    };
-    let unit = page.units[0].wasm.as_mut().assured("WASM facts");
-    let mut fields = Vec::new();
-    // A guest declares no DECIMAL, so its description names every scalar type without parameters.
-    for (index, kind) in nervix_models::ScalarKind::ALL.into_iter().enumerate() {
-        let Some(ty) = kind.parameterless() else {
-            continue;
-        };
-        fields.push(WasmGuestStateField {
-            name: name(&format!("scalar_{index}")),
-            ty,
-            optional: index % 2 == 0,
-        });
-    }
-    fields.push(WasmGuestStateField {
-        name: name("nested"),
-        ty: ParseAsType::Array {
-            element: Box::new(ParseAsType::Vec {
-                element: Box::new(ParseAsType::Bytes),
-            }),
-            len: std::num::NonZeroU32::new(3).assured("a literal array length"),
-        },
-        optional: false,
-    });
-    unit.branches[0].description = Some(WasmGuestStateDescription {
-        generation: generation(2),
-        revision: NonZeroU64::new(4),
-        render: WasmGuestStateRender::Described {
-            sections: vec![
-                WasmGuestStateSection {
-                    name: name("every_type"),
-                    fields,
-                    rows: usize::from(u16::MAX),
-                },
-                wasm_guest_section(),
-            ],
-        },
-    });
-    cases.push(every_type);
-    let mut no_state = wasm_inspection();
-    let StateInspectionResult::Page(page) = &mut no_state.result else {
-        panic!("page");
-    };
-    let unit = page.units[0].wasm.as_mut().assured("WASM facts");
-    unit.branches[0].description = Some(WasmGuestStateDescription {
-        generation: generation(2),
-        revision: NonZeroU64::new(4),
-        render: WasmGuestStateRender::Described {
-            sections: Vec::new(),
-        },
-    });
-    cases.push(no_state);
-    for state in cases {
-        assert_eq!(
-            round_trip_wasm_state(state.clone()).state.as_deref(),
-            Some(&state)
-        );
-    }
-}
-
-#[test]
-fn a_description_beside_no_checkpoint_is_refused() {
-    let mut orphaned = wasm_inspection();
-    let StateInspectionResult::Page(page) = &mut orphaned.result else {
-        panic!("page");
-    };
-    let unit = page.units[0].wasm.as_mut().assured("WASM facts");
-    unit.branches[1].checkpoint = None;
-    assert!(encoded_wasm_branch_entry_bytes(&unit.branches[1], &SessionLimits::DEFAULT).is_err());
-}
-
-#[test]
-fn an_entry_measures_its_description_on_top_of_its_own_facts() {
-    let limits = SessionLimits::DEFAULT;
-    let state = wasm_inspection();
-    let StateInspectionResult::Page(page) = &state.result else {
-        panic!("page");
-    };
-    let unit = page.units[0].wasm.as_ref().assured("WASM facts");
-    let described = unit.branches[0].clone();
-    let mut bare = described.clone();
-    bare.description = None;
-    let described_bytes =
-        encoded_wasm_branch_entry_bytes(&described, &limits).assured("a bounded entry encodes");
-    let bare_bytes =
-        encoded_wasm_branch_entry_bytes(&bare, &limits).assured("a bounded entry encodes");
-    assert!(bare_bytes <= max_encoded_wasm_branch_entry_bytes(2));
-    assert!(described_bytes > bare_bytes);
-}
-
-#[test]
-fn every_wasm_save_reset_and_recovery_variant_has_a_lossless_wire_variant() {
-    let mut cases = Vec::new();
-    for latest_save_failed in [false, true] {
-        for &readiness in wasm::ALL_WASM_RESET_READINESS {
-            let mut state = wasm_inspection();
-            let StateInspectionResult::Page(page) = &mut state.result else {
-                panic!("page");
-            };
-            let unit = page.units[0].wasm.as_mut().assured("WASM facts");
-            unit.branches[0]
-                .checkpoint
-                .as_mut()
-                .assured("a checkpoint")
-                .latest_save_failed = latest_save_failed;
-            unit.reset.as_mut().assured("a reset").readiness = readiness;
-            cases.push(state);
-        }
-    }
-    for &reason in wasm::ALL_WASM_RESET_REASONS {
-        for scope in [
-            WasmStateResetScope::Unparametrized,
-            WasmStateResetScope::Branch(BranchKeyFingerprint::new([9; 32])),
-            WasmStateResetScope::AllBranches,
-        ] {
-            for &phase in wasm::ALL_WASM_RESET_PHASES {
-                let mut state = wasm_inspection();
-                let StateInspectionResult::Page(page) = &mut state.result else {
-                    panic!("page");
-                };
-                let unit = page.units[0].wasm.as_mut().assured("WASM facts");
-                let mut reset = WasmStateReset::publishing(reference("reset-0002"), scope, reason);
-                if phase == nervix_models::WasmStateResetPhase::Ready {
-                    reset.mark_ready();
-                }
-                unit.reset.as_mut().assured("a reset").reset = reset;
-                cases.push(state);
-            }
-        }
-    }
-    for &outcome_kind in wasm::ALL_WASM_RECOVERY_OUTCOMES {
-        for &rejection in wasm::ALL_WASM_SAVED_STATE_REJECTIONS {
-            let mut state = wasm_inspection();
-            let StateInspectionResult::Page(page) = &mut state.result else {
-                panic!("page");
-            };
-            let unit = page.units[0].wasm.as_mut().assured("WASM facts");
-            let recovery = unit.branches[1].recovery.as_mut().assured("a recovery");
-            recovery.outcome = outcome_kind;
-            recovery.rejection = rejection;
-            cases.push(state);
-        }
-    }
-    let mut unparametrized = wasm_inspection();
-    let StateInspectionResult::Page(page) = &mut unparametrized.result else {
-        panic!("page");
-    };
-    let unit = page.units[0].wasm.as_mut().assured("WASM facts");
-    unit.reset = None;
-    unit.branches.truncate(1);
-    unit.branches[0].branch = None;
-    unit.progress = WasmStateProgress {
-        published_revision: None,
-        persisted_revision: None,
-        replicas: Vec::new(),
-    };
-    unit.branches[0].checkpoint = Some(WasmCheckpointState {
-        generation: generation(u64::MAX),
-        published_revision: None,
-        persisted_revision: None,
-        replicas: Vec::new(),
-        latest_save_failed: false,
-    });
-    cases.push(unparametrized);
-    for state in cases {
-        assert_eq!(
-            round_trip_wasm_state(state.clone()).state.as_deref(),
-            Some(&state)
-        );
-    }
-}
-
-#[test]
-fn wasm_branch_entries_are_strictly_ordered_bounded_and_carry_state() {
-    let mut reordered = wasm_inspection();
-    let StateInspectionResult::Page(page) = &mut reordered.result else {
-        panic!("page");
-    };
-    page.units[0]
-        .wasm
-        .as_mut()
-        .assured("WASM facts")
-        .branches
-        .reverse();
-    let mut overcounted = wasm_inspection();
-    let StateInspectionResult::Page(page) = &mut overcounted.result else {
-        panic!("page");
-    };
-    page.units[0].wasm.as_mut().assured("WASM facts").entries = 1;
-    for state in [reordered, overcounted] {
-        let mut read = BufferedWasmStateRead::default();
-        let records = wasm_records(state, WasmStateInspectionFormat::Text, 0, "position");
-        assert!(
-            records
-                .into_iter()
-                .try_for_each(|record| read.push(record, &SessionLimits::DEFAULT))
-                .is_err()
-        );
-    }
-}
-
-#[test]
-fn every_largest_wasm_branch_entry_fits_its_encoded_bound() {
-    let limits = SessionLimits::DEFAULT;
-    let longest = reference(&"r".repeat(128));
-    let count = 64_usize;
-    for index in 0..count {
-        let assigned = index % 9;
-        let mut replicas = Vec::with_capacity(assigned);
-        for replica in 0..assigned {
-            replicas.push(WasmReplicaProgress {
-                node: name(&format!("{}{replica}", "n".repeat(MAX_NAME_LEN - 1))),
-                replicated_revision: Some(NonZeroU64::MAX),
-            });
-        }
-        let mut fingerprint = [0xff; 32];
-        fingerprint[..8].copy_from_slice(
-            &u64::try_from(index)
-                .assured("an index fits u64")
-                .to_be_bytes(),
-        );
-        let entry = WasmBranchStateInspection {
-            branch: Some(BranchKeyFingerprint::new(fingerprint)),
-            checkpoint: Some(WasmCheckpointState {
-                generation: generation(u64::MAX),
-                published_revision: Some(NonZeroU64::MAX),
-                persisted_revision: Some(NonZeroU64::MAX),
-                replicas,
-                latest_save_failed: true,
-            }),
-            recovery: Some(WasmRecoveryInspection {
-                generation: generation(u64::MAX),
-                rejection: WasmSavedStateRejection::SnapshotEnvelope,
-                request: longest.clone(),
-                outcome: WasmStateRecoveryOutcome::Attempted,
-            }),
-            description: None,
-        };
-        let bytes = encoded_wasm_branch_entry_bytes(&entry, &limits).assured("a bounded entry");
-        let bound = max_encoded_wasm_branch_entry_bytes(assigned);
-        assert!(
-            bytes <= bound,
-            "a largest entry with {assigned} replicas took {bytes} of {bound} bytes"
-        );
-    }
-}
-
-/// Hand-built unit and branch tables to test what a peer can send that the encoder never writes.
-struct CraftedUnit {
-    default_generation: u64,
-    reset: Option<CraftedReset>,
-    entries: u64,
-    progress: CraftedProgress,
-    branches: Vec<CraftedEntry>,
-}
-
-/// The revisions of a unit or of a branch's newest save, with one replica.
-struct CraftedProgress {
-    published_revision: u64,
-    persisted_revision: u64,
-    replica: &'static str,
-    replicated_revision: u64,
-}
-
-impl CraftedProgress {
-    fn valid() -> Self {
-        Self {
-            published_revision: 3,
-            persisted_revision: 2,
-            replica: "node_b",
-            replicated_revision: 1,
-        }
-    }
-
-    fn replicas<'fbb>(
-        &self,
-        fbb: &mut flatbuffers::FlatBufferBuilder<'fbb>,
-    ) -> flatbuffers::WIPOffset<
-        flatbuffers::Vector<
-            'fbb,
-            flatbuffers::ForwardsUOffset<crate::wire::WasmReplicaFacts<'fbb>>,
-        >,
-    > {
-        let node = fbb.create_string(self.replica);
-        let replica = crate::wire::WasmReplicaFacts::create(
-            fbb,
-            &crate::wire::WasmReplicaFactsArgs {
-                node: Some(node),
-                replicated_revision: Some(self.replicated_revision),
-            },
-        );
-        fbb.create_vector(&[replica])
-    }
-}
-
-struct CraftedReset {
-    generation: u64,
-    scope: crate::wire::WasmStateScope,
-}
-
-struct CraftedEntry {
-    branch: u8,
-    checkpoint: Option<CraftedCheckpoint>,
-    recovery_generation: Option<u64>,
-    /// A guest-state description of one `counters` section whose one `count` field is sensitive
-    /// as given, or none.
-    guest_field_sensitive: Option<bool>,
-}
-
-struct CraftedCheckpoint {
-    generation: u64,
-    progress: CraftedProgress,
-}
-
-impl CraftedUnit {
-    /// Two ordered branch entries with a checkpoint and a recovery, and a ready unparametrized reset.
-    fn valid() -> Self {
-        Self {
-            default_generation: 1,
-            reset: Some(CraftedReset {
-                generation: 2,
-                scope: crate::wire::WasmStateScope::WasmUnparametrizedScope,
-            }),
-            entries: 2,
-            progress: CraftedProgress::valid(),
-            branches: vec![
-                CraftedEntry {
-                    branch: 1,
-                    checkpoint: Some(CraftedCheckpoint {
-                        generation: 2,
-                        progress: CraftedProgress::valid(),
-                    }),
-                    recovery_generation: None,
-                    guest_field_sensitive: Some(true),
-                },
-                CraftedEntry {
-                    branch: 2,
-                    checkpoint: None,
-                    recovery_generation: Some(1),
-                    guest_field_sensitive: None,
-                },
-            ],
-        }
-    }
-
-    fn decode(
-        &self,
-    ) -> Result<WasmUnitStateInspection, error_stack::Report<crate::WireDecodeError>> {
-        use crate::wire;
-        let mut fbb = flatbuffers::FlatBufferBuilder::new();
-        let reset = match &self.reset {
-            Some(crafted) => {
-                let request = fbb.create_string("reset-0003");
-                let scope = wire::WasmUnparametrizedScope::create(
-                    &mut fbb,
-                    &wire::WasmUnparametrizedScopeArgs {},
-                );
-                Some(wire::WasmResetFacts::create(
-                    &mut fbb,
-                    &wire::WasmResetFactsArgs {
-                        request: Some(request),
-                        scope_type: crafted.scope,
-                        scope: Some(scope.as_union_value()),
-                        phase: Some(wire::WasmResetPhase::Ready),
-                        reason: Some(wire::WasmResetReason::Operator),
-                        generation: crafted.generation,
-                        readiness: Some(wire::WasmResetReadiness::Ready),
-                    },
-                ))
-            }
-            None => None,
-        };
-        let mut branches = Vec::new();
-        for crafted in &self.branches {
-            let mut fbb = flatbuffers::FlatBufferBuilder::new();
-            let bytes = fbb.create_vector(&[crafted.branch; 32]);
-            let branch =
-                wire::Fingerprint::create(&mut fbb, &wire::FingerprintArgs { bytes: Some(bytes) });
-            let checkpoint = match &crafted.checkpoint {
-                Some(checkpoint) => {
-                    let progress = &checkpoint.progress;
-                    let replicas = progress.replicas(&mut fbb);
-                    Some(wire::WasmCheckpointFacts::create(
-                        &mut fbb,
-                        &wire::WasmCheckpointFactsArgs {
-                            generation: checkpoint.generation,
-                            published_revision: Some(progress.published_revision),
-                            persisted_revision: Some(progress.persisted_revision),
-                            replicas: Some(replicas),
-                            latest_save_failed: false,
-                        },
-                    ))
-                }
-                None => None,
-            };
-            let recovery = match crafted.recovery_generation {
-                Some(generation) => {
-                    let request = fbb.create_string("recovery-0003");
-                    Some(wire::WasmRecoveryFacts::create(
-                        &mut fbb,
-                        &wire::WasmRecoveryFactsArgs {
-                            generation,
-                            rejection: Some(wire::WasmSavedStateRejection::ApplicationState),
-                            request: Some(request),
-                            outcome: Some(wire::WasmRecoveryOutcome::Recovered),
-                        },
-                    ))
-                }
-                None => None,
-            };
-            let description = match crafted.guest_field_sensitive {
-                Some(sensitive) => {
-                    let scalar = wire::ScalarFieldType::create(
-                        &mut fbb,
-                        &wire::ScalarFieldTypeArgs {
-                            scalar: Some(wire::ScalarType::U32),
-                        },
-                    );
-                    let field_type = wire::FieldType::create(
-                        &mut fbb,
-                        &wire::FieldTypeArgs {
-                            shape_type: wire::FieldTypeShape::ScalarFieldType,
-                            shape: Some(scalar.as_union_value()),
-                        },
-                    );
-                    let field_name = fbb.create_string("count");
-                    let field = wire::RowField::create(
-                        &mut fbb,
-                        &wire::RowFieldArgs {
-                            name: Some(field_name),
-                            field_type: Some(field_type),
-                            nullable: false,
-                            sensitive,
-                        },
-                    );
-                    let fields = fbb.create_vector(&[field]);
-                    let section_name = fbb.create_string("counters");
-                    let section = wire::WasmGuestStateSection::create(
-                        &mut fbb,
-                        &wire::WasmGuestStateSectionArgs {
-                            name: Some(section_name),
-                            fields: Some(fields),
-                            rows: 1,
-                        },
-                    );
-                    let sections = fbb.create_vector(&[section]);
-                    let described = wire::WasmGuestStateSections::create(
-                        &mut fbb,
-                        &wire::WasmGuestStateSectionsArgs {
-                            sections: Some(sections),
-                        },
-                    );
-                    Some(wire::WasmGuestStateDescription::create(
-                        &mut fbb,
-                        &wire::WasmGuestStateDescriptionArgs {
-                            generation: 2,
-                            revision: Some(3),
-                            render_type: wire::WasmGuestStateRender::WasmGuestStateSections,
-                            render: Some(described.as_union_value()),
-                        },
-                    ))
-                }
-                None => None,
-            };
-            let entry = wire::WasmBranchStateFacts::create(
-                &mut fbb,
-                &wire::WasmBranchStateFactsArgs {
-                    branch: Some(branch),
-                    checkpoint,
-                    recovery,
-                    description,
-                },
-            );
-            fbb.finish_minimal(entry);
-            let table = flatbuffers::root::<wire::WasmBranchStateFacts>(fbb.finished_data())
-                .assured("the branch table verifies");
-            branches.push(wasm::decode_entry(
-                crate::codec::Decoder::new(&SessionLimits::DEFAULT),
-                table,
-            )?);
-        }
-        let checkpoints = wire::WasmCheckpointCounts::create(
-            &mut fbb,
-            &wire::WasmCheckpointCountsArgs {
-                total: 1,
-                empty: 0,
-                awaiting_storage: 1,
-                awaiting_replicas: 1,
-                failed: 0,
-            },
-        );
-        let replicas = self.progress.replicas(&mut fbb);
-        let progress = wire::WasmProgressFacts::create(
-            &mut fbb,
-            &wire::WasmProgressFactsArgs {
-                published_revision: Some(self.progress.published_revision),
-                persisted_revision: Some(self.progress.persisted_revision),
-                replicas: Some(replicas),
-            },
-        );
-        let recoveries = wire::WasmRecoveryCounts::create(
-            &mut fbb,
-            &wire::WasmRecoveryCountsArgs {
-                attempted: 0,
-                recovered: 1,
-                failed: 0,
-            },
-        );
-        let unit = wire::WasmUnitStateFacts::create(
-            &mut fbb,
-            &wire::WasmUnitStateFactsArgs {
-                default_generation: self.default_generation,
-                reset,
-                entries: self.entries,
-                checkpoints: Some(checkpoints),
-                progress: Some(progress),
-                recoveries: Some(recoveries),
-            },
-        );
-        fbb.finish_minimal(unit);
-        let table = flatbuffers::root::<wire::WasmUnitStateFacts>(fbb.finished_data())
-            .assured("every table above is complete, so the buffer verifies");
-        let mut state =
-            wasm::decode_unit(crate::codec::Decoder::new(&SessionLimits::DEFAULT), table)?;
-        state.branches = branches;
-        Ok(state)
-    }
-
-    fn refusal(&self) -> crate::WireDecodeError {
-        match self.decode() {
-            Ok(decoded) => panic!("a malformed unit decoded: {decoded:?}"),
-            Err(error) => error.current_context().clone(),
-        }
-    }
-}
-
-#[test]
-fn a_peer_wasm_unit_table_is_refused_for_what_the_encoder_never_writes() {
-    let decoded = CraftedUnit::valid()
-        .decode()
-        .assured("the well-formed hand-built unit decodes");
-    assert_eq!(decoded.entries, 2);
-    assert_eq!(decoded.branches.len(), 2);
-    assert!(decoded.reset.is_some());
-    let description = decoded.branches[0]
-        .description
-        .as_ref()
-        .assured("the first entry carries a description");
-    assert_eq!(description.sections()[0].fields[0].ty, ParseAsType::U32);
-
-    // Guest state is always sensitive, so a guest section field a peer marks otherwise is refused.
-    let mut public_guest_field = CraftedUnit::valid();
-    public_guest_field.branches[0].guest_field_sensitive = Some(false);
+    assert_eq!(json["branch_failures"][0]["reason"], "trap");
     assert_eq!(
-        public_guest_field.refusal(),
-        crate::WireDecodeError::InvalidValue {
-            field: "WasmGuestStateSection.fields",
-            kind: "sensitive guest section field",
-        }
+        json["branch_failures"][0]["detail"],
+        "guest trapped during scan"
     );
-
-    let generation = |field| crate::WireDecodeError::InvalidValue {
-        field,
-        kind: "nonzero WASM state generation",
-    };
-    let zero_default = CraftedUnit {
-        default_generation: 0,
-        ..CraftedUnit::valid()
-    };
-    assert_eq!(
-        zero_default.refusal(),
-        generation("WasmUnitStateFacts.default_generation")
-    );
-    let mut zero_reset = CraftedUnit::valid();
-    if let Some(reset) = &mut zero_reset.reset {
-        reset.generation = 0;
-    }
-    assert_eq!(
-        zero_reset.refusal(),
-        generation("WasmResetFacts.generation")
-    );
-    let mut undeclared_scope = CraftedUnit::valid();
-    if let Some(reset) = &mut undeclared_scope.reset {
-        reset.scope = crate::wire::WasmStateScope(9);
-    }
-    assert_eq!(
-        undeclared_scope.refusal(),
-        crate::WireDecodeError::UnknownUnionVariant {
-            field: "WasmResetFacts.scope",
-            discriminant: 9,
-        }
-    );
-    let mut zero_checkpoint = CraftedUnit::valid();
-    zero_checkpoint.branches[0].checkpoint = Some(CraftedCheckpoint {
-        generation: 0,
-        progress: CraftedProgress::valid(),
-    });
-    assert_eq!(
-        zero_checkpoint.refusal(),
-        generation("WasmCheckpointFacts.generation")
-    );
-    // A revision a copy holds is never zero, whichever copy it names: an absent one is absent.
-    let zero_published = CraftedProgress {
-        published_revision: 0,
-        ..CraftedProgress::valid()
-    };
-    let zero_persisted = CraftedProgress {
-        persisted_revision: 0,
-        ..CraftedProgress::valid()
-    };
-    let zero_replicated = CraftedProgress {
-        replicated_revision: 0,
-        ..CraftedProgress::valid()
-    };
-    for (progress, of_checkpoint, of_unit) in [
-        (
-            zero_published,
-            "WasmCheckpointFacts.published_revision",
-            "WasmProgressFacts.published_revision",
-        ),
-        (
-            zero_persisted,
-            "WasmCheckpointFacts.persisted_revision",
-            "WasmProgressFacts.persisted_revision",
-        ),
-        (
-            zero_replicated,
-            "WasmReplicaFacts.replicated_revision",
-            "WasmReplicaFacts.replicated_revision",
-        ),
-    ] {
-        let unit = CraftedUnit {
-            progress: CraftedProgress { ..progress },
-            ..CraftedUnit::valid()
-        };
-        assert_eq!(
-            unit.refusal(),
-            crate::WireDecodeError::ZeroValue { field: of_unit }
-        );
-        let mut branch = CraftedUnit::valid();
-        branch.branches[0].checkpoint = Some(CraftedCheckpoint {
-            generation: 2,
-            progress,
-        });
-        assert_eq!(
-            branch.refusal(),
-            crate::WireDecodeError::ZeroValue {
-                field: of_checkpoint
-            }
-        );
-    }
-    let unnamed_replica = CraftedUnit {
-        progress: CraftedProgress {
-            replica: "",
-            ..CraftedProgress::valid()
-        },
-        ..CraftedUnit::valid()
-    };
-    let refusal = unnamed_replica.refusal();
     assert!(
-        matches!(
-            refusal,
-            crate::WireDecodeError::InvalidValue {
-                field: "WasmReplicaFacts.node",
-                ..
-            }
-        ),
-        "{refusal:?}"
+        json["branch_failures"][1]
+            .get("branch_fingerprint")
+            .is_none()
     );
-    let mut zero_recovery = CraftedUnit::valid();
-    zero_recovery.branches[1].recovery_generation = Some(0);
-    assert_eq!(
-        zero_recovery.refusal(),
-        generation("WasmRecoveryFacts.generation")
-    );
+    assert_eq!(json["branch_failures"][1]["reason"], "limit_exceeded");
+    assert!(json["branch_failures"][1].get("detail").is_none());
 
-    let mut stateless = CraftedUnit::valid();
-    stateless.branches[1].recovery_generation = None;
-    let mut orphaned_description = CraftedUnit::valid();
-    orphaned_description.branches[1].guest_field_sensitive = Some(true);
-    for (case, unit) in [
-        ("stateless", stateless),
-        ("orphaned description", orphaned_description),
-    ] {
-        let refusal = unit.refusal();
-        assert!(
-            matches!(
-                refusal,
-                crate::WireDecodeError::InvalidValue {
-                    field: "WasmBranchStateFacts",
-                    ..
-                }
-            ),
-            "{case}: {refusal:?}"
+    for &reason in codec::ALL_STATE_TABLE_BRANCH_FAILURE_REASONS {
+        let mut with_reason = wasm_state_table_inspection();
+        let StateInspectionResult::Table(table) = &mut with_reason.result else {
+            panic!("table");
+        };
+        table.branch_failures = vec![StateTableBranchFailure::new(
+            Some(BranchKeyFingerprint::new([7; 32])),
+            reason,
+            "diagnostic",
+        )];
+        let original = outcome(with_reason);
+        assert_eq!(
+            round_trip_reply(&Reply {
+                request_id: request(1),
+                body: ReplyBody::Command(Box::new(original.clone())),
+            })
+            .body,
+            ReplyBody::Command(Box::new(original))
         );
     }
+
+    let mut empty_detail = wasm_state_table_inspection();
+    let StateInspectionResult::Table(table) = &mut empty_detail.result else {
+        panic!("table");
+    };
+    table.branch_failures[0].detail = Some(String::new());
+    let reply = Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(outcome(empty_detail))),
+    };
+    assert!(reply.encode(&SessionLimits::DEFAULT).is_err());
 }
 
 #[test]
@@ -1752,46 +770,8 @@ fn a_branch_that_saved_nothing_renders_every_revision_as_absent() {
             recovered: 0,
             failed: 0,
         },
-        branches: vec![
-            WasmBranchStateInspection {
-                branch: None,
-                checkpoint: Some(WasmCheckpointState {
-                    generation: generation(1),
-                    published_revision: None,
-                    persisted_revision: None,
-                    replicas: Vec::new(),
-                    latest_save_failed: false,
-                }),
-                recovery: None,
-                description: None,
-            },
-            WasmBranchStateInspection {
-                branch: Some(BranchKeyFingerprint::new([1; 32])),
-                checkpoint: Some(WasmCheckpointState {
-                    generation: generation(1),
-                    published_revision: None,
-                    persisted_revision: None,
-                    replicas: vec![replica("node_b", 0)],
-                    latest_save_failed: true,
-                }),
-                recovery: None,
-                description: None,
-            },
-        ],
+        branches: Vec::new(),
     };
-    assert_eq!(
-        super::wasm::entry_lines(&state),
-        vec![
-            "checkpoint branch=unparametrized generation=1 published_revision=none \
-             persisted_revision=none replicated_revisions=- latest_save_failed=false"
-                .to_string(),
-            format!(
-                "checkpoint branch={} generation=1 published_revision=none \
-                 persisted_revision=none replicated_revisions=node_b:none latest_save_failed=true",
-                "01".repeat(32)
-            ),
-        ]
-    );
     assert_eq!(
         wasm_unit_summary_lines(&state),
         vec![
@@ -1881,6 +861,7 @@ pub(crate) fn state_table_inspection(
             frames: vec![frame],
             rows: 1,
             continuation,
+            branch_failures: Vec::new(),
         }),
     }
 }
@@ -1998,6 +979,7 @@ pub(crate) fn ordering_key_inspection() -> StateInspection {
             frames: vec![frame],
             rows: 1,
             continuation: None,
+            branch_failures: Vec::new(),
         }),
     }
 }
@@ -2081,6 +1063,7 @@ pub(crate) fn correlation_key_inspection() -> StateInspection {
             frames: vec![frame],
             rows: 1,
             continuation: None,
+            branch_failures: Vec::new(),
         }),
     }
 }

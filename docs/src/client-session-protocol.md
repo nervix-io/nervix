@@ -3361,37 +3361,14 @@ answer arrives in consecutive records for that same owner, each within the sessi
 `DescribeParametrizerTotals` carries the complete totals or their typed refusal after the owner
 records. The terminal message gives the complete report in entity and partition order.
 
-A `SHOW WASM PROCESSOR ... STATE` read delivers typed `WasmStateRecord` responses under the
-command's request ID before its one terminal `CommandOutcome`. `WasmStateReadStarted` gives the
-domain node, the zero-based statement index, unit count, presentation and the pinned module's
-`WasmStateBinding` (resource, version and file). A `WasmStateUnitRecord` gives its owner and origin and
-the `WasmUnitStateFacts` summary. Each `WasmStateBranchRecord` carries one branch entry and a
-continuation after it. `WasmStateReadCompleted` supplies complete counts and any final
-continuation. A refusal ends the stream at the records already delivered. A record can use the
-ordinary reply-transfer protocol when it needs more than one frame. The transfer covers only that
-record. A terminal reply after an interrupted transfer discards the incomplete record. The types
-describe the complete facts for each unit:
-the default generation, the latest reset as `WasmResetFacts` (request reference, the `WasmStateScope`
-union of `WasmUnparametrizedScope`, `WasmBranchScope` with its 32-byte `Fingerprint` and
-`WasmAllBranchesScope`, phase, reason, published generation and readiness), the complete entry
-count, `WasmCheckpointCounts`, `WasmProgressFacts` and `WasmRecoveryCounts`, and the returned
-`WasmBranchStateFacts` in strictly increasing branch order. `WasmProgressFacts` holds the newest
-published and persisted revisions among the selected branches and one `WasmReplicaFacts` for each
-scheduled replica, its node and the newest revision it reported. An entry's absent `branch` is the
-unparametrized execution; it carries a `WasmCheckpointFacts` (generation, the branch's own published
-and persisted revisions and `WasmReplicaFacts`, and whether its latest save failed), a
-`WasmRecoveryFacts` (refused generation, rejection, request reference and outcome) or both, never
-neither. A revision that does not exist yet is absent. An entry with a checkpoint also carries a
-`WasmGuestStateDescription`: the generation and optional revision the scratch render
-restored, and the `WasmGuestStateRender` union of `WasmGuestStateSections`, each
-`WasmGuestStateSection` with its name, its `RowField`s and its row count, or
-`WasmGuestStateRenderFailure` with its `WasmGuestStateRenderStage` and diagnostic. Guest state is
-always sensitive, so every guest section field is `sensitive` and no row of a guest section is
-carried. Generations and revisions are positive; a decoder refuses a zero, an unordered or stateless
-entry, more returned entries than the complete count, a description beside no checkpoint, a guest
-section field that is not sensitive, and every undeclared enum value or union member. A WASM read
-has no row sections, so its `rows` and `bytes` counts are zero and `branches` counts the selected
-branches.
+A `SHOW WASM PROCESSOR ... STATE <table>` read returns the same flat `StateTablePage` on
+`CommandOutcome` as every other `SHOW ... STATE` statement — for the built-in `header` table and
+for every table the bound WASM module declares. On `StateTablePage`, the optional
+`branch_failures: [StateTableBranchFailure]` vector records any branch whose WASM guest scan failed
+(each entry carries an optional 32-byte `branch_fingerprint`, a typed
+`StateTableBranchFailureReason`, and an optional non-empty `detail` string) alongside the healthy
+branches' Arrow row frames. Decoders refuse an unknown `StateTableBranchFailureReason` or an empty
+`detail` string when present. Native state tables leave `branch_failures` absent/empty.
 
 The shared host runtime offers the bounded, completed result as `Inspection`. Python, Ruby and
 JVM applications read its typed metadata and lossless JSON through their native binding, using the host guides'

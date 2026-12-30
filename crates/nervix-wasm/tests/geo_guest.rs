@@ -40,6 +40,7 @@ fn field(name: &str, ty: WasmProcessorType) -> WasmProcessorField {
         name: name.to_string(),
         ty,
         optional: false,
+        sensitive: false,
     }
 }
 

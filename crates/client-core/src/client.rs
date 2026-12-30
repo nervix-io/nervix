@@ -25,7 +25,7 @@ use nervix_client_wire::{
     ClientRequest, CommandDisposition, CommandRequest, DescribeRecord, DetachDomainClockRequest,
     DomainClockAttachOutcome, DomainClockDetachOutcome, DomainInfo, InspectTransactionRequest,
     InspectionOutcome, Leadership, ProgressInterval, ReplyBody, SubscribeRequest, SubscriptionType,
-    UnsubscribeRequest, WaitingOperation, WasmStateRecord,
+    UnsubscribeRequest, WaitingOperation,
 };
 use nervix_models::{
     Backup, CommandExecutionReference, CreateSubscription, DomainName, ResourceUploadIdentity,
@@ -55,7 +55,7 @@ use crate::{
     events::{ServerEvent, SubscriptionEvent, SubscriptionRequest},
     exchange::{
         DescribeRecordObserver, EventQueueError, Exchange, ExchangeRequests, RequestObservers,
-        RequestSilence, SessionEvents, Takeover, WaitObserver, WasmRecordObserver,
+        RequestSilence, SessionEvents, Takeover, WaitObserver,
     },
     outcome::{CommandOutcome, Routing},
     recovery_turns::RecoveryTurns,
@@ -618,31 +618,7 @@ impl Client {
         &self,
         query: impl Into<String>,
     ) -> error_stack::Result<CommandOutcome, ClientError> {
-        self.execute_with_wasm_observer(query.into(), None).await
-    }
-
-    /// Executes a command and passes each complete WASM state record to the caller as it arrives.
-    ///
-    /// The callback runs on the session reader and must return promptly. Once it has received a
-    /// record, a lost session ends the call so that delivered records are never replayed
-    /// transparently. The command still returns its terminal success or typed refusal.
-    pub async fn execute_with_wasm_state_records(
-        &self,
-        query: impl Into<String>,
-        output: impl Fn(WasmStateRecord) + Send + Sync + 'static,
-    ) -> error_stack::Result<CommandOutcome, ClientError> {
-        self.execute_with_wasm_observer(
-            query.into(),
-            Some(Arc::new(WasmRecordObserver::new(output))),
-        )
-        .await
-    }
-
-    async fn execute_with_wasm_observer(
-        &self,
-        query: String,
-        output: Option<Arc<WasmRecordObserver>>,
-    ) -> error_stack::Result<CommandOutcome, ClientError> {
+        let query = query.into();
         let route = Self::route(&query);
         let deadline = CallDeadline::starting_now(route.wait_timeout(&self.inner.connector));
         if route.runs_beside_commands() {
@@ -655,8 +631,7 @@ impl Client {
             .bound(self.inner.command_lock.lock())
             .await
             .map_err(|_| Report::new(ClientError::RetryDeadline))?;
-        let mut execution = self.prepare_execution_with_route(query, route).await;
-        execution.observers.wasm_records = output;
+        let execution = self.prepare_execution_with_route(query, route).await;
         self.execute_prepared_after_lock(&execution, &deadline, CallCancellation::NONE)
             .await
     }

@@ -33,15 +33,14 @@ use meticulous::OptionExt as _;
 use nervix_client_wire::{
     AttachDisposition, AttachDomainClockRequest, AttachOutcome, AttachTransactionRequest,
     BackupArchiveStart, BackupDownloadFailed, BackupDownloadMessage, BackupDownloadRequest,
-    BufferedWasmStateRead, CancelRequest, ClientMessage, ClientRequest, CommandDisposition,
-    CommandOutcome, CommandRequest, DetachDomainClockRequest, Diagnostic,
-    DomainClockAttachmentEnded, DomainClockDetachDisposition, DomainClockObserved,
-    DomainClockTicked, LeaderRedirect, Leadership, NodeEndpoints, NoticeLevel, OutcomeOrigin,
-    Reply, ReplyBody, RequestId, RestoreChunk, RestoreReply, RestoreStart, RowSchema, ServerEvent,
-    ServerFrame, ServerMessage, SessionEndReason, SessionLimits, SubscribeDisposition,
-    SubscribeRequest, SubscriptionEnded, SubscriptionHandle, SubscriptionType, TransferAssembly,
-    UnsubscribeDisposition, UnsubscribeRequest, UploadChunk, UploadReply, UploadStart,
-    VerifiedFrame,
+    CancelRequest, ClientMessage, ClientRequest, CommandDisposition, CommandOutcome,
+    CommandRequest, DetachDomainClockRequest, Diagnostic, DomainClockAttachmentEnded,
+    DomainClockDetachDisposition, DomainClockObserved, DomainClockTicked, LeaderRedirect,
+    Leadership, NodeEndpoints, NoticeLevel, OutcomeOrigin, Reply, ReplyBody, RequestId,
+    RestoreChunk, RestoreReply, RestoreStart, RowSchema, ServerEvent, ServerFrame, ServerMessage,
+    SessionEndReason, SessionLimits, SubscribeDisposition, SubscribeRequest, SubscriptionEnded,
+    SubscriptionHandle, SubscriptionType, TransferAssembly, UnsubscribeDisposition,
+    UnsubscribeRequest, UploadChunk, UploadReply, UploadStart, VerifiedFrame,
     grpc::{
         ClientBackupDownloadCodec, ClientExchangeCodec, ClientRestoreCodec, ClientUploadCodec,
         DOWNLOAD_BACKUP_PATH, EXCHANGE_PATH, FrameDecoder, RESTORE_BACKUP_PATH,
@@ -179,7 +178,6 @@ pub(crate) struct TestSession {
     outstanding: BTreeSet<RequestId>,
     replies: BTreeMap<RequestId, ReplyBody>,
     transfers: BTreeMap<RequestId, TransferAssembly>,
-    wasm_reads: BTreeMap<RequestId, BufferedWasmStateRead>,
     subscriptions: HashMap<SubscriptionHandle, OpenSubscription>,
     /// Generations a reply deleted or an event ended. No frame about one of them may follow.
     closed_subscriptions: HashSet<SubscriptionHandle>,
@@ -322,7 +320,6 @@ pub(crate) async fn open_session_on_channel(
         outstanding: BTreeSet::new(),
         replies: BTreeMap::new(),
         transfers: BTreeMap::new(),
-        wasm_reads: BTreeMap::new(),
         subscriptions: HashMap::new(),
         closed_subscriptions: HashSet::new(),
         frames_outside_lifetime: Vec::new(),
@@ -1005,29 +1002,13 @@ impl TestSession {
     }
 
     fn file_reply(&mut self, reply: Reply) -> io::Result<()> {
-        let Reply {
-            request_id,
-            mut body,
-        } = reply;
-        if let ReplyBody::WasmStateRecord(record) = body {
-            return self
-                .wasm_reads
-                .entry(request_id)
-                .or_default()
-                .push(*record, &self.limits)
-                .map_err(io::Error::other);
-        }
+        let Reply { request_id, body } = reply;
         // A streamed DESCRIBE's parts precede its terminal outcome, which repeats the complete
         // description, so a raw session files only that outcome.
         if let ReplyBody::DescribeRecord(_) = body {
             return Ok(());
         }
         self.transfers.remove(&request_id);
-        if let Some(read) = self.wasm_reads.remove(&request_id)
-            && let ReplyBody::Command(outcome) = &mut body
-        {
-            read.finish(outcome).map_err(io::Error::other)?;
-        }
         match &body {
             ReplyBody::Subscribe(outcome) => {
                 if let SubscribeDisposition::Opened(opened) = &outcome.disposition {

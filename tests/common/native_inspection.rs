@@ -115,10 +115,8 @@ pub fn page(unit: Unit, stage: StateInspectionStage, value: u64) -> StateInspect
                     omitted_rows: 1,
                     watermarks: Some(StateWatermarkColumns { low: 3, high: 4 }),
                 }],
-                wasm: None,
             }],
             continuation: Some("opaque\0position".to_owned()),
-            wasm_binding: None,
         }),
     }
 }
@@ -165,6 +163,7 @@ pub fn table(parametrized: bool, value: u64) -> StateInspection {
         frames: vec![frame],
         rows: 1,
         continuation: Some("opaque\0table".to_owned()),
+        branch_failures: Vec::new(),
     };
     let schema = page.row_schema();
     page.frames[0]

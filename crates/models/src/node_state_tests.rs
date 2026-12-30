@@ -185,6 +185,7 @@ fn every_kind_offers_exactly_its_own_state_tables() {
             ModelKind::Correlator => &["left", "right"],
             ModelKind::WindowProcessor => &["rows", "header", "accumulators"],
             ModelKind::Inferencer => &["header", "state"],
+            ModelKind::WasmProcessor => &["header"],
             ModelKind::Schema
             | ModelKind::WireJsonSchema
             | ModelKind::WireCborSchema
@@ -200,7 +201,6 @@ fn every_kind_offers_exactly_its_own_state_tables() {
             | ModelKind::Reingestor
             | ModelKind::Lookup
             | ModelKind::Junction
-            | ModelKind::WasmProcessor
             | ModelKind::Emitter
             | ModelKind::Placement
             | ModelKind::Udf => &[],

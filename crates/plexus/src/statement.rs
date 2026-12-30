@@ -166,8 +166,6 @@ pub fn statement_parser<'src>()
             .map(Statement::ShowRelayMaterializedState),
         crate::show_processor_state::show_processor_state_parser()
             .map(Statement::ShowProcessorState),
-        crate::show_processor_state::show_wasm_processor_state_parser()
-            .map(Statement::ShowWasmProcessorState),
         crate::change_state::change_state_parser().map(Statement::ChangeState),
         crate::udf::describe_udf_parser().map(Statement::DescribeUdf),
         crate::udf::show_udfs_parser().map(Statement::ShowUdfs),
@@ -220,9 +218,7 @@ pub fn suggest_statement(input: &str, cursor: usize) -> Vec<String> {
             .verified("has_errors returned false above, so this parse produced output");
         if matches!(
             statement,
-            Statement::ShowRelayMaterializedState(_)
-                | Statement::ShowProcessorState(_)
-                | Statement::ShowWasmProcessorState(_)
+            Statement::ShowRelayMaterializedState(_) | Statement::ShowProcessorState(_)
         ) && source.ends_with(char::is_whitespace)
             && !matches!(tokens.last(), Some(Token::Semicolon))
         {

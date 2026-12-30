@@ -19,7 +19,7 @@ use crate::{
     BuiltinFunctionName, CodecWireFormat, CorrelatorName, CreateRelay, EmitterEntityKind,
     FieldName, IngestorEntityKind, IngestorReferenceKind, ModelKind, NodeRef, ParametrizerName,
     RelayName, RelayParametrization, ReordererName, SchemaName, StateInspectedProcessor,
-    WindowBound, WindowStateLimit, WireSchemaName,
+    WasmProcessorName, WindowBound, WindowStateLimit, WireSchemaName,
 };
 
 /// The graph node a statement names as `<kind> <name> [MATERIALIZED] STATE` to read or change one
@@ -107,6 +107,8 @@ pub enum SemanticReference {
         target: StateTableTarget,
         table: FieldName,
     },
+    /// Guest-declared state table names of a bound WASM processor module.
+    WasmStateTable(WasmProcessorName),
     /// Fields of the key a reorderer orders the rows of its `pending` table by, in a state-table
     /// `WHERE`.
     StateTableOrderingKeyField(ReordererName),

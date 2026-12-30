@@ -602,7 +602,7 @@ impl DividedBranches {
                 range: range.starting_at(KeyEdge::before(branch)),
                 after: Some(BranchRow {
                     branch: Some(branch.clone()),
-                    row: *row,
+                    row: row.clone(),
                 }),
             },
         })
@@ -626,7 +626,7 @@ impl TableBranches {
                 StateTableBranchRows::Through(row) => {
                     after = Some(BranchRow {
                         branch: None,
-                        row: *row,
+                        row: row.clone(),
                     });
                 }
             }

@@ -177,7 +177,6 @@ pub(in crate::application) struct RenderedStateInspection {
 /// One complete part of a command reply, written while the command is still running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::application) enum CommandRecord {
-    WasmState(nervix_client_wire::WasmStateRecord),
     Describe(nervix_client_wire::DescribeRecord),
 }
 

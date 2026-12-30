@@ -121,6 +121,8 @@
     i32.const 0 global.set $next
     i32.const 0 global.set $timeout_asked
     i32.const 0)
-  (func (export "nervix_describe_state") (result i32)
+  (func (export "nervix_state_tables") (result i32)
     i32.const 0)
+  (func (export "nervix_scan_state_table") (param $ptr i32) (param $len i32) (result i32)
+    i32.const -5)
 )

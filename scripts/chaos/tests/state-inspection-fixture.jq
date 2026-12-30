@@ -18,8 +18,12 @@ def entity:
     | {domain: "chaos_baseline"} + .;
 def table_name:
     {relay: "record", deduplicator: "keys", window: "rows",
-     reorderer: "pending", correlator: "left", inferencer: "header"}[$spec.family];
-def cell: if type == "string" then {type: "string", value: .} else {type: "i64", value: .} end;
+     reorderer: "pending", correlator: "left", wasm: "header", inferencer: "header"}[$spec.family];
+def cell:
+    if type == "string" then {type: "string", value: .}
+    elif type == "boolean" then {type: "bool", value: .}
+    elif . == null then {type: "null"}
+    else {type: "i64", value: .} end;
 def field($name; $value): {name: $name, ty: (if ($value | type) == "string" then "String" else "I64" end),
                            optional: false, sensitive: false};
 def table_col($scope; $name; $ty):
@@ -77,12 +81,6 @@ def table_answer:
 if $spec.error != null then {error: $spec.error}
 else {scope: "domain_node", entity: entity}
 + if $spec.rejection != null then {outcome: "rejected", rejection: $spec.rejection}
-  elif $spec.family == "wasm" then
-    [$spec.units[] | unit_answer] as $units
-    | {outcome: "page",
-       counts: {branches: ([$units[].counts.branches] | add // 0), rows: ([$units[].counts.rows] | add // 0),
-                bytes: ([$units[].counts.bytes] | add // 0)},
-       unit_count: ($units | length), units: $units, continuation: ($spec.continuation // null)}
   else table_answer
   end
 end

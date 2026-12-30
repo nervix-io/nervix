@@ -165,17 +165,6 @@ impl GuestSave {
     }
 }
 
-#[cfg(test)]
-impl GuestSave {
-    /// The save of `bytes` at `revision`, which an owner test reads without a branch around it.
-    pub(super) fn saved_at(revision: NonZeroU64, bytes: Vec<u8>) -> Self {
-        Self {
-            revision,
-            state: Arc::new(SavedGuestState::new(bytes, None)),
-        }
-    }
-}
-
 impl<'a> RestorableGuestState<'a> {
     /// The guest state a transferred snapshot carries, or `None` when the guest had saved nothing.
     pub(super) fn of_snapshot(snapshot: &'a PersistedRuntimeStateEntry) -> Option<Self> {

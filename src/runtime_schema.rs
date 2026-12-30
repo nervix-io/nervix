@@ -879,6 +879,7 @@ impl CompiledSchema {
                     name: field.name.clone(),
                     ty: WasmProcessorType::from(&field.ty),
                     optional: field.optional,
+                    sensitive: field.sensitive,
                 })
                 .collect(),
         }

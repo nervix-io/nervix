@@ -167,6 +167,7 @@ public final class InspectionTests {
             inspection.close();
             assertNotNull(table);
             assertEquals("record", table.name()); assertEquals(1, table.rows()); assertNull(table.continuation());
+            assertTrue(table.branchFailures().isEmpty());
             var column0 = table.columns().getFirst();
             assertEquals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.STATE, "id", "state.id"), column0);
             assertEquals(Nervix.InspectionColumnScope.STATE, column0.scope());

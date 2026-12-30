@@ -129,6 +129,10 @@ codes!(inspection_rejection(host::InspectionRejection) {
     InvalidCondition=12,
 });
 codes!(inspection_column_scope(host::InspectionColumnScope) {Partition=1,Branch=2,State=3,OrderingKey=4,CorrelationKey=5});
+codes!(inspection_branch_failure_reason(host::InspectionBranchFailureReason) {
+    ModuleCompilation=1,Instantiation=2,Initialization=3,StateRestore=4,Trap=5,
+    LimitExceeded=6,InvalidReply=7,GuestRefused=8,Deadline=9,
+});
 codes!(inspection_stage(host::InspectionStage) {Live=1,Stored=2});
 codes!(inspection_unit_kind(host::InspectionUnitKind) {Single=1,Partition=2,Instance=3});
 codes!(discarded_work_kind(host::DiscardedWorkKind) {

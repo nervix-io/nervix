@@ -168,6 +168,17 @@ public final class Nervix {
     }
     /** One column declaration of a flat state table. */
     public record InspectionColumn(InspectionColumnScope scope, String name, String displayName) {}
+    /** Why one branch's WASM guest state-table scan failed while healthy branches were read. */
+    public enum InspectionBranchFailureReason implements Coded {
+        MODULE_COMPILATION(1), INSTANTIATION(2), INITIALIZATION(3), STATE_RESTORE(4), TRAP(5),
+        LIMIT_EXCEEDED(6), INVALID_REPLY(7), GUEST_REFUSED(8), DEADLINE(9);
+        private final int code;
+        InspectionBranchFailureReason(int code) { this.code = code; }
+        public int code() { return code; }
+        static InspectionBranchFailureReason of(int code) { return decode(values(), code); }
+    }
+    /** One branch whose guest table scan failed on a flat state table page. */
+    public record InspectionBranchFailure(byte[] branchFingerprint, InspectionBranchFailureReason reason, String detail) {}
     /** Whether metadata was read from applied configuration or this transaction's candidate. */
     public enum EntityLabelViewKind implements Coded {
         COMMITTED(1), STAGED(2);
@@ -1224,6 +1235,20 @@ public final class Nervix {
                 var frames = new ArrayList<InspectionFrame>(count);
                 for (int index = 0; index < count; index++) frames.add(new InspectionFrame(Native.inspectionTableFrame(p, index)));
                 return List.copyOf(frames);
+            });
+        }
+        public List<InspectionBranchFailure> branchFailures() {
+            return read(p -> {
+                int count = Native.inspectionTableBranchFailuresLen(p);
+                var failures = new ArrayList<InspectionBranchFailure>(count);
+                for (int index = 0; index < count; index++) {
+                    failures.add(new InspectionBranchFailure(
+                        Native.inspectionTableBranchFailureFingerprint(p, index),
+                        InspectionBranchFailureReason.of(Native.inspectionTableBranchFailureReason(p, index)),
+                        Native.inspectionTableBranchFailureDetail(p, index)
+                    ));
+                }
+                return List.copyOf(failures);
             });
         }
     }

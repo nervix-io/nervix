@@ -93,6 +93,7 @@ fn record_schema() -> WasmProcessorSchema {
                 name: (*name).to_string(),
                 ty: ty.clone(),
                 optional: false,
+                sensitive: false,
             })
             .collect(),
     }

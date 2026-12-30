@@ -871,9 +871,6 @@ use wasm_processor::{
 use wasm_state::{
     GuestSave, ObservedGuestState, ReplicatedWasmProcessorState, RestorableGuestState,
 };
-pub(crate) use wasm_state_description::{
-    WasmDescriptionPlan, WasmDescriptionSize, WasmDescriptionSource,
-};
 use wasm_state_recovery::RaisedWasmStateRecoveries;
 pub(crate) use wasm_state_recovery::WasmStateRecoveryRequest;
 pub(crate) use wasm_state_reset::WasmStateResetPreparation;
@@ -923,7 +920,6 @@ mod wasm_guest_state_reset;
 mod wasm_output;
 mod wasm_processor;
 mod wasm_state;
-mod wasm_state_description;
 mod wasm_state_recovery;
 mod wasm_state_reset;
 mod window_accumulator;

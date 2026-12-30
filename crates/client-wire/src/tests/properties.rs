@@ -34,7 +34,6 @@ mod replies;
 mod requests;
 mod rows;
 mod streams;
-mod wasm;
 
 pub(super) struct WireValues<'a> {
     arbitrary: Arbitrary<'a>,

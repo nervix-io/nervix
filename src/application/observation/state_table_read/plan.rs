@@ -23,9 +23,9 @@ use nervix_consensus::{ConsensusRuntimeState, ContinuationSecret};
 use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_models::{
     ClusterNodeIdentity, CreateRelay, CreateSchema, DomainName, DomainStatus, Expression,
-    FieldName, ModelKind, NodeRef, NodeSchedule, ResolvedParametrization, ScheduledDomain,
-    SchemaField, SchemaFingerprint, StateInspectionPageRequest, StateInspectionRejection,
-    StateTableRef, Unit, expression_to_plexus,
+    FieldName, ModelKind, NodeRef, NodeSchedule, ProcessorStateSection, ResolvedParametrization,
+    ScheduledDomain, SchemaField, SchemaFingerprint, StateInspectionPageRequest,
+    StateInspectionRejection, StateTableRef, Unit, WasmProcessorName, expression_to_plexus,
 };
 use nervix_primitives::sync::StdArc;
 
@@ -37,7 +37,7 @@ use crate::{
                 domain_udf_signatures, inspection_owner, inspection_refusal,
                 materialized_record_fields, validate_state_table_where,
             },
-            state_table_plan::{plan_partition_lookup, state_table_columns, unknown_table_detail},
+            state_table_plan::{plan_partition_lookup, state_table_columns},
         },
         session_service::SessionServiceImpl,
     },
@@ -148,7 +148,7 @@ impl TableColumns {
     /// The key a unit's rows carry beside their state, by what it does for them.
     fn key(&self) -> Option<StateTableKey<'_>> {
         match &self.table {
-            StateTableRef::Relay(_) => None,
+            StateTableRef::Relay(_) | StateTableRef::WasmTable { .. } => None,
             StateTableRef::Processor { section, .. } => {
                 StateTableKey::of_section(*section, &self.key_fields)
             }
@@ -162,6 +162,19 @@ impl EntityTables {
         self.tables
             .iter()
             .find(|columns| columns.table.name() == name.as_str())
+    }
+
+    /// Human-readable refusal detail listing the tables this entity actually offers.
+    fn unknown_table_detail(&self, requested: &FieldName) -> String {
+        let offered = self
+            .tables
+            .iter()
+            .map(|columns| columns.table.name())
+            .collect::<Vec<_>>();
+        format!(
+            "unknown state table '{requested}'; offered tables: {}",
+            offered.join(", ")
+        )
     }
 
     /// The table `table` refers to.
@@ -245,6 +258,38 @@ impl SessionServiceImpl {
                 _metadata: None,
             });
         }
+        if entity.kind == ModelKind::WasmProcessor {
+            let placed = scheduled
+                .node(entity)
+                .ok_or(StateInspectionRejection::UnknownEntity)?;
+            let processor_name = WasmProcessorName::from(&entity.identifier);
+            let mut tables = Vec::with_capacity(node.wasm_state_tables.len().saturating_add(1));
+            tables.push(TableColumns {
+                table: StateTableRef::Processor {
+                    processor: entity.clone(),
+                    section: ProcessorStateSection::Header,
+                },
+                state: ProcessorStateSection::wasm_header_fields(),
+                key_fields: Vec::new(),
+            });
+            for declared in &node.wasm_state_tables {
+                tables.push(TableColumns {
+                    table: StateTableRef::WasmTable {
+                        processor: processor_name.clone(),
+                        table: declared.name.clone(),
+                    },
+                    state: declared.columns.clone(),
+                    key_fields: Vec::new(),
+                });
+            }
+            return Ok(EntityTables {
+                scheduled: placed.cloned(),
+                partitions,
+                parametrization: row_parametrization(node.resolved_parametrization.as_ref())?,
+                tables,
+                _metadata: None,
+            });
+        }
         let layout = self
             .prepared_processor_layout(executor, class, state.schedule, domain, entity)
             .await?;
@@ -311,7 +356,7 @@ impl SessionServiceImpl {
         let Some(columns) = tables.named(table) else {
             return Err(StateInspectionRefusal::with_detail(
                 StateInspectionRejection::UnknownTable,
-                unknown_table_detail(entity.kind, table),
+                tables.unknown_table_detail(table),
             ));
         };
         let query = tables.query(domain, columns, condition.cloned());

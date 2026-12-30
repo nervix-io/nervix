@@ -23,7 +23,9 @@ use nervix_execution::{
     COOPERATIVE_UNIT_BYTES, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
 use nervix_interconnect::{PoolClass, StateTableDescriptorRoom};
-use nervix_models::{StateTableReach, StateTableRowPosition, StateTableRowPositions};
+use nervix_models::{
+    StateTableBranchFailure, StateTableReach, StateTableRowPosition, StateTableRowPositions,
+};
 use nervix_primitives::sync::StdArc;
 
 use super::{
@@ -227,8 +229,74 @@ pub(crate) struct StateTablePage {
     pub(crate) reached: StateTableReach,
     /// The rows in the columns of the table's layout. A page without rows has none.
     pub(crate) batches: Vec<RecordBatch>,
+    /// Branches whose WASM guest scan failed while other branches continued; always empty for
+    /// native state tables.
+    pub(crate) branch_failures: Vec<StateTableBranchFailure>,
     /// What the rows are held within.
     pub(crate) memory: Option<StateTablePageMemory>,
+}
+
+impl StateTablePage {
+    /// Wraps the rows, positions and per-branch failures produced by a WASM guest table scan with
+    /// the bulk-memory reply reservation required when sending the page to another node.
+    pub(super) async fn from_guest_scan(
+        executor: &Executor,
+        reply: StateTableReply,
+        layout: &StdArc<Schema>,
+        runs: Vec<StateTableRun>,
+        positions: StateTableRowPositions,
+        reached: StateTableReach,
+        batches: Vec<RecordBatch>,
+        branch_failures: Vec<StateTableBranchFailure>,
+        row_bytes: u64,
+    ) -> ReadResult<Self> {
+        let memory = match reply {
+            StateTableReply::Local => None,
+            StateTableReply::Remote(remote_reply) => {
+                let remote = ReplyRoom::of(executor, remote_reply, layout)?;
+                let mut room = remote.room;
+                for failure in &branch_failures {
+                    room = room
+                        .with_branch_failure(failure, row_bytes)
+                        .ok_or_else(|| Report::new(ProcessorStatePageError::TooLarge))?;
+                }
+                let descriptor_share = RemoteStateTableReply::descriptor_share(executor);
+                let bodies_share = remote
+                    .bodies(&room, row_bytes)
+                    .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?
+                    .max(1);
+                let total = descriptor_share
+                    .checked_add(bodies_share)
+                    .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+                let reservation = executor
+                    .reserve(MemoryClass::Bulk, total)
+                    .await
+                    .change_context(ProcessorStatePageError::Admission)?;
+                let (descriptor, rest) = reservation
+                    .split(descriptor_share)
+                    .change_context(ProcessorStatePageError::Admission)?;
+                let (bodies, rest) = rest
+                    .split(bodies_share)
+                    .change_context(ProcessorStatePageError::Admission)?;
+                Some(StateTablePageMemory {
+                    _rows: rest,
+                    reply: Some(ReplyMemory {
+                        descriptor,
+                        bodies,
+                        framing: remote.framing.section,
+                    }),
+                })
+            }
+        };
+        Ok(Self {
+            runs,
+            positions,
+            reached,
+            batches,
+            branch_failures,
+            memory,
+        })
+    }
 }
 
 /// The memory a page holds until its rows are presented or sent.
@@ -641,6 +709,7 @@ impl<S: StateTableSource> PageRows<S> {
             positions: S::Position::list(positions),
             reached,
             batches: gathered.batches,
+            branch_failures: Vec::new(),
             memory: Some(StateTablePageMemory {
                 _rows: memory,
                 reply,

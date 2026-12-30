@@ -15,11 +15,10 @@ use nervix_client_wire::{
     ProducerCreditDisposition, ProducerCreditOutcome, ReadEmitterBatchOutcome,
     ReadEmitterDisposition, RefusalRecovery, ReplyBodyKind, RequestRejected, RequestRejection,
     SettleEmitterBatchOutcome, SubmissionOutcome, SubmissionRowsPart, SuggestOutcome,
-    WasmStateBinding,
 };
 use nervix_models::{
     ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome,
-    DomainNodeRef, ModelKind, ModelName, WasmStateInspectionFormat,
+    DomainNodeRef, ModelKind, ModelName,
 };
 use strum::IntoEnumIterator as _;
 
@@ -163,20 +162,6 @@ fn reply_of(kind: ReplyBodyKind, answering: &ClientRequest) -> ReplyBody {
                 outcome.execution_reference = command.execution_reference.clone();
             }
             ReplyBody::Command(Box::new(outcome))
-        }
-        ReplyBodyKind::WasmStateRecord => {
-            let name = ModelName::parse("count").assured("the processor name is valid");
-            ReplyBody::WasmStateRecord(Box::new(WasmStateRecord::Started {
-                entity: DomainNodeRef::node_in(tenant, ModelKind::WasmProcessor, name),
-                binding: WasmStateBinding {
-                    resource: ResourceName::parse("counter").assured("the resource name is valid"),
-                    version: 1,
-                    file: "counter.wasm".to_string(),
-                },
-                unit_count: 1,
-                statement: 0,
-                format: WasmStateInspectionFormat::Jsonl,
-            }))
         }
         ReplyBodyKind::DescribeRecord => {
             let name = ModelName::parse("held").assured("the reorderer name is valid");
@@ -389,19 +374,6 @@ fn answer_sample(sample: Sample, reply: ReplyBodyKind) -> ClientRequestKind {
         let lines_before = terminal_text(signals).len();
 
         let step = receive_frame(signals, state, &mut requests, &frame);
-        if kind == ClientRequestKind::Command
-            && let ReplyBody::WasmStateRecord(record) = reply_message.body
-        {
-            assert!(matches!(step, SessionStep::Continue));
-            assert!(requests.in_flight[&message.request_id].awaited.is_some());
-            let lines = terminal_text(signals);
-            assert_eq!(
-                &lines[lines_before..],
-                &[record.json_line()],
-                "the console writes the state record as soon as it arrives"
-            );
-            return kind;
-        }
         if kind == ClientRequestKind::Command
             && let ReplyBody::DescribeRecord(record) = reply_message.body
         {

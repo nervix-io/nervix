@@ -13,10 +13,10 @@ both modes. All retained inputs contain synthetic data and describe the current 
 | `BranchInit` and schema metadata | `wasm-branch-metadata` | Every domain/type/key byte, schema and field order, nested type, decimal precision and scale, array length and optional flag. Allocating and supplied-builder encoders agree |
 | `Envelope` / `EnvelopeRef` | `wasm-envelopes` | Exact IPC bytes, every ordered row/token/source-token/ACK/NACK/message-error set, reasons, output relay and column reference; borrowed vectors lie inside the original frame and owned values survive its drop |
 | `GuestSnapshot` | `wasm-snapshots` | Every opaque init and application-state byte, including present empty state; both encoders agree |
-| `StateDescription` / `StateDescriptionRef` | `wasm-state-descriptions` | Every section's schema with nested types, nullability and field order, and its opaque row bytes, including the description of no sections; borrowed rows lie inside the original frame; both encoders agree |
+| `StateTablesDeclaration`, `StateScanRequest`, `StateScanReply` / `StateScanReplyRef` | `wasm-state-tables` | Every declared table's schema with nested types, nullability, sensitivity, field order and `allows_delete`/`allows_update` flags; scan requests with table name, bounded opaque position and `max_rows`; scan replies with opaque Arrow IPC bytes and bounded `next_position` (refusing oversized positions); borrowed IPC bytes lie inside the original frame; both encoders agree |
 | Reset and restore ABI verdicts | `wasm-abi-codes` | Exact round trips for accepted/refused reset answers and envelope/application rejection verdicts; other codes remain absent |
-| Host Model schema to ABI, and back | `wasm-host-schema` | Full name, exact recursive type, nullability and field/schema order; the schema and types a guest sends back convert to exactly the projected host schema and Nervix types; sensitivity is a deliberate host-owned projection |
-| Guest state description to host values and Nervix types | `wasm-host-state-descriptions` | Every section's schema and row bytes reach the host unchanged; each declared type names exactly the Nervix type it projects back to, or is refused as an `ARRAY` of zero elements at any depth |
+| Host Model schema to ABI, and back | `wasm-host-schema` | Full name, exact recursive type, nullability, sensitivity and field/schema order; the schema and types a guest sends back convert to exactly the projected host schema and Nervix types |
+| Guest state tables and scans to host values and Nervix types | `wasm-host-state-tables` | Every declared table's schema, sensitivity and mutation flags, and scan requests/replies reach the host unchanged; each declared type names exactly the Nervix type it projects back to, or is refused as an `ARRAY` of zero elements at any depth |
 | Host envelope encoding, views and owned output | `wasm-host-envelopes` | Complete equality with both original host and protocol values, including retained shared output bytes after dropping the decoded owner |
 | SDK input IPC and retained `InputBatch` | `wasm-sdk-input` | Complete Arrow schemas, logical cells and validity, float bits, timestamp units/timezone, exact Decimal128 and Decimal256 digits and values, nested arrays/vectors, sliced and empty batches, IPC bytes and sidecars after clone/drop |
 | SDK shared generated pool and callback emit queue | `wasm-sdk-output` | Every generated logical value, bit and null, the two decimal widths with their digits, pool type and nullability, routed references and sidecars. Route and emission order are exact and empty pools stay empty |
@@ -26,23 +26,25 @@ both modes. All retained inputs contain synthetic data and describe the current 
 | Inline/segmented stored checkpoint and placement key | `wasm-stored-checkpoints` | Every inline raw byte/revision or segmented length/digest/revision; fixed segmented encoding size; exact namespace and placement-key bytes; typed state/kind/entity/unit/branch identity; a branch reset changes only its selected generation |
 | Chunk key to placement/revision set | `wasm-stored-checkpoints` | One-way projection preserves the complete placement key and revision, discards the offset, and produces an exclusive cursor beyond every offset, including `u64::MAX` |
 | Arbitrary protocol frames | `wasm-protocol-malformed` | Every short-header boundary and arbitrary bytes produce a typed error or a fully decoded value that reencodes to itself |
-| Structured protocol corruption | `wasm-protocol-corruption` | All five families reject truncation, size mismatches, trailing bytes, invalid identifiers/root offsets and impossible vector counts before effects |
+| Structured protocol corruption | `wasm-protocol-corruption` | All seven families (`BranchInit`, `InputEnvelope`, `OutputEnvelope`, `GuestSnapshot`, `StateTablesDeclaration`, `StateScanRequest`, `StateScanReply`) reject truncation, size mismatches, trailing bytes, invalid identifiers/root offsets and impossible vector counts before effects |
 | Protocol tags and column descriptors | `wasm-protocol-tags` | Unknown union/type/source tags, invalid decimal digits, missing collection elements and nonzero uninitialized column indices fail with their specific typed context |
 | Malformed archive descriptor | `wasm-state-descriptors-malformed` | Current invalid generation, branch absence/presence/order/name and domain/entity fields fail with the exact owning field context; arbitrary record bodies are verified before conversion |
 | Malformed stored checkpoint | `wasm-stored-checkpoints-malformed` | Bounded arbitrary storage bytes fail with the typed persistence error or decode to a complete value that reencodes to itself |
 
 ## Contract Boundaries
 
-- Protocol IPC, application-state and state-description row vectors are opaque. Arrow
-  interpretation belongs to the SDK and host execution boundaries; the render validates a state
-  description's rows and names in `src/runtime/wasm_state_description.rs` and its unit tests; the host's decoding of a guest's generated pool is covered by
-  `wasm-generated-pools` and `wasm-generated-pools-malformed` in the
-  [Arrow representation coverage map](./arrow-representation-coverage.md). Metadata-only column
+- Protocol IPC, application-state and state-scan row vectors are opaque. Arrow interpretation
+  belongs to the SDK and host execution boundaries; the guest table scanner validates each scan
+  batch's schema, nullability, row bound and advancing position in
+  `src/runtime/state_table_read/wasm.rs` and its unit/Bolero tests (`wasm-guest-checked-batch-malformed`);
+  the host's decoding of a guest's generated pool is covered by `wasm-generated-pools` and
+  `wasm-generated-pools-malformed` in the [Arrow representation coverage map](./arrow-representation-coverage.md). Metadata-only column
   references can describe any `u32` index; actual pool/input indices and row/token membership are
   validated before host output effects.
-- The host schema deliberately exposes name/type/nullability. Sensitivity stays in the host's
-  execution plan and leakage validation. The generated pool deliberately has unnamed fields;
-  the SDK preserves their exact data type and nullability.
+- The host schema exposes name, type, nullability and sensitivity across the ABI boundary so guests
+  know which input fields are sensitive and can declare sensitivity on their own state-table
+  columns. The generated pool deliberately has unnamed fields; the SDK preserves their exact data
+  type and nullability.
 - Arrow equality compares logical cells and null validity, with primitive value bits including
   signed zero and NaN payloads. Allocation layout, physical offsets and values beneath nulls are
   private. Nested list items use the contract's nonnullable `item` field.

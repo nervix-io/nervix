@@ -32,13 +32,13 @@ use ahash::{HashMap, HashSet};
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
-    self as wire, AttachDisposition, BufferedWasmStateRead, CancelRequest, ClientFrame,
-    ClientMessage, ClientRequest, ClientRequestKind, DescribeRecord, DomainInfo, EncodedFrame,
-    Leadership, OpenIngestorDisposition, ProducerId, RefusedOpenAvailable, RefusedOpenKind, Reply,
-    ReplyBody, ReplyBodyKind, RequestId, RowSchema, ServerFrame, ServerMessage, SessionLimits,
+    self as wire, AttachDisposition, CancelRequest, ClientFrame, ClientMessage, ClientRequest,
+    ClientRequestKind, DescribeRecord, DomainInfo, EncodedFrame, Leadership,
+    OpenIngestorDisposition, ProducerId, RefusedOpenAvailable, RefusedOpenKind, Reply, ReplyBody,
+    ReplyBodyKind, RequestId, RowSchema, ServerFrame, ServerMessage, SessionLimits,
     SubmissionRowsAssembly, SubmissionRowsPart, SubscribeDisposition, SubscriptionHandle,
     SubscriptionOpened, TransferAssembly, TransferPart, UnsubscribeDisposition, VerifiedFrame,
-    WaitingOperation, WasmStateReadSequence, WasmStateRecord, grpc::EXCHANGE_PATH,
+    WaitingOperation, grpc::EXCHANGE_PATH,
 };
 use nervix_models::{
     ClientSubmissionOutcome, ClientSubmissionRows, CommandExecutionReference, RelayName,
@@ -995,8 +995,6 @@ pub(crate) struct PendingReply {
 /// Who a request's caller gave to hear what arrives before its terminal reply.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RequestObservers {
-    /// Takes each record of a guest-state read.
-    pub(crate) wasm_records: Option<Arc<WasmRecordObserver>>,
     /// Takes each part of a streamed `DESCRIBE`.
     pub(crate) describe_records: Option<Arc<DescribeRecordObserver>>,
     /// Hears the operation the request's command waits with.
@@ -1026,41 +1024,14 @@ impl std::fmt::Debug for WaitObserver {
     }
 }
 
-pub(crate) struct WasmRecordObserver {
-    receive: Box<dyn Fn(WasmStateRecord) + Send + Sync>,
-    delivered: AtomicBool,
-}
-
-impl WasmRecordObserver {
-    pub(crate) fn new(receive: impl Fn(WasmStateRecord) + Send + Sync + 'static) -> Self {
-        Self {
-            receive: Box::new(receive),
-            delivered: AtomicBool::new(false),
-        }
-    }
-
-    fn write(&self, record: WasmStateRecord) {
-        (self.receive)(record);
-    }
-
-    pub(crate) fn delivered(&self) -> bool {
-        self.delivered.load(Ordering::Acquire)
-    }
-}
-
 impl RequestObservers {
     /// Whether the caller has already been given a record of the request, so a retry would show
     /// it again.
     pub(crate) fn delivered_records(&self) -> bool {
-        let wasm = match &self.wasm_records {
+        match &self.describe_records {
             Some(observer) => observer.delivered(),
             None => false,
-        };
-        let describe = match &self.describe_records {
-            Some(observer) => observer.delivered(),
-            None => false,
-        };
-        wasm || describe
+        }
     }
 }
 
@@ -1091,12 +1062,6 @@ impl std::fmt::Debug for DescribeRecordObserver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DescribeRecordObserver")
             .finish_non_exhaustive()
-    }
-}
-
-impl std::fmt::Debug for WasmRecordObserver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WasmRecordObserver").finish_non_exhaustive()
     }
 }
 
@@ -1460,8 +1425,6 @@ pub(crate) struct ExchangeReader {
     generation: Arc<()>,
     subscriptions: SubscriptionRegistry,
     transfers: HashMap<RequestId, TransferAssembly>,
-    wasm_reads: HashMap<RequestId, BufferedWasmStateRead>,
-    wasm_sequences: HashMap<RequestId, WasmStateReadSequence>,
     submission_rows: HashMap<RequestId, SubmissionRowsAssembly>,
     failure: Option<Status>,
 }
@@ -1488,8 +1451,6 @@ impl ExchangeReader {
             generation,
             subscriptions: SubscriptionRegistry::default(),
             transfers: HashMap::default(),
-            wasm_reads: HashMap::default(),
-            wasm_sequences: HashMap::default(),
             submission_rows: HashMap::default(),
             failure: None,
         }
@@ -1587,27 +1548,12 @@ impl ExchangeReader {
                 "assembling a submission outcome",
             );
         }
-        if let ReplyBody::WasmStateRecord(record) = reply.body {
-            return self.wasm_record(reply.request_id, *record);
-        }
         if let ReplyBody::DescribeRecord(record) = reply.body {
             return self.describe_record(reply.request_id, *record);
         }
         // A read can expire during an individual record transfer. Its terminal reply frees the
         // incomplete record, and every complete record already delivered stays with the reader.
         self.transfers.remove(&reply.request_id);
-        if let Some(sequence) = self.wasm_sequences.remove(&reply.request_id)
-            && let ReplyBody::Command(outcome) = &reply.body
-            && let Err(error) = sequence.finish(outcome)
-        {
-            return Self::violated(error, "finishing a streamed WASM state command");
-        }
-        if let Some(read) = self.wasm_reads.remove(&reply.request_id)
-            && let ReplyBody::Command(outcome) = &mut reply.body
-            && let Err(error) = read.finish(outcome)
-        {
-            return Self::violated(error, "finishing a streamed WASM state command");
-        }
         let mut pending = self.pending.lock();
         let waiter = pending.answer_waiter(reply.request_id);
         if let Some(waiter) = &waiter
@@ -1703,56 +1649,6 @@ impl ExchangeReader {
         }
         self.submission_rows.insert(request_id, assembly);
         Ok(None)
-    }
-
-    fn wasm_record(&mut self, request_id: RequestId, record: WasmStateRecord) -> ReaderFlow {
-        let observer = {
-            let mut pending = self.pending.lock();
-            let PendingReplies::Open { waiters, .. } = &*pending else {
-                return ReaderFlow::Continue;
-            };
-            let Some(waiter) = waiters.get(&request_id) else {
-                self.wasm_reads.remove(&request_id);
-                self.wasm_sequences.remove(&request_id);
-                return ReaderFlow::Continue;
-            };
-            if waiter.expected.request != ClientRequestKind::Command {
-                let end = ExchangeEnd::ReplyKindMismatch {
-                    request: waiter.expected.request,
-                    reply: ReplyBodyKind::WasmStateRecord,
-                };
-                pending.end(end);
-                let violation = pending.failure();
-                drop(pending);
-                return Self::violated(violation, "routing WASM state");
-            }
-            if let Some(observer) = &waiter.observers.wasm_records {
-                // Claim the record before releasing the waiter lock. A cancelled or closed
-                // request racing this callback must see that its read can no longer be replayed.
-                observer.delivered.store(true, Ordering::Release);
-            }
-            waiter.progress.send_replace(());
-            waiter.observers.wasm_records.clone()
-        };
-        if let Some(observer) = observer {
-            if let Err(error) = self
-                .wasm_sequences
-                .entry(request_id)
-                .or_default()
-                .accept(&record, &self.limits)
-            {
-                return Self::violated(error, "checking streamed WASM state for a command");
-            }
-            observer.write(record);
-        } else if let Err(error) = self
-            .wasm_reads
-            .entry(request_id)
-            .or_default()
-            .push(record, &self.limits)
-        {
-            return Self::violated(error, "capturing streamed WASM state for a command");
-        }
-        ReaderFlow::Continue
     }
 
     /// Passes a part of a streamed `DESCRIBE` to its caller, when the caller asked to see them. A

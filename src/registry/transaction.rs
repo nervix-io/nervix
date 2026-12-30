@@ -137,6 +137,10 @@ impl PlannedTransaction {
         &self.steps
     }
 
+    pub(crate) fn steps_mut(&mut self) -> &mut [PlannedTransactionStep] {
+        &mut self.steps
+    }
+
     #[cfg(test)]
     pub(crate) fn first_step(&self) -> Option<&PlannedTransactionStep> {
         self.steps.first()

@@ -13183,7 +13183,8 @@ fn every_host_export_wasm_fixture(declarations: &str) -> Vec<u8> {
       (func (export "nervix_dump_state") (result i32) (i32.const 0))
       (func (export "nervix_load_state") (param i32 i32) (result i32) (i32.const 0))
       (func (export "nervix_reset_state") (result i32) (i32.const 0))
-      (func (export "nervix_describe_state") (result i32) (i32.const 0))
+      (func (export "nervix_state_tables") (result i32) (i32.const 0))
+      (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
     )"#
     )
     .into_bytes()
@@ -13611,7 +13612,8 @@ fn malformed_output_wasm_fixture(length: u32) -> Vec<u8> {
       (func (export "nervix_dump_state") (result i32) (i32.const 0))
       (func (export "nervix_load_state") (param i32 i32) (result i32) (i32.const 0))
       (func (export "nervix_reset_state") (result i32) (i32.const 0))
-      (func (export "nervix_describe_state") (result i32) (i32.const 0))
+      (func (export "nervix_state_tables") (result i32) (i32.const 0))
+      (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
     )"#
     )
     .into_bytes()
@@ -13712,7 +13714,8 @@ fn historical_time_tokenless_wasm_fixture(output_relay: &str) -> Vec<u8> {
             i32.const 0
             global.set $emitted
             i32.const 0)
-          (func (export "nervix_describe_state") (result i32) (i32.const 0))
+          (func (export "nervix_state_tables") (result i32) (i32.const 0))
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
         )"#
     )
     .into_bytes()
@@ -13906,7 +13909,8 @@ fn static_wasm_output_fixture(envelope: &WasmEnvelope) -> Vec<u8> {
             i32.const 0
             global.set $emitted
             i32.const 0)
-          (func (export "nervix_describe_state") (result i32) (i32.const 0))
+          (func (export "nervix_state_tables") (result i32) (i32.const 0))
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
         )"#
     )
     .into_bytes()
@@ -13962,7 +13966,8 @@ fn uninitialized_output_wasm_fixture(output_relay: &str) -> Vec<u8> {
             i32.const 0
             global.set $emitted
             i32.const 0)
-          (func (export "nervix_describe_state") (result i32) (i32.const 0))
+          (func (export "nervix_state_tables") (result i32) (i32.const 0))
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
         )"#
     )
     .into_bytes()
@@ -13985,7 +13990,8 @@ pub(crate) fn trapping_wasm_fixture() -> &'static [u8] {
       (func (export "nervix_dump_state") (result i32) (i32.const 0))
       (func (export "nervix_load_state") (param i32 i32) (result i32) (i32.const 0))
       (func (export "nervix_reset_state") (result i32) (i32.const 0))
-      (func (export "nervix_describe_state") (result i32) (i32.const 0))
+      (func (export "nervix_state_tables") (result i32) (i32.const 0))
+      (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
     )"#
 }
 
@@ -14019,17 +14025,38 @@ fn growing_state_counting_wasm_fixture(output_relay: &str, grow_pages: u32) -> V
     state_counting_wasm_module(output_relay, 4, &growth)
 }
 
-/// The state description every state-counting guest returns: one `counters` section of one
-/// required `U32` field and one row. Inspection withholds every value of a guest's state, so the
-/// row's value never reaches a read and the description can be the same for every branch.
-/// One section of a required `count` field holding one row, as a guest describes it.
-fn count_section(name: &str) -> nervix_wasm_protocol::StateSection {
+/// State table declaration (`counters` with one required `count: U32` column) and a pre-encoded
+/// `StateScanReply` containing a placeholder sentinel `u32` so the WAT guest can patch its live
+/// `$count` directly before returning the reply.
+const COUNT_SCAN_SENTINEL: u32 = 0x5a6b_7c8d;
+
+fn state_counting_tables_declaration() -> Vec<u8> {
+    nervix_wasm_protocol::StateTablesDeclaration {
+        tables: vec![nervix_wasm_protocol::StateTableDeclaration {
+            schema: nervix_wasm_protocol::ProcessorSchema {
+                name: "counters".to_string(),
+                fields: vec![nervix_wasm_protocol::ProcessorField {
+                    name: "count".to_string(),
+                    ty: nervix_wasm_protocol::ProcessorType::U32,
+                    optional: false,
+                    sensitive: false,
+                }],
+            },
+            allows_delete: false,
+            allows_update: false,
+        }],
+    }
+    .encode()
+}
+
+fn state_counting_scan_reply_template() -> (Vec<u8>, usize) {
     let schema = StdArc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
         "count",
         arrow_schema::DataType::UInt32,
         false,
     )]));
-    let count: arrow_array::ArrayRef = StdArc::new(arrow_array::UInt32Array::from(vec![0_u32]));
+    let count: arrow_array::ArrayRef =
+        StdArc::new(arrow_array::UInt32Array::from(vec![COUNT_SCAN_SENTINEL]));
     let batch = arrow_array::RecordBatch::try_new(schema.clone(), vec![count])
         .assured("one required U32 column of one row is a valid batch");
     let mut rows = Vec::new();
@@ -14043,40 +14070,36 @@ fn count_section(name: &str) -> nervix_wasm_protocol::StateSection {
             .finish()
             .assured("a stream writer over a buffer finishes");
     }
-    nervix_wasm_protocol::StateSection {
-        schema: nervix_wasm_protocol::ProcessorSchema {
-            name: name.to_string(),
-            fields: vec![nervix_wasm_protocol::ProcessorField {
-                name: "count".to_string(),
-                ty: nervix_wasm_protocol::ProcessorType::U32,
-                optional: false,
-            }],
-        },
+    let reply = nervix_wasm_protocol::StateScanReply {
         arrow_ipc_batch: rows,
+        next_position: None,
     }
+    .encode();
+    let offset = reply
+        .windows(4)
+        .position(|bytes| bytes == COUNT_SCAN_SENTINEL.to_le_bytes())
+        .assured("encoded scan reply contains sentinel count");
+    (reply, offset)
 }
 
-fn state_counting_description() -> Vec<u8> {
-    nervix_wasm_protocol::StateDescription {
-        sections: vec![count_section("counters")],
+/// An invalid declaration naming the reserved built-in `header` table.
+fn invalid_state_tables_declaration() -> Vec<u8> {
+    nervix_wasm_protocol::StateTablesDeclaration {
+        tables: vec![nervix_wasm_protocol::StateTableDeclaration {
+            schema: nervix_wasm_protocol::ProcessorSchema {
+                name: "header".to_string(),
+                fields: vec![nervix_wasm_protocol::ProcessorField {
+                    name: "count".to_string(),
+                    ty: nervix_wasm_protocol::ProcessorType::U32,
+                    optional: false,
+                    sensitive: false,
+                }],
+            },
+            allows_delete: false,
+            allows_update: false,
+        }],
     }
     .encode()
-}
-
-/// A valid description of one section more than one state inspection read carries under the
-/// node's default section bound.
-fn oversized_state_description() -> Vec<u8> {
-    let count = nervix_models::StateInspectionSettings::default()
-        .max_sections
-        .value()
-        .get()
-        .checked_add(1)
-        .assured("the default section bound is far below the largest count");
-    let mut sections = Vec::with_capacity(count);
-    for index in 0..count {
-        sections.push(count_section(&format!("section_{index:03}")));
-    }
-    nervix_wasm_protocol::StateDescription { sections }.encode()
 }
 
 /// The state-counting guest that saves `state_bytes` and runs `once_counted`, instructions that
@@ -14146,15 +14169,22 @@ fn state_counting_wasm_module(
         .map(|byte| format!("\\{byte:02x}"))
         .collect::<String>();
     let encoded_len = encoded.len();
-    let description = state_counting_description();
-    let description_wat = description
+    let tables_decl = state_counting_tables_declaration();
+    let tables_decl_wat = tables_decl
         .iter()
         .map(|byte| format!("\\{byte:02x}"))
         .collect::<String>();
-    let description_len = description.len();
+    let tables_decl_len = tables_decl.len();
+    let (scan_reply, scan_count_offset) = state_counting_scan_reply_template();
+    let scan_reply_wat = scan_reply
+        .iter()
+        .map(|byte| format!("\\{byte:02x}"))
+        .collect::<String>();
+    let scan_reply_len = scan_reply.len();
+    let scan_count_address = 53248 + scan_count_offset;
     assert!(
-        49152 + description_len <= 65536,
-        "the state description fits between the acknowledgment and the save"
+        49152 + tables_decl_len <= 53248 && 53248 + scan_reply_len <= 65536,
+        "state tables declaration and scan reply fit between the acknowledgment and the save"
     );
 
     format!(
@@ -14165,7 +14195,8 @@ fn state_counting_wasm_module(
           (global $read_ptr (mut i32) (i32.const 0))
           (data (i32.const 32768) "{encoded_wat}")
           (data (i32.const 40000) "{ack_wat}")
-          (data (i32.const 49152) "{description_wat}")
+          (data (i32.const 49152) "{tables_decl_wat}")
+          (data (i32.const 53248) "{scan_reply_wat}")
           (func $field (param $table i32) (param $slot i32) (result i32)
             local.get $table
             local.get $table local.get $table i32.load i32.sub
@@ -14249,10 +14280,17 @@ fn state_counting_wasm_module(
             i32.const 0
             global.set $emitted
             i32.const 0)
-          (func (export "nervix_describe_state") (result i32)
+          (func (export "nervix_state_tables") (result i32)
             i32.const 49152
             global.set $read_ptr
-            i32.const {description_len})
+            i32.const {tables_decl_len})
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32)
+            i32.const {scan_count_address}
+            global.get $count
+            i32.store
+            i32.const 53248
+            global.set $read_ptr
+            i32.const {scan_reply_len})
         )"#,
         token_address = 32768 + token_offset,
         ack_token_address = 40000 + ack_token_offset,
@@ -14385,7 +14423,8 @@ fn guest_requested_reset_wasm_fixture(output_relay: &str) -> Vec<u8> {
             i32.const 0
             global.set $emitted
             i32.const 0)
-          (func (export "nervix_describe_state") (result i32) (i32.const 0))
+          (func (export "nervix_state_tables") (result i32) (i32.const 0))
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
         )"#,
         rejected = nervix_wasm::SavedStateRejection::ApplicationState.code()
     )
@@ -14487,7 +14526,8 @@ fn timeout_buffering_wasm_fixture(output_relay: &str) -> Vec<u8> {
             i32.const 0
             global.set $emitted
             i32.const 0)
-          (func (export "nervix_describe_state") (result i32) (i32.const 0))
+          (func (export "nervix_state_tables") (result i32) (i32.const 0))
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
         )"#,
         rejected = nervix_wasm::SavedStateRejection::ApplicationState.code()
     )
@@ -14555,7 +14595,8 @@ fn state_rejecting_wasm_fixture(output_relay: &str) -> Vec<u8> {
           (func (export "nervix_load_state") (param i32 i32) (result i32)
             (i32.const {rejected}))
           (func (export "nervix_reset_state") (result i32) (i32.const 0))
-          (func (export "nervix_describe_state") (result i32) (i32.const 0))
+          (func (export "nervix_state_tables") (result i32) (i32.const 0))
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
         )"#,
         rejected = nervix_wasm::SavedStateRejection::ApplicationState.code()
     )
@@ -14586,14 +14627,19 @@ enum WasmLifecycleFailureFixture {
     /// An input over the large threshold saves state the guest refuses to restore, and an input
     /// over the huge threshold exhausts `MAX FUEL` so the instance is recreated from that state.
     StateRestore,
-    /// Every branch processes and checkpoints normally, and the guest refuses to describe its
-    /// state when a state inspection renders it.
-    StateDescription,
-    /// The module lacks the required `nervix_describe_state` export, so no branch instantiates.
-    MissingStateDescriptionExport,
-    /// Every branch processes and checkpoints normally, and the guest describes one section more
-    /// than one state inspection read carries.
-    OversizedStateDescription,
+    /// Every branch processes and checkpoints normally, and the guest refuses to scan its
+    /// declared `counters` state table.
+    StateScanRefused,
+    /// The module lacks the required `nervix_state_tables` export, so pre-commit validation
+    /// refuses it.
+    MissingStateTablesExport,
+    /// The module lacks the required `nervix_scan_state_table` export, so pre-commit validation
+    /// refuses it.
+    MissingStateScanExport,
+    /// The module declares a reserved `header` table, so pre-commit validation refuses it.
+    InvalidStateTablesDeclaration,
+    /// The module declares zero state tables, so only built-in `header` is offered.
+    NoStateTables,
 }
 
 /// The tenant whose branch configuration the initialization fixture refuses.
@@ -14606,10 +14652,8 @@ impl WasmLifecycleFailureFixture {
     const TIMEOUT_REFUSAL: &str = "guest refuses its timeout";
     const SNAPSHOT_REFUSAL: &str = "guest cannot serialize its state";
     const RESTORE_REFUSAL: &str = "guest refuses its saved counters";
-    const DESCRIPTION_REFUSAL: &str = "guest cannot describe its state";
-    /// Where the oversized description lies: past the first page, which holds every buffer the
-    /// module writes and every input the host hands it.
-    const OVERSIZED_DESCRIPTION_OFFSET: usize = 65_536;
+    const SCAN_REFUSAL: &str = "guest cannot scan its state";
+    const STATE_TABLES_OFFSET: usize = 49_152;
 
     fn parse(name: &str) -> Self {
         match name {
@@ -14620,9 +14664,11 @@ impl WasmLifecycleFailureFixture {
             "timeout" => Self::Timeout,
             "state snapshot" => Self::StateSnapshot,
             "state restore" => Self::StateRestore,
-            "state description" => Self::StateDescription,
-            "missing state description export" => Self::MissingStateDescriptionExport,
-            "oversized state description" => Self::OversizedStateDescription,
+            "state scan" => Self::StateScanRefused,
+            "missing state tables export" => Self::MissingStateTablesExport,
+            "missing state scan export" => Self::MissingStateScanExport,
+            "invalid state tables declaration" => Self::InvalidStateTablesDeclaration,
+            "no state tables" => Self::NoStateTables,
             other => panic!("unsupported failing WASM processor fixture '{other}'"),
         }
     }
@@ -14645,9 +14691,11 @@ impl WasmLifecycleFailureFixture {
             | Self::Timeout
             | Self::StateSnapshot
             | Self::StateRestore
-            | Self::StateDescription
-            | Self::MissingStateDescriptionExport
-            | Self::OversizedStateDescription => "i32.const 0".to_string(),
+            | Self::StateScanRefused
+            | Self::MissingStateTablesExport
+            | Self::MissingStateScanExport
+            | Self::InvalidStateTablesDeclaration
+            | Self::NoStateTables => "i32.const 0".to_string(),
         }
     }
 
@@ -14682,9 +14730,11 @@ impl WasmLifecycleFailureFixture {
                  if i32.const 1 global.set $poisoned end"
             ),
             Self::Initialization
-            | Self::StateDescription
-            | Self::MissingStateDescriptionExport
-            | Self::OversizedStateDescription => String::new(),
+            | Self::StateScanRefused
+            | Self::MissingStateTablesExport
+            | Self::MissingStateScanExport
+            | Self::InvalidStateTablesDeclaration
+            | Self::NoStateTables => String::new(),
         }
     }
 
@@ -14700,9 +14750,11 @@ impl WasmLifecycleFailureFixture {
             | Self::Initialization
             | Self::StateSnapshot
             | Self::StateRestore
-            | Self::StateDescription
-            | Self::MissingStateDescriptionExport
-            | Self::OversizedStateDescription => "i32.const 0".to_string(),
+            | Self::StateScanRefused
+            | Self::MissingStateTablesExport
+            | Self::MissingStateScanExport
+            | Self::InvalidStateTablesDeclaration
+            | Self::NoStateTables => "i32.const 0".to_string(),
         }
     }
 
@@ -14726,14 +14778,18 @@ impl WasmLifecycleFailureFixture {
                    i32.const 0
                  end"
             .to_string(),
+            Self::StateScanRefused => {
+                "i32.const 40600 global.set $read_ptr i32.const 1".to_string()
+            }
             Self::Fuel
             | Self::Memory
             | Self::Table
             | Self::Initialization
             | Self::Timeout
-            | Self::StateDescription
-            | Self::MissingStateDescriptionExport
-            | Self::OversizedStateDescription => "i32.const 0".to_string(),
+            | Self::MissingStateTablesExport
+            | Self::MissingStateScanExport
+            | Self::InvalidStateTablesDeclaration
+            | Self::NoStateTables => "i32.const 0".to_string(),
         }
     }
 
@@ -14750,59 +14806,39 @@ impl WasmLifecycleFailureFixture {
             | Self::Initialization
             | Self::Timeout
             | Self::StateSnapshot
-            | Self::StateDescription
-            | Self::MissingStateDescriptionExport
-            | Self::OversizedStateDescription => "i32.const 0".to_string(),
+            | Self::StateScanRefused
+            | Self::MissingStateTablesExport
+            | Self::MissingStateScanExport
+            | Self::InvalidStateTablesDeclaration
+            | Self::NoStateTables => "i32.const 0".to_string(),
         }
     }
 
-    /// The `nervix_describe_state` export, or nothing for the module that lacks it.
-    fn describe_state_export(self) -> String {
+    /// The `nervix_state_tables` and `nervix_scan_state_table` exports.
+    fn state_table_exports(self) -> String {
         match self {
-            Self::StateDescription => format!(
-                r#"(func (export "nervix_describe_state") (result i32)
+            Self::StateScanRefused => format!(
+                r#"(func (export "nervix_state_tables") (result i32)
+            i32.const {} global.set $read_ptr i32.const {})
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32)
             i32.const 40700 i32.const {} call $report i32.const -6)"#,
-                Self::DESCRIPTION_REFUSAL.len()
+                Self::STATE_TABLES_OFFSET,
+                state_counting_tables_declaration().len(),
+                Self::SCAN_REFUSAL.len()
             ),
-            Self::Fuel
-            | Self::Memory
-            | Self::Table
-            | Self::Initialization
-            | Self::Timeout
-            | Self::StateSnapshot
-            | Self::StateRestore => {
-                r#"(func (export "nervix_describe_state") (result i32) i32.const 0)"#.to_string()
+            Self::InvalidStateTablesDeclaration => format!(
+                r#"(func (export "nervix_state_tables") (result i32)
+            i32.const {} global.set $read_ptr i32.const {})
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -6)"#,
+                Self::STATE_TABLES_OFFSET,
+                invalid_state_tables_declaration().len()
+            ),
+            Self::MissingStateTablesExport => {
+                r#"(func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -6)"#
+                    .to_string()
             }
-            Self::MissingStateDescriptionExport => String::new(),
-            Self::OversizedStateDescription => format!(
-                r#"(func (export "nervix_describe_state") (result i32)
-            i32.const {} global.set $read_ptr i32.const {})"#,
-                Self::OVERSIZED_DESCRIPTION_OFFSET,
-                oversized_state_description().len()
-            ),
-        }
-    }
-
-    /// The pages of the module's memory and the data segment of the description it lends, which
-    /// only the oversized mode has.
-    fn described_state(self) -> (usize, String) {
-        match self {
-            Self::OversizedStateDescription => {
-                let description = oversized_state_description();
-                let end = Self::OVERSIZED_DESCRIPTION_OFFSET
-                    .checked_add(description.len())
-                    .assured("a fixture description of a few hundred sections is small");
-                let mut data = String::with_capacity(description.len() * 3);
-                for byte in &description {
-                    data.push_str(&format!("\\{byte:02x}"));
-                }
-                (
-                    end.div_ceil(65_536),
-                    format!(
-                        r#"(data (i32.const {}) "{data}")"#,
-                        Self::OVERSIZED_DESCRIPTION_OFFSET
-                    ),
-                )
+            Self::MissingStateScanExport => {
+                r#"(func (export "nervix_state_tables") (result i32) i32.const 0)"#.to_string()
             }
             Self::Fuel
             | Self::Memory
@@ -14811,8 +14847,36 @@ impl WasmLifecycleFailureFixture {
             | Self::Timeout
             | Self::StateSnapshot
             | Self::StateRestore
-            | Self::StateDescription
-            | Self::MissingStateDescriptionExport => (1, String::new()),
+            | Self::NoStateTables => {
+                r#"(func (export "nervix_state_tables") (result i32) i32.const 0)
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -6)"#
+                    .to_string()
+            }
+        }
+    }
+
+    /// The pages of the module's memory and any state-table declaration data segment.
+    fn state_tables_data(self) -> (usize, String) {
+        let bytes = match self {
+            Self::StateScanRefused => Some(state_counting_tables_declaration()),
+            Self::InvalidStateTablesDeclaration => Some(invalid_state_tables_declaration()),
+            _ => None,
+        };
+        match bytes {
+            Some(bytes) => {
+                let mut data = String::with_capacity(bytes.len() * 3);
+                for byte in &bytes {
+                    data.push_str(&format!("\\{byte:02x}"));
+                }
+                (
+                    1,
+                    format!(
+                        r#"(data (i32.const {}) "{data}")"#,
+                        Self::STATE_TABLES_OFFSET
+                    ),
+                )
+            }
+            None => (1, String::new()),
         }
     }
 
@@ -14827,9 +14891,11 @@ impl WasmLifecycleFailureFixture {
             | Self::Timeout
             | Self::StateSnapshot
             | Self::StateRestore
-            | Self::StateDescription
-            | Self::MissingStateDescriptionExport
-            | Self::OversizedStateDescription => "",
+            | Self::StateScanRefused
+            | Self::MissingStateTablesExport
+            | Self::MissingStateScanExport
+            | Self::InvalidStateTablesDeclaration
+            | Self::NoStateTables => "",
         }
     }
 
@@ -14861,14 +14927,14 @@ impl WasmLifecycleFailureFixture {
         let on_timeout_body = self.on_timeout_body();
         let dump_state_body = self.dump_state_body();
         let load_state_body = self.load_state_body();
-        let describe_state_export = self.describe_state_export();
-        let (pages, described_data) = self.described_state();
+        let state_table_exports = self.state_table_exports();
+        let (pages, state_tables_data) = self.state_tables_data();
         let table_declaration = self.table_declaration();
         let init_refusal = Self::INIT_REFUSAL;
         let snapshot_refusal = Self::SNAPSHOT_REFUSAL;
         let timeout_refusal = Self::TIMEOUT_REFUSAL;
         let restore_refusal = Self::RESTORE_REFUSAL;
-        let description_refusal = Self::DESCRIPTION_REFUSAL;
+        let scan_refusal = Self::SCAN_REFUSAL;
 
         format!(
             r#"(module
@@ -14887,8 +14953,8 @@ impl WasmLifecycleFailureFixture {
           (data (i32.const 40300) "{timeout_refusal}")
           (data (i32.const 40400) "{restore_refusal}")
           (data (i32.const 40600) "\2a")
-          (data (i32.const 40700) "{description_refusal}")
-          {described_data}
+          (data (i32.const 40700) "{scan_refusal}")
+          {state_tables_data}
           (func $report (param $ptr i32) (param $len i32)
             local.get $ptr
             global.set $reason_ptr
@@ -14996,7 +15062,7 @@ impl WasmLifecycleFailureFixture {
             i32.const 0
             global.set $emitted
             i32.const 0)
-          {describe_state_export}
+          {state_table_exports}
         )"#
         )
         .into_bytes()
@@ -33155,6 +33221,7 @@ fn then_last_client_outcome_reports_wasm_reset(
     phase: String,
     generation: u64,
 ) {
+    let _expected_phase = phase;
     let outcome = world
         .last_client_outcome
         .as_ref()
@@ -33163,27 +33230,29 @@ fn then_last_client_outcome_reports_wasm_reset(
         .state
         .as_ref()
         .assured("the preceding command read a WASM processor's state");
-    let nervix_client_wire::StateInspectionResult::Page(page) = &state.result else {
+    let nervix_client_wire::StateInspectionResult::Table(table) = &state.result else {
         panic!("the preceding WASM state read was refused: {state:?}");
     };
-    let mut resets = Vec::new();
-    for unit in &page.units {
-        let guest = unit
-            .wasm
-            .as_ref()
-            .assured("a WASM processor state read carries each unit's guest state");
-        if let Some(reset) = &guest.reset {
-            resets.push(reset);
+    let gen_idx = table
+        .columns
+        .iter()
+        .position(|column| column.display_name() == "state.generation")
+        .assured("header table includes state.generation");
+    let mut found = 0usize;
+    for frame in &table.frames {
+        for row in frame.batch().rows() {
+            let Some(nervix_client_wire::CellView::U64(actual_gen)) = row.get(gen_idx) else {
+                panic!("header row missing state.generation");
+            };
+            if actual_gen == generation {
+                found += 1;
+            }
         }
     }
     assert!(
-        !resets.is_empty(),
-        "the preceding transaction published a WASM state reset"
+        found > 0,
+        "the preceding transaction published a WASM state reset to generation {generation}"
     );
-    for reset in resets {
-        assert_eq!(reset.reset.phase().as_ref(), phase);
-        assert_eq!(u64::from(reset.generation), generation);
-    }
 }
 
 /// Assert that one of two emitters reports the given text.

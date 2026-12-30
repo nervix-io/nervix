@@ -961,12 +961,6 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 				return nil, err
 			}
 			return commandLines(fmt.Sprintf("REPLY %d COMMAND", id), outcome)
-		case session.ReplyBodyWasmStateRecord:
-			record := new(session.WasmStateRecord)
-			if err := union(value.Body, record); err != nil {
-				return nil, err
-			}
-			return wasmStateRecordLines(id, record)
 		case session.ReplyBodyDescribeRecord:
 			record := new(session.DescribeRecord)
 			if err := union(value.Body, record); err != nil {
@@ -1801,79 +1795,6 @@ func stateUnitLines(unit *session.StateInspectionUnit) ([]string, error) {
 	return lines, nil
 }
 
-func wasmStateRecordLines(id uint64, record *session.WasmStateRecord) ([]string, error) {
-	switch record.BodyType() {
-	case session.WasmStateRecordBodyWasmStateReadStarted:
-		start := new(session.WasmStateReadStarted)
-		if err := union(record.Body, start); err != nil {
-			return nil, err
-		}
-		entity, binding, format := start.Entity(nil), start.Binding(nil), start.Format()
-		if entity == nil || binding == nil || format == nil {
-			return nil, errors.New("a WASM read lacks its entity, binding or format")
-		}
-		node := entity.Node(nil)
-		if node == nil || node.Kind() == nil {
-			return nil, errors.New("a WASM read lacks its node identity")
-		}
-		return []string{
-			fmt.Sprintf("REPLY %d WASM_STATE_STARTED statement=%d format=%s units=%d", id, start.Statement(), session.EnumNamesWasmInspectionFormat[*format], start.UnitCount()),
-			fmt.Sprintf("STATE domain=%s kind=%s name=%s", entity.Domain(), session.EnumNamesModelKind[*node.Kind()], node.Name()),
-			fmt.Sprintf("STATE_WASM_BINDING resource=%s version=%d file=%s", binding.Resource(), binding.Version(), binding.File()),
-		}, nil
-	case session.WasmStateRecordBodyWasmStateUnitRecord:
-		value := new(session.WasmStateUnitRecord)
-		if err := union(record.Body, value); err != nil {
-			return nil, err
-		}
-		unit, state := value.Unit(nil), value.State(nil)
-		if unit == nil || state == nil {
-			return nil, errors.New("a WASM unit record lacks its unit facts")
-		}
-		header, err := stateUnitLines(unit)
-		if err != nil {
-			return nil, err
-		}
-		facts, err := wasmUnitLines(state)
-		if err != nil {
-			return nil, err
-		}
-		lines := append([]string{fmt.Sprintf("REPLY %d WASM_STATE_UNIT", id)}, header...)
-		return append(lines, facts...), nil
-	case session.WasmStateRecordBodyWasmStateBranchRecord:
-		branch := new(session.WasmStateBranchRecord)
-		if err := union(record.Body, branch); err != nil {
-			return nil, err
-		}
-		placement, err := statePlacement(branch.UnitType(), branch.Unit)
-		if err != nil {
-			return nil, err
-		}
-		entry := branch.Entry(nil)
-		if entry == nil {
-			return nil, errors.New("a WASM branch record lacks its entry")
-		}
-		facts, err := wasmBranchLines(entry)
-		if err != nil {
-			return nil, err
-		}
-		lines := []string{fmt.Sprintf("REPLY %d WASM_STATE_BRANCH placement=%s continuation=%s", id, placement, branch.Continuation())}
-		return append(lines, facts...), nil
-	case session.WasmStateRecordBodyWasmStateReadCompleted:
-		value := new(session.WasmStateReadCompleted)
-		if err := union(record.Body, value); err != nil {
-			return nil, err
-		}
-		counts := value.Counts(nil)
-		if counts == nil {
-			return nil, errors.New("a completed WASM read lacks its counts")
-		}
-		return []string{fmt.Sprintf("REPLY %d WASM_STATE_COMPLETED branches=%d rows=%d bytes=%d continuation=%s", id, counts.Branches(), counts.Rows(), counts.Bytes(), orNone(value.Continuation()))}, nil
-	default:
-		return nil, fmt.Errorf("unknown WASM state record %d", record.BodyType())
-	}
-}
-
 // describeRecordLines renders one part of a streamed DESCRIBE under the request it answers: its
 // kind, the typed facts it carries, then each line a reader prints for it. The request's terminal
 // outcome follows the last part as an ordinary command outcome.
@@ -2049,147 +1970,6 @@ func describeRefusal(read func(*flatbuffers.Table) bool) (string, error) {
 	return session.EnumNamesStateInspectionRejection[*reason], nil
 }
 
-// wasmReplicas renders the replicas of a unit or of a branch's newest save, each with the revision
-// it reported.
-func wasmReplicas(count int, at func(*session.WasmReplicaFacts, int) bool) (string, error) {
-	replicas := []string{}
-	for i := 0; i < count; i++ {
-		replica := new(session.WasmReplicaFacts)
-		if !at(replica, i) {
-			return "", errors.New("a WASM replica is missing")
-		}
-		replicas = append(replicas, fmt.Sprintf("%s:%s", replica.Node(), optionalNumber(replica.ReplicatedRevision())))
-	}
-	return strings.Join(replicas, ","), nil
-}
-
-// wasmUnitLines renders one unit's WASM guest-state counts and revisions and its latest reset.
-func wasmUnitLines(state *session.WasmUnitStateFacts) ([]string, error) {
-	checkpoints := state.Checkpoints(nil)
-	progress := state.Progress(nil)
-	recoveries := state.Recoveries(nil)
-	if checkpoints == nil || progress == nil || recoveries == nil {
-		return nil, errors.New("a WASM unit lacks its counts or its revisions")
-	}
-	replicas, err := wasmReplicas(progress.ReplicasLength(), progress.Replicas)
-	if err != nil {
-		return nil, err
-	}
-	lines := []string{fmt.Sprintf("STATE_WASM_UNIT default_generation=%d entries=%d total=%d empty=%d awaiting_storage=%d awaiting_replicas=%d failed=%d published=%s persisted=%s replicas=%s attempted=%d recovered=%d recovery_failed=%d", state.DefaultGeneration(), state.Entries(), checkpoints.Total(), checkpoints.Empty(), checkpoints.AwaitingStorage(), checkpoints.AwaitingReplicas(), checkpoints.Failed(), optionalNumber(progress.PublishedRevision()), optionalNumber(progress.PersistedRevision()), replicas, recoveries.Attempted(), recoveries.Recovered(), recoveries.Failed())}
-	if reset := state.Reset(nil); reset != nil {
-		scope := ""
-		switch reset.ScopeType() {
-		case session.WasmStateScopeWasmUnparametrizedScope:
-			scope = "unparametrized"
-		case session.WasmStateScopeWasmBranchScope:
-			value := new(session.WasmBranchScope)
-			if err := union(reset.Scope, value); err != nil {
-				return nil, err
-			}
-			branch, err := branchFingerprint(value.Branch(nil))
-			if err != nil {
-				return nil, err
-			}
-			scope = "branch:" + branch
-		case session.WasmStateScopeWasmAllBranchesScope:
-			scope = "all_branches"
-		default:
-			return nil, errors.New("unknown WASM reset scope")
-		}
-		phase, reason, readiness := reset.Phase(), reset.Reason(), reset.Readiness()
-		if phase == nil || reason == nil || readiness == nil {
-			return nil, errors.New("a WASM reset lacks its phase, reason or readiness")
-		}
-		lines = append(lines, fmt.Sprintf("STATE_WASM_RESET request=%s scope=%s phase=%s reason=%s generation=%d readiness=%s", reset.Request(), scope, session.EnumNamesWasmResetPhase[*phase], session.EnumNamesWasmResetReason[*reason], reset.Generation(), session.EnumNamesWasmResetReadiness[*readiness]))
-	}
-	return lines, nil
-}
-
-func wasmBranchLines(entry *session.WasmBranchStateFacts) ([]string, error) {
-	var lines []string
-	branch := "unparametrized"
-	if fingerprint := entry.Branch(nil); fingerprint != nil {
-		rendered, err := branchFingerprint(fingerprint)
-		if err != nil {
-			return nil, err
-		}
-		branch = rendered
-	}
-	if checkpoint := entry.Checkpoint(nil); checkpoint != nil {
-		replicas, err := wasmReplicas(checkpoint.ReplicasLength(), checkpoint.Replicas)
-		if err != nil {
-			return nil, err
-		}
-		lines = append(lines, fmt.Sprintf("STATE_WASM_CHECKPOINT branch=%s generation=%d published=%s persisted=%s replicas=%s latest_save_failed=%t", branch, checkpoint.Generation(), optionalNumber(checkpoint.PublishedRevision()), optionalNumber(checkpoint.PersistedRevision()), replicas, checkpoint.LatestSaveFailed()))
-	}
-	if recovery := entry.Recovery(nil); recovery != nil {
-		rejection, outcome := recovery.Rejection(), recovery.Outcome()
-		if rejection == nil || outcome == nil {
-			return nil, errors.New("a WASM recovery lacks its rejection or outcome")
-		}
-		lines = append(lines, fmt.Sprintf("STATE_WASM_RECOVERY branch=%s generation=%d rejection=%s request=%s outcome=%s", branch, recovery.Generation(), session.EnumNamesWasmSavedStateRejection[*rejection], recovery.Request(), session.EnumNamesWasmRecoveryOutcome[*outcome]))
-	}
-	if description := entry.Description(nil); description != nil {
-		if entry.Checkpoint(nil) == nil {
-			return nil, errors.New("a WASM guest-state description has no checkpoint beside it")
-		}
-		described, err := wasmDescriptionLines(branch, description)
-		if err != nil {
-			return nil, err
-		}
-		lines = append(lines, described...)
-	}
-	return lines, nil
-}
-
-// wasmDescriptionLines prints a guest-state description: its restored generation and revision,
-// then its sections with their fields, which are always sensitive, or its failed render's stage
-// and diagnostic.
-func wasmDescriptionLines(branch string, description *session.WasmGuestStateDescription) ([]string, error) {
-	restored := fmt.Sprintf("STATE_WASM_DESCRIPTION branch=%s generation=%d revision=%s", branch, description.Generation(), optionalNumber(description.Revision()))
-	switch description.RenderType() {
-	case session.WasmGuestStateRenderWasmGuestStateSections:
-		described := new(session.WasmGuestStateSections)
-		if err := union(description.Render, described); err != nil {
-			return nil, err
-		}
-		lines := []string{fmt.Sprintf("%s outcome=described sections=%d", restored, described.SectionsLength())}
-		for i := 0; i < described.SectionsLength(); i++ {
-			section := new(session.WasmGuestStateSection)
-			described.Sections(section, i)
-			lines = append(lines, fmt.Sprintf("STATE_WASM_SECTION branch=%s name=%s rows=%d fields=%d", branch, section.Name(), section.Rows(), section.FieldsLength()))
-			for j := 0; j < section.FieldsLength(); j++ {
-				row := new(session.RowField)
-				section.Fields(row, j)
-				decoded, err := readField(row)
-				if err != nil {
-					return nil, err
-				}
-				if !decoded.sensitive {
-					return nil, fmt.Errorf("guest section %s field %s is not sensitive", section.Name(), decoded.name)
-				}
-				lines = append(lines, decoded.line("STATE_WASM_FIELD"))
-			}
-		}
-		return lines, nil
-	case session.WasmGuestStateRenderWasmGuestStateRenderFailure:
-		failure := new(session.WasmGuestStateRenderFailure)
-		if err := union(description.Render, failure); err != nil {
-			return nil, err
-		}
-		stage := failure.Stage()
-		if stage == nil {
-			return nil, errors.New("a failed WASM render lacks its stage")
-		}
-		name, known := session.EnumNamesWasmGuestStateRenderStage[*stage]
-		if !known {
-			return nil, fmt.Errorf("undeclared WASM render stage %d", *stage)
-		}
-		return []string{fmt.Sprintf("%s outcome=failed stage=%s diagnostic=%s", restored, name, text(failure.Diagnostic()))}, nil
-	}
-	return nil, fmt.Errorf("unknown WASM guest-state render %d", description.RenderType())
-}
-
 func stateInspectionLines(state *session.StateInspection) ([]string, error) {
 	var lines []string
 	switch state.EntityType() {
@@ -2269,6 +2049,34 @@ func stateInspectionLines(state *session.StateInspection) ([]string, error) {
 					return nil, err
 				}
 				lines = append(lines, "ROW [] "+rendered)
+			}
+		}
+		for i := 0; i < table.BranchFailuresLength(); i++ {
+			failure := new(session.StateTableBranchFailure)
+			if !table.BranchFailures(failure, i) {
+				return nil, errors.New("state table branch failure is missing")
+			}
+			branch := "unparametrized"
+			if fingerprint := failure.BranchFingerprint(nil); fingerprint != nil {
+				rendered, err := branchFingerprint(fingerprint)
+				if err != nil {
+					return nil, err
+				}
+				branch = rendered
+			}
+			reason := failure.Reason()
+			if reason == nil {
+				return nil, errors.New("state table branch failure lacks reason")
+			}
+			reasonName, known := session.EnumNamesStateTableBranchFailureReason[*reason]
+			if !known {
+				return nil, fmt.Errorf("undeclared branch failure reason %d", *reason)
+			}
+			detail := failure.Detail()
+			if detail == nil {
+				lines = append(lines, fmt.Sprintf("BRANCH_FAILURE branch=%s reason=%s detail=none", branch, reasonName))
+			} else {
+				lines = append(lines, fmt.Sprintf("BRANCH_FAILURE branch=%s reason=%s detail=%s", branch, reasonName, text(detail)))
 			}
 		}
 		return lines, nil

@@ -1924,14 +1924,11 @@ impl SessionServiceImpl {
                 SessionCommandOperation::Execute(command) => {
                     let slot = u64::try_from(results.len()).assured("a statement index fits u64");
                     let mut indexed = |mut record, deadline| {
-                        match &mut record {
-                            super::command_result::CommandRecord::WasmState(
-                                nervix_client_wire::WasmStateRecord::Started { statement, .. },
-                            )
-                            | super::command_result::CommandRecord::Describe(
-                                nervix_client_wire::DescribeRecord::Started { statement, .. },
-                            ) => *statement = slot,
-                            _ => {}
+                        if let super::command_result::CommandRecord::Describe(
+                            nervix_client_wire::DescribeRecord::Started { statement, .. },
+                        ) = &mut record
+                        {
+                            *statement = slot;
                         }
                         output(record, deadline)
                     };

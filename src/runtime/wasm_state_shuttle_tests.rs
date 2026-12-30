@@ -672,3 +672,107 @@ async fn a_reset_beside_the_lifetime_it_ends(former: OwnedBranch) {
 fn shuttle_a_reset_never_shows_an_ended_lifetimes_save() {
     check_a_branch(check_random_and_pct, a_reset_beside_the_lifetime_it_ends);
 }
+
+/// Scratch guest state-table readers observe the branch's newest save via
+/// `visit_wasm_processor_checkpoints` while live callbacks advance state and save concurrently
+/// beside the snapshot task. Every observed save carries one complete, untorn payload matching its
+/// revision, a reader's observed revisions never move backwards, and no reader interferes with the
+/// live branch's newest save or durability.
+async fn scratch_state_read_beside_live_callbacks_and_saves(branch: OwnedBranch) {
+    let snapshots = branch.start_snapshot_task();
+    branch.save(1);
+    branch.state.offer_newest();
+
+    let reader_a = spawn({
+        let branch = branch.clone();
+        async move {
+            let mut last_seen = 0_u64;
+            for _ in 0..=SAVES {
+                let mut observed_save = None;
+                branch.runtime.visit_wasm_processor_checkpoints(
+                    &domain(DOMAIN),
+                    &named::<ModelName>(PROCESSOR),
+                    |_placement, observed| {
+                        observed_save = observed.newest;
+                    },
+                );
+                if let Some(save) = observed_save
+                    && let Some(restorable) = save.restorable()
+                {
+                    let revision = restorable.revision;
+                    assert!(
+                        revision >= last_seen,
+                        "scratch reader saw older revision {revision} after {last_seen}"
+                    );
+                    last_seen = revision;
+                    let expected_byte =
+                        u8::try_from(revision).assured("revision fits u8 in bounded check");
+                    assert_eq!(
+                        restorable.bytes.len(),
+                        SAVE_BYTES,
+                        "scratch reader observed truncated save at revision {revision}"
+                    );
+                    assert!(
+                        restorable.bytes.iter().all(|&b| b == expected_byte),
+                        "scratch reader observed torn bytes at revision {revision}"
+                    );
+                }
+                yield_now().await;
+            }
+            assert!(
+                last_seen >= 1,
+                "scratch reader must observe at least the initial save"
+            );
+        }
+    });
+
+    let reader_b = spawn({
+        let branch = branch.clone();
+        async move {
+            for _ in 0..SAVES {
+                let mut observed_save = None;
+                branch.runtime.visit_wasm_processor_checkpoints(
+                    &domain(DOMAIN),
+                    &named::<ModelName>(PROCESSOR),
+                    |_placement, observed| {
+                        observed_save = observed.newest;
+                    },
+                );
+                yield_now().await;
+                if let Some(save) = observed_save
+                    && let Some(restorable) = save.restorable()
+                {
+                    let expected_byte = u8::try_from(restorable.revision)
+                        .assured("revision fits u8 in bounded check");
+                    assert_eq!(restorable.bytes.len(), SAVE_BYTES);
+                    assert_eq!(restorable.bytes[0], expected_byte);
+                    assert_eq!(restorable.bytes[SAVE_BYTES - 1], expected_byte);
+                }
+            }
+        }
+    });
+
+    for saved in 2..=SAVES {
+        branch.save(saved);
+        branch.state.offer_newest();
+        yield_now().await;
+    }
+
+    reader_a.await.assured(MODEL_TASK_JOINS);
+    reader_b.await.assured(MODEL_TASK_JOINS);
+    snapshots.finish().await;
+
+    assert_eq!(
+        branch.restorable_save(),
+        Some((u64::from(SAVES), SAVES)),
+        "concurrent scratch readers must never alter the live branch's newest save"
+    );
+}
+
+#[test]
+fn shuttle_scratch_state_read_sees_whole_newest_save_beside_live_callbacks_and_saves() {
+    check_a_branch(
+        check_random_and_pct,
+        scratch_state_read_beside_live_callbacks_and_saves,
+    );
+}

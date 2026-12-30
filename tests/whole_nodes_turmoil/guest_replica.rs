@@ -147,6 +147,176 @@ pub(super) async fn guest_replica_plan(
     Ok(())
 }
 
+/// Runs the counting WASM processor on a non-leader owner node, feeds two branches, and reads both
+/// the built-in `header` table and the guest-declared `counters` table with `branch.` and `state.`
+/// `WHERE` filters from the non-owner leader node.
+pub(super) async fn wasm_guest_state_table_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    leader: &ClusterNodeName,
+    resource_dir: &Path,
+) -> io::Result<()> {
+    let coordinator = host_name(leader)?;
+    let (_, client) = NODES
+        .into_iter()
+        .zip(sessions)
+        .find(|(name, _)| *name == coordinator)
+        .assured("the leader is one of the simulated nodes");
+    start_counting(client, coordinator, resource_dir).await?;
+
+    let mut rows = CountedRows::open(client, BTreeMap::new()).await?;
+    // Feed alpha twice (count=2) and beta once (count=1).
+    let outcome = timeout(READY, rows.send("alpha", 1))
+        .await
+        .map_err(|_| io::Error::other("alpha-1 timed out"))??;
+    if outcome != ProducerOutcome::Completed {
+        return Err(io::Error::other(format!("alpha-1 failed: {outcome:?}")));
+    }
+    rows.wait_for_count("alpha", 1).await?;
+    let outcome = timeout(READY, rows.send("alpha", 2))
+        .await
+        .map_err(|_| io::Error::other("alpha-2 timed out"))??;
+    if outcome != ProducerOutcome::Completed {
+        return Err(io::Error::other(format!("alpha-2 failed: {outcome:?}")));
+    }
+    rows.wait_for_count("alpha", 2).await?;
+    let outcome = timeout(READY, rows.send("beta", 1))
+        .await
+        .map_err(|_| io::Error::other("beta-1 timed out"))??;
+    if outcome != ProducerOutcome::Completed {
+        return Err(io::Error::other(format!("beta-1 failed: {outcome:?}")));
+    }
+    rows.wait_for_count("beta", 1).await?;
+
+    let placed = CounterDescription::read(client).await?;
+    let owner = placed.owner_host()?;
+    if owner == coordinator {
+        return Err(io::Error::other(
+            "expected counter to be placed on a non-leader node",
+        ));
+    }
+
+    // 1. Read built-in `header` table from the non-owner leader node.
+    let header_outcome = command(client, "SHOW WASM PROCESSOR counter STATE header;").await?;
+    let Some(header_state) = header_outcome.state else {
+        return Err(io::Error::other("header read returned no state"));
+    };
+    let StateInspectionResult::Table(header_table) = header_state.result else {
+        return Err(io::Error::other("header read returned no table"));
+    };
+    if !header_table.branch_failures.is_empty() {
+        return Err(io::Error::other(format!(
+            "unexpected header branch failures: {:?}",
+            header_table.branch_failures
+        )));
+    }
+    if header_table.rows != 2 {
+        return Err(io::Error::other(format!(
+            "expected 2 header rows, got {}",
+            header_table.rows
+        )));
+    }
+
+    // 2. Read guest-declared `counters` table filtered by branch.branch_name = 'alpha'.
+    let alpha_counts = read_guest_counters(
+        client,
+        "SHOW WASM PROCESSOR counter STATE counters WHERE branch.branch_name = 'alpha';",
+    )
+    .await?;
+    let expected_alpha = BTreeMap::from([("alpha".to_string(), 2_i64)]);
+    if alpha_counts != expected_alpha {
+        return Err(io::Error::other(format!(
+            "branch filter returned {alpha_counts:?}, expected {expected_alpha:?}"
+        )));
+    }
+
+    // 3. Read guest-declared `counters` table filtered by state.branch_count >= 1 (both branches).
+    let all_counts = read_guest_counters(
+        client,
+        "SHOW WASM PROCESSOR counter STATE counters WHERE state.branch_count >= 1;",
+    )
+    .await?;
+    let expected_all = BTreeMap::from([("alpha".to_string(), 2_i64), ("beta".to_string(), 1_i64)]);
+    if all_counts != expected_all {
+        return Err(io::Error::other(format!(
+            "state>=1 filter returned {all_counts:?}, expected {expected_all:?}"
+        )));
+    }
+
+    // 4. Read guest-declared `counters` table filtered by state.branch_count = 1 (beta only).
+    let beta_counts = read_guest_counters(
+        client,
+        "SHOW WASM PROCESSOR counter STATE counters WHERE state.branch_count = 1;",
+    )
+    .await?;
+    let expected_beta = BTreeMap::from([("beta".to_string(), 1_i64)]);
+    if beta_counts != expected_beta {
+        return Err(io::Error::other(format!(
+            "state=1 filter returned {beta_counts:?}, expected {expected_beta:?}"
+        )));
+    }
+
+    trace.record(
+        "observer",
+        format!(
+            "{coordinator} read WASM guest table counters from remote owner {owner}: \
+             {all_counts:?}"
+        ),
+    );
+    Ok(())
+}
+
+async fn read_guest_counters(
+    client: &Client,
+    statement: &str,
+) -> io::Result<BTreeMap<String, i64>> {
+    let outcome = command(client, statement).await?;
+    let Some(state) = outcome.state else {
+        return Err(io::Error::other(format!(
+            "statement `{statement}` returned no state"
+        )));
+    };
+    let StateInspectionResult::Table(table) = state.result else {
+        return Err(io::Error::other(format!(
+            "statement `{statement}` returned no table"
+        )));
+    };
+    if !table.branch_failures.is_empty() {
+        return Err(io::Error::other(format!(
+            "statement `{statement}` reported branch_failures: {:?}",
+            table.branch_failures
+        )));
+    }
+    let branch_col = table
+        .columns
+        .iter()
+        .position(|c| {
+            c.scope == StateTableColumnScope::Branch && c.field.name.as_str() == "branch_name"
+        })
+        .ok_or_else(|| io::Error::other("guest counters table lacks branch.branch_name"))?;
+    let count_col = table
+        .columns
+        .iter()
+        .position(|c| {
+            c.scope == StateTableColumnScope::State && c.field.name.as_str() == "branch_count"
+        })
+        .ok_or_else(|| io::Error::other("guest counters table lacks state.branch_count"))?;
+    let mut counts = BTreeMap::new();
+    for frame in &table.frames {
+        for row in frame.batch().rows() {
+            let (Some(CellView::String(name)), Some(CellView::I64(count))) =
+                (row.get(branch_col), row.get(count_col))
+            else {
+                return Err(io::Error::other(
+                    "guest counters row lacks branch_name or branch_count",
+                ));
+            };
+            counts.insert(name.to_owned(), count);
+        }
+    }
+    Ok(counts)
+}
+
 /// Starts the counting graph with one replica on the two nodes beside `leader`.
 ///
 /// The leader takes no unit, so no node can stand in for the replica. The snapshot interval is
@@ -227,10 +397,6 @@ async fn wait_for_owner(client: &Client, replica: &str) -> io::Result<()> {
 
 /// The counter as `DESCRIBE WASM PROCESSOR` prints it: the node that runs it and the replicas of its
 /// state, as the schedule names them, and its owner's counts of the guests' saves.
-///
-/// `SHOW WASM PROCESSOR ... STATE` prints each save's revisions, but it also has every guest describe
-/// its state, for which a node starts a second scheduler on a blocking thread. A simulated host runs
-/// such a job on its only thread, where no second scheduler can start.
 #[derive(Debug)]
 struct CounterDescription {
     owner: ClusterNodeName,

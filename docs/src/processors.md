@@ -1515,41 +1515,31 @@ save or whose latest save failed, and the published, persisted and replicated re
 `SHOW ... STATE` statement shares:
 
 ```plexus
-SHOW WASM PROCESSOR normalize_events STATE;
-SHOW WASM PROCESSOR normalize_events STATE FOR BRANCH KEY { tenant = 'acme' } FORMAT JSONL;
-SHOW WASM PROCESSOR normalize_events STATE FOR ALL BRANCHES LIMIT 100 FORMAT JSONL;
-SHOW WASM PROCESSOR normalize_events STATE LIMIT 100 AFTER '<continuation>' FORMAT JSONL;
+SHOW WASM PROCESSOR normalize_events STATE header;
+SHOW WASM PROCESSOR normalize_events STATE profiles WHERE branch.tenant = 'acme' FORMAT JSON;
+SHOW WASM PROCESSOR normalize_events STATE profiles WHERE state.risk_tier = 'high' LIMIT 100;
+SHOW WASM PROCESSOR normalize_events STATE profiles LIMIT 100 AFTER '<continuation>' FORMAT JSON;
 ```
 
-Every unit reports its owner and replicas, its default generation, its latest reset with the reset's
-request reference, scope, phase, reason, generation and readiness, complete counts of its selected
-entries, of the branches whose copies trail or whose latest save failed, and of recovery outcomes,
-and the newest published, persisted and replicated revisions among the selected branches. Each
-selected branch that runs in its unit or has a recorded recovery has one entry, in branch order,
-named by a fixed-size opaque fingerprint rather than a branch value: its generation, its published
-revision, which is its newest save in the owner's memory, its persisted revision, the
-replicated revision of each assigned replica and whether its latest save failed, and its recovery's
-refused generation, rejection, request and outcome. A revision that does not exist yet, such as that
-of a replica that has not reported to the current owner, is shown as absent. `LIMIT` bounds the
-entries of one reply. A reply that stops early carries a continuation, and `AFTER` goes on behind
-the last entry it holds. Saves, copies, resets and recoveries in between do not end a continuation;
-another module, input schema or partition count does. `FORMAT JSONL` writes each typed record on its
-own line, with complete counts in the last record. The command's deadline ends the read and leaves
-any complete records already written available for use.
+Every WASM processor exposes the built-in read-only `header` table with one row per branch that
+runs in a unit or has a recorded recovery (`state.branch_fingerprint`, `state.generation`,
+`state.published_revision`, `state.persisted_revision`, `state.confirmed_replicas`,
+`state.replica_count`, `state.latest_save_failed`, `state.state_bytes`,
+`state.recovery_generation`, `state.recovery_rejection`, `state.recovery_outcome`), plus any state
+tables the bound module declares through its
+[`nervix_state_tables`](wasm-processor-guests.md#state-tables) export. A module that declares no
+state table offers only `header`, and naming any other table is refused with the processor's
+available tables.
 
-Each entry of a branch that runs also carries the guest's own description of its state: the owner
-restores the branch's newest save on a scratch instance, asks the guest's
-[`nervix_describe_state`](wasm-processor-guests.md#state-description) export for its sections, and
-discards the instance. The entry reports the generation and revision the render restored and each
-section's name, its fields and their types, and its row count, or the failed render's stage and
-diagnostic. Guest state is always sensitive, so no value a guest describes is ever shown, whatever
-the processor reads; there is no clause that reveals them, and a separate permission to read
-guest-state values will come later:
-
-```text
-guest state branch=40238306d5ebf339fe640ae723e4705c5bb1743e39d0ec207ed8de19fead54b1 generation=1 revision=2: values withheld, guest state is always sensitive
-guest section branch=40238306d5ebf339fe640ae723e4705c5bb1743e39d0ec207ed8de19fead54b1 name=counters rows=1 fields=count U32
-```
+When reading a guest-declared table, each branch's owner restores the branch's newest save in memory
+onto a scratch instance, calls [`nervix_scan_state_table`](wasm-processor-guests.md#state-tables)
+in bounded Arrow IPC batches, validates each batch against the declared schema, evaluates `WHERE` in
+the VM, applies `LIMIT` and paging via `AFTER`, and discards the scratch instance. Values are
+returned except for columns the guest declares as `sensitive`, which are redacted (while `WHERE` may
+still test them). If one branch's scan traps, exhausts a limit, or returns an invalid batch, Nervix
+skips only that branch, continues scanning other branches, and reports the failed branch by
+fingerprint and typed reason in `branch_failures` on the same `StateTablePage` reply without
+affecting the live guest.
 
 See [Saves And Acknowledgements](wasm-processor-guests.md#saves-and-acknowledgements) and
 [WASM State And Recovery](wasm-state.md#observability).

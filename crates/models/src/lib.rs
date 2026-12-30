@@ -111,7 +111,6 @@ pub use schema_definition::{SchemaDefinition, SchemaRef, processor_key_metadata_
 mod settings;
 mod shutdown_settings;
 pub use shutdown_settings::*;
-mod show_wasm_state;
 mod state_branch_selection;
 mod state_change;
 mod state_inspection;
@@ -519,7 +518,7 @@ pub use restore::{
 };
 pub use schedule::{
     ClusterSchedule, DomainNodeUnitRef, DomainSchedule, EntityGateTargets, NodeUnitRef,
-    PlacementGroup, ScheduledModel, ScheduledNode, ScheduledNodes,
+    PlacementGroup, ScheduledModel, ScheduledNode, ScheduledNodes, WasmStateTableSchema,
 };
 pub use scheduled_domain::{
     ChangeDependencies, DomainWrites, ModelsWrite, NodeSchedule, PlacedModel, PlacedNode,
@@ -536,7 +535,6 @@ pub use settings::{
     ClusterParameters, Permille, Prerequisites, SHORTEST_POSITIVE_DURATION, Setting, SettingClass,
     SettingDefinition,
 };
-pub use show_wasm_state::{ShowWasmProcessorState, WasmStateInspectionFormat};
 pub use state_branch_selection::{
     ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
 };
@@ -549,8 +547,9 @@ pub use state_inspection::{
     CORRELATION_KEY_SCOPE, ORDERING_KEY_SCOPE, PartitionTransitionTotals, ProcessorStateSection,
     ResidentStateMemory, RotateContinuationSecret, StateInspectionBranchSelection,
     StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionRefusal,
-    StateInspectionRejection, StateInspectionStage, StateTableColumn, StateTableColumnScope,
-    StateTableKeyScope, StateTableRef, UnitPartitionCounts,
+    StateInspectionRejection, StateInspectionStage, StateTableBranchFailure,
+    StateTableBranchFailureReason, StateTableColumn, StateTableColumnScope, StateTableKeyScope,
+    StateTableRef, UnitPartitionCounts,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{
@@ -558,7 +557,8 @@ pub use state_inspection_settings::{
     StateInspectionSettings, StateInspectionSettingsError,
 };
 pub use state_table_position::{
-    BranchKeyPosition, HeldRowPosition, SeenKeyDigest, SeenKeyPosition, StateTableBranchPosition,
+    BranchKeyPosition, GuestBatchRow, GuestRowPosition, HeldRowPosition,
+    MAX_GUEST_ROW_POSITION_BYTES, SeenKeyDigest, SeenKeyPosition, StateTableBranchPosition,
     StateTableBranchRows, StateTableLane, StateTablePosition, StateTableReach,
     StateTableRowPosition, StateTableRowPositions,
 };
@@ -605,11 +605,10 @@ pub use wasm_state_generation::{
 };
 pub use wasm_state_inspection::{
     WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection, WasmCheckpointState,
-    WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
-    WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts, WasmRecoveryInspection,
-    WasmReplicaProgress, WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError,
-    WasmStateProgress, WasmStateResetInspection, WasmStateResetReadiness, WasmUnitDescription,
-    WasmUnitGuests, WasmUnitStateInspection, WasmUnitStatePage, WasmUnitStateSelection,
+    WasmRecoveryCounts, WasmRecoveryInspection, WasmReplicaProgress, WasmStateBinding,
+    WasmStateEntryKey, WasmStateInspectionError, WasmStateProgress, WasmStateResetInspection,
+    WasmStateResetReadiness, WasmUnitDescription, WasmUnitGuests, WasmUnitStateInspection,
+    WasmUnitStatePage, WasmUnitStateSelection,
 };
 pub use window_model_digest::WindowModelDigest;
 pub use wire_schema_definition::{WireSchemaDefinition, WireSchemaRef};

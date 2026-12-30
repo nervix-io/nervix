@@ -24,8 +24,8 @@ use nervix_interconnect::{
     StateTablePageRefusal,
 };
 use nervix_models::{
-    ClusterNodeIdentity, StateInspectionRejection, StateTableBranchPosition, StateTablePosition,
-    StateTableReach,
+    ClusterNodeIdentity, StateInspectionRejection, StateTableBranchFailure,
+    StateTableBranchPosition, StateTablePosition, StateTableReach,
 };
 use nervix_primitives::sync::Arc;
 
@@ -62,6 +62,7 @@ pub(super) struct TableReply<'a> {
     /// Whether the read has come any further than to where its statement begins.
     moved: bool,
     frames: Vec<StateRowFrame>,
+    branch_failures: Vec<StateTableBranchFailure>,
     room: ReplyRoom,
 }
 
@@ -109,6 +110,7 @@ impl<'a> TableReply<'a> {
             cursor,
             moved: false,
             frames: Vec::new(),
+            branch_failures: Vec::new(),
             room,
         }
     }
@@ -136,8 +138,8 @@ impl<'a> TableReply<'a> {
         &self.cursor
     }
 
-    pub(super) fn into_frames(self) -> Vec<StateRowFrame> {
-        self.frames
+    pub(super) fn into_parts(self) -> (Vec<StateRowFrame>, Vec<StateTableBranchFailure>) {
+        (self.frames, self.branch_failures)
     }
 
     /// Reads the lanes of `unread` until the reply is full, no lane is left, or the time is up and
@@ -175,10 +177,16 @@ impl<'a> TableReply<'a> {
                 };
                 let MergedRound {
                     frames,
+                    branch_failures,
                     room,
                     reached,
                 } = round;
                 self.frames.extend(frames);
+                for failure in branch_failures {
+                    if !self.branch_failures.contains(&failure) {
+                        self.branch_failures.push(failure);
+                    }
+                }
                 self.room = room;
                 self.cursor.position = Some(StateTablePosition {
                     lane: lane.id,

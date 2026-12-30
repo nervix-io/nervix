@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use cucumber::then;
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_models::parse_duration_text;
 use nervix_primitives::time::{Instant, sleep};
 use serde_json::Value;
@@ -24,6 +24,7 @@ enum CopyRevision {
     /// The revision the branch published last, whichever it is.
     Newest,
     At(u64),
+    AtLeast(u64),
     /// No copy of any save of the branch.
     Missing,
 }
@@ -44,13 +45,26 @@ enum JudgedBranches<'a> {
 }
 
 impl JudgedBranches<'_> {
-    /// The statement that reads the state of these branches of `processor`.
+    /// The statement that reads the `header` state table of these branches of `processor`.
     fn statement(self, processor: &str) -> String {
-        let scope = match self {
+        let filter = match self {
             Self::Every => String::new(),
-            Self::Of(key) => format!(" FOR BRANCH KEY {key}"),
+            Self::Of(key) => {
+                let inner = key
+                    .trim()
+                    .trim_start_matches('{')
+                    .trim_end_matches('}')
+                    .trim();
+                let predicates = inner
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .map(|part| format!("branch.{part}"))
+                    .collect::<Vec<_>>();
+                format!(" WHERE {}", predicates.join(" AND "))
+            }
         };
-        format!("SHOW WASM PROCESSOR {processor} STATE{scope} FORMAT JSONL;")
+        format!("SHOW WASM PROCESSOR {processor} STATE header{filter} FORMAT JSON;")
     }
 }
 
@@ -69,20 +83,42 @@ impl CopyRevision {
         match self {
             Self::Newest => revision.as_u64() == Some(newest),
             Self::At(expected) => revision.as_u64() == Some(expected),
+            Self::AtLeast(minimum) => revision.as_u64().is_some_and(|value| value >= minimum),
             Self::Missing => revision.is_null(),
         }
     }
 }
 
 impl ReplicaCopies {
-    fn hold(self, replicas: &Value, newest: u64) -> bool {
-        let Some(replicas) = replicas.as_array() else {
+    fn hold(self, checkpoint: &Value, newest: u64) -> bool {
+        let Some(replica_count) = checkpoint["replica_count"].as_u64() else {
             return false;
         };
-        replicas.len() == self.count
-            && replicas
-                .iter()
-                .all(|replica| self.revision.is(&replica["replicated_revision"], newest))
+        let Some(confirmed_replicas) = checkpoint["confirmed_replicas"].as_u64() else {
+            return false;
+        };
+        let expected_count = u64::try_from(self.count).unwrap_or(u64::MAX);
+        if replica_count != expected_count {
+            return false;
+        }
+        match self.revision {
+            CopyRevision::Newest => confirmed_replicas == expected_count,
+            CopyRevision::At(expected) => {
+                if expected >= newest {
+                    confirmed_replicas == expected_count
+                } else {
+                    confirmed_replicas == 0
+                }
+            }
+            CopyRevision::AtLeast(minimum) => {
+                if minimum <= newest {
+                    confirmed_replicas == expected_count
+                } else {
+                    false
+                }
+            }
+            CopyRevision::Missing => confirmed_replicas == 0,
+        }
     }
 }
 
@@ -109,7 +145,7 @@ impl ExpectedSaves {
             return false;
         }
         match self.replicas {
-            Some(replicas) => replicas.hold(&checkpoint["replicas"], newest),
+            Some(replicas) => replicas.hold(checkpoint, newest),
             None => true,
         }
     }
@@ -217,17 +253,45 @@ impl ExpectedSaves {
     }
 }
 
-/// The checkpoint facts of every branch record in the JSON Lines a state read printed.
+/// The checkpoint facts of every row in the JSON `header` state table a state read printed.
 fn branch_checkpoints(output: &str) -> Vec<Value> {
+    let document: Value = serde_json::from_str(output)
+        .unwrap_or_else(|error| panic!("bad WASM header JSON document: {error}: {output}"));
+    let Some(columns) = document["columns"].as_array() else {
+        return Vec::new();
+    };
+    let column_index = |name: &str| {
+        columns
+            .iter()
+            .position(|column| column["display_name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("header table missing column {name}: {document}"))
+    };
+    let published_col = column_index("state.published_revision");
+    let persisted_col = column_index("state.persisted_revision");
+    let confirmed_col = column_index("state.confirmed_replicas");
+    let replica_count_col = column_index("state.replica_count");
+    let failed_col = column_index("state.latest_save_failed");
+    let cell_u64 = |cell: &Value| -> Value {
+        if cell["type"].as_str() == Some("u64") {
+            cell["value"].clone()
+        } else {
+            Value::Null
+        }
+    };
     let mut checkpoints = Vec::new();
-    for line in output.lines() {
-        let record: Value = serde_json::from_str(line)
-            .unwrap_or_else(|error| panic!("bad WASM state JSON Lines record: {error}: {line}"));
-        if record["type"].as_str() == Some("branch") {
-            let entry = record
-                .get("entry")
-                .assured("a branch record carries its entry");
-            checkpoints.push(entry["checkpoint"].clone());
+    for frame in document["frames"].as_array().into_iter().flatten() {
+        for row in frame["rows"].as_array().into_iter().flatten() {
+            let Some(cells) = row.as_array() else {
+                continue;
+            };
+            let latest_save_failed = cells[failed_col]["value"].as_bool().unwrap_or(false);
+            checkpoints.push(serde_json::json!({
+                "published_revision": cell_u64(&cells[published_col]),
+                "persisted_revision": cell_u64(&cells[persisted_col]),
+                "confirmed_replicas": cell_u64(&cells[confirmed_col]),
+                "replica_count": cell_u64(&cells[replica_count_col]),
+                "latest_save_failed": latest_save_failed,
+            }));
         }
     }
     checkpoints
@@ -325,6 +389,56 @@ async fn branch_has_revision_on_every_copy(
     ExpectedSaves {
         branches: 1,
         published: CopyRevision::At(revision),
+        persisted: Some(CopyRevision::Newest),
+        replicas: Some(ReplicaCopies {
+            count: replicas,
+            revision: CopyRevision::Newest,
+        }),
+    }
+    .await_within(world, &duration, &processor, JudgedBranches::Of(&branch))
+    .await;
+}
+
+#[then(
+    expr = "within {string} the {int} branches of WASM PROCESSOR {string} have at least revision \
+            {int} on disk and on {int} replicas"
+)]
+async fn branches_have_at_least_revision_on_every_copy(
+    world: &mut ScenarioWorld,
+    duration: String,
+    branches: usize,
+    processor: String,
+    minimum_revision: u64,
+    replicas: usize,
+) {
+    ExpectedSaves {
+        branches,
+        published: CopyRevision::AtLeast(minimum_revision),
+        persisted: Some(CopyRevision::Newest),
+        replicas: Some(ReplicaCopies {
+            count: replicas,
+            revision: CopyRevision::Newest,
+        }),
+    }
+    .await_within(world, &duration, &processor, JudgedBranches::Every)
+    .await;
+}
+
+#[then(
+    expr = "within {string} branch {string} of WASM PROCESSOR {string} has at least revision \
+            {int} on disk and on {int} replicas"
+)]
+async fn branch_has_at_least_revision_on_every_copy(
+    world: &mut ScenarioWorld,
+    duration: String,
+    branch: String,
+    processor: String,
+    minimum_revision: u64,
+    replicas: usize,
+) {
+    ExpectedSaves {
+        branches: 1,
+        published: CopyRevision::AtLeast(minimum_revision),
         persisted: Some(CopyRevision::Newest),
         replicas: Some(ReplicaCopies {
             count: replicas,

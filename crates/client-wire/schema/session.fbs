@@ -1757,62 +1757,6 @@ table StatementOutcome {
   diagnostics: [Diagnostic] (required);
 }
 
-/// The pinned module a WASM processor's guest state belongs to.
-table WasmStateBinding { resource: string (required); version: ulong; file: string (required); }
-enum WasmResetPhase : ubyte { Publishing, Ready }
-/// The operation that requested a coordinated guest-state lifetime change.
-enum WasmResetReason : ubyte { Operator, Transaction, Guest, RejectedSnapshot }
-/// A reset's admission boundary as observed by the read.
-enum WasmResetReadiness : ubyte { Resetting, AwaitingUsableExecution, Ready }
-/// Why a guest refused the saved snapshot it was asked to restore.
-enum WasmSavedStateRejection : ubyte { SnapshotEnvelope, ApplicationState }
-/// What the one recovery attempt a refused lifetime is worth achieved.
-enum WasmRecoveryOutcome : ubyte { Attempted, Recovered, Failed }
-table WasmUnparametrizedScope {}
-table WasmBranchScope { branch: Fingerprint (required); }
-table WasmAllBranchesScope {}
-/// The executions a reset selects.
-union WasmStateScope { WasmUnparametrizedScope, WasmBranchScope, WasmAllBranchesScope }
-/// The latest coordinated reset, the generation it published for its scope and its readiness.
-table WasmResetFacts { request: string (required); scope: WasmStateScope (required); phase: WasmResetPhase = null; reason: WasmResetReason = null; generation: ulong; readiness: WasmResetReadiness = null; }
-/// Every selected branch's save in the current lifetimes, including those beyond the page: all of
-/// them, those that saved nothing yet, those whose newest save is not on the owner's disk or not on
-/// every replica yet, and those whose guest could not save after its last callback. One branch may
-/// count under several.
-table WasmCheckpointCounts { total: ulong; empty: ulong; awaiting_storage: ulong; awaiting_replicas: ulong; failed: ulong; }
-/// One scheduled replica of a WASM processor's unit and the newest revision it reported on its disk.
-table WasmReplicaFacts { node: string (required); replicated_revision: ulong = null; }
-/// The newest revisions among one unit's selected branches. Every branch counts its saves on its
-/// own, so each figure is a maximum over them.
-table WasmProgressFacts { published_revision: ulong = null; persisted_revision: ulong = null; replicas: [WasmReplicaFacts] (required); }
-/// Every selected rejected-state recovery by what its attempt achieved.
-table WasmRecoveryCounts { attempted: ulong; recovered: ulong; failed: ulong; }
-/// A branch's newest save in its current lifetime: its revision in the owner's memory, on the owner's
-/// disk and on each scheduled replica, each absent until one is held there. `latest_save_failed`
-/// says that the guest could not save after its last callback.
-table WasmCheckpointFacts { generation: ulong; published_revision: ulong = null; persisted_revision: ulong = null; replicas: [WasmReplicaFacts] (required); latest_save_failed: bool; }
-/// The recovery recorded for a branch's refused lifetime.
-table WasmRecoveryFacts { generation: ulong; rejection: WasmSavedStateRejection = null; request: string (required); outcome: WasmRecoveryOutcome = null; }
-/// One section a guest described of its state: its name, its fields with their types and
-/// optionality, and how many rows it holds. Guest state is always sensitive: every field is
-/// `sensitive`, and no row of a guest section is ever carried.
-table WasmGuestStateSection { name: string (required); fields: [RowField] (required); rows: ulong; }
-/// The sections a guest described, in its order; none when it describes no state.
-table WasmGuestStateSections { sections: [WasmGuestStateSection] (required); }
-/// The lifecycle stage of the scratch instance at which a render of a branch's newest save failed.
-enum WasmGuestStateRenderStage : ubyte { ModuleCompilation, Instantiation, Initialization, SnapshotEnvelopeDecoding, ApplicationStateRestoration, StateRestore, StateDescription }
-/// A render that failed at `stage`, with its complete diagnostic.
-table WasmGuestStateRenderFailure { stage: WasmGuestStateRenderStage = null; diagnostic: string (required); }
-/// What rendering a branch's newest save on a scratch instance produced.
-union WasmGuestStateRender { WasmGuestStateSections, WasmGuestStateRenderFailure }
-/// What a guest described of a branch's newest save, with the lifetime and the revision its render
-/// restored; the revision is absent while the lifetime has saved nothing.
-table WasmGuestStateDescription { generation: ulong; revision: ulong = null; render: WasmGuestStateRender (required); }
-/// One selected branch, absent for the unparametrized execution, with at least one of its facts. Only
-/// an entry with a checkpoint carries a guest-state description.
-table WasmBranchStateFacts { branch: Fingerprint; checkpoint: WasmCheckpointFacts; recovery: WasmRecoveryFacts; description: WasmGuestStateDescription; }
-/// One unit's guest-state lifetimes and complete counts over the selection.
-table WasmUnitStateFacts { default_generation: ulong; reset: WasmResetFacts; entries: ulong; checkpoints: WasmCheckpointCounts (required); progress: WasmProgressFacts (required); recoveries: WasmRecoveryCounts (required); }
 /// The captured state a read was served from.
 enum StateInspectionStage : ubyte { Live, Stored }
 enum StateInspectionRejection : ubyte { UnknownEntity, NotMaterialized, InvalidSelection, InvalidLimit, StaleContinuation, OwnerUnavailable, NotReady, Deadline, ReplyTooLarge, UnknownTable, UnknownColumn, InvalidCondition }
@@ -1827,8 +1771,12 @@ table StateWatermarkColumns { low: uint; high: uint; }
 table StateInspectionSection { name: string (required); schema: RowSchema (required); frames: [StateRowFrame] (required); omitted_rows: ulong; watermarks: StateWatermarkColumns; }
 table StateInspectionUnit { unit: PlacementUnit (required); owner: string (required); replicas: [string] (required); origin: StateInspectionOrigin (required); counts: StateInspectionCounts (required); sections: [StateInspectionSection] (required); }
 table StateInspectionPage { counts: StateInspectionCounts (required); unit_count: ulong; units: [StateInspectionUnit] (required); continuation: string; }
+/// Why one branch's WASM guest table scan failed while other branches were read.
+enum StateTableBranchFailureReason : ubyte { ModuleCompilation, Instantiation, Initialization, StateRestore, Trap, LimitExceeded, InvalidReply, GuestRefused, Deadline }
+/// One branch whose guest table scan failed during `SHOW WASM PROCESSOR ... STATE <table>`.
+table StateTableBranchFailure { branch_fingerprint: Fingerprint; reason: StateTableBranchFailureReason = null; detail: string; }
 /// One flat table page returned by `SHOW ... STATE <table>`.
-table StateTablePage { name: string (required); columns: [StateTableColumn] (required); frames: [StateRowFrame] (required); rows: ulong; continuation: string; }
+table StateTablePage { name: string (required); columns: [StateTableColumn] (required); frames: [StateRowFrame] (required); rows: ulong; continuation: string; branch_failures: [StateTableBranchFailure]; }
 table StateInspectionRefused { reason: StateInspectionRejection = null; detail: string; }
 union StateInspectionResult { StateInspectionPage, StateTablePage, StateInspectionRefused }
 table DomainNodeInspectionEntity { domain: string (required); node: NodeRef (required); }
@@ -1837,32 +1785,6 @@ table ClusterLicenseInspectionEntity {}
 table ClusterOperationsInspectionEntity {}
 union StateInspectionEntity { DomainNodeInspectionEntity, ClusterLicenseInspectionEntity, ClusterOperationsInspectionEntity }
 table StateInspection { entity: StateInspectionEntity (required); result: StateInspectionResult (required); }
-
-enum WasmInspectionFormat : ubyte { Text, Jsonl }
-table WasmStateReadStarted {
-  entity: DomainNodeInspectionEntity (required);
-  binding: WasmStateBinding (required);
-  unit_count: ulong;
-  statement: ulong;
-  format: WasmInspectionFormat = null;
-}
-table WasmStateUnitRecord {
-  unit: StateInspectionUnit (required);
-  state: WasmUnitStateFacts (required);
-}
-table WasmStateBranchRecord {
-  unit: PlacementUnit (required);
-  entry: WasmBranchStateFacts (required);
-  continuation: string (required);
-}
-table WasmStateReadCompleted {
-  counts: StateInspectionCounts (required);
-  continuation: string;
-}
-union WasmStateRecordBody { WasmStateReadStarted, WasmStateUnitRecord, WasmStateBranchRecord, WasmStateReadCompleted }
-/// One independently readable part of an outstanding command. Its terminal CommandOutcome
-/// follows the last record, including when the read's deadline stopped the records early.
-table WasmStateRecord { body: WasmStateRecordBody (required); }
 
 /// One scheduled replica of an inferencer unit and the newest revision it reported.
 table InferencerReplicaFacts { node: string (required); replicated_revision: ulong = null; }
@@ -3032,7 +2954,6 @@ union ReplyBody {
   SettleEmitterBatchOutcome,
   CloseEmitterOutcome,
   RequestProgress,
-  WasmStateRecord,
   DescribeRecord,
   ProducerCreditOutcome,
   SubmissionRowsPart

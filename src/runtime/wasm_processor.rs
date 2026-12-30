@@ -23,6 +23,124 @@ use nervix_wasm::WasmGuestReportExt as _;
 
 use super::{state_replication::StateReplicationError, *};
 
+/// Why a WASM processor module's `nervix_state_tables` declaration is refused before commit.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WasmStateTableDeclarationError {
+    #[error("the module declared {count} state tables, exceeding the limit of {limit}")]
+    TooManyTables { count: usize, limit: usize },
+    #[error("state table {index} has a name that is not a valid name")]
+    TableName { index: usize },
+    #[error("state table name 'header' is reserved for the built-in metadata table")]
+    ReservedTableName,
+    #[error("state table '{table}' is declared more than once")]
+    RepeatedTable { table: FieldName },
+    #[error("state table '{table}' declares no columns")]
+    TableWithoutColumns { table: FieldName },
+    #[error("state table '{table}' declares {count} columns, exceeding the limit of {limit}")]
+    TooManyColumns {
+        table: FieldName,
+        count: usize,
+        limit: usize,
+    },
+    #[error("state table '{table}' column {index} has a name that is not a valid name")]
+    ColumnName { table: FieldName, index: usize },
+    #[error("state table '{table}' declares column '{column}' more than once")]
+    RepeatedColumn { table: FieldName, column: FieldName },
+    #[error("state table '{table}' column '{column}' declares a type that names no Nervix type")]
+    ColumnType { table: FieldName, column: FieldName },
+    #[error("the node's data-path semaphore did not run state table validation")]
+    Execution,
+    #[error("state table validation could not start its scheduler behind the data-path semaphore")]
+    Scheduler,
+    #[error("state table validation could not reserve scratch guest memory")]
+    Admission,
+    #[error("state table validation was cancelled")]
+    Cancelled,
+}
+
+/// Validates a module's `nervix_state_tables` declaration against Nervix's naming, uniqueness,
+/// type and count bounds.
+pub(crate) fn validate_wasm_state_tables_declaration(
+    declaration: nervix_wasm::WasmStateTablesDeclaration,
+) -> error_stack::Result<Vec<nervix_models::WasmStateTableSchema>, WasmStateTableDeclarationError> {
+    if declaration.tables.len() > nervix_wasm::MAX_STATE_TABLES {
+        return Err(Report::new(WasmStateTableDeclarationError::TooManyTables {
+            count: declaration.tables.len(),
+            limit: nervix_wasm::MAX_STATE_TABLES,
+        }));
+    }
+    let mut tables = Vec::with_capacity(declaration.tables.len());
+    let mut table_names = std::collections::BTreeSet::new();
+    for (index, table) in declaration.tables.into_iter().enumerate() {
+        let name = FieldName::parse(&table.schema.name)
+            .change_context(WasmStateTableDeclarationError::TableName { index })?;
+        if name
+            .as_str()
+            .eq_ignore_ascii_case(nervix_models::ProcessorStateSection::Header.name())
+        {
+            return Err(Report::new(
+                WasmStateTableDeclarationError::ReservedTableName,
+            ));
+        }
+        if !table_names.insert(name.clone()) {
+            return Err(Report::new(WasmStateTableDeclarationError::RepeatedTable {
+                table: name,
+            }));
+        }
+        if table.schema.fields.is_empty() {
+            return Err(Report::new(
+                WasmStateTableDeclarationError::TableWithoutColumns { table: name },
+            ));
+        }
+        if table.schema.fields.len() > nervix_wasm::MAX_STATE_TABLE_COLUMNS {
+            return Err(Report::new(
+                WasmStateTableDeclarationError::TooManyColumns {
+                    table: name,
+                    count: table.schema.fields.len(),
+                    limit: nervix_wasm::MAX_STATE_TABLE_COLUMNS,
+                },
+            ));
+        }
+        let mut columns = Vec::with_capacity(table.schema.fields.len());
+        let mut column_names = std::collections::BTreeSet::new();
+        for (col_index, field) in table.schema.fields.iter().enumerate() {
+            let column_name = FieldName::parse(&field.name).change_context(
+                WasmStateTableDeclarationError::ColumnName {
+                    table: name.clone(),
+                    index: col_index,
+                },
+            )?;
+            if !column_names.insert(column_name.clone()) {
+                return Err(Report::new(
+                    WasmStateTableDeclarationError::RepeatedColumn {
+                        table: name,
+                        column: column_name,
+                    },
+                ));
+            }
+            let ty = ParseAsType::try_from(&field.ty).change_context(
+                WasmStateTableDeclarationError::ColumnType {
+                    table: name.clone(),
+                    column: column_name.clone(),
+                },
+            )?;
+            columns.push(nervix_models::SchemaField {
+                name: column_name,
+                ty,
+                optional: field.optional,
+                sensitive: field.sensitive,
+            });
+        }
+        tables.push(nervix_models::WasmStateTableSchema {
+            name,
+            columns,
+            allows_delete: table.allows_delete,
+            allows_update: table.allows_update,
+        });
+    }
+    Ok(tables)
+}
+
 /// Every way a WASM processor's module, or one of its branches, fails.
 ///
 /// A module failure belongs to the processor. Every later failure belongs to one branch
@@ -837,6 +955,146 @@ impl Runtime {
             .compiled_wasm_modules
             .insert(module_file, compiled.clone());
         Ok(compiled)
+    }
+
+    /// Compiles the pinned WASM module and validates its `nervix_state_tables` declaration on a
+    /// freshly instantiated scratch instance before a statement referencing the module commits.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "pre-commit validation compiles the module and reads its fixed table schema"
+        )
+    )]
+    pub(crate) async fn prepare_wasm_module_and_state_tables(
+        &self,
+        plan: &WasmModulePlan,
+        limits: nervix_models::WasmProcessorLimits,
+    ) -> error_stack::Result<Vec<nervix_models::WasmStateTableSchema>, WasmInstanceError> {
+        let compiled = self
+            .compile_wasm_processor_module(
+                &plan.resource.domain,
+                &plan.processor,
+                &plan.resource.identifier,
+                plan.resource.version,
+                &plan.file,
+            )
+            .await?;
+        let module = WasmBranchModule {
+            processor: plan.processor.clone(),
+            branch: None,
+            resource: plan.resource.clone(),
+            file: plan.file.clone(),
+        };
+        let executor = self.inspection_executor();
+        let mut share = compiled.compiled.initial_guest_bytes().max(1);
+        let declaration = loop {
+            nervix_primitives::task::consume_budget().await;
+            let allowance = executor
+                .reserve_allowance(nervix_execution::MemoryClass::StateRead, share)
+                .await
+                .change_context(WasmStateTableDeclarationError::Admission)
+                .map_err(|error| {
+                    module.render_failure(
+                        error,
+                        nervix_wasm::WasmGuestOperation::StateTablesDeclaration,
+                        None,
+                    )
+                })?;
+            let reservation = allowance
+                .reserve(nervix_execution::MemoryClass::StateRead, 1)
+                .await
+                .change_context(WasmStateTableDeclarationError::Admission)
+                .map_err(|error| {
+                    module.render_failure(
+                        error,
+                        nervix_wasm::WasmGuestOperation::StateTablesDeclaration,
+                        None,
+                    )
+                })?;
+            #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+            let result = {
+                let compiled_for_job = compiled.compiled.clone();
+                let allowance_for_job = allowance.clone();
+                let module_for_job = module.clone();
+                allowance
+                    .run_behind(
+                        nervix_execution::CpuSemaphore::DataPath,
+                        reservation,
+                        move |_reservation, cancellation| {
+                            if cancellation.is_cancelled() {
+                                return Err(module_for_job.render_failure(
+                                    Report::new(WasmStateTableDeclarationError::Cancelled),
+                                    nervix_wasm::WasmGuestOperation::StateTablesDeclaration,
+                                    None,
+                                ));
+                            }
+                            let scheduler =
+                                nervix_primitives::runtime::Builder::new_current_thread()
+                                    .enable_time()
+                                    .build()
+                                    .map_err(|error| {
+                                        module_for_job.render_failure(
+                                            Report::new(error).change_context(
+                                                WasmStateTableDeclarationError::Scheduler,
+                                            ),
+                                            nervix_wasm::WasmGuestOperation::StateTablesDeclaration,
+                                            None,
+                                        )
+                                    })?;
+                            let context = nervix_wasm::WasmExecutionContext::new(
+                                nervix_models::Timestamp::from_unix_nanos(0),
+                            );
+                            scheduler
+                                .block_on(compiled_for_job.declare_state_tables(
+                                    &allowance_for_job,
+                                    limits,
+                                    context,
+                                ))
+                                .map_err(|error| module_for_job.guest_failure(error, None))
+                        },
+                    )
+                    .await
+            };
+            #[cfg(any(feature = "shuttle", feature = "turmoil"))]
+            let result: Result<
+                Result<nervix_wasm::WasmStateTablesDeclaration, Report<WasmInstanceError>>,
+                Report<nervix_execution::ExecutionError>,
+            > = {
+                let _held_reservation = reservation;
+                let context = nervix_wasm::WasmExecutionContext::new(
+                    nervix_models::Timestamp::from_unix_nanos(0),
+                );
+                Ok(compiled
+                    .compiled
+                    .declare_state_tables(&allowance, limits, context)
+                    .await
+                    .map_err(|error| module.guest_failure(error, None)))
+            };
+            if let Some(needed) =
+                allowance.allowance_shortfall(nervix_execution::MemoryClass::StateRead)
+            {
+                share = needed;
+                continue;
+            }
+            let declared = result
+                .change_context(WasmStateTableDeclarationError::Execution)
+                .map_err(|error| {
+                    module.render_failure(
+                        error,
+                        nervix_wasm::WasmGuestOperation::StateTablesDeclaration,
+                        None,
+                    )
+                })?;
+            break declared?;
+        };
+        validate_wasm_state_tables_declaration(declaration).map_err(|error| {
+            module.render_failure(
+                error,
+                nervix_wasm::WasmGuestOperation::StateTablesDeclaration,
+                None,
+            )
+        })
     }
 
     /// Compile the module a candidate WASM processor binds, before the batch that would activate

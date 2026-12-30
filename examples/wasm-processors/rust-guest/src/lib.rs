@@ -49,7 +49,8 @@ use error_stack::{Report, Result};
 use nervix_wasm_sdk::{
     AckSidecar, AckTokenSet, BranchContext, GuestContext, GuestError, InputBatch, MessageErrorSet,
     NackSet, OutputColumnRef, OutputEnvelope, OutputRow, Processor, ProcessorField,
-    ProcessorSchema, ProcessorType, StateDescription, StateResetRequestAnswer, TimeoutHandle,
+    ProcessorSchema, ProcessorType, StateResetRequestAnswer, StateScanBatch, StateTableSpec,
+    TimeoutHandle,
 };
 
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -60,20 +61,31 @@ const REQUEST_STATE_RESET_VALUE: i32 = -500;
 const HOLD_VALUE: i32 = -600;
 /// The first value of a batch that releases every held row.
 const RELEASE_HELD_VALUE: i32 = -601;
+/// The first value of a batch that marks this branch to trap when its `entries` table is scanned.
+const TRAP_ON_SCAN_VALUE: i32 = -700;
 /// The input field whose lengths of time the guest totals.
 const WAIT_FIELD: &str = "wait";
 /// The destination field that receives the running total of the waits.
 const TOTAL_WAIT_FIELD: &str = "total_wait";
 /// The input field whose amounts a summarizing guest totals.
 const AMOUNT_FIELD: &str = "amount";
+/// The optional input field carrying a sensitive tag stored in the `entries` state table.
+const SECRET_TAG_FIELD: &str = "secret_tag";
 /// The destination field of the summary row that reports a summarizing guest's total.
 const TOTAL_FIELD: &str = "total";
 /// The destination field of the summary row that reports the total of one period.
 const PERIOD_TOTAL_FIELD: &str = "period_total";
 /// How long a period is.
 const PERIOD: Duration = Duration::from_secs(6);
+const EXTENDED_STATE_MAGIC: &[u8; 4] = b"NVE1";
 const SAVED_STATE_REJECTION: &str = "saved state must be an 8-byte row ordinal, optionally \
                                      followed by an 8-byte total wait or total amount";
+
+struct StateEntry {
+    entry_id: u64,
+    value: i32,
+    secret_tag: Option<String>,
+}
 
 struct EvenRowFilter {
     /// Rows this branch has accepted. Saved and restored, it numbers the rows that follow.
@@ -82,6 +94,12 @@ struct EvenRowFilter {
     /// branch's input carries a `DURATION` field named `wait`. Saved and restored after the row
     /// ordinal.
     total_wait: Option<i64>,
+    /// Per-row entries recorded when the input carries a `secret_tag` field, exposed as the
+    /// `entries` state table to exercise multi-row scanning and sensitive column redaction.
+    entries: Vec<StateEntry>,
+    /// Set by sentinel `-700` so a scratch-instance scan of `entries` traps while live processing
+    /// continues unaffected.
+    trap_on_scan: bool,
     /// Batches this instance has received, which drives the every-second-batch flush.
     processed_batches: u64,
     /// The accepted batch whose keep or drop decisions are not emitted yet.
@@ -301,6 +319,8 @@ impl Processor for EvenRowFilter {
         Ok(Self {
             processed_rows: 0,
             total_wait,
+            entries: Vec::new(),
+            trap_on_scan: false,
             processed_batches: 0,
             pending: None,
             held: Vec::new(),
@@ -369,6 +389,9 @@ impl Processor for EvenRowFilter {
             Some(UNSERIALIZABLE_STATE_VALUE) => {
                 self.unserializable_by = Some(UNSERIALIZABLE_STATE_VALUE);
             }
+            Some(TRAP_ON_SCAN_VALUE) => {
+                self.trap_on_scan = true;
+            }
             _ => {}
         }
         self.flush_pending(ctx)?;
@@ -383,12 +406,16 @@ impl Processor for EvenRowFilter {
                 .ok_or_else(|| Report::new(GuestError::NotInitialized))?;
             self.total_wait = Some(add_waits(total, &input, wait_column)?);
         }
+        if let Some(secret_column) = secret_tag_column_index(ctx.branch().input_schema()) {
+            record_entries(&mut self.entries, start_row, &input, secret_column)?;
+        }
         self.pending = Some(PendingBatch {
             input,
             start_row,
             start_total_wait,
         });
         if self.unserializable_by.is_some()
+            || self.trap_on_scan
             || self.processed_batches.is_multiple_of(FLUSH_EVERY_BATCHES)
         {
             return self.flush_pending(ctx);
@@ -426,22 +453,108 @@ impl Processor for EvenRowFilter {
             )));
         }
         let mut state = self.processed_rows.to_le_bytes().to_vec();
-        if let Some(summary) = &self.summary {
-            state.extend_from_slice(&summary.total.to_le_bytes());
-        } else if let Some(total) = self.total_wait {
-            state.extend_from_slice(&total.to_le_bytes());
+        let second_slot = if let Some(summary) = &self.summary {
+            Some(summary.total)
+        } else {
+            self.total_wait
+        };
+        if self.entries.is_empty() && !self.trap_on_scan {
+            if let Some(total) = second_slot {
+                state.extend_from_slice(&total.to_le_bytes());
+            }
+            return Ok(state);
+        }
+        state.extend_from_slice(&second_slot.unwrap_or(0).to_le_bytes());
+        state.extend_from_slice(EXTENDED_STATE_MAGIC);
+        let mut flags = 0_u8;
+        if second_slot.is_some() {
+            flags |= 1;
+        }
+        if self.trap_on_scan {
+            flags |= 2;
+        }
+        state.push(flags);
+        let count = u32::try_from(self.entries.len())
+            .map_err(|_| GuestError::failed("too many state entries to save"))?;
+        state.extend_from_slice(&count.to_le_bytes());
+        for entry in &self.entries {
+            state.extend_from_slice(&entry.entry_id.to_le_bytes());
+            state.extend_from_slice(&entry.value.to_le_bytes());
+            match &entry.secret_tag {
+                None => state.extend_from_slice(&u32::MAX.to_le_bytes()),
+                Some(secret) => {
+                    let len = u32::try_from(secret.len())
+                        .map_err(|_| GuestError::failed("secret tag too large to save"))?;
+                    state.extend_from_slice(&len.to_le_bytes());
+                    state.extend_from_slice(secret.as_bytes());
+                }
+            }
         }
         Ok(state)
     }
 
     fn restore(branch: &BranchContext, state: &[u8]) -> Result<Self, GuestError> {
-        let (ordinal, saved_total_wait) = match state.len() {
-            8 => (state, None),
+        let (ordinal, saved_total_wait, entries, trap_on_scan) = match state.len() {
+            8 => (state, None, Vec::new(), false),
             16 => {
                 let (ordinal, total) = state.split_at(8);
                 let total = <[u8; 8]>::try_from(total)
                     .expect("the second half of sixteen bytes is eight bytes");
-                (ordinal, Some(i64::from_le_bytes(total)))
+                (ordinal, Some(i64::from_le_bytes(total)), Vec::new(), false)
+            }
+            len if len >= 25 && &state[16..20] == EXTENDED_STATE_MAGIC => {
+                let ordinal = &state[0..8];
+                let second = <[u8; 8]>::try_from(&state[8..16])
+                    .expect("bytes 8..16 are eight bytes");
+                let flags = state[20];
+                let saved_total = if flags & 1 != 0 {
+                    Some(i64::from_le_bytes(second))
+                } else {
+                    None
+                };
+                let trap_on_scan = flags & 2 != 0;
+                let count = u32::from_le_bytes(
+                    <[u8; 4]>::try_from(&state[21..25]).expect("bytes 21..25 are four bytes"),
+                ) as usize;
+                let mut cursor = &state[25..];
+                let mut entries = Vec::with_capacity(count.min(1024));
+                for _ in 0..count {
+                    if cursor.len() < 16 {
+                        return Err(GuestError::failed(SAVED_STATE_REJECTION));
+                    }
+                    let entry_id = u64::from_le_bytes(
+                        <[u8; 8]>::try_from(&cursor[0..8]).expect("8 bytes for entry_id"),
+                    );
+                    let value = i32::from_le_bytes(
+                        <[u8; 4]>::try_from(&cursor[8..12]).expect("4 bytes for value"),
+                    );
+                    let secret_len = u32::from_le_bytes(
+                        <[u8; 4]>::try_from(&cursor[12..16]).expect("4 bytes for secret_len"),
+                    );
+                    cursor = &cursor[16..];
+                    let secret_tag = if secret_len == u32::MAX {
+                        None
+                    } else {
+                        let len = secret_len as usize;
+                        if cursor.len() < len {
+                            return Err(GuestError::failed(SAVED_STATE_REJECTION));
+                        }
+                        let secret = std::str::from_utf8(&cursor[..len])
+                            .map_err(|_| GuestError::failed(SAVED_STATE_REJECTION))?
+                            .to_string();
+                        cursor = &cursor[len..];
+                        Some(secret)
+                    };
+                    entries.push(StateEntry {
+                        entry_id,
+                        value,
+                        secret_tag,
+                    });
+                }
+                if !cursor.is_empty() {
+                    return Err(GuestError::failed(SAVED_STATE_REJECTION));
+                }
+                (ordinal, saved_total, entries, trap_on_scan)
             }
             _ => return Err(GuestError::failed(SAVED_STATE_REJECTION)),
         };
@@ -460,6 +573,8 @@ impl Processor for EvenRowFilter {
         Ok(Self {
             processed_rows: u64::from_le_bytes(processed_rows),
             total_wait,
+            entries,
+            trap_on_scan,
             processed_batches: 0,
             pending: None,
             held: Vec::new(),
@@ -468,33 +583,195 @@ impl Processor for EvenRowFilter {
         })
     }
 
-    fn describe_state(&self) -> Result<StateDescription, GuestError> {
-        let mut description = StateDescription::new();
-        description.add_section(
-            "progress",
-            vec![ProcessorField {
-                name: "processed_rows".to_string(),
-                ty: ProcessorType::U64,
-                optional: false,
-            }],
-            vec![Arc::new(UInt64Array::from(vec![self.processed_rows]))],
-        )?;
-        if let Some(total) = self.total_wait {
-            description.add_section(
-                "waits",
-                vec![ProcessorField {
-                    name: TOTAL_WAIT_FIELD.to_string(),
-                    ty: ProcessorType::Duration,
-                    optional: false,
-                }],
-                vec![Arc::new(DurationNanosecondArray::from(vec![total]))],
-            )?;
+    fn state_tables() -> Vec<StateTableSpec> {
+        vec![
+            StateTableSpec::read_only("progress", progress_table_fields()),
+            StateTableSpec::read_only("waits", waits_table_fields()),
+            StateTableSpec::read_only("entries", entries_table_fields()),
+        ]
+    }
+
+    fn scan_state_table(
+        &self,
+        table: &str,
+        position: Option<&[u8]>,
+        max_rows: usize,
+    ) -> Result<StateScanBatch, GuestError> {
+        if self.trap_on_scan {
+            #[cfg(target_arch = "wasm32")]
+            {
+                core::arch::wasm32::unreachable();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                return Err(GuestError::failed("guest trapped during state table scan"));
+            }
         }
-        Ok(description)
+        match table {
+            "progress" => {
+                let fields = progress_table_fields();
+                if position.is_some() || max_rows == 0 {
+                    return StateScanBatch::empty("progress", &fields);
+                }
+                StateScanBatch::from_columns(
+                    "progress",
+                    &fields,
+                    vec![Arc::new(UInt64Array::from(vec![self.processed_rows]))],
+                    None,
+                )
+            }
+            "waits" => {
+                let fields = waits_table_fields();
+                let Some(total) = self.total_wait else {
+                    return StateScanBatch::empty("waits", &fields);
+                };
+                if position.is_some() || max_rows == 0 {
+                    return StateScanBatch::empty("waits", &fields);
+                }
+                StateScanBatch::from_columns(
+                    "waits",
+                    &fields,
+                    vec![Arc::new(DurationNanosecondArray::from(vec![total]))],
+                    None,
+                )
+            }
+            "entries" => {
+                let fields = entries_table_fields();
+                let start = match position {
+                    None => 0_usize,
+                    Some(bytes) => {
+                        let raw = <[u8; 8]>::try_from(bytes)
+                            .map_err(|_| Report::new(GuestError::Protocol))?;
+                        usize::try_from(u64::from_le_bytes(raw))
+                            .map_err(|_| Report::new(GuestError::Protocol))?
+                    }
+                };
+                if start >= self.entries.len() || max_rows == 0 {
+                    return StateScanBatch::empty("entries", &fields);
+                }
+                let end = start.saturating_add(max_rows).min(self.entries.len());
+                let slice = &self.entries[start..end];
+                let entry_ids = slice.iter().map(|entry| entry.entry_id).collect::<Vec<_>>();
+                let values = slice.iter().map(|entry| entry.value).collect::<Vec<_>>();
+                let secret_tags = slice
+                    .iter()
+                    .map(|entry| entry.secret_tag.as_deref())
+                    .collect::<Vec<_>>();
+                let next_position = (end < self.entries.len()).then(|| {
+                    u64::try_from(end)
+                        .expect("entry index fits u64")
+                        .to_le_bytes()
+                        .to_vec()
+                });
+                StateScanBatch::from_columns(
+                    "entries",
+                    &fields,
+                    vec![
+                        Arc::new(UInt64Array::from(entry_ids)),
+                        Arc::new(Int32Array::from(values)),
+                        Arc::new(StringArray::from(secret_tags)),
+                    ],
+                    next_position,
+                )
+            }
+            _ => Err(Report::new(GuestError::UnknownStateTable {
+                table: table.to_string(),
+            })),
+        }
     }
 }
 
 nervix_wasm_sdk::export_processor!(EvenRowFilter);
+
+fn progress_table_fields() -> Vec<ProcessorField> {
+    vec![ProcessorField {
+        name: "processed_rows".to_string(),
+        ty: ProcessorType::U64,
+        optional: false,
+        sensitive: false,
+    }]
+}
+
+fn waits_table_fields() -> Vec<ProcessorField> {
+    vec![ProcessorField {
+        name: TOTAL_WAIT_FIELD.to_string(),
+        ty: ProcessorType::Duration,
+        optional: false,
+        sensitive: false,
+    }]
+}
+
+fn entries_table_fields() -> Vec<ProcessorField> {
+    vec![
+        ProcessorField {
+            name: "entry_id".to_string(),
+            ty: ProcessorType::U64,
+            optional: false,
+            sensitive: false,
+        },
+        ProcessorField {
+            name: "value".to_string(),
+            ty: ProcessorType::I32,
+            optional: false,
+            sensitive: false,
+        },
+        ProcessorField {
+            name: SECRET_TAG_FIELD.to_string(),
+            ty: ProcessorType::String,
+            optional: true,
+            sensitive: true,
+        },
+    ]
+}
+
+fn secret_tag_column_index(input_schema: &ProcessorSchema) -> Option<usize> {
+    input_schema
+        .fields
+        .iter()
+        .position(|field| field.name == SECRET_TAG_FIELD && field.ty == ProcessorType::String)
+}
+
+fn record_entries(
+    entries: &mut Vec<StateEntry>,
+    start_row: u64,
+    input: &InputBatch,
+    secret_column: usize,
+) -> Result<(), GuestError> {
+    let mut entry_id = start_row;
+    for batch in input.batches() {
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or_else(int32_input_error)?;
+        let secrets = batch
+            .column(secret_column)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                Report::new(GuestError::ArrowIpc(ArrowError::SchemaError(format!(
+                    "input field '{SECRET_TAG_FIELD}' is not a STRING column"
+                ))))
+            })?;
+        for row in 0..batch.num_rows() {
+            entry_id = entry_id
+                .checked_add(1)
+                .expect("a guest cannot process 2^64 rows");
+            let value = if values.is_valid(row) {
+                values.value(row)
+            } else {
+                0
+            };
+            let secret_tag = secrets.is_valid(row).then(|| secrets.value(row).to_string());
+            entries.push(StateEntry {
+                entry_id,
+                value,
+                secret_tag,
+            });
+        }
+    }
+    Ok(())
+}
 
 fn int32_input_error() -> Report<GuestError> {
     Report::new(GuestError::ArrowIpc(ArrowError::SchemaError(

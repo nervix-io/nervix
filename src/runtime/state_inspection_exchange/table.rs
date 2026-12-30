@@ -96,6 +96,7 @@ async fn encoded_page(
         positions,
         reached,
         batches,
+        branch_failures,
         mut memory,
     } = page;
     let mut transfers = Vec::with_capacity(runs.len());
@@ -110,6 +111,7 @@ async fn encoded_page(
         positions,
         reached,
         bodies: Vec::new(),
+        branch_failures,
     };
     let set_aside = match &mut memory {
         Some(memory) => memory.take_reply(),
@@ -218,6 +220,7 @@ pub(crate) async fn receive_state_table_page(
         positions,
         reached,
         bodies: identities,
+        branch_failures,
     } = descriptor;
     let mut runs = Vec::with_capacity(transfers.len());
     for StateTableRunTransfer { branch, rows } in transfers {
@@ -234,6 +237,7 @@ pub(crate) async fn receive_state_table_page(
             positions,
             reached,
             batches: Vec::new(),
+            branch_failures,
             memory: None,
         }));
     }
@@ -263,6 +267,7 @@ pub(crate) async fn receive_state_table_page(
         positions,
         reached,
         batches,
+        branch_failures,
         memory: held.map(StateTablePageMemory::received),
     }))
 }
@@ -281,7 +286,7 @@ fn checked_rows(
         reached,
         ..
     } = descriptor;
-    if !positions.are_of(request.table.table()) {
+    if !positions.are_of_ref(&request.table) {
         return Err(framing());
     }
     let mut rows = 0_usize;

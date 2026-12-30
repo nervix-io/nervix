@@ -725,7 +725,6 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         | Statement::ShowPlacements(_)
         | Statement::ShowRelayMaterializedState(_)
         | Statement::ShowProcessorState(_)
-        | Statement::ShowWasmProcessorState(_)
         | Statement::ShowClusterStatus(_)
         | Statement::ShowNodes(_)
         | Statement::ShowOperations(_)
@@ -1126,7 +1125,7 @@ impl SessionServiceImpl {
             .consensus
             .transaction_control_snapshot(domain)
             .await;
-        let (captured, ()) = self
+        let (mut captured, ()) = self
             .plan_transaction_statements_against(
                 statements,
                 operation_references,
@@ -1139,31 +1138,35 @@ impl SessionServiceImpl {
         let domain_state = captured
             .inputs
             .state()
-            .assured("the planner verified that the captured domain exists");
+            .assured("the planner verified that the captured domain exists")
+            .clone();
         let parameters = captured
             .inputs
             .parameters()
             .verified("the planner refused a capture without a committed parameter record")
             .values;
-        let plan = &captured.plan;
-        for step in plan.steps() {
+        let mut accumulated_bindings = super::model_validation::ValidatedModelBindings::default();
+        for step in captured.plan.steps_mut() {
             nervix_primitives::task::consume_budget().await;
-            let PlannedTransactionStepKind::Models { plan: model_plan } = &step.kind else {
+            let PlannedTransactionStepKind::Models { plan: model_plan } = &mut step.kind else {
                 continue;
             };
-            let Some(planned) = &model_plan.planned else {
-                continue;
-            };
-            self.validate_changed_model_bindings(domain, domain_state.config.pace, planned)
-                .await
-                .change_context(TransactionPlanningError::ExternalModelValidation {
-                    operation: step.impact.operations().first(),
-                })?;
-            self.prepare_planned_domain_udfs(planned, &parameters)
-                .await
-                .change_context(TransactionPlanningError::UdfPreparation {
-                    operation: step.impact.operations().first(),
-                })?;
+            accumulated_bindings.apply_to_schedule(&mut model_plan.expected_schedule);
+            if let Some(planned) = &model_plan.planned {
+                let validated = self
+                    .validate_changed_model_bindings(domain, domain_state.config.pace, planned)
+                    .await
+                    .change_context(TransactionPlanningError::ExternalModelValidation {
+                        operation: step.impact.operations().first(),
+                    })?;
+                accumulated_bindings.extend(validated);
+                self.prepare_planned_domain_udfs(planned, &parameters)
+                    .await
+                    .change_context(TransactionPlanningError::UdfPreparation {
+                        operation: step.impact.operations().first(),
+                    })?;
+            }
+            accumulated_bindings.apply_to_schedule(&mut model_plan.schedule);
         }
         Ok(captured)
     }

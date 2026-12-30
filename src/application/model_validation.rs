@@ -15,6 +15,7 @@
     )
 )]
 
+use std::collections::BTreeMap;
 #[cfg(all(
     test,
     feature = "testing",
@@ -27,9 +28,10 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, MemoryClass};
 use nervix_models::{
-    CreateInferencer, CreateLookup, DomainName, DomainPace, InferencerName,
+    CreateInferencer, CreateLookup, DomainName, DomainPace, DomainSchedule, InferencerName,
     InferencerTensorDimension, InferencerTensorSchema, IngestorName, LookupName, Model, ModelKind,
-    ResourceId, ResourceName, SignalingProtocolName, UdfName, VhostName, WasmProcessorName,
+    ModelsWrite, NodeRef, ResourceId, ResourceName, ScheduledDomain, SignalingProtocolName,
+    UdfName, VhostName, WasmProcessorName, WasmStateTableSchema,
 };
 use ort::{
     session::Session,
@@ -43,6 +45,45 @@ use super::{
 
 mod client_config;
 pub(in crate::application) use client_config::client_validation_message;
+
+/// Metadata extracted while validating changed model bindings before a commit.
+#[derive(Debug, Default, Clone)]
+pub(in crate::application) struct ValidatedModelBindings {
+    pub(in crate::application) wasm_state_tables:
+        BTreeMap<WasmProcessorName, Vec<WasmStateTableSchema>>,
+}
+
+impl ValidatedModelBindings {
+    pub(in crate::application) fn extend(&mut self, other: Self) {
+        self.wasm_state_tables.extend(other.wasm_state_tables);
+    }
+
+    pub(in crate::application) fn apply_to_domain_schedule(&self, schedule: &mut DomainSchedule) {
+        for (processor, tables) in &self.wasm_state_tables {
+            let key = NodeRef::new(ModelKind::WasmProcessor, processor.clone());
+            if let Some(node) = schedule.nodes.get_mut(&key) {
+                node.wasm_state_tables = tables.clone();
+            }
+        }
+    }
+
+    pub(in crate::application) fn apply_to_schedule(&self, schedule: &mut Option<ScheduledDomain>) {
+        if let Some(scheduled) = schedule.as_mut() {
+            self.apply_to_domain_schedule(&mut scheduled.schedule);
+        }
+    }
+
+    pub(in crate::application) fn apply_to_change(
+        &self,
+        change: &mut Option<nervix_consensus::DomainChange>,
+    ) {
+        if let Some(change) = change.as_mut()
+            && let ModelsWrite::Replace(schedule) = &mut change.writes.models
+        {
+            self.apply_to_domain_schedule(schedule.as_mut());
+        }
+    }
+}
 
 struct OnnxModelMetadata {
     inputs: HashMap<String, OnnxTensorMetadata>,
@@ -381,7 +422,8 @@ impl SessionServiceImpl {
         domain: &DomainName,
         pace: DomainPace,
         planned: &crate::registry::PlannedMutations,
-    ) -> error_stack::Result<(), ModelBindingValidationError> {
+    ) -> error_stack::Result<ValidatedModelBindings, ModelBindingValidationError> {
+        let mut validated = ValidatedModelBindings::default();
         let changed_models = planned.execution_changed_models();
         for &model in &changed_models {
             nervix_primitives::task::consume_budget().await;
@@ -447,24 +489,31 @@ impl SessionServiceImpl {
                 }
                 Model::WasmProcessor(processor) => {
                     // Activating a changed module binding also starts a new guest-state lifetime,
-                    // so a module that cannot be compiled has to reject the batch here, while the
-                    // previous binding and its saved state are still the current ones.
-                    self.inner
+                    // so a module that cannot be compiled or whose state table declaration is
+                    // invalid has to reject the batch here, while the previous binding and its
+                    // saved state are still the current ones.
+                    let tables = self
+                        .inner
                         .runtime
-                        .prepare_wasm_module(&crate::registry::WasmModulePlan::from_model(
-                            domain, processor,
-                        ))
+                        .prepare_wasm_module_and_state_tables(
+                            &crate::registry::WasmModulePlan::from_model(domain, processor),
+                            processor.limits,
+                        )
                         .await
                         .change_context(ModelBindingValidationError::WasmProcessor {
                             domain: domain.clone(),
                             node: processor.name.clone(),
                         })?;
+                    validated
+                        .wasm_state_tables
+                        .insert(processor.name.clone(), tables);
                 }
                 _ => {}
             }
         }
         self.validate_rendered_syslog_bindings(domain, planned, &changed_models)
-            .await
+            .await?;
+        Ok(validated)
     }
 
     /// Compiles the UDF family the batch would leave active. A UDF body is only usable once every

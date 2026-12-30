@@ -29,9 +29,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{CONTINUATION_KEY_LEN, ContinuationSecret};
 use nervix_crypto::{aead, random};
 use nervix_models::{
-    ClusterNodeName, DomainName, FieldName, NodeRef, SchemaFingerprint,
-    StateInspectionBranchSelection, StatePartitioning, StateTablePosition, Unit, WasmStateBinding,
-    WasmStateEntryKey,
+    ClusterNodeName, DomainName, FieldName, NodeRef, SchemaFingerprint, StatePartitioning,
+    StateTablePosition,
 };
 use nervix_primitives::sync::Mutex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -80,31 +79,13 @@ impl StateInspectionCursor {
     }
 }
 
-/// How far a read of a WASM processor's guest state has come: the last branch entry it returned.
-///
-/// The read goes on from that entry whatever its guests have saved and whichever branches a reset
-/// has started again since. It is a position among the guest states of one state identity, which
-/// the pinned module is part of, and whose branches are divided in one way.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct WasmStateInspectionCursor {
-    pub(crate) schema: SchemaFingerprint,
-    pub(crate) binding: WasmStateBinding,
-    pub(crate) partitioning: StatePartitioning,
-    pub(crate) unit: Unit,
-    pub(crate) after: WasmStateEntryKey,
-}
-
 /// The statement family a read is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) enum InspectedState {
     /// `SHOW RELAY ... MATERIALIZED STATE`.
     MaterializedRelay,
-    /// `SHOW <processor kind> ... STATE` of a deduplicator, reorderer, correlator, window processor
-    /// or inferencer.
+    /// `SHOW <processor kind> ... STATE`.
     Processor,
-    /// `SHOW WASM PROCESSOR ... STATE`.
-    WasmProcessor,
 }
 
 /// The read a continuation belongs to: the statement, the domain, the inspected entity and what the
@@ -120,8 +101,6 @@ pub(crate) struct ContinuationScope {
 /// What a read selects of the state of its entity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 enum ReadSelection {
-    /// The guest state of these branches.
-    Branches(StateInspectionBranchSelection),
     /// The rows of one state table that a condition holds for, which is written canonically.
     Table {
         table: FieldName,
@@ -226,20 +205,6 @@ impl SealedContinuation {
 }
 
 impl ContinuationScope {
-    pub(crate) fn for_branches(
-        state: InspectedState,
-        domain: DomainName,
-        entity: NodeRef,
-        branches: StateInspectionBranchSelection,
-    ) -> Self {
-        Self {
-            state,
-            domain,
-            entity,
-            selection: ReadSelection::Branches(branches),
-        }
-    }
-
     pub(crate) fn for_table(
         state: InspectedState,
         domain: DomainName,
@@ -614,114 +579,12 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod wasm_tests {
-    use nervix_models::{
-        BranchKeyFingerprint, ModelKind, ModelName, ResourceName, WasmProcessorName,
-    };
-
-    use super::{test_support::*, *};
-
-    fn wasm_scope(processor: WasmProcessorName) -> ContinuationScope {
-        ContinuationScope::for_branches(
-            InspectedState::WasmProcessor,
-            DomainName::parse("sales").assured("valid domain"),
-            NodeRef::new(ModelKind::WasmProcessor, processor),
-            StateInspectionBranchSelection::All,
-        )
-    }
-
-    fn cursor() -> WasmStateInspectionCursor {
-        WasmStateInspectionCursor {
-            schema: SchemaFingerprint::from_digest([7; 32]),
-            binding: WasmStateBinding {
-                resource: ResourceName::parse("counting_guests").assured("valid resource"),
-                version: 4,
-                file: "counting.wasm".to_string(),
-            },
-            partitioning: four_partitions(),
-            unit: Unit::partition(3),
-            after: WasmStateEntryKey(Some(BranchKeyFingerprint::new([29; 32]))),
-        }
-    }
-
-    #[test]
-    fn a_wasm_cursor_opens_for_its_read_alone_and_never_as_another_kinds_cursor() {
-        let seal = ContinuationSeal::new(node("node-1"));
-        let secret = secret(1, 9);
-        let scope =
-            wasm_scope(WasmProcessorName::parse("counting_guest").assured("valid processor"));
-        let original = cursor();
-        let mut key = None;
-        let token = seal
-            .seal_under(&mut key, &secret, &scope, &original, LIMIT)
-            .assured("the fixed cursor fits");
-        assert_eq!(
-            scope
-                .open::<WasmStateInspectionCursor>(&secret, &token, LIMIT)
-                .assured("the WASM cursor opens for its read"),
-            original
-        );
-        assert!(
-            scope
-                .open::<StateInspectionCursor>(&secret, &token, LIMIT)
-                .is_err(),
-            "a WASM cursor is no materialized or processor cursor"
-        );
-        assert!(
-            relay_scope()
-                .open::<WasmStateInspectionCursor>(&secret, &token, LIMIT)
-                .is_err(),
-            "a WASM continuation opens for no relay read"
-        );
-    }
-
-    #[test]
-    fn bolero_wasm_state_inspection_cursor_round_trips() {
-        let secret = secret(1, 9);
-        bolero::check!()
-            .with_iterations(128)
-            .with_max_len(512)
-            .for_each(|bytes: &[u8]| {
-                let seal = ContinuationSeal::new(node("node-1"));
-                let mut key = None;
-                let mut arbitrary =
-                    nervix_arbitrary::Arbitrary::new(bytes, nervix_arbitrary::Domain::Vocabulary);
-                let fingerprint =
-                    BranchKeyFingerprint::new(std::array::from_fn(|_| arbitrary.entropy().byte()));
-                let scope = wasm_scope(arbitrary.name());
-                let original = WasmStateInspectionCursor {
-                    schema: arbitrary.schema_fingerprint(),
-                    binding: WasmStateBinding {
-                        resource: arbitrary.name(),
-                        version: arbitrary.entropy().any_u64(),
-                        file: arbitrary.name::<ModelName>().as_str().to_string(),
-                    },
-                    partitioning: arbitrary.state_partitioning(),
-                    unit: if arbitrary.entropy().flag() {
-                        Unit::SINGLE
-                    } else {
-                        Unit::partition(u32::from(arbitrary.entropy().byte()))
-                    },
-                    after: WasmStateEntryKey(arbitrary.entropy().flag().then_some(fingerprint)),
-                };
-                let token = seal
-                    .seal_under(&mut key, &secret, &scope, &original, LIMIT)
-                    .assured("a bounded generated cursor fits");
-                let opened = scope
-                    .open::<WasmStateInspectionCursor>(&secret, &token, LIMIT)
-                    .assured("a sealed cursor opens for its own read");
-                assert_eq!(opened, original);
-            });
-    }
-}
-
 #[cfg(all(test, not(feature = "shuttle")))]
 mod sealing_tests {
     use base64::Engine as _;
     use nervix_models::{
-        BranchKeyFingerprint, BranchKeyPosition, ModelKind, ModelName, RelayName,
-        StateTableBranchPosition, StateTableBranchRows, StateTableLane, StateTableReach,
+        BranchKeyPosition, ModelKind, ModelName, RelayName, StateTableBranchPosition,
+        StateTableBranchRows, StateTableLane, StateTableReach, Unit,
     };
 
     use super::{test_support::*, *};
@@ -857,11 +720,12 @@ mod sealing_tests {
                 record,
                 Some("branch.tenant = 'acme'".to_string()),
             ),
-            ContinuationScope::for_branches(
+            ContinuationScope::for_table(
                 InspectedState::MaterializedRelay,
                 domain,
                 events,
-                StateInspectionBranchSelection::All,
+                FieldName::parse("other_table").assured("valid table name"),
+                None,
             ),
         ] {
             let refused = other
@@ -1011,26 +875,17 @@ mod sealing_tests {
                 let generation = arbitrary.positive_u64();
                 let secret = ContinuationSecret::for_tests(generation, secret_bytes);
                 let seal = ContinuationSeal::new(arbitrary.name());
-                let selection = match arbitrary.entropy().byte() % 4 {
-                    0 => ReadSelection::Branches(StateInspectionBranchSelection::All),
-                    1 => ReadSelection::Branches(StateInspectionBranchSelection::Unparametrized),
-                    2 => {
-                        let fingerprint = std::array::from_fn(|_| arbitrary.entropy().byte());
-                        let fingerprint = BranchKeyFingerprint::new(fingerprint);
-                        ReadSelection::Branches(StateInspectionBranchSelection::Branch(fingerprint))
-                    }
-                    _ => ReadSelection::Table {
-                        table: arbitrary.name(),
-                        condition: arbitrary
-                            .entropy()
-                            .flag()
-                            .then(|| "branch.tenant = 'acme'".to_string()),
-                    },
+                let selection = ReadSelection::Table {
+                    table: arbitrary.name(),
+                    condition: arbitrary
+                        .entropy()
+                        .flag()
+                        .then(|| "branch.tenant = 'acme'".to_string()),
                 };
-                let state = match arbitrary.entropy().byte() % 3 {
-                    0 => InspectedState::MaterializedRelay,
-                    1 => InspectedState::Processor,
-                    _ => InspectedState::WasmProcessor,
+                let state = if arbitrary.entropy().flag() {
+                    InspectedState::MaterializedRelay
+                } else {
+                    InspectedState::Processor
                 };
                 let scope = ContinuationScope {
                     state,

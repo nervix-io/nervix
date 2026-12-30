@@ -226,7 +226,7 @@ jq -n '{outcome: "page", continuation: null, units: [{wasm: {
     >"${tmp_dir}/padded-copied.json"
 cp "${tmp_dir}/padded-copied.json" "${tmp_dir}/padded-current.json"
 domain_cli_command() {
-    [[ "$1" == 'SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSONL;' \
+    [[ "$1" == 'SHOW WASM PROCESSOR chaos_padded STATE header FORMAT JSON;' \
         && "${2:-}" == "${tmp_dir}/padded-evidence.stderr" ]] || return 1
     jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" "${tmp_dir}/padded-current.json"
 }

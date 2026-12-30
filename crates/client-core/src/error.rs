@@ -411,7 +411,6 @@ impl ClientError {
                 stage: cancelled.stage,
             },
             ReplyBody::Command(_)
-            | ReplyBody::WasmStateRecord(_)
             | ReplyBody::DescribeRecord(_)
             | ReplyBody::Attach(_)
             | ReplyBody::Suggest(_)

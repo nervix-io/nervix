@@ -4,7 +4,9 @@ use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use flatbuffers::WIPOffset;
 use meticulous::OptionExt as _;
-use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, DomainNodeRef};
+use nervix_models::{
+    BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, DomainNodeRef,
+};
 
 use super::*;
 use crate::{
@@ -25,6 +27,10 @@ wire_enum!(ALL_STATE_INSPECTION_REJECTIONS: StateInspectionRejection => wire::St
 });
 wire_enum!(ALL_STATE_TABLE_COLUMN_SCOPES: StateTableColumnScope => wire::StateTableColumnScope {
     Partition, Branch, State, OrderingKey, CorrelationKey,
+});
+wire_enum!(ALL_STATE_TABLE_BRANCH_FAILURE_REASONS: StateTableBranchFailureReason => wire::StateTableBranchFailureReason {
+    ModuleCompilation, Instantiation, Initialization, StateRestore, Trap, LimitExceeded,
+    InvalidReply, GuestRefused, Deadline,
 });
 
 impl StateInspection {
@@ -221,12 +227,6 @@ impl StateInspectionPage {
         &self,
         encoder: &mut Encoder<'fbb>,
     ) -> Result<WIPOffset<wire::StateInspectionPage<'fbb>>, Report<WireEncodeError>> {
-        if self.wasm_binding.is_some() || self.units.iter().any(|unit| unit.wasm.is_some()) {
-            return Err(Report::new(WireEncodeError::InvalidValue {
-                field: "StateInspectionPage",
-                kind: "a non-WASM state inspection page",
-            }));
-        }
         let counts = encode_counts(&self.counts, encoder);
         let units =
             encoder.table_vector("StateInspectionPage.units", &self.units, |unit, encoder| {
@@ -266,7 +266,6 @@ impl StateInspectionPage {
             unit_count: page.unit_count(),
             units,
             continuation,
-            wasm_binding: None,
         })
     }
 }
@@ -338,7 +337,6 @@ impl StateInspectionUnit {
             origin,
             counts,
             sections,
-            wasm: None,
         })
     }
 }
@@ -511,6 +509,41 @@ impl StateTablePage {
             })?;
         let continuation =
             encoder.optional_text("StateTablePage.continuation", self.continuation.as_deref())?;
+        let branch_failures = if self.branch_failures.is_empty() {
+            None
+        } else {
+            Some(encoder.table_vector(
+                "StateTablePage.branch_failures",
+                &self.branch_failures,
+                |failure, encoder| {
+                    if failure.detail.as_deref().is_some_and(str::is_empty) {
+                        return Err(Report::new(WireEncodeError::InvalidValue {
+                            field: "StateTableBranchFailure.detail",
+                            kind: "non-empty failure detail",
+                        }));
+                    }
+                    let branch_fingerprint = match &failure.branch_fingerprint {
+                        Some(fingerprint) => Some(encoder.fingerprint(
+                            "StateTableBranchFailure.branch_fingerprint",
+                            fingerprint.fingerprint(),
+                        )?),
+                        None => None,
+                    };
+                    let detail = encoder.optional_text(
+                        "StateTableBranchFailure.detail",
+                        failure.detail.as_deref(),
+                    )?;
+                    Ok(wire::StateTableBranchFailure::create(
+                        encoder.fbb(),
+                        &wire::StateTableBranchFailureArgs {
+                            branch_fingerprint,
+                            reason: Some(failure.reason.into()),
+                            detail,
+                        },
+                    ))
+                },
+            )?)
+        };
         Ok(wire::StateTablePage::create(
             encoder.fbb(),
             &wire::StateTablePageArgs {
@@ -519,6 +552,7 @@ impl StateTablePage {
                 frames: Some(frames),
                 rows: self.rows,
                 continuation,
+                branch_failures,
             },
         ))
     }
@@ -549,12 +583,47 @@ impl StateTablePage {
             Some(value) => Some(decoder.text("StateTablePage.continuation", value)?),
             None => None,
         };
+        let branch_failures = match page.branch_failures() {
+            Some(failures) => {
+                decoder.table_vector("StateTablePage.branch_failures", failures, |failure| {
+                    let branch_fingerprint = match failure.branch_fingerprint() {
+                        Some(fingerprint) => Some(BranchKeyFingerprint::new(decoder.fingerprint(
+                            "StateTableBranchFailure.branch_fingerprint",
+                            fingerprint,
+                        )?)),
+                        None => None,
+                    };
+                    let reason = decoder
+                        .required_enumeration("StateTableBranchFailure.reason", failure.reason())?;
+                    let detail = match failure.detail() {
+                        Some(value) => {
+                            let text = decoder.text("StateTableBranchFailure.detail", value)?;
+                            if text.is_empty() {
+                                return Err(Report::new(WireDecodeError::InvalidValue {
+                                    field: "StateTableBranchFailure.detail",
+                                    kind: "non-empty failure detail",
+                                }));
+                            }
+                            Some(text)
+                        }
+                        None => None,
+                    };
+                    Ok(StateTableBranchFailure {
+                        branch_fingerprint,
+                        reason,
+                        detail,
+                    })
+                })?
+            }
+            None => Vec::new(),
+        };
         let decoded = Self {
             table,
             columns,
             frames,
             rows: page.rows(),
             continuation,
+            branch_failures,
         };
         if !decoded.valid_structure() {
             return Err(Report::new(WireDecodeError::InvalidValue {

@@ -26,8 +26,8 @@ use nervix_client_wire::{
 use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainSchedule, Expression,
-    FieldName, InspectionFormat, NodeSchedule, ParseAsType, SchemaField, StateInspectionCounts,
-    StateInspectionRejection, Unit, processor_key_metadata_field,
+    FieldName, InspectionFormat, NodeSchedule, ParseAsType, SchemaField, StateInspectionRejection,
+    Unit, processor_key_metadata_field,
 };
 
 use super::state_table_plan::{state_table_columns, unknown_column_detail};
@@ -391,34 +391,6 @@ pub(super) fn inspection_owner(
         return Ok(local.clone());
     }
     Err(StateInspectionRejection::OwnerUnavailable)
-}
-
-pub(super) fn add_counts(
-    total: &mut StateInspectionCounts,
-    unit: StateInspectionCounts,
-) -> Result<(), StateInspectionRejection> {
-    total.branches = total
-        .branches
-        .checked_add(unit.branches)
-        .ok_or(StateInspectionRejection::ReplyTooLarge)?;
-    total.rows = total
-        .rows
-        .checked_add(unit.rows)
-        .ok_or(StateInspectionRejection::ReplyTooLarge)?;
-    total.bytes = total
-        .bytes
-        .checked_add(unit.bytes)
-        .ok_or(StateInspectionRejection::ReplyTooLarge)?;
-    if let Some(memory) = unit.resident_memory {
-        total.resident_memory = Some(
-            total
-                .resident_memory
-                .unwrap_or_default()
-                .checked_add(memory)
-                .ok_or(StateInspectionRejection::ReplyTooLarge)?,
-        );
-    }
-    Ok(())
 }
 
 /// A column a section appends after its payload, named `base` unless a field already holds that

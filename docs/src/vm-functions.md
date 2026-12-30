@@ -1130,7 +1130,11 @@ A field the program assigns takes the disclosure of the expression assigned to i
 value written where leak checks are off is never shown. A binding that never declared its
 sensitivity discloses nothing, so a forgotten declaration hides a value rather than leaking it. The
 result of `LOOKUP_HASH_MAP` arrives through such a binding. A caller that knows which fields are
-sensitive declares them, or its authors lose the value that explains their error.
+sensitive declares them, or its authors lose the value that explains their error. For WASM guest
+state tables, the guest's declared table schema is a trusted sensitivity boundary: Nervix forwards
+input field sensitivity to the guest and passes the guest's per-column `sensitive` flags into the
+state-table VM filter and redaction, trusting the guest not to copy sensitive inputs into columns
+it marks non-sensitive.
 
 [Conversion Errors](./filter-map-functions.md#conversion-errors) in the reference describes how a
 value is written. [Row Errors And Batch Errors](#row-errors-and-batch-errors) names the only other

@@ -221,9 +221,10 @@ host drains `nervix_read_emit` and saves the instance with `nervix_dump_state`. 
 new lifetime with the `nervix_request_state_reset` import, which the host accepts only while one of
 those three callbacks is running. The ABI also requires a `nervix_reset_state` export. The host
 resolves it when it instantiates a branch and never calls it: every new lifetime starts in a new
-instance. It requires a `nervix_describe_state` export too, which the host calls only on the scratch
-instance a state inspection creates the same way, restores from the branch's newest save and
-discards; see [Observability](#observability).
+instance. It requires `nervix_state_tables` and `nervix_scan_state_table` exports too: the host calls
+`nervix_state_tables` on a scratch instance before committing the module binding, and calls
+`nervix_scan_state_table` only on a scratch instance restored from the branch's newest save in
+memory and discarded afterwards; see [Observability](#observability).
 
 Every guest operation receives its own `MAX FUEL` budget and one explicit domain execution snapshot.
 Instantiation, initialization, restore, each callback, and each save are separate operations; the
@@ -980,74 +981,46 @@ Effective Delivery](./emitters.md#ack-semantics-and-effective-delivery).
 
 ## Observability
 
-`SHOW WASM PROCESSOR <name> STATE` reads a processor's guest-state facts through the typed [state
-inspection envelope](./state-inspection.md) every `SHOW ... STATE` statement shares, with the same
-optional clauses:
-`FOR ALL BRANCHES`, `FOR UNPARAMETRIZED` or `FOR BRANCH KEY { ... }` selects branches, `LIMIT n`
-bounds the branch entries of one reply and `AFTER '<continuation>'` resumes after the last entry of
-an earlier reply, and `FORMAT TEXT` (the default) or `FORMAT JSONL` picks the rendering. An omitted
-selection reads every branch. The page names the pinned module (`wasm_binding`: resource, version
-and file) and lists every execution unit of the processor with its owner, replicas and read origin
-and these typed facts:
+`SHOW WASM PROCESSOR <name> STATE <table> [WHERE <condition>] [LIMIT <n> [AFTER '<token>']] [FORMAT TEXT | FORMAT JSON]`
+reads a WASM processor's state through the same typed flat `StateTablePage` inside the
+[state inspection envelope](./state-inspection.md) that every other `SHOW ... STATE` statement
+returns:
 
-| Unit fact | What it holds |
-| --- | --- |
-| Default generation | The lifetime of every branch that has not started one of its own |
-| Latest reset | Its request reference, scope, phase, reason, the generation it published for its scope, and its readiness |
-| Counts | Every selected branch entry; the selected branches that run in the unit, and how many of them have saved nothing in their current lifetime yet, made a newest save the owner's disk does not hold, made one an assigned replica does not hold, or failed their latest save; and the selected recorded recoveries by outcome. All of them include entries beyond the page, and one branch can count under several |
-| Revisions | The newest published and persisted revision among the selected branches, and the newest replicated revision of each assigned replica in the schedule's order. Every branch counts its own saves, so each figure is a maximum over branches and never a revision the whole unit stands at |
-| Branch entries | One per selected branch that runs in the unit or has a recorded rejected-state recovery, in branch order: the branch fingerprint (absent for the unparametrized execution), the generation, the published and persisted revision, the replicated revision of each assigned replica, whether the latest save failed, the recovery's refused generation, rejection, request reference and outcome, and the guest-state description of a branch that runs |
-| Guest-state description | What the guest's [`nervix_describe_state`](./wasm-processor-guests.md#state-description) rendered of the branch's newest save on a scratch instance: the generation and revision it restored (no revision when the lifetime has saved nothing yet), and either each section's name, its fields with their types and optionality, and its row count, or the failure of the render with its stage and [diagnostic](./wasm-processor-guests.md#failure-diagnostics). Every field is reported sensitive and no value is carried, because guest state is always sensitive |
+- **`header`** is a built-in read-only table carrying one row per branch that runs in a unit or has
+  a recorded rejected-state recovery: `state.branch_fingerprint`, `state.generation`,
+  `state.published_revision`, `state.persisted_revision`, `state.confirmed_replicas`,
+  `state.replica_count`, `state.latest_save_failed`, `state.state_bytes`,
+  `state.recovery_generation`, `state.recovery_rejection`, and `state.recovery_outcome`.
+- **Guest-declared tables** are the tables the bound WASM module declares through
+  [`nervix_state_tables`](./wasm-processor-guests.md#state-tables). A guest that declares no table
+  offers only `header`, and naming any other table is refused with the available tables.
 
-An evicted branch runs in no unit, so nothing but a recovery recorded for it is listed. Its newest
-save stays on the owner's disk for the key's return.
+An evicted branch runs in no unit, so nothing but a recovery recorded for it appears in `header`.
+Its newest save stays on the owner's disk for the key's return.
 
-The envelope's counts report a WASM unit's selected branches under `branches`; a WASM processor has
-no row sections, so `rows` and `bytes` are zero. The text rendering prints, per unit, the summary
-lines `DESCRIBE WASM PROCESSOR` prints followed, per returned entry, by one
-`checkpoint branch=<fingerprint> generation=<g> published_revision=<r> persisted_revision=<r>
-replicated_revisions=<node>:<r>,… latest_save_failed=<true or false>` line, with `none` for a
-revision that does not exist yet and `-` for a unit without replicas, one `rejected state recovery:
-branch=<fingerprint>` line, and the guest-state description: a `guest state branch=<fingerprint>
-generation=<g> revision=<r>` line that states `values withheld, guest state is always sensitive` or
-names the failed stage and its diagnostic, and one `guest section branch=<fingerprint> name=<name>
-rows=<n> fields=<field> <TYPE>` line per section, with `OPTIONAL` after an optional field's type. In
-JSON Lines, each line contains one record. A `read` record names the processor, its pinned binding
-and unit count. Each `unit` record carries its facts and counts, followed by one `branch` record per
-completed entry. Each branch has a continuation that resumes after it. The final `complete` record
-carries the complete counts and the page's continuation when more entries remain. Guest descriptions
-carry the restored generation and revision, the `described` or `failed` outcome, and the sections or
-failure.
+For a guest-declared table, each unit's owner restores each selected branch's newest save in memory
+onto a scratch instance from the pinned module, initializes it with the branch's `BranchInit`,
+calls [`nervix_scan_state_table`](./wasm-processor-guests.md#state-tables) in bounded Arrow IPC
+batches, validates each batch against the declared schema, evaluates `WHERE` in the VM and applies
+`LIMIT`, and discards the scratch instance. The scan runs behind the node's data-path semaphore
+under the processor's `MAX FUEL`, `MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer
+limit, state-read memory admission and the read's deadline. It never touches the live instance,
+never changes guest state, and never holds up live processing.
 
-Guest state is always sensitive. A WASM guest can hold anything, including private keys it derives
-itself, and Nervix cannot tell which part of its state derives from sensitive data, so no read ever
-carries a value a guest described, whatever the processor's inputs and branch key are: a section
-reports its name, its fields and their types, and its row count. There is no clause that reveals the
-values; a separate permission to read guest-state values will come later.
-
-The owner renders the description of every entry the page returns on a scratch instance: it
-instantiates the pinned module, initializes it with the branch's configuration, restores the
-branch's newest save from memory, calls `nervix_describe_state`, validates the sections like emitted
-output, and discards the instance. The render runs behind the node's data-path semaphore under the
-processor's `MAX FUEL`, `MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit and the
-read's deadline, and charges the size of the save it restores, with the scratch guest's memory and
-table, to the node's state-read memory while it runs. It never touches the instance that processes
-input, takes its execution lane, or makes a save. A render that fails or traps before the deadline
-reports its failure within that entry. It leaves the live instance, its saves
-and error arms alone. A page carries at most the node's `state-inspection-max-sections` guest sections.
-An entry whose description alone exceeds the complete reply's bounds carries a failed description.
-A page ends before an entry that exceeds its remaining room and supplies a continuation.
-
-The read has one deadline. Owners pass completed entries to the serving node as they finish, and
-the serving node passes them on immediately. The deadline ends unfinished work and the record
-stream. A reader keeps the records it already received and can resume using the last completed
-branch's continuation. An interrupted command reports its typed refusal without claiming complete
-counts.
+Columns the guest declares as `sensitive` are redacted in replies while still testable in `WHERE`.
+A guest's declared table schema is a trusted sensitivity boundary: Nervix passes each input field's
+sensitivity into `BranchInit`, and preventing sensitive inputs from being copied into non-sensitive
+state columns is the guest author's responsibility. If one branch's scan fails (trap, limit
+exceeded, refusal, invalid batch, or deadline), Nervix skips only that branch, continues scanning
+healthy branches, and reports the failed branch's fingerprint, typed reason and diagnostic in
+`branch_failures` on the same `StateTablePage` reply. `DESCRIBE WASM PROCESSOR` continues to report
+each unit's default generation, latest reset, checkpoint and recovery counts, and live guest memory
+totals without reading rows.
 
 | Signal | What it shows |
 | --- | --- |
 | `DESCRIBE WASM PROCESSOR <name>` | The pinned `resource`, `resource version`, and `file`, the `rejected state policy`, and per unit `state default generation`, the latest reset as `state reset: <PUBLISHING or READY>, <scope>, generation <n>` with its reason, readiness and request, a `rejected state recoveries` summary when any is recorded, the checkpoint counts, the unit's `published revision`, `persisted revision` and `replica <node> replicated revision` lines, and its live `guests` with their [`guest bytes`](./wasm-processor-guests.md#guest-memory-on-a-node) |
-| `SHOW WASM PROCESSOR <name> STATE` | The unit facts above and a bounded, resumable read of branch entries with their guest-state descriptions, in text or JSON Lines |
+| `SHOW WASM PROCESSOR <name> STATE <table>` | The built-in `header` table or a guest-declared state table, filtered with `WHERE`, paged with `LIMIT`/`AFTER`, and rendered as `FORMAT TEXT` or `FORMAT JSON` with typed `branch_failures` on per-branch scan failures |
 | Client outcome | `CommandOutcome::state` carries the typed envelope of a state read beside either rendering |
 | `DESCRIBE TRANSACTION` | The planned and actual effect of a transaction's `RESET WASM PROCESSOR` step |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `wasm_processor` component it reset with the cause |

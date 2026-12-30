@@ -45,6 +45,39 @@ mod properties;
 pub const FILE_IDENTIFIER: &str = wire::MESSAGE_IDENTIFIER;
 pub const SERIALIZATION_NAME: &str = "FlatBuffers";
 
+/// Maximum number of state tables one guest module version may declare.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the WASM guest state-table contract bounds how many tables a module version may \
+                  declare"
+    )
+)]
+pub const MAX_STATE_TABLES: usize = 64;
+
+/// Maximum number of columns one guest-declared state table may carry.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the WASM guest state-table contract bounds how many columns one declared table \
+                  may carry"
+    )
+)]
+pub const MAX_STATE_TABLE_COLUMNS: usize = 256;
+
+/// Maximum byte length of the opaque scan position a guest returns or receives.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the WASM guest state-table contract bounds the opaque scan position carried in \
+                  continuation tokens"
+    )
+)]
+pub const MAX_STATE_SCAN_POSITION_BYTES: usize = 1024;
+
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -173,6 +206,8 @@ pub enum ProtocolError {
     InvalidDecimalDigits { precision: u8, scale: u8 },
     #[error("WASM uninitialized output column must use column index 0, found {column_index}")]
     InvalidUninitializedColumnIndex { column_index: u32 },
+    #[error("WASM state scan position is {size} bytes, exceeding the {limit}-byte bound")]
+    StateScanPositionTooLarge { size: usize, limit: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +230,7 @@ pub struct ProcessorField {
     pub name: String,
     pub ty: ProcessorType,
     pub optional: bool,
+    pub sensitive: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,31 +339,47 @@ pub struct GuestSnapshot {
     pub application_state: Vec<u8>,
 }
 
-/// One section of a guest's state description.
+/// One state table a guest module declares.
 ///
-/// The schema's name is the section's name and its fields are the section's columns. The Arrow IPC
-/// stream holds exactly one batch of rows in exactly those types, which the host checks before it
-/// reports anything of the section.
+/// The schema's name is the table's name and its fields are the table's columns, each with its
+/// internal type, nullability and sensitivity. `allows_delete` and `allows_update` state whether
+/// the table accepts `DELETE` and `UPDATE` statements; both default to false (read-only).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StateSection {
+pub struct StateTableDeclaration {
     pub schema: ProcessorSchema,
-    pub arrow_ipc_batch: Vec<u8>,
+    pub allows_delete: bool,
+    pub allows_update: bool,
 }
 
-/// What a guest describes of its state for a state inspection: named sections of typed rows, in
-/// the guest's order. A guest that describes no state writes no message at all.
+/// The state tables a guest module declares, fixed for a module version. A guest that declares no
+/// table returns an empty list (or zero bytes from `nervix_state_tables`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StateDescription {
-    pub sections: Vec<StateSection>,
+pub struct StateTablesDeclaration {
+    pub tables: Vec<StateTableDeclaration>,
 }
 
-/// A verified state description whose Arrow IPC streams stay borrowed from the message.
-#[derive(Clone, Copy, Debug)]
-pub struct StateDescriptionRef<'a>(wire::StateDescription<'a>);
+/// One bounded scan step the host asks a guest for on a scratch instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateScanRequest {
+    pub table: String,
+    /// Opaque guest position from an earlier scan reply, or `None` to start from the beginning.
+    pub position: Option<Vec<u8>>,
+    /// Maximum number of rows the guest should return in this batch.
+    pub max_rows: u32,
+}
 
-/// One section of a verified state description, borrowed from the message.
+/// One batch of rows returned by `nervix_scan_state_table`, with the guest's opaque next position
+/// or `None` when the scan reached the end of the table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateScanReply {
+    pub arrow_ipc_batch: Vec<u8>,
+    pub next_position: Option<Vec<u8>>,
+}
+
+/// A verified scan reply whose Arrow IPC batch and optional position stay borrowed from the
+/// message.
 #[derive(Clone, Copy, Debug)]
-pub struct StateSectionRef<'a>(wire::StateSection<'a>);
+pub struct StateScanReplyRef<'a>(wire::StateScanReply<'a>);
 
 #[derive(Clone, Copy, Debug)]
 pub enum EnvelopeRef<'a> {
@@ -485,7 +537,7 @@ impl GuestSnapshot {
     }
 }
 
-impl StateDescription {
+impl StateTablesDeclaration {
     pub fn encode(&self) -> Vec<u8> {
         let mut builder = FlatBufferBuilder::new();
         self.encode_in(&mut builder);
@@ -494,66 +546,171 @@ impl StateDescription {
 
     /// Encodes and finishes this message in the supplied FlatBuffer builder.
     pub fn encode_in<'a, A: Allocator + 'a>(&self, builder: &mut FlatBufferBuilder<'a, A>) {
-        let sections = self
-            .sections
+        let tables = self
+            .tables
             .iter()
-            .map(|section| build_state_section(builder, section))
+            .map(|table| build_state_table_declaration(builder, table))
             .collect::<Vec<_>>();
-        let sections = builder.create_vector(&sections);
-        let payload = wire::StateDescription::create(
+        let tables = builder.create_vector(&tables);
+        let payload = wire::StateTablesDeclaration::create(
             builder,
-            &wire::StateDescriptionArgs {
-                sections: Some(sections),
+            &wire::StateTablesDeclarationArgs {
+                tables: Some(tables),
             },
         );
         finish_message(
             builder,
-            wire::MessagePayload::StateDescription,
+            wire::MessagePayload::StateTablesDeclaration,
             payload.as_union_value(),
         );
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        StateDescriptionRef::decode(bytes)?.to_owned()
+        let message = verified_message(bytes)?;
+        let declaration = message
+            .payload_as_state_tables_declaration()
+            .ok_or_else(|| {
+                Report::new(ProtocolError::UnexpectedPayload {
+                    expected: "state tables declaration",
+                    actual: payload_name(message.payload_type()),
+                })
+            })?;
+        let mut tables = Vec::with_capacity(declaration.tables().len());
+        for table in declaration.tables().iter() {
+            tables.push(StateTableDeclaration {
+                schema: decode_processor_schema(table.schema())?,
+                allows_delete: table.allows_delete(),
+                allows_update: table.allows_update(),
+            });
+        }
+        Ok(Self { tables })
     }
 }
 
-impl<'a> StateDescriptionRef<'a> {
-    pub fn decode(bytes: &'a [u8]) -> Result<Self, ProtocolError> {
+impl StateScanRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut builder = FlatBufferBuilder::new();
+        self.encode_in(&mut builder);
+        builder.finished_data().to_vec()
+    }
+
+    /// Encodes and finishes this message in the supplied FlatBuffer builder.
+    pub fn encode_in<'a, A: Allocator + 'a>(&self, builder: &mut FlatBufferBuilder<'a, A>) {
+        let table = builder.create_string(&self.table);
+        let position = self
+            .position
+            .as_deref()
+            .map(|position| builder.create_vector(position));
+        let payload = wire::StateScanRequest::create(
+            builder,
+            &wire::StateScanRequestArgs {
+                table_name: Some(table),
+                position,
+                max_rows: self.max_rows,
+            },
+        );
+        finish_message(
+            builder,
+            wire::MessagePayload::StateScanRequest,
+            payload.as_union_value(),
+        );
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let message = verified_message(bytes)?;
-        let description = message.payload_as_state_description().ok_or_else(|| {
+        let request = message.payload_as_state_scan_request().ok_or_else(|| {
             Report::new(ProtocolError::UnexpectedPayload {
-                expected: "state description",
+                expected: "state scan request",
                 actual: payload_name(message.payload_type()),
             })
         })?;
-        Ok(Self(description))
-    }
-
-    /// The sections in the guest's order.
-    pub fn sections(self) -> impl ExactSizeIterator<Item = StateSectionRef<'a>> {
-        self.0.sections().iter().map(StateSectionRef)
-    }
-
-    pub fn to_owned(self) -> Result<StateDescription, ProtocolError> {
-        let mut sections = Vec::with_capacity(self.0.sections().len());
-        for section in self.sections() {
-            sections.push(StateSection {
-                schema: section.schema()?,
-                arrow_ipc_batch: section.arrow_ipc_batch().to_vec(),
-            });
-        }
-        Ok(StateDescription { sections })
+        let position = match request.position() {
+            Some(position) => {
+                let bytes = position.bytes();
+                if bytes.len() > MAX_STATE_SCAN_POSITION_BYTES {
+                    return Err(Report::new(ProtocolError::StateScanPositionTooLarge {
+                        size: bytes.len(),
+                        limit: MAX_STATE_SCAN_POSITION_BYTES,
+                    }));
+                }
+                Some(bytes.to_vec())
+            }
+            None => None,
+        };
+        Ok(Self {
+            table: request.table_name().to_string(),
+            position,
+            max_rows: request.max_rows(),
+        })
     }
 }
 
-impl<'a> StateSectionRef<'a> {
-    pub fn schema(self) -> Result<ProcessorSchema, ProtocolError> {
-        decode_processor_schema(self.0.schema())
+impl StateScanReply {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut builder = FlatBufferBuilder::new();
+        self.encode_in(&mut builder);
+        builder.finished_data().to_vec()
+    }
+
+    /// Encodes and finishes this message in the supplied FlatBuffer builder.
+    pub fn encode_in<'a, A: Allocator + 'a>(&self, builder: &mut FlatBufferBuilder<'a, A>) {
+        let arrow_ipc_batch = builder.create_vector(&self.arrow_ipc_batch);
+        let next_position = self
+            .next_position
+            .as_deref()
+            .map(|position| builder.create_vector(position));
+        let payload = wire::StateScanReply::create(
+            builder,
+            &wire::StateScanReplyArgs {
+                arrow_ipc_batch: Some(arrow_ipc_batch),
+                next_position,
+            },
+        );
+        finish_message(
+            builder,
+            wire::MessagePayload::StateScanReply,
+            payload.as_union_value(),
+        );
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        Ok(StateScanReplyRef::decode(bytes)?.to_owned())
+    }
+}
+
+impl<'a> StateScanReplyRef<'a> {
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, ProtocolError> {
+        let message = verified_message(bytes)?;
+        let reply = message.payload_as_state_scan_reply().ok_or_else(|| {
+            Report::new(ProtocolError::UnexpectedPayload {
+                expected: "state scan reply",
+                actual: payload_name(message.payload_type()),
+            })
+        })?;
+        if let Some(position) = reply.next_position()
+            && position.bytes().len() > MAX_STATE_SCAN_POSITION_BYTES
+        {
+            return Err(Report::new(ProtocolError::StateScanPositionTooLarge {
+                size: position.bytes().len(),
+                limit: MAX_STATE_SCAN_POSITION_BYTES,
+            }));
+        }
+        Ok(Self(reply))
     }
 
     pub fn arrow_ipc_batch(self) -> &'a [u8] {
         self.0.arrow_ipc_batch().bytes()
+    }
+
+    pub fn next_position(self) -> Option<&'a [u8]> {
+        self.0.next_position().map(|position| position.bytes())
+    }
+
+    pub fn to_owned(self) -> StateScanReply {
+        StateScanReply {
+            arrow_ipc_batch: self.arrow_ipc_batch().to_vec(),
+            next_position: self.next_position().map(|bytes| bytes.to_vec()),
+        }
     }
 }
 
@@ -695,17 +852,17 @@ fn build_branch_init<'a, A: Allocator + 'a>(
     )
 }
 
-fn build_state_section<'a, A: Allocator + 'a>(
+fn build_state_table_declaration<'a, A: Allocator + 'a>(
     builder: &mut FlatBufferBuilder<'a, A>,
-    section: &StateSection,
-) -> WIPOffset<wire::StateSection<'a>> {
-    let schema = build_processor_schema(builder, &section.schema);
-    let arrow_ipc_batch = builder.create_vector(&section.arrow_ipc_batch);
-    wire::StateSection::create(
+    table: &StateTableDeclaration,
+) -> WIPOffset<wire::StateTableDeclaration<'a>> {
+    let schema = build_processor_schema(builder, &table.schema);
+    wire::StateTableDeclaration::create(
         builder,
-        &wire::StateSectionArgs {
+        &wire::StateTableDeclarationArgs {
             schema: Some(schema),
-            arrow_ipc_batch: Some(arrow_ipc_batch),
+            allows_delete: table.allows_delete,
+            allows_update: table.allows_update,
         },
     )
 }
@@ -727,6 +884,7 @@ fn build_processor_schema<'a, A: Allocator + 'a>(
                     name: Some(name),
                     type_: Some(ty),
                     optional: field.optional,
+                    sensitive: field.sensitive,
                 },
             )
         })
@@ -926,6 +1084,7 @@ fn decode_processor_schema(
                     name: field.name().to_string(),
                     ty: decode_processor_type(field.type_())?,
                     optional: field.optional(),
+                    sensitive: field.sensitive(),
                 })
             })
             .collect::<Result<_, ProtocolError>>()?,
@@ -1187,6 +1346,7 @@ mod tests {
                     name: "value".to_string(),
                     ty: ProcessorType::I32,
                     optional: false,
+                    sensitive: false,
                 }],
             },
             output_schemas: Vec::new(),
@@ -1205,6 +1365,7 @@ mod tests {
                 name: "payload".to_string(),
                 ty: ProcessorType::Bytes,
                 optional: true,
+                sensitive: true,
             }],
         });
         let decoded = BranchInit::decode(&init.encode())

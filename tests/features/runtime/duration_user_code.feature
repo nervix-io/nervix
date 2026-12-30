@@ -95,11 +95,11 @@ Feature: DURATION values in user code
       """
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR total_waits STATE FOR BRANCH KEY { tenant = 'beta' };
+      SHOW WASM PROCESSOR total_waits STATE waits WHERE branch.tenant = 'beta';
       """
     Then the last command output contains
       """
-      name=waits rows=1 fields=total_wait DURATION
+      "state.total_wait":"750ms"
       """
 
     Examples:

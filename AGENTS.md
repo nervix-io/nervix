@@ -864,7 +864,11 @@ own contract.
   Equality](docs/src/filter-map-functions.md#comparison-and-equality)
 - Sensitivity may be promoted but never downgraded implicitly. External emission of a sensitive
   value requires explicit leakage, including codec payloads, direct `VALUES`, inherited fields and
-  written headers.
+  written headers. A WASM guest's declared state-table schema is a trusted sensitivity boundary:
+  Nervix passes each input field's sensitivity to the guest at initialization and redacts the state
+  columns the guest declares as sensitive when answering `SHOW WASM PROCESSOR ... STATE`, while
+  preventing a guest from copying sensitive input into a column it declares as non-sensitive is the
+  guest author's responsibility.
 - Multiple ordinary inputs to one processor reference the same declared schema Model, and they
   share the exact parametrizer or are all unparametrized. Correlators apply the same rule
   independently to the left and right sides.
@@ -1279,10 +1283,11 @@ apply throughout the transition.
   readable through the one typed `StateInspection` envelope by the entity's
   `SHOW <kind> <name> [MATERIALIZED] STATE` statement. Each unit's owner answers from its published
   generation or a copy of what its branch task held at the end of its last batch, selects and
-  bounds the page before it crosses the interconnect, redacts it exactly as a subscription would,
-  never carries a guest-state value, and fences its continuation to the cut it read. A read never
-  changes the state it reads, refreshes an expiry, emits, or holds up the work that changes the
-  state, and never waits for that work.
+  bounds the page before it crosses the interconnect, redacts it exactly as a subscription would
+  (and for a WASM guest's declared tables, redacts every column the guest declares as sensitive),
+  and fences its continuation to the cut it read. A read never changes the state it reads,
+  refreshes an expiry, emits, or holds up the work that changes the state, and never waits for that
+  work.
 - A new kind of runtime state, and a new section, count or bound of an inspected kind, joins the
   envelope, its entity's `DESCRIBE` counts and every client in the change that adds it, by
   [Adding A Readable State](docs/src/state-inspection.md#adding-a-readable-state). [State

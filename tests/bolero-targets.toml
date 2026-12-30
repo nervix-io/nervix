@@ -3221,17 +3221,17 @@ test_target = "test:representations"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "crates/nervix-wasm-protocol/tests/__fuzz__/bolero_state_descriptions_preserve_sections_schemas_and_rows/corpus"
-domain_version = 12
+corpus = "crates/nervix-wasm-protocol/tests/__fuzz__/bolero_state_tables_declaration_and_scan_preserve_schemas_flags_and_positions/corpus"
+domain_version = 13
 features = []
-id = "wasm-state-descriptions"
-invariant = "Current state descriptions, including one of no sections, preserve every section's schema, its nested field types, nullability and order, and its opaque row bytes across the owned decoder and the borrowed view, which lends the rows from the message."
+id = "wasm-state-tables"
+invariant = "Current state-table declarations, scan requests and scan replies preserve every table's schema, nested field types, nullability, sensitivity, mutation flags, bounded opaque positions and Arrow IPC bytes across owned and borrowed decoders, refusing oversized positions."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-wasm-protocol"
 random_iterations = 256
 source = "crates/nervix-wasm-protocol/tests/representations.rs"
-test = "bolero_state_descriptions_preserve_sections_schemas_and_rows"
+test = "bolero_state_tables_declaration_and_scan_preserve_schemas_flags_and_positions"
 test_target = "test:representations"
 
 [[target]]
@@ -3266,17 +3266,17 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "crates/nervix-wasm/src/__fuzz__/properties__bolero_host_state_descriptions_preserve_sections_and_refuse_empty_arrays/corpus"
-domain_version = 13
+corpus = "crates/nervix-wasm/src/__fuzz__/properties__bolero_host_state_tables_preserve_declarations_scans_and_refuse_empty_arrays/corpus"
+domain_version = 14
 features = []
-id = "wasm-host-state-descriptions"
-invariant = "A decoded state description reaches the host with every section's schema, nested types, nullability, order and row bytes, and each declared type either names exactly the Nervix type it projects back to or, for an ARRAY of zero elements at any depth, is refused as such."
+id = "wasm-host-state-tables"
+invariant = "A decoded state-table declaration and scan request/reply reach the host with every table's schema, sensitivity, mutation flags, positions and IPC bytes, and each declared type either names exactly the Nervix type it projects back to or, for an ARRAY of zero elements at any depth, is refused as such."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-wasm"
 random_iterations = 256
 source = "crates/nervix-wasm/src/properties.rs"
-test = "properties::bolero_host_state_descriptions_preserve_sections_and_refuse_empty_arrays"
+test = "properties::bolero_host_state_tables_preserve_declarations_scans_and_refuse_empty_arrays"
 test_target = "lib"
 
 [[target]]
@@ -7527,10 +7527,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/wasm_state_inspection__tests__bolero_wasm_state_page_messages_round_trip/corpus"
-domain_version = 27
+domain_version = 28
 features = []
 id = "interconnect-wasm-state-inspection"
-invariant = "Every field of the owner WASM state page request and each typed stream frame survives the production admitted rkyv codec unchanged, including selectors, resume keys, entry, section and byte budgets, time remaining, process origins, lifetimes, resets, complete counts, the unit's published, persisted and per-replica revisions and each branch's checkpoint, recovery and guest-state description or failed render, typed refusals and whether the page has more entries, and so does every field of the request for a WASM processor's description and of each of its stream frames: the owner's metric lines, a unit's lifetimes, reset, complete counts and revisions beside what its live guests hold, and every typed refusal."
+invariant = "Every field of the request for a WASM processor's description and of each of its stream frames survives the production admitted rkyv codec unchanged: the owner's metric lines, a unit's lifetimes, reset, complete counts and revisions beside what its live guests hold, and every typed refusal."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-interconnect"
@@ -7542,10 +7542,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/wasm_state_inspection__tests__bolero_damaged_wasm_state_page_messages_fail_typed/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "interconnect-wasm-state-inspection-malformed"
-invariant = "A current owner WASM state page or processor description request or stream frame that is cut short, has one bit flipped or one word raised to its largest value, or is replaced by arbitrary bytes, is refused as a typed decode failure or is a message its own encoding decodes to again, and neither outcome leaves memory charged."
+invariant = "A current WASM processor description request or stream frame that is cut short, has one bit flipped or one word raised to its largest value, or is replaced by arbitrary bytes, is refused as a typed decode failure or is a message its own encoding decodes to again, and neither outcome leaves memory charged."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-interconnect"
@@ -7556,17 +7556,17 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/__fuzz__/state_inspection_cursor__wasm_tests__bolero_wasm_state_inspection_cursor_round_trips/corpus"
-domain_version = 22
-features = ["testing"]
-id = "wasm-state-inspection-cursor"
-invariant = "A sealed WASM continuation keeps its state's schema identity, the pinned module, the partition epoch and count, the unit and the last entry key, unparametrized or fingerprinted, through the production seal and opening, for any processor's read."
+corpus = "src/runtime/state_table_read/__fuzz__/runtime__state_table_read__wasm__tests__bolero_malformed_guest_scan_batches_fail_typed/corpus"
+domain_version = 1
+features = []
+id = "wasm-guest-checked-batch-malformed"
+invariant = "Arbitrary bytes presented as a WASM guest state-table scan Arrow IPC batch either fail validation without panicking or decode to one valid RecordBatch matching the declared column count, exact Arrow types, non-null constraints, row bound and advancing-position contract."
 manifest = "Cargo.toml"
-max_input_bytes = 512
+max_input_bytes = 4096
 package = "nervix-server"
-random_iterations = 128
-source = "src/state_inspection_cursor.rs"
-test = "state_inspection_cursor::wasm_tests::bolero_wasm_state_inspection_cursor_round_trips"
+random_iterations = 256
+source = "src/runtime/state_table_read/wasm.rs"
+test = "runtime::state_table_read::wasm::tests::bolero_malformed_guest_scan_batches_fail_typed"
 test_target = "lib"
 
 [[target]]

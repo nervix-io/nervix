@@ -1303,8 +1303,6 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
       switch (reply.bodyType()) {
         case wire.ReplyBody.CommandOutcome:
           return commandLines(`REPLY ${id} COMMAND`, member(reply.body(new wire.CommandOutcome()) as wire.CommandOutcome | null));
-        case wire.ReplyBody.WasmStateRecord:
-          return wasmStateRecordLines(id, member(reply.body(new wire.WasmStateRecord()) as wire.WasmStateRecord | null));
         case wire.ReplyBody.DescribeRecord:
           return describeRecordLines(id, member(reply.body(new wire.DescribeRecord()) as wire.DescribeRecord | null));
         case wire.ReplyBody.RequestRejected: {
@@ -1803,7 +1801,6 @@ function branchFingerprint(fingerprint: wire.Fingerprint | null): string {
 function statePlacement(
   unit:
     | wire.StateInspectionUnit
-    | wire.WasmStateBranchRecord
     | wire.DescribeUnitRecord
     | wire.DescribeParametrizerUnit
     | wire.PartitionStateChange
@@ -1833,43 +1830,6 @@ function stateUnitLines(unit: wire.StateInspectionUnit): string[] {
   for (let r = 0; r < unit.replicasLength(); r += 1) replicas.push(member(unit.replicas(r)));
   lines.push(`STATE_UNIT owner=${unit.owner()} replicas=${replicas.join(',')} node=${origin.node()} incarnation=${origin.incarnation()} fingerprint=${hex(member(origin.fingerprintArray()))} generation=${origin.generation()} revision=${origin.revision()} stage=${wire.StateInspectionStage[member(origin.stage())]} branches=${counts.branches()} rows=${counts.rows()} bytes=${counts.bytes()}`);
   return lines;
-}
-
-function wasmStateRecordLines(id: bigint, record: wire.WasmStateRecord): string[] {
-  switch (record.bodyType()) {
-    case wire.WasmStateRecordBody.WasmStateReadStarted: {
-      const start = member(record.body(new wire.WasmStateReadStarted()) as wire.WasmStateReadStarted | null);
-      const entity = member(start.entity());
-      const node = member(entity.node());
-      const binding = member(start.binding());
-      return [
-        `REPLY ${id} WASM_STATE_STARTED statement=${start.statement()} format=${wire.WasmInspectionFormat[member(start.format())]} units=${start.unitCount()}`,
-        `STATE domain=${entity.domain()} kind=${wire.ModelKind[member(node.kind())]} name=${node.name()}`,
-        `STATE_WASM_BINDING resource=${binding.resource()} version=${binding.version()} file=${binding.file()}`,
-      ];
-    }
-    case wire.WasmStateRecordBody.WasmStateUnitRecord: {
-      const value = member(record.body(new wire.WasmStateUnitRecord()) as wire.WasmStateUnitRecord | null);
-      return [
-        `REPLY ${id} WASM_STATE_UNIT`,
-        ...stateUnitLines(member(value.unit())),
-        ...wasmUnitLines(member(value.state())),
-      ];
-    }
-    case wire.WasmStateRecordBody.WasmStateBranchRecord: {
-      const branch = member(record.body(new wire.WasmStateBranchRecord()) as wire.WasmStateBranchRecord | null);
-      return [
-        `REPLY ${id} WASM_STATE_BRANCH placement=${statePlacement(branch)} continuation=${branch.continuation()}`,
-        ...wasmBranchLines(member(branch.entry())),
-      ];
-    }
-    case wire.WasmStateRecordBody.WasmStateReadCompleted: {
-      const value = member(record.body(new wire.WasmStateReadCompleted()) as wire.WasmStateReadCompleted | null);
-      const counts = member(value.counts());
-      return [`REPLY ${id} WASM_STATE_COMPLETED branches=${counts.branches()} rows=${counts.rows()} bytes=${counts.bytes()} continuation=${value.continuation() ?? 'none'}`];
-    }
-    default: throw new Error(`unknown WASM state record ${record.bodyType()}`);
-  }
 }
 
 /** A `DESCRIBE_LINE` for each line a reader prints for one part of a `DESCRIBE`, as UTF-8 bytes. */
@@ -1991,92 +1951,6 @@ function describeRecordLines(id: bigint, record: wire.DescribeRecord): string[] 
   }
 }
 
-/** The replicas of a unit or of a branch's newest save, each with the revision it reported. */
-function wasmReplicas(facts: wire.WasmProgressFacts | wire.WasmCheckpointFacts): string {
-  const replicas: string[] = [];
-  for (let i = 0; i < facts.replicasLength(); i += 1) {
-    const replica = member(facts.replicas(i));
-    replicas.push(`${replica.node()}:${optionalNumber(replica.replicatedRevision())}`);
-  }
-  return replicas.join(',');
-}
-
-/** One unit's WASM guest-state counts and revisions and its latest reset. */
-function wasmUnitLines(state: wire.WasmUnitStateFacts): string[] {
-  const checkpoints = member(state.checkpoints());
-  const progress = member(state.progress());
-  const recoveries = member(state.recoveries());
-  const lines = [`STATE_WASM_UNIT default_generation=${state.defaultGeneration()} entries=${state.entries()} total=${checkpoints.total()} empty=${checkpoints.empty()} awaiting_storage=${checkpoints.awaitingStorage()} awaiting_replicas=${checkpoints.awaitingReplicas()} failed=${checkpoints.failed()} published=${optionalNumber(progress.publishedRevision())} persisted=${optionalNumber(progress.persistedRevision())} replicas=${wasmReplicas(progress)} attempted=${recoveries.attempted()} recovered=${recoveries.recovered()} recovery_failed=${recoveries.failed()}`];
-  const reset = state.reset();
-  if (reset !== null) {
-    let scope: string;
-    switch (reset.scopeType()) {
-      case wire.WasmStateScope.WasmUnparametrizedScope: scope = 'unparametrized'; break;
-      case wire.WasmStateScope.WasmBranchScope: {
-        const value = member(reset.scope(new wire.WasmBranchScope()) as wire.WasmBranchScope | null);
-        scope = `branch:${branchFingerprint(value.branch())}`; break;
-      }
-      case wire.WasmStateScope.WasmAllBranchesScope: scope = 'all_branches'; break;
-      default: throw new Error('unknown WASM reset scope');
-    }
-    lines.push(`STATE_WASM_RESET request=${reset.request()} scope=${scope} phase=${wire.WasmResetPhase[member(reset.phase())]} reason=${wire.WasmResetReason[member(reset.reason())]} generation=${reset.generation()} readiness=${wire.WasmResetReadiness[member(reset.readiness())]}`);
-  }
-  return lines;
-}
-
-function wasmBranchLines(entry: wire.WasmBranchStateFacts): string[] {
-  const lines: string[] = [];
-  const fingerprint = entry.branch();
-  const branch = fingerprint === null ? 'unparametrized' : branchFingerprint(fingerprint);
-  const checkpoint = entry.checkpoint();
-  if (checkpoint !== null) {
-    lines.push(`STATE_WASM_CHECKPOINT branch=${branch} generation=${checkpoint.generation()} published=${optionalNumber(checkpoint.publishedRevision())} persisted=${optionalNumber(checkpoint.persistedRevision())} replicas=${wasmReplicas(checkpoint)} latest_save_failed=${checkpoint.latestSaveFailed()}`);
-  }
-  const recovery = entry.recovery();
-  if (recovery !== null) {
-    lines.push(`STATE_WASM_RECOVERY branch=${branch} generation=${recovery.generation()} rejection=${wire.WasmSavedStateRejection[member(recovery.rejection())]} request=${recovery.request()} outcome=${wire.WasmRecoveryOutcome[member(recovery.outcome())]}`);
-  }
-  const description = entry.description();
-  if (description !== null) {
-    if (checkpoint === null) throw new Error('a WASM guest-state description has no checkpoint beside it');
-    lines.push(...wasmDescriptionLines(branch, description));
-  }
-  return lines;
-}
-
-/**
- * A guest-state description: its restored generation and revision, then its sections with their
- * fields, which are always sensitive, or its failed render's stage and diagnostic.
- */
-function wasmDescriptionLines(branch: string, description: wire.WasmGuestStateDescription): string[] {
-  const restored = `STATE_WASM_DESCRIPTION branch=${branch} generation=${description.generation()} revision=${optionalNumber(description.revision())}`;
-  switch (description.renderType()) {
-    case wire.WasmGuestStateRender.WasmGuestStateSections: {
-      const described = member(description.render(new wire.WasmGuestStateSections()) as wire.WasmGuestStateSections | null);
-      const lines = [`${restored} outcome=described sections=${described.sectionsLength()}`];
-      for (let i = 0; i < described.sectionsLength(); i += 1) {
-        const section = member(described.sections(i));
-        lines.push(`STATE_WASM_SECTION branch=${branch} name=${section.name()} rows=${section.rows()} fields=${section.fieldsLength()}`);
-        for (let j = 0; j < section.fieldsLength(); j += 1) {
-          const field = readField(member(section.fields(j)));
-          if (!field.sensitive) throw new Error(`guest section ${section.name()} field ${field.name} is not sensitive`);
-          lines.push(fieldLine('STATE_WASM_FIELD', field));
-        }
-      }
-      return lines;
-    }
-    case wire.WasmGuestStateRender.WasmGuestStateRenderFailure: {
-      const failure = member(description.render(new wire.WasmGuestStateRenderFailure()) as wire.WasmGuestStateRenderFailure | null);
-      const stage = member(failure.stage());
-      const name = wire.WasmGuestStateRenderStage[stage];
-      if (name === undefined) throw new Error(`undeclared WASM render stage ${stage}`);
-      return [`${restored} outcome=failed stage=${name} diagnostic=${text(failure.diagnostic())}`];
-    }
-    default:
-      throw new Error(`unknown WASM guest-state render ${description.renderType()}`);
-  }
-}
-
 function requestProgressLines(id: bigint, progress: wire.RequestProgress): string[] {
   const waiting = progress.waiting();
   if (waiting === null) return [`REPLY ${id} PROGRESS`];
@@ -2128,6 +2002,22 @@ function stateInspectionLines(state: wire.StateInspection): string[] {
         const row = member(batch.rows(r));
         lines.push(`ROW [] ${renderCells(row.cellsLength(), (i, obj) => row.cells(i, obj), fields)}`);
       }
+    }
+    for (let i = 0; i < table.branchFailuresLength(); i += 1) {
+      const failure = member(table.branchFailures(i));
+      const fingerprint = failure.branchFingerprint();
+      const branch = fingerprint === null ? 'unparametrized' : branchFingerprint(fingerprint);
+      const reason = member(failure.reason());
+      const reasonName = wire.StateTableBranchFailureReason[reason];
+      if (reasonName === undefined) {
+        throw new Error(`undeclared branch failure reason ${reason}`);
+      }
+      const detail = failure.detail();
+      lines.push(
+        detail === null
+          ? `BRANCH_FAILURE branch=${branch} reason=${reasonName} detail=none`
+          : `BRANCH_FAILURE branch=${branch} reason=${reasonName} detail=${text(bytesOf((encoding) => failure.detail(encoding)))}`,
+      );
     }
     return lines;
   }
