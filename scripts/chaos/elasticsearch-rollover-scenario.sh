@@ -147,4 +147,5 @@ run_elasticsearch_rollover() {
     if ! jq -e '.passed' "${case_dir}/verdict.json" >/dev/null; then
         recovery_finding "${case_dir}" 'elasticsearch-ledger-mismatch; see elasticsearch-rollover/verdict.json'
     fi
+    recovery_final_boundary
 }
