@@ -89,12 +89,14 @@ pub enum ModelVariant {
     Emitter,
     Placement,
     Udf,
+    ClientElasticsearch,
+    ClientSnowflake,
     ClientBigQuery,
 }
 
 impl ModelVariant {
     /// Every variant, in declaration order.
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 49] = [
         Self::Schema,
         Self::WireJsonSchema,
         Self::WireCborSchema,
@@ -141,6 +143,8 @@ impl ModelVariant {
         Self::Emitter,
         Self::Placement,
         Self::Udf,
+        Self::ClientElasticsearch,
+        Self::ClientSnowflake,
         Self::ClientBigQuery,
     ];
 
@@ -172,6 +176,7 @@ impl ModelVariant {
             Model::ClientPostgres(_) => Self::ClientPostgres,
             Model::ClientMySql(_) => Self::ClientMySql,
             Model::ClientMongoDb(_) => Self::ClientMongoDb,
+            Model::ClientSnowflake(_) => Self::ClientSnowflake,
             Model::ClientS3(_) => Self::ClientS3,
             Model::ClientGcs(_) => Self::ClientGcs,
             Model::ClientAzureBlob(_) => Self::ClientAzureBlob,
@@ -195,6 +200,7 @@ impl ModelVariant {
             Model::Emitter(_) => Self::Emitter,
             Model::Placement(_) => Self::Placement,
             Model::Udf(_) => Self::Udf,
+            Model::ClientElasticsearch(_) => Self::ClientElasticsearch,
         }
     }
 }
@@ -248,21 +254,31 @@ impl Arbitrary<'_> {
                     max_requests = self.client_max_requests()
                 )
             }
-            ModelVariant::ClientBigQuery => {
-                unpooled_client!(
-                    self,
-                    ClientBigQuery,
-                    CreateClientBigQuery,
-                    max_requests = self
-                        .client_max_requests()
-                        .unwrap_or(std::num::NonZeroU32::MIN)
-                )
-            }
+            ModelVariant::ClientBigQuery => unpooled_client!(
+                self,
+                ClientBigQuery,
+                CreateClientBigQuery,
+                max_requests = self.client_request_count()
+            ),
+            ModelVariant::ClientElasticsearch => unpooled_client!(
+                self,
+                ClientElasticsearch,
+                CreateClientElasticsearch,
+                max_requests = self.client_request_count()
+            ),
             ModelVariant::ClientPostgres => {
                 pooled_client!(self, ClientPostgres, CreateClientPostgres)
             }
             ModelVariant::ClientMySql => pooled_client!(self, ClientMySql, CreateClientMySql),
             ModelVariant::ClientMongoDb => pooled_client!(self, ClientMongoDb, CreateClientMongoDb),
+            ModelVariant::ClientSnowflake => {
+                unpooled_client!(
+                    self,
+                    ClientSnowflake,
+                    CreateClientSnowflake,
+                    max_requests = self.client_request_count()
+                )
+            }
             ModelVariant::ClientS3 => unpooled_client!(self, ClientS3, CreateClientS3),
             ModelVariant::ClientGcs => unpooled_client!(self, ClientGcs, CreateClientGcs),
             ModelVariant::ClientAzureBlob => {

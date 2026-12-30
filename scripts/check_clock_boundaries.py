@@ -165,12 +165,14 @@ def main() -> int:
     actual_utc_owner = ROOT / PHYSICAL_TIME_OWNER
     actual_utc_consumers = {
         ROOT / "crates/connectors/bigquery/src/transport.rs",
+        ROOT / "crates/connectors/elasticsearch/src/client.rs",
         ROOT / "crates/connectors/http/src/request/mod.rs",
         ROOT / "crates/connectors/http/src/request/emitter.rs",
         ROOT / "crates/connectors/iceberg/src/table/mod.rs",
         ROOT / "crates/connectors/otel/src/otlp/mod.rs",
         ROOT / "crates/connectors/prometheus/src/query/mod.rs",
         ROOT / "crates/connectors/sentry/src/event/mod.rs",
+        ROOT / "crates/connectors/snowflake/src/sql_api/service.rs",
         runtime_root / "client_ingestor.rs",
         runtime_root / "domain_clock.rs",
         runtime_root / "emitter_task.rs",

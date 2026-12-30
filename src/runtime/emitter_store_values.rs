@@ -166,7 +166,8 @@ fn holds(array: &dyn Array, index: usize, domain: StorePrecision) -> bool {
     match domain {
         StorePrecision::Exact
         | StorePrecision::DestinationDecimal
-        | StorePrecision::DecimalDigits { .. } => true,
+        | StorePrecision::DecimalDigits { .. }
+        | StorePrecision::BoundedDestinationDecimal { .. } => true,
         StorePrecision::Finite => {
             if let Some(values) = any.downcast_ref::<Float64Array>() {
                 return values.value(index).is_finite();

@@ -130,6 +130,7 @@ fn user_inspection_status<'local>(
         || {
             Ok(match value!(handle).user_inspection()?.status() {
                 Some(UserAccessStatus::Enabled) => 1,
+                Some(UserAccessStatus::Disabled) => 2,
                 None => 0,
             })
         },

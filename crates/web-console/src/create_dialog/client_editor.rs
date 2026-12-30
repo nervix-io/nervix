@@ -88,14 +88,11 @@ fn ClientTransportEditor(signals: CreateSignals) -> impl IntoView {
             </div>
         </Show>
         <Show when=move || signals.client.get().transport.is_some_and(ClientTransport::supports_request_limit) fallback=|| ()>
-            <label class="create-field">
-                <span>{move || {
-                    if signals.client.get().transport.is_some_and(ClientTransport::requires_request_limit) {
-                        "Maximum requests per node · required"
-                    } else {
-                        "Maximum requests per node · optional"
-                    }
-                }}</span>
+            <label class="create-field"><span>{move || if signals.client.get().transport.is_some_and(ClientTransport::requires_request_limit) {
+                "Maximum requests per node · required"
+            } else {
+                "Maximum requests per node · optional"
+            }}</span>
                 <input class="create-client-max-requests" type="number" min="1" step="1"
                     prop:value=move || signals.client.get().max_requests disabled=pending
                     on:input=move |event| {
@@ -118,7 +115,8 @@ fn ClientMountEditor(
     let pending = move || signals.progress.get().is_pending();
     view! {
         <label class="create-check"><input class="create-client-mount-enabled" type="checkbox"
-            prop:checked=move || signals.client.get().mount_enabled disabled=pending
+            prop:checked=move || signals.client.get().mount_enabled
+            disabled=move || pending() || signals.client.get().transport.is_some_and(ClientTransport::requires_mount)
             on:change=move |event| {
                 signals.client.update(|draft| draft.mount_enabled = event_target_checked(&event));
                 signals.edit();

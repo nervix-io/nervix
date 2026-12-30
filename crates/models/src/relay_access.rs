@@ -24,11 +24,11 @@
 
 use crate::{
     AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CreateClientAzureBlob,
-    CreateClientBigQuery, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientBigQuery, CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
+    CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator,
     CreateEmitter, CreateEndpoint, CreateGenerator, CreateInferencer, CreateIngestor,
     CreateJunction, CreateLookup, CreateParametrizer, CreatePlacement, CreateReingestor,
@@ -646,6 +646,20 @@ impl<Version> Model<Version> {
                 config: _,
             })
             | Self::ClientBigQuery(CreateClientBigQuery {
+                labels: _,
+                name: _,
+                max_requests: _,
+                mount: _,
+                config: _,
+            })
+            | Self::ClientSnowflake(CreateClientSnowflake {
+                labels: _,
+                name: _,
+                max_requests: _,
+                mount: _,
+                config: _,
+            })
+            | Self::ClientElasticsearch(CreateClientElasticsearch {
                 labels: _,
                 name: _,
                 max_requests: _,

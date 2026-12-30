@@ -57,6 +57,7 @@ pub(super) struct EmitterDestinationDraft {
     pub(super) catalog: Option<SelectedReference<ClientName>>,
     pub(super) publication: PublicationDraft,
     pub(super) locator: String,
+    pub(super) document_id: String,
     pub(super) subject: String,
     pub(super) method: String,
     pub(super) path: String,
@@ -411,12 +412,18 @@ impl EmitterDestinationDraft {
             EmitterEntityKind::BigQuery(vocabulary::BigQueryEmitterEntity::Table) => {
                 self.bigquery_entity()
             }
+            EmitterEntityKind::Elasticsearch(vocabulary::ElasticsearchEmitterEntity::Index) => {
+                self.elasticsearch_entity()
+            }
             EmitterEntityKind::Postgres(vocabulary::PostgresEmitterEntity::Table) => {
                 self.postgres_entity()
             }
             EmitterEntityKind::MySql(vocabulary::MySqlEmitterEntity::Table) => self.mysql_entity(),
             EmitterEntityKind::MongoDb(vocabulary::MongoDbEmitterEntity::Collection) => {
                 self.mongodb_entity()
+            }
+            EmitterEntityKind::Snowflake(vocabulary::SnowflakeEmitterEntity::Table) => {
+                self.snowflake_entity()
             }
             EmitterEntityKind::Iceberg(vocabulary::IcebergEmitterEntity::Table) => {
                 self.iceberg_entity()
@@ -622,6 +629,36 @@ impl EmitterDestinationDraft {
                 values: Self::mappings(&self.values)?,
             },
         )))
+    }
+
+    fn snowflake_entity(&self) -> error_stack::Result<EmitterEntity, EmitterDraftError> {
+        Ok(EmitterEntity::Snowflake(
+            vocabulary::SnowflakeEmitter::Table(vocabulary::SnowflakeTableEmitter {
+                mode: self.publication.snowflake()?,
+                client: self.client()?,
+                table: self.locator()?,
+                values: Self::mappings(&self.values)?,
+            }),
+        ))
+    }
+
+    fn elasticsearch_entity(&self) -> error_stack::Result<EmitterEntity, EmitterDraftError> {
+        let document_id = match self.document_id.trim() {
+            "" => None,
+            expression => Some(vocabulary::ElasticsearchDocumentId::new(
+                parse_expression(expression)
+                    .change_context(EmitterDraftError::Invalid("document ID"))?,
+            )),
+        };
+        Ok(EmitterEntity::Elasticsearch(
+            vocabulary::ElasticsearchEmitter::Index(vocabulary::ElasticsearchIndexEmitter {
+                mode: self.publication.elasticsearch()?,
+                client: self.client()?,
+                index: self.locator()?,
+                document_id,
+                values: Self::mappings(&self.values)?,
+            }),
+        ))
     }
 
     fn iceberg_entity(&self) -> error_stack::Result<EmitterEntity, EmitterDraftError> {

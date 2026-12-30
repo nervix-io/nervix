@@ -94,6 +94,7 @@ pub enum ChoiceTarget {
     EmitterPostgresTableReference,
     EmitterMySqlTableReference,
     EmitterMongoDbCollectionReference,
+    EmitterSnowflakeTableReference,
     EmitterIcebergTableReference,
     EmitterPrometheusExpositionReference,
     EmitterIcebergCatalog,
@@ -109,6 +110,7 @@ pub enum ChoiceTarget {
     /// placement-eligible kinds, except ingestors that execute on every cluster node and names
     /// that more than one eligible kind shares. Asked with the domain alone.
     PlacementMember,
+    EmitterElasticsearchIndexReference,
 }
 
 wire_enum!(ALL_CHOICE_TARGETS: ChoiceTarget => wire::ChoiceTarget {
@@ -170,6 +172,7 @@ wire_enum!(ALL_CHOICE_TARGETS: ChoiceTarget => wire::ChoiceTarget {
     EmitterPostgresTableReference,
     EmitterMySqlTableReference,
     EmitterMongoDbCollectionReference,
+    EmitterSnowflakeTableReference,
     EmitterIcebergTableReference,
     EmitterPrometheusExpositionReference,
     EmitterIcebergCatalog,
@@ -180,6 +183,7 @@ wire_enum!(ALL_CHOICE_TARGETS: ChoiceTarget => wire::ChoiceTarget {
     SchemaField,
     GeneratorMaterializedRelay,
     PlacementMember,
+    EmitterElasticsearchIndexReference,
 });
 
 impl ChoiceTarget {
@@ -243,6 +247,9 @@ impl ChoiceTarget {
             nervix_models::EmitterEntityKind::BigQuery(
                 nervix_models::BigQueryEmitterEntity::Table,
             ) => Self::EmitterBigQueryTableReference,
+            nervix_models::EmitterEntityKind::Elasticsearch(
+                nervix_models::ElasticsearchEmitterEntity::Index,
+            ) => Self::EmitterElasticsearchIndexReference,
             nervix_models::EmitterEntityKind::Postgres(
                 nervix_models::PostgresEmitterEntity::Table,
             ) => Self::EmitterPostgresTableReference,
@@ -252,6 +259,9 @@ impl ChoiceTarget {
             nervix_models::EmitterEntityKind::MongoDb(
                 nervix_models::MongoDbEmitterEntity::Collection,
             ) => Self::EmitterMongoDbCollectionReference,
+            nervix_models::EmitterEntityKind::Snowflake(
+                nervix_models::SnowflakeEmitterEntity::Table,
+            ) => Self::EmitterSnowflakeTableReference,
             nervix_models::EmitterEntityKind::Iceberg(
                 nervix_models::IcebergEmitterEntity::Table,
             ) => Self::EmitterIcebergTableReference,
@@ -328,6 +338,11 @@ impl ChoiceTarget {
                     nervix_models::BigQueryEmitterEntity::Table,
                 ))
             }
+            Self::EmitterElasticsearchIndexReference => {
+                Some(nervix_models::EmitterEntityKind::Elasticsearch(
+                    nervix_models::ElasticsearchEmitterEntity::Index,
+                ))
+            }
             Self::EmitterPostgresTableReference => {
                 Some(nervix_models::EmitterEntityKind::Postgres(
                     nervix_models::PostgresEmitterEntity::Table,
@@ -339,6 +354,11 @@ impl ChoiceTarget {
             Self::EmitterMongoDbCollectionReference => {
                 Some(nervix_models::EmitterEntityKind::MongoDb(
                     nervix_models::MongoDbEmitterEntity::Collection,
+                ))
+            }
+            Self::EmitterSnowflakeTableReference => {
+                Some(nervix_models::EmitterEntityKind::Snowflake(
+                    nervix_models::SnowflakeEmitterEntity::Table,
                 ))
             }
             Self::EmitterIcebergTableReference => Some(nervix_models::EmitterEntityKind::Iceberg(
@@ -471,9 +491,11 @@ impl ChoiceTarget {
             | Self::EmitterOtelMetricsReference
             | Self::EmitterClickHouseTableReference
             | Self::EmitterBigQueryTableReference
+            | Self::EmitterElasticsearchIndexReference
             | Self::EmitterPostgresTableReference
             | Self::EmitterMySqlTableReference
             | Self::EmitterMongoDbCollectionReference
+            | Self::EmitterSnowflakeTableReference
             | Self::EmitterIcebergTableReference
             | Self::EmitterPrometheusExpositionReference
             | Self::EmitterIcebergCatalog

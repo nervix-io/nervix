@@ -39,7 +39,7 @@ const TABLE_EMITTER: ClientConfigReaders =
 
 /// Verified HTTPS origin of the BigQuery REST service (`tables.get`).
 pub const ENDPOINT: ClientConfigKey =
-    ClientConfigKey::required("endpoint", ClientConfigValue::Url(&["https"]));
+    ClientConfigKey::required("endpoint", ClientConfigValue::Origin(&["https"]));
 
 /// Explicit Google Cloud project holding the target dataset and table.
 pub const PROJECT: ClientConfigKey =
@@ -52,19 +52,20 @@ pub const DATASET: ClientConfigKey =
 /// Mounted, confidential OAuth access token file.
 pub const TOKEN_FILE: ClientConfigKey = ClientConfigKey::required(
     "token_file",
-    ClientConfigValue::File(ClientConfigFile::MountedFile),
+    ClientConfigValue::File(ClientConfigFile::AccessToken),
 )
-.secret();
+.secret()
+.from_mount();
 
 /// Positive whole milliseconds bounding DNS resolution, TCP connect and TLS handshake.
 pub const CONNECT_TIMEOUT: ClientConfigKey = ClientConfigKey::CONNECT_TIMEOUT.as_required();
 
 /// Optional mounted trust root for private or local HTTPS endpoints.
-pub const TLS_CA: ClientConfigKey = ClientConfigKey::TLS_CA;
+pub const TLS_CA: ClientConfigKey = ClientConfigKey::TLS_CA.from_mount();
 
 /// Verified HTTPS/HTTP2 origin of the BigQuery Storage Write gRPC service (`AppendRows`).
 pub const WRITE_ENDPOINT: ClientConfigKey =
-    ClientConfigKey::required("write_endpoint", ClientConfigValue::Url(&["https"]))
+    ClientConfigKey::required("write_endpoint", ClientConfigValue::Origin(&["https"]))
         .in_block(ClientConfigBlock::Emitter, TABLE_EMITTER);
 
 /// Positive whole milliseconds bounding one full external write or metadata attempt.
@@ -87,7 +88,8 @@ pub const CLIENT_CONFIG: ClientConfigSchema = ClientConfigSchema::new(
     ],
     &[],
     &[],
-);
+)
+.with_single_use(&[ClientConfigBlock::Emitter]);
 
 /// Maximum BigQuery dataset or table identifier length in bytes.
 #[cfg_attr(

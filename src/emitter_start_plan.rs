@@ -33,19 +33,19 @@ use nervix_models::{
     AckWindow, Assignment, AssignmentTarget, BigQueryEmitter, BigQueryTableEmitter,
     ClickHouseEmitter, ClickHouseTableEmitter, ClientConfig, ClientConfigBlock, ClientConfigEntry,
     ClientConsumerEmitter, ClientEmitter, ClientName, ClientPoolBounds, ClientResourceMount,
-    ConnectorKind, CreateEmitter, EmitterBatchLegality, EmitterBatchPolicy, EmitterDeclaration,
-    EmitterEntity, EmitterEntityKind, EmitterEntityModel, EmitterRetryPolicy, EmitterValueMapping,
-    Expression, FieldName, HttpBodyMode, HttpEmitter, HttpMethod, HttpOrigin, HttpRequestEmitter,
-    HttpRequestHeader, HttpTarget, IcebergCatalog, IcebergEmitter, IcebergStorageBackend,
-    IcebergTableEmitter, KafkaEmitter, KafkaTopicEmitter, Literal, LostInFlightAction, Model,
-    MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter, MqttQos, MqttTopicEmitter,
-    MqttTopicPublishingMode, MySqlEmitter, MySqlTableEmitter, NatsEmitter, NatsStreamEmitter,
-    NatsSubjectEmitter, OtelEmitter, OtelMappings, OtelMetricsEmitter, PostgresEmitter,
-    PostgresTableEmitter, PulsarEmitter, PulsarTopicEmitter, RabbitMqEmitter,
+    ConnectorKind, CreateEmitter, ElasticsearchEmitter, EmitterBatchLegality, EmitterBatchPolicy,
+    EmitterDeclaration, EmitterEntity, EmitterEntityKind, EmitterEntityModel, EmitterRetryPolicy,
+    EmitterValueMapping, Expression, FieldName, HttpBodyMode, HttpEmitter, HttpMethod, HttpOrigin,
+    HttpRequestEmitter, HttpRequestHeader, HttpTarget, IcebergCatalog, IcebergEmitter,
+    IcebergStorageBackend, IcebergTableEmitter, KafkaEmitter, KafkaTopicEmitter, Literal,
+    LostInFlightAction, Model, MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter, MqttQos,
+    MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter, MySqlTableEmitter, NatsEmitter,
+    NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter, OtelMappings, OtelMetricsEmitter,
+    PostgresEmitter, PostgresTableEmitter, PulsarEmitter, PulsarTopicEmitter, RabbitMqEmitter,
     RabbitMqExchangeEmitter, RabbitMqQueueEmitter, RedisEmitter, RedisPubSubEmitter, RetryPolicy,
-    RouteConstruction, SchemaName, SentryEmitter, SqsEmitter, SqsQueueEmitter,
-    SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement, ZeroMqEmitter,
-    ZeroMqPushEmitter, parse_duration_text,
+    RouteConstruction, SchemaName, SentryEmitter, SnowflakeEmitter, SnowflakeTableEmitter,
+    SqsEmitter, SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement,
+    ZeroMqEmitter, ZeroMqPushEmitter, parse_duration_text,
 };
 use nervix_vm::{
     SemanticScopePolicy, lower_route_construction,
@@ -503,6 +503,12 @@ pub(super) enum BigQueryEmitterPlan<Config = ResolvedClientConfig> {
     Table(BigQueryTableEmitterPlan<Config>),
 }
 
+/// The Elasticsearch entity selected by the start plan.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum ElasticsearchEmitterPlan<Config = ResolvedClientConfig> {
+    Index(ElasticsearchIndexEmitterPlan<Config>),
+}
+
 /// The table entity planned for Postgres execution.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum PostgresEmitterPlan<Config = ResolvedClientConfig> {
@@ -519,6 +525,12 @@ pub(super) enum MySqlEmitterPlan<Config = ResolvedClientConfig> {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum MongoDbEmitterPlan<Config = ResolvedClientConfig> {
     Collection(MongoDbCollectionEmitterPlan<Config>),
+}
+
+/// The table entity planned for Snowflake execution.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum SnowflakeEmitterPlan<Config = ResolvedClientConfig> {
+    Table(SnowflakeTableEmitterPlan<Config>),
 }
 
 /// The table entity planned for Iceberg execution.
@@ -544,9 +556,11 @@ pub(super) enum EmitterConnectorPlan<Config = ResolvedClientConfig> {
     Otel(OtelEmitterPlan<Config>),
     ClickHouse(ClickHouseEmitterPlan<Config>),
     BigQuery(BigQueryEmitterPlan<Config>),
+    Elasticsearch(ElasticsearchEmitterPlan<Config>),
     Postgres(PostgresEmitterPlan<Config>),
     MySql(MySqlEmitterPlan<Config>),
     MongoDb(MongoDbEmitterPlan<Config>),
+    Snowflake(SnowflakeEmitterPlan<Config>),
     /// Boxed because the Iceberg emitter carries two clients beside its table, mappings, location and
     /// commit cadence, which would otherwise set the size of every emitter variant.
     Iceberg(IcebergEmitterPlan<Config>),
@@ -704,6 +718,11 @@ impl<Config> EmitterConnectorPlan<Config> {
             Self::BigQuery(BigQueryEmitterPlan::Table(plan)) => {
                 PlannedEmitterDeclaration::of::<nervix_models::BigQueryTableEmitter, _>(plan.batch)
             }
+            Self::Elasticsearch(ElasticsearchEmitterPlan::Index(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::ElasticsearchIndexEmitter, _>(
+                    plan.batch,
+                )
+            }
             Self::Postgres(PostgresEmitterPlan::Table(plan)) => {
                 PlannedEmitterDeclaration::of::<nervix_models::PostgresTableEmitter, _>(plan.batch)
             }
@@ -714,6 +733,9 @@ impl<Config> EmitterConnectorPlan<Config> {
                 nervix_models::MongoDbCollectionEmitter,
                 _,
             >(plan.batch),
+            Self::Snowflake(SnowflakeEmitterPlan::Table(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::SnowflakeTableEmitter, _>(plan.batch)
+            }
             Self::Iceberg(IcebergEmitterPlan::Table(plan)) => {
                 PlannedEmitterDeclaration::of::<nervix_models::IcebergTableEmitter, _>(plan.batch)
             }
@@ -783,6 +805,11 @@ impl EmitterConnectorPlan<DeclaredClientConfig> {
             Self::BigQuery(BigQueryEmitterPlan::Table(plan)) => EmitterConnectorPlan::BigQuery(
                 BigQueryEmitterPlan::Table(plan.resolve_clients(resolve)?),
             ),
+            Self::Elasticsearch(ElasticsearchEmitterPlan::Index(plan)) => {
+                EmitterConnectorPlan::Elasticsearch(ElasticsearchEmitterPlan::Index(
+                    plan.resolve_clients(resolve)?,
+                ))
+            }
             Self::Postgres(PostgresEmitterPlan::Table(plan)) => EmitterConnectorPlan::Postgres(
                 PostgresEmitterPlan::Table(plan.resolve_clients(resolve)?),
             ),
@@ -791,6 +818,9 @@ impl EmitterConnectorPlan<DeclaredClientConfig> {
             }
             Self::MongoDb(MongoDbEmitterPlan::Collection(plan)) => EmitterConnectorPlan::MongoDb(
                 MongoDbEmitterPlan::Collection(plan.resolve_clients(resolve)?),
+            ),
+            Self::Snowflake(SnowflakeEmitterPlan::Table(plan)) => EmitterConnectorPlan::Snowflake(
+                SnowflakeEmitterPlan::Table(plan.resolve_clients(resolve)?),
             ),
             Self::Iceberg(IcebergEmitterPlan::Table(plan)) => EmitterConnectorPlan::Iceberg(
                 IcebergEmitterPlan::Table(Box::new((*plan).resolve_clients(resolve)?)),
@@ -925,7 +955,10 @@ impl EmitterStartPlan<DeclaredClientConfig> {
         // A row store's declaration travels with its mapping, so the host refuses each value the
         // store cannot hold before the write.
         let encodings = match connector.mapped_value_types() {
-            Some(nervix_models::MappedValueTypes::Columns(encodings)) => Some(encodings),
+            Some(
+                nervix_models::MappedValueTypes::Columns(encodings)
+                | nervix_models::MappedValueTypes::Document(encodings),
+            ) => Some(encodings),
             Some(nervix_models::MappedValueTypes::Fields { .. }) | None => None,
         };
         let decide_values = |mappings: &[EmitterValueMapping]| {
@@ -1303,6 +1336,30 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 },
             )),
             (
+                EmitterEntity::Elasticsearch(ElasticsearchEmitter::Index(index)),
+                Model::ClientElasticsearch(client),
+            ) => {
+                let values: Vec<_> = nervix_models::EmitterEntityBody::value_mappings(index)
+                    .iter()
+                    .cloned()
+                    .collect();
+                EmitterConnectorPlan::Elasticsearch(ElasticsearchEmitterPlan::Index(
+                    ElasticsearchIndexEmitterPlan {
+                        batch: required_batch(),
+                        max_requests: client.max_requests,
+                        client: EmitterClientSpec::declared(
+                            &index.client,
+                            &client.name,
+                            client.mount.as_ref(),
+                            &client.config,
+                        )?,
+                        index: index.index.clone(),
+                        document_id: index.document_id.is_some(),
+                        mapping: decide_values(&values)?,
+                    },
+                ))
+            }
+            (
                 EmitterEntity::Postgres(PostgresEmitter::Table(PostgresTableEmitter {
                     client: expected,
                     table,
@@ -1370,6 +1427,28 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                     collection: collection.clone(),
                     mapping: decide_values(values)?,
                     conflict_action: conflict_action.clone(),
+                },
+            )),
+            (
+                EmitterEntity::Snowflake(SnowflakeEmitter::Table(SnowflakeTableEmitter {
+                    client: expected,
+                    table,
+                    values,
+                    ..
+                })),
+                Model::ClientSnowflake(client),
+            ) => EmitterConnectorPlan::Snowflake(SnowflakeEmitterPlan::Table(
+                SnowflakeTableEmitterPlan {
+                    batch: required_batch(),
+                    max_requests: client.max_requests,
+                    client: EmitterClientSpec::declared(
+                        expected,
+                        &client.name,
+                        client.mount.as_ref(),
+                        &client.config,
+                    )?,
+                    table: table.clone(),
+                    mapping: decide_values(values)?,
                 },
             )),
             (

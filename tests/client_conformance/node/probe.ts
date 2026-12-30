@@ -233,9 +233,12 @@ function member<T>(value: T | null): T {
 
 const DISPOSITIONS = new Map<wire.CommandDisposition, string>([
   [wire.CommandDisposition.CommandCompleted, 'completed'],
+  [wire.CommandDisposition.CommandUnchanged, 'unchanged'],
   [wire.CommandDisposition.RequestFailed, 'failed'],
   [wire.CommandDisposition.UserNotFound, 'user_not_found'],
   [wire.CommandDisposition.PasswordProfileRefused, 'password_profile_refused'],
+  [wire.CommandDisposition.UserAccessSelfTarget, 'user_access_self_target'],
+  [wire.CommandDisposition.LastEnabledUser, 'last_enabled_user'],
   [wire.CommandDisposition.LeaderRedirect, 'not_leader'],
   [wire.CommandDisposition.TransactionDetached, 'transaction_detached'],
   [wire.CommandDisposition.TransactionTakenOver, 'transaction_taken_over'],
@@ -830,6 +833,13 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
   if (outcome.dispositionType() === wire.CommandDisposition.PasswordProfileRefused) {
     const refused = member(outcome.disposition(new wire.PasswordProfileRefused()) as wire.PasswordProfileRefused | null);
     lines.push(`PASSWORD_PROFILE_REFUSED reason=${wire.PasswordProfileRefusal[member(refused.reason())]}`);
+  }
+  if (outcome.dispositionType() === wire.CommandDisposition.UserAccessSelfTarget) {
+    const refused = member(outcome.disposition(new wire.UserAccessSelfTarget()) as wire.UserAccessSelfTarget | null);
+    lines.push(`USER_ACCESS_SELF_TARGET name=${member(refused.name())}`);
+  }
+  if (outcome.dispositionType() === wire.CommandDisposition.LastEnabledUser) {
+    lines.push('LAST_ENABLED_USER');
   }
   const archive = outcome.backup();
   if (archive !== null) {

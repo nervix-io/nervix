@@ -320,7 +320,7 @@ impl Runtime {
         turn: &MutexGuard<'_, ()>,
         clock: &DomainClockLifecycle,
     ) {
-        let (transition, due, inherited_due) = {
+        let (transition, due, inherited_pass) = {
             let owner = nervix_primitives::expect_lint!(
                 nervix::sync_acquisition,
                 "one short owner lock per maintenance tick of a transition reads which catalogs \
@@ -337,15 +337,15 @@ impl Runtime {
                 (
                     transition.unit.clone(),
                     Vec::new(),
-                    !transition.catalog_done,
+                    transition.due_inherited_catalog_pass(),
                 )
             } else {
                 let due = transition.due_catalogs(self, &service.subject.domain);
-                (transition.unit.clone(), due, false)
+                (transition.unit.clone(), due, None)
             }
         };
-        if inherited_due {
-            self.reconcile_inherited_claim_catalogs(service, turn, clock, &transition)
+        if let Some(pass) = inherited_pass {
+            self.reconcile_inherited_claim_catalogs(service, turn, clock, &transition, pass)
                 .await;
             return;
         }
@@ -404,6 +404,7 @@ impl Runtime {
         turn: &MutexGuard<'_, ()>,
         clock: &DomainClockLifecycle,
         transition: &UnitPartitionTransition,
+        pass: u64,
     ) {
         if clock.is_held_for_capture() {
             return;
@@ -463,7 +464,7 @@ impl Runtime {
             return;
         };
         if complete && let Some(transition) = owner.transition.as_mut() {
-            transition.catalog_done = true;
+            transition.finish_inherited_catalog_pass(pass);
         }
         owner.unpin_settled();
     }
@@ -558,7 +559,7 @@ impl Runtime {
             reason = "one round for each time membership lists a node again"
         )
     )]
-    async fn tell_returned_followers(&self, service: &ParametrizerPartitionService) {
+    pub(super) async fn tell_returned_followers(&self, service: &ParametrizerPartitionService) {
         // The table stays as it is while its followers learn it. An owner that rests tells them as
         // well, because it decides nothing here.
         let Some(mut installed) = self.installed_partition_owner(service).await else {

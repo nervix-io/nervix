@@ -1010,11 +1010,31 @@ impl SessionServiceImpl {
 
     /// The failure a consensus refusal of a restore step stands for.
     async fn consensus_step_failure(&self, error: &Report<ConsensusError>) -> StepFailure {
-        if let ConsensusError::LeadershipLost { observed } = error.current_context() {
-            let redirect = self.not_leader_response("", observed.clone()).await;
-            return StepFailure::LeadershipLost(Box::new(redirect));
+        match error.current_context() {
+            ConsensusError::LeadershipLost { observed } => {
+                let redirect = self.not_leader_response("", observed.clone()).await;
+                StepFailure::LeadershipLost(Box::new(redirect))
+            }
+            ConsensusError::Conflict(
+                nervix_consensus::ConsensusConflict::UserAccessSelfTarget { name },
+            ) => StepFailure::Rejected {
+                disposition: Box::new(
+                    crate::application::command_result::CommandDisposition::UserAccessSelfTarget(
+                        name.clone(),
+                    ),
+                ),
+                reason: format!("{error:#}"),
+            },
+            ConsensusError::Conflict(nervix_consensus::ConsensusConflict::LastEnabledUser) => {
+                StepFailure::Rejected {
+                    disposition: Box::new(
+                        crate::application::command_result::CommandDisposition::LastEnabledUser,
+                    ),
+                    reason: format!("{error:#}"),
+                }
+            }
+            _ => StepFailure::Failed(format!("{error:#}")),
         }
-        StepFailure::Failed(format!("{error:#}"))
     }
 
     /// Makes a domain the restore created usable in its stopped state on every live node.

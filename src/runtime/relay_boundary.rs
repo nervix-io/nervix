@@ -1432,15 +1432,6 @@ impl RelayRuntimeFanIn {
         batches
     }
 
-    pub(super) fn poll_recv(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<RelayRecordBatch>> {
-        self.receiver
-            .poll_recv(cx)
-            .map(|batch| batch.map(RelayRecordBatch::leave_relay))
-    }
-
     pub(super) fn pending_len(&self) -> usize {
         self.receiver.len()
     }
@@ -1450,34 +1441,36 @@ impl RelayRuntimeFanIn {
         self.receiver.backlog()
     }
 
-    /// Polls one relay batch while keeping quiesce accounting continuous across dequeue.
+    /// Polls one relay batch while keeping quiesce accounting continuous across dequeue without
+    /// pulsing admitted work when the queue is empty.
     pub(super) fn poll_recv_with_quiesce(
         &mut self,
         cx: &mut std::task::Context<'_>,
         counters: Option<&Arc<NodeQuiesceCounters>>,
     ) -> std::task::Poll<Option<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)>> {
-        let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
-        match self.poll_recv(cx) {
-            std::task::Poll::Ready(Some(batch)) => {
-                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
-                std::task::Poll::Ready(Some((batch, work)))
+        match self.receiver.poll_recv_with(cx, || {
+            counters
+                .map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()).for_taken_in_batch())
+        }) {
+            std::task::Poll::Ready(Some((batch, work))) => {
+                std::task::Poll::Ready(Some((batch.leave_relay(), work)))
             }
             std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
 
-    /// Tries one relay batch while keeping quiesce accounting continuous across dequeue.
+    /// Tries one relay batch while keeping quiesce accounting continuous across dequeue without
+    /// pulsing admitted work when the queue is empty.
     pub(super) fn try_recv_with_quiesce(
         &mut self,
         counters: Option<&Arc<NodeQuiesceCounters>>,
     ) -> RelayTryRecv<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)> {
-        let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
-        match self.try_recv() {
-            RelayTryRecv::Batch(batch) => {
-                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
-                RelayTryRecv::Batch((batch, work))
-            }
+        match self.receiver.try_recv_with(|| {
+            counters
+                .map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()).for_taken_in_batch())
+        }) {
+            RelayTryRecv::Batch((batch, work)) => RelayTryRecv::Batch((batch.leave_relay(), work)),
             RelayTryRecv::Empty => RelayTryRecv::Empty,
             RelayTryRecv::Closed => RelayTryRecv::Closed,
         }

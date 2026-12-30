@@ -7,7 +7,8 @@ use crate::{
     KafkaTopicEmitter, Literal, MongoDbCollectionEmitter, MongoDbConflictAction, MongoDbEmitter,
     MySqlConflictAction, MySqlEmitter, MySqlTableEmitter, PostgresConflictAction, PostgresEmitter,
     PostgresTableEmitter, ProcessorInputs, RetryPolicy, SentryEmitter, SentryEventEmitter,
-    SqsEmitter, SqsQueueEmitter, ZeroMqEmitter, ZeroMqPushEmitter,
+    SnowflakeEmitter, SnowflakeTableEmitter, SqsEmitter, SqsQueueEmitter, ZeroMqEmitter,
+    ZeroMqPushEmitter,
 };
 
 fn named<N>(raw: &str) -> N
@@ -520,6 +521,21 @@ fn database_emitters_require_the_batch_clause_and_the_others_do_not() {
             collection: named("events"),
             values: Vec::new(),
             conflict_action: MongoDbConflictAction::None,
+        })),
+        EmitterEntity::Snowflake(SnowflakeEmitter::Table(SnowflakeTableEmitter {
+            mode: crate::SnowflakeTablePublishingMode::Ack {
+                retry_policy: crate::EmitterRetryPolicy {
+                    pacing: crate::RetryPolicy {
+                        backoff: "250ms".to_string(),
+                        max_backoff: "30s".to_string(),
+                    },
+                    give_up_after: None,
+                    lost_in_flight: None,
+                },
+            },
+            client: named("db"),
+            table: named("events"),
+            values: Vec::new(),
         })),
     ];
     for connector in database_emitters {

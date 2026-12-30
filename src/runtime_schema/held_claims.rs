@@ -162,6 +162,12 @@ impl ArrowBackings {
     }
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "a holder supplies the iteration over the immutable Arrow buffers it keeps"
+    )
+)]
 fn capacity_bytes<'a>(buffers: impl Iterator<Item = &'a Buffer>) -> u64 {
     buffers.fold(0_u64, |total, buffer| {
         total

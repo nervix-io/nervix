@@ -252,6 +252,7 @@ mod describe_summary;
 mod domain_clock_attachment;
 mod domain_resume;
 mod domain_sync;
+mod elasticsearch_emission;
 mod emitter_destinations;
 mod emitter_finish;
 mod emitter_lifecycle;
@@ -339,6 +340,7 @@ mod session_leadership;
 mod session_protocol;
 mod session_settings;
 mod session_tls;
+mod snowflake_tables;
 mod standalone_transaction;
 mod start_placement;
 mod state_benchmark;
@@ -594,6 +596,7 @@ struct ScenarioWorld {
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
     postgres_fixture_observations: Option<postgres_fixtures::Observations>,
     postgres_fixture_connection: Option<postgres_fixtures::ConnectionEstablishment>,
+    elasticsearch_emission: Option<elasticsearch_emission::ElasticsearchIndex>,
     scenario_admission: Option<ScenarioAdmission>,
     /// Publishes which phase this scenario is in for as long as its world lives, so a reader of
     /// the registry sees the work in flight rather than the last work that finished.
@@ -775,6 +778,7 @@ struct ScenarioWorld {
     /// The lookups of the scenario's collection, followed from its start marker on.
     mongodb_lookup_log: Option<mongodb_lookup_log::Collector>,
     mongodb_pool: Option<mongodb_pool::Fixture>,
+    snowflake: Option<snowflake_tables::SnowflakeTables>,
     domain: String,
     test_id: String,
     /// The address this scenario's nodes bind a ZeroMQ PULL socket to.
@@ -22808,6 +22812,24 @@ fn given_active_domain_is_saved_as_placeholder(world: &mut ScenarioWorld, placeh
     world.placeholders.insert(placeholder, world.domain.clone());
 }
 
+/// Saves text that several statements of a scenario share, with the placeholders in it expanded.
+#[given(expr = "placeholder {string} holds {string}")]
+fn given_placeholder_holds(world: &mut ScenarioWorld, placeholder: String, text: String) {
+    let text = expand_placeholders(world, &text);
+    world.placeholders.insert(placeholder, text);
+}
+
+/// Saves the docstring's lines the same way.
+#[given(expr = "placeholder {string} holds these lines")]
+fn given_placeholder_holds_lines(
+    world: &mut ScenarioWorld,
+    placeholder: String,
+    #[step] step: &cucumber::gherkin::Step,
+) {
+    let text = expand_placeholders(world, docstring(step));
+    world.placeholders.insert(placeholder, text);
+}
+
 /// Saves `count` repetitions of `text` as a placeholder, for a literal longer than a step can spell,
 /// such as a request target one byte past its bound.
 #[given(expr = "placeholder {string} holds {int} repetitions of {string}")]
@@ -37128,6 +37150,30 @@ async fn when_pulsar_message_is_published(
         .expect("failed to publish pulsar message");
 }
 
+#[when(expr = "these Pulsar messages are rapidly published to topic {string}")]
+async fn when_these_pulsar_messages_are_rapidly_published(
+    world: &mut ScenarioWorld,
+    topic: String,
+    #[step] step: &Step,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let payloads = expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    assert!(
+        !payloads.is_empty(),
+        "at least one Pulsar payload is required"
+    );
+    world
+        .cluster()
+        .publish_pulsar_payloads(&topic, &payloads)
+        .await
+        .expect("failed to publish pulsar messages");
+}
+
 #[when(expr = "authenticated Pulsar message is published to topic {string}")]
 async fn when_authenticated_pulsar_message_is_published(
     world: &mut ScenarioWorld,
@@ -47234,6 +47280,17 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                     Some(fixture) => fixture.shutdown().await,
                     None => Ok(()),
                 };
+                if let Some(tables) = world.snowflake.take()
+                    && let Err(error) = tables.cleanup().await
+                {
+                    append_cucumber_log_line(&format!(
+                        "scenario teardown failed: Snowflake tables: {error:#}"
+                    ));
+                }
+                let elasticsearch_cleanup = match world.elasticsearch_emission.take() {
+                    Some(index) => index.close().await,
+                    None => Ok(()),
+                };
                 world.enter_phase(
                     ScenarioPhase::Finished,
                     &format!("body={body} {cluster_cleanup}"),
@@ -47241,6 +47298,8 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.scenario_admission = None;
                 mongodb_unlock.assured("scenario cleanup releases the isolated MongoDB write lock");
                 mongodb_cleanup.assured("scenario cleanup stops the isolated MongoDB server");
+                elasticsearch_cleanup
+                    .assured("scenario cleanup releases the Elasticsearch index and keys");
                 if let Some(cleanup) = websocket_handoff_cleanup {
                     cleanup.assured(
                         "the responsive WebSocket handoff peer is checked after all other cleanup",

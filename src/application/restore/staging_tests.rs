@@ -197,6 +197,7 @@ impl RestoringNode {
                     name,
                     password_credential,
                     labels: EntityLabels::default(),
+                    status: nervix_models::UserAccessStatus::Enabled,
                 })
                 .await
                 .assured("the fixture leader installs its user");

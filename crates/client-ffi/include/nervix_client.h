@@ -83,7 +83,8 @@ typedef enum {
     NX_USER_INSPECTION_REFUSED = 5
 } nx_user_inspection_kind;
 typedef enum {
-    NX_USER_ACCESS_ENABLED = 1
+    NX_USER_ACCESS_ENABLED = 1,
+    NX_USER_ACCESS_DISABLED = 2
 } nx_user_access_status;
 typedef enum {
     NX_USER_INSPECTION_REFUSAL_INVALID_LIMIT = 1,
@@ -239,7 +240,10 @@ typedef enum nx_disposition {
     NX_DISPOSITION_PREVIEW_STALE = 9,
     NX_DISPOSITION_USER_NOT_FOUND = 10,
     NX_DISPOSITION_PASSWORD_TOO_SHORT = 11,
-    NX_DISPOSITION_PASSWORD_TOO_LONG = 12
+    NX_DISPOSITION_PASSWORD_TOO_LONG = 12,
+    NX_DISPOSITION_UNCHANGED = 13,
+    NX_DISPOSITION_USER_ACCESS_SELF_TARGET = 14,
+    NX_DISPOSITION_LAST_ENABLED_USER = 15
 } nx_disposition;
 
 /* Why a resource upload failed. */

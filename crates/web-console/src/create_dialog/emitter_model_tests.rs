@@ -127,6 +127,15 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
             draft.locator = value.table.to_string();
             draft.values = mappings(&value.values);
         }
+        EmitterEntity::Elasticsearch(ElasticsearchEmitter::Index(value)) => {
+            draft.locator = value.index.to_string();
+            draft.document_id = value
+                .document_id
+                .as_ref()
+                .map(|id| expression(id.expression()))
+                .unwrap_or_default();
+            draft.values = mappings(&value.values);
+        }
         EmitterEntity::Postgres(PostgresEmitter::Table(value)) => {
             draft.locator = value.table.to_string();
             draft.values = mappings(&value.values);
@@ -141,6 +150,10 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
             draft.locator = value.collection.to_string();
             draft.values = mappings(&value.values);
             mongodb_conflict(&mut draft, &value.conflict_action);
+        }
+        EmitterEntity::Snowflake(SnowflakeEmitter::Table(value)) => {
+            draft.locator = value.table.to_string();
+            draft.values = mappings(&value.values);
         }
         EmitterEntity::Iceberg(IcebergEmitter::Table(value)) => {
             draft.locator = value.table.to_string();

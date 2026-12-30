@@ -36,11 +36,11 @@ use crate::{
     AlterReingestor, AlterRelay, AlterReorderer, AlterSchema, AlterWireSchema, AvroType, Backup,
     CborType, ClientConfigEntry, ClientName, ClusterNodeName, CodecName, ConnectorKind,
     CorrelatorName, CreateAvroWireSchema, CreateCborWireSchema, CreateClientAzureBlob,
-    CreateClientBigQuery, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientBigQuery, CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
+    CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateCorrelator, CreateDeduplicator,
     CreateEmitter, CreateInferencer, CreateJsonWireSchema, CreateJunction, CreatePlacement,
     CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateUdf, CreateWasmProcessor,
@@ -71,6 +71,7 @@ pub enum Statement {
     CreateDomain(CreateStatement<CreateDomain>),
     CreateUser(CreateStatement<CreateUser>),
     SetUserPassword(SetUserPassword),
+    SetUserAccess(crate::SetUserAccess),
     ShowUsers(crate::ShowUsers),
     ShowCurrentUser(crate::ShowCurrentUser),
     DescribeUser(crate::DescribeUser),
@@ -239,6 +240,7 @@ impl Statement {
             | Self::CreateDomain(_)
             | Self::CreateUser(_)
             | Self::SetUserPassword(_)
+            | Self::SetUserAccess(_)
             | Self::ShowUsers(_)
             | Self::ShowCurrentUser(_)
             | Self::DescribeUser(_)
@@ -1602,6 +1604,7 @@ declare_models! {
     ClientPostgres(CreateClientPostgres<Version>) => Client, Some(CreateClientPostgres::<Version>::CONNECTOR), shared;
     ClientMySql(CreateClientMySql<Version>) => Client, Some(CreateClientMySql::<Version>::CONNECTOR), shared;
     ClientMongoDb(CreateClientMongoDb<Version>) => Client, Some(CreateClientMongoDb::<Version>::CONNECTOR), shared;
+    ClientSnowflake(CreateClientSnowflake<Version>) => Client, Some(CreateClientSnowflake::<Version>::CONNECTOR), shared;
     ClientS3(CreateClientS3<Version>) => Client, Some(CreateClientS3::<Version>::CONNECTOR), shared;
     ClientGcs(CreateClientGcs<Version>) => Client, Some(CreateClientGcs::<Version>::CONNECTOR), shared;
     ClientAzureBlob(CreateClientAzureBlob<Version>) => Client, Some(CreateClientAzureBlob::<Version>::CONNECTOR), shared;
@@ -1625,6 +1628,7 @@ declare_models! {
     Emitter(CreateEmitter) => Emitter, None, paired;
     Placement(CreatePlacement) => Placement, None, paired;
     Udf(CreateUdf) => Udf, None, paired;
+    ClientElasticsearch(CreateClientElasticsearch<Version>) => Client, Some(CreateClientElasticsearch::<Version>::CONNECTOR), shared;
 }
 
 impl Model {

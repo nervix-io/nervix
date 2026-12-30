@@ -13,7 +13,7 @@ use nervix_models::{
     MySqlTableName, NatsConsumerName, NatsPublishSubjectName, NatsQueueGroupName, NatsStreamName,
     NatsSubjectName, PostgresTableName, PrometheusLabelName, PrometheusMetricName,
     PulsarSubscriptionName, PulsarTopicName, RabbitMqExchangeName, RabbitMqQueueName,
-    RedisChannelName, RedisChannelPattern, SqsQueueName,
+    RedisChannelName, RedisChannelPattern, SnowflakeTableName, SqsQueueName,
 };
 
 use crate::Arbitrary;
@@ -73,6 +73,12 @@ const JETSTREAM_NAME_PIECES: [&str; 11] =
 /// the level separator, the wildcards and NUL.
 const MQTT_LEVEL_PIECES: [&str; 13] = [
     "a", "Z", "0", "9", " ", "-", "_", ".", "$", "'", "é", "中文", "\n",
+];
+/// What a Snowflake name is spelled from: any text without a control character. A quote and a
+/// backslash each bring the letter after them, so no two pieces in a row form a sequence the rule of
+/// a Snowflake name refuses.
+const SNOWFLAKE_NAME_PIECES: [&str; 16] = [
+    "a", "Z", "0", "9", "_", "$", ".", "-", " ", "'", "\"a", "\\n", "é", "中文", "🎉", "\u{2028}",
 ];
 /// What a local Pulsar topic, or a level of a qualified one, is spelled from: no `/`, no
 /// whitespace and no control character.
@@ -302,6 +308,27 @@ impl Arbitrary<'_> {
         let text = self.pieces_text(pieces, 128);
         BigQueryTableName::parse(&text)
             .assured("the generated BigQuery table locator uses only valid table ID characters")
+    }
+
+    /// A Snowflake table: one component of 1 to 255 characters in both cases, with dots, quotes and
+    /// text outside ASCII.
+    pub fn snowflake_table_name(&mut self) -> SnowflakeTableName {
+        let text = match self.entropy.byte() % 4 {
+            // The rule counts characters, so its longest name can take twice as many bytes.
+            2 => "é".repeat(SHORT_NAME_BYTES),
+            3 => {
+                // Nothing follows the last character of a name, so it may be a quote or a backslash.
+                let shorter = SHORT_NAME_BYTES
+                    .checked_sub(1)
+                    .assured("the bound of a short name is far above one");
+                let mut text = self.pieces_text(SNOWFLAKE_NAME_PIECES, shorter);
+                text.push(self.entropy.pick(['"', '\\']));
+                text
+            }
+            _ => self.pieces_text(SNOWFLAKE_NAME_PIECES, SHORT_NAME_BYTES),
+        };
+        SnowflakeTableName::parse(&text)
+            .assured("the generated Snowflake name holds neither refused sequence within its bound")
     }
 
     /// An external table identifier within its current lexical bound, with both cases.

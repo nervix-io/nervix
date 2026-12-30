@@ -75,6 +75,7 @@ pub enum ConnectorKind {
     MySql,
     #[strum(serialize = "MONGODB")]
     MongoDb,
+    Snowflake,
     /// Iceberg tables. Its emitter writes through an object-store client and commits through a
     /// catalog client, so no client Model is of this kind itself.
     Iceberg,
@@ -87,6 +88,7 @@ pub enum ConnectorKind {
     AzureBlob,
     /// The Iceberg REST catalog an Iceberg emitter commits through.
     IcebergRest,
+    Elasticsearch,
 }
 
 impl ConnectorKind {
@@ -127,11 +129,13 @@ impl ConnectorKind {
                 | (Self::Postgres, Self::Postgres)
                 | (Self::MySql, Self::MySql)
                 | (Self::MongoDb, Self::MongoDb)
+                | (Self::Snowflake, Self::Snowflake)
                 | (Self::Iceberg, Self::Iceberg)
                 | (Self::S3, Self::S3)
                 | (Self::Gcs, Self::Gcs)
                 | (Self::AzureBlob, Self::AzureBlob)
                 | (Self::IcebergRest, Self::IcebergRest)
+                | (Self::Elasticsearch, Self::Elasticsearch)
         )
     }
 }
@@ -646,6 +650,14 @@ emitter_entity_enum! {
 }
 
 emitter_entity_enum! {
+    connector Elasticsearch = "ELASTICSEARCH";
+    /// The entities an Elasticsearch emitter writes.
+    pub enum ElasticsearchEmitterEntity {
+        Index = "INDEX";
+    }
+}
+
+emitter_entity_enum! {
     connector Postgres = "POSTGRES";
     /// The entities a PostgreSQL emitter writes.
     pub enum PostgresEmitterEntity {
@@ -666,6 +678,14 @@ emitter_entity_enum! {
     /// The entities a MongoDB emitter writes.
     pub enum MongoDbEmitterEntity {
         Collection = "COLLECTION";
+    }
+}
+
+emitter_entity_enum! {
+    connector Snowflake = "SNOWFLAKE";
+    /// The entities a Snowflake emitter writes.
+    pub enum SnowflakeEmitterEntity {
+        Table = "TABLE";
     }
 }
 
@@ -712,7 +732,9 @@ pub enum EmitterEntityKind {
     Postgres(PostgresEmitterEntity),
     MySql(MySqlEmitterEntity),
     MongoDb(MongoDbEmitterEntity),
+    Snowflake(SnowflakeEmitterEntity),
     Iceberg(IcebergEmitterEntity),
+    Elasticsearch(ElasticsearchEmitterEntity),
 }
 
 impl EmitterEntityKind {
@@ -765,7 +787,19 @@ impl EmitterEntityKind {
             )
             .chain(MySqlEmitterEntity::ALL.iter().copied().map(Self::MySql))
             .chain(MongoDbEmitterEntity::ALL.iter().copied().map(Self::MongoDb))
+            .chain(
+                SnowflakeEmitterEntity::ALL
+                    .iter()
+                    .copied()
+                    .map(Self::Snowflake),
+            )
             .chain(IcebergEmitterEntity::ALL.iter().copied().map(Self::Iceberg))
+            .chain(
+                ElasticsearchEmitterEntity::ALL
+                    .iter()
+                    .copied()
+                    .map(Self::Elasticsearch),
+            )
     }
 
     /// The connector that serves this emitter.
@@ -790,7 +824,9 @@ impl EmitterEntityKind {
             Self::Postgres(entity) => entity.connector(),
             Self::MySql(entity) => entity.connector(),
             Self::MongoDb(entity) => entity.connector(),
+            Self::Snowflake(entity) => entity.connector(),
             Self::Iceberg(entity) => entity.connector(),
+            Self::Elasticsearch(entity) => entity.connector(),
         }
     }
 
@@ -816,7 +852,9 @@ impl EmitterEntityKind {
             Self::Postgres(entity) => entity.keyword(),
             Self::MySql(entity) => entity.keyword(),
             Self::MongoDb(entity) => entity.keyword(),
+            Self::Snowflake(entity) => entity.keyword(),
             Self::Iceberg(entity) => entity.keyword(),
+            Self::Elasticsearch(entity) => entity.keyword(),
         }
     }
 
@@ -842,7 +880,9 @@ impl EmitterEntityKind {
             Self::Postgres(entity) => entity.phrase(),
             Self::MySql(entity) => entity.phrase(),
             Self::MongoDb(entity) => entity.phrase(),
+            Self::Snowflake(entity) => entity.phrase(),
             Self::Iceberg(entity) => entity.phrase(),
+            Self::Elasticsearch(entity) => entity.phrase(),
         }
     }
 

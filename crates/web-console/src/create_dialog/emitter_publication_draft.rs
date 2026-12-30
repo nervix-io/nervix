@@ -146,7 +146,8 @@ publication_conversions! {
         clickhouse => ClickHouseTablePublishingMode, bigquery => BigQueryTablePublishingMode,
         postgres => PostgresTablePublishingMode,
         mysql => MySqlTablePublishingMode, mongodb => MongoDbCollectionPublishingMode,
-        iceberg => IcebergTablePublishingMode
+        snowflake => SnowflakeTablePublishingMode, iceberg => IcebergTablePublishingMode,
+        elasticsearch => ElasticsearchIndexPublishingMode
     }
     no_ack {
         redis => RedisPubSubPublishingMode, nats_subject => NatsSubjectPublishingMode,

@@ -22,10 +22,10 @@ use super::{
     ingest_quiesce_to_plexus, retry_policy_to_plexus, string_literal, value_mapping_items,
 };
 use crate::{
-    BigQueryEmitter, ClickHouseEmitter, ClientProducerIngestor, EmitterEntity, EmitterEntityKind,
-    EmitterReference, HttpEmitter, HttpEndpointIngestor, HttpIngestor, HttpRequestHeader,
-    HttpRequestHeaderValue, HttpRequestIngestor, IcebergCatalog, IcebergEmitter,
-    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntity,
+    BigQueryEmitter, ClickHouseEmitter, ClientProducerIngestor, ElasticsearchEmitter,
+    EmitterEntity, EmitterEntityKind, EmitterReference, HttpEmitter, HttpEndpointIngestor,
+    HttpIngestor, HttpRequestHeader, HttpRequestHeaderValue, HttpRequestIngestor, IcebergCatalog,
+    IcebergEmitter, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntity,
     IngestorEntityBody, IngestorEntityKind, IngestorEntityModel, IngestorInput, KafkaEmitter,
     KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, LocatorDeclaration, MongoDbEmitter,
     MqttEmitter, MqttIngestor, MqttTopicIngestor, MySqlEmitter, NatsEmitter, NatsIngestor,
@@ -34,8 +34,8 @@ use crate::{
     PrometheusExpositionEmitter, PrometheusIngestor, PrometheusQueryIngestor, PulsarEmitter,
     PulsarIngestor, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
     PulsarTopicIngestor, RabbitMqEmitter, RabbitMqIngestor, RabbitMqQueueIngestor, RedisEmitter,
-    RedisIngestor, RedisPubSubIngestor, SentryEmitter, SqsEmitter, SqsIngestor, SqsQueueIngestor,
-    SyslogIngestor, SyslogListenerIngestor, WebsocketsConnectionIngestor,
+    RedisIngestor, RedisPubSubIngestor, SentryEmitter, SnowflakeEmitter, SqsEmitter, SqsIngestor,
+    SqsQueueIngestor, SyslogIngestor, SyslogListenerIngestor, WebsocketsConnectionIngestor,
     WebsocketsEndpointIngestor, WebsocketsIngestor, WebsocketsUpgradeHeader, ZeroMqIngestor,
     ZeroMqPullIngestor,
 };
@@ -750,6 +750,19 @@ impl EmitterEntity {
             Self::BigQuery(BigQueryEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str())
             }
+            Self::Elasticsearch(ElasticsearchEmitter::Index(entity)) => {
+                presentation.external_locator(entity.index.as_str());
+                let provisioned = presentation.declaration("PROVISIONED");
+                presentation.options.insert(
+                    provisioned.keywords,
+                    PresentedOption::WrittenInFull(provisioned.keywords.to_owned()),
+                );
+                let document_id = match &entity.document_id {
+                    Some(id) => Some(expression_to_plexus(id.expression())?),
+                    None => None,
+                };
+                presentation.optional_option("DOCUMENT ID", document_id);
+            }
             Self::Postgres(PostgresEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str());
                 presentation.conflict = entity.conflict_action.conflict_clause();
@@ -761,6 +774,9 @@ impl EmitterEntity {
             Self::MongoDb(MongoDbEmitter::Collection(entity)) => {
                 presentation.external_locator(entity.collection.as_str());
                 presentation.conflict = entity.conflict_action.conflict_clause();
+            }
+            Self::Snowflake(SnowflakeEmitter::Table(entity)) => {
+                presentation.external_locator(entity.table.as_str())
             }
             Self::Iceberg(IcebergEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str());

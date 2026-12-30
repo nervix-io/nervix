@@ -332,6 +332,35 @@ impl FrameReader {
         }
         Ok(Some(frame))
     }
+
+    /// Whether `carry` already holds at least one complete valid-length frame that
+    /// [`Self::next_frame`] can return without reading more bytes from the stream.
+    pub(super) fn has_buffered_frame(&self) -> bool {
+        let Some(header) = self.carry.get(..FRAME_HEADER_BYTES) else {
+            return false;
+        };
+        let mut length = [0_u8; FRAME_HEADER_BYTES];
+        length.copy_from_slice(header);
+        let length = u32::from_be_bytes(length);
+        if u64::from(length) > self.frame_limit {
+            return false;
+        }
+        let length: usize = length.arch_into();
+        let Some(end) = FRAME_HEADER_BYTES.checked_add(length) else {
+            return false;
+        };
+        self.carry.len() >= end
+    }
+}
+
+/// A frame prepared for [`FrameWriter::send_prepared`], possibly cloned for resends across stream
+/// breaks. When its payload fits one DATA frame beside its length prefix, the prefix is prepended
+/// once while the caller holds the only handle, so every send—including resends—crosses in one
+/// DATA frame instead of two.
+#[derive(Clone)]
+pub(super) struct PreparedFrame {
+    bytes: ChargedBytes,
+    prefixed: bool,
 }
 
 /// Writes whole frames into one direction of a duplex stream.
@@ -403,6 +432,61 @@ impl FrameWriter {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Prepare `payload` for one or more sends via [`Self::send_prepared`]. Small frames are
+    /// combined with their length prefix once while this caller holds the only handle, so cloning
+    /// the prepared frame for resend after a stream break still sends each frame in one DATA frame.
+    pub(super) fn prepare_frame(
+        payload: ChargedBytes,
+    ) -> Result<PreparedFrame, Report<TransportError>> {
+        let length = u32::try_from(payload.len()).map_err(|_| {
+            Report::new(TransportError::Encode(
+                "duplex frame exceeds u32 bytes".to_string(),
+            ))
+        })?;
+        let prefix = length.to_be_bytes();
+        match Self::behind_prefix(prefix, payload) {
+            Ok(bytes) => Ok(PreparedFrame {
+                bytes,
+                prefixed: true,
+            }),
+            Err(bytes) => Ok(PreparedFrame {
+                bytes,
+                prefixed: false,
+            }),
+        }
+    }
+
+    /// Write one frame prepared by [`Self::prepare_frame`].
+    pub(super) async fn send_prepared(
+        &mut self,
+        frame: PreparedFrame,
+        end_stream: bool,
+    ) -> Result<(), Report<TransportError>> {
+        if frame.prefixed {
+            return self
+                .send_all(Bytes::from_owner(frame.bytes), end_stream)
+                .await;
+        }
+        self.send_frame(frame.bytes, end_stream).await
+    }
+
+    /// Writes the opening of a stream prepared by [`Self::prepare_frame`] and waits for the peer's
+    /// answer to it, as [`Self::send_opening`] does.
+    async fn send_opening_prepared(
+        &mut self,
+        opening: PreparedFrame,
+        end_stream: bool,
+        mut answer: ResponseFuture,
+    ) -> Result<Response<RecvStream>, Report<TransportError>> {
+        if let Err(unsent) = self.send_prepared(opening, end_stream).await {
+            let Poll::Ready(answered) = futures_util::poll!(&mut answer) else {
+                return Err(unsent);
+            };
+            return Ok(answered.map_err(TransportError::from)?);
+        }
+        Ok(answer.await.map_err(TransportError::from)?)
     }
 
     /// Writes the opening of a stream and waits for the peer's answer to it. A peer can answer, or
@@ -857,6 +941,35 @@ impl ClientConnection {
 
     /// Open one ordered bidirectional frame stream. Both directions stay open until their owner
     /// half-closes them, so an idle stream is a live stream, not a stalled request.
+    pub(super) async fn open_duplex_prepared(
+        &self,
+        state: &TransportState,
+        path: &str,
+        class: PoolClass,
+        opening: PreparedFrame,
+        end_with_opening: bool,
+        deadline: Option<crate::ExchangeDeadline>,
+    ) -> Result<OpenedDuplexStream, Report<TransportError>> {
+        let operation = async {
+            let OpeningFrameStream {
+                mut writer,
+                response,
+            } = self.open_frame_stream(path).await?;
+            let response = writer
+                .send_opening_prepared(opening, end_with_opening, response)
+                .await?;
+            let body = state.accepted_frames(class, response).await?;
+            Ok(OpenedDuplexStream { writer, body })
+        };
+        match crate::settings::within(deadline, operation).await {
+            Ok(result) => result,
+            Err(deadline) => Err(Report::new(TransportError::DeadlinePassed {
+                peer: self.key.node_id.clone(),
+                deadline,
+            })),
+        }
+    }
+
     pub(super) async fn open_duplex_raw(
         &self,
         state: &TransportState,

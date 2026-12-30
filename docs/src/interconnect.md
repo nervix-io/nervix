@@ -745,6 +745,8 @@ transition (a quota reduction or a removed capability), node-record and inherite
 contract; metadata-only edits preserve the execution and state identities those reports observe.
 
 The fingerprint includes the Prometheus endpoint kind and the `PROMETHEUS EXPOSITION EMITTER` entity (including `COUNTER`, `GAUGE`, and `HISTOGRAM` with explicit `BUCKETS`) in archived configuration Models.
+It also covers the `SNOWFLAKE CLIENT` with its required `MAX REQUESTS` and the `SNOWFLAKE TABLE EMITTER`
+in those Models and in the statements a transaction keeps.
 All nodes in a running cluster use one current wire contract. A fixed fingerprint covers the set of
 supported operations and their encoded shapes. It is one of the prerequisites every hello carries,
 so a node whose fingerprint differs is refused at join as a wire-contract mismatch, and a hello of
@@ -765,8 +767,9 @@ It also covers the typed refusal of a domain change whose vhost claims a hostnam
 another domain began to serve after the change was planned.
 It also covers the node record announcement: the `consensus.announce_node_record` request and the
 Raft command that commit a node's capacity claim, detected properties and tags as one record, and
-the relay acknowledgement stream: its path, the encoded resolutions it carries and the receipts that
-confirm them.
+the relay acknowledgement stream: its path, the encoded resolutions it carries (including
+delivery-level keepalives via `RemoteAckOutcome::DeliveryAlive`) and the receipts that confirm
+them.
 That claim carries the size of the volume holding the node's database directory and the open-file
 limit of each of the node's databases, and a parameter conflict can carry the typed refusal of a
 resource quota above an admitted node's volume or of a node-unavailability timeout that an admitted
@@ -2111,11 +2114,15 @@ encoded resolution, charged to the management class until the other node confirm
 
 The node that receives the stream applies its frames in order. It hands each to its application's
 incoming queue, and for a terminal admission outcome retires the delivery's outbound admission, as
-[Acknowledgement Registrations](#acknowledgement-registrations) describes. After each frame it
-confirms how many frames of the stream it has applied so far, so confirmations come in the order the
-frames were written. A frame waiting for confirmation holds nothing back: a node takes the next
-acknowledgement it owes as soon as it has written the one before it, so the rows of a batch that a
-window takes in together are reported together.
+[Acknowledgement Registrations](#acknowledgement-registrations) describes. It confirms how many
+frames of the stream it has applied so far with a cumulative receipt—immediately whenever no
+further complete frame is already buffered in the stream reader, or coalescing up to 64 consecutive
+already-buffered frames under burst arrival—so confirmations come in the order the frames were
+written. Each small acknowledgement frame is length-prefixed once while uniquely owned so both its
+initial write and any resend after a stream break cross in a single HTTP/2 DATA frame. A frame
+waiting for confirmation holds nothing back: a node takes the next acknowledgement it owes as soon
+as it has written the one before it, so the rows of a batch that a window takes in together are
+reported together.
 
 Whoever owes an acknowledgement learns that it was taken in one of two ways. The sender of an
 admission outcome waits for the confirmation. The task that reports the rows of a delivery hands
@@ -2151,11 +2158,17 @@ committed alive interval as well: each reads it when its held work waits, so a c
 reaches its next keepalive without a rebuild, as
 [Data-Plane Concurrency](data-plane-concurrency.md) describes.
 
-A receiver reports every record acknowledgement it holds to the node that registered it. While the
-downstream work the acknowledgement stands for continues, it sends a report 100 milliseconds after
-its previous one was delivered, and when the work completes it sends the terminal outcome. One task
-reports for all rows of a delivery, and a row has at most one report under way. Each
-report and the outcome is sent until it is delivered, as [Sending A Request
+A receiver reports every record acknowledgement it holds to the node that registered it. While any
+row of an admitted delivery is still waiting, one task for the delivery sends a single periodic
+delivery-level keepalive (`RemoteAckOutcome::DeliveryAlive`, naming the delivery's route) 100
+milliseconds after its previous one was confirmed, rather than sending one frame per waiting row.
+When the registrar applies `DeliveryAlive`, it refreshes every still-pending row in that delivery's
+slot under one lock. A row wakes its watcher immediately when it reaches its terminal outcome
+(`Ack` or `NoAck`) or when its parked state changes (`Progress { sequence, parked }`); unchanged-parked
+alive heartbeats from downstream hops are absorbed so multi-hop chains do not amplify periodic
+keepalives. One task reports for all rows of a delivery, at most one delivery-level keepalive is
+under way at a time, and each row has at most one report under way. Each report and the outcome is
+sent until it is delivered, as [Sending A Request
 Again](#sending-a-request-again) describes, for as long as membership keeps the registering node: a
 send whose connection broke goes again as soon as a connection to that node can carry it, and a send
 the node refused over a connection that stays goes again after the retry back-off. The alive

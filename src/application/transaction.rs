@@ -717,6 +717,20 @@ impl TransactionQueueRefusal {
     }
 }
 
+fn user_access_statement_label(status: nervix_models::UserAccessStatus) -> &'static str {
+    match status {
+        nervix_models::UserAccessStatus::Disabled => "ALTER USER DISABLE",
+        nervix_models::UserAccessStatus::Enabled => "ALTER USER ENABLE",
+    }
+}
+
+fn state_change_statement_label(operation: StateChangeOperation) -> &'static str {
+    match operation {
+        StateChangeOperation::Delete => "DELETE STATE",
+        StateChangeOperation::Update => "UPDATE STATE",
+    }
+}
+
 pub(in crate::application) fn transaction_statement_label(statement: &Statement) -> &'static str {
     match statement {
         Statement::MutateEntityLabels(_) => "SET LABELS",
@@ -728,14 +742,12 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::RotateContinuationSecret(_) => "ROTATE CONTINUATION SECRET",
         Statement::CreateUser(_) => "CREATE USER",
         Statement::SetUserPassword(_) => "ALTER USER SET PASSWORD",
+        Statement::SetUserAccess(change) => user_access_statement_label(change.status),
         Statement::UploadResource(_) => "UPLOAD RESOURCE",
         Statement::Backup(_) => "BACKUP",
         Statement::Restore(_) => "RESTORE",
         Statement::ResetWasmState(_) => "RESET WASM PROCESSOR STATE",
-        Statement::ChangeState(change) => match change.change.operation() {
-            StateChangeOperation::Delete => "DELETE STATE",
-            StateChangeOperation::Update => "UPDATE STATE",
-        },
+        Statement::ChangeState(change) => state_change_statement_label(change.change.operation()),
         Statement::DropNode(_) => "DROP NODE",
         Statement::CordonNode(_) => "CORDON",
         Statement::UncordonNode(_) => "UNCORDON",

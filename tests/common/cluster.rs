@@ -2654,6 +2654,15 @@ impl Cluster {
         self.restart_arranged(RestartArrangement::Unchanged).await
     }
 
+    /// Overrides the Basic authorization header used by readiness and cluster-status probes on
+    /// every node in the cluster (for scenarios that disable the default bootstrap user).
+    pub(crate) fn set_status_authorization(&mut self, user: &str, password: &str) {
+        let authorization = basic_authorization_as(user, password);
+        for node in self.nodes.values_mut() {
+            node.status_authorization = Some(authorization.clone());
+        }
+    }
+
     pub(crate) async fn restart_with_relayed_voter(&mut self, voter: &str) -> io::Result<()> {
         self.restart_arranged(RestartArrangement::RelayedVoter(voter))
             .await
@@ -3564,6 +3573,14 @@ impl Cluster {
         publish_pulsar(&self.dependencies, topic, payload).await
     }
 
+    pub(crate) async fn publish_pulsar_payloads(
+        &self,
+        topic: &str,
+        payloads: &[Vec<u8>],
+    ) -> io::Result<()> {
+        publish_pulsar_payloads(&self.dependencies, topic, payloads).await
+    }
+
     pub(crate) async fn publish_pulsar_tls(&self, topic: &str, payload: &str) -> io::Result<()> {
         publish_pulsar_tls(&self.dependencies, topic, payload).await
     }
@@ -4148,6 +4165,26 @@ impl Cluster {
         .await
     }
 
+    /// Provisions a durable pull consumer with an operator-configured `MaxDeliver` bound.
+    pub(crate) async fn provision_nats_pull_consumer_max_deliver(
+        &self,
+        stream: &str,
+        consumer: &str,
+        max_deliver: i64,
+    ) -> io::Result<()> {
+        create_nats_pull_consumer(
+            &self.dependencies,
+            stream,
+            async_nats::jetstream::consumer::pull::Config {
+                durable_name: Some(consumer.to_string()),
+                ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+                max_deliver,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
     /// Provisions the durable pull consumer `consumer` on JetStream `stream` as an operator who
     /// sizes it for a large window does: it lets up to `acknowledgement` deliveries await
     /// acknowledgement at once.
@@ -4233,6 +4270,53 @@ impl Cluster {
         })
         .await
         .map_err(io::Error::other)?
+    }
+
+    /// Waits for a JetStream consumer to stand at `expected` (acknowledgement floor, undelivered
+    /// count, and unacknowledged deliveries including any returned via `-NAK` and queued for
+    /// redelivery) with no waiting pull request.
+    pub(crate) async fn wait_for_nats_consumer_paused(
+        &self,
+        stream: &str,
+        consumer: &str,
+        expected: NatsConsumerPosition,
+        duration: Duration,
+    ) -> io::Result<()> {
+        let deadline = Instant::now() + duration;
+        let client = nats_client(&self.dependencies).await?;
+        let stream_handle = async_nats::jetstream::new(client)
+            .get_stream_no_info(stream)
+            .await
+            .map_err(io::Error::other)?;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let last_observation = match stream_handle.consumer_info(consumer).await {
+                Ok(state)
+                    if state.ack_floor.stream_sequence == expected.acknowledged_through
+                        && state.num_pending == expected.pending
+                        && state.num_ack_pending == expected.awaiting_acknowledgement
+                        && state.num_waiting == 0 =>
+                {
+                    return Ok(());
+                }
+                Ok(state) => format!(
+                    "ack_floor={}, num_pending={}, num_ack_pending={}, num_waiting={}",
+                    state.ack_floor.stream_sequence,
+                    state.num_pending,
+                    state.num_ack_pending,
+                    state.num_waiting
+                ),
+                Err(error) => format!("error {error}"),
+            };
+            if Instant::now() >= deadline {
+                return Err(io::Error::other(format!(
+                    "timed out waiting for NATS JetStream consumer '{consumer}' of stream \
+                     '{stream}' to hold {expected:?} with num_waiting=0; last observation: \
+                     {last_observation}"
+                )));
+            }
+            sleep(POLL_INTERVAL).await;
+        }
     }
 
     /// Whether the NATS server holds JetStream stream `stream`.
@@ -5754,6 +5838,9 @@ struct NodeHandle {
     /// The settings of the current launch, which bound how long its stop may take. `None` until
     /// the node has been launched.
     launched_settings: Option<NodeSettings>,
+    /// Optional Basic authorization override for readiness and status probes when a scenario
+    /// disables the initial `default` user.
+    status_authorization: Option<String>,
 }
 
 impl NodeHandle {
@@ -5778,6 +5865,7 @@ impl NodeHandle {
             stop_clock: None,
             roots,
             launched_settings: None,
+            status_authorization: None,
         }
     }
 
@@ -6093,7 +6181,10 @@ impl NodeHandle {
     /// Where status requests reach this node: the session endpoint of its configured client
     /// transport, authenticated as the default test user.
     fn status_endpoint(&self) -> StatusEndpoint {
-        let authorization = test_basic_authorization();
+        let authorization = self
+            .status_authorization
+            .clone()
+            .unwrap_or_else(test_basic_authorization);
         match self.config.grpc_mode {
             InternalTransportMode::Http => StatusEndpoint::new(
                 SocketAddr::new(HOST, self.spec.grpc_port),
@@ -7815,6 +7906,35 @@ async fn publish_pulsar(
     payload: &str,
 ) -> io::Result<()> {
     publish_pulsar_with_addr(dependencies.get(PULSAR_ADDR)?, None, None, topic, payload).await
+}
+
+async fn publish_pulsar_payloads(
+    dependencies: &DependencyEndpoints,
+    topic: &str,
+    payloads: &[Vec<u8>],
+) -> io::Result<()> {
+    let topic = pulsar_topic(topic);
+    let addr = dependencies.get(PULSAR_ADDR)?;
+    let pulsar: Pulsar<_> = Pulsar::builder(addr, TokioExecutor)
+        .build()
+        .await
+        .map_err(io::Error::other)?;
+    let mut producer = pulsar
+        .producer()
+        .with_topic(&topic)
+        .build()
+        .await
+        .map_err(io::Error::other)?;
+    for payload in payloads {
+        nervix_primitives::task::consume_budget().await;
+        producer
+            .send_non_blocking(payload.as_slice())
+            .await
+            .map_err(io::Error::other)?
+            .await
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 async fn publish_pulsar_tls(

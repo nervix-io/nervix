@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The client definitions each connector's declaration says the Plexus grammar
 //!   accepts, refuses and completes: whether the client bounds a pool, its declared setting keys
-//!   in each block, and the options it writes.
+//!   in each block, and the options it may or must write.
 //! - **Depends on.** The connector vocabulary's client declarations and the composed statement
 //!   grammar.
 //! - **Must not know.** What a configuration key means to any connector.
@@ -18,7 +18,8 @@ use std::{collections::BTreeMap, num::NonZeroU32};
 
 use nervix_models::{
     AlterClientOperation, ClientConfigBlock, ClientConfigKey, ClientConfigKeyWrittenForm,
-    ClientConfigNamespace, ClientDeclaration, ClientPooling, ConnectorKind, Statement,
+    ClientConfigNamespace, ClientDeclaration, ClientPooling, ConnectorKind, OptionPresence,
+    Statement,
 };
 use strum::IntoEnumIterator as _;
 
@@ -88,16 +89,33 @@ fn statement(connector: ConnectorKind, declaration: ClientDeclaration, between: 
     words.join(" ")
 }
 
-/// What a statement of a client with `declaration` must write after its name before anything else.
+/// One example of every option a statement of `declaration`'s client has to write, apart from
+/// `except`.
+fn required_options(declaration: ClientDeclaration, except: Option<&str>) -> Vec<&'static str> {
+    let mut written = Vec::new();
+    for option in declaration.options {
+        if !option.is_required() || except == Some(option.keywords) {
+            continue;
+        }
+        let example = option
+            .examples()
+            .into_iter()
+            .next()
+            .expect("every option declares an example");
+        written.push(example);
+    }
+    written
+}
+
+/// What every statement of `declaration`'s client writes between its name and its settings: the
+/// bounds of its pool, and each option it has to write.
 fn required_clauses(declaration: ClientDeclaration) -> Vec<&'static str> {
-    let mut clauses = match declaration.pooling {
+    let mut written = match declaration.pooling {
         ClientPooling::Pooled => vec![POOL],
         ClientPooling::Unpooled => Vec::new(),
     };
-    if declaration.requires_request_limit() {
-        clauses.push("MAX REQUESTS 4");
-    }
-    clauses
+    written.extend(required_options(declaration, None));
+    written
 }
 
 #[test]
@@ -221,8 +239,8 @@ fn every_client_head_is_offered_as_one_composed_phrase() {
 #[test]
 fn config_completion_offers_exactly_the_selected_clients_declared_keys() {
     for (connector, declaration) in every_client() {
-        let required = required_clauses(declaration).join(" ");
-        let prefix = format!("CREATE {connector} CLIENT generated {required} CONFIG {{");
+        let clauses = required_clauses(declaration).join(" ");
+        let prefix = format!("CREATE {connector} CLIENT generated {clauses} CONFIG {{");
         let suggestions = crate::statement::suggest_statement(&prefix, prefix.len());
         let mut expected: Vec<String> = declaration
             .config
@@ -282,19 +300,39 @@ fn every_client_head_is_case_insensitive_and_keeps_the_create_guard() {
 #[test]
 fn a_pool_is_written_exactly_where_the_client_declares_one() {
     for (connector, declaration) in every_client() {
-        let text = match declaration.pooling {
-            ClientPooling::Pooled => statement(connector, declaration, &[]),
-            ClientPooling::Unpooled => {
-                let mut clauses = required_clauses(declaration);
-                clauses.push(POOL);
-                statement(connector, declaration, &clauses)
-            }
+        let mut between = match declaration.pooling {
+            ClientPooling::Pooled => Vec::new(),
+            ClientPooling::Unpooled => vec![POOL],
         };
+        between.extend(required_options(declaration, None));
+        let text = statement(connector, declaration, &between);
         assert!(
             refused(&text),
             "the grammar accepts a {connector} client whose pool contradicts its declaration: \
              {text}"
         );
+    }
+}
+
+#[test]
+fn a_required_option_cannot_be_left_out() {
+    for (connector, declaration) in every_client() {
+        for option in declaration.options {
+            if !option.is_required() {
+                continue;
+            }
+            let mut between = match declaration.pooling {
+                ClientPooling::Pooled => vec![POOL],
+                ClientPooling::Unpooled => Vec::new(),
+            };
+            between.extend(required_options(declaration, Some(option.keywords)));
+            let text = statement(connector, declaration, &between);
+            assert!(
+                refused(&text),
+                "{connector} requires {}: {text}",
+                option.keywords
+            );
+        }
     }
 }
 
@@ -310,20 +348,17 @@ fn every_declared_option_parses_and_no_other_does() {
         }
     }
     for (connector, declaration) in every_client() {
-        let pool = match declaration.pooling {
-            ClientPooling::Pooled => vec![POOL],
-            ClientPooling::Unpooled => Vec::new(),
-        };
         for (keywords, written) in &examples {
             let declared = declaration
                 .options
                 .iter()
                 .any(|option| option.keywords == *keywords);
             for example in written {
-                let mut between = pool.clone();
-                if declaration.requires_request_limit() && *keywords != "MAX REQUESTS" {
-                    between.push("MAX REQUESTS 4");
-                }
+                let mut between = match declaration.pooling {
+                    ClientPooling::Pooled => vec![POOL],
+                    ClientPooling::Unpooled => Vec::new(),
+                };
+                between.extend(required_options(declaration, Some(keywords)));
                 between.push(example);
                 let text = statement(connector, declaration, &between);
                 if declared {
@@ -340,37 +375,42 @@ fn every_declared_option_parses_and_no_other_does() {
 fn completion_after_the_client_name_offers_exactly_its_declared_clauses() {
     for (connector, declaration) in every_client() {
         let prefix = format!("CREATE {} CLIENT generated ", connector.keyword());
-        let mut continuations = Vec::new();
-        match declaration.pooling {
-            ClientPooling::Pooled => continuations.push(POOL.to_owned()),
-            ClientPooling::Unpooled if declaration.requires_request_limit() => {
-                for option in declaration.options {
-                    continuations.extend(option.examples().iter().map(|s| (*s).to_owned()));
-                }
-            }
-            ClientPooling::Unpooled => {
-                for option in declaration.options {
-                    continuations.extend(option.examples().iter().map(|s| (*s).to_owned()));
-                }
-                continuations.push("MOUNT certificates".to_owned());
-                let entry = sample_entry(declaration, ClientConfigBlock::Global)
-                    .expect("every client declares at least one CONFIG key");
-                continuations.push(format!("CONFIG {{{entry}}}"));
-            }
+        let entry = sample_entry(declaration, ClientConfigBlock::Global)
+            .expect("every client declares at least one CONFIG key");
+        let settings = [
+            "MOUNT certificates".to_owned(),
+            format!("CONFIG {{{entry}}}"),
+        ];
+
+        // Whatever a statement has to write comes first, and nothing else is offered before it.
+        let required = required_clauses(declaration);
+        if let Some(first) = required.first() {
+            assert_offers_exactly(&prefix, &[first]);
+            let written = format!("{prefix}{} ", required.join(" "));
+            let continuations: Vec<&str> = settings.iter().map(String::as_str).collect();
+            assert_offers_exactly(&written, &continuations);
+            continue;
         }
-        let refs: Vec<&str> = continuations.iter().map(String::as_str).collect();
-        assert_offers_exactly(&prefix, &refs);
+
+        let mut continuations = Vec::new();
+        for option in declaration.options {
+            continuations.extend(option.examples());
+        }
+        for written in &settings {
+            continuations.push(written.as_str());
+        }
+        assert_offers_exactly(&prefix, &continuations);
     }
 }
 
 #[test]
 fn request_limit_round_trips_and_rejects_counts_outside_its_range() {
-    for connector in [
-        ConnectorKind::Http,
-        ConnectorKind::ClickHouse,
-        ConnectorKind::BigQuery,
-    ] {
-        let declaration = ClientDeclaration::of(connector).expect("client declaration");
+    let mut limited = 0;
+    for (connector, declaration) in every_client() {
+        if !declaration.supports_request_limit() {
+            continue;
+        }
+        limited += 1;
         let text = statement(connector, declaration, &["MAX REQUESTS 4294967295"]);
         let model = created_model(&text).expect("the maximum count is valid");
         assert_eq!(model.client_max_requests(), Some(NonZeroU32::MAX));
@@ -379,6 +419,11 @@ fn request_limit_round_trips_and_rejects_counts_outside_its_range() {
             .expect("the client has canonical text");
         assert_eq!(created_model(&canonical), Some(model));
 
+        let omitted = statement(connector, declaration, &[]);
+        assert_eq!(
+            refused(&omitted),
+            declaration.request_limit() == Some(OptionPresence::Required)
+        );
         for invalid in ["MAX REQUESTS 0", "MAX REQUESTS 4294967296"] {
             assert!(
                 refused(&statement(connector, declaration, &[invalid])),
@@ -386,6 +431,7 @@ fn request_limit_round_trips_and_rejects_counts_outside_its_range() {
             );
         }
     }
+    assert!(limited > 0, "some connector declares a request limit");
 }
 
 #[test]

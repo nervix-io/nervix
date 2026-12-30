@@ -1,0 +1,92 @@
+BEGIN;
+
+CREATE SCHEMA chaos_appends_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  reading DECIMAL<12, 4>,
+  note STRING
+);
+
+CREATE WIRE JSON SCHEMA chaos_appends_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  reading NUMBER,
+  note STRING
+);
+
+CREATE WIRE JSON CODEC chaos_appends_json
+  FROM WIRE SCHEMA chaos_appends_wire
+  TO SCHEMA chaos_appends_record;
+
+CREATE SCHEMA chaos_appends_branch_key (
+  branch_name STRING
+);
+
+CREATE PARAMETRIZER chaos_appends_branch SCHEMA chaos_appends_branch_key TTL 1h MAX BRANCHES 16 EVICT LRU;
+
+CREATE RELAY chaos_appends_records SCHEMA chaos_appends_record PARAMETRIZED BY chaos_appends_branch CAPACITY 1;
+
+CREATE VHOST chaos_appends_edge chaos-appends.example;
+
+CREATE HTTP ENDPOINT chaos_appends_ingress ON chaos_appends_edge PATH '/records';
+
+// Every post waits until both tables hold its record. A pause only makes it wait longer, because the
+// endpoint keeps the request and answers it once the domain goes on.
+CREATE HTTP ENDPOINT INGESTOR chaos_appends_source
+  FROM chaos_appends_ingress MODE ACK MAX 64 ACK TIMEOUT 5m ON QUIESCE BUFFER MAX SIZE 16MiB RESPOND AFTER RESUME
+  DECODE USING chaos_appends_json
+  TO chaos_appends_records
+    INHERIT ALL
+    PARAMETRIZED BY chaos_appends_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+// Both emitters share this client. One insert at a time runs at first, so they take turns. An insert
+// has five seconds, after which the emitter cancels it and asks how it ended.
+CREATE SNOWFLAKE CLIENT chaos_appends_writer MAX REQUESTS 1
+  MOUNT chaos_appends_identity VERSION 1
+  CONFIG {
+    endpoint = 'https://snowflake:8443',
+    database = 'CHAOS',
+    schema = 'APPENDS',
+    warehouse = 'COMPUTE_WH',
+    role = 'CHAOS_WRITER',
+    token_file = '{{ chaos_appends_identity }}/pat',
+    tls_ca_file = '{{ chaos_appends_identity }}/ca.pem',
+    connect_timeout_ms = 5000,
+    status_interval_ms = 250
+  }
+  EMITTER { timeout_ms = 5000 };
+
+CREATE SNOWFLAKE TABLE EMITTER chaos_appends_readings
+  FROM chaos_appends_records
+  ATTACHED
+  TO chaos_appends_writer TABLE 'Readings'
+    MODE ACK RETRY POLICY BACKOFF 100ms MAX 2s
+    VALUES {
+      'EventId' = input.event_id,
+      'Branch' = input.branch_name,
+      'Sequence' = input.sequence,
+      'Reading' = input.reading,
+      'Note' = input.note
+    }
+  BATCH MAX MESSAGES 100 MAX SIZE 256KiB
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+
+CREATE SNOWFLAKE TABLE EMITTER chaos_appends_archive
+  FROM chaos_appends_records
+  ATTACHED
+  TO chaos_appends_writer TABLE 'Archive'
+    MODE ACK RETRY POLICY BACKOFF 100ms MAX 2s
+    VALUES {
+      'EventId' = input.event_id,
+      'Branch' = input.branch_name,
+      'Sequence' = input.sequence,
+      'Reading' = input.reading,
+      'Note' = input.note
+    }
+  BATCH MAX MESSAGES 100 MAX SIZE 256KiB
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+
+COMMIT;

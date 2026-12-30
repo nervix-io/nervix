@@ -250,6 +250,40 @@ impl EmitterEntityBody for BigQueryTableEmitter {
     fn value_mappings(&self) -> EmitterValueMappings<'_> {
         EmitterValueMappings::values(&self.values)
     }
+
+    fn check_value_key(&self, key: &str) -> Result<(), super::external_name::ExternalNameError> {
+        bigquery_column_name(key)
+    }
+}
+
+fn bigquery_column_name(name: &str) -> Result<(), super::external_name::ExternalNameError> {
+    use super::external_name::ExternalNameError;
+
+    if name.is_empty() {
+        return Err(ExternalNameError::Empty);
+    }
+    if name.len() > bigquery_decl::MAX_COLUMN_NAME_LEN {
+        return Err(ExternalNameError::TooLong {
+            max: bigquery_decl::MAX_COLUMN_NAME_LEN,
+            actual: name.len(),
+        });
+    }
+    let mut chars = name.chars();
+    if let Some(first) = chars.next()
+        && !(first.is_ascii_alphabetic() || first == '_')
+    {
+        return Err(ExternalNameError::InvalidFirstChar { ch: first });
+    }
+    if let Some(ch) = chars.find(|ch| !(ch.is_ascii_alphanumeric() || *ch == '_')) {
+        return Err(ExternalNameError::InvalidChar { ch });
+    }
+    if let Some(&reserved) = bigquery_decl::RESERVED_PSEUDOCOLUMNS
+        .iter()
+        .find(|reserved| name.eq_ignore_ascii_case(reserved))
+    {
+        return Err(ExternalNameError::Reserved { name: reserved });
+    }
+    Ok(())
 }
 
 /// One change an `ALTER BIGQUERY TABLE EMITTER` writes to the body of the emitter it changes.

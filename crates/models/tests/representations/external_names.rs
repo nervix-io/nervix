@@ -13,12 +13,13 @@ use nervix_models::{
     MySqlTableName, NatsConsumerName, NatsPublishSubjectName, NatsQueueGroupName, NatsStreamName,
     NatsSubjectName, PostgresTableName, PrometheusLabelName, PrometheusMetricName,
     PulsarSubscriptionName, PulsarTopicName, RabbitMqQueueName, RedisChannelName,
-    RedisChannelPattern, SqsQueueName,
+    RedisChannelPattern, SnowflakeTableName, SqsQueueName,
 };
 
 /// Pieces arbitrary text is assembled from: what the rules admit, the separators and wildcards
-/// they place, and what some refuse, such as whitespace, control characters and NUL.
-const TEXT_PIECES: [&str; 24] = [
+/// they place, and what some refuse, such as whitespace, control characters, NUL, and a quote after
+/// a quote or a backslash.
+const TEXT_PIECES: [&str; 26] = [
     "a",
     "Z",
     "0",
@@ -38,6 +39,8 @@ const TEXT_PIECES: [&str; 24] = [
     "\0",
     "\n",
     "'",
+    "\"",
+    "\\",
     "é",
     "中文",
     ".fifo",
@@ -150,6 +153,7 @@ macro_rules! for_every_external_name_type {
         $assertion!(PostgresTableName, $text);
         $assertion!(MySqlTableName, $text);
         $assertion!(MongoDbCollectionName, $text);
+        $assertion!(SnowflakeTableName, $text);
         $assertion!(IcebergTableName, $text);
         $assertion!(IcebergNamespace, $text);
         $assertion!(MqttTopicName, $text);
@@ -220,6 +224,7 @@ fn bolero_external_names_round_trip_through_every_representation() {
                 PrometheusLabelName,
                 arbitrary.prometheus_label_name()
             );
+            assert_external_name_round_trips!(SnowflakeTableName, arbitrary.snowflake_table_name());
         });
 }
 
@@ -243,6 +248,47 @@ macro_rules! refusal {
             .err()
             .unwrap_or_else(|| panic!("{} accepted {text:?}", stringify!($Type)))
     }};
+}
+
+#[test]
+fn a_snowflake_table_is_one_component_of_up_to_255_characters() {
+    for name in [
+        "Measurements",
+        "device readings",
+        "raw.\"Device\"2026",
+        "it's",
+        "back\\slash\\",
+        "\"",
+        "測定値",
+    ] {
+        let table = SnowflakeTableName::parse(name).expect("the name is one Snowflake component");
+        assert_eq!(table.as_str(), name);
+    }
+    assert!(SnowflakeTableName::parse(&"é".repeat(255)).is_ok());
+    assert_eq!(
+        refusal!(SnowflakeTableName, &"é".repeat(256)),
+        ExternalNameError::TooManyCharacters {
+            max: 255,
+            actual: 256
+        }
+    );
+    assert_eq!(refusal!(SnowflakeTableName, ""), ExternalNameError::Empty);
+    assert_eq!(
+        refusal!(SnowflakeTableName, "device\treadings"),
+        ExternalNameError::InvalidChar { ch: '\t' }
+    );
+    assert_eq!(
+        refusal!(SnowflakeTableName, "device\"\"readings"),
+        ExternalNameError::InvalidSequence {
+            sequence: "two double quotes in a row"
+        }
+    );
+    assert_eq!(
+        refusal!(SnowflakeTableName, "device\\\"readings"),
+        ExternalNameError::InvalidSequence {
+            sequence: "a backslash before a double quote"
+        }
+    );
 }
 
 #[test]
