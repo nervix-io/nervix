@@ -8258,7 +8258,7 @@ tables, the front's ledger of requests, every planned step and the search for ac
 | `node-stop-failed` | The node that was stopped in order ended with another status than 0 |
 | `failed-answers`, `unknown-answers` | A post was answered that its record failed, or that nobody knows what became of it |
 | `unanswered-requests`, `unexpected-answers` | A post ended without an answer, or with any other status or outcome |
-| `refused-outside-stop` | A post was refused although no `STOP` explains it |
+| `refused-outside-stop` | A post was refused although no `STOP` explains it: it was refused before a `STOP` was requested, or it began after its node had completed a post sent since the `START` |
 | `missing-rows`, `duplicate-rows`, `changed-rows` | A table does not hold the record of a completed post, holds a record more than once, or holds it with other values |
 | `unexpected-rows` | A table holds a record whose post was refused, or one that was never posted |
 | `unsettled-writes` | An emitter never learned how one of its inserts ended |
@@ -10100,7 +10100,7 @@ A few soak entries need explanation:
   table](https://app.clickup.com/t/1k5v1m79dcg), on one node and on three, so an emitter that loses,
   repeats or misreports a record while Snowflake's answers break and its graph changes cannot return
   unnoticed. They join soak shards 8 and 11 with 12 and 15 minutes. On a developer worker, runs
-  against a release image of the emitter took under three minutes on one node and under seven on
+  against a release image of the emitter took three to four minutes on one node and about seven on
   three, without the verifier self-check, which a suite runs once for every entry. The first runs on
   the CI worker measure them again.
 - **`full-staging-1` and `full-staging-3`.** The chaos reproduction of [Primitives: Decide whether

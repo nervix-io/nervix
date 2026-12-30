@@ -490,7 +490,9 @@ snowflake_appends_measure() {
 
 # Summarizes the endpoint's answer to every post into CASE_DIR/answers.json, by what the answer says
 # (endpoint-answers.jq). A refusal belongs to a STOP when the post ended after the STOP was requested
-# and began before the node it went to had completed one again. Each step that met posts is listed
+# and began before its node had completed a post sent since the START. Only a completed post's answer
+# proves that the node lets posts in again, not the moment the client began it: that post can reach
+# the node behind later ones that found the route still closed. Each step that met posts is listed
 # with how many the endpoint had let in and not answered yet: while a change was made, and at the
 # moment a stop began.
 snowflake_appends_answers() {
@@ -501,7 +503,7 @@ snowflake_appends_answers() {
         | def sequences($answer): [$posts[] | select(.answer == $answer) | .sequence] | sort;
         def serving_from($since):
             [$posts[] | select(.answer == "completed" and .started_ms >= $since)]
-            | group_by(.target) | map({key: .[0].target, value: (map(.started_ms) | min)}) | from_entries;
+            | group_by(.target) | map({key: .[0].target, value: (map(.at_ms) | min)}) | from_entries;
         [$steps | to_entries[] | select(.value.kind == "stop" or .value.kind == "end")
          | (first($steps[.key + 1:][] | select(.kind == "start")) // null) as $start
          | {from_ms: .value.requested_ms,

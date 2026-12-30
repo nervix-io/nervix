@@ -1082,6 +1082,7 @@ impl EmitterPublishBatch {
 
     /// Resolves `row` as delivered. A row resolves once, so delivering it again changes nothing
     /// and never resolves its acknowledgement a second time.
+    #[inline]
     pub(super) fn mark_delivered(
         &mut self,
         row: usize,
@@ -1134,6 +1135,7 @@ impl EmitterPublishBatch {
 
     /// Records that a retained batch payload, HTTP request or prepared row request carries `row`,
     /// which only the emitter's answer for it resolves from now on.
+    #[inline]
     pub(super) fn mark_prepared(&mut self, row: usize) -> EmitterRuntimeResult<()> {
         let row_count = self.rows.len();
         let state = self.rows.get_mut(row).ok_or_else(|| {
