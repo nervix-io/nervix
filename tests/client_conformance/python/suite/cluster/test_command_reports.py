@@ -1,7 +1,8 @@
-"""The typed reports of a DROP, a STOP, a change of state rows and a SYNC, and the memory warnings of a
-change: what a dropped entity discarded, how a stop ended and what it cut, what each partition
-changed, how far each partition of a domain came, and what a change is planned to need that its
-servers lack. Each test creates its own graph."""
+"""The typed reports of a DROP, a STOP, a change of state rows and a SYNC, the memory warnings of a
+change and the memory report of a domain: what a dropped entity discarded, how a stop ended and what
+it cut, what each partition changed, how far each partition of a domain came, what a change is planned
+to need that its servers lack, and what a graph holds beside what it asked for. Each test creates its
+own graph."""
 
 from __future__ import annotations
 
@@ -196,6 +197,158 @@ def test_memory_warnings_say_what_a_change_needs_that_its_servers_lack(
             ("INGESTOR", "orders_in"): (6000 << 20, False, nx.PlanBasis.REQUEST),
             ("RELAY", "orders"): (1 << 20, True, nx.PlanBasis.MAXIMUM),
         }
+
+
+def graph_with_a_window_and_a_destination(session: nx.Session) -> None:
+    """A window processor that asks for memory and limits its state, for up to three customers, and an
+    emitter that writes what the windows give to an HTTP service. No record reaches either."""
+
+    for statement in (
+        "CREATE SCHEMA purchase ( customer STRING, amount I64 );",
+        "CREATE SCHEMA customer_key ( customer STRING );",
+        "CREATE PARAMETRIZER by_customer SCHEMA customer_key TTL 5m MAX BRANCHES 3 EVICT LRU;",
+        "CREATE RELAY purchases SCHEMA purchase PARAMETRIZED BY by_customer;",
+        "CREATE RELAY largest SCHEMA purchase PARAMETRIZED BY by_customer;",
+        """CREATE WINDOW PROCESSOR per_hundred FROM purchases
+            WIDTH 100 MESSAGES STEP 100 MESSAGES MAX STATE SIZE 1MiB
+            PARAMETRIZED BY by_customer MEMORY REQUEST 2MiB
+            TO largest SET customer = FIRST(input.customer), amount = MAX(input.amount);""",
+        "CREATE HTTP CLIENT billing CONFIG { endpoint = 'http://127.0.0.1:9', timeout_ms = 5000 };",
+        """CREATE HTTP REQUEST EMITTER invoices FROM largest ATTACHED
+            TO billing METHOD 'POST' PATH '/invoices' ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
+            MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY FLUSH IMMEDIATE;""",
+    ):
+        completed(session, statement)
+
+
+def rows_are_measured(session: nx.Session, reorderer: str) -> bool:
+    """Whether every server answered the memory report, every branch was counted and the rows
+    `reorderer` keeps are among what is held."""
+
+    memory = completed(session, "DESCRIBE DOMAIN;").domain_memory
+    assert memory is not None
+    if any(server.unavailable is not None for server in memory.servers):
+        return False
+    if any(branches.counted is None or branches.uncounted for branches in memory.branches):
+        return False
+    return any(
+        node.entity == reorderer and node.totals[0].held.bytes > 0 for node in memory.graph_nodes
+    )
+
+
+def test_a_memory_report_shows_what_a_graph_holds_beside_its_request_and_its_limit(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    assert execute(session, "SHOW NODES;").domain_memory is None
+    domain = f"{cluster.domain}_held_{unique}"
+    completed(session, f"CREATE UNPACED DOMAIN {domain};")
+    with cluster.connect(domain=domain) as owner:
+        graph_with_a_window_and_a_destination(owner)
+        stopped = completed(owner, "DESCRIBE DOMAIN;").domain_memory
+        assert stopped is not None
+        (branches,) = stopped.branches
+        assert isinstance(branches, nx.LiveBranches)
+        assert (branches.parametrizer, branches.max_branches) == ("by_customer", 3)
+        # A stopped domain has no live branches to count.
+        assert branches.counted is None
+        completed(owner, "START;")
+        with rows_held_by_a_reorderer(owner, domain, unique) as reorderer:
+            wait_until(
+                lambda: rows_are_measured(owner, reorderer), "the measured rows of the reorderer"
+            )
+            # ANCHOR: domain_memory
+            memory = completed(owner, "DESCRIBE DOMAIN;").domain_memory
+            assert isinstance(memory, nx.DomainMemory)
+            nodes = {(node.entity_kind, node.entity): node for node in memory.graph_nodes}
+
+            # The window asks for 2 MiB for each branch, and its parametrizer allows three.
+            window = nodes["WINDOW PROCESSOR", "per_hundred"]
+            assert isinstance(window, nx.GraphNodeMemory)
+            assert isinstance(window.plan, nx.GraphNodePlan)
+            assert (window.plan.request_bytes, window.plan.planned.bytes) == (2 << 20, 6 << 20)
+            for on_server in window.servers:
+                assert isinstance(on_server, nx.GraphNodeOnServer)
+                # Without an answer there is nothing to show, and no figure of another time either.
+                assert on_server.holdings is not None, on_server.server
+                for holdings in on_server.holdings:
+                    (limited,) = holdings.limits
+                    assert isinstance(limited, nx.LimitedUse)
+                    assert limited.resource == nx.LimitedResource.WINDOW_STATE
+                    assert limited.fullest_bytes <= limited.limit_bytes == 1 << 20
+
+            # The reorderer keeps two rows. Everything it holds is measured.
+            (held,) = nodes["REORDERER", reorderer].totals
+            assert held.memory_class == nx.PhysicalMemoryClass.HOST
+            assert held.held.bytes > 0 and not held.held.at_least
+
+            # Nobody measures the request an HTTP client sends, so the figure is a lower bound. The
+            # answers it reads are measured, and there are none.
+            (on_server,) = nodes["EMITTER", "invoices"].servers
+            assert on_server.holdings is not None, on_server.server
+            (holdings,) = on_server.holdings
+            assert holdings.held.at_least
+            buffers = {buffer.buffer: buffer for buffer in holdings.buffers}
+            assert buffers["request_body"].held_bytes is None
+            assert buffers["response_body"].held_bytes == 0
+            # ANCHOR_END: domain_memory
+
+            for node in memory.graph_nodes:
+                # Nothing is planned for a parametrizer, which holds what its live branches cost.
+                assert (node.plan is None) == (node.entity_kind == "PARAMETRIZER"), node.entity
+                on_servers = 0
+                for on_server in node.servers:
+                    assert on_server.holdings is not None, (node.entity, on_server.server)
+                    for holdings in on_server.holdings:
+                        assert isinstance(holdings, nx.GraphNodeHoldings)
+                        assert holdings.memory.memory_class == nx.PhysicalMemoryClass.HOST
+                        assert holdings.held.bytes == holdings.own_bytes + holdings.shared_bytes
+                        on_servers += holdings.held.bytes
+                assert [total.held.bytes for total in node.totals] == [on_servers], node.entity
+            assert window.plan.basis == nx.PlanBasis.REQUEST
+            assert window.plan.maximum.bytes >= 3 << 20
+            (on_server,) = window.servers
+            assert on_server.planned is not None and on_server.holdings is not None
+            assert (on_server.planned.bytes, on_server.planned.at_least) == (6 << 20, False)
+            # No customer bought anything yet, so no copy of the window runs.
+            (holdings,) = on_server.holdings
+            (limited,) = holdings.limits
+            assert (limited.copies, limited.used_bytes) == (0, 0)
+            reordering = nodes["REORDERER", reorderer].plan
+            assert reordering is not None and reordering.request_bytes is None
+            for name, buffer in buffers.items():
+                assert isinstance(buffer, nx.ConnectorBuffer)
+                assert (buffer.connector, buffer.entity) == ("HTTP", "REQUEST"), name
+                # What bounds a buffer is told only where nobody measures it.
+                assert (buffer.bounded_by is None) == (buffer.held_bytes is not None), name
+
+            (total,) = memory.totals
+            assert isinstance(total, nx.MemoryTotal)
+            assert isinstance(total.held, nx.MeasuredMemory)
+            assert total.memory_class == nx.PhysicalMemoryClass.HOST
+            assert total.held.at_least and total.held.bytes >= held.held.bytes
+            on_servers = 0
+            for server in memory.servers:
+                assert isinstance(server, nx.ServerMemory)
+                assert server.unavailable is None, server.server
+                reading = server.reading
+                assert isinstance(reading, nx.ServerReading)
+                assert reading.held_bytes <= reading.data_limit_bytes
+                assert isinstance(reading.room, nx.MemoryRoom)
+                (in_ram,) = reading.memories
+                assert isinstance(in_ram, nx.HeldInMemory)
+                assert isinstance(in_ram.memory, nx.PhysicalMemory)
+                assert in_ram.memory.memory_class == nx.PhysicalMemoryClass.HOST
+                assert (in_ram.memory.gpu, in_ram.memory.gpu_instance) == (None, None)
+                on_servers += in_ram.held.bytes
+            assert on_servers == total.held.bytes
+            (branches,) = memory.branches
+            assert branches.counted == 0
+            for uncounted in branches.uncounted:
+                assert isinstance(uncounted, nx.UncountedPartitions)
+                raise AssertionError(
+                    f"{uncounted.reason} {uncounted.partitions} {uncounted.server} {uncounted.detail}"
+                )
+            assert memory.crowded == []
 
 
 def readings_seen_by_a_deduplicator(session: nx.Session, domain: str, unique: str) -> str:

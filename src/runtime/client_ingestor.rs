@@ -2234,9 +2234,11 @@ impl ClientIntake {
             max_rows: NonZeroUsize::new(job.max_batch_rows.get().arch_into())
                 .assured("an attachment grants a positive row limit"),
         };
-        let decoding = self
-            .schema
-            .decode_client_batch(self.runtime.executor(), job.body, limits);
+        let decoding = self.schema.decode_client_batch(
+            self.request.context.handles.executor(),
+            job.body,
+            limits,
+        );
         let Some(decoded) = until_stopped(stop, std::pin::pin!(decoding)).await else {
             return (
                 AdmissionResult::Refused {
@@ -2285,7 +2287,7 @@ impl ClientIntake {
             let metadata = IngestMetadataRow::headers(&nervix_connector::NoIngestHeaders, &fields);
             let payloads = vec![metadata; row_count_usize];
             let run = ProgramRun {
-                executor: self.runtime.executor(),
+                executor: self.request.context.handles.executor(),
                 now: actual_utc_now(),
                 ack_timing: self.request.context.handles.remote_ack_timing(),
             };

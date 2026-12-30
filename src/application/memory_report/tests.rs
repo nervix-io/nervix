@@ -1,15 +1,18 @@
 //! Tests of the lines an operator reads about the memory of a graph.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AssessedNode, ClusterNodeIncarnation, CrowdedParametrizer, HeldMemoryReport, HeldPer,
-    HoldingLimit, Measured, MemoryFigure, MemoryRequest, MemoryRoom, MemoryRoomBound,
-    MissingMemoryFigure, ModelKind, ModelName, NodeMemoryPlan, NodeMemoryPlanParts,
-    NodeMemoryReading, NodeRef, ParametrizerName, PlannedHolding, PlannedHoldingKind,
+    AssessedNode, BufferMeasurement, BufferMemory, ClusterNodeIncarnation, ClusterNodeName,
+    CrowdedParametrizer, DomainHoldings, GraphNodeHoldings, HeldMemoryReport, HeldPer,
+    HoldingLimit, LiveBranchCount, LiveBranches, Measured, MeasuredMemory, MemoryFigure,
+    MemoryRequest, MemoryRoom, MemoryRoomBound, MissingMemoryFigure, ModelKind, ModelName,
+    NodeHoldings, NodeMemoryPlan, NodeMemoryPlanParts, NodeMemoryReading, NodeRef,
+    ParametrizerName, PhysicalHoldings, PhysicalMemoryId, PlannedHolding, PlannedHoldingKind,
     PlannedServerRoom, PlannedUnitRange, PlannedUnitRun, PlannedUnits, RelayName, RunningCopies,
-    Timestamp, UnitsOnServer, UnlimitedHolding, UnmeasuredReason,
+    ServerDomainMemory, Timestamp, Uncounted, UncountedPartitions, UnitsOnServer, UnlimitedHolding,
+    UnmeasuredReason,
 };
 use nonzero_ext::nonzero;
 
@@ -396,19 +399,30 @@ fn an_assessment_shows_how_each_figure_comes_about_and_what_it_comes_to_on_each_
     );
 }
 
-/// A server whose graphs hold 12 MiB of the 1 GiB of Data it has.
-fn holding() -> InspectedNodeMemory {
-    InspectedNodeMemory::Reported(NodeMemoryReading {
-        incarnation: ClusterNodeIncarnation::new(1),
-        observed_at: Timestamp::from_unix_nanos(1),
-        held: HeldMemoryReport {
-            total_bytes: mebibytes(12),
-            lines: Vec::new(),
+/// A server whose graphs hold 12 MiB of the 1 GiB of Data it has, and `holdings` of it for this
+/// one.
+fn holding(holdings: DomainHoldings) -> ServerDomainMemory {
+    ServerDomainMemory::Reported {
+        node: NodeMemoryReading {
+            incarnation: ClusterNodeIncarnation::new(1),
+            observed_at: Timestamp::from_unix_nanos(1),
+            held: HeldMemoryReport {
+                total_bytes: mebibytes(12),
+                lines: Vec::new(),
+            },
+            data_limit_bytes: nonzero!(1_073_741_824u64),
+            available_ram_bytes: Measured::Value(mebibytes(4_096)),
+            control_groups: Measured::Value(Vec::new()),
         },
-        data_limit_bytes: nonzero!(1_073_741_824u64),
-        available_ram_bytes: Measured::Value(mebibytes(4_096)),
-        control_groups: Measured::Value(Vec::new()),
-    })
+        holdings,
+    }
+}
+
+fn gone() -> ServerDomainMemory {
+    ServerDomainMemory::Unavailable {
+        reason: "the node is not live".to_string(),
+        replicas: Default::default(),
+    }
 }
 
 fn live(count: LiveBranchCount) -> LiveBranches {
@@ -422,18 +436,16 @@ fn live(count: LiveBranchCount) -> LiveBranches {
 /// The lines of a description from the first one about what is counted and measured now.
 fn lines_about_now(
     branches: LiveBranches,
-    servers: BTreeMap<ClusterNodeName, InspectedNodeMemory>,
+    servers: BTreeMap<ClusterNodeName, ServerDomainMemory>,
 ) -> Vec<String> {
-    let placed = PlacedMemory {
+    let memory = DomainMemory {
         plans: vec![first_notifications()],
         crowded: Vec::new(),
+        branches: vec![branches],
+        servers,
     };
-    let text = DomainMemoryText {
-        placed: &placed,
-        branches: &[branches],
-        servers: &servers,
-    };
-    text.lines()
+    DomainMemoryText { memory: &memory }
+        .lines()
         .into_iter()
         .skip_while(|line| line != "memory now:")
         .collect()
@@ -442,22 +454,32 @@ fn lines_about_now(
 #[test]
 fn a_domain_shows_its_plan_apart_from_the_branches_and_the_memory_of_this_moment() {
     let request = MemoryRequest::new(nonzero!(2_097_152u64));
-    let placed = PlacedMemory {
+    let relay = GraphNodeHoldings {
+        node: node(ModelKind::Relay, "first_notifications"),
+        memory: PhysicalMemoryId::HostRam,
+        holdings: NodeHoldings {
+            shared_bytes: mebibytes(8),
+            ..NodeHoldings::NOTHING
+        },
+    };
+    let holdings = DomainHoldings {
+        memories: vec![PhysicalHoldings {
+            memory: PhysicalMemoryId::HostRam,
+            measured: MeasuredMemory::Exactly(mebibytes(8)),
+        }],
+        nodes: vec![relay],
+    };
+    let memory = DomainMemory {
         plans: vec![first_seen(Some(request)), first_notifications()],
         crowded: vec![crowded()],
-    };
-    let branches = [live(LiveBranchCount::Running {
-        counted: 12,
-        uncounted: BTreeMap::new(),
-    })];
-    let servers = BTreeMap::from([(server("node-1"), holding())]);
-    let text = DomainMemoryText {
-        placed: &placed,
-        branches: &branches,
-        servers: &servers,
+        branches: vec![live(LiveBranchCount::Running {
+            counted: 12,
+            uncounted: Vec::new(),
+        })],
+        servers: BTreeMap::from([(server("node-1"), holding(holdings))]),
     };
     assert_eq!(
-        text.lines(),
+        DomainMemoryText { memory: &memory }.lines(),
         [
             "memory plan:",
             "  deduplicator first_seen: planned 4000MiB, by MEMORY REQUEST 2MiB for each branch \
@@ -475,7 +497,61 @@ fn a_domain_shows_its_plan_apart_from_the_branches_and_the_memory_of_this_moment
             "  server node-1: planned 4001MiB",
             "memory now:",
             "  live branches of by_tenant: 12, MAX BRANCHES 2000",
+            "  deduplicator first_seen: holds 0B; planned 4000MiB",
+            "  relay first_notifications: holds 8MiB, all of it shared; planned 1MiB",
             "  server node-1: all domains hold 12MiB, room 1012MiB limited by data",
+            "    this domain holds 8MiB in RAM",
+            "  its servers together hold 8MiB in RAM",
+        ]
+    );
+}
+
+#[test]
+fn a_domain_without_a_plan_shows_only_what_a_server_still_holds_for_it() {
+    let empty = DomainMemory {
+        plans: Vec::new(),
+        crowded: Vec::new(),
+        branches: Vec::new(),
+        servers: BTreeMap::new(),
+    };
+    assert!(DomainMemoryText { memory: &empty }.lines().is_empty());
+    // An ingestor that was dropped while its connector still holds what it had read.
+    let ingestor = GraphNodeHoldings {
+        node: node(ModelKind::Ingestor, "orders"),
+        memory: PhysicalMemoryId::HostRam,
+        holdings: NodeHoldings {
+            own_bytes: mebibytes(1),
+            buffers: vec![BufferMemory {
+                connector: "PULSAR".to_string(),
+                entity: "TOPIC".to_string(),
+                buffer: "receive_queue".to_string(),
+                measurement: BufferMeasurement::Unknown {
+                    bounded_by: "a queue of 1000 messages".to_string(),
+                },
+            }],
+            ..NodeHoldings::NOTHING
+        },
+    };
+    let holdings = DomainHoldings {
+        memories: vec![PhysicalHoldings {
+            memory: PhysicalMemoryId::HostRam,
+            measured: MeasuredMemory::AtLeast(mebibytes(1)),
+        }],
+        nodes: vec![ingestor],
+    };
+    let left = DomainMemory {
+        servers: BTreeMap::from([(server("node-1"), holding(holdings))]),
+        ..empty
+    };
+    assert_eq!(
+        DomainMemoryText { memory: &left }.lines(),
+        [
+            "memory now:",
+            "  ingestor orders: holds at least 1MiB",
+            "    PULSAR TOPIC receive_queue: not measured, a queue of 1000 messages",
+            "  server node-1: all domains hold 12MiB, room 1012MiB limited by data",
+            "    this domain holds at least 1MiB in RAM",
+            "  its servers together hold at least 1MiB in RAM: 1 buffer not measured",
         ]
     );
 }
@@ -485,50 +561,49 @@ fn a_stopped_domain_has_no_live_branches() {
     assert_eq!(
         lines_about_now(
             live(LiveBranchCount::Stopped),
-            BTreeMap::from([(server("node-1"), holding())])
+            BTreeMap::from([(server("node-1"), holding(DomainHoldings::nothing()))])
         ),
         [
             "memory now:",
             "  live branches of by_tenant: none while the domain is stopped, MAX BRANCHES 2000",
+            "  relay first_notifications: holds 0B; planned 1MiB",
             "  server node-1: all domains hold 12MiB, room 1012MiB limited by data",
+            "    this domain holds 0B in RAM",
+            "  its servers together hold 0B in RAM",
         ]
     );
 }
 
 #[test]
 fn what_nobody_could_count_or_measure_says_why() {
-    let uncounted = BTreeMap::from([
-        (Uncounted::WithoutServer, nonzero!(1u64)),
-        (
-            Uncounted::Unanswered {
+    let not_installed = |name: &str, partitions| UncountedPartitions {
+        because: Uncounted::NotInstalled {
+            server: server(name),
+        },
+        partitions,
+    };
+    let uncounted = vec![
+        UncountedPartitions {
+            because: Uncounted::WithoutServer,
+            partitions: nonzero!(1u64),
+        },
+        UncountedPartitions {
+            because: Uncounted::Unanswered {
                 server: server("node-2"),
                 reason: "the node is not live".to_string(),
             },
-            nonzero!(2u64),
-        ),
-        (
-            Uncounted::NotInstalled {
-                server: server("node-3"),
-            },
-            nonzero!(1u64),
-        ),
-        (
-            Uncounted::NotInstalled {
-                server: server("node-4"),
-            },
-            nonzero!(3u64),
-        ),
-    ]);
-    let gone = InspectedNodeMemory::Unavailable {
-        reason: "the node is not live".to_string(),
-    };
+            partitions: nonzero!(2u64),
+        },
+        not_installed("node-3", nonzero!(1u64)),
+        not_installed("node-4", nonzero!(3u64)),
+    ];
     assert_eq!(
         lines_about_now(
             live(LiveBranchCount::Running {
                 counted: 7,
                 uncounted,
             }),
-            BTreeMap::from([(server("node-2"), gone)])
+            BTreeMap::from([(server("node-1"), gone()), (server("node-2"), gone())])
         ),
         [
             "memory now:",
@@ -537,7 +612,10 @@ fn what_nobody_could_count_or_measure_says_why() {
             "    2 partitions on node-2 not counted: the node is not live",
             "    1 partition on node-3 not counted: node-3 has yet to install it",
             "    3 partitions on node-4 not counted: node-4 has yet to install them",
+            "  relay first_notifications: not known; planned 1MiB",
+            "  server node-1: not known: the node is not live",
             "  server node-2: not known: the node is not live",
+            "  its servers together hold at least 0B in RAM: 2 servers not known",
         ]
     );
 }

@@ -57,14 +57,14 @@ impl From<&nervix_models::MemoryRoomBound> for MemoryRoomBound {
     }
 }
 
-/// An amount of memory a change is planned to need.
+/// An amount of memory a graph is planned to need.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlannedMemory {
     planned: nervix_models::PlannedMemory,
 }
 
 impl PlannedMemory {
-    fn new(planned: nervix_models::PlannedMemory) -> Self {
+    pub(crate) fn new(planned: nervix_models::PlannedMemory) -> Self {
         Self { planned }
     }
 
@@ -79,13 +79,17 @@ impl PlannedMemory {
     }
 }
 
-/// The room a server had for more memory when the change was planned.
+/// The room a server had for more memory when it was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryRoom {
     room: nervix_models::MemoryRoom,
 }
 
 impl MemoryRoom {
+    pub(crate) fn new(room: nervix_models::MemoryRoom) -> Self {
+        Self { room }
+    }
+
     pub fn bytes(&self) -> u64 {
         self.room.bytes
     }
@@ -175,9 +179,7 @@ impl ServerShortfall {
             .unwrap_or(nervix_models::PlannedMemory::NOTHING);
         Self {
             server: shortfall.server.clone(),
-            room: MemoryRoom {
-                room: shortfall.room.clone(),
-            },
+            room: MemoryRoom::new(shortfall.room.clone()),
             planned: PlannedMemory::new(shortfall.planned()),
             short_by: PlannedMemory::new(short_by),
             nodes,
@@ -243,6 +245,10 @@ pub struct CrowdedParametrizer {
 }
 
 impl CrowdedParametrizer {
+    pub(crate) fn new(crowded: nervix_models::CrowdedParametrizer) -> Self {
+        Self { crowded }
+    }
+
     pub fn parametrizer(&self) -> &str {
         self.crowded.parametrizer.as_str()
     }
@@ -287,9 +293,8 @@ impl MemoryWarnings {
         let crowded = warnings
             .crowded
             .iter()
-            .map(|crowded| CrowdedParametrizer {
-                crowded: crowded.clone(),
-            })
+            .cloned()
+            .map(CrowdedParametrizer::new)
             .collect();
         Self {
             captured: Arc::new(CapturedMemoryWarnings {

@@ -48,7 +48,7 @@ use super::{
         WindowProcessorStateSnapshot, WindowPublishedSnapshot, WindowSnapshotError,
         WindowSnapshotSchemas, decode_window_processor_layout, layout::WindowCheckpointLayout,
     },
-    window_state_charge::WindowStateCharge,
+    window_state_charge::{WindowChargeRule, WindowStateCharge},
 };
 
 mod counts;

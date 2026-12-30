@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 use ahash::HashMap;
 use futures_util::FutureExt as _;
+use nervix_execution::{DataExtra, DataKind};
 use nervix_models::{Model, ScheduledNodes, Timestamp};
 use nervix_primitives::time::timeout;
 
@@ -179,6 +180,18 @@ impl Route {
         class: MessageErrorClass,
         amount: i64,
     ) -> Failed {
+        self.fail_on(self.runtime.executor(), arms, class, amount)
+            .await
+    }
+
+    /// Offers an error of `class` on one row of a unit that runs through `executor`.
+    async fn fail_on(
+        &self,
+        executor: &Executor,
+        arms: Option<ErrorArmsSite>,
+        class: MessageErrorClass,
+        amount: i64,
+    ) -> Failed {
         let (acks, completion) = AckSet::root();
         let at = Timestamp::from_unix_nanos(1);
         let error = raised_message_error(
@@ -193,6 +206,7 @@ impl Route {
         let outcome = self
             .runtime
             .handle_structured_message_error(MessageErrorHandling {
+                executor,
                 routing: Some(&self.routing),
                 domain: &self.domain,
                 node_kind: ModelKind::Junction,
@@ -244,6 +258,7 @@ impl Route {
         let mut handling =
             std::pin::pin!(self.runtime.handle_structured_message_error_until_dropped(
                 MessageErrorHandling {
+                    executor,
                     routing: Some(&self.routing),
                     domain: &self.domain,
                     node_kind: ModelKind::Junction,
@@ -626,6 +641,7 @@ async fn runtime_report_chain_arm_failure_event_and_negative_acknowledgement() {
     let outcome = route
         .runtime
         .handle_structured_message_error(MessageErrorHandling {
+            executor: route.runtime.executor(),
             routing: Some(&route.routing),
             domain: &route.domain,
             node_kind: ModelKind::Junction,
@@ -746,5 +762,65 @@ async fn a_drop_ends_an_arms_send_and_releases_every_share_it_split_its_row_into
     );
     assert_eq!(route.reported(), []);
     assert_eq!(executor.snapshot().data_path.waiting, 0);
+    route.stop().await;
+}
+
+/// An arm waits for room as the node's own work does, also while a quiesce holds the unit whose row
+/// failed: it takes nothing of the room the quiesce adds for that unit's own work.
+#[nervix_primitives::test]
+async fn an_arm_takes_no_room_of_the_quiesce_that_holds_its_unit() {
+    let executor = crate::runtime::test_fixtures::single_worker_executor();
+    let runtime = Runtime::with_environment(
+        RuntimeEnvironment::transient(executor.clone()),
+        RuntimeSettings::default(),
+    )
+    .assured("the test executor is valid");
+    let mut route = Route::with_arms_on(
+        "ON EVALUATION ERROR WHERE input.amount > 0 SEND TO failed SET reason = error.message, \
+         amount = input.amount",
+        runtime,
+        crate::runtime::test_fixtures::offloaded_vm_settings(),
+    );
+    let calculate = NodeRef::new(ModelKind::Junction, route.node.clone());
+    let quiesce = route
+        .runtime
+        .node_quiesce_counters(&route.domain, calculate);
+    let unit = route.runtime.unit_executor(&quiesce);
+    let limits = executor.data_limits();
+    let _data = executor
+        .try_reserve(DataKind::Source, limits.data.as_u64())
+        .assured("an idle node has all of Data");
+    let accepted = executor
+        .try_reserve(DataKind::Completion, limits.completion_extra.as_u64())
+        .assured("nothing else asks for the extra of accepted work");
+    let _held = quiesce.engage_quiesce();
+
+    let failed = {
+        let site = Some(ErrorArmsSite::Route(0));
+        let mut handling =
+            std::pin::pin!(route.fail_on(&unit, site, MessageErrorClass::EVALUATION, 4));
+        let waited = timeout(OBSERVATION, async {
+            loop {
+                if futures_util::poll!(handling.as_mut()).is_ready() {
+                    return false;
+                }
+                if executor.data_memory().waiting_of(DataKind::Completion) > 0 {
+                    return true;
+                }
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .assured("the arm reaches its wait for room within the observation window");
+        assert!(waited, "the arm's condition waits while the node is full");
+        drop(accepted);
+        timeout(OBSERVATION, handling)
+            .await
+            .assured("the arm goes on once the node has room")
+    };
+    failed.resolves_as_acknowledged().await;
+    assert_eq!(route.sent("failed").await, "the order cannot be computed");
+    let memory = executor.data_memory();
+    assert_eq!(memory.extra_grants_of(DataExtra::Quiesce), 0);
     route.stop().await;
 }

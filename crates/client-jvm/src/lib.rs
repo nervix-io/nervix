@@ -73,6 +73,7 @@ mod clocks;
 mod cluster_status;
 mod command_reports;
 mod completion;
+mod domain_memory;
 mod endpoints;
 mod entity_labels;
 mod events;

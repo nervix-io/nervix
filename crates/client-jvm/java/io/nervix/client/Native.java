@@ -154,6 +154,7 @@ final class Native {
     static native Object[] outcomeStopReport(long handle);
     static native Object[] outcomeStateChange(long handle);
     static native Object[] outcomeMemoryWarnings(long handle);
+    static native Object[] outcomeDomainMemory(long handle);
     static native Object[] outcomeClusterStatus(long handle);
     static native Object[] outcomeSyncReport(long handle);
     static native long outcomeEntityLabels(long handle);

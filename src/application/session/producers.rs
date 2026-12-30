@@ -57,7 +57,8 @@ use nervix_interconnect::{ClientEndpoint, ClientEndpointEntity};
 use nervix_models::{
     ClientOutcomeUncertainty, ClientProducerEndReason, ClientProducerGrant, ClientProducerRefusal,
     ClientSubmissionOutcome, ClientSubmissionRefusal, ClientSubmissionRows, ClusterNodeName,
-    DomainStatus, HeldMemoryHolder, IngestorInput, MAX_CLIENT_PRODUCERS_PER_SESSION, UserName,
+    DomainNodeRef, DomainNodeUnitRef, DomainStatus, HeldMemoryHolder, IngestorInput,
+    MAX_CLIENT_PRODUCERS_PER_SESSION, ModelKind, UserName,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, blocking::Mutex, mpsc, watch};
 use nervix_recovery::{Discarded as _, NoReceiver as _};
@@ -101,7 +102,9 @@ struct OpenProducer {
     commands: mpsc::UnboundedSender<PumpCommand>,
     /// Where the producer's credits need memory besides this node's own share.
     route: CreditRoute,
-    /// The node's `ingest` line, which shows this node's share of each credit while it is held.
+    /// Reserves this node's share of each credit, which counts for the ingestor the producer feeds.
+    executor: Executor,
+    /// The ingestor's `ingest` line, which shows this node's share of each credit while it is held.
     ingest: HeldLine,
 }
 
@@ -274,7 +277,9 @@ enum CreditRouting {
 /// What reserving one credit's memory needs, away from the receive loop and the pump.
 struct ReservingCredit {
     route: CreditRoute,
-    /// Shows this node's share in the node's held memory while it is held.
+    /// Reserves this node's share for the ingestor the producer feeds.
+    executor: Executor,
+    /// Shows this node's share in the ingestor's held memory while it is held.
     ingest: HeldLine,
     commands: mpsc::UnboundedSender<PumpCommand>,
     released: CancellationToken,
@@ -283,15 +288,10 @@ struct ReservingCredit {
 impl ReservingCredit {
     /// Reserves the credit's memory on every node its batch will reach, waiting while memory is
     /// short, and hands the outcome to the producer's pump. The wait ends when the pump stops.
-    async fn hold(
-        self,
-        executor: Executor,
-        local_node: ClusterNodeName,
-        request: RequestId,
-        bytes: NonZeroU64,
-    ) {
+    async fn hold(self, local_node: ClusterNodeName, request: RequestId, bytes: NonZeroU64) {
         let ReservingCredit {
             route,
+            executor,
             ingest,
             commands,
             released,
@@ -489,6 +489,7 @@ impl SessionProducers {
             if open.commands.send(command).is_ok() {
                 return CreditRouting::Reserving(ReservingCredit {
                     route: open.route.clone(),
+                    executor: open.executor.clone(),
                     ingest: open.ingest.clone(),
                     commands: open.commands.clone(),
                     released: open.credit.released.clone(),
@@ -637,19 +638,20 @@ impl SessionProducers {
         // The producer accepts credit requests and batches before its reply is queued: a client
         // sends the first one only after reading that reply, which the transport takes after it is
         // queued.
-        let ingest = shared
+        let fed = DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, &ingestor);
+        let executor = shared
             .service
             .inner
             .runtime
-            .executor()
-            .held_memory()
-            .line(HeldMemoryHolder::Ingest);
+            .executor_for_unit(&DomainNodeUnitRef::single(fed));
+        let ingest = executor.held_memory().line(HeldMemoryHolder::Ingest);
         self.insert(
             producer,
             OpenProducer {
                 credit: credit.clone(),
                 commands,
                 route: route.credit_route(),
+                executor,
                 ingest,
             },
         );
@@ -982,12 +984,11 @@ impl SessionShared {
         let ProducerCreditRequest { producer, bytes } = request;
         match self.producers.route_credit(producer, request_id, bytes) {
             CreditRouting::Reserving(reserving) => {
-                let executor = self.service.inner.runtime.executor().clone();
                 let local_node = self.service.inner.consensus.local_node_id().clone();
                 self.service
                     .inner
                     .service_tasks
-                    .spawn(reserving.hold(executor, local_node, request_id, bytes));
+                    .spawn(reserving.hold(local_node, request_id, bytes));
             }
             CreditRouting::Violated => {}
             CreditRouting::TooLarge { largest } => {

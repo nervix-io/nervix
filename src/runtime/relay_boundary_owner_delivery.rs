@@ -487,6 +487,13 @@ impl RelayBoundaryServices {
             .await
     }
 
+    /// `executor`, counting for the relay: the delivery of rows the relay itself has, which no
+    /// producer and no owner task here sends, reserves through it. It admits as `executor` does. A
+    /// delivery that needs it resolves it once.
+    pub(in crate::runtime) fn executor_for_relay(&self, executor: &Executor) -> Executor {
+        executor.counting_for(self.fanout.held_messages().memory())
+    }
+
     /// Moves `batch` on to the owner of `unit` on another node: another node delivered it to the
     /// relay's owner here, and the route moved the owner before this node's buffer took it in. The
     /// relay already accepted the batch, so it passes this node's gates as the owner's fan-out does,

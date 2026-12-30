@@ -38,6 +38,7 @@ use super::{
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
     snapshot_staging::SnapshotStaging,
+    window_state_charge::{WindowChargeRule, WindowStateCharge},
 };
 
 /// One row a published window retains as shared Arrow views of its input and arguments.
@@ -73,7 +74,11 @@ pub(super) struct WindowProcessorStateSnapshot {
     /// Private heap storage of the live state as of this publication. Checkpoints only persist
     /// the state needed for recovery, so a decoded copy starts without a live owner's reading.
     pub(super) live_private_bytes: u64,
-    pub(super) retained: Option<Arc<super::state_memory::ObserveStateMemory>>,
+    /// How the live window's admission counts its rows against `MAX STATE SIZE`. None for a window
+    /// without that limit, and for a decoded copy that no window continues from.
+    pub(super) charge: Option<WindowChargeRule>,
+    /// None for a copy that no node reads the memory of.
+    pub(super) retained: Option<RetainedColumns>,
     pub(super) private: Option<nervix_execution::HeldBytes>,
     pub(super) entries: Vec<WindowEntrySnapshot>,
     pub(super) next_sequence: u64,
@@ -84,6 +89,16 @@ pub(super) struct WindowProcessorStateSnapshot {
     /// When the snapshot task persists this copy. A checkpoint never carries it: a decoded copy
     /// is already persisted.
     pub(super) pace: WindowSavePace,
+}
+
+/// The columns of a published window, which never change. They were measured once, as the window was
+/// published, for every reading that finds it.
+#[derive(Debug, Clone)]
+pub(super) struct RetainedColumns {
+    columns: Arc<super::state_memory::StateColumns>,
+    /// Shows them for as long as a save or a reader keeps the copy, also once the window has
+    /// published another.
+    _observation: Arc<super::state_memory::ObserveStateMemory>,
 }
 
 /// Whether a window copy holds every row its window confirmed to a source.
@@ -524,29 +539,58 @@ impl WindowProcessorStateSnapshot {
     fn retain_memory(
         &mut self,
         line: Option<&nervix_execution::HeldLine>,
-        observations: Option<&super::state_memory::StateMemoryObservations>,
+        observations: Option<&super::state_memory::UnitStateObservations>,
     ) {
         self.private = line.map(|line| line.hold(self.private_snapshot_bytes()));
         if let Some(observations) = observations {
-            let mut columns = super::state_memory::StateMemoryMeasure::default();
-            self.measure_columns(&mut columns);
-            self.retained = Some(Arc::new(observations.observe(None, move |memory| {
-                memory.include(&columns);
-            })));
+            let columns = Arc::new(self.columns());
+            let captured = columns.clone();
+            let observation =
+                observations.observe(super::state_memory::StateReading::Captured, move |memory| {
+                    memory.include_measured(captured.clone());
+                });
+            self.retained = Some(RetainedColumns {
+                columns,
+                _observation: Arc::new(observation),
+            });
         }
     }
 
-    fn measure_columns(&self, memory: &mut super::state_memory::StateMemoryMeasure) {
+    fn columns(&self) -> super::state_memory::StateColumns {
+        let mut columns = super::state_memory::StateColumns::default();
         let mut inputs = ahash::HashSet::default();
         let mut arguments = ahash::HashSet::default();
         for entry in &self.entries {
             if inputs.insert(Arc::as_ptr(entry.record.batch())) {
-                memory.include_input(entry.record.batch());
+                columns.include_input(entry.record.batch());
             }
             if arguments.insert(Arc::as_ptr(entry.arguments.batch())) {
-                memory.include_argument_batch(entry.arguments.batch());
+                columns.include_argument_batch(entry.arguments.batch());
             }
         }
+        columns
+    }
+
+    fn measure_columns(&self, memory: &mut super::state_memory::StateMemoryMeasure) {
+        let columns = match &self.retained {
+            Some(retained) => retained.columns.clone(),
+            None => Arc::new(self.columns()),
+        };
+        memory.include_measured(columns);
+    }
+
+    /// What the window counts against its `MAX STATE SIZE` with the rows of this copy, as its
+    /// admission counts them. None where [`Self::charge`] is.
+    fn charged_bytes(&self) -> Option<u64> {
+        use meticulous::ResultExt as _;
+
+        let mut charge = WindowStateCharge::new(self.charge?);
+        for entry in &self.entries {
+            charge.admit_published(entry);
+        }
+        let bytes = u64::try_from(charge.bytes())
+            .assured("the memory of a window's rows, counted a few times over, fits u64");
+        Some(bytes)
     }
 
     fn claim_restored_buffers(&self, executor: &Executor) {
@@ -1036,6 +1080,7 @@ pub(in crate::runtime) async fn decode_window_processor_layout(
     }
     let snapshot = WindowProcessorStateSnapshot {
         live_private_bytes: 0,
+        charge: None,
         retained: None,
         private: None,
         entries,
@@ -1071,6 +1116,17 @@ impl Generation<Option<WindowPublishedSnapshot>> {
             None => {}
         }
     }
+
+    /// States what the branch counts against the `MAX STATE SIZE` of the window it published. Of a
+    /// saved window that no task has opened yet, only the size of the saved copy is known.
+    fn measure_charge(&self, memory: &mut super::state_memory::StateMemoryMeasure) {
+        if let Some(published) = &self.value
+            && let Some(window) = published.rows()
+            && let Some(bytes) = window.charged_bytes()
+        {
+            memory.count_against_limit(bytes);
+        }
+    }
 }
 
 impl ReplicatedWindowProcessorState {
@@ -1079,9 +1135,14 @@ impl ReplicatedWindowProcessorState {
         initial: Option<PersistedRuntimeStateEntry>,
         runtime: &super::Runtime,
     ) -> Self {
-        let line = super::state_memory::line(runtime.executor());
-        Self::from_checkpoint(placement, initial, Some(&line))
-            .account(runtime, Generation::measure_memory)
+        let line = runtime.state_line(&placement.unit_ref());
+        Self::from_checkpoint(placement, initial, Some(&line)).account(
+            runtime,
+            |generation, memory| {
+                generation.measure_memory(memory);
+                generation.measure_charge(memory);
+            },
+        )
     }
 
     /// The window state of `placement`, publishing `initial` as its sealed snapshot. The snapshot
@@ -1193,6 +1254,7 @@ impl ReplicatedWindowProcessorState {
             && self.held_state.is_some()
         {
             snapshot.live_private_bytes = state.restored_private_state_bytes();
+            snapshot.charge = WindowChargeRule::limiting(plan);
             snapshot.retain_memory(self.held_state.as_ref(), self.state_observations.as_ref());
             self.generations.replace_at_revision(
                 &published,
@@ -1363,6 +1425,7 @@ impl ReplicatedWindowProcessorState {
             None => encode_window_processor_snapshot(
                 &WindowProcessorStateSnapshot {
                     live_private_bytes: 0,
+                    charge: None,
                     retained: None,
                     private: None,
                     entries: Vec::new(),
@@ -1406,6 +1469,13 @@ impl BranchSnapshotCodec for WindowSnapshotCodec {
         Ok(Some(published.revision))
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod charge_tests;
 
 #[cfg(test)]
 #[cfg_attr(
@@ -1512,6 +1582,7 @@ pub(super) mod tests {
             .expect("the argument batch has one row");
         let snapshot = WindowProcessorStateSnapshot {
             live_private_bytes: 0,
+            charge: None,
             retained: None,
             private: None,
             entries: vec![WindowEntrySnapshot {
@@ -1597,6 +1668,7 @@ pub(super) mod tests {
         };
         let snapshot = WindowProcessorStateSnapshot {
             live_private_bytes: 0,
+            charge: None,
             retained: None,
             private: None,
             entries: Vec::new(),
@@ -1772,6 +1844,7 @@ pub(super) mod tests {
             let rows = u64::try_from(rows).assured("a test window's row count fits u64");
             WindowProcessorStateSnapshot {
                 live_private_bytes: 0,
+                charge: None,
                 retained: None,
                 private: None,
                 entries,
@@ -1939,6 +2012,7 @@ pub(super) mod tests {
             };
             let snapshot = WindowProcessorStateSnapshot {
                 live_private_bytes: 0,
+                charge: None,
                 retained: None,
                 private: None,
                 entries,

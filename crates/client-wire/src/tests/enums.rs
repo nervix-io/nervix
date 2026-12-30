@@ -22,6 +22,7 @@ use crate::{
     },
     domain::ALL_DOMAIN_STATUSES,
     domain_clock::ALL_DOMAIN_CLOCK_ATTACHMENT_END_REASONS,
+    domain_memory::ALL_LIMITED_RESOURCES,
     event::{ALL_NOTICE_KINDS, ALL_NOTICE_LEVELS},
     impact::{
         ALL_ACTIVATION_ACTIONS, ALL_IMPACT_DIAGNOSTIC_KINDS, ALL_IMPACT_EDGE_KINDS,
@@ -144,6 +145,7 @@ fn every_enum_maps_exactly_to_its_schema_enum() {
     );
     assert_exact_mapping(ALL_SYNC_FAILURES, wire::SyncFailure::ENUM_VALUES);
     assert_exact_mapping(ALL_PLAN_BASES, wire::PlanBasis::ENUM_VALUES);
+    assert_exact_mapping(ALL_LIMITED_RESOURCES, wire::LimitedResource::ENUM_VALUES);
     assert_exact_mapping(ALL_DOMAIN_STATUSES, wire::DomainStatus::ENUM_VALUES);
     assert_exact_mapping(
         ALL_WAITING_OPERATION_KINDS,

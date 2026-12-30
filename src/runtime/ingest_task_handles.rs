@@ -23,6 +23,8 @@ struct IngestTaskDependencies {
     metrics: BranchMetricsMark,
     /// The node's installed remote acknowledgement timing, kept from the ingestor's start.
     remote_ack_timing: SharedRemoteAckTiming,
+    /// The node's executor, counting for the ingestor's unit.
+    executor: Executor,
 }
 
 impl IngestTaskHandles {
@@ -48,14 +50,21 @@ impl IngestTaskHandles {
         self.inner.metrics.mark();
     }
 
+    /// The executor the ingestor decodes, filters and routes its input through: the node's, and
+    /// what it reserves counts for the ingestor's unit.
+    pub(super) fn executor(&self) -> &Executor {
+        &self.inner.executor
+    }
+
     /// The timing the acknowledgements of the ingestor's groups are reported alive by while work
     /// on them waits.
     pub(super) fn remote_ack_timing(&self) -> &SharedRemoteAckTiming {
         &self.inner.remote_ack_timing
     }
 
+    /// Handles of an ingestor no runtime started, whose work reserves through `executor`.
     #[cfg(test)]
-    pub(super) fn detached(domain: &DomainName) -> Self {
+    pub(super) fn detached(domain: &DomainName, executor: &Executor) -> Self {
         let clock = domain_clock::DomainClockLifecycle::new(domain.clone());
         clock.synchronize(
             &unpaced_domain_state(domain.as_str()),
@@ -67,6 +76,7 @@ impl IngestTaskHandles {
                 trackers: IngestorAckRootTrackers::detached(),
                 metrics: BranchMetricsMark::default(),
                 remote_ack_timing: SharedRemoteAckTiming::default(),
+                executor: executor.clone(),
             }),
         }
     }
@@ -80,15 +90,15 @@ impl Runtime {
         unit: Unit,
     ) -> domain_clock::DomainClockAccessResult<IngestTaskHandles> {
         let clock = self.domain_clock_lifecycle(domain)?;
+        let member = NodeUnitRef::new(NodeRef::new(ModelKind::Ingestor, ingestor), unit);
+        let counted = DomainNodeUnitRef::new(member.node.in_domain(domain), unit);
         Ok(IngestTaskHandles {
             inner: Arc::new(IngestTaskDependencies {
                 clock,
                 trackers: self.ingestor_ack_root_trackers(domain, ingestor, unit),
-                metrics: self.unit_branch_metrics_mark(
-                    domain,
-                    &NodeUnitRef::new(NodeRef::new(ModelKind::Ingestor, ingestor), unit),
-                ),
+                metrics: self.unit_branch_metrics_mark(domain, &member),
                 remote_ack_timing: self.remote_ack_timing().clone(),
+                executor: self.executor_for_unit(&counted),
             }),
         })
     }

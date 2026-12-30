@@ -316,6 +316,11 @@ container's 1 GiB:
 | `the operating system reported it in an unknown form` | The figure's file does not hold what the kernel documents |
 | `the node did not run the work that reads it` | Every blocking thread of the node was busy when it was asked, or the node was stopping. What Nervix counts itself is still shown |
 
+To see which graph takes the memory of a full server, run `DESCRIBE DOMAIN` in its domains, or compare them
+by `nervix_domain_memory_measured_bytes`. [Read What A Graph
+Holds](memory-planning.md#read-what-a-graph-holds) shows what each graph node holds beside its request and
+its limits, and which connector buffers nobody measures.
+
 The server's RAM and its GPUs are listed under `physical memory:` with the size of each. A GPU shows
 its identifier and its total memory only: nothing on a node reads how much of it is free, so its
 line says `room not measured`. A GPU without memory of its own says `uses host`, and its server's RAM

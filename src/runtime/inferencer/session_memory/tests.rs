@@ -52,7 +52,6 @@ impl Loaded {
             .join("tests/fixtures/onnx")
             .join(file);
         let held = HeldMemory::new();
-        let sessions = held.line(HeldMemoryHolder::Sessions);
         let measure = LoadMeasure::begin(working_memory);
         let mut builder = OnnxSessionOptions::inference(environment, working_memory)
             .assured("the loaded environment builds session options");
@@ -60,7 +59,7 @@ impl Loaded {
             .commit_from_file(&path)
             .assured("`just generate-test-onnx` wrote the model");
         drop(builder);
-        let memory = measure.end(&session, &sessions);
+        let memory = measure.end(&session, &held);
         Self {
             session,
             memory,

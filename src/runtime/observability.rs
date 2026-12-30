@@ -326,10 +326,12 @@ impl Runtime {
             .install_entrypoint_branches(key, physical_node_id)
     }
 
+    /// Records a branch that the partition `unit` of `parametrizer` created or restored here.
     pub(super) fn observe_owned_branch_created(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
+        unit: Unit,
         key: &BranchKey,
     ) {
         let dispatcher = self.inner.remote_dispatcher.load();
@@ -339,6 +341,7 @@ impl Runtime {
             self.inner.metrics.observe_branch_created(
                 domain,
                 parametrizer,
+                unit,
                 dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
                 Some(key.fingerprint()),
             ),
@@ -692,13 +695,27 @@ impl Runtime {
                 processor: processor.clone(),
                 unit,
             };
-            let (guests, bytes) = match self.inner.wasm_guests.loaded(&key) {
-                Some(tally) => (tally.value().guests(), tally.value().bytes()),
-                None => (0, 0),
-            };
-            figures.insert(unit, nervix_models::WasmUnitGuests { guests, bytes });
+            let guests = self.live_wasm_guests(&key);
+            figures.insert(
+                unit,
+                nervix_models::WasmUnitGuests {
+                    guests: guests.guests,
+                    bytes: guests.bytes(),
+                },
+            );
         }
         figures
+    }
+
+    /// What the live guests of `unit` hold now, nothing while none of them lives.
+    pub(super) fn live_wasm_guests(
+        &self,
+        unit: &super::wasm_processor::WasmGuestUnit,
+    ) -> nervix_wasm::GuestFigures {
+        match self.inner.wasm_guests.loaded(unit) {
+            Some(tally) => tally.value().figures(),
+            None => nervix_wasm::GuestFigures::default(),
+        }
     }
 
     /// The checkpoints of the current lifetimes of `processor`'s branches on this node, by the unit

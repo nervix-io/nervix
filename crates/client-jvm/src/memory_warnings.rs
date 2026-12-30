@@ -58,7 +58,7 @@ fn outcome_memory_warnings<'local>(
 }
 
 /// Each of `entries` as the array `encode` makes of it, in their order.
-fn encoded<'local, T>(
+pub(crate) fn encoded<'local, T>(
     env: &mut Env<'local>,
     entries: &[T],
     encode: impl Fn(&mut Env<'local>, &T) -> Result<JObjectArray<'local>, Error>,
@@ -72,7 +72,7 @@ fn encoded<'local, T>(
 }
 
 /// A planned figure as its bytes and whether it can be more.
-fn planned(planned: PlannedMemory) -> [jlong; 2] {
+pub(crate) fn planned(planned: PlannedMemory) -> [jlong; 2] {
     [planned.bytes().cast_signed(), planned.at_least().into()]
 }
 
@@ -100,7 +100,7 @@ fn server_shortfall<'local>(
 
 /// A room as its bytes, the code of its bound and whether it is complete, and the path of its
 /// control group.
-fn memory_room<'local>(
+pub(crate) fn memory_room<'local>(
     env: &mut Env<'local>,
     room: &MemoryRoom,
 ) -> Result<JObjectArray<'local>, Error> {
@@ -170,7 +170,7 @@ fn awaiting_memory<'local>(
 }
 
 /// One crowded parametrizer as its name, its partitions and its `MAX BRANCHES`.
-fn crowded_parametrizer<'local>(
+pub(crate) fn crowded_parametrizer<'local>(
     env: &mut Env<'local>,
     crowded: &CrowdedParametrizer,
 ) -> Result<JObjectArray<'local>, Error> {

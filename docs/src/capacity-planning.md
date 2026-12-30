@@ -477,7 +477,8 @@ defaults.
   bodies and the credits of the batches client producers send. The `emitters` figure includes OTLP
   export request storage and the deliveries client consumers have not settled.
   `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
-  command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
+  command asks that node. See [Counting what a buffer
+  holds](connector-contract.md#counting-what-a-buffer-holds).
 - `nervix_physical_memory_room_bytes` is how much more of its server's RAM a node can take, under the
   limit that leaves the least: Data, the RAM available on the server, or a container's memory limit.
   Its `bound` label names that limit, and `coverage="partial"` says that another one could not be
@@ -487,6 +488,15 @@ defaults.
   and `nervix_graph_node_planned_memory_bytes` the same for each unit. A plan above the server's room
   is no fault by itself: compare `nervix_graph_node_planned_branches` with `nervix_branches` to see how
   far the graph is from it. See [Planned Memory](metrics-and-observability.md#planned-memory).
+- `nervix_domain_memory_measured_bytes` is what one domain holds of a server's memory, so it shows which
+  domain fills a server, and `nervix_graph_node_measured_memory_bytes` shows which of its graph nodes do.
+  `coverage="partial"` means that a connector also keeps a buffer nobody measures, and
+  `nervix_ingestor_buffer_measurement_state{state="unknown"}` and its emitter counterpart name it. Leave
+  room for these buffers yourself: their drivers' settings bound them, not Nervix. `DESCRIBE DOMAIN` shows
+  the same figures for every server at once, beside the plan. See [Measured Memory Of A
+  Graph](metrics-and-observability.md#measured-memory-of-a-graph).
+- `nervix_graph_node_memory_limit_used_bytes` beside `nervix_graph_node_memory_limit_bytes` shows how close
+  the fullest copy of a graph node is to a limit of its statement, such as a window's `MAX STATE SIZE`.
 - `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`
   show which graph steps retain state on each server. Use these when the `state` line grows.
   Private bytes identify the state structures and allocations each step owns. Shared bytes

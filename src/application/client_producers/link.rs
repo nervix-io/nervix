@@ -63,7 +63,8 @@ use nervix_models::{
     AnnouncedLinkHeartbeat, ClientBatchDefect, ClientLinkCapabilities, ClientProducerAdmission,
     ClientProducerDescription, ClientProducerEndReason, ClientProducerLimits,
     ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterNodeName,
-    DomainName, HeldMemoryHolder, IngestorName, SchemaField, UserName,
+    DomainName, DomainNodeRef, DomainNodeUnitRef, HeldMemoryHolder, IngestorName, ModelKind,
+    SchemaField, UserName,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -1161,10 +1162,6 @@ pub(super) fn serve_owner_links(
                 }
                 let (answers, answered) = owner_answer_channel(settings);
                 let (held, held_shares) = mpsc::unbounded_channel();
-                let ingest = runtime
-                    .executor()
-                    .held_memory()
-                    .line(HeldMemoryHolder::Ingest);
                 let link = OwnerLink {
                     settings,
                     peer_heartbeat: request.heartbeat,
@@ -1173,7 +1170,6 @@ pub(super) fn serve_owner_links(
                     answers,
                     producers: HashMap::default(),
                     held,
-                    ingest,
                     largest_batch: bounds.largest_received_batch(),
                     row_payload_bytes: ClientProducerLinkEvent::row_payload_bytes(
                         bounds.sent_frame_bytes().min(request.receive_frame_bytes),
@@ -1216,8 +1212,6 @@ struct OwnerLink {
     /// Where a credit's reservation, which runs on a task of its own so that a wait for memory
     /// never holds up the link's other frames, returns to the link.
     held: mpsc::UnboundedSender<HeldShare>,
-    /// The node's `ingest` line, which shows this node's share of each credit while it is held.
-    ingest: HeldLine,
     /// The largest batch a `Submit` frame within this node's committed relay batch bound carries.
     largest_batch: NonZeroU64,
     row_payload_bytes: u64,
@@ -1227,6 +1221,10 @@ struct OwnerLink {
 /// producer's credits until their batches take it.
 struct OwnerProducer {
     handle: ClientProducerHandle,
+    /// Reserves this node's share of each credit, which counts for the ingestor the producer feeds.
+    executor: Executor,
+    /// The ingestor's `ingest` line, which shows this node's share of each credit while it is held.
+    ingest: HeldLine,
     /// The credits this node holds memory for that no batch has used yet.
     shares: HashMap<NonZeroU64, Reservation>,
     /// Hands a forwarded batch's share to the task that answers the batch, which releases the share
@@ -1254,8 +1252,9 @@ struct SubmittedShare {
 /// What reserving this node's share of one credit needs, on a task of its own so that a wait for
 /// memory never holds up the link's other frames.
 struct ReservingShare {
+    /// Reserves the share for the ingestor the producer feeds.
     executor: Executor,
-    /// Shows the share in the node's held memory while it is held.
+    /// Shows the share in the ingestor's held memory while it is held.
     ingest: HeldLine,
     /// Ends the wait once the producer is released.
     released: CancellationToken,
@@ -1396,6 +1395,7 @@ impl OwnerLink {
                 let max_batch_bytes = max_batch_bytes.min(self.largest_batch);
                 let max_batch_bytes = NonZeroU64::new(max_batch_bytes.get().min(data))
                     .assured("both bounds are non-zero, and Data is never empty");
+                let fed = DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, &ingestor);
                 let request = ClientProducerOpenRequest {
                     user,
                     domain,
@@ -1436,8 +1436,13 @@ impl OwnerLink {
                     self.answers.clone(),
                     self.row_payload_bytes,
                 ));
+                let executor = self
+                    .runtime
+                    .executor_for_unit(&DomainNodeUnitRef::single(fed));
                 let producer = OwnerProducer {
                     handle,
+                    ingest: executor.held_memory().line(HeldMemoryHolder::Ingest),
+                    executor,
                     shares: HashMap::default(),
                     charges,
                     released: CancellationToken::new(),
@@ -1512,8 +1517,8 @@ impl OwnerLink {
             return;
         };
         let reserving = ReservingShare {
-            executor: self.runtime.executor().clone(),
-            ingest: self.ingest.clone(),
+            executor: producer.executor.clone(),
+            ingest: producer.ingest.clone(),
             released: producer.released.clone(),
             held: self.held.clone(),
         };

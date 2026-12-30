@@ -162,7 +162,10 @@ impl Runtime {
                 path: content.path().to_path_buf(),
             })
         })?;
-        let executor = self.executor();
+        // The lookup's rows count for it, from their reading on.
+        let node = DomainNodeRef::node_in(domain.clone(), ModelKind::Lookup, &lookup.name);
+        let counting = self.executor_for_unit(&DomainNodeUnitRef::single(node));
+        let executor = &counting;
         let reading = LookupFileReading {
             executor,
             lookup: &lookup.name,

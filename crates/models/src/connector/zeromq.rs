@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -63,6 +63,8 @@ pub struct ZeroMqPullIngestor {
 const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("connections"),
+            counting: BufferCounting::NoData,
             holds: "connections a listening socket holds from the peers that connect to it, each \
                     counted from its accept, handshake included, until it closes; one beyond the \
                     ceiling is accepted and closed at once, and one that has not completed its \
@@ -73,6 +75,8 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("receive_frame"),
+            counting: BufferCounting::Unknown,
             holds: "the message a peer is sending, every frame of it with the driver's handle for \
                     each frame, per connection, across at most max_connections connections of a \
                     listening socket or the one connection of a connecting socket",
@@ -138,6 +142,8 @@ const ZEROMQ_PING_FRAME_BYTES: u64 = 9 + 23;
 const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("outgoing_message"),
+            counting: BufferCounting::Unknown,
             holds: "the message being sent to a peer: the record's own payload, which the driver \
                     writes without copying, and its frame headers; each send waits until the \
                     driver has written it",
@@ -150,6 +156,8 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("connections"),
+            counting: BufferCounting::NoData,
             holds: "connections a listening socket holds from the peers that connect to it, each \
                     counted from its accept, handshake included, until it closes; one beyond the \
                     ceiling is accepted and closed at once, and one that has not completed its \
@@ -160,6 +168,8 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("ready_command"),
+            counting: BufferCounting::Unknown,
             holds: "the READY command a peer sends in its handshake, per connection, across at \
                     most max_connections connections of a listening socket or the one connection \
                     of a connecting socket",
@@ -169,6 +179,8 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("ping_command"),
+            counting: BufferCounting::Unknown,
             holds: "a PING command a peer sends for its heartbeats once its handshake is done, \
                     per connection, which the driver skips without answering; a frame that cannot \
                     be a PING closes that peer's connection from its first bytes",

@@ -177,7 +177,7 @@ impl PreparedProcessorBranch {
         if let ProcessorBranchLifetime::Appeared = lifetime
             && let Some(node) = branch.processors.get_mut(&processor)
         {
-            node.begin_branch_state(context.runtime_handle.executor())
+            node.begin_branch_state(&branch.executor)
                 .change_context_lazy(|| ProcessorBranchTaskError::InitializeWindow {
                     branch: BranchScope::from(&branch_key),
                 })?;
