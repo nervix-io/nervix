@@ -145,7 +145,8 @@ async fn a_unit_that_could_not_store_the_list_it_restored_hands_it_out_with_its_
     let branches = TwoBranches::new();
     branches.store(&fixture, &runtime, &domain).await;
     let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
-    let mut instances = ProcessorBranches::new();
+    let mut instances =
+        ProcessorParts::over_test_partition(&runtime, &domain, &fixture.template.owner);
     let mut last_persisted_lru_lsm = 0;
     let mut restore = PendingProcessorBranchRestore::new(Vec::new());
 
@@ -164,7 +165,11 @@ async fn a_unit_that_could_not_store_the_list_it_restored_hands_it_out_with_its_
     .await
     .expect("the unit runs its branches although their list was not stored");
     assert_eq!(failures.failures().len(), 1, "storing the list failed");
-    assert_eq!(instances.states().len(), 2, "both branches are back");
+    assert_eq!(
+        instances.read().held(instances.node()).count(),
+        2,
+        "both branches are back"
+    );
     assert_eq!(
         offered_branches(&fixture, &runtime, &domain),
         None,

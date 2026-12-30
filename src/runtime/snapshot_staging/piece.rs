@@ -197,7 +197,7 @@ impl EncodingDestination for PieceOutput {
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::MemoryClass;
+    use nervix_execution::{DataKind, MemoryClass};
     use nervix_primitives::sync::Arc;
 
     use super::*;
@@ -218,7 +218,7 @@ mod tests {
         output.write_chunk(charged(executor, chunk).await).await?;
         let buffer = StagedSnapshotWriter::encoding_buffer_bytes(executor);
         let charge = executor
-            .reserve(MemoryClass::Bulk, buffer)
+            .reserve(DataKind::Source, buffer)
             .await
             .assured("one buffer is admitted");
         output
@@ -340,7 +340,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
         assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
     }
 
@@ -380,7 +380,7 @@ mod tests {
         let refused = output
             .encode(
                 u64::MAX,
-                executor.charge_nothing(MemoryClass::Bulk),
+                executor.charge_nothing(DataKind::Source),
                 |output, _cancellation| {
                     output
                         .write_all(b"half of ")

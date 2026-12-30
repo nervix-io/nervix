@@ -31,6 +31,7 @@ use nervix_models::{
 use thiserror::Error;
 use tracing::debug;
 
+use super::MemoryCheck;
 use crate::application::{session_service::SessionServiceImpl, subscription::SessionSubscriptions};
 
 /// The session identity an inspection is answered for.
@@ -226,8 +227,8 @@ impl SessionServiceImpl {
                 &transaction.domain,
                 &statements,
                 &operation_references,
-                0,
                 true,
+                MemoryCheck::Made,
             )
             .await
             .change_context(InspectedReportError::Planning {

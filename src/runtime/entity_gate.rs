@@ -2341,22 +2341,20 @@ impl Runtime {
         domain: &DomainName,
         member: NodeUnitRef,
     ) -> Arc<NodeQuiesceCounters> {
+        let unit = DomainNodeUnitRef::new(member.node.in_domain(domain), member.unit);
         self.inner
             .node_quiesce_counters
-            .entry(DomainNodeUnitRef::new(
-                member.node.in_domain(domain),
-                member.unit,
-            ))
+            .entry(unit.clone())
             .or_insert_with(|| {
-                Arc::new(NodeQuiesceCounters::with_scope(
-                    self.executor().quiesce_scope(),
-                ))
+                // The scope counts for the unit's account, so what the unit's executor runs does.
+                let counting = self.executor_for_unit(&unit);
+                Arc::new(NodeQuiesceCounters::with_scope(counting.quiesce_scope()))
             })
             .clone()
     }
 
     /// The executor the work of the unit `counters` count runs through: its charges against the
-    /// node's total belong to the unit's quiesce scope.
+    /// node's total belong to the unit's quiesce scope, and what it holds counts for the unit.
     pub(super) fn unit_executor(&self, counters: &NodeQuiesceCounters) -> Executor {
         self.executor()
             .within_quiesce_scope(counters.quiesce_scope())

@@ -264,6 +264,81 @@ wait. C++ can own the handle with a typed deleter.
 {{#include ../../tests/client_conformance/c/suite/contract.h:sync_report_cancelled}}
 ```
 
+### Read Memory Warnings
+
+`nx_outcome_memory_warnings` retains an `nx_memory_warnings` after a change that Nervix made although
+the memory it is planned to need does not fit, or cannot be told yet; every other outcome fails with
+`NX_ERROR_INVALID_ARGUMENT`. The disposition is `NX_DISPOSITION_COMPLETED` in both cases, so a program
+that ignores the warnings loses nothing but the advice ([When Nervix
+Warns](memory-planning.md#when-nervix-warns)).
+
+`nx_memory_warnings_shortfall` reads one server that lacks the room: its name, what the change is
+planned to add to it, how much more that is than it has room for, and how many graph nodes the change
+adds there. Every planned figure is a number of bytes with an `at_least`, which is true when something
+the figure counts has no size limit. `nx_memory_warnings_shortfall_room` reads the room itself, its
+`nx_memory_room_bound`, and whether the server read every figure its room depends on;
+`nx_memory_warnings_shortfall_control_group` gives the path when a control group bounds it.
+`nx_memory_warnings_shortfall_node` reads one of those graph nodes: its kind as Plexus names it, its
+name, the units the server gets, what they are planned to hold together and the `nx_plan_basis` of that
+figure. `nx_memory_warnings_shortfall_node_elsewhere` names another server that has the room, and
+returns false when there is none.
+
+`nx_memory_warnings_awaiting` reads the graph nodes whose input has not reported how many partitions it
+has, with what is planned for all of them together, and `nx_memory_warnings_crowded` each parametrizer
+whose input has more partitions than its `MAX BRANCHES`. Every out-parameter of the indexed accessors
+may be null, and an index outside its list returns false. Names borrow the warnings, which outlive the
+outcome and are released with `nx_memory_warnings_free`. C++ can own them with a typed deleter.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:memory_warnings}}
+```
+
+### Read A Domain's Memory
+
+`nx_outcome_domain_memory` retains an `nx_domain_memory` after `DESCRIBE DOMAIN`: what the domain's graph
+asks for, what limits it and what it holds now, on every server at once ([Read What A Graph
+Holds](memory-planning.md#read-what-a-graph-holds)). Every other outcome fails with
+`NX_ERROR_INVALID_ARGUMENT`, and so does one whose plan could not be calculated, which its message says.
+
+A measured figure is a number of bytes with an `at_least`, which is true when something the figure stands
+for was not measured. What has no figure at all is told by a function that returns false, never by a zero.
+`nx_domain_memory_holdings_buffer_held` writes 0 and returns true for a buffer that was measured and is
+empty. It returns false for one that nobody measures, and `nx_domain_memory_holdings_buffer_bounded_by`
+then says what bounds the buffer.
+
+`nx_domain_memory_graph_node` reads a graph node that has a plan or holds something: its kind as Plexus
+names it, its name, and how many memory classes and servers it has figures for.
+`nx_domain_memory_graph_node_plan` reads what is planned for all its copies, the `nx_plan_basis` of that
+figure and the most they can hold, and `nx_domain_memory_graph_node_request` the `MEMORY REQUEST` of one
+running copy where the statement writes one. `nx_domain_memory_graph_node_total` reads what it holds in
+one `nx_physical_memory_class` on all servers together. `nx_domain_memory_graph_node_server` names one of
+its servers and says whether that server answered. `nx_domain_memory_graph_node_server_planned` reads what
+is planned for it there, and returns false where nothing is, as on a server that keeps a replica.
+
+`nx_domain_memory_holdings` reads what the graph node holds in one memory of that server. `own_bytes` are
+its alone. `shared_bytes` are data it keeps by reference, which other graph nodes can keep too.
+`nx_domain_memory_holdings_limit` reads an `nx_limited_resource` with the limit of one running copy beside
+the copies that run, what all of them use and what the fullest one uses. `nx_domain_memory_holdings_buffer`
+names a buffer of its connector.
+
+`nx_domain_memory_server` names a server of the report. `nx_domain_memory_server_unavailable` gives the
+reason when it did not answer, and `nx_domain_memory_server_reading` otherwise what all domains hold there,
+the server's limit and the room that is left. `nx_domain_memory_server_memory` reads what this domain holds
+in one memory of the server. Data that several graph nodes keep counts for each of them and once for the
+server, so a server can hold less than its graph nodes add up to. `nx_domain_memory_total` reads the sum
+over the servers. The `_gpu` functions name the GPU a memory belongs to, and return false for a server's
+RAM.
+
+`nx_domain_memory_branches` reads the live branches of a parametrizer beside its `MAX BRANCHES`,
+`nx_domain_memory_uncounted` the partitions nobody counted with their `nx_uncounted_reason`, and
+`nx_domain_memory_crowded` the parametrizers the memory warnings name. Every out-parameter may be null, and
+an index outside its list returns false. The bytes of every text borrow the report, which outlives the
+outcome and is released with `nx_domain_memory_free`. C++ can own it with a typed deleter.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:domain_memory}}
+```
+
 ### Read Materialized State
 
 `SHOW RELAY <relay> MATERIALIZED STATE record [WHERE <condition>]` and the five stateful processor
@@ -622,7 +697,12 @@ A submission owns credit until its outcome is taken with `nx_producer_rejoin` or
 identity to wait again. Read the class with `nx_submission_outcome_result`. For
 `NX_SUBMISSION_ROW_OUTCOMES`, `nx_submission_outcome_row_count` gives the submitted count and
 `nx_submission_outcome_incomplete_count` gives the number of recorded entries. Read each entry with
-`nx_submission_outcome_row` to get its original zero-based index, cause and borrowed message. An
+`nx_submission_outcome_row` to get its original zero-based index, cause (`NX_SUBMISSION_ROW_ACK_TIMED_OUT`,
+`NX_SUBMISSION_ROW_REJECTED`, `NX_SUBMISSION_ROW_INTERRUPTED`, `NX_SUBMISSION_ROW_THROTTLED`, or
+`NX_SUBMISSION_ROW_NOT_TAKEN`) and borrowed message, and call `nx_submission_outcome_row_retry_after`
+for the non-negative nanosecond wait carried by `NX_SUBMISSION_ROW_THROTTLED`. Under `RATE LIMIT … PAUSE`,
+the shared client keeps `NX_SUBMISSION_ROW_NOT_TAKEN` rows and resends them ahead of later batches once
+admission reopens, returning them as `NX_SUBMISSION_ROW_NOT_TAKEN` only if the producer ends first. An
 index absent from the entries completed. The same functions and ownership rules apply in C++.
 See B-14 for the typed batch-wide refusal and uncertainty. A submission that was not sent when its session
 ended stays with its producer, which reopens the session for it without another call and sends it
@@ -671,7 +751,7 @@ its outcome is known; recovery streams the same archive again (B-10).
 
 ## Errors
 
-`NX_ERROR_AUTHENTICATION_REVOKED` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `NX_DISPOSITION_USER_NOT_FOUND`, `NX_DISPOSITION_PASSWORD_TOO_SHORT` and `NX_DISPOSITION_PASSWORD_TOO_LONG` describe definitive password-change refusals.
+`NX_ERROR_AUTHENTICATION_REVOKED` means the credential that opened the session was superseded or the account was disabled. Open a fresh session with the current password once the account is enabled before using it again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `NX_DISPOSITION_USER_NOT_FOUND`, `NX_DISPOSITION_PASSWORD_TOO_SHORT`, `NX_DISPOSITION_PASSWORD_TOO_LONG`, `NX_DISPOSITION_USER_ACCESS_SELF_TARGET`, and `NX_DISPOSITION_LAST_ENABLED_USER` describe definitive user-management refusals, while `NX_DISPOSITION_UNCHANGED` reports a permitted access-status request that already matched the account's current status. `nx_user_access_status` reports `NX_USER_ACCESS_ENABLED` or `NX_USER_ACCESS_DISABLED`.
 
 A fallible call returns NULL on success or an owned `nx_error *`. Read `nx_error_kind_of` and
 `nx_error_message`, then release it with `nx_error_free`. Out-parameters are written only on

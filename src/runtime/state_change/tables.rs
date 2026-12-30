@@ -72,7 +72,19 @@ impl StateChangeUnit {
         if let Some(transition) = &self.transition {
             let located = self.runtime.locate_branches(domain, transition);
             match self.until(located, stop).await? {
-                ChangeConfirmation::Confirmed => return Ok(ConfirmedPartitions::EachInChange),
+                ChangeConfirmation::Confirmed => {
+                    if !transition.needs_key_lookup() || !transition.is_current_unit() {
+                        return Ok(ConfirmedPartitions::EachInChange);
+                    }
+                    let given = self.runtime.confirm_given_branches(domain, transition);
+                    match self.until(given, stop).await? {
+                        ChangeConfirmation::Confirmed => {
+                            return Ok(ConfirmedPartitions::EachInChange);
+                        }
+                        // The unit's own table names all of its branches again.
+                        ChangeConfirmation::Over => {}
+                    }
+                }
                 // The unit's own table names all of its branches again.
                 ChangeConfirmation::Over => {}
             }
@@ -115,8 +127,10 @@ impl StateChangeUnit {
     /// Until a key's entry has moved to its partition, the table of the partition the previous
     /// count placed it in names it. A key whose external partition was inherited has its partition
     /// decided by the records that arrive: until one does, only the unit that holds the key can
-    /// answer for it, so its own table names every branch a unit has under such a count. It lacks one
-    /// only while its owner, who replaced a lost one, has yet to take that branch over again.
+    /// answer for it, so its own table names every branch a unit has under such a count. When a
+    /// replacement owner of that partition starts without a branch another partition already gave
+    /// it, [`Self::confirm_branch_tables`] waits until the new owner has taken that branch over
+    /// again and confirmed its table before any page goes by it.
     pub(super) fn confirmed_tables(
         &self,
         parametrizer: &ParametrizerName,

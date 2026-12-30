@@ -165,6 +165,7 @@ mod continuation_secret;
 mod describe_output;
 mod domain_clock;
 mod domain_lifecycle;
+mod domain_memory;
 mod domain_start;
 mod domain_stop;
 mod domain_sync;
@@ -190,6 +191,7 @@ mod maintenance;
 mod member_probes;
 mod member_runs;
 mod membership_reconciliation;
+mod memory_report;
 mod model_mutation;
 mod model_validation;
 mod node_detection;
@@ -236,6 +238,7 @@ mod listener_settings;
 mod local_database_testing;
 mod local_databases;
 mod partition_topology;
+mod websocket_input;
 pub use listener_settings::{ListenerOverrides, ListenerSettings, ListenerSettingsError};
 mod node_file_reload;
 mod node_rule_observation;
@@ -902,7 +905,6 @@ impl Application {
         let domain_syncs = domain_sync::DomainSyncs::default();
         let node_observations = NodeObservations::new(
             runtime.executor().clone(),
-            runtime.state_memory_observations(),
             interconnect.clone(),
             consensus.observer(),
             domain_syncs.subscribe(),
@@ -928,10 +930,6 @@ impl Application {
         drop(storage_keys.keys);
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
         let health_interval = settings.operational.control_plane.health_probe_interval();
-        let restore_staging_memory_retry = settings
-            .operational
-            .control_plane
-            .restore_staging_memory_retry_interval();
         let mut background_tasks = Vec::new();
         // The node's failure detection, once initialization has started it: the one background task
         // that outlives the others, until the runtime has stopped.
@@ -1290,14 +1288,14 @@ impl Application {
         };
         let http_server = serve_http(
             runtime.clone(),
-            service.inner.initialization.clone(),
+            service.clone(),
             service.inner.service_tasks.clone(),
             http_listener,
             listener_shutdown.clone(),
         );
         let https_server = serve_https(
             runtime.clone(),
-            service.inner.initialization.clone(),
+            service.clone(),
             service.inner.service_tasks.clone(),
             service.inner.https_certificates.clone(),
             https_listener,
@@ -1935,7 +1933,7 @@ impl Application {
                     let archive_bytes = reader.archive_bytes();
                     let chunks = stream::unfold(Some(reader), |reader| async move {
                         let mut reader = reader?;
-                        match reader.next_chunk().await {
+                        match reader.next_chunk_for(nervix_execution::DataKind::Transfer).await {
                             Ok(Some(chunk)) => Some((Ok(chunk), Some(reader))),
                             Ok(None) => None,
                             Err(error) => Some((Err(StreamHandlerError::with_cause(error)), None)),
@@ -2102,6 +2100,8 @@ impl Application {
                 async move { node_memory.answer().await }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
+
+        service.register_domain_memory_handlers()?;
 
         let describe_lookup_service = service.clone();
         interconnect
@@ -2360,7 +2360,6 @@ impl Application {
             maintenance::run_restore_staging_maintenance(
                 restore_maintenance_service,
                 restore_maintenance_shutdown,
-                restore_staging_memory_retry,
             )
             .await;
         }));
@@ -2592,7 +2591,7 @@ impl Application {
                         let Some(message) = message else {
                             break;
                         };
-                        debug!(
+                        tracing::trace!(
                             peer_addr = %message.peer_addr,
                             peer_node_id = %message.peer_node_id,
                             "received interconnect envelope"

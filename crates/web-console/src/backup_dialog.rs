@@ -126,9 +126,12 @@ impl BackupCommand {
                  expired",
                 self.reference
             )),
-            CommandDisposition::Failed
+            CommandDisposition::Unchanged
+            | CommandDisposition::Failed
             | CommandDisposition::UserNotFound(_)
             | CommandDisposition::PasswordProfileRefused(_)
+            | CommandDisposition::UserAccessSelfTarget(_)
+            | CommandDisposition::LastEnabledUser
             | CommandDisposition::NotLeader(_)
             | CommandDisposition::TransactionDetached { .. }
             | CommandDisposition::TransactionTakenOver { .. }

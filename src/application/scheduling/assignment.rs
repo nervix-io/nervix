@@ -225,6 +225,49 @@ impl SessionServiceImpl {
         )
     }
 
+    /// The cluster node that a hard colocation group stays on while its work leaves
+    /// `unavailable_node_id`: the live one that runs all of its `members`. After a failure it is also
+    /// the one live node that runs some of them, if it is among `target_nodes` and so takes the rest.
+    ///
+    /// A change that commits between the loss of a node and its failover can add a member to the group
+    /// that was lost there. That member runs, so the others join it. To move it along would force it
+    /// off a live owner, which is asked for no state and refuses the rows still on their way to it.
+    fn node_a_group_stays_on<'a>(
+        members: &[&'a ScheduledUnit],
+        unavailable_node_id: &ClusterNodeName,
+        live_nodes: &BTreeSet<ClusterNodeName>,
+        target_nodes: &BTreeSet<ClusterNodeName>,
+        relocation: AssignmentRelocation,
+    ) -> Option<&'a ClusterNodeName> {
+        let mut runs_on = None;
+        let mut runs_every_member = true;
+        for member in members {
+            let Some(owner) = member.primary_node.as_ref() else {
+                runs_every_member = false;
+                continue;
+            };
+            if owner == unavailable_node_id || !live_nodes.contains(owner) {
+                runs_every_member = false;
+                continue;
+            }
+            match runs_on {
+                Some(other) if other != owner => return None,
+                Some(_) => {}
+                None => runs_on = Some(owner),
+            }
+        }
+        let runs_on = runs_on?;
+        if runs_every_member {
+            return Some(runs_on);
+        }
+        match relocation {
+            // A planned move takes every member along, and each of them hands its work over.
+            AssignmentRelocation::Planned => None,
+            AssignmentRelocation::Failure if target_nodes.contains(runs_on) => Some(runs_on),
+            AssignmentRelocation::Failure => None,
+        }
+    }
+
     fn relocate_placement_group_assignment(
         current: &mut ScheduledDomain,
         desired: &ScheduledDomain,
@@ -249,18 +292,14 @@ impl SessionServiceImpl {
             .iter()
             .map(|member| desired.placement.unit(member))
             .collect::<Option<Vec<_>>>()?;
-        let current_primary = current_units.first()?.primary_node.clone();
-        let preserved = current_primary
-            .as_ref()
-            .filter(|primary| {
-                *primary != unavailable_node_id
-                    && live_nodes.contains(*primary)
-                    && current_units.iter().all(|unit| {
-                        unit.primary_node.as_ref() == Some(*primary)
-                            && unit.assigned_nodes.contains(*primary)
-                    })
-            })
-            .cloned();
+        let preserved = Self::node_a_group_stays_on(
+            &current_units,
+            unavailable_node_id,
+            live_nodes,
+            target_nodes,
+            relocation,
+        )
+        .cloned();
         let desired_target = desired
             .placement
             .group_primary(group)
@@ -302,7 +341,9 @@ impl SessionServiceImpl {
                 None => target_nodes.first()?.clone(),
             },
         };
-        let primary_changed = current_primary.as_ref() != Some(&target);
+        let primary_changed = current_units
+            .iter()
+            .any(|unit| unit.primary_node.as_ref() != Some(&target));
         let promoted_replica = (primary_changed
             && replicated
                 .iter()
@@ -662,6 +703,33 @@ impl SessionServiceImpl {
         existing: Option<&ScheduledDomain>,
         live_node_ids: &[ClusterNodeName],
     ) {
+        Self::merge_existing_schedule_data_with_lost_owners(
+            scheduled,
+            existing,
+            live_node_ids,
+            LostOwnerPolicy::Relocate,
+        );
+    }
+
+    pub(in crate::application) fn merge_existing_schedule_data_leaving_lost_owners_to_failover(
+        scheduled: &mut ScheduledDomain,
+        existing: Option<&ScheduledDomain>,
+        live_node_ids: &[ClusterNodeName],
+    ) {
+        Self::merge_existing_schedule_data_with_lost_owners(
+            scheduled,
+            existing,
+            live_node_ids,
+            LostOwnerPolicy::LeaveToFailover,
+        );
+    }
+
+    fn merge_existing_schedule_data_with_lost_owners(
+        scheduled: &mut ScheduledDomain,
+        existing: Option<&ScheduledDomain>,
+        live_node_ids: &[ClusterNodeName],
+        lost_owners: LostOwnerPolicy,
+    ) {
         assign_server_listener_nodes(scheduled, live_node_ids);
         let Some(existing) = existing else {
             return;
@@ -728,6 +796,11 @@ impl SessionServiceImpl {
             };
             let existing_placement = existing.placement.of(identity);
             let desired_placement = node_placement.clone();
+            let leave_lost_owner = lost_owners == LostOwnerPolicy::LeaveToFailover
+                && desired_placement
+                    .units
+                    .keys()
+                    .eq(existing_placement.units.keys());
             for unit in desired_placement.units.keys() {
                 if grouped_members.contains(&NodeUnitRef::new(identity.clone(), *unit)) {
                     continue;
@@ -744,6 +817,7 @@ impl SessionServiceImpl {
                     desired_placement.unit(*unit),
                     existing_unit,
                     &live_node_ids,
+                    leave_lost_owner,
                 );
             }
         }
@@ -798,12 +872,14 @@ impl SessionServiceImpl {
     /// Keeps where `existing_unit`, the committed placement of `movable`, already placed it while
     /// every node it is assigned to is live, and only gives it the replicas it lacks on nodes
     /// where `desired_unit` is placed. Otherwise moves it off each unavailable node towards where
-    /// `desired_unit` is placed.
+    /// `desired_unit` is placed, unless `leave_lost_owner` reserves a lost owner's unit for
+    /// failover without starting a new guest-state lifetime.
     fn keep_existing_unit_assignment(
         movable: MovableUnit<'_>,
         desired_unit: Option<&ScheduledUnit>,
         existing_unit: &ScheduledUnit,
         live_node_ids: &BTreeSet<ClusterNodeName>,
+        leave_lost_owner: bool,
     ) {
         let MovableUnit {
             node,
@@ -815,6 +891,14 @@ impl SessionServiceImpl {
         }
         let existing_primary_node = existing_unit.primary_node.clone();
         let existing_assigned_nodes = existing_unit.assigned_nodes.clone();
+        if leave_lost_owner
+            && existing_primary_node
+                .as_ref()
+                .is_some_and(|owner| !live_node_ids.contains(owner))
+        {
+            placement.place_unit(unit, existing_primary_node, existing_assigned_nodes);
+            return;
+        }
         let every_assigned_node_is_live = existing_assigned_nodes
             .iter()
             .all(|node_id| live_node_ids.contains(node_id));
@@ -881,6 +965,17 @@ impl SessionServiceImpl {
     fn scheduled_node_should_follow_desired_assignment(node: &ScheduledNode) -> bool {
         node.executes_on_every_cluster_node()
     }
+}
+
+/// How [`SessionServiceImpl::merge_existing_schedule_data_with_lost_owners`] treats a retained
+/// unit whose committed owner is not live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LostOwnerPolicy {
+    /// Relocate the unit off the unavailable owner through forced recovery.
+    Relocate,
+    /// Keep the unit on its committed owner and replicas for failover to move later, without
+    /// advancing its guest-state generation.
+    LeaveToFailover,
 }
 
 /// The cluster nodes a unit may move to on a failover or a drain: every schedulable node, narrowed

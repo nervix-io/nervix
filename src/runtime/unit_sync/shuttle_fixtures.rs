@@ -29,13 +29,14 @@ use nervix_execution::Executor;
 use nervix_models::{
     CheckpointLineage, CheckpointRevision, ClusterNodeName, ClusterParameterChange,
     ClusterParameterUpdates, ClusterParameterValues, ClusterSchedule, DataPlaneSettingOverrides,
-    DataPlaneSettings, DomainName, Model, ModelKind, NodeRef, NodeUnitRef, PartitionOwnership,
-    Unit,
+    DataPlaneSettings, DomainName, Model, ModelKind, NodeRef, NodeUnitRef, ParametrizerName,
+    PartitionOwnership, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, blocking, watch},
     task,
 };
+use nonzero_ext::nonzero;
 use tempfile::TempDir;
 
 use super::{
@@ -54,8 +55,11 @@ use crate::{
         decode_branch_lru_snapshot,
         deduplicator::decode_deduplicator_snapshot,
         domain,
+        entity_swap::DeferredSwapWork,
         entity_swap_restore::EntitySwapJournal,
-        install_test_domain_revision, install_unpaced_test_domain, named, nonzero_capacity, picked,
+        install_test_domain_revision, install_unpaced_test_domain, named, nonzero_capacity,
+        parametrizer_partition::TestBranchPartition,
+        picked,
         processor_branch_task::UnitCheckpointPurpose,
         processor_unit_steps::deduplicator_branch_removal_tests::{
             deduplicator, unique_users, user_schema,
@@ -90,7 +94,9 @@ const DOMAIN: &str = "shop";
 
 /// The graph. A unit's loop runs from a template of its own, so the graph only says which states
 /// each unit keeps and where.
-const GRAPH: [&str; 9] = [
+const GRAPH: [&str; 11] = [
+    "CREATE SCHEMA tenant_key (tenant STRING)",
+    "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 400d MAX BRANCHES 64 EVICT LRU",
     "CREATE SCHEMA known_user (user_id I64)",
     "CREATE RELAY orders SCHEMA known_user UNPARAMETRIZED",
     "CREATE RELAY unique_orders SCHEMA known_user UNPARAMETRIZED",
@@ -359,7 +365,23 @@ impl CheckedServer {
         most_branches: Option<NonZeroUsize>,
         handoffs: Vec<ProcessorBranchHandoff>,
     ) -> UnitInput {
+        let parametrizer = named::<ParametrizerName>("by_tenant");
+        let partition =
+            match self
+                .runtime
+                .installed_branch_partition(&self.domain, &parametrizer, Unit::SINGLE)
+            {
+                Some(service) => TestBranchPartition { service },
+                None => self.runtime.install_test_owned_branch_partition_with_limit(
+                    &self.domain,
+                    &parametrizer,
+                    Unit::SINGLE,
+                    self.name.clone(),
+                    most_branches.unwrap_or(nonzero!(64_usize)),
+                ),
+            };
         let mut template = self.processor.template();
+        template.parametrizer = Some(parametrizer);
         template.branch_max_branches = most_branches;
         let input = template.root_relay.clone();
         let relay = RelayBroadcast::with_capacity(nonzero_capacity(4));
@@ -382,6 +404,8 @@ impl CheckedServer {
         assert!(replaced.is_none(), "a unit runs one loop at a time");
         UnitInput {
             relay: Arc::new(relay),
+            partition,
+            next_placed_ns: Arc::new(blocking::Mutex::new(1)),
         }
     }
 
@@ -529,12 +553,12 @@ impl CheckedServer {
         self.runtime.install_state_identities(&revision);
         self.runtime
             .rebind_reassigned_nodes(
-                &self.domain,
                 &revision,
                 std::slice::from_ref(&self.unit.node),
                 Some(&self.name),
                 &BTreeSet::new(),
                 &mut EntitySwapJournal::new(None),
+                &mut DeferredSwapWork::default(),
             )
             .await
             .expect("the server takes the unit's new assignment");
@@ -765,15 +789,30 @@ pub(super) struct ReplacedCopies {
 #[derive(Clone)]
 pub(super) struct UnitInput {
     relay: Arc<RelayBroadcast<RelayRecordBatch>>,
+    partition: TestBranchPartition,
+    next_placed_ns: Arc<blocking::Mutex<i64>>,
 }
 
 impl UnitInput {
+    async fn place(&self, key: &Option<BranchKey>) {
+        if let Some(branch) = key.as_ref() {
+            let at = {
+                let mut next = self.next_placed_ns.lock();
+                let current = *next;
+                *next = current.checked_add(1).assured("test timestamps fit i64");
+                Timestamp::from_unix_nanos(current)
+            };
+            let _ = self.partition.place(branch, at).await;
+        }
+    }
+
     /// Hands the unit one record of `user` for the branch of `tenant`, and notes it in `answered`
     /// once the unit answered it, which it does only after the branch remembers the user.
     pub(super) async fn send(&self, tenant: &'static str, user: i64, answered: &AnsweredUsers) {
         let (acks, answer) = AckSet::root();
         let row = test_runtime_row([("user_id".to_string(), RuntimeValue::I64(user))]);
         let key = string_branch_key("tenant", tenant);
+        self.place(&key).await;
         let record = RelayRecordBatch::single(user_schema(), key, row, acks)
             .assured("one test row forms a relay batch");
         let sent = self.relay.broadcast(record).await;
@@ -794,6 +833,7 @@ impl UnitInput {
             ("rank".to_string(), RuntimeValue::I64(1)),
         ]);
         let key = string_branch_key("tenant", tenant);
+        self.place(&key).await;
         let record = RelayRecordBatch::single(row_schema(), key, row, AckSet::empty())
             .assured("one test row forms a relay batch");
         let sent = self.relay.broadcast(record).await;

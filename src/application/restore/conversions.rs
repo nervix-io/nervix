@@ -380,7 +380,7 @@ impl<C: CheckpointConversion> CheckpointPieces<'_, C> {
 mod tests {
     use arch_into::ArchInto as _;
     use meticulous::ResultExt as _;
-    use nervix_execution::MemoryClass;
+    use nervix_execution::DataKind;
     use nervix_primitives::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
@@ -444,7 +444,7 @@ mod tests {
             }
             let count = self
                 .executor
-                .charge_owned(MemoryClass::Bulk, chunks.to_le_bytes().to_vec())
+                .charge_owned(DataKind::Source, chunks.to_le_bytes().to_vec())
                 .await
                 .assured("a count is admitted");
             let mut output = outputs.open(ExpectedLength::of(self.expected)).await?;
@@ -456,7 +456,7 @@ mod tests {
                 let value = u8::try_from(chunk % 251).assured("a remainder by 251 fits a byte");
                 let chunk = self
                     .executor
-                    .charge_owned(MemoryClass::Bulk, vec![value; Self::CHUNK_BYTES])
+                    .charge_owned(DataKind::Source, vec![value; Self::CHUNK_BYTES])
                     .await
                     .assured("one chunk is admitted");
                 output.write_chunk(chunk).await?;
@@ -464,7 +464,7 @@ mod tests {
             let buffer = StagedSnapshotWriter::encoding_buffer_bytes(&self.executor);
             let charge = self
                 .executor
-                .reserve(MemoryClass::Bulk, buffer)
+                .reserve(DataKind::Source, buffer)
                 .await
                 .assured("one buffer is admitted");
             output
@@ -526,7 +526,7 @@ mod tests {
             claim.call_in().await;
             let charge = runtime
                 .executor()
-                .reserve(MemoryClass::RestoreMetadata, MIB)
+                .reserve(DataKind::Source, MIB)
                 .await
                 .assured("the archive's description is admitted");
             let description = DescriptionCharge::new(runtime.executor(), charge);
@@ -612,9 +612,8 @@ mod tests {
             drop(full);
         }
         let executor = node.runtime.executor();
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
         assert_eq!(
-            executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
+            executor.reserved(DataKind::Source),
             MIB,
             "the late parts lay within the charge of the archive's description"
         );

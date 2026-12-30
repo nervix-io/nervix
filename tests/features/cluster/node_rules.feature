@@ -396,6 +396,79 @@ Feature: Node rules
       domain="{{domain}}"
       """
 
+  # The rule admits one server, so the deduplicator has no copy elsewhere. Dropping the rule lets it
+  # have one. It goes on running where it runs, so nothing waits for that.
+  Scenario: Dropping the rule that kept a graph node to one server gives it its replica without a pause
+    Given the production sticky scheduler is configured
+    And runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA payment ( tenant STRING, payment_id STRING );
+      CREATE SCHEMA payment_key ( payment_id STRING );
+      CREATE WIRE JSON SCHEMA payment_wire MODE STRICT ( tenant string, payment_id string );
+      CREATE WIRE JSON CODEC payment_codec FROM WIRE SCHEMA payment_wire TO SCHEMA payment;
+      CREATE RELAY raw_payments SCHEMA payment UNPARAMETRIZED;
+      CREATE RELAY unique_payments SCHEMA payment UNPARAMETRIZED;
+      CREATE VHOST edge vault-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/vault';
+      CREATE HTTP ENDPOINT INGESTOR payments_in
+        FROM ingress MODE ACK MAX 1 ACK TIMEOUT 30s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING payment_codec
+        TO raw_payments INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR ledger FROM raw_payments
+        DEDUPLICATE ON SCHEMA payment_key INHERIT payment_id MAX TIME 10m
+        UNPARAMETRIZED
+        TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT vault FOR ledger REQUIRE NODES WHERE node.name = 'node-2';
+      CREATE SUBSCRIPTION seen TO unique_payments;
+      START;
+      """
+    Then within "30s" node "node-1" eventually reports scheduled "deduplicator" "ledger" owner "node-2"
+    And the last cluster status owner for scheduled "deduplicator" "ledger" is saved as placeholder "owner"
+    And within "30s" node "node-1" eventually reports scheduled "deduplicator" "ledger" with "replicas=-"
+    When http payload is acknowledged within "60s" by node "node-1" with host "vault-{{test_id}}.example.com" path "/vault"
+      """
+      {"tenant":"acme","payment_id":"pay-1"}
+      """
+    Then within "30s" the relay subscription receives payloads
+      """
+      {"payment_id":"pay-1","tenant":"acme"}
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      BEGIN;
+      DROP PLACEMENT vault;
+      DESCRIBE TRANSACTION;
+      """
+    Then the last command output contains
+      """
+      quiesce level: DYNAMIC
+      pause: NO_PAUSE
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      COMMIT;
+      """
+    Then within "30s" node "node-1" eventually reports scheduled "deduplicator" "ledger" replicas without placeholder "owner"
+    And within "10s" node "node-1" eventually reports scheduled "deduplicator" "ledger" owner "node-2"
+    When http payload is acknowledged within "60s" by node "node-1" with host "vault-{{test_id}}.example.com" path "/vault"
+      """
+      {"tenant":"acme","payment_id":"pay-1"}
+      """
+    And http payload is acknowledged within "60s" by node "node-1" with host "vault-{{test_id}}.example.com" path "/vault"
+      """
+      {"tenant":"acme","payment_id":"pay-2"}
+      """
+    Then within "30s" the relay subscription receives payloads
+      """
+      {"payment_id":"pay-2","tenant":"acme"}
+      """
+
   Scenario: A stopped domain accepts a node rule and START moves the unit with its state to the admitted node
     Given runtime replication is configured with replica count 0 and snapshot interval "1h"
     And node-2 starts with node-tags = zone=eu

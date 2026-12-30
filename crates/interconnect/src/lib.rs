@@ -37,6 +37,8 @@ use thiserror::Error;
 
 mod application_progress;
 mod authentication;
+mod branch_counts;
+pub use branch_counts::{CountBranchesRequest, CountBranchesResponse, PartitionBranchCount};
 mod branch_ownership;
 pub use branch_ownership::{
     AskedStanding, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
@@ -49,6 +51,7 @@ pub mod backup;
 mod capability_publication;
 mod client_endpoints;
 mod client_producer_rows;
+mod domain_memory;
 pub mod domain_stop;
 pub mod domain_sync;
 pub mod entity_drop;
@@ -109,6 +112,7 @@ pub use connection::{
     RelayQuestion, RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun,
     relay_channel_watermark_bytes,
 };
+pub use domain_memory::{DescribeDomainMemoryRequest, DescribeDomainMemoryResponse};
 pub use entropy::TransportEntropy;
 pub use handoff_releases::{
     HandoffRelease, HandoffReleaseCount, HandoffReleasesAnswer, HandoffReleasesRequest,
@@ -223,7 +227,7 @@ pub struct TransportOptions {
     pub initial_connection_window_bytes: u32,
     /// The receive window each stream of a bulk connection grants its sender. A bulk connection
     /// grants all of its streams this window at once, and every stream it leases backs its window
-    /// with a `bulk_window` reservation for as long as it is open.
+    /// with a Transfer reservation for as long as it is open.
     pub max_header_bytes: u32,
     pub connection_setup_timeout: Duration,
     pub reconnect_backoff: Duration,
@@ -841,7 +845,7 @@ pub enum TransportPositionEnvelope {
 pub struct IngestorRateLimitDescribeEnvelope {
     /// How many times the unit paused its source.
     pub paused_total: u64,
-    /// Payloads a `PAUSE` clause returned unconsumed to the transport.
+    /// Messages returned unconsumed to their transport or answered not taken by a `PAUSE` clause.
     pub returned_total: u64,
     /// Payloads consumed because a `SKIP` allowance had no room at arrival.
     pub throttled_total: u64,
@@ -1574,7 +1578,7 @@ impl Transport {
         self.inner.stream_slots_for_class(class)
     }
 
-    /// Concurrent bulk transfer streams this transport's `bulk_window` budget backs per peer.
+    /// Concurrent bulk transfer slots per peer, bounded by the node's transfer memory and HTTP/2.
     pub fn bulk_transfer_stream_capacity(&self) -> usize {
         self.inner.bulk_transfer_streams()
     }
@@ -2013,11 +2017,6 @@ pub enum TransportError {
         peer: ClusterNodeName,
         deadline: ExchangeDeadlineKind,
     },
-    #[error(
-        "a {window}-byte bulk receive window does not fit the {budget}-byte bulk_window memory \
-         budget that backs it"
-    )]
-    BulkReceiveWindowUnbacked { window: u64, budget: u64 },
     #[error("no bulk receive window was reserved for a stream to node '{peer}'")]
     BulkReceiveWindowRefused { peer: ClusterNodeName },
     #[error("transport is shutting down")]
@@ -2190,7 +2189,6 @@ impl TransportError {
             | Self::Http(_)
             | Self::PayloadTooLarge { .. }
             | Self::RelayRowDescriptions { .. }
-            | Self::BulkReceiveWindowUnbacked { .. }
             | Self::Http2StreamCapacity { .. }
             | Self::InvalidConnectionSlot { .. }
             | Self::InvalidHandshake(_)

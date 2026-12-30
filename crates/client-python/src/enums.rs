@@ -61,6 +61,7 @@ host_enum! { UserInspectionKind from UserInspectionKind {
 
 host_enum! { UserAccessStatus from UserAccessStatus {
     Enabled = 1 as "ENABLED",
+    Disabled = 2 as "DISABLED",
 } }
 
 host_enum! { UserInspectionRefusal from UserInspectionRefusal {
@@ -186,6 +187,35 @@ host_enum! { OwnershipStateComponent from OwnershipStateComponent {
     RateLimitAllowances = 14 as "RATE_LIMIT_ALLOWANCES",
 } }
 
+host_enum! { PlanBasis from PlanBasis {
+    Request = 1 as "REQUEST",
+    Maximum = 2 as "MAXIMUM",
+} }
+
+host_enum! { MemoryRoomBound from MemoryRoomBound {
+    Data = 1 as "DATA",
+    AvailableRam = 2 as "AVAILABLE_RAM",
+    ControlGroup = 3 as "CONTROL_GROUP",
+} }
+
+host_enum! { PhysicalMemoryClass from PhysicalMemoryClass {
+    Host = 1 as "HOST",
+    Gpu = 2 as "GPU",
+} }
+
+host_enum! { LimitedResource from LimitedResource {
+    WindowState = 1 as "WINDOW_STATE",
+    CarriedState = 2 as "CARRIED_STATE",
+    GuestMemory = 3 as "GUEST_MEMORY",
+    GuestTables = 4 as "GUEST_TABLES",
+} }
+
+host_enum! { UncountedReason from UncountedReason {
+    WithoutServer = 1 as "WITHOUT_SERVER",
+    Unanswered = 2 as "UNANSWERED",
+    NotInstalled = 3 as "NOT_INSTALLED",
+} }
+
 host_enum! { InspectionRejection from InspectionRejection {
     UnknownEntity = 1 as "UNKNOWN_ENTITY",
     NotMaterialized = 2 as "NOT_MATERIALIZED",
@@ -256,6 +286,9 @@ host_enum! {
         UserNotFound = 10 as "USER_NOT_FOUND",
         PasswordTooShort = 11 as "PASSWORD_TOO_SHORT",
         PasswordTooLong = 12 as "PASSWORD_TOO_LONG",
+        Unchanged = 13 as "UNCHANGED",
+        UserAccessSelfTarget = 14 as "USER_ACCESS_SELF_TARGET",
+        LastEnabledUser = 15 as "LAST_ENABLED_USER",
     }
 }
 
@@ -515,11 +548,13 @@ host_enum! {
 }
 
 host_enum! {
-    /// The result of an admitted row that did not complete.
+    /// The result of a submitted row that did not complete.
     SubmissionRowResult from SubmissionRowResult {
         AckTimedOut = 1 as "ACK_TIMED_OUT",
         Rejected = 2 as "REJECTED",
         Interrupted = 3 as "INTERRUPTED",
+        Throttled = 4 as "THROTTLED",
+        NotTaken = 5 as "NOT_TAKEN",
     }
 }
 
@@ -599,6 +634,11 @@ fn register_report_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<SyncWaitKind>()?;
     module.add_class::<SyncFailure>()?;
     module.add_class::<OwnershipStateComponent>()?;
+    module.add_class::<PlanBasis>()?;
+    module.add_class::<MemoryRoomBound>()?;
+    module.add_class::<PhysicalMemoryClass>()?;
+    module.add_class::<LimitedResource>()?;
+    module.add_class::<UncountedReason>()?;
     Ok(())
 }
 

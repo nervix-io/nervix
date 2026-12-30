@@ -28,7 +28,7 @@ use arch_into::ArchInto as _;
 use blake3::Hasher;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, ChargedBytes, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, ChargedBytes, DataKind, Executor, Reservation};
 use nervix_interconnect::ReceivedChunk;
 use nervix_staging_room::HeldRoom;
 
@@ -440,7 +440,7 @@ impl StagedDestination for StagedFileOutput {
         position: u64,
         bytes: impl AdmittedBytes,
     ) -> Result<(), Report<SnapshotStagingError>> {
-        let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = self.executor.charge_nothing(DataKind::Source);
         self.run(reservation, move |open, files, cancellation| {
             open.write_at(files, position, bytes.as_ref(), cancellation)
         })
@@ -604,9 +604,9 @@ impl StagedFileOutput {
         let open = self.take_open()?;
         let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64();
         let charge = match &open.digest {
-            Digesting::AsWritten(_) => executor.charge_nothing(MemoryClass::Bulk),
+            Digesting::AsWritten(_) => executor.charge_nothing(DataKind::Source),
             Digesting::WhenComplete => executor
-                .reserve(MemoryClass::Bulk, chunk_bytes)
+                .reserve(executor.working_data_kind(DataKind::Quiesce), chunk_bytes)
                 .await
                 .change_context(SnapshotStagingError::Admission)?,
         };
@@ -859,7 +859,7 @@ mod tests {
             std::fs::read(artifact.path()).assured("the artifact reads"),
             expected
         );
-        assert_eq!(area.executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(area.executor.data_memory().total_bytes, 0);
         let rest = area
             .staging
             .reserve_now(7 * 1024 * 1024)
@@ -884,7 +884,7 @@ mod tests {
                 .assured("the first part is written");
             let charge = executor
                 .reserve(
-                    MemoryClass::Bulk,
+                    DataKind::Source,
                     StagedSnapshotWriter::encoding_buffer_bytes(executor),
                 )
                 .await
@@ -942,7 +942,7 @@ mod tests {
         let refused = writer
             .encode(
                 6,
-                area.executor.charge_nothing(MemoryClass::Bulk),
+                area.executor.charge_nothing(DataKind::Source),
                 |part, _| {
                     part.write_all(b"three")
                         .change_context(SnapshotStagingError::Encode)?;
@@ -1046,17 +1046,17 @@ mod tests {
             .assured("the header is written");
         let share = executor
             .reserve_allowance(
-                MemoryClass::Bulk,
+                DataKind::Source,
                 executor.limits().bulk_chunk_bytes.as_u64(),
             )
             .await
-            .assured("an untouched class grants one chunk");
+            .assured("an idle node admits one chunk");
         let held = executor
             .try_reserve(
-                MemoryClass::Bulk,
-                executor.memory(MemoryClass::Bulk).available_bytes(),
+                DataKind::Source,
+                executor.data_memory().available_bytes(DataKind::Source),
             )
-            .assured("the test holds the class but the operation's share");
+            .assured("the fixture fills Data outside the operation's share");
 
         let artifact = nervix_primitives::time::timeout(PROGRESS, writer.finish_written(&share))
             .await
@@ -1068,7 +1068,7 @@ mod tests {
             vec![5_u8; 150 * 1024 + 1]
         );
         drop((share, held));
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     /// A full area holds a file back until room frees, and the wait keeps nothing. A file larger

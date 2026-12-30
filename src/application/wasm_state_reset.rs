@@ -308,7 +308,7 @@ impl SessionServiceImpl {
 
     /// Run one reset where it is coordinated: on the leader, which serializes it with every other
     /// mutation of the domain. A request that starts on another node is forwarded there.
-    async fn coordinate_wasm_state_reset(
+    pub(in crate::application) async fn coordinate_wasm_state_reset(
         &self,
         domain: &DomainName,
         processor: &ModelName,
@@ -357,17 +357,22 @@ impl SessionServiceImpl {
         &self,
         shutdown: nervix_primitives::sync::CancellationToken,
     ) {
+        let mut requests = self
+            .inner
+            .runtime
+            .attach_guest_wasm_state_reset_coordinator();
         let service = self.clone();
         self.inner.service_tasks.spawn(async move {
             loop {
                 nervix_primitives::task::consume_budget().await;
-                for request in service.inner.runtime.take_guest_wasm_state_resets() {
-                    service.coordinate_guest_wasm_state_reset(request).await;
-                }
-                nervix_primitives::select! {
+                let request = nervix_primitives::select! {
                     _ = shutdown.cancelled() => break,
-                    () = service.inner.runtime.guest_wasm_state_reset_requested() => {}
-                }
+                    request = requests.next() => request,
+                };
+                let Some(request) = request else {
+                    break;
+                };
+                service.coordinate_guest_wasm_state_reset(request).await;
             }
         });
     }
@@ -410,7 +415,8 @@ impl SessionServiceImpl {
 
     /// Whether the lifetime this request asked to leave behind is already gone, which is the one
     /// way a guest's request stops meaning anything. Coordinating it then would replace the
-    /// lifetime that replaced it instead.
+    /// lifetime that replaced it instead. The branch's own generation is its partition's record,
+    /// which this node, the one whose branch asked, reads from its view of the partition.
     async fn guest_wasm_state_reset_is_obsolete(
         &self,
         request: &GuestWasmStateResetRequest,
@@ -432,7 +438,15 @@ impl SessionServiceImpl {
         else {
             return true;
         };
-        generations.of_branch(request.branch_fingerprint()) != request.generation()
+        let own = match request.key() {
+            Some(key) => self.inner.runtime.current_branch_wasm_generation(
+                request.domain(),
+                request.processor(),
+                key,
+            ),
+            None => None,
+        };
+        generations.of_branch(own) != request.generation()
     }
 
     pub(in crate::application) async fn reset_wasm_processor_state(
@@ -725,7 +739,6 @@ impl SessionServiceImpl {
             RemoteWasmStateResetRuntimeAction::Prepare {
                 branch_key: plan.branch_key.clone(),
                 published: plan.published,
-                reason,
             },
         )
         .await
@@ -1158,7 +1171,6 @@ impl SessionServiceImpl {
                 RemoteWasmStateResetRuntimeAction::Prepare {
                     branch_key,
                     published,
-                    reason,
                 } => {
                     let preparation = WasmStateResetPreparation::from_remote(
                         processor,
@@ -1166,7 +1178,6 @@ impl SessionServiceImpl {
                         scope,
                         branch_key,
                         published,
-                        reason,
                     )
                     .change_context_lazy(|| WasmStateResetError::Prepare {
                         processor: processor.clone(),
@@ -1282,7 +1293,6 @@ impl SessionServiceImpl {
             RemoteWasmStateResetRuntimeAction::Prepare {
                 branch_key,
                 published,
-                reason,
             } => {
                 let preparation = WasmStateResetPreparation::from_remote(
                     &request.processor,
@@ -1290,7 +1300,6 @@ impl SessionServiceImpl {
                     request.scope,
                     branch_key,
                     published,
-                    reason,
                 );
                 match preparation {
                     Ok(preparation) => self

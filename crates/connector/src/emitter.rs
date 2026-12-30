@@ -40,8 +40,9 @@ use meticulous::OptionExt as _;
 use nervix_dns::DnsResolver;
 use nervix_execution::{Executor, HeldLine};
 use nervix_models::{
-    ConnectorOutcome, ExternalErrorCode, FailedErrorClass, FieldPath, MessageErrorClass,
-    MessageErrorOperation, PropertyType, RaisedMessageError, RejectedErrorClass, Timestamp,
+    BufferName, ConnectorOutcome, ExternalErrorCode, FailedErrorClass, FieldPath,
+    MessageErrorClass, MessageErrorOperation, PropertyType, RaisedMessageError, RejectedErrorClass,
+    Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, StdArc},
@@ -79,13 +80,14 @@ pub struct EmitterRecordPosition {
     pub row_index: usize,
 }
 
-/// The identity of one record or prepared request in a write, which the connector answers for.
+/// The identity of one record, prepared request or row write the host hands over in one call, which
+/// the connector answers for.
 ///
 /// One record is one external payload: one source record, or with the emitter's `BATCH` clause
 /// every member of one batch. The host assigns the identity and keeps which source rows the record
 /// carries, so a connector answers for the record and never learns its members or their
-/// acknowledgements. A prepared HTTP or row request is handed over under an identity the same way.
-/// Identities order the way the host hands records over.
+/// acknowledgements. A prepared HTTP or row request and a planned row write are handed over under an
+/// identity the same way. Identities order the way the host hands records over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EmitterRecordId(usize);
 
@@ -492,7 +494,9 @@ pub struct EmitterRowRequest {
     /// How many source rows the request carries: the members of the request as the emitter
     /// prepared it, or of the part of a request it divided.
     pub members: NonZeroUsize,
-    /// Exactly the bytes the emitter prepared.
+    /// Exactly the bytes the emitter prepared. The host counts only what it retains itself, so the
+    /// emitter counts this copy, in the request buffer its entity declares, for as long as it keeps
+    /// it.
     pub body: Vec<u8>,
     /// When the host evaluated the mapping the request was prepared from, which a rejection of the
     /// request is reported with.
@@ -949,8 +953,9 @@ pub struct MappedEmitterCarrier<'a> {
 ///
 /// A write never spans source relays or branches, so every row it carries may travel in one
 /// request. Each carrier keeps its own mapped columns, execution time and acknowledgements. A row
-/// emitter is handed every run of carriers; a row request emitter is handed one carrier per preparation,
-/// because the host checks and retains what it prepared batch by batch.
+/// emitter is handed every run of carriers, and a row write emitter plans its writes from one; a row
+/// request emitter is handed one carrier per preparation, because the host checks and retains what
+/// it prepared batch by batch.
 pub struct MappedEmitterRows<'a> {
     pub target_columns: &'a [String],
     pub carriers: Vec<MappedEmitterCarrier<'a>>,
@@ -1629,8 +1634,16 @@ pub trait EmitterBatchFailureHandler: Send + Sync + 'static {
 )]
 pub trait EmitterBoundedExecution: Send + Sync + 'static {
     fn executor(&self) -> Executor;
-    /// The emitter figure that counts buffers owned by this connector while it holds them.
-    fn held_buffer_line(&self) -> Option<HeldLine> {
+    /// The line that counts what the connector holds in `buffer`, or `None` on a host that counts
+    /// nothing.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes the line of each buffer it measures once, when it opens"
+        )
+    )]
+    fn held_buffer_line(&self, _buffer: BufferName) -> Option<HeldLine> {
         None
     }
 }
@@ -1994,13 +2007,16 @@ impl EmitterHost {
         self.inner.services.executor()
     }
 
-    /// Resolve a handle to count the connector's buffers for the lifetime of this instance.
+    /// The line in which the connector counts what `buffer` holds, for the lifetime of this
+    /// instance. The connector takes one for each buffer its entity declares as
+    /// [`Measured`](nervix_models::BufferCounting::Measured), when it opens, so a report shows each
+    /// of them by itself.
     #[cfg_attr(
         nervix_lint,
         nervix::host_service(executor, reason = "reports owned buffers through the node executor")
     )]
-    pub fn held_buffer_line(&self) -> Option<HeldLine> {
-        self.inner.services.held_buffer_line()
+    pub fn held_buffer_line(&self, buffer: BufferName) -> Option<HeldLine> {
+        self.inner.services.held_buffer_line(buffer)
     }
 
     /// The node's resolver, through which a connector dials every host it names.

@@ -88,7 +88,7 @@ use nervix_connector_http_declarations as http_decl;
 use nervix_dns::{AddressAttempt, DnsResolver, LookupShare, OperationBudget};
 use nervix_execution::Executor;
 use nervix_models::{
-    ClientConfigEntry, ExternalErrorCode, HTTP_MAX_RESPONSE_SIZE_CLAUSE,
+    ClientConfigEntry, ExternalErrorCode, HTTP_MAX_RESPONSE_SIZE_CLAUSE, HTTP_RESPONSE_BODY,
     HTTP_RESPONSE_FORMAT_CLAUSE, HttpHeaderLimits, HttpMethod, HttpRequestHeader,
     HttpResponseOutcome, HttpResponseRules, HttpTarget, PayloadSizeLimit,
 };
@@ -449,7 +449,7 @@ impl HttpRequestEmitter {
         let tls_policy = host.tls_policy();
         let mut emitter = Self::prepare_client(config, dns, &tls_policy, host.executor())?;
         emitter.places = host.client_places();
-        emitter.buffer_memory = host.held_buffer_line();
+        emitter.buffer_memory = host.held_buffer_line(HTTP_RESPONSE_BODY);
         Ok(emitter)
     }
 

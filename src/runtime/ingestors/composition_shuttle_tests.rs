@@ -10,8 +10,9 @@
 //!   intake, its replay and its flush. The invariant that a unit that keeps its positions in its
 //!   domain commits each record it acknowledges, however the rebinds that keep it running
 //!   interleave with its commits. The invariant that a stop ends such a unit once another node took
-//!   it over, wherever the stop finds it, and that the unit reads nothing after a position it gave
-//!   up. And the invariant that a unit waiting for the partitions its domain commits is told of the
+//!   it over, once the unit is dropped, or once an enforced stop ended its domain, wherever the
+//!   stop finds it, and that the unit reads nothing after a position it gave up. And the invariant
+//!   that a unit waiting for the partitions its domain commits is told of the
 //!   installation that commits them, however that installation interleaves with its registration and
 //!   its read, and that a burst of installations costs it one more read.
 //! - **Depends on.** The production composition path, broker loop, ingestor host, quiesce control,
@@ -131,7 +132,10 @@ async fn codec_request(runtime: &Runtime, binding: &EndpointIngestBinding) -> Ac
     let mut runs = Vec::new();
     loop {
         nervix_primitives::task::consume_budget().await;
-        match decoding.next(runtime, &mut collector).await {
+        match decoding
+            .next(runtime, intake.context.handles.executor(), &mut collector)
+            .await
+        {
             Ok(DecodeEvent::Run { messages, .. }) => runs.push(IngestRun {
                 metadata,
                 acks: root.attached(),
@@ -710,6 +714,176 @@ fn a_stop_meets_a_composed_unit_another_node_took_over() {
 fn shuttle_a_stop_ends_a_composed_unit_another_node_took_over() {
     check_random(a_stop_meets_a_composed_unit_another_node_took_over, 800);
     check_pct(a_stop_meets_a_composed_unit_another_node_took_over, 800, 3);
+}
+
+/// Which owned-unit stop cause meets a composed unit waiting on a domain-offset replica commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnedStopCause {
+    /// `DROP INGESTOR` ends the unit while its replica withdrew its copy (with or without the
+    /// unit's checkpoint lineage entry already removed).
+    Drop,
+    /// `STOP ENFORCE AFTER` reaches its deadline while the unit's replica is gone.
+    EnforcedStop,
+}
+
+/// A unit that keeps its positions in its domain, composed and hosted through the production path,
+/// reads one record and commits the position after it, which one replica has to confirm. While
+/// this node still owns the unit, either `DROP INGESTOR` or an enforced `STOP` arrives once the
+/// unit has come as far as `TakenOver` says.
+///
+/// The stop ends wherever it finds the unit, although the replica never answers when not in
+/// `Confirming`. A position nobody confirmed is rejected and never passes for confirmed, the unit
+/// closes its connector once, and it reads nothing again.
+fn a_drop_or_enforced_stop_meets_a_composed_unit_waiting_for_its_replica(cause: OwnedStopCause) {
+    let mode = if thread_rng().gen_bool(0.5) {
+        FakeMode::NoAck
+    } else {
+        FakeMode::AckSequential
+    };
+    let progress = TakenOver::ALL[thread_rng().gen_range(0..TakenOver::ALL.len())];
+    let forget_lineage = cause == OwnedStopCause::Drop && thread_rng().gen_bool(0.5);
+    shuttle::future::block_on(async move {
+        let mut node = ComposingNode::resolving().await;
+        let offsets = node.offsets();
+        offsets.learn_history(CheckpointLineage::new(10));
+        let originator = offsets.bind_confirmed_by("node-2");
+        let observations = Arc::new(Mutex::new(IngestorObservations::default()));
+        let mut connector = FakeIngestor::empty(observations.clone());
+        connector.input = IngestorInput::Queued(VecDeque::from([message(1)]));
+        connector.replay_rejected = true;
+        connector.offset_partition = Some(FakeOffsetPartition {
+            topic: OFFSET_TOPIC.to_owned(),
+            partition: 0,
+        });
+        let plan = FakeStartPlan::<FakeKafkaTopic, BrokerLoop>::opening(connector)
+            .in_mode(mode)
+            .committing_through(originator);
+        let quiesce = node.start_copy(plan).await;
+        let mut stopping = nervix_primitives::task::spawn({
+            let observations = observations.clone();
+            let runtime = node.runtime.clone();
+            let domain = node.domain.clone();
+            let ingestor = node.ingestor().name.clone();
+            async move {
+                progress.reached(&offsets, &observations).await;
+                let reporting = nervix_primitives::task::spawn({
+                    let offsets = offsets.clone();
+                    async move {
+                        if progress == TakenOver::Confirming {
+                            offsets.confirm("node-2", 1);
+                        }
+                    }
+                });
+                match cause {
+                    OwnedStopCause::Drop => {
+                        quiesce.engage(IngestorQuiesceCause::EntityHold);
+                        nervix_primitives::task::yield_now().await;
+                        quiesce.release(IngestorQuiesceCause::EntityHold);
+                        if forget_lineage {
+                            offsets.forget_history();
+                        }
+                        runtime.end_dropped_ingestor(&domain, &ingestor).await;
+                    }
+                    OwnedStopCause::EnforcedStop => {
+                        let mut domain_entry = runtime
+                            .inner
+                            .domains
+                            .get_mut(&domain)
+                            .assured("the fixture installs its domain");
+                        domain_entry.stop_teardown =
+                            Some(super::super::domain_stop::StopTeardown {
+                                start_version: domain_entry.start_version,
+                                enforced: true,
+                            });
+                        domain_entry.stop_enforced = true;
+                        drop(domain_entry);
+                        runtime
+                            .stop_domain_ingestors(
+                                &domain,
+                                RouteStop::Now,
+                                runtime.graceful_task_stop(),
+                            )
+                            .await;
+                    }
+                }
+                reporting.await.assured(JOIN);
+            }
+        });
+
+        let mut delivered = Vec::new();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::select! {
+                values = node.delivered(1) => delivered.extend(values),
+                stopped = &mut stopping => {
+                    stopped.assured(JOIN);
+                    break;
+                }
+            }
+        }
+
+        delivered.extend(node.delivered_now());
+        let observations = observations.lock();
+        assert_eq!(
+            observations.closes, 1,
+            "the stopped unit closed its connector"
+        );
+        assert!(observations.read.len() <= 1, "read {:?}", observations.read);
+        assert!(delivered.len() <= 1, "delivered {delivered:?}");
+        assert!(observations.acknowledged.len() <= 1);
+        if progress != TakenOver::Confirming {
+            assert_eq!(
+                observations.rejected, observations.acknowledged,
+                "a position nobody confirmed passed for confirmed"
+            );
+        }
+    });
+}
+
+/// Dropping an ingestor ends a composed unit waiting on a Kafka domain-offset replica commit
+/// without waiting for a replica that already withdrew its copy.
+#[test]
+fn shuttle_a_drop_ends_a_composed_unit_waiting_for_its_replica() {
+    check_random(
+        || {
+            a_drop_or_enforced_stop_meets_a_composed_unit_waiting_for_its_replica(
+                OwnedStopCause::Drop,
+            )
+        },
+        400,
+    );
+    check_pct(
+        || {
+            a_drop_or_enforced_stop_meets_a_composed_unit_waiting_for_its_replica(
+                OwnedStopCause::Drop,
+            )
+        },
+        400,
+        3,
+    );
+}
+
+/// An enforced stop ends a composed unit waiting on a Kafka domain-offset replica commit once its
+/// deadline passes, even while this node still owns the unit.
+#[test]
+fn shuttle_an_enforced_stop_ends_a_composed_unit_waiting_for_its_replica() {
+    check_random(
+        || {
+            a_drop_or_enforced_stop_meets_a_composed_unit_waiting_for_its_replica(
+                OwnedStopCause::EnforcedStop,
+            )
+        },
+        400,
+    );
+    check_pct(
+        || {
+            a_drop_or_enforced_stop_meets_a_composed_unit_waiting_for_its_replica(
+                OwnedStopCause::EnforcedStop,
+            )
+        },
+        400,
+        3,
+    );
 }
 
 /// An entity that only suspends loses nothing it had read, not even to memory pressure, whose

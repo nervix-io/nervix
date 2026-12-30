@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     declaration::{OptionForm, OptionPresence, OptionValue},
@@ -130,6 +130,8 @@ pub struct RabbitMqQueueIngestor {
 const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("frame_buffers"),
+            counting: BufferCounting::Unknown,
             holds: "Lapin's receive and send buffers, each starting at 64 KiB and grown to hold \
                     one frame, up to the negotiated frame_max; frame_max is the smaller of the \
                     URI's frame_max query and the broker's (RabbitMQ's default is 131,072 bytes), \
@@ -140,6 +142,8 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("delivery_assembly"),
+            counting: BufferCounting::Unknown,
             holds: "the body of one delivery Lapin assembles frame by frame; a delivery whose \
                     content header announces a larger body is read past without being held, one \
                     frame at a time, then rejected without requeue in an acknowledged mode and \
@@ -152,6 +156,8 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("receive_queue"),
+            counting: BufferCounting::Unknown,
             holds: "deliveries the broker sent that the host has not taken, in Lapin's consumer \
                     queue; broker prefetch bounds it in acknowledged modes, and under NO ACK \
                     Lapin stops reading the connection once the queue is full and reads again \
@@ -165,6 +171,8 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("gathered_deliveries"),
+            counting: BufferCounting::Unknown,
             holds: "deliveries gathered for one host read",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(
@@ -183,6 +191,14 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "connection: name resolution, address attempts, TLS, the AMQP handshake, \
                    channel open and consume",
+            bound: WaitBound::Key {
+                key: ClientConfigKey::CONNECT_TIMEOUT,
+                omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
+            },
+        },
+        DeclaredWait {
+            wait: "closing or suspending the consumer: awaiting AMQP Connection.Close-Ok before \
+                   shutting down the socket",
             bound: WaitBound::Key {
                 key: ClientConfigKey::CONNECT_TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
@@ -213,6 +229,8 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 /// publishes to.
 const RABBITMQ_EMITTER_BUFFERS: &[DeclaredBuffer] = &[
     DeclaredBuffer {
+        name: BufferName::new("frame_buffers"),
+        counting: BufferCounting::Unknown,
         holds: "Lapin's receive and send buffers, each starting at 64 KiB and grown to hold one \
                 frame, up to the negotiated frame_max; frame_max is the smaller of the URI's \
                 frame_max query and the broker's (RabbitMQ's default is 131,072 bytes), and at \
@@ -223,6 +241,8 @@ const RABBITMQ_EMITTER_BUFFERS: &[DeclaredBuffer] = &[
         },
     },
     DeclaredBuffer {
+        name: BufferName::new("send_queue"),
+        counting: BufferCounting::Unknown,
         holds: "the frames of each publish Lapin queues for the connection, its whole payload",
         bound: BufferBound::Bounded {
             capacity: BufferCapacity::Setting("the publishes awaiting confirmation"),
@@ -230,6 +250,8 @@ const RABBITMQ_EMITTER_BUFFERS: &[DeclaredBuffer] = &[
         },
     },
     DeclaredBuffer {
+        name: BufferName::new("unconfirmed_publishes"),
+        counting: BufferCounting::Unknown,
         holds: "publishes awaiting confirmation",
         bound: BufferBound::Bounded {
             capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
@@ -237,6 +259,8 @@ const RABBITMQ_EMITTER_BUFFERS: &[DeclaredBuffer] = &[
         },
     },
     DeclaredBuffer {
+        name: BufferName::new("returned_messages"),
+        counting: BufferCounting::Unknown,
         holds: "messages the broker returns unrouted under MANDATORY, until the write that \
                 published them reads them",
         bound: BufferBound::Bounded {

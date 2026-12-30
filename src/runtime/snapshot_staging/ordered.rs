@@ -55,12 +55,12 @@ pub(crate) trait LaidOutCheckpoint: Sync {
     /// in order after all, so an empty checkpoint may write less than this late.
     fn late_bytes(&self) -> u64;
 
-    /// The most state-read memory one write of it holds for what its parts are encoded from, beside
-    /// the memory its owner keeps anyway.
-    fn working_bytes(&self) -> u64;
+    /// The peak memory for one encoding pass, including a section and its working storage,
+    /// beyond the late parts carried between passes and the receiver's chunk.
+    fn working_bytes(&self, executor: &Executor) -> Option<u64>;
 
-    /// Writes the checkpoint behind what `output` holds so far. Each encoded part is charged to the
-    /// bulk class until `output` took it, and everything else through `executor`.
+    /// Writes the checkpoint behind what `output` holds so far. Charges for encoding and writing
+    /// draw from the operation admitted by `executor`.
     fn write_into<D: StagedDestination>(
         &self,
         output: &mut StagedSnapshotWriter<D>,
@@ -73,7 +73,7 @@ pub(crate) trait OrderedOutput: Send + 'static {
     /// What the complete output is.
     type Finished: Send + 'static;
 
-    /// Takes the next bytes. The step waits for no memory of the bulk class, which its caller holds
+    /// Takes the next bytes under room its caller already holds
     /// a part of.
     fn take(
         &mut self,
@@ -475,7 +475,7 @@ mod tests {
             6 + 3 + 4,
             "only what is written late is kept, and the rest of its room went back"
         );
-        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
         let late = Arc::new(late);
         let measured = assemble(
             executor,

@@ -56,7 +56,7 @@ fn reset_target_template(entity_kind: ModelKind, parametrized: bool) -> BranchTe
 fn reset_target_keys(
     processor: &ModelName,
     template: &BranchTemplate,
-    instances: &ProcessorBranches,
+    instances: &ProcessorParts,
     scope: WasmStateResetScope,
     branch_key: Option<BranchKey>,
     published_view: Option<&BranchTableView>,
@@ -75,7 +75,11 @@ fn reset_target_keys(
 #[test]
 fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     let processor = named::<ModelName>("counting_guest");
-    let instances = BranchRegistry::new();
+    let instances = ProcessorParts::over_test_partition(
+        &Runtime::default(),
+        &domain("default"),
+        &reset_target_template(ModelKind::WasmProcessor, true).owner,
+    );
     let alpha =
         string_branch_key("tenant", "alpha").expect("the fixture branch key must be present");
     let alpha_scope = WasmStateResetScope::Branch(alpha.fingerprint());
@@ -127,11 +131,13 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
                 key: BranchKey::to_remote_key(&Some(alpha.clone())),
                 incarnation: 1,
                 standing: BranchTableStanding::Living,
+                wasm: nervix_models::BranchWasmStates::none(),
             },
             BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(beta.clone())),
                 incarnation: 2,
                 standing: BranchTableStanding::Draining,
+                wasm: nervix_models::BranchWasmStates::none(),
             },
         ],
     );
@@ -211,13 +217,17 @@ fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
         });
         template
     };
-    let holding = |keys: &[&BranchKey]| {
-        let mut instances = ProcessorBranches::new();
+    let holding = |template: &BranchTemplate, keys: &[&BranchKey]| {
+        let mut instances = ProcessorParts::over_test_partition(
+            &Runtime::default(),
+            &domain("default"),
+            &template.owner,
+        );
         for key in keys {
-            instances.insert_restored(
-                Some((*key).clone()),
-                Timestamp::from_unix_nanos(1_000),
+            instances.install(
+                &Some((*key).clone()),
                 1,
+                Timestamp::from_unix_nanos(1_000),
                 ProcessorBranchSlot::Changing { claimed_copy: None },
             );
         }
@@ -230,6 +240,7 @@ fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
                 key: BranchKey::to_remote_key(&Some((*key).clone())),
                 incarnation: 1,
                 standing: BranchTableStanding::Living,
+                wasm: nervix_models::BranchWasmStates::none(),
             });
         }
         BranchTableView::of_test_table(named("node-1"), entries)
@@ -239,7 +250,7 @@ fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
             let targets = reset_target_keys(
                 &processor,
                 template,
-                &holding(held),
+                &holding(template, held),
                 WasmStateResetScope::AllBranches,
                 None,
                 view,
@@ -289,16 +300,22 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
         request.clone(),
         WasmStateResetScope::Unparametrized,
         nervix_models::WasmStateResetReason::Operator,
+        nervix_models::WasmStateGeneration::try_from(2).expect("two is a generation"),
     );
     ready.mark_ready();
 
-    let mut fence = Some(nervix_models::WasmStateReset::publishing(
-        other.clone(),
-        WasmStateResetScope::Unparametrized,
-        nervix_models::WasmStateResetReason::Operator,
-    ));
+    let mut fence = Some(
+        super::processor_wasm_state_reset::WasmStateResetFence::preparing(
+            other.clone(),
+            WasmStateResetScope::Unparametrized,
+        ),
+    );
     let mut prepared = None;
-    let mut instances = ProcessorBranches::new();
+    let mut instances = ProcessorParts::new(
+        &Runtime::default(),
+        &domain("default"),
+        &reset_target_template(ModelKind::WasmProcessor, false),
+    );
     let error = complete_processor_wasm_state_reset(
         &processor,
         &mut instances,
@@ -312,11 +329,12 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
         WasmStateResetRuntimeError::RequestConflict { .. }
     ));
 
-    fence = Some(nervix_models::WasmStateReset::publishing(
-        request.clone(),
-        WasmStateResetScope::Unparametrized,
-        nervix_models::WasmStateResetReason::Operator,
-    ));
+    fence = Some(
+        super::processor_wasm_state_reset::WasmStateResetFence::preparing(
+            request.clone(),
+            WasmStateResetScope::Unparametrized,
+        ),
+    );
     prepared = Some(PreparedWasmStateReset {
         request: other,
         scope: WasmStateResetScope::Unparametrized,
@@ -357,6 +375,7 @@ async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
         delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
         continued_copy: None,
+        wasm_generation: None,
         claimed: None,
         claim_rest: None,
         claimed_copy: None,
@@ -409,6 +428,7 @@ async fn waiting_branch_task_for_test(
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
+            wasm_generation: None,
             claimed: None,
             claim_rest: None,
             claimed_copy: None,
@@ -508,8 +528,7 @@ mod accepted_work_shuttle {
     #[derive(Clone, Copy)]
     enum End {
         EnforcedStop,
-        TtlEviction,
-        MaxBranchesEviction,
+        Removal,
     }
 
     /// The CPU future and branch task handle are production owners. Ending the registry
@@ -521,54 +540,35 @@ mod accepted_work_shuttle {
     fn shuttle_accepted_branch_wait_cancellation_races_worker_room_and_eviction() {
         nervix_model_harness::shuttle::check_interleavings(|| {
             shuttle::future::block_on(async {
-                for end in [
-                    End::EnforcedStop,
-                    End::TtlEviction,
-                    End::MaxBranchesEviction,
-                ] {
+                for end in [End::EnforcedStop, End::Removal] {
                     nervix_primitives::task::consume_budget().await;
                     let executor = single_worker_executor();
-                    let filled = FilledCpuPlace::fill_with_bulk_charge(
+                    let filled = FilledCpuPlace::fill_with_command_charge(
                         &executor,
                         nervix_execution::CpuSemaphore::DataPath,
                     )
                     .await;
                     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
                     assert_eq!(executor.snapshot().data.total_bytes, 1);
-                    let mut instances = ProcessorBranches::new();
+                    let runtime = Runtime::default();
+                    let domain = domain("default");
+                    let owner = junction_branch_template("route_orders", "orders").owner;
+                    let key = string_branch_key("tenant", "acme");
+                    let mut parts = ProcessorParts::over_test_partition(&runtime, &domain, &owner);
                     let at = Timestamp::from_unix_nanos(0);
-                    drop(instances.insert_restored(None, at, 1, ProcessorBranchSlot::Live(entry)));
+                    parts.restored(key.clone(), at, 1, ProcessorBranchSlot::Live(entry));
                     let ending = nervix_primitives::task::spawn(async move {
                         match end {
-                            End::EnforcedStop => drop(instances),
-                            End::TtlEviction => {
-                                let expired = instances.expire(
-                                    Timestamp::from_unix_nanos(1_000_000_000),
-                                    Duration::from_secs(1),
-                                );
-                                assert_eq!(expired.len(), 1);
-                                drop(expired);
-                            }
-                            End::MaxBranchesEviction => {
-                                let successor = string_branch_key("tenant", "successor");
-                                drop(instances.insert_restored(successor, at, 2,
-                                    ProcessorBranchSlot::Released(crate::runtime::processor_partition_moves::ReleasedProcessorBranch {
-                                        last_activity: at, incarnation: 2, checkpoints: Vec::new(),
-                                        claimed_copy: None,
-                                        start: holder_start(1),
-                                    })));
-                                let evicted =
-                                    instances.evict_lru_to_capacity(std::num::NonZeroUsize::MIN);
-                                assert_eq!(evicted.len(), 1);
-                                assert!(evicted[0].0.is_none(), "the oldest branch is evicted");
-                                drop(evicted);
+                            End::EnforcedStop => drop(parts),
+                            End::Removal => {
+                                let removed = parts.remove(&key);
+                                assert!(removed.is_some(), "the unit held the branch it ends");
+                                assert!(!parts.contains_key(&key), "the branch left the unit");
                             }
                         }
                     });
                     let releasing = nervix_primitives::task::spawn(filled.release());
-                    ending
-                        .await
-                        .assured("the real registry ends or evicts its branch");
+                    ending.await.assured("the unit's parts end the branch");
                     releasing.await.assured("the held permit is released");
                     ended
                         .await
@@ -584,7 +584,7 @@ mod accepted_work_shuttle {
                         .assured("ending the branch withdraws its actual waiting job");
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.data.total_bytes, 0);
-                    assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+                    assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.data_path.running, 0);
                     assert_eq!(snapshot.data_path.waiting, 0);
                     // The branch may be withdrawn after it was granted a permit but before it ran.
@@ -684,7 +684,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_course() {
         named::<ModelName>("dedup_users"),
     );
     let (schema, template) = dedup_users_fixture();
-    let mut instances = ProcessorBranches::new();
+    let mut instances = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
     let domain_clock = runtime
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
@@ -722,7 +722,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_course() {
     .await;
 
     assert_eq!(
-        instances.states().len(),
+        instances.slots().len(),
         1,
         "the first batch built its branch"
     );
@@ -744,7 +744,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
         named::<ModelName>("dedup_users"),
     );
     let (schema, template) = dedup_users_fixture();
-    let mut instances = ProcessorBranches::new();
+    let mut instances = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
     let domain_clock = runtime
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
@@ -784,7 +784,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
         dequeued_work(),
     )
     .await;
-    let mut states = instances.states();
+    let mut states = instances.slots();
     assert_eq!(states.len(), 1);
     let first = states.pop().expect("first branch task must exist");
 
@@ -805,7 +805,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
         dequeued_work(),
     )
     .await;
-    let states = instances.states();
+    let states = instances.slots();
     assert_eq!(states.len(), 1);
     assert!(
         Arc::ptr_eq(&first, &states[0]),
@@ -829,7 +829,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
         dequeued_work(),
     )
     .await;
-    assert_eq!(instances.states().len(), 2);
+    assert_eq!(instances.slots().len(), 2);
 
     shutdown_all_processor_branches(
         &runtime,
@@ -839,7 +839,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
         &mut instances,
     )
     .await;
-    assert!(instances.states().is_empty());
+    assert!(instances.slots().is_empty());
 }
 
 /// An unparametrized processor's one branch is all of its work, and its replicas copy that
@@ -869,7 +869,7 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
         offered_lifecycle().is_none(),
         "the processor holds no lifecycle before its work begins"
     );
-    let mut instances = ProcessorBranches::new();
+    let mut instances = ProcessorParts::new(&runtime, &domain, &template);
     let domain_clock = runtime
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
@@ -957,8 +957,8 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
     let (input_tx, mut input_rx) = mpsc::channel(1);
     let (commands, _command_rx) = mpsc::channel(1);
     let task = nervix_primitives::task::spawn(std::future::pending::<()>());
-    let mut instances = ProcessorBranches::new();
-    instances.insert_restored(
+    let mut instances = ProcessorParts::new(&runtime, &domain, &template);
+    instances.restored(
         None,
         Timestamp::from_unix_nanos(1),
         1,
@@ -968,6 +968,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
+            wasm_generation: None,
             claimed: None,
             claim_rest: None,
             claimed_copy: None,
@@ -1035,11 +1036,11 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
     let (input_tx, mut input_rx) = mpsc::channel(1);
     let (commands, _command_rx) = mpsc::channel(1);
     let task = nervix_primitives::task::spawn(std::future::pending::<()>());
-    let mut instances = ProcessorBranches::new();
+    let mut instances = ProcessorParts::new(&runtime, &domain, &template);
     // A supervisor that started waiting long before this batch arrived would hold a sample
     // this old. Accepting the input must replace it with the domain time of the acceptance.
     let stale = Timestamp::from_unix_nanos(1_000_000_000);
-    instances.insert_restored(
+    instances.restored(
         None,
         stale,
         1,
@@ -1049,6 +1050,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
+            wasm_generation: None,
             claimed: None,
             claim_rest: None,
             claimed_copy: None,
@@ -1164,6 +1166,7 @@ async fn detached_branch_publishes_buffered_route_output_before_it_stops() {
             &domain,
             None,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -1284,6 +1287,7 @@ async fn junction_branch_into(
             domain,
             None,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -1429,6 +1433,7 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
             &domain,
             correlator.branch.clone(),
             1,
+            BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -1756,9 +1761,12 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
         .send(ProcessorNodeCommand::Handoff { response })
         .await
         .expect("handoff command should queue before the processor starts");
-    let task = nervix_primitives::task::spawn(run_processor_node_runtime(
+    // The keyed batches reach a unit whose template names no parametrizer, so its parts follow a
+    // partition of this test node.
+    let parts = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
+    let task = nervix_primitives::task::spawn(run_processor_unit(
         ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
-        template,
+        ProcessorUnitStart { template, parts },
         vec![(orders, orders_input), (returns, returns_input)],
         shutdown_rx,
         ProcessorNodeChannels {
@@ -2291,6 +2299,7 @@ mod waiting_for_required_state {
                     None,
                     ProcessorBranchLifetime::Appeared,
                     1,
+                    BranchWasmGeneration::Recorded,
                     &RetainedStateOpening::OnNodeExecutor,
                 )
                 .await

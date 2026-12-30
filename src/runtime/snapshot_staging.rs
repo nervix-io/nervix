@@ -7,7 +7,7 @@
 //!   written into, the length and digest check that accepts one, and the bounded sequential reads
 //!   that open it afterwards.
 //! - **Depends on.** The staging room, which decides who is given room next, the executor that
-//!   admits and charges filesystem work and bulk memory, and the directory the node stages into.
+//!   admits filesystem work and charges its buffers, and the directory the node stages into.
 //! - **Must not know.** What a snapshot or an artifact contains, which state it belongs to, or how
 //!   its bytes arrived.
 //!
@@ -48,7 +48,7 @@ use std::{
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor, MemoryClass};
+use nervix_execution::{BudgetedBuffer, ChargedBytes, DataKind, Executor};
 use nervix_staging_room::{HeldRoom, KeptRoom, StagingRoom};
 use thiserror::Error;
 
@@ -223,7 +223,7 @@ impl SnapshotStaging {
         let files = self.files.clone();
         self.executor
             .run_blocking(
-                self.executor.charge_nothing(MemoryClass::Bulk),
+                self.executor.charge_nothing(DataKind::Source),
                 move |_charge, cancellation| {
                     if cancellation.is_cancelled() {
                         return Err(Report::new(SnapshotStagingError::Cancelled));
@@ -315,7 +315,7 @@ impl StagedArtifact {
         executor: &Executor,
     ) -> Result<StagedArtifactReader, Report<SnapshotStagingError>> {
         // Opening the file allocates nothing the job could be charged for.
-        let reservation = executor.charge_nothing(MemoryClass::Bulk);
+        let reservation = executor.charge_nothing(DataKind::Source);
         let path = self.path().to_path_buf();
         let files = self.files.clone();
         let file = executor
@@ -374,7 +374,7 @@ impl StagedArtifactReader {
         if length == 0 {
             return self
                 .executor
-                .charge_owned(MemoryClass::Bulk, Vec::new())
+                .charge_owned(DataKind::Source, Vec::new())
                 .await
                 .change_context(SnapshotStagingError::Admission);
         }
@@ -386,11 +386,20 @@ impl StagedArtifactReader {
         })
     }
 
-    /// Read the next chunk of at most `limit` bytes, charged to the bulk budget for as long as the
-    /// caller holds it. Absent once every byte of the artifact was read.
+    /// Read the next chunk of at most `limit` bytes. Its Data charge follows the returned chunk.
+    #[cfg(test)]
     pub(crate) async fn next_chunk(
         &mut self,
         limit: u64,
+    ) -> Result<Option<ChargedBytes>, Report<SnapshotStagingError>> {
+        self.next_chunk_for(limit, self.executor.working_data_kind(DataKind::Source))
+            .await
+    }
+
+    pub(crate) async fn next_chunk_for(
+        &mut self,
+        limit: u64,
+        kind: DataKind,
     ) -> Result<Option<ChargedBytes>, Report<SnapshotStagingError>> {
         if self.remaining == 0 {
             return Ok(None);
@@ -398,7 +407,7 @@ impl StagedArtifactReader {
         let length = self.remaining.min(limit.max(1));
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, length)
+            .reserve(kind, length)
             .await
             .change_context(SnapshotStagingError::Admission)?;
         let file = self
@@ -483,8 +492,9 @@ impl StagedSnapshot {
         self.rewound = true;
     }
 
-    /// Read the next `length` bytes, charged to the bulk budget for as long as the caller holds
-    /// them. Reading past the end of the staged snapshot is a truncation, not a short read.
+    /// Read the next `length` bytes when opening a staged checkpoint. Even the framing reads
+    /// draw from the opener's working memory, so they can use Quiesce Extra when Data is full.
+    /// Reading past the end reports truncation.
     pub(in crate::runtime) async fn read(
         &mut self,
         length: u64,
@@ -503,14 +513,17 @@ impl StagedSnapshot {
         }
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, length.max(1))
+            .reserve(
+                self.executor.working_data_kind(DataKind::Quiesce),
+                length.max(1),
+            )
             .await
             .change_context(SnapshotStagingError::Admission)?;
         self.read_admitted(length, reservation).await
     }
 
-    /// Read a complete native checkpoint under the caller's conversion reservation. Transport
-    /// chunks keep their separate bulk charges; native materialization may exceed that budget.
+    /// Read the next bytes under the caller's reservation. Transfer charges end with the streamed
+    /// pieces, before a local consumer opens the checkpoint.
     pub(in crate::runtime) async fn read_admitted(
         &mut self,
         length: u64,

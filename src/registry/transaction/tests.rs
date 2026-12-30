@@ -9,9 +9,10 @@ use nervix_models::{
     AlterSchemaOperation, BranchCoverage, ClusterNodeName, CommandExecutionReference,
     CreateResource, CreateStatement, CreateVhost, DomainConfig, DomainPace, DomainStartPoint,
     DropModel, FieldName, ImpactEdgeKind, ImpactPlanningBasis, Model, ModelKind,
-    NodeParametrization, ParseAsType, ResetWasmState, ResourceId, ResourceName, ResourceUpload,
-    ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState, RouteParametrization,
-    SchemaField, StateBranchField, StateBranchSelection, Statement, UserName, VhostTlsResource,
+    NodeParametrization, ParseAsType, RelayName, ResetWasmState, ResourceId, ResourceName,
+    ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
+    RouteParametrization, SchemaField, StateBranchField, StateBranchSelection, Statement, UserName,
+    VhostTlsResource,
 };
 use nonzero_ext::nonzero;
 
@@ -474,6 +475,144 @@ fn drop_note() -> Statement {
     })
 }
 
+fn create_relay(name: &str) -> Statement {
+    Statement::Create(CreateStatement::new(
+        Box::new(relay(name, "event_schema").into()),
+        false,
+    ))
+}
+
+fn create_resource(name: &str) -> Statement {
+    Statement::CreateResource(CreateStatement::new(
+        CreateResource {
+            labels: nervix_models::EntityLabels::default(),
+            identifier: ResourceName::parse(name)
+                .assured("the resource fixture is an identifier-shaped literal"),
+        },
+        false,
+    ))
+}
+
+/// A resource leaves the schedule as it is. A reset and every run of Model statements work on it.
+#[test]
+fn a_transaction_schedules_in_as_many_steps_as_the_planner_makes() {
+    let (mut captured, reset, request) = wasm_reset_fixture();
+    captured.operation_references = vec![request; 4];
+    let only_resources = vec![create_resource("notes"), create_resource("terms")];
+    let one_run = vec![
+        create_resource("notes"),
+        create_relay("audit"),
+        create_relay("archive"),
+        create_resource("terms"),
+    ];
+    let two_runs = vec![
+        create_relay("audit"),
+        create_resource("notes"),
+        create_relay("archive"),
+    ];
+    let run_and_reset = vec![create_relay("audit"), reset];
+    for (statements, several) in [
+        (only_resources, false),
+        (one_run, false),
+        (two_runs, true),
+        (run_and_reset, true),
+    ] {
+        let plan =
+            Registry::plan_transaction(captured.clone(), &statements, 0, false, preserve_schedule)
+                .assured("each statement is valid after the ones before it");
+        let on_the_schedule = plan.steps().iter().filter(|step| match &step.kind {
+            PlannedTransactionStepKind::Models { .. }
+            | PlannedTransactionStepKind::ResetWasmState { .. } => true,
+            PlannedTransactionStepKind::CreateResource { .. }
+            | PlannedTransactionStepKind::EditResourceLabels { .. } => false,
+        });
+        assert_eq!(on_the_schedule.count() > 1, several, "{statements:?}");
+        assert_eq!(
+            Registry::schedules_in_several_steps(&statements),
+            several,
+            "{statements:?}"
+        );
+    }
+}
+
+/// The plan of a transaction that adds a relay in each of its two model runs, where each run leaves
+/// everything on the server named for it.
+fn plan_leaving_runs_on(servers: [&str; 2]) -> PlannedTransaction {
+    let domain = named("default");
+    let mut servers = servers.into_iter();
+    Registry::plan_transaction(
+        snapshot(DomainStatus::Running, [schema("event_schema")]),
+        &[
+            create_relay("events"),
+            create_resource("notes"),
+            create_relay("audit"),
+        ],
+        0,
+        false,
+        |graph, current, attribution| {
+            let server = servers
+                .next()
+                .assured("the transaction has two model runs, and a server is named for each");
+            let server = ClusterNodeName::parse(server)
+                .assured("the server fixture is an identifier-shaped literal");
+            let schedule = graph
+                .assured("a run that creates a relay leaves a graph")
+                .schedule_for_domain(
+                    &domain,
+                    std::slice::from_ref(&server),
+                    0,
+                    None,
+                    &crate::registry::uniform_records(std::slice::from_ref(&server)),
+                )
+                .assured("the fixture topology resolves");
+            let mut moves = Vec::new();
+            if let Some(current) = current {
+                for (unit, placed) in current.placement.units() {
+                    let source = placed
+                        .execution_node()
+                        .assured("the earlier run placed every relay on one server");
+                    if source != &server {
+                        moves.push(OwnershipMoveImpact {
+                            node: nervix_models::ImpactNodeCoverage::all_executions(unit.node),
+                            unit: unit.unit,
+                            source: source.clone(),
+                            destination: server.clone(),
+                            attribution: attribution.clone(),
+                        });
+                    }
+                }
+            }
+            Ok(TransactionScheduleDecision {
+                schedule: Some(schedule),
+                ownership_moves: CanonicalImpactSet::new(moves),
+                depends_on: ChangeDependencies::default(),
+            })
+        },
+    )
+    .assured("both relays read the schema the domain has")
+}
+
+/// No report names the server of what a step adds. It names where a later step moves it from.
+#[test]
+fn two_plans_report_the_same_until_a_later_step_moves_what_an_earlier_one_placed() {
+    let on_first = plan_leaving_runs_on(["node-a", "node-a"]);
+    let on_second = plan_leaving_runs_on(["node-b", "node-b"]);
+    let schedule_of = |plan: &PlannedTransaction| {
+        let step = plan.first_step().verified("the plan starts with a run");
+        let PlannedTransactionStepKind::Models { plan } = &step.kind else {
+            unreachable!("a run that creates a relay is a model step");
+        };
+        plan.schedule.clone()
+    };
+    assert_ne!(schedule_of(&on_first), schedule_of(&on_second));
+    assert!(on_first.reports_the_same_as(&on_second));
+
+    let moved = plan_leaving_runs_on(["node-b", "node-a"]);
+    assert_eq!(schedule_of(&moved), schedule_of(&on_second));
+    assert!(!moved.reports_the_same_as(&on_first));
+    assert!(!on_first.reports_the_same_as(&moved));
+}
+
 #[test]
 fn an_incomplete_model_run_cannot_be_repaired_after_a_resource_boundary() {
     let statements = vec![
@@ -481,14 +620,7 @@ fn an_incomplete_model_run_cannot_be_repaired_after_a_resource_boundary() {
             Box::new(relay("events", "missing_schema").into()),
             false,
         )),
-        Statement::CreateResource(CreateStatement::new(
-            CreateResource {
-                labels: nervix_models::EntityLabels::default(),
-                identifier: ResourceName::parse("weights")
-                    .assured("the resource fixture is an identifier-shaped literal"),
-            },
-            false,
-        )),
+        create_resource("weights"),
         Statement::Create(CreateStatement::new(
             Box::new(schema("missing_schema").into()),
             false,
@@ -1183,6 +1315,240 @@ fn schedule_reassignment_raises_a_dynamic_change_to_an_entity_pause() {
         unreachable!("the relay alteration produces a model step");
     };
     assert_eq!(plan.model_gate.affected_entities(), &[relay]);
+}
+
+/// What a change does to the units of a domain that node-a runs alone.
+#[derive(Clone, Default)]
+struct UnitChanges {
+    /// The nodes that node-b runs from then on.
+    moved: Vec<NodeRef>,
+    /// The nodes that node-a goes on running, and that get a replica on node-b.
+    replicated: Vec<NodeRef>,
+}
+
+/// The step of `statements` in the running domain of `models`, when the change also does `units`.
+fn step_that_places(
+    units: UnitChanges,
+    models: impl IntoIterator<Item = Model>,
+    statements: &[Statement],
+) -> PlannedTransactionStep {
+    let domain = named("default");
+    let [source, destination] = ["node-a", "node-b"].map(named::<ClusterNodeName>);
+    let plan = Registry::plan_transaction(
+        scheduled_snapshot(DomainStatus::Running, models),
+        statements,
+        0,
+        false,
+        move |graph, _current, attribution| {
+            let mut schedule = graph
+                .assured("the domain keeps its graph")
+                .schedule_for_domain(
+                    &domain,
+                    std::slice::from_ref(&source),
+                    0,
+                    None,
+                    &crate::registry::uniform_records(std::slice::from_ref(&source)),
+                )
+                .assured("the fixture topology resolves");
+            let mut moves = Vec::new();
+            for node in &units.moved {
+                schedule
+                    .placement
+                    .of_mut(node)
+                    .assured("the domain runs the moved node")
+                    .place_every_unit(Some(destination.clone()), vec![destination.clone()]);
+                moves.push(OwnershipMoveImpact {
+                    node: ImpactNodeCoverage::all_executions(node.clone()),
+                    unit: nervix_models::Unit::SINGLE,
+                    source: source.clone(),
+                    destination: destination.clone(),
+                    attribution: attribution.clone(),
+                });
+            }
+            for node in &units.replicated {
+                schedule
+                    .placement
+                    .of_mut(node)
+                    .assured("the domain runs the replicated node")
+                    .place_every_unit(
+                        Some(source.clone()),
+                        vec![source.clone(), destination.clone()],
+                    );
+            }
+            Ok(TransactionScheduleDecision {
+                schedule: Some(schedule),
+                ownership_moves: CanonicalImpactSet::new(moves),
+                depends_on: ChangeDependencies::default(),
+            })
+        },
+    )
+    .assured("the change plans");
+    plan.first_step()
+        .verified("the statements produce one execution step")
+        .clone()
+}
+
+/// The gate of the change itself would wait for every reader of the relay, also for one that stays.
+/// A relay that only gains a replica runs on through the change, so nothing holds it.
+#[test]
+fn a_change_that_replaces_nothing_leaves_the_relay_it_moves_to_the_gate_of_the_move() {
+    let moved = node_ref(ModelKind::Relay, "events");
+    let replicated = node_ref(ModelKind::Relay, "replicated");
+    for replicated in [Vec::new(), vec![replicated]] {
+        let step = step_that_places(
+            UnitChanges {
+                moved: vec![moved.clone()],
+                replicated,
+            },
+            [
+                schema("event_schema"),
+                relay("events", "event_schema"),
+                relay("replicated", "event_schema"),
+            ],
+            &[Statement::AlterRelay(AlterRelay {
+                relay: named("events"),
+                operations: vec![AlterRelayOperation::SetCapacity {
+                    capacity: nonzero!(32usize),
+                }],
+            })],
+        );
+
+        let PauseRequirement::Subgraph { scope } = &step.impact.planned().pause else {
+            unreachable!("a planned move requires an entity pause");
+        };
+        let mut paused = scope.nodes().iter().map(|node| &node.coverage.node);
+        assert_eq!(paused.next(), Some(&moved));
+        assert_eq!(paused.next(), None);
+        let mut closed = scope
+            .gate_boundaries()
+            .iter()
+            .map(|gate| &gate.boundary.relay);
+        assert_eq!(closed.next(), Some(&named("events")));
+        assert_eq!(closed.next(), None);
+
+        let PlannedTransactionStepKind::Models { plan } = &step.kind else {
+            unreachable!("the relay alteration produces a model step");
+        };
+        assert_eq!(plan.model_gate, EntityGatePlan::default());
+        assert_eq!(plan.ownership_gate.affected_entities(), vec![moved.clone()]);
+        assert_eq!(plan.ownership_gate.relays(), [named::<RelayName>("events")]);
+    }
+}
+
+/// The junction `feeding`, which reads the moved relay, writes into the relay that the change closes.
+/// So the moved relay has to be empty before that one closes, and both belong to one hold.
+#[test]
+fn a_change_that_replaces_a_node_holds_the_relay_it_moves_beside_it() {
+    let moved = node_ref(ModelKind::Relay, "raw");
+    let step = step_that_places(
+        UnitChanges {
+            moved: vec![moved.clone()],
+            replicated: Vec::new(),
+        },
+        [
+            schema("event_schema"),
+            relay("raw", "event_schema"),
+            relay("input", "event_schema"),
+            relay("output", "event_schema"),
+            unparametrized_junction("feeding", "raw", "input"),
+            unparametrized_junction("changed", "input", "output"),
+        ],
+        &[Statement::AlterJunction(AlterJunction {
+            junction: named("changed"),
+            operations: vec![AlterProcessorOperation::SetMode {
+                mode: AckMode::Detached,
+            }],
+        })],
+    );
+
+    let PlannedTransactionStepKind::Models { plan } = &step.kind else {
+        unreachable!("the junction alteration produces a model step");
+    };
+    assert_eq!(
+        BTreeSet::from_iter(plan.model_gate.affected_entities()),
+        BTreeSet::from([
+            node_ref(ModelKind::Junction, "changed"),
+            node_ref(ModelKind::Relay, "output"),
+            moved.clone(),
+        ])
+    );
+    assert_eq!(
+        plan.model_gate.relays(),
+        ["input", "raw"].map(named::<RelayName>)
+    );
+    assert_eq!(plan.ownership_gate.affected_entities(), [moved]);
+}
+
+/// The junction `dropped` ends with what it has queued of the relay. The gate of the change waits for
+/// every reader, so the junction has taken those rows in before it goes.
+#[test]
+fn a_change_that_drops_a_node_holds_the_relay_it_moves_itself() {
+    let moved = node_ref(ModelKind::Relay, "events");
+    let step = step_that_places(
+        UnitChanges {
+            moved: vec![moved.clone()],
+            replicated: Vec::new(),
+        },
+        [
+            schema("event_schema"),
+            relay("events", "event_schema"),
+            relay("output", "event_schema"),
+            unparametrized_junction("dropped", "events", "output"),
+        ],
+        &[Statement::Drop(DropModel {
+            kind: ModelKind::Junction,
+            name: named("dropped"),
+        })],
+    );
+
+    let PlannedTransactionStepKind::Models { plan } = &step.kind else {
+        unreachable!("the drop produces a model step");
+    };
+    for gate in [&plan.model_gate, &plan.ownership_gate] {
+        assert_eq!(gate.affected_entities(), vec![moved.clone()]);
+        assert_eq!(gate.relays(), [named::<RelayName>("events")]);
+    }
+}
+
+/// The relay runs on where it runs while node-b starts to follow it. So the change pauses, flushes
+/// and starts no more than it does without the replica.
+#[test]
+fn a_change_that_only_adds_a_replica_beside_it_does_no_more_than_the_change() {
+    let step = |units| {
+        step_that_places(
+            units,
+            [
+                schema("event_schema"),
+                relay("events", "event_schema"),
+                relay("output", "event_schema"),
+                unparametrized_junction("forward", "events", "output"),
+            ],
+            &[Statement::AlterRelay(AlterRelay {
+                relay: named("events"),
+                operations: vec![AlterRelayOperation::SetCapacity {
+                    capacity: nonzero!(32usize),
+                }],
+            })],
+        )
+    };
+    let alone = step(UnitChanges::default());
+    let replicated = step(UnitChanges {
+        moved: Vec::new(),
+        replicated: vec![
+            node_ref(ModelKind::Relay, "events"),
+            node_ref(ModelKind::Junction, "forward"),
+        ],
+    });
+
+    assert_eq!(replicated.impact.planned().pause, PauseRequirement::NoPause);
+    assert_eq!(replicated.impact, alone.impact);
+    let PlannedTransactionStepKind::Models { plan } = &replicated.kind else {
+        unreachable!("the relay alteration produces a model step");
+    };
+    for gate in [&plan.model_gate, &plan.ownership_gate] {
+        assert!(gate.affected_entities().is_empty());
+        assert!(gate.relays().is_empty());
+    }
 }
 
 #[test]

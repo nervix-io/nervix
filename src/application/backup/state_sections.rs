@@ -20,7 +20,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_backup::{ArchiveRecord, SectionContent, SectionPath, StateField, WasmStateDescriptor};
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::Executor;
 use nervix_interconnect::{
     RemoteOperationFailure, RuntimeState, StatePlacementEnvelope, StateSchema,
 };
@@ -38,7 +38,7 @@ use crate::{
     },
 };
 
-/// The bulk memory streaming one guest save holds: the segmented checkpoint reader's block and the
+/// What streaming one guest save holds: the segmented checkpoint reader's block and the
 /// transfer block, one persisted checkpoint segment each, and the staged writer's output buffer.
 fn guest_writer_bytes(executor: &Executor) -> u64 {
     let segment_bytes: u64 = RESTORE_STATE_CHUNK_BYTES.arch_into();
@@ -48,6 +48,32 @@ fn guest_writer_bytes(executor: &Executor) -> u64 {
     segment_blocks_bytes
         .checked_add(StagedSnapshotWriter::encoding_buffer_bytes(executor))
         .assured("two 64 KiB segments beside a bulk chunk validated to fit u32 fit u64")
+}
+
+/// The saves of `captured`, keeping of each branch of each unit only its newest generation. A reset
+/// of one branch keeps the generation it replaced until its own commit ends it, and generations
+/// only move forward, so the newest one is the generation the branch runs.
+fn newest_generation_of_each_branch(
+    mut captured: Vec<CapturedGuestSave>,
+) -> Vec<CapturedGuestSave> {
+    let generation = |save: &CapturedGuestSave| match save.placement.state {
+        RuntimeState::WasmProcessor { generation, .. } => Some(generation),
+        _ => None,
+    };
+    captured.sort_by(|left, right| {
+        left.placement
+            .identifier
+            .cmp(&right.placement.identifier)
+            .then_with(|| left.placement.unit.cmp(&right.placement.unit))
+            .then_with(|| left.branch_fingerprint.cmp(&right.branch_fingerprint))
+            .then_with(|| generation(right).cmp(&generation(left)))
+    });
+    captured.dedup_by(|later, kept| {
+        later.placement.identifier == kept.placement.identifier
+            && later.placement.unit == kept.placement.unit
+            && later.branch_fingerprint == kept.branch_fingerprint
+    });
+    captured
 }
 
 impl SessionServiceImpl {
@@ -63,6 +89,7 @@ impl SessionServiceImpl {
         request: &CaptureDomainStateRequest,
     ) -> Result<(), Report<RemoteOperationFailure>> {
         let local_node = self.inner.consensus.local_node_id();
+        let captured = newest_generation_of_each_branch(captured);
         for save in captured {
             nervix_primitives::task::consume_budget().await;
             let Some(node) = archived_node(&save.placement, scheduled, local_node) else {
@@ -77,7 +104,7 @@ impl SessionServiceImpl {
             let Some(generations) = unit.wasm_state_generations.as_ref() else {
                 continue;
             };
-            if generations.of_branch(save.branch_fingerprint.as_ref()) != generation {
+            if !generations.admits(generation) {
                 continue;
             }
             let placement = save.placement.clone();
@@ -156,7 +183,7 @@ impl SessionServiceImpl {
         })?;
         let conversion = match conversion_bytes {
             Some(bytes) => executor
-                .reserve(MemoryClass::RestoreMetadata, bytes)
+                .reserve(nervix_execution::DataKind::Quiesce, bytes)
                 .await
                 .map_err(|error| {
                     error.change_context(failure_context(
@@ -164,10 +191,13 @@ impl SessionServiceImpl {
                         &format!("guest save of '{}' could not be admitted", entity.as_str()),
                     ))
                 })?,
-            None => executor.charge_nothing(MemoryClass::RestoreMetadata),
+            None => executor.charge_nothing(nervix_execution::DataKind::Quiesce),
         };
         let working = executor
-            .reserve(MemoryClass::Bulk, guest_writer_bytes(&executor))
+            .reserve(
+                nervix_execution::DataKind::Quiesce,
+                guest_writer_bytes(&executor),
+            )
             .await
             .map_err(|error| {
                 error.change_context(failure_context(

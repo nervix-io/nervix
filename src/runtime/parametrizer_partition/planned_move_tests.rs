@@ -208,6 +208,7 @@ impl Registry {
                 key: entry.key.expect("a partition's branches have keys"),
                 last_ingestion: entry.last_ingestion,
                 incarnation: entry.incarnation,
+                wasm: entry.wasm,
                 claimed_in: entry.claimed_in,
             }));
         }

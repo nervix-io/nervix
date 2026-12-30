@@ -201,6 +201,7 @@ impl FixtureProcessor {
         match self {
             Self::Junction => Model::Junction(CreateJunction {
                 labels: Default::default(),
+                memory_request: None,
                 name: name(processor.as_str()),
                 from: ProcessorInputs::single(inputs[0].clone()),
                 output_routes: routes,
@@ -212,6 +213,7 @@ impl FixtureProcessor {
             }),
             Self::Reorderer { max_time, flush } => Model::Reorderer(CreateReorderer {
                 labels: Default::default(),
+                memory_request: None,
                 name: name(processor.as_str()),
                 from: ProcessorInputs::single(inputs[0].clone()),
                 output_routes: ProcessorOutputs::new(vec![inheriting_route(output, flush)]),
@@ -240,6 +242,7 @@ impl FixtureProcessor {
                 .assured("the fixture correlator's construction is valid Plexus");
                 Model::Correlator(CreateCorrelator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: name(processor.as_str()),
                     left: ProcessorInputs::single(inputs[0].clone()),
                     right: ProcessorInputs::single(inputs[1].clone()),
@@ -264,6 +267,7 @@ impl FixtureProcessor {
             }
             Self::Deduplicator { max_time } => Model::Deduplicator(CreateDeduplicator {
                 labels: Default::default(),
+                memory_request: None,
                 name: name(processor.as_str()),
                 from: ProcessorInputs::single(inputs[0].clone()),
                 output_routes: routes,
@@ -554,6 +558,7 @@ impl ProcessorBranchFixture {
             None,
             ProcessorBranchLifetime::Appeared,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await

@@ -501,6 +501,7 @@ mod tests {
         };
         let relay = CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: RelayName::parse("events").assured("the test's names are valid"),
             schema: SchemaName::parse("event").assured("the test's names are valid"),
             buffer: nonzero!(2usize),

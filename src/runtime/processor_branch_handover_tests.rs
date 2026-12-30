@@ -33,7 +33,7 @@ use crate::{
     registry::ExecutionRevision,
     runtime::{
         entity_gate::DomainDrainStatus,
-        processor_unit_steps::{ChangingBranch, LeaveCause, StepDone, stop_branches},
+        processor_unit_steps::{ChangingBranch, StepDone, stop_branches},
         test_fixtures::{install_committed_test_domain_revision, place_test_units},
     },
     runtime_ack::AckRootTracker,
@@ -180,6 +180,7 @@ impl OpenWindowFixture {
             key.clone(),
             ProcessorBranchLifetime::Restored { claimed_copy: None },
             INCARNATION,
+            BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -603,7 +604,6 @@ impl ChangedWindow {
         stop_branches(
             self.domain.clone(),
             self.fixture.processor.clone(),
-            LeaveCause::OwnerRemoved,
             vec![ChangingBranch {
                 key: self.acme.clone(),
                 slot: self.slot.clone(),

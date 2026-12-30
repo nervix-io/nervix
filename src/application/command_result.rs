@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** A command's typed disposition, its message and diagnostics, the outcomes of the
 //!   statements of a multi-statement command, and the transaction binding, admitted operation,
-//!   typed transaction or WASM-state inspection, typed resource description, backup archive
-//!   summary, and drop, stop and sync reports a command reports.
+//!   typed transaction or WASM-state inspection, typed resource description, domain memory report,
+//!   backup archive summary, and drop, stop and sync reports a command reports.
 //! - **Depends on.** The vocabulary for transaction status, admission, preview identity and
 //!   inspections, cluster node names and service URLs, and consensus for the ways a reused
 //!   execution reference can conflict and for the diagnostics its durable records keep.
@@ -28,13 +28,13 @@ use nervix_consensus::{
     TransactionDiagnostic,
 };
 use nervix_models::{
-    BackupArchiveSummary, ClusterNodeName, DomainNodeRef, DropReport, NodeServiceUrl,
-    ResourceDescription, RestoreReport, StateChangeReport, StateInspectionRejection, StopReport,
-    SyncReport, TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
-    TransactionStatus, UserName,
+    BackupArchiveSummary, ClusterNodeName, DomainMemory, DomainNodeRef, DropReport, MemoryWarnings,
+    NodeServiceUrl, ResourceDescription, RestoreReport, StateChangeReport,
+    StateInspectionRejection, StopReport, SyncReport, TransactionInspection,
+    TransactionOperationAdmission, TransactionPreviewIdentity, TransactionStatus, UserName,
 };
 
-use super::maintenance::ApplyingRefusal;
+use super::{maintenance::ApplyingRefusal, memory_report::MemoryWarningText};
 
 /// What became of a command, or of one statement of a multi-statement command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,12 +43,18 @@ pub(in crate::application) enum CommandDisposition {
         /// The statement found the entity it creates already present and changed nothing.
         already_existed: bool,
     },
+    /// The command was permitted and succeeded because the target already had the requested state.
+    Unchanged,
     /// The command failed definitively; the message and diagnostics say why.
     Failed,
-    /// A password change named an account that did not exist.
+    /// A password or user access change named an account that did not exist.
     UserNotFound(UserName),
     /// A password change was refused before it could prepare a credential.
     PasswordProfileRefused(PasswordProfileRefusal),
+    /// A user access change or restore attempted to disable the submitting user.
+    UserAccessSelfTarget(UserName),
+    /// A user access change or restore would leave zero enabled accounts.
+    LastEnabledUser,
     /// The command needs the writable cluster leader, and this node cannot act as it: another
     /// node leads, no leader is known, or this node could not confirm its lease. Nothing was
     /// admitted.
@@ -315,6 +321,9 @@ pub(in crate::application) struct CommandResult {
     pub(in crate::application) inspection: Option<Box<TransactionInspection>>,
     pub(in crate::application) entity_labels: Option<Box<nervix_models::EntityLabelsInspection>>,
     pub(in crate::application) node_inspection: Option<Box<nervix_models::NodeInspection>>,
+    /// What the graph of a described domain is planned to hold in memory, and what it holds on
+    /// each server.
+    pub(in crate::application) domain_memory: Option<Box<DomainMemory>>,
     pub(in crate::application) state: Option<Box<RenderedStateInspection>>,
     /// The versions, entries and bindings a resource description read.
     pub(in crate::application) resource: Option<Box<ResourceDescription>>,
@@ -331,6 +340,10 @@ pub(in crate::application) struct CommandResult {
     /// What a change of a state table's rows did in each partition. A change that was cancelled
     /// or failed in some partitions reports what the others did as well.
     pub(in crate::application) state_change: Option<Box<StateChangeReport>>,
+    /// Where the graph the command changed is planned to hold more memory than its servers had
+    /// room for, or not known to. A multi-statement command reports what each of its statements
+    /// is warned about, in written order.
+    pub(in crate::application) memory_warnings: Option<Box<MemoryWarnings>>,
     /// What a cluster status says of this node.
     pub(in crate::application) cluster_status: Option<Box<nervix_models::ClusterStatus>>,
     /// How the `SYNC` the command ran ended and how far each partition came, whatever the
@@ -354,6 +367,7 @@ impl CommandResult {
             inspection: None,
             entity_labels: None,
             node_inspection: None,
+            domain_memory: None,
             state: None,
             resource: None,
             backup: None,
@@ -361,6 +375,7 @@ impl CommandResult {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            memory_warnings: None,
             cluster_status: None,
             sync_report: None,
             user_inspection: None,
@@ -385,6 +400,24 @@ impl CommandResult {
         drops
     }
 
+    /// The memory warnings of a multi-statement command, one statement's after the other's, or
+    /// `None` when none of its statements has any.
+    pub(in crate::application) fn statement_memory_warnings(
+        statements: &[CommandResult],
+    ) -> Option<Box<MemoryWarnings>> {
+        let mut warnings: Option<Box<MemoryWarnings>> = None;
+        for statement in statements {
+            let Some(reported) = &statement.memory_warnings else {
+                continue;
+            };
+            match &mut warnings {
+                Some(warnings) => warnings.append(reported),
+                None => warnings = Some(reported.clone()),
+            }
+        }
+        warnings
+    }
+
     /// Whether the command completed, whatever it found already present.
     pub(in crate::application) fn succeeded(&self) -> bool {
         matches!(self.disposition, CommandDisposition::Completed { .. })
@@ -403,6 +436,29 @@ impl CommandResult {
     /// Whether the command needs the leader and was not admitted here.
     pub(in crate::application) fn is_not_leader(&self) -> bool {
         matches!(self.disposition, CommandDisposition::NotLeader(_))
+    }
+
+    /// This result with what the change it reports is warned about: the typed warnings, and their
+    /// lines after the message.
+    pub(in crate::application) fn with_memory_warnings(
+        mut self,
+        warnings: Option<MemoryWarnings>,
+    ) -> Self {
+        let Some(warnings) = warnings else {
+            return self;
+        };
+        let text = MemoryWarningText {
+            warnings: &warnings,
+            domain: None,
+        };
+        for warning in text.messages() {
+            if !self.message.is_empty() {
+                self.message.push('\n');
+            }
+            self.message.push_str(&warning);
+        }
+        self.memory_warnings = Some(Box::new(warnings));
+        self
     }
 
     /// Replaces the disposition and message with a definitive failure, keeping what else the
@@ -475,7 +531,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use meticulous::ResultExt as _;
-    use nervix_models::{DiscardedWorkKind, DropReport, ModelKind, ModelName, NodeRef};
+    use nervix_models::{
+        AwaitingMemory, DiscardedWorkKind, DropReport, MemoryWarnings, ModelKind, ModelName,
+        NodeRef, PlanBasis, PlannedMemory,
+    };
 
     use super::{CommandDisposition, CommandResult};
 
@@ -522,6 +581,36 @@ mod tests {
         expected.merge(&discarded(&archived, 1));
         assert_eq!(drops.as_deref(), Some(&expected));
         assert_eq!(expected.entities.len(), 2);
+    }
+
+    #[test]
+    fn a_multi_statement_command_keeps_the_memory_warnings_of_each_statement_in_order() {
+        let warned = |names: &[&str]| CommandResult {
+            memory_warnings: Some(Box::new(MemoryWarnings {
+                awaiting: names
+                    .iter()
+                    .map(|name| AwaitingMemory {
+                        node: emitter(name),
+                        planned: PlannedMemory::NOTHING,
+                        basis: PlanBasis::Maximum,
+                    })
+                    .collect(),
+                ..MemoryWarnings::default()
+            })),
+            ..statement(None)
+        };
+        let warnings = CommandResult::statement_memory_warnings(&[
+            warned(&["second"]),
+            statement(None),
+            warned(&["first", "second"]),
+        ]);
+
+        let expected = warned(&["second", "first", "second"]).memory_warnings;
+        assert_eq!(warnings, expected);
+        assert_eq!(
+            CommandResult::statement_memory_warnings(&[statement(None)]),
+            None
+        );
     }
 
     #[test]

@@ -66,6 +66,7 @@ pub(super) use swap_handoff::{
 };
 #[path = "relay_boundary_hand_on.rs"]
 mod hand_on;
+pub(super) use hand_on::SubscribedNodes;
 use hand_on::{RelayOwnerBatchHandOn, RelayOwnerDelivery};
 #[path = "relay_boundary_owner_task.rs"]
 mod owner_task;
@@ -171,6 +172,9 @@ pub(super) struct RelayBoundaryServices {
     pub(super) owners: ArcSwap<RelayOwnerRoutes>,
     /// Record ACK roots retain this domain drain tracker after the relay service's borrow ends.
     pub(super) domain_ack_tracker: Arc<AckRootTracker>,
+    /// The bound clock of the domain execution generation that instantiated this relay, so remote
+    /// acknowledgement watchers know when that generation has stopped on this node.
+    pub(super) domain_clock: Option<DomainClock>,
     channels: RelayChannels,
     /// Deferred owner deliveries shared across repartitions of this relay on this node.
     pub(super) deferred_owner_deliveries: Arc<DeferredOwnerDeliveries>,
@@ -650,6 +654,10 @@ pub(super) struct RelayOwnerBranchState {
     /// The relay unit's executor, bound to its quiesce scope, which the owner's deliveries to the
     /// relay's consumers on other nodes reserve through.
     pub(super) executor: Executor,
+    /// What the owner's deliveries to the sessions of other nodes reserve through. It counts for
+    /// the relay unit too, and is admitted as the node's own work is, also while a quiesce holds the
+    /// unit.
+    pub(super) session_executor: Executor,
 }
 
 /// The branch one batch reaching a relay owner belongs to.
@@ -745,7 +753,7 @@ pub(super) fn test_held_memory() -> nervix_execution::HeldMemory {
 }
 
 impl RelayConsumerFanout {
-    /// A relay's fan-out of `capacity` owner places, whose content counts in `held`, the node's
+    /// A relay's fan-out of `capacity` owner places, whose content counts in `held`, the relay's
     /// held memory.
     pub(super) fn new(capacity: NonZeroUsize, held: &nervix_execution::HeldMemory) -> Self {
         let dispatch_capacity = NonZeroUsize::MIN;
@@ -1192,12 +1200,12 @@ impl RelayBoundaryFanout {
         Some(self.consumers().unit_audiences(unit).dispatch_gate.clone())
     }
     /// A relay's fan-out that delivers each batch as its producer sent it, its content counting in
-    /// `held`, the node's held memory.
+    /// `held`, the relay's held memory.
     pub(super) fn direct(capacity: NonZeroUsize, held: &nervix_execution::HeldMemory) -> Self {
         Self::Direct(Arc::new(RelayConsumerFanout::new(capacity, held)))
     }
 
-    /// A relay's fan-out that collapses its branches, its content counting in `held`, the node's
+    /// A relay's fan-out that collapses its branches, its content counting in `held`, the relay's
     /// held memory.
     pub(super) fn branch_collapse(
         capacity: NonZeroUsize,
@@ -1429,15 +1437,6 @@ impl RelayRuntimeFanIn {
         batches
     }
 
-    pub(super) fn poll_recv(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<RelayRecordBatch>> {
-        self.receiver
-            .poll_recv(cx)
-            .map(|batch| batch.map(RelayRecordBatch::leave_relay))
-    }
-
     pub(super) fn pending_len(&self) -> usize {
         self.receiver.len()
     }
@@ -1447,34 +1446,36 @@ impl RelayRuntimeFanIn {
         self.receiver.backlog()
     }
 
-    /// Polls one relay batch while keeping quiesce accounting continuous across dequeue.
+    /// Polls one relay batch while keeping quiesce accounting continuous across dequeue without
+    /// pulsing admitted work when the queue is empty.
     pub(super) fn poll_recv_with_quiesce(
         &mut self,
         cx: &mut std::task::Context<'_>,
         counters: Option<&Arc<NodeQuiesceCounters>>,
     ) -> std::task::Poll<Option<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)>> {
-        let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
-        match self.poll_recv(cx) {
-            std::task::Poll::Ready(Some(batch)) => {
-                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
-                std::task::Poll::Ready(Some((batch, work)))
+        match self.receiver.poll_recv_with(cx, || {
+            counters
+                .map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()).for_taken_in_batch())
+        }) {
+            std::task::Poll::Ready(Some((batch, work))) => {
+                std::task::Poll::Ready(Some((batch.leave_relay(), work)))
             }
             std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
 
-    /// Tries one relay batch while keeping quiesce accounting continuous across dequeue.
+    /// Tries one relay batch while keeping quiesce accounting continuous across dequeue without
+    /// pulsing admitted work when the queue is empty.
     pub(super) fn try_recv_with_quiesce(
         &mut self,
         counters: Option<&Arc<NodeQuiesceCounters>>,
     ) -> RelayTryRecv<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)> {
-        let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
-        match self.try_recv() {
-            RelayTryRecv::Batch(batch) => {
-                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
-                RelayTryRecv::Batch((batch, work))
-            }
+        match self.receiver.try_recv_with(|| {
+            counters
+                .map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()).for_taken_in_batch())
+        }) {
+            RelayTryRecv::Batch((batch, work)) => RelayTryRecv::Batch((batch.leave_relay(), work)),
             RelayTryRecv::Empty => RelayTryRecv::Empty,
             RelayTryRecv::Closed => RelayTryRecv::Closed,
         }
@@ -1589,7 +1590,7 @@ impl RelayBoundaryServices {
     )]
     pub(super) fn repartitioned(&self, partitioning: RelayPartitioning) -> Self {
         let epoch = self.deferred_owner_deliveries.allocate_repartition_epoch();
-        let services = Self::with_deferred_handoff(
+        let mut services = Self::with_deferred_handoff(
             self.fanout.clone(),
             0,
             0,
@@ -1600,6 +1601,9 @@ impl RelayBoundaryServices {
             self.deferred_owner_deliveries.clone(),
             epoch,
         );
+        if let Some(domain_clock) = self.domain_clock.clone() {
+            services = services.with_domain_clock(domain_clock);
+        }
         services
             .owners
             .store(StdArc::new(self.owners.load().as_ref().clone()));
@@ -2012,10 +2016,8 @@ impl RelayBoundaryServices {
 
     pub(super) async fn fanout_remote_subscriptions(
         &self,
-        domain: &DomainName,
-        relay: &RelayName,
+        nodes: &SubscribedNodes<'_>,
         unit: Unit,
-        channels: &SubscriptionChannels,
         batch: &RelayRecordBatch,
     ) {
         let Some(dispatcher) = &self.remote_dispatcher else {
@@ -2028,7 +2030,7 @@ impl RelayBoundaryServices {
             .map(|consumer| consumer.node_id.clone())
             .collect::<BTreeSet<_>>();
         dispatcher
-            .dispatch_subscription_fanout(channels, domain, relay, unit, batch, &excluded_nodes)
+            .dispatch_subscription_fanout(nodes, unit, batch, &excluded_nodes)
             .await;
     }
 
@@ -2180,6 +2182,11 @@ impl RelayBoundaryServices {
             consumers.attached.store(attached, Ordering::Release);
             consumers.detached.store(detached, Ordering::Release);
         }
+        self
+    }
+
+    pub(super) fn with_domain_clock(mut self, domain_clock: DomainClock) -> Self {
+        self.domain_clock = Some(domain_clock);
         self
     }
 
@@ -2539,6 +2546,7 @@ impl RelayBoundaryServices {
             orders,
             tenure: &tenure,
             executor: &executor,
+            session_executor: &executor,
         };
         let batch = hand_on::RowsToHandOn::Batch(batch);
         let hand_on = self

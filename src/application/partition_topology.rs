@@ -37,15 +37,15 @@ use nervix_consensus::{
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
     ClusterNodeName, ClusterSchedule, DomainName, DomainNodeRef, ExternalPartitionSet,
-    IngestorName, NodeUnitRef, ParametrizerName, PartitionTopology, ScheduledDomain,
-    SourcePartitionObservation,
+    IngestorName, MemoryWarnings, NodeUnitRef, ParametrizerName, PartitionTopology,
+    ScheduledDomain, SourcePartitionObservation,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, watch},
     time::sleep,
 };
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use self::{
     inputs::{ClusterInputChanges, ClusterInputs},
@@ -201,6 +201,8 @@ struct ReadyPublication<'a> {
     gate: Option<PublicationGate>,
     /// The graph nodes with a unit that the handoff moves or regroups.
     handed_over: BTreeSet<DomainNodeRef>,
+    /// What the servers lack of the memory planned for the partitions the topology adds.
+    memory_warnings: MemoryWarnings,
 }
 
 /// What a publication holds on every node until its change is applied.
@@ -490,7 +492,7 @@ impl SessionServiceImpl {
             domain: domain.clone(),
         };
         let graph = ActiveGraph::from_scheduled_models(existing).change_context_lazy(context)?;
-        let planning = self
+        let mut planning = self
             .capture_domain_schedule_planning_snapshot(&cluster.committed)
             .await;
         // The snapshot reads the member runs again. Once they are those of the inputs, every
@@ -503,11 +505,14 @@ impl SessionServiceImpl {
             })
             .change_context(context()));
         }
+        // The room of the servers only decides between those that may all take a unit, so none of
+        // the refusals below follows from it.
+        self.read_server_rooms(&mut planning).await;
         let prepared = planning
             .prepare_observed(
                 &cluster.committed,
                 domain,
-                Some(graph),
+                Some(graph.clone()),
                 Some(existing),
                 Some(topology),
             )
@@ -526,6 +531,13 @@ impl SessionServiceImpl {
             return Ok(PlannedPublication::WaitingForTransaction);
         }
         mark_complete_ownership_transitions(Some(existing), &mut next, new_move_id());
+        let assessed = planning
+            .assess_memory(Some(existing), Some(&graph), Some(&next))
+            .change_context_lazy(context)?;
+        let memory_warnings = match assessed {
+            Some(assessment) => assessment.warnings(),
+            None => MemoryWarnings::default(),
+        };
         let change = planned_move_change(&cluster.committed, &next);
         self.validate_observed_partition_update(&planning, &change)
             .await?;
@@ -559,6 +571,7 @@ impl SessionServiceImpl {
                 change,
                 gate,
                 handed_over,
+                memory_warnings,
             }),
             rehearsal,
         })
@@ -612,6 +625,7 @@ impl SessionServiceImpl {
             change,
             gate,
             handed_over: _,
+            memory_warnings,
         } = publication;
         let domain = next.domain().clone();
         let context = || ObservationError::Publication {
@@ -705,6 +719,25 @@ impl SessionServiceImpl {
         }
         if let Some(gate) = gate {
             self.release_cluster_entity_gates(gate).await;
+        }
+        // No statement waits for this publication, so the log is where its warnings go.
+        for shortfall in &memory_warnings.shortfalls {
+            warn!(
+                domain = domain.as_str(),
+                node = shortfall.server.as_str(),
+                planned = %shortfall.planned(),
+                room_bytes = shortfall.room.bytes,
+                "the memory planned for the partitions an input reported does not fit"
+            );
+        }
+        for crowded in &memory_warnings.crowded {
+            warn!(
+                domain = domain.as_str(),
+                parametrizer = crowded.parametrizer.as_str(),
+                partitions = crowded.partitions.get(),
+                max_branches = crowded.max_branches.get(),
+                "an input reported more partitions than its parametrizer has branches"
+            );
         }
         Ok(ObservationPublication::Published)
     }

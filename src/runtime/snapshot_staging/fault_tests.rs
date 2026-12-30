@@ -13,7 +13,7 @@
 
 use error_stack::ResultExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{ExecutionConfig, Executor, MemoryClass};
+use nervix_execution::{DataKind, ExecutionConfig, Executor};
 use nervix_primitives::sync::{Arc, StdArc, blocking::Mutex};
 
 use super::{
@@ -48,7 +48,7 @@ async fn a_failed_staged_write_reaches_the_owner_and_keeps_its_typed_report() {
     let mut writer = staging.stage(5).await.assured("a healthy disk stages");
     files.fail_next(NodeFile::StagedArtifact, NodeFileOperation::Write);
     let chunk = executor
-        .charge_owned(MemoryClass::Bulk, b"bytes".to_vec())
+        .charge_owned(nervix_execution::DataKind::Source, b"bytes".to_vec())
         .await
         .assured("a small test chunk is admitted");
     let error = writer
@@ -78,7 +78,7 @@ async fn a_full_device_write_reports_the_kernel_error_to_the_owner() {
         .assured("the Linux full device opens for writing");
     writer.go_on_in(full);
     let chunk = executor
-        .charge_owned(MemoryClass::Bulk, b"bytes".to_vec())
+        .charge_owned(nervix_execution::DataKind::Source, b"bytes".to_vec())
         .await
         .assured("a small test chunk is admitted");
 
@@ -104,7 +104,7 @@ async fn a_failed_read_of_a_staged_artifact_reaches_the_owner() {
     let (staging, files, executor, recorded) = owned_staging(directory.path(), 1024 * 1024);
     let mut writer = staging.stage(5).await.assured("a healthy disk stages");
     let chunk = executor
-        .charge_owned(MemoryClass::Bulk, b"bytes".to_vec())
+        .charge_owned(nervix_execution::DataKind::Source, b"bytes".to_vec())
         .await
         .assured("a small test chunk is admitted");
     writer
@@ -137,7 +137,7 @@ async fn a_staging_quota_on_healthy_storage_reaches_no_owner() {
     ));
     let mut writer = staging.stage(3).await.assured("a healthy disk stages");
     let chunk = executor
-        .charge_owned(MemoryClass::Bulk, b"too long".to_vec())
+        .charge_owned(nervix_execution::DataKind::Source, b"too long".to_vec())
         .await
         .assured("a small test chunk is admitted");
     let longer = writer
@@ -162,7 +162,7 @@ async fn a_fault_of_each_step_of_a_volume_reaches_the_owner() {
         let executor = executor.clone();
         async move {
             executor
-                .charge_owned(MemoryClass::Bulk, bytes.to_vec())
+                .charge_owned(DataKind::Source, bytes.to_vec())
                 .await
                 .assured("a small test chunk is admitted")
         }
@@ -180,7 +180,7 @@ async fn a_fault_of_each_step_of_a_volume_reaches_the_owner() {
     files.fail_next(NodeFile::StagedArtifact, NodeFileOperation::Write);
     let charge = executor
         .reserve(
-            MemoryClass::Bulk,
+            DataKind::Source,
             StagedSnapshotWriter::encoding_buffer_bytes(&executor),
         )
         .await
@@ -266,7 +266,7 @@ async fn a_volume_without_room_reaches_no_owner() {
         .volume()
         .append(
             executor
-                .charge_owned(MemoryClass::Bulk, b"part".to_vec())
+                .charge_owned(DataKind::Source, b"part".to_vec())
                 .await
                 .assured("a small test chunk is admitted"),
         )

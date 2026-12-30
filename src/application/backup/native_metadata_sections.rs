@@ -10,10 +10,10 @@
 //!   reaches the coordinator.
 //!
 //! A section holds neither its decoded entries nor its encoded bytes whole. The native checkpoint
-//! is read into one aligned allocation under a `restore_metadata` charge; its entries convert one
-//! at a time while the record streams through a fixed bulk buffer into the share's file, which
+//! is read into one aligned allocation under a Data charge; its entries convert one
+//! at a time while the record streams through a fixed bulk buffer into the staged file, which
 //! seals the section's exact length and digest. The record's serializer scratch, one resolver per
-//! entry, is charged to `restore_metadata` beside the checkpoint.
+//! entry, is charged to Data beside the checkpoint.
 
 #![cfg_attr(
     nervix_lint,
@@ -33,7 +33,7 @@ use nervix_backup::{
     KafkaPartitionOffset, MAX_RECORD_BYTES, RecordKind, SectionContent, SectionPath, StateField,
     StreamedBranchLifecycle, StreamedKafkaOffsets,
 };
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, Executor, Reservation};
 use nervix_interconnect::{RemoteOperationFailure, RuntimeState};
 use nervix_models::{DomainName, ModelKind, ModelName, ScheduledDomain, SchemaFingerprint};
 use nervix_primitives::sync::{
@@ -180,13 +180,13 @@ impl SessionServiceImpl {
             .conversion_bytes()
             .map_err(|error| refusal(domain, error))?;
         let conversion = executor
-            .reserve(MemoryClass::RestoreMetadata, conversion_bytes)
+            .reserve(nervix_execution::DataKind::Quiesce, conversion_bytes)
             .await
             .map_err(|error| refusal(domain, error))?;
-        // The bulk memory streaming one section holds: the staged writer's output buffer.
+        // Streaming one section holds the staged writer's output buffer.
         let working = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 StagedSnapshotWriter::encoding_buffer_bytes(&executor),
             )
             .await
@@ -352,7 +352,7 @@ impl NativeSection {
         }
     }
 
-    /// Serializer scratch of `bytes` bytes under its own `restore_metadata` charge. The section's
+    /// Serializer scratch of `bytes` bytes under its own Data charge. The section's
     /// job already holds its checkpoint's charge, so this one is refused rather than awaited when
     /// the class has no room for it now.
     fn admitted_scratch(
@@ -361,7 +361,7 @@ impl NativeSection {
         bytes: usize,
     ) -> error_stack::Result<AdmittedScratch, NativeSectionError> {
         let charge = executor
-            .try_reserve(MemoryClass::RestoreMetadata, bytes.arch_into())
+            .try_reserve(nervix_execution::DataKind::Quiesce, bytes.arch_into())
             .change_context_lazy(|| NativeSectionError::Scratch {
                 kind: self.record.kind(),
                 entity: self.entity.clone(),

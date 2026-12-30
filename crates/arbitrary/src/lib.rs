@@ -9,8 +9,8 @@
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
 //! - **Owns.** The byte cursor properties read their choices from, the generators of current
-//!   vocabulary values, expressions, Models and statements, and the documented domain each draws
-//!   from.
+//!   vocabulary values, expressions, Models and statements, the documented domain each draws from,
+//!   and the plain text of a report that the test of every host binding writes again.
 //! - **Depends on.** The vocabulary and the current guest message protocol.
 //! - **Must not know.** The language or its parser. What Plexus can spell is stated here as a rule
 //!   over values, never learned by calling the parser, so the vocabulary's own properties can use
@@ -31,6 +31,7 @@ mod cluster_parameters;
 mod codec;
 mod control;
 mod decimal;
+mod domain_memory;
 mod emitter;
 mod entity_labels;
 mod entropy;
@@ -40,6 +41,7 @@ mod external_name;
 mod impact;
 mod infrastructure;
 mod ingestor;
+mod memory_plan;
 mod model;
 mod node_operations;
 mod prerequisites;
@@ -55,6 +57,7 @@ mod text;
 mod wasm;
 
 pub use client::ClientParts;
+pub use domain_memory::domain_memory_facts;
 pub use entropy::Entropy;
 pub use expression::{EXPRESSION_DEPTH, ExpressionForm};
 pub use model::ModelVariant;

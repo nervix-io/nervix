@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use futures_util::future::BoxFuture;
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{StatePlacementEnvelope, backup::RestoreStateInventory};
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, CoordinationIdentity, DomainName, RestoreStateAuthority,
@@ -59,8 +59,8 @@ pub(super) struct PlacedCheckpoint<'a> {
 }
 
 impl PlacedCheckpoint<'_> {
-    /// How the step ends when this checkpoint could not be converted. A keyspace that found no room
-    /// for its keys lets the restore wait for it.
+    /// How the step ends when this checkpoint could not be converted. A conversion that finds no
+    /// room lets the restore return its charge and wait for what it needs.
     pub(super) fn conversion_failure<C>(&self, error: &Report<C>) -> StepFailure {
         match BranchStateRestoreError::missing_room(error) {
             Some(room) => StepFailure::MissingRoom { room },
@@ -335,8 +335,8 @@ impl UploadTarget {
 
 /// Reads one chunk of a staged checkpoint that a request carries to another node.
 ///
-/// The chunk's charge goes back before the request is sent: encoding the request waits for bulk
-/// memory of its own, and never waits for it while the chunk holds part of the class.
+/// The bounded chunk moves into the request. Return the read's Transfer charge before the request
+/// takes its own encoding charge.
 pub(super) async fn read_sent_chunk(
     artifact: Arc<StagedArtifact>,
     position: u64,
@@ -345,7 +345,11 @@ pub(super) async fn read_sent_chunk(
     let chunk = StagedArtifact::read_window(artifact, position, length)
         .await
         .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
-    Ok(chunk.to_vec())
+    let (payload, room) = chunk
+        .try_into_parts()
+        .verified("a staged read owns the complete chunk and its charge");
+    drop(room);
+    Ok(payload)
 }
 
 impl SessionServiceImpl {

@@ -55,7 +55,7 @@ use prometheus::{
 };
 use strum::IntoEnumIterator as _;
 
-use crate::{cluster::PrerequisitesView, runtime::state_memory::StateMemoryObservations};
+use crate::cluster::PrerequisitesView;
 
 /// How often the reactor delay probe asks to be woken. Short enough that one blocked poll is
 /// visible in a scrape interval, long enough that the probe itself is not the load.
@@ -87,7 +87,6 @@ pub struct NodeObservations {
 
 struct NodeObservationsInner {
     executor: Executor,
-    state_memory: StateMemoryObservations,
     transport: Transport,
     consensus: Observer,
     /// The waiting operations this node runs itself, which no committed record shows.
@@ -99,7 +98,6 @@ struct NodeObservationsInner {
 impl NodeObservations {
     pub(crate) fn new(
         executor: Executor,
-        state_memory: StateMemoryObservations,
         transport: Transport,
         consensus: Observer,
         running_operations: watch::Receiver<BTreeMap<CommandExecutionReference, WaitingOperation>>,
@@ -108,7 +106,6 @@ impl NodeObservations {
         Self {
             inner: Arc::new(NodeObservationsInner {
                 executor,
-                state_memory,
                 transport,
                 consensus,
                 running_operations,
@@ -254,10 +251,8 @@ const OPERATION: &[&str] = &["operation"];
 const OPERATION_OUTCOME: &[&str] = &["operation", "outcome"];
 const OUTCOME: &[&str] = &["outcome"];
 const SEMAPHORE: &[&str] = &["semaphore"];
-const HOLDER: &[&str] = &["holder"];
 const KIND: &[&str] = &["kind"];
 const EXTRA: &[&str] = &["extra"];
-const GRAPH_NODE: &[&str] = &["domain", "kind", "node"];
 const NO_LABELS: &[&str] = &[];
 
 /// Every series this collector exposes, in the order it produces them.
@@ -516,33 +511,6 @@ const SERIES: &[SeriesSpec] = &[
         labels: SEMAPHORE,
     },
     SeriesSpec {
-        name: "nervix_held_memory_bytes",
-        help: "Bytes this node's graphs hold, in motion and at rest, with every buffer that \
-               batches share counted once.",
-        kind: SeriesKind::Gauge,
-        labels: NO_LABELS,
-    },
-    SeriesSpec {
-        name: "nervix_held_memory_by_holder_bytes",
-        help: "Bytes the holders of one kind hold on this node now. A batch that two kinds hold \
-               counts in both, so the series need not add up to nervix_held_memory_bytes.",
-        kind: SeriesKind::Gauge,
-        labels: HOLDER,
-    },
-    SeriesSpec {
-        name: "nervix_graph_node_private_state_bytes",
-        help: "Private resident state of a graph node on this server.",
-        kind: SeriesKind::Gauge,
-        labels: GRAPH_NODE,
-    },
-    SeriesSpec {
-        name: "nervix_graph_node_shared_state_input_bytes",
-        help: "Full backing bytes of the distinct Arrow input allocations held as state by a \
-               graph node on this server.",
-        kind: SeriesKind::Gauge,
-        labels: GRAPH_NODE,
-    },
-    SeriesSpec {
         name: "nervix_node_scheduler_delay_seconds_total",
         help: "Total delay this node's reactor added to work that was already runnable.",
         kind: SeriesKind::Counter,
@@ -665,15 +633,9 @@ impl InterconnectionCollector {
         let scheduler = sources.inner.scheduler.read();
         let drifting_nodes = sources.drifting_nodes();
 
-        let (held, graphs) = sources
-            .inner
-            .state_memory
-            .sample(sources.inner.executor.held_memory());
         let mut families = Families::new();
         transport_families(&mut families, &transport);
         execution_families(&mut families, &executor);
-        held_memory_families(&mut families, &held);
-        graph_state_families(&mut families, &graphs);
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &history);
@@ -950,7 +912,6 @@ struct MemoryClassSample {
     budget: MemoryBudgetSnapshot,
 }
 
-/// The node's held memory: the total, and one series for each kind of holder.
 /// Data and the extras, what each extra stands for above Data, and the requests that wait for room
 /// in the node's total. The total itself is `nervix_held_memory_bytes`.
 fn data_families(families: &mut Families, data: &nervix_execution::DataSnapshot) {
@@ -1004,49 +965,6 @@ fn data_families(families: &mut Families, data: &nervix_execution::DataSnapshot)
     refused.sample(&[], data.refused.approx_into());
 }
 
-fn held_memory_families(families: &mut Families, held: &nervix_models::HeldMemoryReport) {
-    let mut total = families.open("nervix_held_memory_bytes");
-    total.sample(&[], held.total_bytes.approx_into());
-    let mut lines = families.open("nervix_held_memory_by_holder_bytes");
-    for line in &held.lines {
-        lines.sample(
-            &[("holder", line.holder.as_str())],
-            line.bytes.approx_into(),
-        );
-    }
-}
-
-fn graph_state_families(
-    families: &mut Families,
-    graphs: &std::collections::BTreeMap<
-        nervix_models::DomainNodeRef,
-        nervix_models::ResidentStateMemory,
-    >,
-) {
-    let mut private = families.open("nervix_graph_node_private_state_bytes");
-    for (node, memory) in graphs {
-        private.sample(
-            &graph_state_labels(node),
-            memory.private_bytes.approx_into(),
-        );
-    }
-    let mut shared = families.open("nervix_graph_node_shared_state_input_bytes");
-    for (node, memory) in graphs {
-        shared.sample(
-            &graph_state_labels(node),
-            memory.shared_input_bytes.approx_into(),
-        );
-    }
-}
-
-fn graph_state_labels(node: &nervix_models::DomainNodeRef) -> [(&'static str, &str); 3] {
-    [
-        ("domain", node.domain.as_str()),
-        ("kind", node.kind().as_str()),
-        ("node", node.identifier().as_str()),
-    ]
-}
-
 fn execution_families(families: &mut Families, executor: &nervix_execution::ExecutorSnapshot) {
     let memory = [
         MemoryClassSample {
@@ -1064,18 +982,6 @@ fn execution_families(families: &mut Families, executor: &nervix_execution::Exec
         MemoryClassSample {
             class: "state_read_cache",
             budget: executor.state_read_cache_memory,
-        },
-        MemoryClassSample {
-            class: "bulk",
-            budget: executor.bulk_memory,
-        },
-        MemoryClassSample {
-            class: "bulk_window",
-            budget: executor.bulk_window_memory,
-        },
-        MemoryClassSample {
-            class: "restore_metadata",
-            budget: executor.restore_metadata_memory,
         },
         MemoryClassSample {
             class: "credentials",
@@ -1318,9 +1224,7 @@ mod tests {
     }
 
     fn idle_families() -> Vec<MetricFamily> {
-        let idle_executor = Executor::default();
-        let executor = idle_executor.snapshot();
-        let held = idle_executor.held_memory().report();
+        let executor = Executor::default().snapshot();
         let log = RaftLogRetention {
             purged_index: None,
             snapshot_index: None,
@@ -1342,8 +1246,6 @@ mod tests {
         let mut families = Families::new();
         transport_families(&mut families, &idle_transport());
         execution_families(&mut families, &executor);
-        held_memory_families(&mut families, &held);
-        graph_state_families(&mut families, &Default::default());
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &CommandExecutionHistory::default());

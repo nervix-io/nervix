@@ -25,7 +25,7 @@ use crate::{
         LexedInput, ParseError, ParseFromSourceError, RelayRole, ack_mode, byte_size_lit,
         error_arms, filter_where_clause, from_relay_clauses, if_not_exists_clause,
         into_parse_error, kw, kw_phrase2, kw_phrase3, lex_input, materialized_state_dependencies,
-        node_parametrization, nonzero_u64_value, relay_in_role, resource_ref,
+        memory_request, node_parametrization, nonzero_u64_value, relay_in_role, resource_ref,
         resource_version_clause, set_or_where_route_construction, string_lit, suggest_from,
         u64_value, wasm_processor_name,
     },
@@ -148,10 +148,12 @@ pub fn create_wasm_processor_parser<'src>() -> impl Parser<
             .boxed()
             .then(node_parametrization())
             .then(materialized_state_dependencies())
+            .then(memory_request())
             .then(error_arms().then(wasm_processor_outputs()))
             .boxed()
             .then(rejected_state_policy().or_not())
             .map(|(base, rejected_state_policy)| {
+                let (declared, (error_arms, outputs)) = base;
                 let (
                     (
                         (
@@ -175,12 +177,13 @@ pub fn create_wasm_processor_parser<'src>() -> impl Parser<
                         ),
                         materialized_state,
                     ),
-                    (error_arms, outputs),
-                ) = base;
+                    memory_request,
+                ) = declared;
                 let rejected_state_policy = rejected_state_policy.unwrap_or_default();
                 CreateStatement::new(
                     CreateWasmProcessor {
                         labels: Default::default(),
+                        memory_request,
                         name,
                         from: from_input,
                         output_routes: outputs,
@@ -236,15 +239,15 @@ pub fn suggest_create_wasm_processor(input: &str, cursor: usize) -> Vec<String> 
     suggest_from!(input, cursor, create_wasm_processor_parser())
 }
 
-/// `ALTER WASM PROCESSOR <name> <operation>, …`, which changes the processor's own error arms and the arms
-/// of its routes, and nothing else.
+/// `ALTER WASM PROCESSOR <name> <operation>, …`, which changes the processor's own error arms, the
+/// arms of its routes and its memory request, and nothing else.
 pub fn alter_wasm_processor_parser<'src>()
 -> impl Parser<'src, &'src [Token], nervix_models::AlterWasmProcessor, extra::Err<ParseError<'src>>>
 + Clone {
     kw(Identifier::Alter)
         .ignore_then(kw_phrase2(Identifier::Wasm, Identifier::Processor))
         .ignore_then(crate::parser_support::wasm_processor_ref())
-        .then(crate::parser_support::alter_error_arms_operations())
+        .then(crate::parser_support::alter_host_processor_operations())
         .then_ignore(crate::parser_support::tok(Token::Semicolon).or_not())
         .map(
             |(wasm_processor, operations)| nervix_models::AlterWasmProcessor {

@@ -116,8 +116,12 @@ stays an initialization failure; a native TLS refusal retains the driver's typed
 configuration context, unless it is about what an identity file holds. The driver's error can then
 repeat the file, so the [failure of that file](#tls-files) stands in its place.
 Explicit files combined with `tls=false` fail offline under the value-free `addr` key context.
-The registry's `ConnectorDeclarationIssue::MongoDbFieldName` refuses a NUL byte in a mapped BSON
-key at CREATE and ALTER; its debug-formatted key escapes control characters in the diagnostic.
+
+The registry's `ConnectorDeclarationIssue::ValueKey` refuses a `VALUES` key its entity cannot write a
+value to, at CREATE and ALTER: a MongoDB field name holding a NUL byte, or a Snowflake column name
+outside the rule the vocabulary declares for Snowflake names. It names the entity, the key and the
+`ExternalNameError` that says what the entity's own rule refuses. Both the key and a refused character
+are shown escaped, so a control character is legible in the diagnostic.
 
 The ClickHouse declaration checks a required positive `timeout_ms` and the address/TLS pairing
 before inspecting mounted files or opening a client. Missing timeout or HTTPS trust is a
@@ -306,6 +310,8 @@ provides.
 | Live backup cut | The `DomainReadConflict` its comparison of the domain's committed records returns, not the failure of an owner | Capture the domain again; at the end of the budget, the cut's timeout above that conflict |
 | Session transaction binding | `SessionTransactionBindingError` as the current context | The `TransactionTakenOver` or `TransactionDetached` disposition |
 | Postgres, MySQL and ClickHouse emitters | The driver's SQLSTATE, code or named rejection in the current context | Classify the answer as a record rejection, a transient failure or a misconfiguration |
+| Snowflake emitter | The code and SQLSTATE of a failed statement, or those of a refused request with its HTTP status, in a typed context beneath the failure | Classify the answer as a record rejection, a transient failure or a misconfiguration |
+| Snowflake emitter | The statement's handle attached to the report of an answer that does not say how the statement ended | Ask for that statement's status next, in place of sending the insert again |
 | Connectors that resolve through a driver's DNS hook | `DnsLookupError::find_in` over the causes the driver wraps around the lookup | Keep the typed lookup failure beneath the connection failure |
 | Emitter host | The back-off hint an emitter attached to a transient publish failure | Extend the retry delay up to the configured `MAX` |
 | WASM runtime | The saved-state verdict of the guest-call failure, an invalid emission, or an exhausted execution limit | The stage the failure is reported under, whether rejected-state recovery starts, and whether the instance is discarded |
@@ -316,12 +322,12 @@ names suspend, resume and close separately and retains the underlying typed repo
 is transient and keeps the emitter instance for its next policy attempt. Readiness changes do not
 clear pending-work failures; only a successful publish or commit clears the host's task failure.
 
-A materialized snapshot's open takes each section's bytes and its decoder's scratch as one bulk
-charge, which it waits for while it holds nothing else of the class. The decoded columns and row
+A materialized snapshot's open takes each section's bytes and its decoder's scratch together
+against the node's total. The decoded columns and row
 metadata the snapshot keeps are drawn from one state-read share, which the open waits for while it
 holds nothing of that class; an open that outgrows its share gives everything back and opens the
 container again within the share it needed. A container another node transferred is written to disk
-as it arrives and opened from there in the same way, and no open holds bulk memory while it waits
+as it arrives and opened from there in the same way. An open holds no section working memory while it waits
 for state-read memory. A stored window's input and argument sections declare their shares, and the
 window takes both as one charge before it opens either section. Memory pressure therefore delays a
 snapshot's read and never fails it or becomes absent or corrupt state. The admission failure left is
@@ -1787,6 +1793,17 @@ SQLSTATE and code, and ClickHouse named rejection remain the same external class
 Database response text that could quote a bound value is discarded after extracting that safe
 classification; diagnostics do not quote the row payload.
 
+The Snowflake connector keeps the reasons of a failure apart. `RequestError` is an exchange that
+brought no usable answer, such as a broken connection or an elapsed deadline. `AnswerError` is an
+answer that refuses the request, contradicts itself or has a form the SQL API does not document. A
+reported failure that names no statement is a refusal of its request. `StatementFailure` says why an
+insert does not count as done: it failed, was cancelled, is no longer known, states another number
+of rows than were sent, or found the table changed. `TargetError` names the first thing that is
+wrong with the table or with its user's `AUTOCOMMIT`. Each keeps its own cause beneath it, so
+`DESCRIBE EMITTER` can show `SNOWFLAKE insert failed: the statement failed: 000904 (42000)`. The
+`message` of an answer can quote a bound value, so it is never read. Every transport error loses
+its address before it is reported.
+
 A Pulsar message refused for good is a `PulsarRecordError`, owned by the Pulsar emitter: a message
 larger than the maximum message size the broker announced, which carries the measured size of its
 metadata and payload and the limit as typed fields, a message the broker answered with a
@@ -2299,13 +2316,13 @@ failure beneath. None of these failures silently selects another resource versio
 ONNX binding preflight preserves the distinction between invalid tensor bindings, an ONNX loading
 failure, execution refusal and inspection timeout. Execution refusal
 retains the bounded executor's report beneath the inferencer context; it does not classify an uninspected model as
-malformed. The thirty-second inspection bound begins before the bulk-memory reservation and ends
+malformed. The thirty-second inspection bound begins before the Commands reservation and ends
 after release of the temporary session. A cancelled image read preserves the executor's ordinary
 `Cancelled` outcome beneath its inspection context; the awaiting request still receives its timeout
 or ends with its caller. Advisory image-read failures leave native image selection and load errors
 to ONNX Runtime. Debug events record memory admission, submission, job entry, native-image
-preparation, builder initialization, model loading and session release. A timeout also records bulk
-memory capacity and reserved bytes beside the control semaphore's permits, running jobs and waiting
+preparation, builder initialization, model loading and session release. A timeout also records
+Commands capacity and reserved bytes beside the control semaphore's permits, running jobs and waiting
 jobs, so an operator can distinguish memory waiting, permit waiting and dependency work. These are
 observations of the run; a successful later inspection does not identify the cause of an earlier
 timeout.
@@ -2480,15 +2497,11 @@ names the staging file and that failure. Cleanup failures for a new staging file
 failed, for an append that could not be cut back off, or for a rejected data file are logged with
 their paths or noted on the report without replacing the original publish or commit failure.
 
-An Iceberg commit charges the bulk memory class for the staged batches it reads back. A class
-with no room for the charge now holds the commit back until it has: the commit holds nothing of the
-class while it waits, and the emitter shows the wait as its transient status until the charge is
-granted, `Iceberg commit waits for room in the bulk memory class for <bytes> staged bytes`, or
-`Iceberg commit waits for the whole bulk memory class of <capacity> bytes for a staged batch of
-<bytes> bytes` when one staged batch is larger than the class, which charges the whole class and so
-waits until all of it is free. Waiting releases no staged record's acknowledgement. Only a closed
-class, while the node stops, fails the commit: the typed `AdmissionError` stays beneath
-`EmitterWriteError::Commit`, and the emitter retries with its policy.
+An Iceberg commit admits the staged bytes it reads back against Data and the Emitting Extra. While
+it waits, the emitter reports `Iceberg commit waits for emitting memory for <bytes> staged bytes`
+and keeps its staged rows and acknowledgements. A single staged batch larger than the Emitting
+ceiling reports its size and the available ceiling. A refusal retains its typed `AdmissionError`
+beneath `EmitterWriteError::Commit`, and the emitter retries with its policy.
 
 Starting an emitter on a node returns an `EmitterStartError` report. `EmitterStartError::Start`
 names the emitter and its domain, and the step that failed stays beneath it: an input relay the
@@ -2989,7 +3002,8 @@ reference while keeping their own execution times. No refused envelope is sent o
 transport retry. The Syslog emitter rejects a UDP datagram above its payload limit or a stream frame
 whose octet count needs more than ten digits as `destination_limit`, and an LF-bearing
 non-transparent TCP frame as `validation`, before writing. A row emitter — ClickHouse, Postgres,
-MySQL or MongoDB — and a batching OTEL emitter, which prepares its requests from mapped rows,
+MySQL, MongoDB, Elasticsearch or Snowflake — and a batching OTEL emitter, which prepares its
+requests from mapped rows,
 measure each request they would send. If halving still leaves one row whose own request exceeds `MAX
 SIZE`, that row receives a `limit` message error of the `encode` operation naming the measured size
 and the limit, such as `POSTGRES TABLE insert of one row measures 1219 bytes, above MAX SIZE 600B`.
@@ -3003,7 +3017,8 @@ rejection of the `publish` operation. The message a rejection carries is the con
 rendered once, with no prefix naming the connector, since the error already names its emitter. A
 Postgres emitter cannot declare a `MAX SIZE` above the largest protocol message the server reads,
 which `CREATE` refuses, so its rows never reach that limit. A SQL write that fails for a reason
-specific to its rows is written again one row at a time, and each row the destination still refuses
+specific to its rows is written again one row at a time, or in halves by a Snowflake emitter, and
+each row the destination still refuses
 receives a `refused` `publish` error with the destination's reason. That includes a violated MySQL
 `CHECK` constraint, which the server reports under the generic SQLSTATE `HY000`, and a Postgres
 cardinality violation, which is how `ON CONFLICT DO UPDATE` refuses one insert that carries a key
@@ -3285,7 +3300,7 @@ state, a subscription interest or a unit that is moving away from the node that 
 each means for a requester.
 
 A bulk stream that cannot back its receive window sends nothing. Waiting for a window past the
-request's deadline reports `RequestTimeout`, like waiting for a stream slot. A `bulk_window` budget
+request's deadline reports `RequestTimeout`, like waiting for a stream slot. A Transfer budget
 that refuses the reservation reports `BulkReceiveWindowRefused` naming the peer, with the typed
 `AdmissionError` beneath it. A transport whose budget cannot back even one window refuses to bind
 with `BulkReceiveWindowUnbacked`, which carries the window and the budget as numbers.
@@ -4050,9 +4065,9 @@ fields, and names no state. A cut whose schedule places an entity whose state it
 node is refused as `StateUnplaced`, which carries the domain and the entity. Owner capture failures are classified at the
 interconnect boundary without guest bytes in the failure. A branch lifecycle or Kafka offset
 section names its entity when its checkpoint does not decode, its serializer scratch or conversion
-cannot be admitted to `restore_metadata`, or its record cannot be written; the failure renders every
+cannot be admitted to Data, or its record cannot be written; the failure renders every
 context of its report. A selected WASM guest section likewise names its processor when its
-checkpoint read, `restore_metadata` admission, or staged write fails or is interrupted; no failure
+checkpoint read, Data admission, or staged write fails or is interrupted; no failure
 includes guest bytes. Stored materialized capture refuses
 malformed headers, inconsistent group or row counts, oversized identity or column frames,
 truncated checkpoints and failed stored chunk digests. These

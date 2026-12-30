@@ -412,6 +412,57 @@ without branches.
 and JNI for 128 cases each, and the C and Ruby owner tests read every operation, outcome, cause and
 reason.
 
+## Memory warnings
+
+Every host suite's cluster tier creates a schema, which warns of nothing, and then a relay that requests
+a pebibyte, which no server has room for. The command completes, and the test reads the one server the
+relay was planned for with its room, the relay with its one unit, its requested bytes and `REQUEST` as
+what the figure stands on, that no other server has the room, and a shortfall that is the request less
+the room. It then adds an ingestor for a Kafka topic whose broker never answers, with `MEMORY REQUEST
+2MiB` under `MAX BRANCHES 3000`, and reads 6,000 MiB pending for the ingestor and at least 1 MiB for its
+relay, whose figure stands on its declared limits, `MAXIMUM`. The tests are
+`test_memory_warnings_say_what_a_change_needs_that_its_servers_lack` (pytest, minitest, C and C++) and
+`memoryWarningsSayWhatAChangeNeedsThatItsServersLack` (JUnit); the host guides include their
+`memory_warnings` anchors, and each boundary tier checks the two enumerations.
+
+Go, Node.js and Bun read the warnings in the shared corpus: a server bounded by Data and one bounded by
+a control group that could not read five other figures, graph nodes planned by a request and by their
+limits, figures that are exact and figures that are lower bounds, a graph node another server has room
+for, two ingestors that await their partitions, and a parametrizer with more partitions than its `MAX
+BRANCHES`. The corpus frame of a restore carries the warnings of one of its domains, whose server is
+bounded by its available RAM.
+
+`client-host-memory-warnings` rebuilds the complete warnings from the shared host view for 256 cases with
+1,024-byte inputs, `client-python-memory-warnings` and `client-jvm-memory-warnings` read them back
+through pyo3 and JNI for 128 cases each, and the C and Ruby owner tests read every bound and basis.
+
+## Domain memory
+
+Every host suite's cluster tier creates a graph with a window processor, `MEMORY REQUEST 2MiB` and `MAX
+STATE SIZE 1MiB` under `MAX BRANCHES 3`, and an HTTP request emitter that no record reaches, and reads
+from `DESCRIBE DOMAIN` that the stopped domain has no live branches to count. It starts the domain, has
+a reorderer keep two rows, and reads the window's request, the 6 MiB planned for its three branches,
+`REQUEST` as what the plan stands on and its state limit with no copy using it; the bytes the reorderer
+keeps, as an exact figure; and the emitter's figure as a lower bound, with its unmeasured
+`request_body` told by what bounds it and its measured `response_body` at zero. The graph nodes, the
+servers and the graph's total add up to the same bytes, every one of them in the servers' RAM, no server
+is without an answer, and no branch of `by_customer` lives or was left uncounted. An outcome of any other
+statement carries no report. The tests are
+`test_a_memory_report_shows_what_a_graph_holds_beside_its_request_and_its_limit` (pytest and minitest),
+`test_memory_report_shows_what_a_graph_holds_beside_its_request_and_its_limit` (C and C++) and
+`aMemoryReportShowsWhatAGraphHoldsBesideItsRequestAndItsLimit` (JUnit); the host guides include their
+`domain_memory` anchors, and each boundary tier checks the three enumerations.
+
+Go, Node.js and Bun read the report in the shared corpus: a server that answered, with memory of its own,
+of a whole GPU and of one instance of a GPU, a server that did not answer, graph nodes with a plan and one
+that only holds, every limited resource, a measured buffer and one that names what bounds it, a
+parametrizer of a stopped domain and one of a running domain with every reason partitions went uncounted.
+
+`client-host-domain-memory` rebuilds the complete report from the shared host view, and
+`client-ffi-domain-memory`, `client-python-domain-memory` and `client-jvm-domain-memory` read the same
+facts back through the C ABI, pyo3 and JNI. The Ruby owner test reads them through magnus for 96
+generated reports that between them hold every kind of fact.
+
 ## Batch buffers
 
 What the binding copies on the way from a host's buffers to the session and back:
@@ -459,6 +510,11 @@ identifier.
 The cluster status is covered by a node that runs the graphs of one revision and refused a newer
 one, and by a node that has loaded no graph; the report prints an absent revision as `none`, so a
 reader that takes it for zero fails.
+Memory warnings are covered by an outcome of a statement whose servers lack the room, with an exact
+figure and one that is a lower bound, an ingestor whose partitions are pending and a parametrizer with
+more partitions than branches, and by the warnings of one domain in the outcome of a restore. The
+report prints each server's bound, every figure missing from its reading and each graph node with its
+basis, so a reader that takes a lower bound for an exact figure fails.
 
 Streamed `DESCRIBE` replies are covered by four exchanges, each under its own request identity and
 ending with its one terminal outcome, whose message is the complete description. A deduplicator's

@@ -56,7 +56,8 @@ use crate::runtime::{
     },
     test_fixtures::{
         FreezingMove, TestUnitFreeze, holder_start, install_test_domain_revision,
-        install_test_domain_status, place_test_units, small_bulk_executor, test_execution_revision,
+        install_test_domain_status, place_test_units, small_quiesce_executor,
+        test_execution_revision,
     },
 };
 
@@ -396,8 +397,8 @@ impl RepartitionedUnit {
     /// The room left in the bulk class of the unit's node.
     fn free_bulk_bytes(&self) -> u64 {
         self.executor
-            .memory(nervix_execution::MemoryClass::Bulk)
-            .available_bytes()
+            .data_memory()
+            .available_bytes(nervix_execution::DataKind::Quiesce)
     }
 
     fn lifecycle_placement(&self) -> RuntimeStatePlacement {
@@ -595,10 +596,25 @@ impl RepartitionedUnit {
         revision
     }
 
+    /// The parts the unit holds of its branches: those of the partition the test installed for it,
+    /// or of a test partition without a table when the test installed none.
+    fn parts(&self) -> ProcessorParts {
+        let template = &self.fixture.template;
+        if let Some(parametrizer) = template.parametrizer.as_ref()
+            && self
+                .runtime
+                .branch_partition_changes(&self.domain, parametrizer, template.owner.unit)
+                .is_some()
+        {
+            return ProcessorParts::new(&self.runtime, &self.domain, template);
+        }
+        ProcessorParts::over_test_partition(&self.runtime, &self.domain, &template.owner)
+    }
+
     /// The branches a unit runs once its restore brought back `lifetimes`, each a key and the
     /// lifetime its list names.
-    async fn restored_branches(&self, lifetimes: &[(&BranchKey, u64)]) -> ProcessorBranches {
-        let mut instances = ProcessorBranches::new();
+    async fn restored_branches(&self, lifetimes: &[(&BranchKey, u64)]) -> ProcessorParts {
+        let mut parts = self.parts();
         for (key, incarnation) in lifetimes {
             let branch = Some((*key).clone());
             let task = self
@@ -611,14 +627,14 @@ impl RepartitionedUnit {
                     *incarnation,
                 )
                 .await;
-            instances.insert_restored(
+            parts.restored(
                 branch,
                 Timestamp::from_unix_nanos(1_000),
                 *incarnation,
                 ProcessorBranchSlot::Live(task),
             );
         }
-        instances
+        parts
     }
 
     /// Stores what the unit left behind as its node crashed: a list of revision 5 that names `key`
@@ -790,9 +806,9 @@ impl RepartitionedUnit {
         &self,
         processor: &RunningProcessor,
         key: &BranchKey,
-    ) -> HeldBulkMemory {
+    ) -> HeldQuiesceMemory {
         // Nothing was stored for the key, so its branch installs without room in the bulk class.
-        let held = HeldBulkMemory::hold(&self.executor);
+        let held = HeldQuiesceMemory::hold(&self.executor);
         report(processor, installed_claim(key, 4)).await;
         timeout(WAIT, async {
             while !held.has_waiter() {
@@ -886,7 +902,7 @@ struct DrivenClaims<'unit> {
     unit: &'unit RepartitionedUnit,
     context: ProcessorRuntimeContext,
     template: Arc<BranchTemplate>,
-    instances: ProcessorBranches,
+    instances: ProcessorParts,
     moves: ProcessorPartitionMoves,
     save: ClaimedLifecycleSave,
     /// Whether the partition's owner confirmed the table that decides about `instances`.
@@ -897,7 +913,7 @@ struct DrivenClaims<'unit> {
 
 impl<'unit> DrivenClaims<'unit> {
     /// Begins the moves of `unit` once its restore installed `instances`.
-    fn begin(unit: &'unit RepartitionedUnit, mut instances: ProcessorBranches) -> Self {
+    fn begin(unit: &'unit RepartitionedUnit, mut instances: ProcessorParts) -> Self {
         let template = Arc::new(unit.fixture.template.clone());
         let (commands, reports) = mpsc::channel(8);
         let moves = ProcessorPartitionMoves::begin(
@@ -961,7 +977,7 @@ impl<'unit> DrivenClaims<'unit> {
             runtime: &self.unit.runtime,
             domain: &self.unit.domain,
             template: &self.template,
-            instances: &self.instances,
+            parts: &self.instances,
             restoring: false,
             building: None,
             confirmation: &self.confirmation,
@@ -1145,7 +1161,7 @@ impl<'unit> DrivenClaims<'unit> {
 #[nervix_primitives::test]
 async fn an_installed_claim_settles_only_once_a_stored_lifecycle_names_its_key() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let beta = tenant("beta");
     assert!(claims.admit(&beta, 20).is_none());
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
@@ -1207,7 +1223,7 @@ async fn nobody_lists_branches_once_the_unit_claims_one_that_no_table_tells_of()
             .settled_branch_table(&unit.domain, &unit.transition.parametrizer, CLAIMANT)
             .is_ok()
     };
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let beta = tenant("beta");
     assert!(claims.admit(&beta, 20).is_none());
     assert!(lists(), "the unit has yet to find out who has the branch");
@@ -1258,7 +1274,7 @@ async fn nobody_lists_branches_once_the_unit_claims_one_that_no_table_tells_of()
 #[nervix_primitives::test]
 async fn a_claim_that_installs_while_a_save_runs_waits_for_the_next_one() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let beta = tenant("beta");
     let zeta = tenant("zeta");
     let upsilon = tenant("upsilon");
@@ -1299,7 +1315,7 @@ async fn a_claim_that_installs_while_a_save_runs_waits_for_the_next_one() {
 #[nervix_primitives::test]
 async fn a_claim_whose_save_failed_waits_for_the_units_own_snapshot() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let beta = tenant("beta");
     assert!(claims.admit(&beta, 20).is_none());
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
@@ -1496,7 +1512,7 @@ async fn a_restored_unit_leaves_a_claim_in_flight_to_settle_with_its_holder_itse
 #[nervix_primitives::test]
 async fn a_claim_that_settles_during_a_copy_of_its_node_leaves_the_key_with_its_holder() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let beta = tenant("beta");
     assert!(claims.admit(&beta, 20).is_none());
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
@@ -1518,7 +1534,7 @@ async fn a_claim_that_settles_during_a_copy_of_its_node_leaves_the_key_with_its_
 #[nervix_primitives::test]
 async fn a_unit_that_ended_during_a_copy_of_its_node_asks_no_holder_afterwards() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let beta = tenant("beta");
     assert!(claims.admit(&beta, 20).is_none());
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
@@ -1530,7 +1546,7 @@ async fn a_unit_that_ended_during_a_copy_of_its_node_asks_no_holder_afterwards()
     claims.assert_unsettled().await;
 
     // The unit's next moves know nothing of the claims of the ended ones.
-    let next = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let next = DrivenClaims::begin(&unit, unit.parts());
     drop(std::mem::replace(&mut claims.moves, next.moves));
     unit.resume();
 
@@ -1567,8 +1583,8 @@ async fn a_restored_key_stays_undecided_while_a_step_changes_its_branch() {
     let beta = tenant("beta");
     let partition = unit.follow_partition();
     partition.replace(1, [(beta.clone(), 4)]);
-    let mut instances = ProcessorBranches::new();
-    instances.insert_restored(
+    let mut instances = unit.parts();
+    instances.restored(
         Some(beta.clone()),
         Timestamp::from_unix_nanos(1_000),
         4,
@@ -1918,7 +1934,7 @@ async fn a_direct_count_leaves_the_origin_of_a_restored_branch_unknown() {
 #[nervix_primitives::test]
 async fn a_unit_that_claimed_nothing_before_reads_no_catalog_at_its_start() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     // A read the unit started would report its failure at once on this node.
     sleep(Duration::from_millis(50)).await;
     assert!(claims.reports.recv().now_or_never().is_none());
@@ -2303,7 +2319,7 @@ async fn a_unit_stores_a_lifecycle_too_large_for_a_claims_save_at_once() {
     /// The store takes no state of a branch whose key is much longer.
     const LONG_NAME: usize = 60_000;
 
-    let unit = RepartitionedUnit::on(small_bulk_executor(), SNAPSHOTS_LATER);
+    let unit = RepartitionedUnit::on(small_quiesce_executor(), SNAPSHOTS_LATER);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     // The count's change moves each of these keys from the holder to the claimant.
@@ -2381,7 +2397,7 @@ async fn a_units_own_snapshot_settles_a_claim_whose_save_finds_no_memory() {
         ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))),
     )
     .await;
-    let held = HeldBulkMemory::hold(&unit.executor);
+    let held = HeldQuiesceMemory::hold(&unit.executor);
     report(&processor, installed_claim(&beta, 4)).await;
     assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
     assert_eq!(unit.stored(), named_branches(&[&beta]));
@@ -2398,7 +2414,7 @@ async fn a_unit_that_ends_settles_only_the_claims_whose_branches_its_table_names
     let [kept, removed, replaced] = ["beta", "zeta", "upsilon"].map(tenant);
     let partition = unit.follow_partition();
     partition.replace(1, [(kept.clone(), 4), (replaced.clone(), 9)]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     let keys = [&kept, &removed, &replaced];
     for key in keys {
         assert!(claims.admit(key, 20).is_none());

@@ -35,12 +35,14 @@ pub enum UserInspectionKind {
 #[repr(i32)]
 pub enum UserAccessStatus {
     Enabled = 1,
+    Disabled = 2,
 }
 
 impl From<nervix_models::UserAccessStatus> for UserAccessStatus {
     fn from(status: nervix_models::UserAccessStatus) -> Self {
         match status {
             nervix_models::UserAccessStatus::Enabled => Self::Enabled,
+            nervix_models::UserAccessStatus::Disabled => Self::Disabled,
         }
     }
 }

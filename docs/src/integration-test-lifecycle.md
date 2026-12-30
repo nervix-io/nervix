@@ -120,9 +120,9 @@ answers during retirement, observes occupied connector permits, delivers through
 HTTP ingestor and waits for every executor job to drain.
 
 A memory-admission fixture constructs its stress payload at the boundary it tests. The Iceberg
-whole-bulk-class case sends a small two-row batch and expands both strings in the emitter after
-relay transfer. Its one-byte collection threshold releases that whole batch, and its assertions
-retain the large staged-byte charge, blocked commit and exact rows after admission is released.
+large-commit case sends a small two-row batch and expands both strings in the emitter after relay
+transfer. The scenario holds Emitting room after staging, observes the pending admission, and
+checks the exact rows after releasing the hold.
 
 A scenario retaining a background command across a leadership transfer awaits its terminal
 outcome after releasing the held owner, while its peers can still answer it. The successor's
@@ -872,16 +872,12 @@ then polls within the step's single deadline until the class can admit the 176-b
 call. It reports both last observations on timeout and allows the retirement reservation of a live
 Kafka consumer. This assertion preserves the ingestor's existing readiness and error deadlines.
 
-The measured restore and backup steps sample each node's public bulk and restore-metadata
-executor gauges every 20 milliseconds while the ordinary CLI runs. They also record the harness
-process's jemalloc allocated and resident bytes. The executor measurements separate the fixed
-checkpoint I/O and publication grant from retained archive descriptions, typed native values and
-planning allocations. Process measurements include every in-process node, dependency fixture and
-harness allocation; isolated one-node and three-node runs provide attributable comparisons.
-Sampled peaks are observations, not continuous maxima, and allocator resident bytes exclude
-mappings outside jemalloc. The scenarios also compare bulk refusal counters before and after each
-restore, and a measured backup's check compares them and every node's sampled bulk peak with that
-node's published bulk budget.
+Measured restore and backup steps sample each node's held graph memory, Data, the extras, and
+admission refusals every 20 milliseconds while the CLI runs. The sampler retains the baseline
+and sampled peak for each node and records the harness process's jemalloc allocated and resident
+bytes. Process measurements include the in-process nodes, fixtures and harness, so an isolated
+one-node or three-node run gives an attributable comparison. The sampler checks each node's
+refusal counter and compares its observed peak with its Data limit plus the extras.
 The large-native-metadata oracle stops the cluster after public restore and exact replay, then
 opens each node's database through the production snapshot reader. It compares every lifecycle
 key, timestamp, incarnation, revision and Kafka topic/partition/offset on primary and replica
@@ -908,7 +904,7 @@ reached 77 of 80 inputs at the former 30-second bound, while the exact same bina
 inputs and preserved every branch in the focused four-case replay. This condition ends as soon as
 the exact expected count is observed; it retains the complete output, state and branch assertions.
 
-The deduplicator keyspace and window fixture above the bulk budget posts its payments through an
+The fixture for a large deduplicator keyspace and window posts its payments through an
 acknowledged HTTP endpoint, `MODE ACK MAX 8 ACK TIMEOUT 60s` with `ON QUIESCE REJECT RETRY AFTER
 1s`, and repeats a payment the endpoint answers with 503 until it answers 200 with a completed
 outcome, for at most 300 seconds per payment. Under `MODE NO ACK` the endpoint answers 202 before
@@ -935,7 +931,7 @@ first. The slow busy relay outline uses it to post 20 metrics one at a time whil
 waits three seconds, so the relay needs a minute to deliver them. An unacknowledged post of the
 same rows finishes within seconds and leaves most of them queued past the console's wait.
 
-The fixture of guest saves above the bulk budget feeds its WASM processor from a Kafka ingestor in
+The fixture for large guest saves feeds its WASM processor from a Kafka ingestor in
 `MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest save in the owner's memory. The disk
 writes and replica copies of earlier saves share the runner's CPU, memory and disk with the input
 that follows them, so every wait after published input is bounded at 300 seconds. A sent total
@@ -1939,7 +1935,7 @@ The harness keeps these boundaries explicit.
   and complete report. A scenario whose subject is what a restore did, rather than how the
   protocol answered one stream, learns the restore's outcome through that probe: the deduplicator
   and window conversions refused for room, the idle lifetime of restored materialized branches,
-  and the resume of materialized generations larger than the bulk budget. In a cluster of more
+  and the resume of materialized generations larger than Data. In a cluster of more
   than one node a single stream can be answered `OutcomeUnknown` with cause `LeadershipLost`
   without any election, when a loaded runner delays the heartbeats that confirm the leader's lease
   as it records the outcome; a single-node leader is its own quorum, and its lease never lapses. A
@@ -1995,11 +1991,12 @@ The harness keeps these boundaries explicit.
   the status path described below is harness-owned, and it is a separate test-only boundary: it
   opens its own session and never redirects, reconnects, or retries by itself, so it adds no second
   client policy.
-- **Node-local inspection.** `DESCRIBE DOMAIN`, and `DESCRIBE INGESTOR` of an ingestor that runs on
-  every live node, are answered from the metric state of the node that receives them, and the node
-  that leads can change between two steps, through a move the scenario requests or an election on
-  a loaded runner. A step that asserts one node's counters therefore sends the command to that node
-  rather than to the leader. The domain and ingestor metrics outlines post their payloads to node-1
+- **Node-local inspection.** The traffic in `DESCRIBE DOMAIN`, and `DESCRIBE INGESTOR` of an ingestor
+  that runs on every live node, come from the metric state of the node that receives the command, and
+  the node that leads can change between two steps, through a move the scenario requests or an election
+  on a loaded runner. A step that asserts one node's counters therefore sends the command to that node
+  rather than to the leader. The memory in `DESCRIBE DOMAIN` covers every server whichever node answers,
+  so its scenarios ask a node that holds nothing itself where the cluster has one. The domain and ingestor metrics outlines post their payloads to node-1
   and describe them on node-1 after moving leadership: on three nodes one example moves it to
   node-1 and another to node-2, so node-1 answers both as the leader and as a follower. A step that
   totals a counter across the cluster sends `DESCRIBE DOMAIN` to every node and keeps, for each
@@ -3922,8 +3919,9 @@ listening on container port `8443` mapped to a dynamic loopback port (`https://l
 The proxy presents the test certificate authority's leaf certificate for `localhost` and
 `*.nervix.test`, disables request and response buffering (`proxy_buffering off` and
 `proxy_request_buffering off`), and forwards requests without rewriting or stripping bodies or
-parameters. Unrelated suites never start the fixture, and `scripts/chaos/tool-images.sh` pins the
-same image digests for downstream Snowflake chaos scenarios.
+parameters. Unrelated suites never start the fixture. `scripts/chaos/tool-images.sh` pins the same
+Fakesnow image for the [snowflake-appends](./cluster-chaos.md#snowflake-appends) chaos scenario,
+which puts an HTTPS front of its own before it.
 
 Because Fakesnow logs nothing on startup and returns HTTP `404` on `/health`, startup readiness is
 verified through the TLS front by sending an authenticated HTTPS `POST /api/v2/statements` running
@@ -3961,6 +3959,26 @@ instead by the independent in-process scripted HTTPS peer (`ScriptedSnowflakeSer
   element fields, `INFORMATION_SCHEMA.ELEMENT_TYPES`, query-bound `DESCRIBE RESULT '<handle>'`,
   and exact decimal JSON array tokens, alongside negative checks proving that `variant` metadata or
   silently rounded decimals cannot qualify.
+
+The Snowflake emitter's scenarios reach the service through `SnowflakeFront`, a second HTTPS server
+in the test process with a certificate authority of its own. It passes every request on and the
+service's answer back, and it keeps a record of both, with the time a request arrived and the
+number of rows an insert appended. Its certificate names `localhost`, `127.0.0.1` and
+`snowflake.nervix.test`, so a scenario can publish it under that name in the nodes' DNS, or under
+another one to see its certificate refused. Beside that it does only what Fakesnow leaves out:
+
+- It accepts the access tokens a scenario names and refuses any other with HTTP `401`, so a token
+  can be replaced or revoked while a graph runs.
+- It shows the element types of a list column in the answer to `DESCRIBE TABLE`, as the scenario
+  created the table. Without them the product has to refuse the table, which a scenario checks.
+- It shows the parameter `AUTOCOMMIT`, which Fakesnow does not know, as the scenario sets it. It
+  does not imitate what `FALSE` does to an insert.
+- It interferes with inserts: it loses the answer to one the service has carried out, calls one
+  running until the scenario finishes it or its client cancels it, answers one with a refusal such as
+  HTTP `429`, or leaves inserts without an answer for a while.
+
+The emitter's unit tests run it against the scripted peer instead, which can also break a
+connection, stay silent or stop in the middle of a body.
 
 Run the standalone contract suite with:
 
@@ -4855,7 +4873,7 @@ with the lane instrumenting workspace crates only and running 55 scenario exampl
 once. The first run in which both selections passed, on 2026-10-06 with 97 and 105 workloads and
 49 scenario runs, took 30m27s and 23m18s in the lane's step. The six scenario runs and seven
 conformance checks added between those runs fit inside their variation. A `deloxide-order` run
-that included the one-node restore of a deduplicator keyspace and a window above the bulk budget,
+that included the one-node restore of a deduplicator keyspace and a window above 32 MiB,
 together with its three-node example, took 21m47s in the lane's step with 107 workloads and 51
 scenario runs before those six scenario runs and seven conformance checks were added. The table
 predates the four remote ACK examples and the order-mode per-example process split, so its

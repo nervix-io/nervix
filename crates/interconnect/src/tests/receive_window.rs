@@ -3,10 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Assertions that a bulk response puts one whole bulk receive window in flight before
-//!   its reader takes a chunk, that the stream backs that window with a `bulk_window` reservation
-//!   for exactly as long as it is open, that a reader takes the chunks lying in the window without
-//!   memory of its own, that a stream sends nothing until its window is backed, and that a
-//!   transport whose budget cannot back one window refuses to bind.
+//!   its reader takes a chunk. The stream backs that window from the node's total before its
+//!   request leaves, and a reader can pass through the received bytes under the window's charge.
 //! - **Depends on.** The authenticated interconnect test fixture and the executor snapshot.
 //! - **Must not know.** What a bulk response carries.
 
@@ -19,14 +17,6 @@ use nervix_primitives::sync::atomic::AtomicU64;
 use ubyte::ByteUnit;
 
 use super::*;
-
-fn bulk_window_reserved(transport: &Transport) -> u64 {
-    transport
-        .inner
-        .executor()
-        .memory(MemoryClass::BulkWindow)
-        .reserved_bytes
-}
 
 #[derive(Debug, Archive, Serialize, Deserialize)]
 struct WindowedBulkStream;
@@ -57,7 +47,7 @@ async fn a_bulk_response_respects_a_smaller_receiver_chunk_before_membership_pub
             async move {
                 let chunks = futures_util::stream::once(async move {
                     executor
-                        .charge_owned(MemoryClass::Bulk, vec![9; 64 * 1024])
+                        .charge_owned(MemoryClass::Commands, vec![9; 64 * 1024])
                         .await
                         .map_err(StreamHandlerError::with_cause)
                 });
@@ -80,7 +70,7 @@ async fn a_bulk_response_respects_a_smaller_receiver_chunk_before_membership_pub
     }
     assert_eq!(total, 64 * 1024);
     drop(response);
-    assert_eq!(bulk_window_reserved(&pair.transport_a), 0);
+    assert_eq!(pair.executor_a.data_memory().total_bytes, 0);
     pair.transport_a
         .shutdown(crate::test_teardown_ceiling())
         .await;
@@ -128,7 +118,7 @@ async fn a_bulk_response_reads_in_exact_lengths_into_memory_its_reader_admitted(
                 let length = u64::try_from(body.len()).assured("a fixture body fits u64");
                 let chunks = futures_util::stream::once(async move {
                     executor
-                        .charge_owned(MemoryClass::Bulk, body)
+                        .charge_owned(MemoryClass::Commands, body)
                         .await
                         .map_err(StreamHandlerError::with_cause)
                 });
@@ -142,7 +132,7 @@ async fn a_bulk_response_reads_in_exact_lengths_into_memory_its_reader_admitted(
         .await
         .assured("bootstrap stream opens without a committed claim");
     let reader = pair.transport_a.inner.executor().clone();
-    let reserved = || reader.snapshot().bulk_memory.reserved_bytes;
+    let reserved = || reader.snapshot().commands_memory.reserved_bytes;
     let before = reserved();
     // Lengths that end inside a chunk, at a chunk's end and across several chunks.
     let lengths = [
@@ -156,7 +146,7 @@ async fn a_bulk_response_reads_in_exact_lengths_into_memory_its_reader_admitted(
     for (index, length) in lengths.into_iter().enumerate() {
         let bytes = u64::try_from(length).assured("a fixture length fits u64");
         let charge = reader
-            .try_reserve(MemoryClass::Bulk, bytes)
+            .try_reserve(MemoryClass::Commands, bytes)
             .assured("the reader's idle pool admits each read");
         admitted += bytes;
         let mut buffer = nervix_execution::BudgetedBuffer::with_limit(charge, bytes);
@@ -206,10 +196,10 @@ impl InterconnectStreamRequest for HandedOutStream {
 
 /// A reader that passes a bulk response on, as to a file, takes each chunk as it lies in the
 /// stream's receive window. It reads a response twice as long as the window while nothing of its
-/// bulk class is free, so it needs no memory for the chunks, and the stream gives the part of the
-/// window a chunk took back once its reader asks for the next one.
+/// Transfer budget is free, so it needs no extra memory for the chunks. The stream gives the part of the
+/// window a chunk took back once its reader drops it and asks for the next one.
 #[nervix_primitives::test]
-async fn a_bulk_response_is_read_from_its_window_while_the_readers_bulk_class_is_full() {
+async fn a_bulk_response_is_read_from_its_window_while_transfer_is_full() {
     let ConnectedTransports {
         transport_a,
         transport_b,
@@ -235,7 +225,7 @@ async fn a_bulk_response_is_read_from_its_window_while_the_readers_bulk_class_is
             async move {
                 let chunks = futures_util::stream::once(async move {
                     executor
-                        .charge_owned(MemoryClass::Bulk, body)
+                        .charge_owned(MemoryClass::Commands, body)
                         .await
                         .map_err(StreamHandlerError::with_cause)
                 });
@@ -247,17 +237,25 @@ async fn a_bulk_response_is_read_from_its_window_while_the_readers_bulk_class_is
         .request_stream(&node_b, HandedOutStream)
         .await
         .assured("the bulk stream opens");
-    // The request's own encoding took its bulk memory before the stream opened.
+    use nervix_execution::DataKind;
     let reader = transport_a.inner.executor().clone();
-    let bulk = reader.memory(MemoryClass::Bulk);
-    let free = bulk
-        .capacity_bytes
-        .checked_sub(bulk.reserved_bytes)
-        .assured("a class never holds more than its capacity");
+    let free = reader.data_memory().available_bytes(DataKind::Transfer);
     let everything = reader
-        .try_reserve(MemoryClass::Bulk, free)
-        .assured("nothing else on the idle reader takes bulk memory");
-    let mut read = Vec::new();
+        .try_reserve(DataKind::Transfer, free)
+        .assured("nothing else on the idle reader takes Transfer");
+    let first = response
+        .next_received()
+        .await
+        .assured("the stream opens under pressure")
+        .assured("the first frame arrives");
+    assert!(
+        timeout(Duration::from_millis(50), response.next_received())
+            .await
+            .is_err(),
+        "the next read waits for the previous frame to leave the window"
+    );
+    let mut read = first.as_ref().to_vec();
+    drop(first);
     let reading = async {
         while let Some(chunk) = response
             .next_received()
@@ -270,14 +268,31 @@ async fn a_bulk_response_is_read_from_its_window_while_the_readers_bulk_class_is
     };
     if timeout(Duration::from_secs(60), reading).await.is_err() {
         panic!(
-            "the reader stopped after {} of {length} bytes while its bulk class was full",
+            "the reader stopped after {} of {length} bytes while Transfer was full",
             read.len()
         );
     }
     assert_eq!(read, sent, "the chunks carry every byte once, in order");
     drop(everything);
     drop(response);
-    assert_eq!(bulk_window_reserved(&transport_a), 0);
+    assert_eq!(reader.reserved(DataKind::Transfer), 0);
+    let mut second = transport_a
+        .request_stream(&node_b, HandedOutStream)
+        .await
+        .assured("another response opens");
+    let chunk = second
+        .next_received()
+        .await
+        .assured("the first frame arrives")
+        .assured("one frame is held by the reader");
+    drop(second);
+    assert_eq!(
+        reader.reserved(DataKind::Transfer),
+        window,
+        "dropping the stream keeps the window charged while the reader owns a frame"
+    );
+    drop(chunk);
+    assert_eq!(reader.reserved(DataKind::Transfer), 0);
     transport_a.shutdown(crate::test_teardown_ceiling()).await;
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
@@ -288,6 +303,8 @@ async fn a_bulk_response_is_read_from_its_window_while_the_readers_bulk_class_is
 /// nothing yet.
 #[nervix_primitives::test]
 async fn a_bulk_response_puts_a_whole_bulk_receive_window_in_flight_before_its_reader_reads() {
+    use nervix_execution::{DataExtra, DataKind};
+
     let window = PeerReceiveSettings::default()
         .bulk_window_bytes
         .value()
@@ -296,6 +313,7 @@ async fn a_bulk_response_puts_a_whole_bulk_receive_window_in_flight_before_its_r
         transport_a,
         transport_b,
         node_b,
+        executor_a,
         executor_b,
         ..
     } = connected_transports().await;
@@ -328,7 +346,7 @@ async fn a_bulk_response_puts_a_whole_bulk_receive_window_in_flight_before_its_r
                             let size = chunk_bytes.min(remaining);
                             let bytes = usize::try_from(size).assured("a bulk chunk fits usize");
                             let chunk = executor
-                                .charge_owned(MemoryClass::Bulk, vec![7_u8; bytes])
+                                .charge_owned(MemoryClass::Commands, vec![7_u8; bytes])
                                 .await
                                 .map_err(StreamHandlerError::with_cause);
                             let previous = taken.fetch_add(size, Ordering::AcqRel);
@@ -358,7 +376,11 @@ async fn a_bulk_response_puts_a_whole_bulk_receive_window_in_flight_before_its_r
     .await
     .assured("the connected test transports become ready");
 
-    assert_eq!(bulk_window_reserved(&transport_a), 0);
+    let data = executor_a
+        .reserve(DataKind::Source, executor_a.data_limits().data.as_u64())
+        .await
+        .assured("the receiver can hold Data full before it opens the bulk stream");
+    assert_eq!(executor_a.data_memory().extra_used(DataExtra::Transfer), 0);
     let mut body = transport_a
         .request_stream(&node_b, WindowedBulkStream)
         .await
@@ -375,12 +397,23 @@ async fn a_bulk_response_puts_a_whole_bulk_receive_window_in_flight_before_its_r
             taken.load(Ordering::Acquire)
         );
     }
-    assert_eq!(
-        bulk_window_reserved(&transport_a),
-        window,
-        "the open stream backs exactly its one window"
+    assert!(
+        executor_a.data_memory().extra_used(DataExtra::Transfer) >= window,
+        "the open stream backs its full window above Data"
     );
-    let mut received = 0_u64;
+    let first = body
+        .next_chunk()
+        .await
+        .assured("the stream is open")
+        .assured("the first frame arrived");
+    let mut received = u64::try_from(first.len()).assured("a chunk length fits u64");
+    assert!(
+        timeout(Duration::from_millis(50), body.next_chunk())
+            .await
+            .is_err(),
+        "the next frame waits for the first frame's room"
+    );
+    drop(first);
     while let Some(chunk) = body
         .next_chunk()
         .await
@@ -395,10 +428,11 @@ async fn a_bulk_response_puts_a_whole_bulk_receive_window_in_flight_before_its_r
     assert_eq!(received, length);
     drop(body);
     assert_eq!(
-        bulk_window_reserved(&transport_a),
+        executor_a.data_memory().extra_used(DataExtra::Transfer),
         0,
         "the ended stream returned its window"
     );
+    drop(data);
 
     transport_a.shutdown(crate::test_teardown_ceiling()).await;
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
@@ -415,6 +449,8 @@ impl InterconnectStreamRequest for UnbackedBulkStream {
 /// returned window, until a deadline its caller names, and opens as soon as one is returned.
 #[nervix_primitives::test]
 async fn a_bulk_stream_sends_nothing_until_its_receive_window_is_backed() {
+    use nervix_execution::{DataExtra, DataKind};
+
     let ConnectedTransports {
         transport_a,
         transport_b,
@@ -432,7 +468,7 @@ async fn a_bulk_stream_sends_nothing_until_its_receive_window_is_backed() {
                 async move {
                     answered.fetch_add(1, Ordering::AcqRel);
                     let chunk = executor
-                        .charge_owned(MemoryClass::Bulk, b"window".to_vec())
+                        .charge_owned(MemoryClass::Commands, b"window".to_vec())
                         .await
                         .map_err(StreamHandlerError::with_cause)?;
                     Ok(StreamingResponse::new(
@@ -456,13 +492,16 @@ async fn a_bulk_stream_sends_nothing_until_its_receive_window_is_backed() {
     // and waits for nothing but its receive window.
     read_unbacked_stream(&transport_a, &node_b).await;
     assert_eq!(answered.load(Ordering::Acquire), 1);
-    assert_eq!(bulk_window_reserved(&transport_a), 0);
+    assert_eq!(transport_a.inner.executor().data_memory().total_bytes, 0);
 
     let executor_a = transport_a.inner.executor().clone();
-    let capacity = executor_a.memory(MemoryClass::BulkWindow).capacity_bytes;
-    let every_window = executor_a
-        .try_reserve(MemoryClass::BulkWindow, capacity)
-        .assured("the ended stream returned the only window the transport held");
+    let limits = executor_a.data_limits();
+    let data = executor_a
+        .try_reserve(DataKind::Source, limits.data.as_u64())
+        .assured("the ended stream returned all the memory it took");
+    let transfer = executor_a
+        .try_reserve(DataKind::Transfer, limits.transfer_extra.as_u64())
+        .assured("the test can hold all room for transfers above Data");
     let caller_deadline = crate::ExchangeDeadline::Caller(
         Instant::now()
             .checked_add(Duration::from_millis(200))
@@ -490,11 +529,13 @@ async fn a_bulk_stream_sends_nothing_until_its_receive_window_is_backed() {
         1,
         "nothing reached the peer without a backed window"
     );
+    assert_eq!(executor_a.data_memory().waiting_of(DataKind::Transfer), 0);
 
-    drop(every_window);
+    drop(transfer);
     read_unbacked_stream(&transport_a, &node_b).await;
     assert_eq!(answered.load(Ordering::Acquire), 2);
-    assert_eq!(bulk_window_reserved(&transport_a), 0);
+    assert_eq!(executor_a.data_memory().extra_used(DataExtra::Transfer), 0);
+    drop(data);
 
     transport_a.shutdown(crate::test_teardown_ceiling()).await;
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
@@ -512,49 +553,4 @@ async fn read_unbacked_stream(transport: &Transport, node: &ClusterNodeName) {
         .assured("the backed stream is readable")
         .assured("the backed stream carries its chunk");
     assert_eq!(chunk.as_ref(), b"window");
-}
-
-/// A transport whose `bulk_window` budget cannot back even one bulk receive window refuses to
-/// bind, rather than leaving every bulk stream to wait for a window that never comes.
-#[nervix_primitives::test]
-async fn a_transport_refuses_to_bind_a_bulk_receive_window_its_budget_cannot_back() {
-    let executor = Executor::default();
-    let budget = executor.memory(MemoryClass::BulkWindow).capacity_bytes;
-    let window = budget
-        .checked_mul(2)
-        .assured("twice the fixture budget fits in u64");
-    let options = TransportOptions {
-        peer_receive: Some(PeerReceiveSettings {
-            bulk_window_bytes: BulkReceiveWindow::resolve(Some(ByteUnit::Byte(window)))
-                .assured("twice the fixture budget is a valid window"),
-            ..PeerReceiveSettings::default()
-        }),
-        ..TransportOptions::default()
-    };
-    let node = ClusterNodeName::parse("node-a").assured("the fixture node name is valid");
-    let authority = TestCertificateAuthority::new();
-    let error = match Transport::bind(
-        "127.0.0.1:0"
-            .parse()
-            .assured("the fixture address is valid"),
-        localhost_identity("test-cluster", node.clone()),
-        authority.issue("test-cluster", &node),
-        options,
-        executor,
-        test_resolver().await,
-    )
-    .await
-    {
-        Ok(_) => panic!("a transport bound a bulk receive window its budget cannot back"),
-        Err(error) => error,
-    };
-    let Some(TransportError::BulkReceiveWindowUnbacked {
-        window: refused,
-        budget: available,
-    }) = error.downcast_ref::<TransportError>()
-    else {
-        panic!("the bind refusal names the unbacked window: {error:?}");
-    };
-    assert_eq!(*refused, window);
-    assert_eq!(*available, budget);
 }

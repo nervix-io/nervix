@@ -524,7 +524,7 @@ impl ReplicatedDeduplicatorState {
         initial: Option<PersistedRuntimeStateEntry>,
         runtime: &super::Runtime,
     ) -> error_stack::Result<Self, RuntimePersistenceError> {
-        let line = super::state_memory::line(runtime.executor());
+        let line = runtime.state_line(&placement.unit_ref());
         Self::from_checkpoint(placement, initial, Some(&line)).map(|state| {
             state.account(runtime, |generation, memory| {
                 memory.add_private(generation.index_bytes());

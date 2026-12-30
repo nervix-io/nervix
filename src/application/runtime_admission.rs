@@ -701,6 +701,7 @@ mod tests {
         let relay = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: nervix_models::RelayName::parse("invoices")
                     .assured("the fixture relay name is valid"),
                 schema: nervix_models::SchemaName::parse(missing)
@@ -765,6 +766,7 @@ mod tests {
         });
         let relay = nervix_models::Model::Relay(nervix_models::CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: nervix_models::RelayName::parse(&format!("revision_{revision}"))
                 .assured("the model relay name is a valid literal"),
             schema: nervix_models::SchemaName::parse("event")
@@ -1158,6 +1160,7 @@ mod tests {
                 vec![NodeSchedule::new(
                     Model::Relay(CreateRelay {
                         labels: Default::default(),
+                        memory_request: None,
                         name: nervix_models::RelayName::parse("events")
                             .assured("the fixture relay name is valid"),
                         schema: nervix_models::SchemaName::parse("missing_schema")

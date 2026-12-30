@@ -112,9 +112,9 @@ async fn a_stream_request_envelope_waits_for_room_while_its_caller_holds_nothing
     use futures_util::FutureExt as _;
 
     let executor = Executor::default();
-    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let capacity = executor.memory(MemoryClass::Commands).capacity_bytes;
     let held = executor
-        .try_reserve(MemoryClass::Bulk, capacity - 1024)
+        .try_reserve(MemoryClass::Commands, capacity - 1024)
         .assured("the fixture leaves less room than the encoding's first charge");
     let request = crate::request::StreamRequestEnvelope {
         receive: crate::PeerReceiveSettings::default().bounds(),
@@ -133,15 +133,18 @@ async fn a_stream_request_envelope_waits_for_room_while_its_caller_holds_nothing
     let encoded = encoding
         .await
         .assured("the envelope encodes once its class has room");
-    let (decoded, charge) =
-        decode_rkyv::<crate::request::StreamRequestEnvelope>(&executor, MemoryClass::Bulk, encoded)
-            .await
-            .assured("the encoded envelope decodes")
-            .into_parts();
+    let (decoded, charge) = decode_rkyv::<crate::request::StreamRequestEnvelope>(
+        &executor,
+        MemoryClass::Commands,
+        encoded,
+    )
+    .await
+    .assured("the encoded envelope decodes")
+    .into_parts();
     assert_eq!(decoded, request);
     drop(decoded);
     drop(charge);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
 }
 
 /// The complete current envelope reaches the receiver through the stream's production encoding
@@ -168,7 +171,7 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
             let payload_bytes = u64::try_from(request.request.payload.len())
                 .assured("the bounded property input fits the byte budget");
             let charge = executor
-                .try_reserve(MemoryClass::Bulk, payload_bytes)
+                .try_reserve(MemoryClass::Commands, payload_bytes)
                 .assured("the bounded payload fits the untouched class");
             runtime.block_on(async {
                 // The caller gives the payload's charge back before the envelope's encoding.
@@ -177,13 +180,13 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
                     .await
                     .assured("the bounded envelope encodes");
                 assert_eq!(
-                    executor.memory(MemoryClass::Bulk).reserved_bytes,
+                    executor.memory(MemoryClass::Commands).reserved_bytes,
                     u64::try_from(encoded.len()).assured("the bounded envelope length fits"),
                     "the encoded envelope keeps only its own charge"
                 );
                 let (decoded, charge) = decode_rkyv::<crate::request::StreamRequestEnvelope>(
                     &executor,
-                    MemoryClass::Bulk,
+                    MemoryClass::Commands,
                     encoded,
                 )
                 .await
@@ -192,7 +195,7 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
                 assert_eq!(decoded, request);
                 drop(decoded);
                 drop(charge);
-                assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+                assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
             });
         });
 }
@@ -379,7 +382,7 @@ impl WireCase {
         let disposition_choice = arbitrary.entropy().byte() % 8;
         let refusal_choice = arbitrary.entropy().byte();
         let status_choice = arbitrary.entropy().byte() % 8;
-        let outcome_choice = arbitrary.entropy().byte() % 4;
+        let outcome_choice = arbitrary.entropy().byte() % 6;
         let answer_accepts = arbitrary.entropy().flag();
         let kind = arbitrary.entropy().pick([
             RelayPayloadKind::Routed,
@@ -451,39 +454,10 @@ impl WireCase {
             admission,
         };
         let reason = arbitrary.string();
-        let disposition = match disposition_choice {
-            0 => RelayGrantDisposition::SendBody {
-                grant_id: arbitrary.entropy().any_u64(),
-            },
-            1 => RelayGrantDisposition::BodyReceived,
-            2 => RelayGrantDisposition::Admitted,
-            3 => RelayGrantDisposition::Rejected(reason.clone()),
-            4 => RelayGrantDisposition::Cancelled,
-            5 => RelayGrantDisposition::Retired,
-            6 => RelayGrantDisposition::Resize(
-                arbitrary.node_capability_record().capabilities.receive,
-            ),
-            _ => RelayGrantDisposition::Refused(refusal(refusal_choice)),
-        };
-        let status = match status_choice {
-            0 => RelayAdmissionStatus::Reserved,
-            1 => RelayAdmissionStatus::BodyReceived,
-            2 => RelayAdmissionStatus::Admitted,
-            3 => RelayAdmissionStatus::Rejected(reason.clone()),
-            4 => RelayAdmissionStatus::Cancelled,
-            5 => RelayAdmissionStatus::Retired,
-            6 => RelayAdmissionStatus::Unknown,
-            _ => RelayAdmissionStatus::Indeterminate,
-        };
-        let outcome = match outcome_choice {
-            0 => RemoteAckOutcome::Alive,
-            1 => RemoteAckOutcome::Progress {
-                sequence: arbitrary.entropy().any_u64(),
-                parked: arbitrary.entropy().flag(),
-            },
-            2 => RemoteAckOutcome::Ack,
-            _ => RemoteAckOutcome::NoAck(reason),
-        };
+        let disposition =
+            relay_grant_disposition(disposition_choice, refusal_choice, arbitrary, &reason);
+        let status = relay_admission_status(status_choice, &reason);
+        let outcome = remote_ack_outcome(outcome_choice, arbitrary, reason);
         let resolution = registration(arbitrary).resolution(outcome);
         let receipt = AcknowledgementReceipt {
             applied: arbitrary.entropy().any_u64(),
@@ -529,6 +503,60 @@ impl WireCase {
             body_bytes: u64::try_from(self.payload.batch_ipc.len()).assured("a bounded body"),
             metadata: RelayMetadata::from_payload(&self.payload),
         }
+    }
+}
+
+/// The grant disposition a generated choice names.
+fn relay_grant_disposition(
+    choice: u8,
+    refusal_choice: u8,
+    arbitrary: &mut Arbitrary<'_>,
+    reason: &str,
+) -> RelayGrantDisposition {
+    match choice {
+        0 => RelayGrantDisposition::SendBody {
+            grant_id: arbitrary.entropy().any_u64(),
+        },
+        1 => RelayGrantDisposition::BodyReceived,
+        2 => RelayGrantDisposition::Admitted,
+        3 => RelayGrantDisposition::Rejected(reason.to_owned()),
+        4 => RelayGrantDisposition::Cancelled,
+        5 => RelayGrantDisposition::Retired,
+        6 => RelayGrantDisposition::Resize(arbitrary.node_capability_record().capabilities.receive),
+        _ => RelayGrantDisposition::Refused(refusal(refusal_choice)),
+    }
+}
+
+/// The admission status a generated choice names.
+fn relay_admission_status(choice: u8, reason: &str) -> RelayAdmissionStatus {
+    match choice {
+        0 => RelayAdmissionStatus::Reserved,
+        1 => RelayAdmissionStatus::BodyReceived,
+        2 => RelayAdmissionStatus::Admitted,
+        3 => RelayAdmissionStatus::Rejected(reason.to_owned()),
+        4 => RelayAdmissionStatus::Cancelled,
+        5 => RelayAdmissionStatus::Retired,
+        6 => RelayAdmissionStatus::Unknown,
+        _ => RelayAdmissionStatus::Indeterminate,
+    }
+}
+
+/// The remote acknowledgement outcome a generated choice names.
+fn remote_ack_outcome(
+    choice: u8,
+    arbitrary: &mut Arbitrary<'_>,
+    reason: String,
+) -> RemoteAckOutcome {
+    match choice {
+        0 => RemoteAckOutcome::Alive,
+        1 => RemoteAckOutcome::Progress {
+            sequence: arbitrary.entropy().any_u64(),
+            parked: arbitrary.entropy().flag(),
+        },
+        2 => RemoteAckOutcome::DeliveryAlive,
+        3 => RemoteAckOutcome::Ack,
+        4 => RemoteAckOutcome::Stopped,
+        _ => RemoteAckOutcome::NoAck(reason),
     }
 }
 

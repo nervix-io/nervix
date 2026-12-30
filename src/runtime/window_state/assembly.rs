@@ -96,6 +96,7 @@ struct CheckpointFrame<'w, D> {
     /// long it is, so it always fits the slot left for it.
     header: WindowSnapshotHeader,
     slot: StagedSlot,
+    header_bytes: u64,
     typed: WindowTypedSections<'w>,
     branch_generation: u64,
 }
@@ -126,8 +127,8 @@ impl<D: StagedDestination> CheckpointFrame<'_, D> {
 ///
 /// The output opens with the window header, which counts what follows it: the input rows, their
 /// argument columns and the typed delayed-removal sections, in this order. It is the container
-/// [`encode_window_processor_snapshot`] writes. Each part's bulk charge ends once the part is
-/// written, so a window larger than the bulk budget never exists whole in memory.
+/// [`encode_window_processor_snapshot`] writes. The output releases each part's charge after
+/// writing it, so a large window is never collected into one allocation.
 pub(in crate::runtime) struct WindowCheckpointRows<'w, D> {
     frame: CheckpointFrame<'w, D>,
     input: SealedContainer,
@@ -149,14 +150,15 @@ impl<'w, D: StagedDestination> WindowCheckpointRows<'w, D> {
     ) -> Result<Self, Report<WindowSnapshotError>> {
         let typed = WindowTypedSections::of(head.accumulators, executor)?;
         let header = head.header(&typed)?;
-        let length = header.framed(executor)?.len();
+        let header_bytes: u64 = header.framed(executor)?.len().arch_into();
         let slot = output
-            .leave_slot(length.arch_into())
+            .leave_slot(header_bytes)
             .change_context(WindowSnapshotError::Execution)?;
         let mut frame = CheckpointFrame {
             output,
             header,
             slot,
+            header_bytes,
             typed,
             branch_generation: head.branch_generation(),
         };
@@ -303,11 +305,14 @@ impl<D: StagedDestination> WindowCheckpointArguments<'_, D> {
             .change_context(WindowSnapshotError::Encode {
                 section: WindowSnapshotSection::Arguments,
             })?;
-        // Each typed section is encoded, written behind its length and released before the next, so
-        // the delayed removals of a histogram never hold more than one section of the bulk budget.
-        // Nothing else of that budget is held here, so each charge waits for room.
+        let kind = executor.working_data_kind(nervix_execution::DataKind::Quiesce);
+        // One typed section admits its source copy, encoder and framed output together.
         for section in &frame.typed.sections {
             nervix_primitives::task::consume_budget().await;
+            let charge = executor
+                .reserve(kind, section.working_bytes()?)
+                .await
+                .change_context(WindowSnapshotError::Admission)?;
             let encoded = section.encode(frame.typed.limit)?;
             let section_length =
                 u32::try_from(encoded.len()).change_context(WindowSnapshotError::Encode {
@@ -319,21 +324,26 @@ impl<D: StagedDestination> WindowCheckpointArguments<'_, D> {
             let mut prefixed = Vec::with_capacity(capacity);
             prefixed.extend_from_slice(&section_length.to_le_bytes());
             prefixed.extend_from_slice(&encoded);
-            let prefixed = executor
-                .charge_owned(MemoryClass::Bulk, prefixed)
-                .await
-                .change_context(WindowSnapshotError::Admission)?;
+            drop(encoded);
+            let mut prefixed = ChargedBytes::from_owned(prefixed, charge);
+            prefixed.keep_charge_for(0);
             frame
                 .output
                 .write_chunk(prefixed)
                 .await
                 .change_context(WindowSnapshotError::Execution)?;
         }
-        let framed = frame.header.framed(executor)?;
-        let framed = executor
-            .charge_owned(MemoryClass::Bulk, framed)
+        let working = frame
+            .header_bytes
+            .checked_mul(3)
+            .ok_or_else(unaddressable)?;
+        let charge = executor
+            .reserve(kind, working)
             .await
             .change_context(WindowSnapshotError::Admission)?;
+        let framed = frame.header.framed(executor)?;
+        let mut framed = ChargedBytes::from_owned(framed, charge);
+        framed.keep_charge_for(0);
         frame
             .output
             .fill_slot(frame.slot, framed)
@@ -352,6 +362,7 @@ pub(super) struct LiveWindowCheckpoint<'w> {
     /// What the parts written after what follows them take: the header, and the header of each
     /// nested container.
     late_bytes: u64,
+    working: u64,
     /// The most bytes the whole checkpoint takes.
     bound: u64,
 }
@@ -391,6 +402,15 @@ impl<'w> LiveWindowCheckpoint<'w> {
         let header: u64 = head.header(&typed)?.framed(executor)?.len().arch_into();
         let bound = total_bytes([header, input.bound(), arguments.bound(), typed.bound()?])?;
         let late_bytes = total_bytes(late_parts(header))?;
+        // A typed section briefly holds its source copy, serializer output and framed bytes.
+        let mut working = header.checked_mul(3).ok_or_else(unaddressable)?;
+        for section in &typed.sections {
+            let peak = section.working_bytes()?;
+            working = working.max(peak);
+        }
+        working = working
+            .max(input.working_bytes())
+            .max(arguments.working_bytes());
         Ok(Self {
             head,
             first_sequence: snapshot.entries.first().map(|entry| entry.sequence),
@@ -398,6 +418,7 @@ impl<'w> LiveWindowCheckpoint<'w> {
             input,
             arguments,
             late_bytes,
+            working,
             bound,
         })
     }
@@ -416,9 +437,8 @@ impl LaidOutCheckpoint for LiveWindowCheckpoint<'_> {
         self.late_bytes
     }
 
-    /// Nothing: the window's rows are encoded from where they are retained.
-    fn working_bytes(&self) -> u64 {
-        0
+    fn working_bytes(&self, _executor: &Executor) -> Option<u64> {
+        Some(self.working)
     }
 
     async fn write_into<D: StagedDestination>(

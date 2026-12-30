@@ -88,6 +88,7 @@ impl WasmCheckpointBenchmark {
                     None,
                     Arc::new(nervix_primitives::publication::ArcSwapOption::empty()),
                 )
+                .assured("a branch without a save opens")
             })
             .collect();
         Self {
@@ -100,11 +101,23 @@ impl WasmCheckpointBenchmark {
         }
     }
 
+    /// The bytes a guest's save returns, with the spare capacity the engine leaves after them.
+    fn guest_save(&self) -> Vec<u8> {
+        let mut guest = Vec::with_capacity(
+            self.state_bytes + super::wasm_guest_save::SealedGuestSave::SEAL_CAPACITY,
+        );
+        guest.resize(self.state_bytes, 7);
+        guest
+    }
+
     /// Save every branch's guest state in memory once, as a branch's task does after each callback
     /// before it answers the callback's inputs.
     pub fn save_every_branch(&self) {
         for branch in &self.branches {
-            branch.save(vec![7; self.state_bytes]);
+            branch.save(
+                self.guest_save(),
+                nervix_branches::BranchLifetime::new(Some(1)),
+            );
         }
     }
 
@@ -112,7 +125,10 @@ impl WasmCheckpointBenchmark {
     /// time, as their snapshot tasks do at each snapshot interval.
     pub async fn write_every_branch(&self) {
         let writes = self.branches.iter().map(|branch| async move {
-            branch.save(vec![7; self.state_bytes]);
+            branch.save(
+                self.guest_save(),
+                nervix_branches::BranchLifetime::new(Some(1)),
+            );
             branch
                 .saves
                 .persist_published(&self.store, &self.executor, &self.staging)

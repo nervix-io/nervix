@@ -998,14 +998,14 @@ drain can reach zero while their branch tasks remain paused.
 ## Restoring A Backup
 
 Before admission, restore verification measures the manifest and obtains a separate retained
-`restore_metadata` reservation for archive descriptions, parsing, planning copies and native
-conversion scratch. The default per-node ceiling is 2 GiB; raw resources and guest saves stay on
+Data reservation for archive descriptions, parsing, planning copies and native
+conversion scratch. Its ceiling is the node's configured Data limit. Raw resources and guest saves stay on
 disk. The verified description, parsed Models and reservation share one owner that encoding jobs
 retain until they finish, including cancellation. Parsing and the pure restore planner run behind
 the node's control semaphore. Native checkpoints are converted in the staging room the restore was
 promised before it read its archive, and use the same bounded installation path as guest saves. The
-ordinary bulk budget stays at 32 MiB, with fixed
-2 MiB conversion I/O and installation jobs. [Restore Intake And
+description and conversion buffers are admitted together in Data. Installation uses fixed
+2 MiB storage jobs. [Restore Intake And
 Preparation](backup-and-restore-architecture.md#restore-intake-and-preparation) owns the preparation
 estimate, and [Backup And Restore](backup-and-restore.md#limits) its allocation limits.
 
@@ -1161,6 +1161,8 @@ steps of that phase, nothing it already holds reopens, so what a phase froze sta
 whole hold freezes it, and the move's end releases it whole. The hold's last scope is the whole move,
 whose frozen state is captured. A frozen unit holds nothing, so it answers each force flush at once,
 without releasing anything: a later step of the same hold can need the domain's next flush, which
+starts only once every participant answered the one before.
+A move without such a relay or entity closes everything at once.
 
 When failover or reconciliation leaves an active consumer unit assigned to no node because every
 remaining node is cordoned or stopping (`owner=-`), the committed schedule still records that unit
@@ -1168,8 +1170,6 @@ as unplaced rather than dropped. Each relay owner that feeds an unplaced consume
 fan-out for that unit through backpressure (releasing its hand-on permits while waiting so the
 later schedule update that places or drops the unit installs cleanly) and resumes delivering the
 held batches automatically as soon as placement is restored.
-starts only once every participant answered the one before.
-A move without such a relay or entity closes everything at once.
 
 The hold's participants are the live nodes on which the current or the target schedule runs a
 moved entity, a relay the hold drains, or an entity that writes rows into a relay the hold fences,
@@ -1219,6 +1219,13 @@ count, because that reader stays where it is. A slow emitter beside a moved wind
 only when its own queue is full, so that the relay cannot hand on what the window still needs. A relay
 that moves itself is no exception: a reader's queue stays on the reader's node, and what the relay's
 next owner sends there joins it behind what is already in it.
+
+A model change that moves units, and neither replaces nor drops an entity, takes this hold alone, so
+it waits for no more than `RELOCATE` does. A new placement rule is such a change. A change that also
+replaces an entity holds the moved units in its own pause first, because rows they still have may have
+to pass a relay that the pause closes. A change that also drops one does the same, because a dropped
+reader ends with the rows it has queued. That pause empties every relay it closes for all of the
+relay's readers.
 
 When one cluster node runs every moved unit, every fenced relay and everything that writes into one,
 no row can arrive from elsewhere, so the coordinator asks the second question alone. The wait for the
@@ -1349,7 +1356,7 @@ Nothing saves a state only its owner holds, and no replica copies it, so a force
 continue it. Each such state is known debt that only shrinks: the declaration names the open task
 that gives it a replica, and a test fails when one is added. [When The Former Owner Is
 Gone](shutdown.md#when-the-former-owner-is-gone) describes how a recovery reports it, and a `SYNC`
-[names it in its answer](domains-and-time.md#what-a-sync-covers). What passes through relays, route
+[names it in its answer](shutdown.md#what-has-no-saved-form). What passes through relays, route
 buffers and collect buffers is not state of any kind here.
 
 The copy of the rows a reorderer holds serves only an ending nobody planned so far: the loss of its
@@ -1428,21 +1435,21 @@ recovery that completes a stopped node's work resumes it, after a restart or by 
 follows. A leader that is turning off answers another stopping node's request to move its units as a
 node that does not lead.
 
-The node then saves what it holds. It stops new intake on all of its ingestors, whatever their
-`ON QUIESCE` mode, and its generators stop producing, and every domain it runs reads as stopping
-on it, as a domain's `STOP` makes it read. Work already admitted keeps flowing while the node's
-relays, processors, emitters, and acknowledgement paths stay alive: Nervix repeatedly force-flushes
-ingestor routes, processor collections and route buffers, message-error routes, reingestors, and
-emitters, whatever their `FLUSH EACH` cadence, until no work in motion remains, and one more force
-flush confirms that nothing is still moving, so work an upstream flush publishes after a downstream
-node finished its own flush is not left behind. Held work, which only a timer or further input
-could move, never holds the save open: a pending `REQUIRED WAIT` record, the records an emitter
-holds for a retry, and the rows a reorderer or correlator holds. The save cuts the held work
-whose kind has no saved form yet, reports each cut by domain, entity and kind, and then stops every
-domain's execution, which writes its final checkpoints. What it cut is negatively acknowledged: an
-ingestor with external acknowledgements redelivers it after restart, and a `MODE NO ACK` ingestor
-loses it. The records a correlator holds are cut as well, and the final checkpoint of their branch
-is empty: its replicas keep those records for the loss of the owner, not for an ending in order.
+The node then saves what it holds. It stops new intake on all of its ingestors, whatever their `ON
+QUIESCE` mode, and its generators stop producing, and every domain it runs reads as stopping on it,
+as a domain's `STOP` makes it read. Work already admitted keeps flowing while the node's relays,
+processors, emitters, and acknowledgement paths stay alive: Nervix repeatedly force-flushes ingestor
+routes, processor collections and route buffers, message-error routes, reingestors, and emitters,
+whatever their `FLUSH EACH` cadence, until no work in motion remains, and one more force flush
+confirms that nothing is still moving, so work an upstream flush publishes after a downstream node
+finished its own flush is not left behind. Held work, which only a timer or further input could
+move, never holds the save open: a pending `REQUIRED WAIT` record, the records an emitter holds for
+a retry, and the rows a reorderer or correlator holds. The save cuts the held work, reports each cut
+by domain, entity and kind, and then stops every domain's execution, which writes its final
+checkpoints. What it cut is negatively acknowledged: an ingestor with external acknowledgements
+redelivers it after restart, and a `MODE NO ACK` ingestor loses it. The rows a reorderer holds and
+the records a correlator holds have saved copies and are cut all the same. The final checkpoint of
+their branch is empty, because those copies serve the loss of the owner, not an ending in order.
 
 Then the node's units move. When another live, schedulable Raft voter exists, the node asks the
 leader to move them through the planned handoff above, with what remains of its shutdown timeout,
@@ -1477,7 +1484,12 @@ promotes a live replica or chooses a fresh owner. Failover does not wait for the
 If a former owner disappears while a planned hold is active, that hold aborts without publishing its
 candidate; ordinary failover then relocates from the last committed schedule. A placement or model
 change planned after a run was recorded lost moves none of that run's units: its schedule keeps them
-where the committed schedule places them, and failover moves them once the change ends. A planned
+where the committed schedule places them — owner, copies, ownership transition and WASM guest-state
+generations alike, aside from an intentional module rebinding or reset — and failover moves them
+once the change ends. Leaving a lost owner's WASM processor unmoved without speculatively failing it
+over ensures an unrelated change neither pauses the processor nor advances its guest-state
+generation ahead of failover, so surviving replicas keep their stored checkpoints for forced
+recovery. A planned
 handoff from that run could not complete, since the run can neither drain nor hand its state over,
 and its hold would first wait, until the gate deadline, for work in motion to the run, which no
 answer ends. The leader starts no failover of a domain while a transaction or an alteration of that

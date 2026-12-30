@@ -785,6 +785,24 @@ impl Outcome {
     }
 
     #[getter]
+    fn memory_warnings(&self) -> PyResult<Option<crate::memory_warnings::MemoryWarnings>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .memory_warnings()
+                .map(crate::memory_warnings::MemoryWarnings::new)
+        })
+    }
+
+    #[getter]
+    fn domain_memory(&self) -> PyResult<Option<crate::domain_memory::DomainMemory>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .domain_memory()
+                .map(crate::domain_memory::DomainMemory::new)
+        })
+    }
+
+    #[getter]
     fn cluster_status(&self) -> PyResult<Option<crate::cluster_status::ClusterStatus>> {
         crate::errors::guarded_value(None, || {
             self.outcome

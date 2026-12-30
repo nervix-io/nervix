@@ -136,6 +136,7 @@ tests = [
 [[invocation]]
 name = "whole-nodes"
 tests = [
+  "whole_nodes_add_up_what_a_domain_holds_or_name_the_server_they_miss",
   "whole_nodes_answer_a_returning_node_from_one_committed_revision_after_a_leader_change",
   "whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapshot_catch_up",
   "whole_nodes_admit_a_learner_when_its_replication_link_returns",
@@ -149,6 +150,7 @@ tests = [
   "whole_nodes_complete_waiting_barriers_through_held_progress_exchanges",
   "whole_nodes_confirm_a_copy_again_once_its_owner_is_back",
   "whole_nodes_confirm_https_listeners_through_their_progress_records",
+  "whole_nodes_count_every_live_branch_or_name_the_partitions_nobody_counted",
   "whole_nodes_count_on_through_a_partition_of_a_guests_replica",
   "whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or_gives_it_away",
   "whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link",
@@ -180,6 +182,7 @@ tests = [
   "whole_nodes_read_filtered_state_table_from_remote_owner",
   "whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins",
   "whole_nodes_release_a_parked_message_through_its_held_question_across_link_loss_failover_and_moves",
+  "producer_rows::whole_nodes_deliver_paused_rows_after_partition_between_serving_and_owning_nodes",
   "producer_rows::whole_nodes_report_forwarded_producer_rows_through_reply_loss_and_partition",
   "whole_nodes_replace_admission_verdicts_when_leadership_moves",
   "whole_nodes_replay_partition_restart_and_leader_loss_during_relocation",
@@ -187,6 +190,7 @@ tests = [
   "whole_nodes_resume_placement_work_after_a_partition_and_election",
   "whole_nodes_retire_a_partition_transition_through_lost_answers_restarts_and_leader_changes",
   "whole_nodes_retry_a_topology_publication_once_a_node_answers_or_returns",
+  "whole_nodes_revoke_a_suspended_and_restored_session_after_a_partition_and_snapshot",
   "whole_nodes_run_the_graph_through_client_sessions",
   "whole_nodes_send_a_moves_requests_again_when_their_link_returns_and_end_them_with_membership",
   "whole_nodes_sync_a_domain_across_broken_links_to_its_owner_and_replica",

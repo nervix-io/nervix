@@ -15,12 +15,11 @@ declaration, and what each kind of failure leaves behind.
 
 Two rules shape the design. First, compute and memory are separate, as in the WASM host. The ONNX
 session is compute: it holds no state between runs. The carried tensors are memory: a typed value
-the branch owns, that a run takes as input values and returns as output values. Second, durability
-is the periodic snapshot path that window and deduplicator branches use, not the per-callback
-checkpoint with acknowledgement holds of [WASM State And Recovery](./wasm-state.md). Inference
-releases its input acknowledgements once its output is dispatched. The state therefore reflects
-every input admitted before its last durable copy, and recovery can skip inputs admitted after it.
-A path through an inferencer is at least once.
+the branch owns, that a run takes as input values and returns as output values. Second, the state is
+[saved and copied like that of every other branch](./shutdown.md#saving-state), and nothing waits
+for a save. Inference releases its input acknowledgements once its output is dispatched. The state
+therefore reflects every input admitted before its last saved copy, and recovery can skip inputs
+admitted after it. A path through an inferencer is at least once.
 
 There is one inferencer implementation, and carried state is a variation of it, not a second path.
 Every inferencer runs its model once for each batch it admits, before any route, and a
@@ -94,7 +93,7 @@ The carried tensors are the only inferencer state Nervix makes durable.
 | State | Where it lives | Survives |
 | --- | --- | --- |
 | The newest published generation of a branch's tensors | The owner's memory | Nothing by itself: the snapshot task persists it, a replica fetches it and a planned handoff captures it |
-| Durable copies: the owner's persisted snapshots and the generations each replica fetched | The stable storage of the owner and of each replica | A restart, and an owner loss when a surviving node holds one |
+| Saved copies: the owner's persisted snapshots and the generations each replica fetched | The state stores of the owner and of each replica | A restart, and an owner loss when a surviving node holds one. A power failure can take [the owner's newest ones](./shutdown.md#what-is-forced-to-disk) |
 | The branch incarnation | The branch lifecycle, which the unit checkpoints separately | With the lifecycle; see [Shutdown And Recovery](./shutdown.md#what-survives) |
 | The ONNX session and its allocations | The branch task | Nothing; reloaded from the pinned version |
 | Input a route buffers, output a route has not dispatched, and their acknowledgements | The branch task | Nothing |
@@ -233,7 +232,7 @@ an instruction to recreate the stored state; there is no second frame version an
 Decoding checks the frame length against its bound before alignment, the frame's revision against
 the one it is stored under and the archived lengths before allocating any owned tensor, and the
 decoded tensors before installation. Encoding and decoding run
-behind the node's data-path semaphore under a bulk memory charge of twice the snapshot footprint, the two
+behind the node's data-path semaphore under a Quiesce charge of twice the snapshot footprint, the two
 representations held at once, and check cancellation between tensors.
 
 ### The Bound
@@ -282,7 +281,7 @@ and when the owner offers what changed among the entity's branches, which it doe
 publication interval while they change. For each changed branch the replica asks the owner, which
 offers it a generation at least as new as the branch was when the question arrived: the newest one at
 that moment, or a later one that the store took while the question waited its turn. The owner stores
-the generation before it describes it, and the replica fetches it through the bulk pool from the
+the generation before it describes it, and the replica fetches it over a Bulk stream from the
 owner's store, writing each chunk to its own store as it arrives; the copy becomes the replica's
 checkpoint once its length and digest match. A replica can therefore hold a generation newer than the
 owner's last periodic write, and no copy of it lives only in either node's memory.
@@ -318,7 +317,7 @@ schedule changes, a replica that was offered an earlier generation can still fet
 The source describes each stored snapshot by its revision, length and digest. The
 destination fetches it through the bulk stream into its own store and verifies it, keeps it there
 as the prepared copy until activation, and restores it when the branch starts, reading it once
-under one `restore_metadata` charge of its exact length. A fetch, verification or restore failure ends the move without switching it, before the schedule changes.
+under one Data charge of its exact length. A fetch, verification or restore failure ends the move without switching it, before the schedule changes.
 The destination keeps the prepared copy, under the identity of the move, for as long as the move is
 recorded, across its own restarts, and installs it when it applies the move's switch; a move that
 ends without switching discards it on every node that applies the end, and a destination that

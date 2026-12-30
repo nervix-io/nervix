@@ -266,10 +266,10 @@ const WHOLE_COPY_WORKING: u64 = 6;
 )]
 const WHOLE_COPY_FRAMING: u64 = 64 * 1024;
 
-/// The share of the bulk class encoding a copy whole starts with when its records retain
+/// The Quiesce share encoding a copy whole starts with when its records retain
 /// `retained` bytes. An encoding that needs more gives it back and runs again within a larger one.
 fn whole_copy_share(retained: u64, executor: &Executor) -> u64 {
-    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let capacity = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
     if let Some(working) = retained.checked_mul(WHOLE_COPY_WORKING)
         && let Some(share) = working.checked_add(WHOLE_COPY_FRAMING)
     {
@@ -316,8 +316,9 @@ impl ReplicatedCorrelatorState {
         initial: Option<PersistedRuntimeStateEntry>,
         runtime: &super::Runtime,
     ) -> Result<Self, Report<CorrelatorSnapshotError>> {
-        let line = super::state_memory::line(runtime.executor());
-        let state = Self::new(placement, initial, runtime.executor(), Some(&line))?;
+        let executor = runtime.executor_for_unit(&placement.unit_ref());
+        let line = super::state_memory::line(&executor);
+        let state = Self::new(placement, initial, &executor, Some(&line))?;
         Ok(state.account(runtime, |generation, memory| {
             if let Some(published) = &generation.value {
                 published.measure(memory);
@@ -407,8 +408,8 @@ impl ReplicatedCorrelatorState {
     /// one. A copy the store holds already is not encoded again.
     ///
     /// A copy whose records fit one snapshot section is encoded whole and written as one value. A
-    /// larger one is staged in pieces on quota-owned disk, so what a branch may save is bounded by
-    /// the staging quota rather than by the bulk budget.
+    /// larger one is written in pieces. It uses the staging disk when there is room and the
+    /// state store when there is no room for a staged file.
     pub(super) async fn store_after(
         &self,
         after_lsm: Option<u64>,
@@ -455,16 +456,20 @@ impl ReplicatedCorrelatorState {
                     let copy = &copy;
                     let share = whole_copy_share(retained, executor);
                     return executor
-                        .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-                            let (payload, charge) = copy
-                                .encode(&bulk)
-                                .await
-                                .change_context(RuntimePersistenceError::CorrelatorSnapshot)?;
-                            // The write's own charge covers the payload, and nothing else can take
-                            // the share's room in between.
-                            drop(charge);
-                            self.store_whole(revision, payload, store, &bulk).await
-                        })
+                        .within_allowance(
+                            nervix_execution::DataKind::Quiesce,
+                            share,
+                            |bulk| async move {
+                                let (payload, charge) = copy
+                                    .encode(&bulk)
+                                    .await
+                                    .change_context(RuntimePersistenceError::CorrelatorSnapshot)?;
+                                // The write's own charge covers the payload, and nothing else can take
+                                // the share's room in between.
+                                drop(charge);
+                                self.store_whole(revision, payload, store, &bulk).await
+                            },
+                        )
                         .await
                         .change_context(RuntimePersistenceError::StorageAdmission)?;
                 }
@@ -496,7 +501,7 @@ impl ReplicatedCorrelatorState {
     ) -> Result<Option<CheckpointRevision>, Report<RuntimePersistenceError>> {
         let working = RuntimeStateStore::bounded_snapshot_working_bytes(payload.len().arch_into())?;
         let charge = executor
-            .reserve(MemoryClass::Bulk, working)
+            .reserve(nervix_execution::DataKind::Quiesce, working)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         let entry = PersistedRuntimeStateEntry {

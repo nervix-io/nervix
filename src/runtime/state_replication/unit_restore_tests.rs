@@ -160,6 +160,7 @@ impl PartitionedRelay {
         let mut relay = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: self.relay.clone(),
                 schema: order.name.clone(),
                 buffer: nonzero!(4usize),
@@ -687,8 +688,8 @@ mod shuttle_checks {
 
     /// Two relays of two units each are prepared beside each other in a class that holds one unit,
     /// each unit from its sealed rows, as a unit's start opens them from its store. Each unit is
-    /// prepared, whichever relay takes room first, and the class is free again before any of them
-    /// runs.
+    /// prepared, whichever relay takes room first. Before any of them runs, the class and the
+    /// transient decoding charges are free again, and only the installed rows remain charged.
     fn relays_prepared_beside_each_other() {
         shuttle::future::block_on(async {
             let relay = PartitionedRelay::new();
@@ -737,7 +738,15 @@ mod shuttle_checks {
                     .assured("a failing model participant fails the entire execution");
             }
             assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
-            assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+            let memory = runtime.held_memory_report();
+            let resident = memory
+                .bytes_of(nervix_models::HeldMemoryHolder::State)
+                .assured("the memory report includes the state held by the prepared relays");
+            assert!(resident > 0, "the restored rows hold memory before startup");
+            assert_eq!(
+                memory.total_bytes, resident,
+                "only the restored rows stay charged after preparation"
+            );
             for (placement, _container) in placements.into_iter().flatten() {
                 let mut assignment = runtime.replicated_materialized_stream_state(
                     placement,
@@ -756,6 +765,12 @@ mod shuttle_checks {
                     "the unit starts from every row it was prepared with"
                 );
             }
+            drop(runtime);
+            assert_eq!(
+                executor.snapshot().data.total_bytes,
+                0,
+                "retiring the restored relays returns all of their memory"
+            );
         });
     }
 

@@ -372,13 +372,15 @@ ALTER RELAY notifications
 ```
 
 The available operations are `SET CAPACITY`, `SET SCHEMA`, `SET PARAMETRIZED BY`, `SET UNPARAMETRIZED`,
-`SET MATERIALIZED STATE LAST BY TIMESTAMP`, and `DROP MATERIALIZED STATE`. Dropping materialized
-state when it is not configured is an error. The registry validates the complete resulting graph,
+`SET MATERIALIZED STATE LAST BY TIMESTAMP`, `DROP MATERIALIZED STATE`, `SET MEMORY REQUEST <bytes>` and
+`DROP MEMORY REQUEST`. Dropping materialized state when it is not configured is an error. Dropping a
+memory request that is not written changes nothing. The registry validates the complete resulting graph,
 so schema or parametrization changes must be submitted in the same transaction as every dependent model
 change needed to make the candidate graph valid.
 
 Capacity changes are dynamically applied to a running domain without replacing the owner buffer
-or its buffered batches. Schema and parametrization changes use domain pause because Arrow schemas and
+or its buffered batches. A memory request changes only what is [planned](memory-planning.md) for the
+relay, so its change touches nothing that runs. Schema and parametrization changes use domain pause because Arrow schemas and
 parametrizations are compiled into producers and consumers. Materialized-state add/drop uses entity
 pause: Nervix gates and drains the relay, changes the relay's state-replica membership without
 replacing its owner buffer, advances the state epoch observed by readers, and releases the gate.
@@ -627,8 +629,8 @@ Current semantics:
   [dependency policy](processors.md#materialized-relay-state) decides what happens then:
   `REQUIRED WAIT` holds the record until the entry is there, `REQUIRED SKIP` drops it, and `DEFAULT`
   binds its constants
-- materialized state is persisted to Fjall
-- persisted snapshots are replicated to scheduler-selected state replicas
+- the owner saves the entries to its disk and copies each save to the relay's state replicas, as
+  [Saving State](shutdown.md#saving-state) describes
 - when the parametrizer partition removes a branch, by its TTL or by the limit, Nervix deletes the
   branch's materialized entry and replicates that deletion
 - [`DELETE RELAY ... MATERIALIZED STATE record`](#delete-materialized-records) deletes entries while

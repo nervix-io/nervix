@@ -14,7 +14,7 @@
 )]
 
 use arch_into::ArchInto as _;
-use nervix_execution::COOPERATIVE_UNIT_BYTES;
+use nervix_execution::{COOPERATIVE_UNIT_BYTES, Cancellation, DataKind};
 use nervix_models::CheckpointRevision;
 
 use super::{
@@ -64,6 +64,73 @@ impl RuntimeStateStore {
             .await
     }
 
+    /// Measures a repeatable native encoder and then writes it directly into the store's chunks.
+    /// The caller's allowance covers the encoder, one stored chunk and the stable input it uses
+    /// across both passes. A save stamped by this capture can replace the same revision.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies one bounded, repeatable native encoder")
+    )]
+    pub(in crate::runtime) async fn save_encoded_in_chunks(
+        store: &Arc<Self>,
+        placement: &RuntimeStatePlacement,
+        revision: CheckpointRevision,
+        executor: &Executor,
+        encoding_bytes: u64,
+        bound: u64,
+        encode: impl Fn(
+            &mut dyn std::io::Write,
+            &Cancellation,
+        ) -> Result<(), Report<SnapshotStagingError>>
+        + Clone
+        + Send
+        + 'static,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let namespace = store.selected_namespace(&placement.domain).await?;
+        let mut measuring = StagedSnapshotWriter::in_order(
+            Measuring::new(executor),
+            Arc::new(LateParts::default()),
+        );
+        let charge = executor
+            .reserve(DataKind::Quiesce, encoding_bytes)
+            .await
+            .change_context(RuntimePersistenceError::StorageAdmission)?;
+        measuring
+            .encode(bound, charge, encode.clone())
+            .await
+            .change_context(RuntimePersistenceError::EncodeState)?;
+        let measured = measuring
+            .finish_written(executor)
+            .await
+            .change_context(RuntimePersistenceError::EncodeState)?;
+        let metadata = CheckpointMetadata {
+            lineage: revision.lineage,
+            lsm: revision.lsm,
+            length: measured.length,
+            digest: measured.digest,
+        };
+        let charge = executor
+            .reserve(DataKind::Quiesce, CopyReceiver::chunk_charge(&metadata))
+            .await
+            .change_context(RuntimePersistenceError::StorageAdmission)?;
+        let when = CopySelection::NotOlder;
+        let Some(receiver) =
+            Self::receive_save(store, namespace, placement, metadata, when, charge).await?
+        else {
+            return Ok(());
+        };
+        let scratch = executor
+            .reserve(DataKind::Quiesce, encoding_bytes)
+            .await
+            .change_context(RuntimePersistenceError::StorageAdmission)?;
+        let receiver = receiver.write_encoded(scratch, encode).await?;
+        let complete = receiver
+            .finish()
+            .await
+            .change_context(RuntimePersistenceError::EncodeState)?;
+        complete.install(when).await.map(|_| ())
+    }
+
     /// Saves the checkpoint `layout` lays out as the one `placement` holds at `revision`, encoded
     /// straight into the chunks it is stored in, and returns once it is on stable storage. The
     /// placement keeps what it selects where `when` says so, and the save is inert once a restore
@@ -73,9 +140,8 @@ impl RuntimeStateStore {
     /// digest its chunks are filed under, once into those chunks, and before both for the parts it
     /// writes late, where it has any.
     ///
-    /// Everything the save holds beside the encoded parts is one share of the state-read class,
-    /// which it waits for while holding nothing. Each encoded part takes its bulk charge while the
-    /// share is held, which is the order both classes are always taken in.
+    /// The encoder's peak, late parts and the receiver's one chunk are admitted together as
+    /// Quiesce work, before the save takes storage or waits for any of them.
     pub(in crate::runtime) async fn save_in_chunks<L: LaidOutCheckpoint>(
         store: &Arc<Self>,
         placement: &RuntimeStatePlacement,
@@ -95,15 +161,17 @@ impl RuntimeStateStore {
             when,
         };
         let chunk: u64 = RESTORE_STATE_CHUNK_BYTES.arch_into();
-        let mut share = chunk;
-        for part in [layout.late_bytes(), layout.working_bytes()] {
-            share = share
-                .checked_add(part)
-                .ok_or_else(|| Report::new(RuntimePersistenceError::StorageAdmission))?;
-        }
+        let admission_error = || Report::new(RuntimePersistenceError::StorageAdmission);
+        let working = layout.working_bytes(executor).ok_or_else(admission_error)?;
+        let with_late_parts = working
+            .checked_add(layout.late_bytes())
+            .ok_or_else(admission_error)?;
+        let share = with_late_parts
+            .checked_add(chunk)
+            .ok_or_else(admission_error)?;
         let save = &save;
         executor
-            .within_allowance(MemoryClass::StateRead, share, |share| async move {
+            .within_allowance(DataKind::Quiesce, share, |share| async move {
                 save.write(&share).await
             })
             .await
@@ -129,7 +197,7 @@ impl<L: LaidOutCheckpoint> LaidOutSave<'_, L> {
         let late_bytes = self.layout.late_bytes();
         if late_bytes > 0 {
             let room = share
-                .reserve(MemoryClass::StateRead, late_bytes)
+                .reserve(DataKind::Quiesce, late_bytes)
                 .await
                 .change_context(RuntimePersistenceError::StorageAdmission)?;
             late = self
@@ -146,10 +214,7 @@ impl<L: LaidOutCheckpoint> LaidOutSave<'_, L> {
             digest: measured.digest,
         };
         let charge = share
-            .reserve(
-                MemoryClass::StateRead,
-                CopyReceiver::chunk_charge(&metadata),
-            )
+            .reserve(DataKind::Quiesce, CopyReceiver::chunk_charge(&metadata))
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         let receiver = RuntimeStateStore::receive_save(

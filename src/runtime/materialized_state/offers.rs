@@ -681,9 +681,8 @@ impl LaidOutCheckpoint for OwnedRows<'_> {
         0
     }
 
-    /// The rows are encoded from the captured generation itself.
-    fn working_bytes(&self) -> u64 {
-        0
+    fn working_bytes(&self, _executor: &Executor) -> Option<u64> {
+        Some(self.rows.working_bytes())
     }
 
     async fn write_into<D: StagedDestination>(

@@ -57,7 +57,7 @@ impl RuntimeStateStore {
         let reservation = self
             .executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 crate::runtime::RESTORE_STATE_WORKING_BYTES,
             )
             .await

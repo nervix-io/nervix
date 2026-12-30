@@ -325,6 +325,9 @@ impl RunningReader {
                 );
                 false
             }
+            AckOutcome::Stopped => {
+                panic!("the domain stays running while state-left-behind checks refuse a row")
+            }
         }
     }
 
@@ -402,6 +405,7 @@ impl RunningReader {
                 .assured("the reference is an identifier-shaped literal"),
             WasmStateResetScope::Unparametrized,
             WasmStateResetReason::Operator,
+            nervix_models::WasmStateGeneration::FIRST,
         );
         let mut ready = publishing.clone();
         ready.mark_ready();

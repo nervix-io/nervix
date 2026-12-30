@@ -180,6 +180,7 @@ impl ReordererNode {
                 &self.domain,
                 key.clone(),
                 incarnation,
+                crate::runtime::processor_template::BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await
@@ -790,6 +791,7 @@ async fn rows_whose_key_ended_leave_once_their_partition_lists_the_branch() {
         key,
         ProcessorBranchLifetime::Restored { claimed_copy: None },
         LIFETIME,
+        crate::runtime::processor_template::BranchWasmGeneration::Recorded,
         &RetainedStateOpening::OnNodeExecutor,
     )
     .await
@@ -1130,6 +1132,7 @@ async fn a_copy_of_another_layout_fails_its_branch() {
             &other.domain,
             None,
             LIFETIME,
+            crate::runtime::processor_template::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await

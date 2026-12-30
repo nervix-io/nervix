@@ -269,6 +269,7 @@ impl CommandReplyScript {
         CommandOutcome {
             entity_labels: None,
             node_inspection: None,
+            domain_memory: None,
             user_inspection: None,
             execution_reference: foreign,
             origin: OutcomeOrigin::Executed,
@@ -286,6 +287,7 @@ impl CommandReplyScript {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            memory_warnings: None,
             cluster_status: None,
             sync_report: None,
         }

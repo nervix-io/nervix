@@ -15,9 +15,7 @@ use std::ops::Range;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{
-    Cancellation, ChargedBytes, CpuForm, CpuSemaphore, MemoryClass, Reservation,
-};
+use nervix_execution::{Cancellation, ChargedBytes, CpuForm, CpuSemaphore, Reservation};
 use nervix_primitives::sync::Arc;
 use nervix_staging_room::HeldRoom;
 
@@ -57,7 +55,10 @@ impl StagedArtifact {
         executor: &nervix_execution::Executor,
     ) -> error_stack::Result<MappedArtifact, SnapshotStagingError> {
         let memory = executor
-            .reserve(MemoryClass::RestoreMetadata, self.length.max(1))
+            .reserve(
+                executor.working_data_kind(nervix_execution::DataKind::Source),
+                self.length.max(1),
+            )
             .await
             .change_context(SnapshotStagingError::Admission)?;
         let mapped_executor = executor.clone();
@@ -147,7 +148,12 @@ impl MappedArtifact {
         let working = self
             .inner
             .executor
-            .reserve(MemoryClass::Bulk, length.max(1))
+            .reserve(
+                self.inner
+                    .executor
+                    .working_data_kind(nervix_execution::DataKind::Source),
+                length.max(1),
+            )
             .await
             .change_context(SnapshotStagingError::Admission)?;
         let view = self.clone();
@@ -192,15 +198,19 @@ mod tests {
             .stage(u64::try_from(bytes.len()).assured("bounded fixture fits"))
             .await
             .assured("fixture has disk quota");
-        writer
-            .write_chunk(
-                executor
-                    .charge_owned(MemoryClass::Bulk, bytes)
-                    .await
-                    .assured("bounded fixture is admitted"),
-            )
-            .await
-            .assured("fixture writes");
+        let chunk_bytes = usize::try_from(executor.limits().bulk_chunk_bytes.as_u64())
+            .assured("one staging chunk fits in memory");
+        for chunk in bytes.chunks(chunk_bytes) {
+            writer
+                .write_chunk(
+                    executor
+                        .charge_owned(nervix_execution::DataKind::Source, chunk.to_vec())
+                        .await
+                        .assured("one bounded fixture chunk is admitted"),
+                )
+                .await
+                .assured("fixture chunk writes");
+        }
         writer.finish_artifact().await.assured("fixture finishes")
     }
 
@@ -208,8 +218,14 @@ mod tests {
     async fn a_refused_mapping_returns_its_disk_quota_without_reading_a_view() {
         let directory = tempfile::tempdir().assured("staging directory opens");
         let executor = Executor::new(ExecutionConfig {
-            budgets: nervix_execution::MemoryBudgets {
-                restore_metadata: ubyte::ByteUnit::Mebibyte(1),
+            data: nervix_execution::DataLimits {
+                data: ubyte::ByteUnit::Mebibyte(1),
+                ..ExecutionConfig::default().data
+            },
+            limits: nervix_execution::OperationLimits {
+                relay_encoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+                relay_decoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+                relay_scratch_bytes: ubyte::ByteUnit::Kibibyte(1),
                 ..Default::default()
             },
             ..Default::default()
@@ -232,10 +248,7 @@ mod tests {
             failure.current_context(),
             SnapshotStagingError::Admission
         ));
-        assert_eq!(
-            executor.snapshot().restore_metadata_memory.reserved_bytes,
-            0
-        );
+        assert_eq!(executor.data_memory().total_bytes, 0);
         let replacement = staging
             .reserve_now(u64::try_from(length).assured("length fits"))
             .assured("the whole area is a possible size")
@@ -258,12 +271,9 @@ mod tests {
             .await
             .assured("the immutable view is admitted");
         let expected = u64::try_from(view.length()).assured("length fits");
-        assert_eq!(
-            executor.snapshot().restore_metadata_memory.reserved_bytes,
-            expected
-        );
+        assert_eq!(executor.data_memory().total_bytes, expected);
         let working = executor
-            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
+            .try_reserve(nervix_execution::DataKind::Source, ADMISSION_TOKEN_BYTES)
             .assured("inspection is admitted");
         let bytes = view
             .inspect(working, |bytes, _working, cancellation| {
@@ -275,15 +285,9 @@ mod tests {
             .await
             .assured("the inspector runs");
         assert_eq!(bytes, b"immutable native bytes");
-        assert_eq!(
-            executor.snapshot().restore_metadata_memory.reserved_bytes,
-            expected
-        );
+        assert_eq!(executor.data_memory().total_bytes, expected);
         drop(view);
-        assert_eq!(
-            executor.snapshot().restore_metadata_memory.reserved_bytes,
-            0
-        );
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     #[nervix_primitives::test]
@@ -300,6 +304,7 @@ mod tests {
             .into_mapped()
             .await
             .assured("the immutable view is admitted");
+        let view_bytes = executor.data_memory().total_bytes;
         let group = view
             .copy_section(7..12, 5)
             .await
@@ -308,13 +313,13 @@ mod tests {
         drop(group);
         for (range, limit) in [(7..12, 4), (12..30, 30), (Range { start: 12, end: 7 }, 30)] {
             assert!(view.copy_section(range, limit).await.is_err());
-            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+            assert_eq!(executor.data_memory().total_bytes, view_bytes);
         }
         // A full class holds the copy back until room frees, and the copy allocates nothing while
         // it waits.
-        let budget = executor.snapshot().bulk_memory.capacity_bytes;
+        let budget = executor.budget_capacity(nervix_execution::DataKind::Source);
         let occupied = executor
-            .try_reserve(MemoryClass::Bulk, budget)
+            .try_reserve(nervix_execution::DataKind::Source, budget - view_bytes)
             .assured("the test occupies copying admission");
         {
             let mut copying = std::pin::pin!(view.copy_section(7..12, 5));
@@ -325,9 +330,9 @@ mod tests {
                 )
                 .await
                 .is_err(),
-                "an occupied bulk budget holds the copy back instead of refusing it"
+                "full Data holds the copy back until room is free"
             );
-            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, budget);
+            assert_eq!(executor.data_memory().total_bytes, budget);
             drop(occupied);
             let group = copying
                 .await
@@ -335,11 +340,7 @@ mod tests {
             assert_eq!(&*group, b"group");
         }
         drop(view);
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
-        assert_eq!(
-            executor.snapshot().restore_metadata_memory.reserved_bytes,
-            0
-        );
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
     #[nervix_primitives::test]
@@ -357,7 +358,7 @@ mod tests {
             .await
             .assured("the immutable view is admitted");
         let working = executor
-            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
+            .try_reserve(nervix_execution::DataKind::Source, ADMISSION_TOKEN_BYTES)
             .assured("inspection is admitted");
         let (started, ready) = nervix_primitives::sync::oneshot::channel();
         let (finished, done) = nervix_primitives::sync::oneshot::channel();
@@ -388,7 +389,7 @@ mod tests {
             .assured("cancellation observation completes within the test bound")
             .assured("the production job observed its cancellation");
         nervix_primitives::time::timeout(Duration::from_secs(30), async {
-            while executor.snapshot().restore_metadata_memory.reserved_bytes != 0 {
+            while executor.data_memory().total_bytes != 0 {
                 nervix_primitives::task::consume_budget().await;
                 nervix_primitives::task::yield_now().await;
             }

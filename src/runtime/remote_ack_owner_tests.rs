@@ -386,6 +386,52 @@ fn shutdown_resolves_live_records_and_exhaustion_seals_a_generation() {
 }
 
 #[test]
+fn report_delivery_alive_refreshes_every_remaining_row_even_after_row_zero_resolves() {
+    let owners = RemoteDispatchRegistry::new(2);
+    let executor = Executor::default();
+    let (acks, mut completions): (Vec<_>, Vec<_>) = (0..4).map(|_| AckSet::root()).unzip();
+    let registrations = owners
+        .register_acks(&executor, receiver(), acks)
+        .assured("the fixture has free delivery positions");
+    let ids: Vec<u64> = registrations
+        .into_iter()
+        .map(|id| id.assured("every row is registered"))
+        .collect();
+    for &id in &ids {
+        owners.admit_ack(id, RECEIVER_RUN);
+    }
+
+    // Resolve row zero first; row zero's id still names the delivery's route for the remaining rows.
+    assert!(owners.resolve_ack(ids[0], AckOutcome::Ack));
+    assert_eq!(
+        completions[0].wait_for_progress().now_or_never(),
+        Some(AckProgress::Complete(AckOutcome::Ack))
+    );
+
+    assert!(owners.report_delivery_alive(ids[0]));
+    for completion in &mut completions[1..] {
+        assert_eq!(
+            completion.wait_for_progress().now_or_never(),
+            Some(AckProgress::Alive),
+            "every still-pending row receives the delivery-level keepalive"
+        );
+    }
+
+    // Resolve remaining rows; a late DeliveryAlive for the retired delivery is ignored cleanly.
+    for &id in &ids[1..] {
+        assert!(owners.resolve_ack(id, AckOutcome::Ack));
+    }
+    assert!(!owners.report_delivery_alive(ids[0]));
+
+    // Admission slots are not record deliveries.
+    let (admission_id, _updates) = owners
+        .register_admission()
+        .assured("the fixture has admission room");
+    assert!(!owners.report_delivery_alive(admission_id));
+    assert!(owners.resolve_ack(admission_id, AckOutcome::Ack));
+}
+
+#[test]
 fn bolero_remote_correlations_preserve_capacity_and_exact_generation_outcomes() {
     bolero::check!()
         .with_iterations(256)

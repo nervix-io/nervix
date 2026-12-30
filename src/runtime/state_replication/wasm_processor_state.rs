@@ -18,6 +18,8 @@
     )
 )]
 
+use nervix_execution::MemoryClass;
+
 use super::*;
 
 /// What proving that one branch's saved guest state restores needs besides the copy: the module the
@@ -79,7 +81,8 @@ impl WasmRestoreProof<'_> {
                 .await
                 .change_context_lazy(restore)?;
             let (snapshot, _charge) = read_copy().await.change_context_lazy(restore)?;
-            let saved = RestorableGuestState::of_snapshot(&snapshot);
+            let saved =
+                RestorableGuestState::of_snapshot(&snapshot).change_context_lazy(restore)?;
             let proved = compiled
                 .instantiate_branch(
                     &allowance,
@@ -231,6 +234,8 @@ impl Runtime {
             let module = WasmBranchModule {
                 processor: scheduled.identifier.clone(),
                 branch: placement.branch_key.clone(),
+                // A proof restores the copy into a guest it then discards, and makes no save.
+                lifetime: nervix_branches::BranchLifetime::new(None),
                 resource: pinned.clone(),
                 file: file.clone(),
             };
@@ -279,8 +284,7 @@ impl Runtime {
         let Some(assignment) = assignment.as_ref() else {
             return Err(superseded());
         };
-        let branch = placement.branch_key.as_ref().map(BranchKey::fingerprint);
-        if !assignment.identity.names(placement.state, branch.as_ref()) {
+        if !assignment.identity.names(placement.state) {
             return Err(superseded());
         }
         let dispatcher = self.inner.remote_dispatcher.load();
@@ -298,9 +302,8 @@ impl Runtime {
 
     /// The guest state this node keeps in memory for `placement`, unless its disk has a newer copy.
     ///
-    /// The state of a branch that left its unit is on the disk alone. A node that lost the unit
-    /// keeps its own state under the history it owned the unit in, so whatever it stored of the
-    /// next owner's is newer.
+    /// A node that lost the unit keeps its own state under the history it owned the unit in, so
+    /// whatever it stored of the next owner's is newer.
     fn resident_wasm_processor_state(
         &self,
         placement: &RuntimeStatePlacement,
@@ -322,9 +325,9 @@ impl Runtime {
     }
 
     /// The stored copy the guest state of `placement` starts from, read whole off the async
-    /// workers under a charge of its exact length: the one a transfer left, or the save of a branch
-    /// that left its unit and whose key returns. `None` when the branch goes on from the state in
-    /// memory, and when it starts from its stored copy as a restart does.
+    /// workers under a charge of its exact length: the one a transfer left, or a newer stored copy
+    /// from another owner when this node regains the unit. `None` when the branch goes on from the
+    /// state in memory, and when it starts from its stored copy as a restart does.
     pub(in crate::runtime) async fn read_guest_copy(
         &self,
         placement: &RuntimeStatePlacement,
@@ -349,9 +352,7 @@ impl Runtime {
         let capacity = self
             .inner
             .executor
-            .snapshot()
-            .restore_metadata_memory
-            .capacity_bytes;
+            .budget_capacity(nervix_execution::DataKind::Source);
         if stored.metadata.length > capacity {
             // No charge of the class could ever cover the copy, so it is read as a restart reads
             // it.
@@ -374,6 +375,92 @@ impl Runtime {
         placement: RuntimeStatePlacement,
     ) -> error_stack::Result<Arc<ReplicatedWasmProcessorState>, RuntimePersistenceError> {
         self.resumed_wasm_processor_state(placement, None)
+    }
+
+    /// End the guest state of a branch its partition removed, as `removal` decided for the save
+    /// the branch's state holds ([`nervix_branches::BranchLifetime::removal`]). A save the branch's
+    /// own lifetime, or one that has ended, made ends with it: this node withdraws the state it
+    /// keeps for the branch and its replication route, and removes the save from its storage. A
+    /// replica removes its copy once the branch lifecycle it holds no longer names the branch. A
+    /// save of a later lifetime of the key lives on with that lifetime, and is left as it is.
+    ///
+    /// The unit begins no later lifetime of the key before this branch has ended, so nothing
+    /// saves under the placement while its save is removed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a removed branch's guest state ends once, as its branch task ends"
+        )
+    )]
+    pub(in crate::runtime) fn retire_removed_wasm_guest_state(
+        &self,
+        state: &Arc<ReplicatedWasmProcessorState>,
+        removal: nervix_branches::StateRemoval,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        if let nervix_branches::StateRemoval::Leave = removal {
+            return Ok(());
+        }
+        let placement = state.placement();
+        self.inner.state_replication_routing.retire(placement);
+        self.inner
+            .replicated_wasm_processor_states
+            .remove_if(placement, |_, held| Arc::ptr_eq(held, state));
+        match self.inner.state_store.as_ref() {
+            Some(store) => store.remove_wasm_guest_state(placement),
+            None => Ok(()),
+        }
+    }
+
+    /// Remove the stored saves of the WASM branches among `ended`, the replica checkpoints an
+    /// installed branch lifecycle no longer names: a WASM branch's guest state ends with the branch,
+    /// on the replicas as on its owner.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a replica's lifecycle installation prunes the checkpoints of the branches \
+                      it no longer names"
+        )
+    )]
+    pub(super) fn retire_ended_replica_wasm_guest_states(
+        &self,
+        ended: &[RuntimeStatePlacement],
+    ) -> RuntimeStateResult<()> {
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(());
+        };
+        for placement in ended {
+            if let RuntimeState::WasmProcessor { .. } = placement.state {
+                store
+                    .remove_wasm_guest_state(placement)
+                    .change_context(RuntimeStateOperationError::Persistence)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// End this owner's guest state of `placement`, a generation a reset of its branch replaced:
+    /// its replication route, the state its branch held and its stored save.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed reset of one branch ends the generation it replaced once"
+        )
+    )]
+    pub(in crate::runtime) fn retire_superseded_wasm_guest_state(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        self.inner.state_replication_routing.retire(placement);
+        self.inner
+            .replicated_wasm_processor_states
+            .remove(placement);
+        match self.inner.state_store.as_ref() {
+            Some(store) => store.remove_wasm_guest_state(placement),
+            None => Ok(()),
+        }
     }
 
     /// [`Self::replicated_wasm_processor_state`] for the unit starting on this node, from
@@ -411,6 +498,7 @@ impl Runtime {
         let assignment = self.state_assignment_for_unit(&placement.unit_ref());
         let state = Arc::new(
             ReplicatedWasmProcessorState::counted(placement.clone(), initial, assignment, self)
+                .change_context(RuntimePersistenceError::DecodeState)?
                 .cataloged(&catalog),
         );
         if let Some(former) = &resident {
@@ -453,7 +541,11 @@ mod tests {
         PersistedRuntimeStateEntry {
             lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 3,
-            payload: b"saved counters".to_vec(),
+            payload: crate::runtime::wasm_guest_save::SealedGuestSave::new(
+                nervix_branches::BranchLifetime::new(None),
+                b"saved counters".to_vec(),
+            )
+            .encode(),
         }
     }
 
@@ -470,7 +562,7 @@ mod tests {
         reads.fetch_add(1, Ordering::Relaxed);
         let length = u64::try_from(copy.payload.len()).assured("a fixture copy's length fits u64");
         let charge = executor
-            .reserve(MemoryClass::RestoreMetadata, length)
+            .reserve(nervix_execution::DataKind::Source, length)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         Ok((copy.clone(), charge))
@@ -500,7 +592,7 @@ mod tests {
         }
 
         assert_eq!(
-            executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
+            executor.reserved(nervix_execution::DataKind::Source),
             0,
             "a proof waiting for state-read room holds no restore metadata"
         );
@@ -513,10 +605,7 @@ mod tests {
         proved.await.expect("the saved state restores");
         assert_eq!(reads.load(Ordering::Relaxed), 1);
         assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
-        assert_eq!(
-            executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
-            0
-        );
+        assert_eq!(executor.reserved(nervix_execution::DataKind::Source), 0);
     }
 
     #[nervix_primitives::test]
@@ -539,9 +628,6 @@ mod tests {
             "a guest that grew past its share is restored again within a larger one"
         );
         assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
-        assert_eq!(
-            executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
-            0
-        );
+        assert_eq!(executor.reserved(nervix_execution::DataKind::Source), 0);
     }
 }

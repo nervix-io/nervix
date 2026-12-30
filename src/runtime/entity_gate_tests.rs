@@ -1327,6 +1327,7 @@ async fn preceding_lease_expiry_does_not_release_a_reengaged_hold() {
 fn emitter_entity_pause_gates_every_input_relay() {
     let emitter = CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: nervix_models::EmitterInstances::ONE,
         name: named("combined_emitter"),
         from: ProcessorInputs::new(
@@ -1366,6 +1367,7 @@ fn emitter_entity_pause_gates_every_input_relay() {
     let input_relay = |name: &str| {
         scheduled_model(nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             schema: named("event"),
             buffer: nonzero!(2usize),
@@ -1469,6 +1471,7 @@ fn ownership_handoff_keeps_internal_moved_group_relays_open() {
     let relay = |name: &str| {
         scheduled_model(nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             schema: named("event"),
             buffer: nonzero!(2usize),

@@ -26,7 +26,7 @@ use nervix_backup::{
     MATERIALIZED_COLUMNS_BYTES, MATERIALIZED_IDENTITIES_BYTES, MaterializedIdentitiesRecord,
     MaterializedRelayDescriptor, SectionPath,
 };
-use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, Reservation};
 use nervix_models::{BranchKeyFingerprint, ModelKind, NodeRef, PlacedNode, Unit};
 use nervix_primitives::sync::{Arc, StdArc};
 use thiserror::Error;
@@ -159,23 +159,12 @@ impl CheckpointConversion for MaterializedConversion<'_> {
         let identity_bytes = self.identity_working_bytes()?;
         let _identity_charge = self
             .executor
-            .reserve(MemoryClass::Commands, identity_bytes)
+            .reserve(nervix_execution::DataKind::Source, identity_bytes)
             .await
             .change_context(MaterializedRestoreError::Admission)?;
-        // The groups convert within one share of bulk memory, which the conversion waits for while
-        // it holds nothing of the class, and each group releases its charges back into the share
-        // before the next. A conversion that needs more gives everything back and runs again from
-        // its first group within a larger share, so a full class holds the conversion back and never
-        // refuses it.
-        let share = materialized_bulk_share(self.executor, self.groups, 0);
-        self.executor
-            .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-                prepare_materialized_checkpoint(self, &bulk, outputs)
-                    .await
-                    .map(Some)
-            })
+        prepare_materialized_checkpoint(self, self.executor, outputs)
             .await
-            .change_context(MaterializedRestoreError::Admission)?
+            .map(Some)
     }
 }
 
@@ -193,7 +182,7 @@ fn expected_length<'a>(
 }
 
 /// One attempt to convert an archived materialized relay's groups into its native sealed
-/// checkpoint, charging bulk memory through `executor`, which draws from the conversion's share.
+/// checkpoint, charging Data through `executor`, which draws from the conversion's share.
 /// Everything it holds ends with it.
 async fn prepare_materialized_checkpoint<O: CheckpointOutputs>(
     conversion: &MaterializedConversion<'_>,
@@ -237,7 +226,10 @@ async fn prepare_materialized_checkpoint<O: CheckpointOutputs>(
         .await?;
         let section = group.identities.path.clone();
         let charge = executor
-            .reserve(MemoryClass::Bulk, 4 * MATERIALIZED_IDENTITIES_BYTES)
+            .reserve(
+                nervix_execution::DataKind::Source,
+                4 * MATERIALIZED_IDENTITIES_BYTES,
+            )
             .await
             .change_context(MaterializedRestoreError::Admission)?;
         let descriptor_count = descriptor.record_count;
@@ -324,49 +316,6 @@ async fn prepare_materialized_checkpoint<O: CheckpointOutputs>(
         .change_context(MaterializedRestoreError::Storage)
 }
 
-/// The bulk share a materialized relay conversion starts from: its largest group's identities
-/// with their decoded record, or its columns with their decoded and regrouped copies, with the
-/// chunk its finished file is read back through, and `held` more for what the conversion keeps
-/// across its groups, up to the whole class. A conversion that needs more runs again within a
-/// larger share.
-fn materialized_bulk_share<'a>(
-    executor: &Executor,
-    groups: impl IntoIterator<Item = &'a DescribedMaterializedGroup>,
-    held: u64,
-) -> u64 {
-    let identity_working = MATERIALIZED_IDENTITIES_BYTES
-        .checked_mul(4)
-        .verified("the fixed identity working size fits 64 bits");
-    let mut largest = 0_u64;
-    for group in groups {
-        let identities = nervix_primitives::expect_lint!(
-            nervix::clamped_arithmetic,
-            "a first share beyond u64 bytes is capped at the class below",
-            group.identities.length.saturating_add(identity_working)
-        );
-        let columns = nervix_primitives::expect_lint!(
-            nervix::clamped_arithmetic,
-            "a first share beyond u64 bytes is capped at the class below",
-            group.columns.length.saturating_mul(3)
-        );
-        largest = largest.max(identities).max(columns);
-    }
-    let chunk = u64::try_from(crate::runtime::RESTORE_STATE_CHUNK_BYTES)
-        .verified("one bounded chunk fits 64 bits");
-    let share = nervix_primitives::expect_lint!(
-        nervix::clamped_arithmetic,
-        "a first share beyond u64 bytes is capped at the class below",
-        largest.saturating_add(chunk)
-    );
-    nervix_primitives::expect_lint!(
-        nervix::clamped_arithmetic,
-        "a first share beyond u64 bytes is capped at the class below",
-        share.saturating_add(held)
-    )
-    .min(executor.memory(MemoryClass::Bulk).capacity_bytes)
-}
-
-/// One archived unit of a materialized relay.
 pub(super) struct ArchivedMaterializedUnit<'a> {
     pub(super) descriptor: &'a MaterializedRelayDescriptor,
     pub(super) groups: &'a [DescribedMaterializedGroup],
@@ -490,7 +439,7 @@ async fn inherited_row_owners(
             // drawn from the regrouping's share rather than waited for while earlier ones are held.
             let reservation = executor
                 .reserve(
-                    MemoryClass::Bulk,
+                    nervix_execution::DataKind::Source,
                     u64::try_from(bytes.len())
                         .verified("bounded identity bytes fit")
                         .checked_mul(4)
@@ -643,30 +592,7 @@ impl CheckpointConversion for RegroupedMaterializedConversion<'_> {
         &self,
         outputs: &O,
     ) -> Result<Option<Converted<O>>, Report<MaterializedRestoreError>> {
-        // The census of inherited owners keeps every identity group it read, about four times its
-        // bytes, while the regrouping reads each group again: both are one attempt within one share
-        // of bulk memory, which the conversion waits for while it holds nothing of the class. A
-        // conversion that needs more gives everything back and runs again within a larger share.
-        let mut census = 0_u64;
-        for group in self.groups() {
-            let group_census = nervix_primitives::expect_lint!(
-                nervix::clamped_arithmetic,
-                "a census beyond u64 bytes asks for the largest share, which no budget grants",
-                group.identities.length.saturating_mul(4)
-            );
-            census = nervix_primitives::expect_lint!(
-                nervix::clamped_arithmetic,
-                "a census beyond u64 bytes asks for the largest share, which no budget grants",
-                census.saturating_add(group_census)
-            );
-        }
-        let share = materialized_bulk_share(self.executor, self.groups(), census);
-        self.executor
-            .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-                prepare_regrouped_materialized_checkpoint(self, &bulk, outputs).await
-            })
-            .await
-            .change_context(MaterializedRestoreError::Admission)?
+        prepare_regrouped_materialized_checkpoint(self, self.executor, outputs).await
     }
 }
 
@@ -677,7 +603,7 @@ struct RegroupedCheckpoint<D> {
 }
 
 /// One attempt to regroup archived materialized units into the native sealed checkpoint of one
-/// restored unit, charging bulk memory through `executor`, which draws from the conversion's
+/// restored unit, charging Data through `executor`, which draws from the conversion's
 /// share. Everything it holds ends with it.
 async fn prepare_regrouped_materialized_checkpoint<O: CheckpointOutputs>(
     conversion: &RegroupedMaterializedConversion<'_>,
@@ -725,7 +651,10 @@ async fn prepare_regrouped_materialized_checkpoint<O: CheckpointOutputs>(
             .await?;
             let section = group.identities.path.clone();
             let charge = executor
-                .reserve(MemoryClass::Bulk, 4 * MATERIALIZED_IDENTITIES_BYTES)
+                .reserve(
+                    nervix_execution::DataKind::Source,
+                    4 * MATERIALIZED_IDENTITIES_BYTES,
+                )
                 .await
                 .change_context(MaterializedRestoreError::Admission)?;
             let declarations = Arc::clone(declarations);

@@ -213,7 +213,7 @@ impl Runtime {
             let rejected = self.inner.rejected_forced_recovery_round.clone();
             let charge = self
                 .executor()
-                .charge_nothing(nervix_execution::MemoryClass::Bulk);
+                .charge_nothing(nervix_execution::DataKind::Quiesce);
             let recorded = self
                 .executor()
                 .run_blocking(charge, move |_charge, cancellation| {
@@ -322,7 +322,7 @@ impl Runtime {
             let request = request.clone();
             let charge = self
                 .executor()
-                .charge_nothing(nervix_execution::MemoryClass::Bulk);
+                .charge_nothing(nervix_execution::DataKind::Quiesce);
             self.executor()
                 .run_blocking(charge, move |_charge, cancellation| {
                     cancellation
@@ -542,13 +542,12 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             let key = &branch.lifetime.key;
             let placement = self
-                .owner_state_placement_for_unit(
+                .owner_branch_state_placement_for_entry(
                     &request.domain,
                     state,
-                    scheduled.kind(),
-                    scheduled.identifier.clone(),
+                    scheduled,
                     request.unit,
-                    key.clone(),
+                    &branch.lifetime,
                 )
                 .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
                     kind: scheduled.kind(),
@@ -639,7 +638,7 @@ impl Runtime {
         let charge = self
             .inner
             .executor
-            .reserve(MemoryClass::RestoreMetadata, copy.length().max(1))
+            .reserve(nervix_execution::DataKind::Quiesce, copy.length().max(1))
             .await
             .change_context(OwnershipHandoffError::Persistence)?;
         let revision = copy.metadata().revision();
@@ -832,7 +831,7 @@ impl Runtime {
                 let limit = executor.limits().snapshot_section_bytes.as_u64();
                 let charge = executor
                     .reserve(
-                        nervix_execution::MemoryClass::Bulk,
+                        nervix_execution::DataKind::Quiesce,
                         crate::inferencer_state_snapshot::footprint([])
                             .change_context(OwnershipHandoffError::Persistence)?,
                     )
@@ -1322,7 +1321,9 @@ impl Runtime {
             .write_held_copy(
                 placement,
                 snapshot,
-                self.inner.executor.charge_nothing(MemoryClass::Bulk),
+                self.inner
+                    .executor
+                    .charge_nothing(nervix_execution::DataKind::Quiesce),
             )
             .await
             .change_context(OwnershipHandoffError::Persistence)

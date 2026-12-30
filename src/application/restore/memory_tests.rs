@@ -32,9 +32,7 @@ use nervix_backup::{
     BranchLifecycleRecord, DeduplicatorStateDescriptor, DescribedRuntimeState, DomainCapture,
     DomainRecord, RaftLogPosition, SectionContent, SectionDigester, SectionEntry, SectionPath,
 };
-use nervix_execution::{
-    ChargedBytes, ExecutionConfig, Executor, MemoryBudgets, MemoryClass, Reservation,
-};
+use nervix_execution::{ChargedBytes, ExecutionConfig, Executor, Reservation};
 use nervix_models::{
     ArchiveDigest, BackupCut, BackupResources, BranchKeyFields, CommandExecutionReference,
     DomainName, DomainPace, DomainStartPoint, DomainStatus, EntityLabelLimits, EntityLabelPolicy,
@@ -354,7 +352,7 @@ async fn uploaded(service: &SessionServiceImpl, bytes: &[u8]) -> Arc<StagedResto
 /// The restore of `archive` planned against the empty cluster of `service`.
 async fn planned(service: &SessionServiceImpl, archive: &VerifiedArchive) -> RestorePlan {
     service
-        .plan_restore(&restore(), archive, &BTreeSet::new())
+        .plan_restore(&restore(), archive, &BTreeSet::new(), None)
         .await
         .assured("the restore of the archive plans")
 }
@@ -378,6 +376,7 @@ async fn restored_shape(
                 partitions: domain.partitions.as_ref(),
             },
             &create_statements(domain),
+            None,
         )
         .await
         .assured("the archived models form a valid configuration");
@@ -419,8 +418,7 @@ pub(super) async fn installable_archive(
     archive(keyspace, schema).await
 }
 
-/// A node whose restore metadata class holds `restore_metadata`, with everything else as a node has
-/// it by default.
+/// A node with a reduced Data limit so the restore can fill it using a small fixture.
 struct Node {
     executor: Executor,
     service: SessionServiceImpl,
@@ -428,11 +426,17 @@ struct Node {
 }
 
 impl Node {
-    async fn new(restore_metadata: ByteUnit) -> Self {
+    async fn new(data_limit: ByteUnit) -> Self {
         let executor = Executor::new(ExecutionConfig {
-            budgets: MemoryBudgets {
-                restore_metadata,
-                ..MemoryBudgets::default()
+            data: nervix_execution::DataLimits {
+                data: data_limit,
+                ..nervix_execution::ExecutionConfig::default().data
+            },
+            limits: nervix_execution::OperationLimits {
+                relay_encoded_bytes: ByteUnit::Kibibyte(1),
+                relay_decoded_bytes: ByteUnit::Kibibyte(1),
+                relay_scratch_bytes: ByteUnit::Kibibyte(1),
+                ..Default::default()
             },
             ..ExecutionConfig::default()
         })
@@ -470,18 +474,16 @@ impl Node {
             .await
     }
 
-    /// Every byte of `class` that is free now.
-    fn hold_the_rest_of(&self, class: MemoryClass) -> Reservation {
+    fn hold_free_data(&self) -> Reservation {
+        let kind = nervix_execution::DataKind::Source;
         self.executor
-            .try_reserve(class, self.executor.memory(class).available_bytes())
-            .assured("the free bytes of a class are granted at once")
+            .try_reserve(kind, self.executor.data_memory().available_bytes(kind))
+            .assured("the free bytes of Data are granted at once")
     }
 
     /// What is held of restore metadata now.
-    fn held_restore_metadata(&self) -> u64 {
-        self.executor
-            .memory(MemoryClass::RestoreMetadata)
-            .reserved_bytes
+    fn held_data(&self) -> u64 {
+        self.executor.reserved(nervix_execution::DataKind::Source)
     }
 
     fn close(self) {
@@ -523,15 +525,15 @@ pub(super) const LARGE_KEYS: Keyspace = Keyspace {
 /// A keyspace converts within what its restore holds: a class full but for the restore's own
 /// description and room never stops it.
 #[nervix_primitives::test]
-async fn a_keyspace_converts_within_the_restore_metadata_its_restore_holds() {
+async fn a_keyspace_converts_within_the_data_its_restore_holds() {
     let node = Node::new(ByteUnit::Mebibyte(64)).await;
     let archive = node.verified(LARGE_KEYS).await;
-    let held = node.hold_the_rest_of(MemoryClass::RestoreMetadata);
+    let held = node.hold_free_data();
 
     // Beside the description alone the conversion finds no room, and says so at once.
     let plan = planned(&node.service, &archive).await;
     let (descriptor, groups) = archived_keyspace(&archive);
-    let room = archive.conversion_room(node.executor.clone(), plan.domains.values());
+    let room = archive.conversion_room(archive.conversions().clone());
     let key_schema = key_schema();
     let conversion = KeyspaceConversion {
         archive: &archive,
@@ -557,20 +559,23 @@ async fn a_keyspace_converts_within_the_restore_metadata_its_restore_holds() {
         .reopen_with_conversion_room(archive, missing)
         .await
         .assured("an untouched class grants the description and the room");
-    let held = node.hold_the_rest_of(MemoryClass::RestoreMetadata);
-    let plan = planned(&node.service, &reopened.archive).await;
-    let (descriptor, groups) = archived_keyspace(&reopened.archive);
-    let room = reopened
-        .archive
-        .conversion_room(reopened.conversions, plan.domains.values());
+    drop(reopened.conversions);
+    let planned = timeout(PROGRESS, node.plan(reopened.archive))
+        .await
+        .assured("the restore does not wait behind its own description")
+        .assured("the restore finds the combined room for its groups, keys and encoder");
+    let held = node.hold_free_data();
+    let archive = &planned.archive;
+    let (descriptor, groups) = archived_keyspace(archive);
+    let room = archive.conversion_room(archive.conversions().clone());
     let conversion = KeyspaceConversion {
-        archive: &reopened.archive,
+        archive,
         room: &room,
         descriptor,
         groups,
         key_schema: &key_schema,
     };
-    let installation = reopened.archive.installation_room(&node.executor);
+    let installation = archive.installation_room(archive.conversions());
     let checkpoint = timeout(PROGRESS, installation.convert(&conversion))
         .await
         .expect("the conversion draws its keys from what the restore holds")
@@ -579,9 +584,10 @@ async fn a_keyspace_converts_within_the_restore_metadata_its_restore_holds() {
 
     assert!(checkpoint.length() > 0);
     drop(checkpoint);
-    drop((held, room, plan, reopened.archive));
+    drop((held, room));
+    drop(planned);
     assert_eq!(
-        node.held_restore_metadata(),
+        node.held_data(),
         0,
         "a restore that ended holds nothing of the class"
     );
@@ -596,9 +602,9 @@ async fn a_keyspace_converts_within_the_restore_metadata_its_restore_holds() {
 async fn a_restore_is_planned_beside_an_operation_that_waits_for_the_whole_class() {
     let node = Node::new(ByteUnit::Mebibyte(64)).await;
     let archive = node.verified(LARGE_KEYS).await;
-    let class = MemoryClass::RestoreMetadata;
+    let class = nervix_execution::DataKind::Source;
     let operation = node.executor.clone();
-    let capacity = operation.memory(class).capacity_bytes;
+    let capacity = operation.budget_capacity(class);
     let mut whole = std::pin::pin!(operation.reserve(class, capacity));
     assert!(
         futures_util::poll!(whole.as_mut()).is_pending(),
@@ -620,7 +626,7 @@ async fn a_restore_is_planned_beside_an_operation_that_waits_for_the_whole_class
 
     assert_eq!(planned.plan.domains.len(), 1);
     drop(planned);
-    assert_eq!(node.held_restore_metadata(), 0);
+    assert_eq!(node.held_data(), 0);
     node.close();
 }
 
@@ -640,8 +646,8 @@ async fn two_restores_that_fill_the_class_are_both_planned() {
     }
     assert!(
         node.executor
-            .memory(MemoryClass::RestoreMetadata)
-            .available_bytes()
+            .data_memory()
+            .available_bytes(nervix_execution::DataKind::Source)
             < keys,
         "neither restore's keys fit beside both descriptions"
     );
@@ -667,7 +673,7 @@ async fn two_restores_that_fill_the_class_are_both_planned() {
     .await;
 
     planned.expect("neither restore waits for what the other holds");
-    assert_eq!(node.held_restore_metadata(), 0);
+    assert_eq!(node.held_data(), 0);
     node.close();
 }
 
@@ -695,12 +701,12 @@ async fn a_keyspace_its_class_could_never_hold_beside_the_description_is_refused
     assert!(
         matches!(
             refusal.downcast_ref::<BranchStateRestoreError>(),
-            Some(BranchStateRestoreError::KeyspaceTooLarge { needed, room }) if needed > room
+            Some(BranchStateRestoreError::ConversionTooLarge { needed, room }) if needed > room
         ),
         "the refusal names what the keys need and what the node has: {refusal:?}"
     );
     assert_eq!(
-        node.held_restore_metadata(),
+        node.held_data(),
         0,
         "a refused restore holds nothing of the class"
     );
@@ -714,14 +720,20 @@ async fn a_keyspace_its_class_could_never_hold_beside_the_description_is_refused
 async fn a_group_with_more_keys_than_its_descriptor_lists_is_refused_before_they_are_admitted() {
     let node = Node::new(ByteUnit::Mebibyte(64)).await;
     let archive = node.verified(LARGE_KEYS).await;
+    let reopened = node
+        .service
+        .reopen_with_conversion_room(archive, ByteUnit::Mebibyte(3).as_u64())
+        .await
+        .assured("one archived group and its decode fit beside the description");
+    let archive = reopened.archive;
     let plan = planned(&node.service, &archive).await;
     let (archived, groups) = archived_keyspace(&archive);
     let one_listed = DeduplicatorStateDescriptor {
         keys: 1,
         ..archived.clone()
     };
-    let room = archive.conversion_room(node.executor.clone(), plan.domains.values());
-    let held = node.hold_the_rest_of(MemoryClass::RestoreMetadata);
+    let room = archive.conversion_room(reopened.conversions);
+    let held = node.hold_free_data();
 
     let conversion = KeyspaceConversion {
         archive: &archive,
@@ -749,11 +761,11 @@ async fn a_group_with_more_keys_than_its_descriptor_lists_is_refused_before_they
         "the refusal names both counts: {failure:?}"
     );
     drop((held, room, plan, archive));
-    assert_eq!(node.held_restore_metadata(), 0);
+    assert_eq!(node.held_data(), 0);
     node.close();
 }
 
-/// A conversion reads its archived groups within its own share of bulk memory. A class full but for
+/// A conversion reads its archived groups within its admitted Data. A class full but for
 /// that share never makes a read wait beside it.
 #[nervix_primitives::test]
 async fn an_archived_section_is_read_within_the_share_its_conversion_holds() {
@@ -765,6 +777,7 @@ async fn an_archived_section_is_read_within_the_share_its_conversion_holds() {
     let node = Node::new(ByteUnit::Mebibyte(64)).await;
     let archive = node.verified(keyspace).await;
     let (_, groups) = archived_keyspace(&archive);
+    let description_bytes = node.held_data();
     let group = groups.first().assured("the test keyspace has one group");
     assert!(
         group.length > 2 * node.executor.limits().bulk_chunk_bytes.as_u64(),
@@ -773,10 +786,10 @@ async fn an_archived_section_is_read_within_the_share_its_conversion_holds() {
     // Exactly the section: reading it takes no other memory of the class.
     let share = node
         .executor
-        .reserve_allowance(MemoryClass::Bulk, group.length)
+        .reserve_allowance(nervix_execution::DataKind::Source, group.length)
         .await
         .assured("an untouched class grants the conversion's share");
-    let held = node.hold_the_rest_of(MemoryClass::Bulk);
+    let held = node.hold_free_data();
 
     let read: ChargedBytes = timeout(
         PROGRESS,
@@ -789,19 +802,20 @@ async fn an_archived_section_is_read_within_the_share_its_conversion_holds() {
     assert_eq!(read.as_ref(), keyspace.section(0).await.as_slice());
     drop((read, share, held));
     assert_eq!(
-        node.executor.memory(MemoryClass::Bulk).reserved_bytes,
-        0,
-        "the read returns every byte to the class"
+        node.executor.reserved(nervix_execution::DataKind::Source),
+        description_bytes,
+        "the read returns every byte besides the archive's description"
     );
     drop(archive);
+    assert_eq!(node.held_data(), 0);
     node.close();
 }
 
 /// A chunk of a checkpoint sent to another node gives its charge back before its request asks for
-/// the bulk memory its encoding takes: with room for one of the two, the request would otherwise
+/// the memory its encoding takes: with room for one of the two, the request would otherwise
 /// wait for what its own chunk holds.
 #[nervix_primitives::test]
-async fn a_chunk_sent_to_another_node_holds_no_bulk_memory_while_its_request_is_encoded() {
+async fn a_checkpoint_chunk_returns_its_transfer_charge_before_request_encoding() {
     let node = Node::new(ByteUnit::Mebibyte(64)).await;
     let chunk = node.executor.limits().bulk_chunk_bytes.as_u64();
     let chunk_length = usize::try_from(chunk).assured("a bulk chunk fits the address space");
@@ -815,9 +829,9 @@ async fn a_chunk_sent_to_another_node_holds_no_bulk_memory_while_its_request_is_
 
     assert_eq!(payload, vec![5_u8; chunk_length]);
     assert_eq!(
-        node.executor.memory(MemoryClass::Bulk).reserved_bytes,
+        node.executor.reserved(nervix_execution::DataKind::Transfer),
         0,
-        "the request's encoding has the whole class to itself"
+        "the read relinquishes its Transfer charge before the encoding"
     );
     node.close();
 }

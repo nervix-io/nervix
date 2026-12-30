@@ -22,7 +22,7 @@ use std::ops::Range;
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{ChargedBytes, Executor, MemoryClass, Reservation};
+use nervix_execution::{ChargedBytes, DataKind, Executor, Reservation};
 use nervix_models::{RemoteBranchKey, RemoteRuntimeRecordMetadata};
 use nervix_primitives::sync::Arc;
 
@@ -44,6 +44,8 @@ pub(in crate::runtime) struct ContainerPlan {
     groups: Vec<Range<usize>>,
     /// The most bytes the groups take, each section behind its frame.
     groups_bound: u64,
+    /// The largest simultaneous memory charge of one group's encoding.
+    working: u64,
     /// The most bytes the whole container takes.
     bound: u64,
 }
@@ -57,6 +59,11 @@ impl ContainerPlan {
     /// The most bytes the groups add to a container that takes them behind other groups.
     pub(in crate::runtime) fn groups_bound(&self) -> u64 {
         self.groups_bound
+    }
+
+    /// The largest job which writes a section or the container header.
+    pub(in crate::runtime) fn working_bytes(&self) -> u64 {
+        self.working.max(framed_header_bytes())
     }
 
     fn group_count(&self) -> Result<u32, Report<MaterializedSnapshotError>> {
@@ -81,6 +88,7 @@ impl MaterializedGeneration {
             framing,
             groups: grouped.groups,
             groups_bound: grouped.framed,
+            working: grouped.working,
             bound,
         })
     }
@@ -140,6 +148,10 @@ impl LaidOutGeneration {
         self.plan.bound()
     }
 
+    pub(in crate::runtime) fn working_bytes(&self) -> u64 {
+        self.plan.working_bytes()
+    }
+
     /// Every part of the container, each encoded when it is asked for.
     pub(in crate::runtime) fn parts(&self) -> ContainerParts {
         ContainerParts::new(self.generation.clone(), self.plan.clone())
@@ -190,7 +202,7 @@ impl LaidOutGeneration {
 /// The parts of one generation's container, each encoded when it is asked for: the header, then
 /// every group's identity record and Arrow section, each behind its frame.
 ///
-/// One section exists at a time, under the bulk charge its receiver gives back, so a container of
+/// One section exists at a time, under the charge its receiver gives back, so a container of
 /// any length takes the memory of one group. The same generation and plan always make the same
 /// parts.
 #[derive(Debug)]
@@ -300,7 +312,7 @@ impl ContainerParts {
             self.plan.group_count()?,
         )?;
         executor
-            .charge_owned(MemoryClass::Bulk, header)
+            .charge_owned(executor.working_data_kind(DataKind::Quiesce), header)
             .await
             .change_context(MaterializedSnapshotError::Admission)
     }
@@ -315,7 +327,7 @@ fn charged_frame(
     let frame = section_frame(section.kind, section.bytes.len())?;
     Ok(ChargedBytes::from_owned(
         frame,
-        executor.charge_nothing(MemoryClass::Bulk),
+        executor.charge_nothing(executor.working_data_kind(DataKind::Quiesce)),
     ))
 }
 
@@ -513,7 +525,7 @@ impl SealedContainer {
             self.groups,
         )?;
         let header = executor
-            .charge_owned(MemoryClass::Bulk, header)
+            .charge_owned(executor.working_data_kind(DataKind::Quiesce), header)
             .await
             .change_context(MaterializedSnapshotError::Admission)?;
         output

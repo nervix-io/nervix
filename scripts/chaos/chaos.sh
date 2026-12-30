@@ -61,6 +61,7 @@ Usage:
   just chaos run missed-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-inherited-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run lost-list-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -73,6 +74,7 @@ Usage:
   just chaos run replaced-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run wasm-change-before-failover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run held-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run resumed-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run lost-relay-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -92,6 +94,7 @@ Usage:
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run late-switch --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run failed-swap --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run grown-topic --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run second-growth --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run twice-grown-topic --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -105,6 +108,7 @@ Usage:
   just chaos run stopped-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-retry --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run iceberg-commit-drop --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run snowflake-appends --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-subscriber --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run kept-connections --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run kept-records --image IMAGE [--kept-records-session persistent|clean]
@@ -196,7 +200,7 @@ restore-fault  One fault against a restore whose guest saves a delay on the lead
                judged by its traffic, and staging back to zero on every node (three-node)
                faults: leader-crash, leader-partition, owner-crash, reclamation-owner-crash
                (--fault, required)
-restore-volume  Three concurrent restores of an archive whose guest saves exceed the bulk budget,
+restore-volume  Three concurrent restores of an archive holding 40 MiB guest saves,
                 with each node's staging, storage and memory sampled every two seconds, every
                 restored domain compared with the archive, and staging back to zero (three-node)
 stale-follower  Offline follower, survivor log compaction and snapshot catch-up (three-node)
@@ -218,6 +222,7 @@ prerequisite-refusal  A follower restarted with a Raft heartbeat outside the com
                       keep serving, then restored (three-node)
 credential-renewal  SIGHUP file reloads under load: unchanged files, interconnect credentials renewed
 password-rotation   An election and account password replacement under continuous traffic
+user-access         An election, account suspension, and re-enablement under continuous traffic
                     in place from the run's authority, held until the signal and then presented to
                     new handshakes, and a key that does not match its certificate, refused while the
                     node keeps its files, then corrected; judged strictly: no restart, leadership or
@@ -368,6 +373,10 @@ missed-inherited-move  Branches that their producer writes to other partitions o
                        cluster, and that node's return, judged by exact result ledgers (three-node)
 missed-rows  A SHOW and a DELETE of a relay's materialized rows while the node with the rows has not
              heard where a branch went, judged by the exact rows shown, deleted and left (three-node)
+lost-list-owner  A SHOW and a DELETE of a relay's materialized rows after the server with a new
+                 partition's list is lost for good before its replica has a moved branch, while the
+                 next owner's periodic scan is an hour away, judged by the exact rows shown, deleted
+                 and left (three-node)
 replaced-owner  A window whose node is paused until another one replaces it, which returns as the
                 replica of its successor and takes over again once that one is lost, judged by an
                 exact result ledger (three-node)
@@ -413,6 +422,10 @@ wasm-reset-owner-loss  SIGKILL of the server that runs a WASM processor, ten sec
                        reset two of its branches and more records followed, judged strictly: every
                        record once, no negative acknowledgement, and a guest count that goes on on
                        the server with the copy from what it was, or from the reset (three-node)
+wasm-change-before-failover  SIGKILL of the server that runs an ungrouped WASM processor while a loop
+                             commits unrelated schema changes before failover, judged strictly: every
+                             record once, no negative acknowledgement, and a guest count that goes on
+                             from its replica instead of resetting (three-node)
 held-rows  A burst of notifications out of order from an acknowledged and an unacknowledged Kafka
            source, held by a reorderer whose server is killed before they are due, judged strictly:
            each delivered in its branch's order, twice only when the acknowledged source sent it
@@ -482,6 +495,10 @@ late-switch  New customers whose first payments arrive at a server that switches
              count later than the partition owners, then every accepted payment repeated, judged
              strictly: every first payment once, no repeated payment, and every change ended
              (three-node)
+failed-swap  Moving customers whose windows span a partition-count shrink while the claimant
+             server's swap fails once on a stalled emitter drain and retries, judged strictly:
+             every customer's window completes with the exact total and the transition ends
+             (three-node)
 grown-topic  A Kafka topic that gets more partitions, and then the orders of 64 customers from their
              former and their new partition side by side, judged strictly: Nervix still remembers the
              first order and the row of every customer, every new order is delivered exactly once and
@@ -537,6 +554,11 @@ iceberg-commit-drop  Drops an Iceberg emitter while the filesystem of its stagin
                      by the answer to every post that waited for the commit: each must be 200, the
                      table must hold each record once and the drop must discard nothing
                      (one-node, three-node by default)
+snowflake-appends  Two Snowflake emitters append every record of a client that waits for each answer,
+                   while the answers of their inserts break and the emitters are moved, altered,
+                   given another access token, stopped and carried through the orderly restart of
+                   their node, judged by what both tables hold: the record of every completed post
+                   once and unchanged, and none of a refused one (one-node, three-node by default)
 paused-subscriber  A freeze of the node a client subscribes through, longer than gossip takes to give
                    a silent node up and shorter than the cluster's node-unavailability timeout,
                    while the relay it follows runs on another node, judged by an exact ledger of the
@@ -565,6 +587,11 @@ crowded-links  A client on another node confirms deliveries and submits batches 
                for what other servers send is taken, judged strictly: every confirmation and every
                submission answered, and every record exactly once (three-node)
                requires --binding-image of the product source revision
+binding-rate-limit-pause  The Python binding producer against a CLIENT PRODUCER INGESTOR with PAUSE
+                          through owner stop, planned relocate and owner crash, judged strictly:
+                          every row delivered, exactly once through planned operations and repeated
+                          only where resent after an unknown crash outcome (three-node)
+                          requires --binding-image of the product source revision
 crowded-sender  A small server sends a large batch to each of sixteen relays on another small server
                 at once over a link held to 32 Mbit/s, from an acknowledged and an unacknowledged Kafka
                 source, more than its memory for deliveries holds while the receiver takes two at a
@@ -626,10 +653,10 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | rate-limit-pause | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | relocate-leader-loss | moved-branch | full-staging | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | binding-rate-limit-pause | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | rate-limit-pause | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | relocate-leader-loss | moved-branch | full-staging | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | failed-swap | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | wasm-change-before-failover | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)
+            slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog | snowflake-appends)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             restarted-replica | blocked-replica | stopped-owner)
@@ -638,8 +665,8 @@ case "${command_name}" in
             hostname-handover | drained-expiry)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | password-rotation \
-                | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys | missed-move | missed-inherited-move | missed-rows)
+            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | password-rotation | user-access \
+                | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys | missed-move | missed-inherited-move | missed-rows | lost-list-owner)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             moved-timers | claimed-timers | stopped-timers | unplaced-reader | prometheus-exposition)

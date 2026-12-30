@@ -19,7 +19,6 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_execution::MemoryClass;
 use nervix_interconnect::{BranchCheckpointCursor, StateSnapshotEnvelope};
 
 use super::{
@@ -62,7 +61,7 @@ enum RestorableLifecycleOrigin {
 }
 
 /// A copy a transfer left, read whole for the unit starting on this node, and the
-/// `restore_metadata` charge of its exact length that covers it until the unit has decoded it.
+/// Data charge of its exact length that covers it until the unit has decoded it.
 #[derive(Debug)]
 pub(in crate::runtime) struct ResumedCopy {
     entry: PersistedRuntimeStateEntry,
@@ -527,12 +526,13 @@ impl Runtime {
         // the only time this node holds all of it.
         self.verify_replica_copy(owner, placement, lifecycle)?;
         if placement.branch_key.is_some() {
-            let named = lifecycle
-                .names(placement.branch_key.as_ref())
+            let held = lifecycle
+                .holds(placement)
                 .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
-            if !named {
+            if !held {
                 return Err(RuntimeStateOperationError::replication(
-                    "runtime state checkpoint belongs to an evicted branch",
+                    "runtime state checkpoint belongs to an evicted branch or a replaced \
+                     generation",
                 ));
             }
         }
@@ -687,8 +687,8 @@ impl Runtime {
         let branches = held
             .branches()
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
-        lifecycle.prune_passive_checkpoints(branches);
-        Ok(())
+        let ended = lifecycle.prune_passive_checkpoints(branches);
+        self.retire_ended_replica_wasm_guest_states(&ended)
     }
 
     /// Wait for what should make a replica task synchronize again: its first synchronization, the
@@ -1081,14 +1081,7 @@ impl Runtime {
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
             {
                 let placement = self
-                    .owner_state_placement_for_unit(
-                        domain,
-                        state_kind,
-                        node.kind(),
-                        node.identifier.clone(),
-                        unit,
-                        entry.key,
-                    )
+                    .owner_branch_state_placement_for_entry(domain, state_kind, node, unit, &entry)
                     .change_context_lazy(unplaceable)?;
                 expected.insert(placement);
             }
@@ -1829,11 +1822,11 @@ impl Runtime {
     }
 
     /// The copy of `placement` this node's store selects, whoever left it there, read whole under
-    /// one `restore_metadata` charge of its exact length, which the caller holds while the unit
+    /// one Data charge of its exact length, which the caller holds while the unit
     /// decodes the copy. The charge waits for room while holding nothing of the class, and covers
     /// exactly the copy read: when another copy replaced the one described while the charge
     /// waited, the charge is given back and taken again for that copy. `None` when the store
-    /// holds none.
+    /// holds none. The charge counts for the unit.
     async fn read_selected_copy(
         &self,
         placement: &RuntimeStatePlacement,
@@ -1841,6 +1834,7 @@ impl Runtime {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
+        let executor = self.executor_for_unit(&placement.unit_ref());
         loop {
             nervix_primitives::task::consume_budget().await;
             let Some(described) = store.selected_copy(placement)? else {
@@ -1849,10 +1843,8 @@ impl Runtime {
             let length = described.metadata.length;
             // The described copy's database view is given back before the charge waits.
             drop(described);
-            let charge = self
-                .inner
-                .executor
-                .reserve(MemoryClass::RestoreMetadata, length.max(1))
+            let charge = executor
+                .reserve(nervix_execution::DataKind::Quiesce, length.max(1))
                 .await
                 .change_context(RuntimePersistenceError::StorageAdmission)?;
             let Some(selected) = store.selected_copy(placement)? else {
@@ -1866,7 +1858,7 @@ impl Runtime {
     }
 
     /// Refuse to prepare `length` bytes of `placement` for this node to take over when its whole
-    /// `restore_metadata` pool is smaller: the unit decodes its copy whole when it starts here, so
+    /// Data and the Quiesce Extra together are smaller. The unit decodes its copy whole when it starts here, so
     /// it could never run. The refusal names this node and both sizes and comes before the move
     /// commits. A materialized relay restores from its sealed pieces and needs no such room.
     pub(super) fn refuse_unrestorable_copy(
@@ -1880,9 +1872,7 @@ impl Runtime {
         let capacity = self
             .inner
             .executor
-            .snapshot()
-            .restore_metadata_memory
-            .capacity_bytes;
+            .budget_capacity(nervix_execution::DataKind::Quiesce);
         if length <= capacity {
             return Ok(());
         }
@@ -1901,7 +1891,7 @@ impl Runtime {
     }
 
     /// Read all of `copy`, a copy of `placement` this node's store holds, into one buffer under
-    /// one `restore_metadata` charge of its exact length, waiting for room while holding nothing
+    /// one Data charge of its exact length, waiting for room while holding nothing
     /// of the class.
     pub(super) async fn read_prepared_copy(
         &self,
@@ -1919,7 +1909,7 @@ impl Runtime {
         let charge = self
             .inner
             .executor
-            .reserve(MemoryClass::RestoreMetadata, copy.length().max(1))
+            .reserve(nervix_execution::DataKind::Quiesce, copy.length().max(1))
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         store.read_held_copy(placement, copy, charge).await
@@ -2260,8 +2250,9 @@ impl Runtime {
     /// persists it on the snapshot interval and when the domain's execution stops, so a crash
     /// resumes from the last persisted or replicated offsets.
     ///
-    /// The commit fails for a unit that stops because the schedule took it from this node, unless
-    /// the replicas already hold the offset: they confirm nothing more to this node.
+    /// The commit fails for a unit that stops because the schedule took it from this node, because
+    /// its ingestor or domain was dropped, or because an enforced stop ended its domain, unless
+    /// the replicas already hold the offset.
     pub(in crate::runtime) async fn commit_domain_kafka_offset(
         &self,
         unit: &UnitOffsetOriginator,
@@ -2489,18 +2480,15 @@ impl Runtime {
         };
         let store = store.clone();
         let opening = placement.clone();
-        let charge = self
-            .inner
-            .executor
+        let executor = self.executor_for_unit(&placement.unit_ref());
+        let charge = executor
             .reserve(
-                nervix_execution::MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 crate::runtime::RESTORE_STATE_WORKING_BYTES,
             )
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
-        let selected = self
-            .inner
-            .executor
+        let selected = executor
             .run_blocking(charge, move |_charge, cancellation| {
                 cancellation
                     .check()
@@ -2513,14 +2501,14 @@ impl Runtime {
             return Ok(());
         };
         let lineage = selected.metadata.lineage;
-        let source = SealedSource::stored(self.inner.executor.clone(), selected.reader);
+        let source = SealedSource::stored(executor, selected.reader);
         self.install_materialized_stream_restore(placement, schema, lineage, source)
             .await
     }
 
     /// Opens `source`, the sealed rows of `placement`, and keeps the state built from them until
     /// the unit's relay publishes it. The opening takes the container's state-read share before it
-    /// charges any section it reads to the bulk class, and it waits for both.
+    /// admits the sections it reads against Data.
     pub(in crate::runtime) async fn install_materialized_stream_restore(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2528,8 +2516,8 @@ impl Runtime {
         lineage: nervix_models::CheckpointLineage,
         source: SealedSource<'_>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let opened =
-            RestoredMaterializedSnapshot::open_relay(&self.inner.executor, schema, source).await;
+        let executor = self.executor_for_unit(&placement.unit_ref());
+        let opened = RestoredMaterializedSnapshot::open_relay(&executor, schema, source).await;
         let restored = match opened {
             Ok(mut restored) => {
                 restored.lineage = lineage;
@@ -2655,7 +2643,7 @@ impl Runtime {
                 let placement = placement.clone();
                 let charge = executor
                     .reserve(
-                        nervix_execution::MemoryClass::Bulk,
+                        nervix_execution::DataKind::Quiesce,
                         RuntimeStateStore::bounded_snapshot_working_bytes(limit)?,
                     )
                     .await

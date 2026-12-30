@@ -43,6 +43,7 @@ mod config_schema {
 }
 mod configured_client;
 mod declaration;
+mod elasticsearch;
 mod emitter;
 mod entity_union;
 mod external_name;
@@ -76,6 +77,7 @@ mod rabbitmq;
 mod rate_limit;
 mod redis;
 mod sentry;
+mod snowflake;
 mod sqs;
 mod store_encoding;
 mod syslog;
@@ -85,12 +87,12 @@ mod zeromq;
 pub use nervix_connector_declarations::*;
 
 pub use self::{
-    bounds::*, clickhouse::*, client::*, configured_client::*, declaration::*, emitter::*,
-    external_name::ExternalNameError, header_model::*, host_policy::*, http::*, http_responses::*,
-    iceberg::*, ingestor::*, ingestor_metadata::*, ingestor_payload::*, kafka::*,
-    lost_in_flight::*, mapped_values::*, mongodb::*, mqtt::*, mysql::*, nats::*, otel::*,
-    postgres::*, prometheus::*, pulsar::*, rabbitmq::*, rate_limit::*, redis::*, sentry::*, sqs::*,
-    store_encoding::*, syslog::*, websockets::*, zeromq::*,
+    bounds::*, clickhouse::*, client::*, configured_client::*, declaration::*, elasticsearch::*,
+    emitter::*, external_name::ExternalNameError, header_model::*, host_policy::*, http::*,
+    http_responses::*, iceberg::*, ingestor::*, ingestor_metadata::*, ingestor_payload::*,
+    kafka::*, lost_in_flight::*, mapped_values::*, mongodb::*, mqtt::*, mysql::*, nats::*, otel::*,
+    postgres::*, prometheus::*, pulsar::*, rabbitmq::*, rate_limit::*, redis::*, sentry::*,
+    snowflake::*, sqs::*, store_encoding::*, syslog::*, websockets::*, zeromq::*,
 };
 pub(crate) use self::{
     entity_union::ALTERED_PAIR_CHECKED, ingestor::AlteredIngestorEntity, rate_limit::NO_RATE_LIMITS,
@@ -140,6 +142,9 @@ pub const fn defined_names(kind: ConnectorKind) -> ConnectorDefinedNames {
         ConnectorKind::ClickHouse => {
             nervix_connector_clickhouse_declarations::ClickHouseDeclarations::DEFINED_NAMES
         }
+        ConnectorKind::Elasticsearch => {
+            nervix_connector_elasticsearch_declarations::ElasticsearchDeclarations::DEFINED_NAMES
+        }
         ConnectorKind::Postgres => {
             nervix_connector_postgres_declarations::PostgresDeclarations::DEFINED_NAMES
         }
@@ -148,6 +153,9 @@ pub const fn defined_names(kind: ConnectorKind) -> ConnectorDefinedNames {
         }
         ConnectorKind::MongoDb => {
             nervix_connector_mongodb_declarations::MongoDbDeclarations::DEFINED_NAMES
+        }
+        ConnectorKind::Snowflake => {
+            nervix_connector_snowflake_declarations::SnowflakeDeclarations::DEFINED_NAMES
         }
         ConnectorKind::Iceberg
         | ConnectorKind::S3

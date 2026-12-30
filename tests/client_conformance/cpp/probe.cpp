@@ -107,6 +107,9 @@ std::string disposition_name(nx_disposition disposition) {
     case NX_DISPOSITION_USER_NOT_FOUND: return "user_not_found";
     case NX_DISPOSITION_PASSWORD_TOO_SHORT: return "password_too_short";
     case NX_DISPOSITION_PASSWORD_TOO_LONG: return "password_too_long";
+    case NX_DISPOSITION_UNCHANGED: return "unchanged";
+    case NX_DISPOSITION_USER_ACCESS_SELF_TARGET: return "user_access_self_target";
+    case NX_DISPOSITION_LAST_ENABLED_USER: return "last_enabled_user";
     }
     throw std::runtime_error("unknown disposition");
 }
@@ -1620,7 +1623,8 @@ std::string outcome_text(const nx_submission_outcome *outcome) {
         return text;
     }
     case NX_SUBMISSION_ROW_OUTCOMES: {
-        static const char *const names[] = {"", "ack_timed_out", "rejected", "interrupted"};
+        static const char *const names[] = {
+            "", "ack_timed_out", "rejected", "interrupted", "throttled", "not_taken"};
         std::string text = "row_outcomes rows=" + std::to_string(nx_submission_outcome_row_count(outcome));
         for (size_t i = 0; i < nx_submission_outcome_incomplete_count(outcome); ++i) {
             uint32_t row = 0;

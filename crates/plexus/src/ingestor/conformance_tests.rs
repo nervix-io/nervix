@@ -726,6 +726,8 @@ const COUNTING_PAUSE: &str = "RATE LIMIT 10 PER 1s BURST 10 PAUSE";
 const COUNTING_SKIP: &str = "RATE LIMIT 10 PER 1s BURST 10 SKIP";
 const MEASURED_PAUSE: &str = "RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 PAUSE";
 const MEASURED_SKIP: &str = "RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 SKIP";
+const CLIENT_MEASURED_PAUSE: &str = "RATE LIMIT 10 OF CAST::<U64>(1) PER 1s BURST 10 PAUSE";
+const CLIENT_MEASURED_SKIP: &str = "RATE LIMIT 10 OF CAST::<U64>(1) PER 1s BURST 10 SKIP";
 const MISSING_BEHAVIOR: &str = "RATE LIMIT 10 PER 1s BURST 10";
 
 #[test]
@@ -734,12 +736,19 @@ fn every_declared_delivery_mode_takes_a_rate_limit_exactly_where_it_can_honor_on
 
     for kind in IngestorEntityKind::all() {
         let declared = IngestorEntityCapabilities::of(kind);
+        let is_client_producer =
+            kind == IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer);
+        let (measured_pause, measured_skip) = if is_client_producer {
+            (CLIENT_MEASURED_PAUSE, CLIENT_MEASURED_SKIP)
+        } else {
+            (MEASURED_PAUSE, MEASURED_SKIP)
+        };
         for delivery in declared.delivery {
             for (clause_text, behavior, measured) in [
                 (COUNTING_PAUSE, RateLimitBehavior::Pause, false),
                 (COUNTING_SKIP, RateLimitBehavior::Skip, false),
-                (MEASURED_PAUSE, RateLimitBehavior::Pause, true),
-                (MEASURED_SKIP, RateLimitBehavior::Skip, true),
+                (measured_pause, RateLimitBehavior::Pause, true),
+                (measured_skip, RateLimitBehavior::Skip, true),
             ] {
                 let generated = Generated {
                     delivery: delivery.example,
@@ -818,6 +827,13 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
                     &format!("{prefix}RATE LIMIT 10 PER 1s BURST 10 "),
                     &expected_counting,
                 );
+                let measure = if kind
+                    == IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer)
+                {
+                    "CAST::<U64>(1)"
+                } else {
+                    "payload.bytes"
+                };
                 let expected_measured: &[&str] =
                     if declared.rate_limit.supports_return(delivery.kind) {
                         &["PAUSE", "SKIP"]
@@ -825,7 +841,7 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
                         &["SKIP"]
                     };
                 assert_offers_exactly(
-                    &format!("{prefix}RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 "),
+                    &format!("{prefix}RATE LIMIT 10 OF {measure} PER 1s BURST 10 "),
                     expected_measured,
                 );
             }
@@ -839,6 +855,13 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
                 .collect();
             let alter_head = format!("ALTER {} INGESTOR generated SET RATE LIMIT ", kind.phrase());
             assert_offers_exactly(&format!("{alter_head}10 PER 1s BURST 10 "), &expected_alter);
+            let measure = if kind
+                == IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer)
+            {
+                "CAST::<U64>(1)"
+            } else {
+                "payload.bytes"
+            };
             let expected_alter_measured: &[&str] =
                 if declared.rate_limit.supports_return_in_some_mode() {
                     &["PAUSE", "SKIP"]
@@ -846,7 +869,7 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
                     &["SKIP"]
                 };
             assert_offers_exactly(
-                &format!("{alter_head}10 OF payload.bytes PER 1s BURST 10 "),
+                &format!("{alter_head}10 OF {measure} PER 1s BURST 10 "),
                 expected_alter_measured,
             );
         }

@@ -303,6 +303,7 @@ impl PendingProcessorBranchRestore {
                         ProcessorBranchTaskError::HandedOffLifecycleUnavailable,
                     ));
                 };
+                let processor = ModelName::from(&template.owner.node.identifier);
                 let mut branches = Vec::with_capacity(handoffs.len());
                 for handoff in handoffs {
                     if handoff.incarnation > lifecycle.lsm() {
@@ -314,11 +315,16 @@ impl PendingProcessorBranchRestore {
                             },
                         ));
                     }
+                    let mut wasm = nervix_models::BranchWasmStates::none();
+                    if let Some(generation) = handoff.wasm_generation {
+                        wasm.begin_generation(processor.clone(), generation);
+                    }
                     branches.push(StoredBranch {
                         lifetime: BranchSnapshotEntry {
                             key: handoff.key.clone(),
                             last_ingestion: handoff.restored_at,
                             incarnation: handoff.incarnation,
+                            wasm,
                             claimed_in: handoff.claimed_in,
                         },
                         claimed_copy: handoff.claimed_copy.clone(),
@@ -372,11 +378,11 @@ impl PendingProcessorBranchRestore {
         });
     }
 
-    /// Install every branch `attempt` built into `instances`, all of them or none, release the
+    /// Install every branch `attempt` built into `parts`, all of them or none, release the
     /// lifecycle that names them and tell the unit's replicas of it. Returns what the unit still
     /// has to compare with its partition's list of branches.
     ///
-    /// A failed attempt leaves `instances`, the lifecycle and the handed-over input as they were,
+    /// A failed attempt leaves `parts`, the lifecycle and the handed-over input as they were,
     /// and the next attempt waits for what can end the failure.
     #[cfg_attr(
         nervix_lint,
@@ -391,7 +397,7 @@ impl PendingProcessorBranchRestore {
         attempt: ProcessorBranchRestoreAttempt,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         last_persisted_lru_lsm: &mut u64,
     ) -> error_stack::Result<FinishedRestore, ProcessorBranchTaskError> {
         let built = attempt
@@ -418,8 +424,8 @@ impl PendingProcessorBranchRestore {
                 confirmation,
             });
         };
-        let installed = built.start(context, template, instances, &mut self.source);
-        installed.tell_replicas(context, template, instances, last_persisted_lru_lsm);
+        let installed = built.start(context, template, parts, &mut self.source);
+        installed.tell_replicas(context, template, parts, last_persisted_lru_lsm);
         Ok(FinishedRestore {
             copies_await_list: installed.copies_await_list,
             has_resting_misplaced: installed.has_resting_misplaced,
@@ -445,21 +451,21 @@ impl InstalledBranches {
         &self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         last_persisted_lru_lsm: &mut u64,
     ) {
         let Some(offered) = self.offered else {
             return;
         };
         *last_persisted_lru_lsm = offered;
-        if offered != instances.version() {
+        if offered != parts.version() {
             return;
         }
         if let Err(error) = save_restored_branch_list(
             &context.runtime_handle,
             &context.domain,
             template,
-            instances,
+            parts,
             last_persisted_lru_lsm,
         ) {
             // The unit's next lifecycle snapshot stores and publishes it instead.
@@ -567,6 +573,7 @@ impl RestorePlan {
             .pause_processor_branch_restore_if_armed(&context.domain, &template.owner.node)
             .await;
         let opening = RetainedStateOpening::ReportingWaits(executor);
+        let processor = ModelName::from(&template.owner.node.identifier);
         let mut branches = Vec::with_capacity(resumed.len());
         for branch in resumed {
             nervix_primitives::task::consume_budget().await;
@@ -581,6 +588,7 @@ impl RestorePlan {
                 lifetime.key.clone(),
                 ProcessorBranchLifetime::Restored { claimed_copy },
                 lifetime.incarnation,
+                BranchWasmGeneration::AtLeast(lifetime.wasm.generation_of(&processor)),
                 &opening,
             )
             .await?;
@@ -601,7 +609,7 @@ impl BuiltBranches {
         self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         source: &mut ProcessorBranchRestoreSource,
     ) -> InstalledBranches {
         let Self {
@@ -664,10 +672,10 @@ impl BuiltBranches {
                 template.parametrizer.as_ref(),
                 &built.lifetime.key,
             );
-            instances.insert_restored_claimed(
-                built.lifetime.key,
-                built.lifetime.last_ingestion,
+            parts.install_claimed(
+                &built.lifetime.key,
                 built.lifetime.incarnation,
+                built.lifetime.last_ingestion,
                 built.lifetime.claimed_in,
                 ProcessorBranchSlot::Live(task),
             );
@@ -693,10 +701,10 @@ impl BuiltBranches {
             _ => {}
         }
         let offered = lifecycle.offered_lsm(template.may_have_given_keys_away());
-        instances.set_version(lifecycle.lsm());
-        if !still_form(&lifecycle, template, instances) {
+        parts.set_version(lifecycle.lsm());
+        if !still_form(&lifecycle, template, parts) {
             // The unit's next snapshot stores what its lifecycle says now.
-            instances.set_version(instances.next_incarnation());
+            parts.set_version(parts.next_lifetime());
         }
         runtime.release_restored_branch_lru_snapshot(lifecycle);
         if moved_away > 0 {
@@ -726,9 +734,9 @@ impl BuiltBranches {
 fn still_form(
     resumed: &RestorableBranchLifecycle,
     template: &BranchTemplate,
-    instances: &ProcessorBranches,
+    parts: &ProcessorParts,
 ) -> bool {
-    match branch_lru_snapshot(template, instances) {
+    match branch_lru_snapshot(template, parts) {
         Ok(formed) => resumed.is_stored_as(&formed.payload),
         // The unit's next snapshot meets the same failure, and reports it.
         Err(_) => false,

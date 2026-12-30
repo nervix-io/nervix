@@ -109,12 +109,11 @@ pub use runtime_capacity::{
     RuntimeWorkerThreads,
 };
 pub use settings::{
-    BulkChunkBytes, BulkMemory, BulkWindowMemory, CommandsMemory, CompletionExtra, ControlPermits,
-    CredentialsMemory, DataMemory, DataPathPermits, EmittingExtra, ExecutionOverrides,
-    ExecutionSettings, GraphMemory, ManagementMemory, PasswordPermits, PermitSettings,
-    QuiesceExtra, RelayDecodedBytes, RelayEncodedBytes, RelayScratchBytes,
-    ResidentReplicationBatches, RestoreMetadataMemory, StateReadCacheMemory, StateReadMemory,
-    TransferExtra,
+    BulkChunkBytes, CommandsMemory, CompletionExtra, ControlPermits, CredentialsMemory, DataMemory,
+    DataPathPermits, EmittingExtra, ExecutionOverrides, ExecutionSettings, GraphMemory,
+    ManagementMemory, PasswordPermits, PermitSettings, QuiesceExtra, RelayDecodedBytes,
+    RelayEncodedBytes, RelayScratchBytes, ResidentReplicationBatches, StateReadCacheMemory,
+    StateReadMemory, TransferExtra,
 };
 
 pub use crate::{
@@ -132,7 +131,7 @@ pub use crate::{
         ExecutorSnapshot, INLINE_JOB_BYTES,
     },
     growing::Attempt,
-    held::{HeldBytes, HeldClaim, HeldGrowth, HeldLine, HeldMemory},
+    held::{HeldAccount, HeldBytes, HeldClaim, HeldGrowth, HeldLine, HeldMemory},
     limits::{
         CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets, MemoryClass,
         OperationLimits,

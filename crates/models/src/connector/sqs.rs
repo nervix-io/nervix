@@ -32,8 +32,8 @@ use thiserror::Error;
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -158,6 +158,8 @@ pub struct SqsQueueIngestor {
 const SQS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("receive_response"),
+            counting: BufferCounting::Unknown,
             holds: "one ReceiveMessage response, which the SDK reads whole before it is parsed; \
                     the service sends at most the messages it asks for, each at most 1 MiB",
             bound: BufferBound::Bounded {
@@ -166,6 +168,8 @@ const SQS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("gathered_messages"),
+            counting: BufferCounting::Unknown,
             holds: "messages gathered for one host read",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(
@@ -216,7 +220,19 @@ const SQS_ACK_PARALLEL: DeclaredDelivery = DeclaredDelivery {
 
 /// What the connector of a SQS QUEUE emitter holds and how long it waits.
 const SQS_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[],
+    buffers: &[DeclaredBuffer {
+        name: BufferName::new("send_request"),
+        counting: BufferCounting::Unknown,
+        holds: "the request being sent: the SDK's copies of the records it carries, and the same \
+                records serialized",
+        bound: BufferBound::Bounded {
+            capacity: BufferCapacity::Items {
+                count: 10,
+                unit: "records, within 1 MiB before the SDK serializes them",
+            },
+            overflow: BufferOverflow::Backpressure,
+        },
+    }],
     waits: &[
         DeclaredWait {
             wait: "connection: name resolution, TCP and TLS",
@@ -266,9 +282,15 @@ impl IngestorDeclaration for SqsQueueIngestor {
         delivery: &[DeclaredDelivery::ACK_SEQUENTIAL, SQS_ACK_PARALLEL],
         // The queue keeps each message until the ingestor deletes it, so suspending loses nothing.
         quiesce: &[DeclaredQuiesce::SUSPEND],
-        // The queue keeps every message until a receive asks for it.
+        // Excess messages read on PAUSE are made visible again at once via
+        // ChangeMessageVisibilityBatch (up to ten per request), without failure reporting or
+        // RETRY POLICY pacing.
         rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
-            returns: crate::RateLimitReturn::BudgetedRead,
+            returns: crate::RateLimitReturn::Return {
+                guarantee: "every returned message has been made visible again at once via \
+                            ChangeMessageVisibilityBatch (up to ten per request) once the queue \
+                            service answered, with no receive outstanding during the pause",
+            },
         },
         locator: Some(LocatorDeclaration {
             keywords: "QUEUE",

@@ -7,15 +7,18 @@ import io.nervix.client.suite.support.Cluster;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
- * The typed reports of a DROP, a STOP, a change of state rows and a SYNC: what a dropped entity
- * discarded, how a stop ended and what it cut, what each partition changed, and how far each
- * partition of a domain came. Each test creates its own graph.
+ * The typed reports of a DROP, a STOP, a change of state rows and a SYNC, the memory warnings of a
+ * change and the memory report of a domain: what a dropped entity discarded, how a stop ended and what
+ * it cut, what each partition changed, how far each partition of a domain came, what a change is planned
+ * to need that its servers lack, and what a graph holds beside what it asked for. Each test creates its
+ * own graph.
  */
 @Tag("cluster")
 public final class CommandReportTests {
@@ -93,6 +96,253 @@ public final class CommandReportTests {
                 assertEquals(outcome.executionReference(), outcome.stopReport().enforcingRequest());
             }
         }
+    }
+
+    @Test
+    void memoryWarningsSayWhatAChangeNeedsThatItsServersLack() throws Exception {
+        var cluster = new Cluster();
+        String domain = cluster.domain + "_" + cluster.unique("memory");
+        try (var session = cluster.connect()) {
+            completed(session, "CREATE UNPACED DOMAIN " + domain + ";");
+        }
+        try (var owner = cluster.connect(cluster.server, domain); var cancel = deadline()) {
+            withoutMemoryWarnings(owner, cancel, "CREATE SCHEMA purchase ( customer STRING, amount I64 );");
+            // ANCHOR: memory_warnings
+            // No server has a pebibyte of room, so the change does not fit. It is made all the same.
+            Nervix.MemoryWarnings warnings;
+            try (var outcome = owner.command(
+                    "CREATE RELAY purchases SCHEMA purchase UNPARAMETRIZED MEMORY REQUEST 1024TiB;", cancel)) {
+                assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition());
+                warnings = outcome.memoryWarnings();
+            }
+            assertNotNull(warnings);
+            assertEquals(1, warnings.shortfalls().size());
+            Nervix.ServerShortfall shortfall = warnings.shortfalls().getFirst();
+            // What it stands on is the request of the statement, not what the graph's limits allow, and
+            // no other server has the room either.
+            var requested = new Nervix.PlannedMemory(1L << 50, false);
+            assertEquals(List.of(
+                new Nervix.NodeShortfall("RELAY", "purchases", 1, requested, Nervix.PlanBasis.REQUEST, null)
+            ), shortfall.nodes());
+            Nervix.MemoryRoom room = shortfall.room();
+            assertEquals((1L << 50) - room.bytes(), shortfall.shortBy().bytes(), shortfall.server());
+            // ANCHOR_END: memory_warnings
+            assertEquals(requested, shortfall.planned());
+            assertFalse(shortfall.shortBy().atLeast());
+            assertEquals(room.bound() == Nervix.MemoryRoomBound.CONTROL_GROUP, room.controlGroup() != null);
+            assertEquals(List.of(), warnings.awaiting());
+            assertEquals(List.of(), warnings.crowded());
+
+            withoutMemoryWarnings(owner, cancel, "CREATE SCHEMA customer_key ( customer STRING );");
+            withoutMemoryWarnings(owner, cancel,
+                "CREATE PARAMETRIZER by_customer SCHEMA customer_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 3000 EVICT LRU;");
+            withoutMemoryWarnings(owner, cancel, "CREATE RELAY orders SCHEMA purchase PARAMETRIZED BY by_customer;");
+            withoutMemoryWarnings(owner, cancel,
+                "CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( customer string, amount integer );");
+            withoutMemoryWarnings(owner, cancel,
+                "CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA purchase;");
+            withoutMemoryWarnings(owner, cancel,
+                "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9' };");
+            // The domain has not started, so no broker has said how many partitions the topic has.
+            try (var outcome = owner.command("""
+                    CREATE KAFKA TOPIC INGESTOR orders_in FROM broker TOPIC 'orders' OFFSET BY DOMAIN
+                      INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND
+                      DECODE USING order_codec MEMORY REQUEST 2MiB
+                      TO orders INHERIT ALL PARAMETRIZED BY by_customer SET customer = message.customer
+                      FLUSH EACH 1s MAX BATCH SIZE 1MiB;""", cancel)) {
+                assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+                warnings = outcome.memoryWarnings();
+            }
+            // The relay keeps one batch in each partition, and their number is not known.
+            assertEquals(new Nervix.MemoryWarnings(
+                List.of(),
+                List.of(
+                    new Nervix.AwaitingMemory("INGESTOR", "orders_in", new Nervix.PlannedMemory(6000L << 20, false), Nervix.PlanBasis.REQUEST),
+                    new Nervix.AwaitingMemory("RELAY", "orders", new Nervix.PlannedMemory(1L << 20, true), Nervix.PlanBasis.MAXIMUM)
+                ),
+                List.of()
+            ), warnings);
+        }
+    }
+
+    private static void withoutMemoryWarnings(Nervix.Session session, Nervix.Cancel cancel, String statement) {
+        try (var outcome = session.command(statement, cancel)) {
+            assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+            assertNull(outcome.memoryWarnings(), statement);
+        }
+    }
+
+    @Test
+    void aMemoryReportShowsWhatAGraphHoldsBesideItsRequestAndItsLimit() throws Exception {
+        var cluster = new Cluster();
+        String domain = cluster.domain + "_" + cluster.unique("report");
+        String reorderer = cluster.unique("held");
+        try (var session = cluster.connect(); var cancel = deadline()) {
+            completed(session, "CREATE UNPACED DOMAIN " + domain + ";");
+            try (var outcome = session.command("SHOW NODES;", cancel)) {
+                assertNull(outcome.domainMemory());
+            }
+        }
+        try (var owner = cluster.connect(cluster.server, domain); var cancel = deadline()) {
+            graphWithAWindowAndADestination(owner);
+            // A stopped domain has no live branches to count.
+            assertEquals(List.of(new Nervix.LiveBranches("by_customer", 3, null, List.of())),
+                domainMemory(owner).branches());
+            completed(owner, "START;");
+            try (var writing = rowsHeldByAReorderer(owner, domain, reorderer)) {
+                assertNotNull(writing);
+                waitUntil(() -> rowsAreMeasured(owner, reorderer), "the rows of the reorderer were not measured");
+                // ANCHOR: domain_memory
+                Nervix.DomainMemory memory;
+                try (var outcome = owner.command("DESCRIBE DOMAIN;", cancel)) {
+                    assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+                    memory = outcome.domainMemory();
+                }
+                Map<String, Nervix.GraphNodeMemory> nodes = new HashMap<>();
+                for (Nervix.GraphNodeMemory node : memory.graphNodes()) {
+                    nodes.put(node.entityKind() + " " + node.entity(), node);
+                }
+
+                // The window asks for 2 MiB for each branch, and its parametrizer allows three.
+                Nervix.GraphNodeMemory window = nodes.get("WINDOW PROCESSOR per_hundred");
+                assertEquals(2L << 20, window.plan().requestBytes());
+                assertEquals(6L << 20, window.plan().planned().bytes());
+                for (Nervix.GraphNodeOnServer onServer : window.servers()) {
+                    // Without an answer there is nothing to show, and no figure of another time either.
+                    assertNotNull(onServer.holdings(), onServer.server());
+                    for (Nervix.GraphNodeHoldings holdings : onServer.holdings()) {
+                        Nervix.LimitedUse limited = holdings.limits().getFirst();
+                        assertEquals(Nervix.LimitedResource.WINDOW_STATE, limited.resource());
+                        assertEquals(1L << 20, limited.limitBytes());
+                        assertTrue(limited.fullestBytes() <= limited.limitBytes());
+                    }
+                }
+
+                // The reorderer keeps two rows. Everything it holds is measured.
+                Nervix.MemoryTotal kept = nodes.get("REORDERER " + reorderer).totals().getFirst();
+                assertEquals(Nervix.PhysicalMemoryClass.HOST, kept.memoryClass());
+                assertTrue(kept.held().bytes() > 0);
+                assertFalse(kept.held().atLeast());
+
+                // Nobody measures the request an HTTP client sends, so the figure is a lower bound.
+                // The answers it reads are measured, and there are none.
+                Nervix.GraphNodeHoldings sending =
+                    nodes.get("EMITTER invoices").servers().getFirst().holdings().getFirst();
+                assertTrue(sending.held().atLeast());
+                Map<String, Nervix.ConnectorBuffer> buffers = new HashMap<>();
+                for (Nervix.ConnectorBuffer buffer : sending.buffers()) {
+                    buffers.put(buffer.buffer(), buffer);
+                }
+                assertNull(buffers.get("request_body").heldBytes());
+                assertEquals(0L, buffers.get("response_body").heldBytes());
+                // ANCHOR_END: domain_memory
+                assertEquals(Nervix.PlanBasis.REQUEST, window.plan().basis());
+                assertTrue(window.plan().maximum().bytes() >= 3L << 20);
+                assertNull(nodes.get("REORDERER " + reorderer).plan().requestBytes());
+                assertEquals(1, window.servers().size());
+                Nervix.GraphNodeOnServer onServer = window.servers().getFirst();
+                assertEquals(new Nervix.PlannedMemory(6L << 20, false), onServer.planned());
+                // No customer bought anything yet, so no copy of the window runs.
+                assertEquals(List.of(new Nervix.LimitedUse(Nervix.LimitedResource.WINDOW_STATE, 1L << 20, 0, 0, 0)),
+                    onServer.holdings().getFirst().limits());
+                for (Nervix.ConnectorBuffer buffer : sending.buffers()) {
+                    assertEquals("HTTP", buffer.connector());
+                    assertEquals("REQUEST", buffer.entity());
+                    // What bounds a buffer is told only where nobody measures it.
+                    assertEquals(buffer.heldBytes() == null, buffer.boundedBy() != null, buffer.buffer());
+                }
+                assertTrue(memory.totals().getFirst().held().bytes() >= kept.held().bytes());
+                assertReportAddsUp(memory);
+            }
+        }
+    }
+
+    /**
+     * A window processor that asks for memory and limits its state, for up to three customers, and an
+     * emitter that writes what the windows give to an HTTP service. No record reaches either.
+     */
+    private static void graphWithAWindowAndADestination(Nervix.Session owner) {
+        for (String statement : List.of(
+                "CREATE SCHEMA purchase ( customer STRING, amount I64 );",
+                "CREATE SCHEMA customer_key ( customer STRING );",
+                "CREATE PARAMETRIZER by_customer SCHEMA customer_key TTL 5m MAX BRANCHES 3 EVICT LRU;",
+                "CREATE RELAY purchases SCHEMA purchase PARAMETRIZED BY by_customer;",
+                "CREATE RELAY largest SCHEMA purchase PARAMETRIZED BY by_customer;",
+                """
+                CREATE WINDOW PROCESSOR per_hundred FROM purchases
+                  WIDTH 100 MESSAGES STEP 100 MESSAGES MAX STATE SIZE 1MiB
+                  PARAMETRIZED BY by_customer MEMORY REQUEST 2MiB
+                  TO largest SET customer = FIRST(input.customer), amount = MAX(input.amount);""",
+                "CREATE HTTP CLIENT billing CONFIG { endpoint = 'http://127.0.0.1:9', timeout_ms = 5000 };",
+                """
+                CREATE HTTP REQUEST EMITTER invoices FROM largest ATTACHED
+                  TO billing METHOD 'POST' PATH '/invoices' ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
+                  MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY FLUSH IMMEDIATE;""")) {
+            completed(owner, statement);
+        }
+    }
+
+    private static Nervix.DomainMemory domainMemory(Nervix.Session owner) {
+        try (var cancel = deadline(); var outcome = owner.command("DESCRIBE DOMAIN;", cancel)) {
+            assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+            return outcome.domainMemory();
+        }
+    }
+
+    /**
+     * Whether every server answered the memory report, every branch was counted and the rows
+     * {@code reorderer} keeps are among what is held.
+     */
+    private static boolean rowsAreMeasured(Nervix.Session owner, String reorderer) {
+        Nervix.DomainMemory memory = domainMemory(owner);
+        for (Nervix.ServerMemory server : memory.servers()) {
+            if (server.unavailable() != null) return false;
+        }
+        for (Nervix.LiveBranches branches : memory.branches()) {
+            if (branches.counted() == null || !branches.uncounted().isEmpty()) return false;
+        }
+        for (Nervix.GraphNodeMemory node : memory.graphNodes()) {
+            if (node.entity().equals(reorderer)) return node.totals().getFirst().held().bytes() > 0;
+        }
+        return false;
+    }
+
+    /**
+     * The figures of each graph node, of each server and of the graph describe the same bytes, all of
+     * them in the servers' RAM, and every server and every branch is among them.
+     */
+    private static void assertReportAddsUp(Nervix.DomainMemory memory) {
+        var ram = new Nervix.PhysicalMemory(Nervix.PhysicalMemoryClass.HOST, null, null);
+        for (Nervix.GraphNodeMemory node : memory.graphNodes()) {
+            // Nothing is planned for a parametrizer, which holds what its live branches cost.
+            assertEquals(node.entityKind().equals("PARAMETRIZER"), node.plan() == null, node.entity());
+            long held = 0;
+            for (Nervix.GraphNodeOnServer onServer : node.servers()) {
+                assertNotNull(onServer.holdings(), node.entity() + " on " + onServer.server());
+                for (Nervix.GraphNodeHoldings holdings : onServer.holdings()) {
+                    assertEquals(ram, holdings.memory());
+                    assertEquals(holdings.ownBytes() + holdings.sharedBytes(), holdings.held().bytes(), node.entity());
+                    held += holdings.held().bytes();
+                }
+            }
+            assertEquals(1, node.totals().size(), node.entity());
+            assertEquals(held, node.totals().getFirst().held().bytes(), node.entity());
+        }
+        long onServers = 0;
+        for (Nervix.ServerMemory server : memory.servers()) {
+            assertNull(server.unavailable(), server.server());
+            Nervix.ServerReading reading = server.reading();
+            assertTrue(reading.heldBytes() <= reading.dataLimitBytes(), server.server());
+            assertNotNull(reading.room());
+            assertEquals(1, reading.memories().size());
+            Nervix.HeldInMemory held = reading.memories().getFirst();
+            assertEquals(ram, held.memory());
+            onServers += held.held().bytes();
+        }
+        assertEquals(List.of(new Nervix.MemoryTotal(
+            Nervix.PhysicalMemoryClass.HOST, new Nervix.MeasuredMemory(onServers, true))), memory.totals());
+        assertEquals(List.of(new Nervix.LiveBranches("by_customer", 3, 0L, List.of())), memory.branches());
+        assertEquals(List.of(), memory.crowded());
     }
 
     @Test

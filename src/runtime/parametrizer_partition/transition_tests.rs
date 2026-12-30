@@ -187,6 +187,7 @@ pub(super) fn tenant_relay(
     NodeSchedule::new(
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             schema: named("event"),
             buffer: nonzero!(2usize),
@@ -415,7 +416,13 @@ impl TestBranchPartition {
             .expect("the test partition is owned by this node");
         let mut version = owner.registry.version();
         for (key, incarnation) in branches {
-            owner.restore_entry(ordered(&key), at(0), incarnation, None);
+            owner.restore_entry(
+                ordered(&key),
+                at(0),
+                incarnation,
+                BranchWasmStates::none(),
+                None,
+            );
             // The decision that began a lifetime gave it its number, so the owner decided at least
             // that much.
             version = version.max(incarnation);
@@ -2726,6 +2733,7 @@ fn scheduled_with_kept(epoch: &ParametrizerPartitionEpoch, kept: &[Unit]) -> Sch
     let events = NodeSchedule::new(
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("tenant_events"),
             schema: named("event"),
             buffer: nonzero!(2usize),

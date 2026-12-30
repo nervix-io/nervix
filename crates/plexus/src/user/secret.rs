@@ -365,10 +365,25 @@ fn classify_password_tail(
         return classify_after_clause_prefix(kind, rest, has_unlexed_tail);
     }
 
+    if kind == PasswordStatementKind::Alter
+        && !has_unlexed_tail
+        && (first_clause.token.is_keyword(Identifier::Disable)
+            || first_clause.token.is_keyword(Identifier::Enable))
+        && !has_top_level_password_keyword(rest)
+        && !rest
+            .iter()
+            .any(|token| matches!(token.token, Token::StringLiteral(_)))
+    {
+        return StatementSecret::Clean;
+    }
+
     // An unfinished clause keyword with nothing after it can be sent for completion.
     if !has_unlexed_tail
         && rest.is_empty()
-        && is_keyword_prefix(&first_clause.token, prefix.as_ref())
+        && (is_keyword_prefix(&first_clause.token, prefix.as_ref())
+            || (kind == PasswordStatementKind::Alter
+                && (is_keyword_prefix(&first_clause.token, Identifier::Disable.as_ref())
+                    || is_keyword_prefix(&first_clause.token, Identifier::Enable.as_ref()))))
     {
         return StatementSecret::Clean;
     }
@@ -701,6 +716,10 @@ mod tests {
             "CREATE USER sam WITH ",
             "CREATE USER sam WITH P",
             "CREATE USER sam WITH PASSWORD ",
+            "ALTER USER sam DISABLE;",
+            "ALTER USER sam ENABLE;",
+            "ALTER USER sam D",
+            "ALTER USER sam EN",
         ];
 
         for case in clean_cases {
@@ -710,6 +729,12 @@ mod tests {
                 "ordinary statement must stay clean: {case}"
             );
             assert_eq!(redact_user_passwords(case).text(), case);
+            if !case.ends_with("PASSWORD ") {
+                assert!(
+                    !should_omit_from_history(case),
+                    "non-secret statement should remain eligible for history: {case}"
+                );
+            }
         }
     }
 

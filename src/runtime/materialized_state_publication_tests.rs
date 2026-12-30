@@ -207,6 +207,7 @@ async fn materialized_branch_eviction_withdraws_its_record_before_recreation() {
             &placed.domain,
             branch_key.clone(),
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -310,6 +311,7 @@ async fn each_materialized_relay_installs_its_branch_owner_in_the_same_routing_e
             &placed.domain,
             key("acme"),
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -1156,7 +1158,7 @@ fn an_inspection_and_a_backup_capture_share_carriers_within_the_metadata_budget(
     let mut originator = owner(&state);
     let grouping_bytes = std::mem::size_of::<MaterializedGenerationRecord>()
         + std::mem::size_of::<std::ops::Range<usize>>();
-    let count = usize::try_from(executor.memory(MemoryClass::Bulk).capacity_bytes / 4)
+    let count = usize::try_from(executor.budget_capacity(nervix_execution::DataKind::Quiesce) / 4)
         .expect("the fixture fits its node")
         / grouping_bytes
         + 1;

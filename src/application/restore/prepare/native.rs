@@ -17,7 +17,7 @@
 
 use error_stack::{Report, ResultExt as _};
 use nervix_backup::DescribedRuntimeState;
-use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, Executor, Reservation};
 use nervix_models::{DomainName, ModelName};
 use nervix_primitives::sync::Arc;
 
@@ -171,20 +171,19 @@ impl CheckpointConversion for RegroupedLifecycleConversion<'_> {
 }
 
 impl VerifiedArchive {
-    /// Native state and its serializer scratch have their own restore-metadata charges. Keep
-    /// the restore bulk allowance as a floor and cover the output buffer at any configured size.
+    /// Charge the native encoder and its configured output buffer to the restore's Data.
     pub(in crate::application::restore) async fn reserve_native_checkpoint_encoding(
         executor: &Executor,
     ) -> error_stack::Result<Reservation, AdmissionError> {
         executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Source,
                 Self::native_checkpoint_encoding_bytes(executor),
             )
             .await
     }
 
-    /// The bulk charge [`Self::reserve_native_checkpoint_encoding`] takes.
+    /// The Data charge [`Self::reserve_native_checkpoint_encoding`] takes.
     pub(in crate::application::restore) fn native_checkpoint_encoding_bytes(
         executor: &Executor,
     ) -> u64 {

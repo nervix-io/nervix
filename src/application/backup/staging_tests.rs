@@ -1,7 +1,7 @@
 //! Assembling an archive in the node's staging area.
 //!
 //! Layer: test harness.
-//! - **Owns.** Putting an archive together while bulk memory is full but for one chunk, and while the
+//! - **Owns.** Putting an archive together with Data full except for one chunk, and while the
 //!   staging area holds it only once; and a whole backup whose node has no staging room at first.
 //! - **Depends on.** The archive's staging emitter, the node's staging area, the executor's memory
 //!   classes and the service fixtures.
@@ -47,9 +47,9 @@ async fn captured(runtime: &Runtime, path: SectionPath, bytes: &[u8]) -> Measure
     for chunk in bytes.chunks(chunk) {
         let charged = runtime
             .executor()
-            .charge_owned(MemoryClass::Bulk, chunk.to_vec())
+            .charge_owned(nervix_execution::DataKind::Source, chunk.to_vec())
             .await
-            .assured("an untouched class charges one chunk");
+            .assured("an idle node admits one chunk");
         volume
             .extend(charged)
             .await
@@ -183,13 +183,15 @@ async fn an_archive_is_assembled_with_room_for_one_chunk() {
     contents.insert(sections[0].entry.path.clone(), users);
     contents.insert(sections[1].entry.path.clone(), installed);
 
-    let available = executor.memory(MemoryClass::Bulk).available_bytes();
+    let available = executor
+        .data_memory()
+        .available_bytes(nervix_execution::DataKind::Source);
     let held = executor
         .try_reserve(
-            MemoryClass::Bulk,
+            nervix_execution::DataKind::Source,
             available
                 .checked_sub(chunk)
-                .assured("the default bulk class holds more than one chunk"),
+                .assured("the default Data limit holds more than one chunk"),
         )
         .assured("the test leaves room for one chunk");
     let archive = timeout(
@@ -206,7 +208,7 @@ async fn an_archive_is_assembled_with_room_for_one_chunk() {
         written_by_the_format(&layout, &contents)
     );
     drop((archive, sections));
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.reserved(nervix_execution::DataKind::Source), 0);
     drop(service);
     std::fs::remove_dir_all(&path).discarded("the throwaway test database may already be gone");
 }

@@ -1,6 +1,6 @@
 {
   "as_casts": 3,
-  "branch_inversions": 120,
+  "branch_inversions": 105,
   "files_over_3000_lines": 8,
   "functions_over_complexity_30": 100,
   "non_aws_lc_crypto": 60,
@@ -13,11 +13,6 @@
     "nervix_models::state_inspection_catalog::StateInspectionKeyCatalog::Direct::0",
     "nervix_models::state_inspection_catalog::StateInspectionKeyCatalog::Inherited::0",
     "nervix_models::state_inspection_catalog::{impl#1}::insert::positions",
-    "nervix_models::wasm_state_generation::WasmStateGenerations::branches",
-    "nervix_models::wasm_state_generation::WasmStateRecoveries::scopes",
-    "nervix_models::wasm_state_generation::branch_generations::deserialize::branches",
-    "nervix_models::wasm_state_generation::scope_recoveries::deserialize::scopes",
-    "nervix_models::wasm_state_inspection::{impl#7}::of_unit::entries",
     "nervix_server::application::interconnect_relay::{impl#1}::run::queued",
     "nervix_server::application::observation::processor_state::partition::PartitionInspection::owners",
     "nervix_server::application::observation::processor_state::partition::{impl#0}::exclusions::excluded",
@@ -57,10 +52,6 @@
     "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
     "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
     "nervix_server::runtime::branch_runtime::{impl#5}::new::instances",
-    "nervix_server::runtime::generator::{impl#9}::spawn_generator_task::active_branch_keys",
-    "nervix_server::runtime::generator::{impl#9}::spawn_generator_task::branch_states",
-    "nervix_server::runtime::generator::{impl#9}::spawn_generator_task::latest_state",
-    "nervix_server::runtime::generator::{impl#9}::spawn_generator_task::source_state_by_branch",
     "nervix_server::runtime::ingest_group::IngestRouteCollector::routed",
     "nervix_server::runtime::ingest_group::{impl#14}::branch_selections::positions",
     "nervix_server::runtime::ingest_group::{impl#8}::drain_groups::routed",
@@ -95,15 +86,11 @@
     "nervix_server::runtime::partition_holdings::HoldingsTracker::misplaced",
     "nervix_server::runtime::partition_holdings::UnitHoldings::misplaced",
     "nervix_server::runtime::partition_holdings::{impl#7}::retain::gone",
-    "nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime::instances",
-    "nervix_server::runtime::processor_output::pending_output_batches_by_key::groups",
-    "nervix_server::runtime::processor_output::pending_output_batches_by_key::positions",
     "nervix_server::runtime::reingestor::ReingestorOutputBuffers::routes",
     "nervix_server::runtime::relay_boundary::RelayOwnerBranchState::instances",
     "nervix_server::runtime::relay_boundary::channels::RelayChannels::branches",
     "nervix_server::runtime::relay_boundary::channels::{impl#4}::bind::next",
     "nervix_server::runtime::relay_boundary::channels::{impl#4}::retire::next",
-    "nervix_server::runtime::relay_interaction::RelayInputCollection::pending",
     "nervix_server::runtime::state_replication::checkpoint_listing::{impl#1}::to_remote::removed",
     "nervix_server::runtime::state_replication::handoff_capture::{impl#0}::capture_frozen_ownership_handoff_state::captured",
     "nervix_server::runtime::state_replication::handoff_capture::{impl#0}::capture_frozen_ownership_handoff_state::deduplicators",
@@ -124,9 +111,7 @@
     "nervix_server::runtime::state_replication::routing::{impl#0}::purge_stale::next",
     "nervix_server::runtime::state_replication::routing::{impl#0}::retire::next",
     "nervix_server::runtime::state_replication::{impl#2}::checkpoint_entrypoint_branch_lifecycle::entries",
-    "nervix_server::runtime::state_replication::{impl#2}::expected_ownership_handoff_placements::expected",
-    "nervix_server::runtime::wasm_guest_state_reset::PendingGuestWasmStateResets::requests",
-    "nervix_server::runtime::wasm_state_recovery::RaisedWasmStateRecoveries::raised"
+    "nervix_server::runtime::state_replication::{impl#2}::expected_ownership_handoff_placements::expected"
   ],
   "timer_expectation_sites": [
     "crates/connector/src/pool_minimum.rs | nervix_connector::pool_minimum::{impl}::run | async::sleep | Re-reads the driver pool's connection count on a timer and tops it up to POOL SIZE MIN. https://app.clickup.com/t/86bd9gmn5",
@@ -161,8 +146,7 @@
     "nervix_server::runtime::branch_runtime::{impl#4}::flush_all::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_all::keys",
     "nervix_server::runtime::branch_runtime::{impl#4}::flush_due::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_due::keys",
     "nervix_server::runtime::materialized_state::ReplicatedMaterializedRelayState::entries": "nervix_server::runtime::materialized_state::MaterializedPublications::entries",
-    "nervix_server::runtime::materialized_state::{impl#7}::remove_key::entries": "nervix_server::runtime::materialized_state::{impl#7}::remove::entries",
-    "nervix_server::runtime::processor_branch_task::run_processor_node_runtime::instances": "nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime::instances"
+    "nervix_server::runtime::materialized_state::{impl#7}::remove_key::entries": "nervix_server::runtime::materialized_state::{impl#7}::remove::entries"
   },
   "timer_expectation_renames": {
     "crates/interconnect/src/connection/relay.rs | nervix_interconnect::connection::relay::{impl}::cancel_relay_until_resolved | async::sleep_until | A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd7cnbk": "crates/interconnect/src/connection/relay.rs | nervix_interconnect::connection::relay::{impl}::cancel_relay_until_resolved | async::sleep_until | A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd8220c",

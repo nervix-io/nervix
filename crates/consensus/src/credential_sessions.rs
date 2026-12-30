@@ -115,7 +115,9 @@ impl CredentialSessions {
     ) -> Option<UserAuthentication> {
         let state = applied.read();
         let user = state.users.get(&name)?;
-        if !user.credential_revision.matches(Some(revision)) {
+        if user.record.status != nervix_models::UserAccessStatus::Enabled
+            || !user.credential_revision.matches(Some(revision))
+        {
             return None;
         }
         // Register while retaining the same applied-state read used to verify the revision. The
@@ -145,7 +147,10 @@ impl CredentialSessions {
                 users.remove(name);
                 continue;
             };
-            if user.is_some_and(|user| user.credential_revision.matches(Some(session.revision))) {
+            if user.is_some_and(|user| {
+                user.record.status == nervix_models::UserAccessStatus::Enabled
+                    && user.credential_revision.matches(Some(session.revision))
+            }) {
                 continue;
             }
             users.remove(name);
@@ -254,6 +259,7 @@ mod shuttle_tests {
                 name: name.clone(),
                 password_credential: password,
                 labels: EntityLabels::default(),
+                status: nervix_models::UserAccessStatus::Enabled,
             });
             let applied = Arc::new(RwLock::new(state));
             let sessions = Arc::new(CredentialSessions::default());
@@ -326,6 +332,266 @@ mod shuttle_tests {
                 sessions
                     .bind(&applied, name, current)
                     .and_then(|new| new.while_current(|| ()))
+                    .is_some()
+            );
+        });
+    }
+
+    fn access_change(
+        actor: &UserName,
+        target: &UserName,
+        status: nervix_models::UserAccessStatus,
+        reference: CommandExecutionReference,
+        authenticated_at: CredentialRevision,
+        seed: u8,
+    ) -> ConsensusCommand {
+        let at = Timestamp::from_unix_nanos(1_700_000_000_000_000_000);
+        let execution = CommandExecution::applying(
+            reference,
+            actor.clone(),
+            None,
+            [seed; 32],
+            at,
+            CommandExecutionEffect::SetUserAccess {
+                name: target.clone(),
+                status,
+                authenticated_at,
+            },
+        );
+        ConsensusCommand::AdmitCommandExecution {
+            execution: Box::new(execution),
+            mutation_domains: BTreeSet::new(),
+            policy: CommandExecutionAdmissionPolicy::at(at, Duration::from_secs(60), 8),
+        }
+    }
+
+    #[test]
+    fn shuttle_concurrent_administrators_disabling_each_other_always_leave_one_enabled() {
+        nervix_model_harness::shuttle::check_interleavings(|| {
+            let alice = UserName::parse("alice").assured("valid user name");
+            let bob = UserName::parse("bob").assured("valid user name");
+            let initial = CredentialRevision::at_revision(10);
+            let password =
+                PasswordCredential::from_parts(1000, [1; 16], [1; 64]).assured("valid credential");
+            let mut state = StateMachineData {
+                last_applied_log_id: Some(log_id(initial)),
+                ..StateMachineData::default()
+            };
+            for name in [&alice, &bob] {
+                state.install_user(UserRecord {
+                    name: name.clone(),
+                    password_credential: password.clone(),
+                    labels: EntityLabels::default(),
+                    status: nervix_models::UserAccessStatus::Enabled,
+                });
+            }
+            let applied = Arc::new(RwLock::new(state));
+            let sessions = Arc::new(CredentialSessions::default());
+            let next_rev = Arc::new(Mutex::new(11_u64));
+            let alice_session = sessions
+                .bind(&applied, alice.clone(), initial)
+                .assured("alice signed in");
+            let bob_session = sessions
+                .bind(&applied, bob.clone(), initial)
+                .assured("bob signed in");
+
+            let run_disable = |actor: UserName, target: UserName, ref_hex: &str, seed: u8| {
+                let applied = applied.clone();
+                let sessions = sessions.clone();
+                let next_rev = next_rev.clone();
+                let reference =
+                    CommandExecutionReference::parse(ref_hex).assured("valid execution reference");
+                let cmd = access_change(
+                    &actor,
+                    &target,
+                    nervix_models::UserAccessStatus::Disabled,
+                    reference,
+                    initial,
+                    seed,
+                );
+                thread::spawn(move || {
+                    let mut state = applied.write();
+                    let preceding = state.clone();
+                    let mut rev_guard = next_rev.lock();
+                    let rev = *rev_guard;
+                    *rev_guard += 1;
+                    drop(rev_guard);
+                    state.last_applied_log_id = Some(log_id(CredentialRevision::at_revision(rev)));
+                    let result = apply_consensus_command(&mut state, &cmd);
+                    sessions.publish(&state, &preceding);
+                    result.response
+                })
+            };
+
+            let t_alice = run_disable(
+                alice.clone(),
+                bob.clone(),
+                "018bcfe5-6800-7000-8000-000000000101",
+                1,
+            );
+            let t_bob = run_disable(
+                bob.clone(),
+                alice.clone(),
+                "018bcfe5-6800-7000-8000-000000000102",
+                2,
+            );
+            let r_alice = t_alice.join().assured("alice proposal finished");
+            let r_bob = t_bob.join().assured("bob proposal finished");
+
+            let final_state = applied.read();
+            let alice_status = final_state
+                .users
+                .get(&alice)
+                .assured("alice exists")
+                .record
+                .status;
+            let bob_status = final_state
+                .users
+                .get(&bob)
+                .assured("bob exists")
+                .record
+                .status;
+            let enabled_count = [alice_status, bob_status]
+                .into_iter()
+                .filter(|&status| status == nervix_models::UserAccessStatus::Enabled)
+                .count();
+            assert_eq!(
+                enabled_count, 1,
+                "exactly one administrator remains enabled"
+            );
+            if r_alice == ConsensusResponse::Applied {
+                assert!(matches!(
+                    r_bob,
+                    ConsensusResponse::Conflict(
+                        crate::ConsensusConflict::UserAccessAuthenticationSuperseded
+                    )
+                ));
+                assert_eq!(alice_status, nervix_models::UserAccessStatus::Enabled);
+                assert_eq!(bob_status, nervix_models::UserAccessStatus::Disabled);
+                assert!(alice_session.while_current(|| ()).is_some());
+                assert!(bob_session.while_current(|| ()).is_none());
+            } else {
+                assert_eq!(r_bob, ConsensusResponse::Applied);
+                assert!(matches!(
+                    r_alice,
+                    ConsensusResponse::Conflict(
+                        crate::ConsensusConflict::UserAccessAuthenticationSuperseded
+                    )
+                ));
+                assert_eq!(bob_status, nervix_models::UserAccessStatus::Enabled);
+                assert_eq!(alice_status, nervix_models::UserAccessStatus::Disabled);
+                assert!(bob_session.while_current(|| ()).is_some());
+                assert!(alice_session.while_current(|| ()).is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn shuttle_skipped_disable_and_reenable_revokes_earlier_session_and_rejects_stale_bind() {
+        nervix_model_harness::shuttle::check_interleavings(|| {
+            let admin = UserName::parse("admin").assured("valid user name");
+            let sam = UserName::parse("sam").assured("valid user name");
+            let original = CredentialRevision::at_revision(10);
+            let reenabled = CredentialRevision::at_revision(12);
+            let password =
+                PasswordCredential::from_parts(1000, [3; 16], [3; 64]).assured("valid credential");
+            let mut initial_state = StateMachineData {
+                last_applied_log_id: Some(log_id(original)),
+                ..StateMachineData::default()
+            };
+            for name in [&admin, &sam] {
+                initial_state.install_user(UserRecord {
+                    name: name.clone(),
+                    password_credential: password.clone(),
+                    labels: EntityLabels::default(),
+                    status: nervix_models::UserAccessStatus::Enabled,
+                });
+            }
+            // Prepare a snapshot state that disabled sam at rev 11 and re-enabled sam at rev 12.
+            let mut snapshot_state = initial_state.clone();
+            snapshot_state.last_applied_log_id = Some(log_id(CredentialRevision::at_revision(11)));
+            let disable_ref =
+                CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000201")
+                    .assured("valid ref");
+            let enable_ref =
+                CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000202")
+                    .assured("valid ref");
+            assert_eq!(
+                apply_consensus_command(
+                    &mut snapshot_state,
+                    &access_change(
+                        &admin,
+                        &sam,
+                        nervix_models::UserAccessStatus::Disabled,
+                        disable_ref,
+                        original,
+                        1,
+                    ),
+                )
+                .response,
+                ConsensusResponse::Applied
+            );
+            snapshot_state.last_applied_log_id = Some(log_id(reenabled));
+            assert_eq!(
+                apply_consensus_command(
+                    &mut snapshot_state,
+                    &access_change(
+                        &admin,
+                        &sam,
+                        nervix_models::UserAccessStatus::Enabled,
+                        enable_ref,
+                        original,
+                        2,
+                    ),
+                )
+                .response,
+                ConsensusResponse::Applied
+            );
+
+            let applied = Arc::new(RwLock::new(initial_state));
+            let sessions = Arc::new(CredentialSessions::default());
+            let held = sessions
+                .bind(&applied, sam.clone(), original)
+                .assured("sam signed in before snapshot");
+            let waiter = thread::spawn({
+                let held = held.clone();
+                move || {
+                    Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .assured("modeled runtime")
+                        .block_on(held.revoked())
+                }
+            });
+            let installer = thread::spawn({
+                let applied = applied.clone();
+                let sessions = sessions.clone();
+                move || {
+                    let mut state = applied.write();
+                    let preceding = std::mem::replace(&mut *state, snapshot_state);
+                    sessions.publish(&state, &preceding);
+                }
+            });
+            let racing_bind = thread::spawn({
+                let applied = applied.clone();
+                let sessions = sessions.clone();
+                let sam = sam.clone();
+                move || sessions.bind(&applied, sam, original)
+            });
+
+            installer.join().assured("snapshot published");
+            let revoked = waiter.join().assured("waiter saw revocation");
+            assert_eq!(revoked.command, None);
+            if let Some(bound) = racing_bind.join().assured("racing bind finished") {
+                assert!(bound.revocation().is_some());
+                assert!(bound.while_current(|| ()).is_none());
+            }
+            assert!(held.while_current(|| ()).is_none());
+            assert!(sessions.bind(&applied, sam.clone(), original).is_none());
+            assert!(
+                sessions
+                    .bind(&applied, sam, reenabled)
+                    .and_then(|fresh| fresh.while_current(|| ()))
                     .is_some()
             );
         });

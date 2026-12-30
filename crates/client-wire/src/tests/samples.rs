@@ -349,6 +349,7 @@ pub(crate) fn command_outcome(disposition: CommandDisposition) -> CommandOutcome
     CommandOutcome {
         entity_labels: None,
         node_inspection: None,
+        domain_memory: None,
         user_inspection: None,
         execution_reference: reference("0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44"),
         origin: OutcomeOrigin::Recovered,
@@ -390,6 +391,7 @@ pub(crate) fn command_outcome(disposition: CommandDisposition) -> CommandOutcome
         drop_report: None,
         stop_report: None,
         state_change: None,
+        memory_warnings: None,
         cluster_status: None,
         sync_report: None,
     }
@@ -403,8 +405,11 @@ pub(crate) fn command_dispositions() -> Vec<CommandDisposition> {
         CommandDisposition::Completed {
             already_existed: true,
         },
+        CommandDisposition::Unchanged,
         CommandDisposition::Failed,
         CommandDisposition::UserNotFound(name("operator")),
+        CommandDisposition::UserAccessSelfTarget(name("operator")),
+        CommandDisposition::LastEnabledUser,
         CommandDisposition::NotLeader(LeaderRedirect {
             leader: Some(leader()),
         }),
@@ -725,7 +730,8 @@ fn operation_report(
     }
 }
 
-/// A report that holds every union member and every set of the impact vocabulary.
+/// A report that holds every union member and every set of the impact vocabulary and of a memory
+/// plan.
 pub(crate) fn impact_report() -> TransactionImpactReport {
     let tenant = || name("tenant");
     let first_step = range(1, 2);
@@ -872,7 +878,8 @@ pub(crate) fn impact_report() -> TransactionImpactReport {
                 quiescence: Vec::new(),
                 effects: ImpactEffects::default(),
             },
-        ),
+        )
+        .with_memory(Some(crate::memory_plan::tests::assessment_example())),
         ExecutionStepImpactReport::new(
             range(4, 7),
             PlannedExecutionStepImpact {

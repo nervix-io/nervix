@@ -1,9 +1,11 @@
 # frozen_string_literal: true
 
 module RubySuite
-  # The typed reports of a DROP, a STOP, a change of state rows and a SYNC: what a dropped entity
-  # discarded, how a stop ended and what it cut, what each partition changed, and how far each
-  # partition of a domain came. Each test creates its own graph.
+  # The typed reports of a DROP, a STOP, a change of state rows and a SYNC, the memory warnings of a
+  # change and the memory report of a domain: what a dropped entity discarded, how a stop ended and
+  # what it cut, what each partition changed, how far each partition of a domain came, what a change is
+  # planned to need that its servers lack, and what a graph holds beside what it asked for. Each test
+  # creates its own graph.
   class CommandReportsTest < ClusterTest
     def test_a_drop_report_says_what_the_dropped_entity_discarded
       rows_held_by_a_reorderer(session, cluster.domain) do |reorderer, ordered|
@@ -64,6 +66,139 @@ module RubySuite
         enforced = execute('STOP ENFORCE AFTER 0s;', owner)
         assert_equal NX::StopEnding::ENFORCED_BY_OPERATOR, enforced.stop_report.ending
         assert_equal enforced.execution_reference, enforced.stop_report.enforcing_request
+      ensure
+        owner.close
+      end
+    end
+
+    def test_memory_warnings_say_what_a_change_needs_that_its_servers_lack
+      domain = "#{cluster.domain}_#{unique('memory')}"
+      completed("CREATE UNPACED DOMAIN #{domain};")
+      owner = cluster.connect(domain: domain)
+      begin
+        assert_nil completed('CREATE SCHEMA purchase ( customer STRING, amount I64 );', owner).memory_warnings
+        # ANCHOR: memory_warnings
+        # No server has a pebibyte of room, so the change does not fit. It is made all the same.
+        outcome = completed(
+          'CREATE RELAY purchases SCHEMA purchase UNPARAMETRIZED MEMORY REQUEST 1024TiB;', owner
+        )
+        assert_instance_of NX::Outcome, outcome
+        warnings = outcome.memory_warnings
+        assert_instance_of NX::MemoryWarnings, warnings
+        assert_equal 1, warnings.shortfalls.length
+        shortfall = warnings.shortfalls.fetch(0)
+        assert_instance_of NX::ServerShortfall, shortfall
+        assert_equal 1, shortfall.nodes.length
+        node = shortfall.nodes.fetch(0)
+        assert_instance_of NX::NodeShortfall, node
+        assert_equal ['RELAY', 'purchases', 1], [node.entity_kind, node.entity, node.units]
+        # What it stands on: the request of the statement, not what the graph's limits allow.
+        assert_equal NX::PlanBasis::REQUEST, node.basis
+        planned = node.planned
+        assert_instance_of NX::PlannedMemory, planned
+        assert_equal [2**50, false], [planned.bytes, planned.at_least]
+        # No other server has the room either.
+        assert_nil node.elsewhere
+        room = shortfall.room
+        assert_instance_of NX::MemoryRoom, room
+        assert_equal (2**50) - room.bytes, shortfall.short_by.bytes, shortfall.server
+        # ANCHOR_END: memory_warnings
+        assert_equal [2**50, false], [shortfall.planned.bytes, shortfall.planned.at_least]
+        refute shortfall.short_by.at_least
+        assert_equal room.bound == NX::MemoryRoomBound::CONTROL_GROUP, !room.control_group.nil?
+        # A figure the server could not read makes its room incomplete, and changes nothing else.
+        assert_includes [true, false], room.complete
+        assert_empty warnings.awaiting
+        warnings.crowded.each do |crowded|
+          assert_instance_of NX::CrowdedParametrizer, crowded
+          flunk "#{crowded.parametrizer}: #{crowded.partitions} partitions, #{crowded.max_branches} branches"
+        end
+
+        # The relay keeps one batch in each partition, and their number is not known.
+        expected = {
+          %w[INGESTOR orders_in] => [6000 * (2**20), false, NX::PlanBasis::REQUEST],
+          %w[RELAY orders] => [2**20, true, NX::PlanBasis::MAXIMUM]
+        }
+        assert_equal expected, memory_pending_before_a_broker_answers(owner)
+      ensure
+        owner.close
+      end
+    end
+
+    def test_a_memory_report_shows_what_a_graph_holds_beside_its_request_and_its_limit
+      assert_nil execute('SHOW NODES;').domain_memory
+      domain = "#{cluster.domain}_#{unique('report')}"
+      completed("CREATE UNPACED DOMAIN #{domain};")
+      owner = cluster.connect(domain: domain)
+      begin
+        graph_with_a_window_and_a_destination(owner)
+        branches = completed('DESCRIBE DOMAIN;', owner).domain_memory.branches.fetch(0)
+        assert_instance_of NX::LiveBranches, branches
+        assert_equal ['by_customer', 3], [branches.parametrizer, branches.max_branches]
+        # A stopped domain has no live branches to count.
+        assert_nil branches.counted
+        completed('START;', owner)
+        rows_held_by_a_reorderer(owner, domain) do |reorderer, _ordered|
+          RubySuite.wait_until('the rows of the reorderer were not measured') do
+            rows_are_measured?(owner, reorderer)
+          end
+          # ANCHOR: domain_memory
+          outcome = completed('DESCRIBE DOMAIN;', owner)
+          assert_instance_of NX::Outcome, outcome
+          memory = outcome.domain_memory
+          assert_instance_of NX::DomainMemory, memory
+          nodes = memory.graph_nodes.to_h { |node| [[node.entity_kind, node.entity], node] }
+
+          # The window asks for 2 MiB for each branch, and its parametrizer allows three.
+          window = nodes.fetch(['WINDOW PROCESSOR', 'per_hundred'])
+          assert_instance_of NX::GraphNodeMemory, window
+          plan = window.plan
+          assert_instance_of NX::GraphNodePlan, plan
+          assert_equal [2 << 20, 6 << 20], [plan.request_bytes, plan.planned.bytes]
+          window.servers.each do |on_server|
+            assert_instance_of NX::GraphNodeOnServer, on_server
+            # Without an answer there is nothing to show, and no figure of another time either.
+            refute_nil on_server.holdings, on_server.server
+            on_server.holdings.each do |holdings|
+              assert_instance_of NX::GraphNodeHoldings, holdings
+              limited = holdings.limits.fetch(0)
+              assert_instance_of NX::LimitedUse, limited
+              assert_equal [NX::LimitedResource::WINDOW_STATE, 1 << 20], [limited.resource, limited.limit_bytes]
+              assert_operator limited.fullest_bytes, :<=, limited.limit_bytes
+            end
+          end
+
+          # The reorderer keeps two rows. Everything it holds is measured.
+          kept = nodes.fetch(['REORDERER', reorderer]).totals.fetch(0)
+          assert_instance_of NX::MemoryTotal, kept
+          assert_equal NX::PhysicalMemoryClass::HOST, kept.memory_class
+          assert_operator kept.held.bytes, :>, 0
+          refute kept.held.at_least
+
+          # Nobody measures the request an HTTP client sends, so the figure is a lower bound. The
+          # answers it reads are measured, and there are none.
+          holdings = nodes.fetch(%w[EMITTER invoices]).servers.fetch(0).holdings.fetch(0)
+          assert_instance_of NX::GraphNodeHoldings, holdings
+          assert holdings.held.at_least
+          buffers = holdings.buffers.to_h { |buffer| [buffer.buffer, buffer] }
+          assert_nil buffers.fetch('request_body').held_bytes
+          assert_equal 0, buffers.fetch('response_body').held_bytes
+          # ANCHOR_END: domain_memory
+          assert_equal NX::PlanBasis::REQUEST, plan.basis
+          assert_operator plan.maximum.bytes, :>=, 3 << 20
+          assert_nil nodes.fetch(['REORDERER', reorderer]).plan.request_bytes
+          assert_window_awaits_its_first_customer(window)
+          buffers.each_value do |buffer|
+            assert_instance_of NX::ConnectorBuffer, buffer
+            assert_equal %w[HTTP REQUEST], [buffer.connector, buffer.entity], buffer.buffer
+            # What bounds a buffer is told only where nobody measures it.
+            assert_equal buffer.held_bytes.nil?, !buffer.bounded_by.nil?, buffer.buffer
+          end
+          assert_operator memory.totals.fetch(0).held.bytes, :>=, kept.held.bytes
+          assert_report_adds_up(memory)
+          # The producer closes once its rows are answered, which the stop does.
+          completed('STOP;', owner)
+        end
       ensure
         owner.close
       end
@@ -279,6 +414,139 @@ module RubySuite
     end
 
     private
+
+    # What the ingestor of a Kafka topic and its relay are planned to need while no broker has said
+    # how many partitions the topic has, which none does before the domain starts: the bytes, whether
+    # it can be more, and what the figure stands on.
+    def memory_pending_before_a_broker_answers(owner)
+      [
+        'CREATE SCHEMA customer_key ( customer STRING );',
+        'CREATE PARAMETRIZER by_customer SCHEMA customer_key ' \
+        'TTL 5m PARTITIONS INHERITED MAX BRANCHES 3000 EVICT LRU;',
+        'CREATE RELAY orders SCHEMA purchase PARAMETRIZED BY by_customer;',
+        'CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( customer string, amount integer );',
+        'CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA purchase;',
+        "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9' };"
+      ].each { |statement| assert_nil completed(statement, owner).memory_warnings }
+      warnings = completed(
+        "CREATE KAFKA TOPIC INGESTOR orders_in FROM broker TOPIC 'orders' OFFSET BY DOMAIN " \
+        'INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND ' \
+        'DECODE USING order_codec MEMORY REQUEST 2MiB ' \
+        'TO orders INHERIT ALL PARAMETRIZED BY by_customer SET customer = message.customer ' \
+        'FLUSH EACH 1s MAX BATCH SIZE 1MiB;', owner
+      ).memory_warnings
+      assert_empty warnings.shortfalls
+      assert_empty warnings.crowded
+      pending = {}
+      warnings.awaiting.each do |awaiting|
+        assert_instance_of NX::AwaitingMemory, awaiting
+        planned = awaiting.planned
+        assert_instance_of NX::PlannedMemory, planned
+        pending[[awaiting.entity_kind, awaiting.entity]] = [planned.bytes, planned.at_least, awaiting.basis]
+      end
+      pending
+    end
+
+    # A window processor that asks for memory and limits its state, for up to three customers, and an
+    # emitter that writes what the windows give to an HTTP service. No record reaches either.
+    def graph_with_a_window_and_a_destination(owner)
+      [
+        'CREATE SCHEMA purchase ( customer STRING, amount I64 );',
+        'CREATE SCHEMA customer_key ( customer STRING );',
+        'CREATE PARAMETRIZER by_customer SCHEMA customer_key TTL 5m MAX BRANCHES 3 EVICT LRU;',
+        'CREATE RELAY purchases SCHEMA purchase PARAMETRIZED BY by_customer;',
+        'CREATE RELAY largest SCHEMA purchase PARAMETRIZED BY by_customer;',
+        'CREATE WINDOW PROCESSOR per_hundred FROM purchases WIDTH 100 MESSAGES STEP 100 MESSAGES ' \
+        'MAX STATE SIZE 1MiB PARAMETRIZED BY by_customer MEMORY REQUEST 2MiB ' \
+        'TO largest SET customer = FIRST(input.customer), amount = MAX(input.amount);',
+        "CREATE HTTP CLIENT billing CONFIG { endpoint = 'http://127.0.0.1:9', timeout_ms = 5000 };",
+        'CREATE HTTP REQUEST EMITTER invoices FROM largest ATTACHED ' \
+        "TO billing METHOD 'POST' PATH '/invoices' ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED " \
+        'MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY FLUSH IMMEDIATE;'
+      ].each { |statement| completed(statement, owner) }
+    end
+
+    # Whether every server answered the memory report, every branch was counted and the rows the
+    # reorderer keeps are among what is held.
+    def rows_are_measured?(owner, reorderer)
+      memory = completed('DESCRIBE DOMAIN;', owner).domain_memory
+      return false unless memory.servers.all? { |server| server.unavailable.nil? }
+      return false unless memory.branches.all? { |branches| branches.counted && branches.uncounted.empty? }
+
+      memory.graph_nodes.any? { |node| node.entity == reorderer && node.totals.fetch(0).held.bytes.positive? }
+    end
+
+    # No customer bought anything yet, so no copy of the window runs on the server it is planned for.
+    def assert_window_awaits_its_first_customer(window)
+      assert_equal 1, window.servers.length
+      on_server = window.servers.fetch(0)
+      assert_instance_of NX::GraphNodeOnServer, on_server
+      planned = on_server.planned
+      assert_instance_of NX::PlannedMemory, planned
+      assert_equal [6 << 20, false], [planned.bytes, planned.at_least]
+      limits = on_server.holdings.fetch(0).limits
+      assert_equal 1, limits.length
+      limited = limits.fetch(0)
+      assert_instance_of NX::LimitedUse, limited
+      assert_equal [0, 0], [limited.copies, limited.used_bytes]
+    end
+
+    # The figures of each graph node, of each server and of the graph describe the same bytes, all of
+    # them in the servers' RAM, and every server and every branch is among them.
+    def assert_report_adds_up(memory)
+      assert_instance_of NX::DomainMemory, memory
+      memory.graph_nodes.each do |node|
+        assert_instance_of NX::GraphNodeMemory, node
+        # Nothing is planned for a parametrizer, which holds what its live branches cost.
+        assert_equal node.entity_kind == 'PARAMETRIZER', node.plan.nil?, "#{node.entity_kind} #{node.entity}"
+        held = node.servers.sum do |on_server|
+          refute_nil on_server.holdings, "#{node.entity} on #{on_server.server}"
+          on_server.holdings.sum do |holdings|
+            assert_instance_of NX::GraphNodeHoldings, holdings
+            assert_equal NX::PhysicalMemoryClass::HOST, holdings.memory.memory_class
+            assert_equal holdings.own_bytes + holdings.shared_bytes, holdings.held.bytes, node.entity
+            holdings.held.bytes
+          end
+        end
+        assert_equal [held], node.totals.map { |total| total.held.bytes }, node.entity
+      end
+      assert_equal 1, memory.totals.length
+      total = memory.totals.fetch(0)
+      assert_instance_of NX::MemoryTotal, total
+      assert_equal NX::PhysicalMemoryClass::HOST, total.memory_class
+      measured = total.held
+      assert_instance_of NX::MeasuredMemory, measured
+      assert measured.at_least
+      assert_equal measured.bytes, memory.servers.sum { |server| bytes_in_ram(server) }
+      assert_equal 1, memory.branches.length
+      branches = memory.branches.fetch(0)
+      assert_instance_of NX::LiveBranches, branches
+      assert_equal 0, branches.counted
+      branches.uncounted.each do |uncounted|
+        assert_instance_of NX::UncountedPartitions, uncounted
+        flunk "#{uncounted.reason}: #{uncounted.partitions} of #{uncounted.server}, #{uncounted.detail}"
+      end
+      assert_empty memory.crowded
+    end
+
+    # What the graph holds on one server, which has nothing but its RAM.
+    def bytes_in_ram(server)
+      assert_instance_of NX::ServerMemory, server
+      assert_nil server.unavailable, server.server
+      reading = server.reading
+      assert_instance_of NX::ServerReading, reading
+      assert_operator reading.held_bytes, :<=, reading.data_limit_bytes
+      assert_instance_of NX::MemoryRoom, reading.room
+      assert_equal 1, reading.memories.length
+      in_ram = reading.memories.fetch(0)
+      assert_instance_of NX::HeldInMemory, in_ram
+      ram = in_ram.memory
+      assert_instance_of NX::PhysicalMemory, ram
+      assert_equal NX::PhysicalMemoryClass::HOST, ram.memory_class
+      assert_nil ram.gpu
+      assert_nil ram.gpu_instance
+      in_ram.held.bytes
+    end
 
     # How many of the records the relay keeps satisfy the condition.
     def records_kept(relay, condition)

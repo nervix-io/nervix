@@ -231,6 +231,19 @@ impl CreateKind {
         )
     }
 
+    /// Whether the created statement can write a `MEMORY REQUEST`.
+    pub(super) fn takes_memory_request(self) -> bool {
+        match self {
+            Self::Model(kind) => kind.takes_memory_request(),
+            Self::Domain
+            | Self::User
+            | Self::Resource
+            | Self::Subscription
+            | Self::EndpointPause
+            | Self::EntityLabels => false,
+        }
+    }
+
     /// Whether the form changes an entity that exists instead of creating one.
     pub(super) fn changes_existing(self) -> bool {
         matches!(self, Self::EndpointPause | Self::EntityLabels)

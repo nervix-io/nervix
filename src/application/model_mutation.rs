@@ -26,10 +26,11 @@ use nervix_consensus::{
 };
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    CanonicalPlexusError, ChangeDependencies, ClusterStatus, DomainName, DomainSchedule,
-    DomainStatus, DropReport, EntityGateTargets, ExecutionStepImpactReport, ImpactDiagnosticKind,
-    ModelKind, ModelName, NodeRef, OperationImpactReason, OperationImpactReport, PauseRequirement,
-    QuiesceLevel, RequestedResourceVersion, ResourceBindingImpact, ScheduledDomain, Statement,
+    CanonicalPlexusError, ChangeDependencies, ClusterNodeName, ClusterStatus, DomainName,
+    DomainSchedule, DomainStatus, DropReport, EntityGateTargets, ExecutionStepImpactReport,
+    ImpactDiagnosticKind, ModelKind, ModelName, NodeRef, OperationImpactReason,
+    OperationImpactReport, PauseRequirement, PlannedServerRoom, QuiesceLevel,
+    RequestedResourceVersion, ResourceBindingImpact, ScheduledDomain, Statement,
     TransactionOperation, TransactionOperationNumber, TransactionStatus,
 };
 use nervix_plexus::client_statement::ClientStatement;
@@ -56,7 +57,7 @@ use super::{
         requires_existing_domain, requires_leader, requires_request_domain, waits_for_admitted_view,
     },
     transaction::{
-        InspectingSession, TransactionCommitError, TransactionModelStepContext,
+        InspectingSession, MemoryCheck, TransactionCommitError, TransactionModelStepContext,
         TransactionStepImpactRecorder, transaction_planning_error_message,
     },
 };
@@ -74,6 +75,17 @@ struct TransactionModelDecision {
     depends_on: ChangeDependencies,
     model_gate: EntityGatePlan,
     ownership_gate: EntityGatePlan,
+}
+
+/// What a restore gives the batch of models it applies to one of its domains.
+#[derive(Clone, Copy)]
+pub(in crate::application) struct RestoredModelBatch<'a> {
+    /// The mutation lease the restore holds on the domain.
+    pub(in crate::application) lease: &'a DomainMutationLease,
+    /// The partitions the archive captured the domain's state under.
+    pub(in crate::application) partitions: Option<&'a nervix_models::PartitionTopologySnapshot>,
+    /// The room the servers have for the domain.
+    pub(in crate::application) rooms: &'a BTreeMap<ClusterNodeName, PlannedServerRoom>,
 }
 
 struct DirectModelPlan {
@@ -295,11 +307,13 @@ pub(in crate::application) fn command_batch_result(
     };
     let message = command_results_message(&previous_results);
     let drop_report = CommandResult::statement_drops(&previous_results);
+    let memory_warnings = CommandResult::statement_memory_warnings(&previous_results);
     CommandResult {
         diagnostics,
         statements: previous_results,
         transaction,
         drop_report,
+        memory_warnings,
         ..CommandResult::new(disposition, message)
     }
 }
@@ -311,10 +325,12 @@ pub(in crate::application) fn completed_batch_result(
 ) -> CommandResult {
     let message = command_results_message(&statements);
     let drop_report = CommandResult::statement_drops(&statements);
+    let memory_warnings = CommandResult::statement_memory_warnings(&statements);
     CommandResult {
         statements,
         transaction,
         drop_report,
+        memory_warnings,
         ..command_ok(message)
     }
 }
@@ -790,28 +806,25 @@ impl SessionServiceImpl {
             request_domain,
             None,
             None,
-            None,
         ))
         .await
     }
 
-    /// Applies a restore's models to `domain` as one batch, publishing under `lease`, the mutation
-    /// lease the restore holds on the domain.
+    /// Applies a restore's models to `domain` as one batch, published under the lease the restore
+    /// holds on the domain.
     pub(in crate::application) async fn process_restored_model_batch(
         &self,
         statements: Vec<Statement>,
         query: &str,
         domain: &DomainName,
-        lease: &DomainMutationLease,
-        partitions: Option<&nervix_models::PartitionTopologySnapshot>,
+        restored: RestoredModelBatch<'_>,
     ) -> CommandResult {
         Box::pin(self.process_model_mutation_batch_with_transaction(
             statements,
             query,
             Some(domain),
             None,
-            Some(lease),
-            partitions,
+            Some(restored),
         ))
         .await
     }
@@ -840,23 +853,22 @@ impl SessionServiceImpl {
     }
 
     /// Applies one batch of model mutations. A transaction step publishes under its transaction's
-    /// lease, and a batch a command owns under `command_lease`, the lease that command holds on the
-    /// domain; a batch with neither presents none.
+    /// lease, and a `restored` batch under the lease its restore holds on the domain; a batch that
+    /// is neither presents none.
     pub(in crate::application) async fn process_model_mutation_batch_with_transaction(
         &self,
         statements: Vec<Statement>,
         query: &str,
         request_domain: Option<&DomainName>,
         transaction_step: Option<TransactionModelStepContext<'_>>,
-        command_lease: Option<&DomainMutationLease>,
-        restored_partitions: Option<&nervix_models::PartitionTopologySnapshot>,
+        restored: Option<RestoredModelBatch<'_>>,
     ) -> CommandResult {
         let Some(domain) = request_domain.cloned() else {
             return command_error("no active domain selected".to_string());
         };
-        let domain_mutation = match (&transaction_step, command_lease) {
+        let domain_mutation = match (&transaction_step, restored) {
             (Some(step), _) => step.transaction.domain_mutation().cloned(),
-            (None, Some(lease)) => Some(lease.clone()),
+            (None, Some(restored)) => Some(restored.lease.clone()),
             (None, None) => None,
         };
 
@@ -880,8 +892,8 @@ impl SessionServiceImpl {
                 &domain,
                 &statements,
                 &[],
-                0,
                 false,
+                MemoryCheck::Skipped,
             ))
             .await
             {
@@ -1168,14 +1180,6 @@ impl SessionServiceImpl {
             } else {
                 QuiesceLevel::Dynamic
             };
-            let affected_entities = planned.quiesce().affected_entities().to_vec();
-            let entity_pause_roots = planned
-                .quiesce()
-                .changed()
-                .iter()
-                .filter(|change| change.level.requires_entity_pause())
-                .map(|change| change.node.clone())
-                .collect::<Vec<_>>();
             // The processors whose state the change ends send what is left in them during its domain
             // pause's drain, while the rest of the domain still carries it on.
             let ending_processors = planned.ending_processors();
@@ -1249,15 +1253,23 @@ impl SessionServiceImpl {
                     .take()
                     .verified("a direct model plan carries the inputs it validated");
                 let prepared = {
-                    let snapshot = self
+                    let mut snapshot = self
                         .capture_domain_schedule_planning_snapshot(&inputs)
                         .await;
+                    let mut partitions = None;
+                    match restored {
+                        Some(restored) => {
+                            snapshot = snapshot.with_server_rooms(restored.rooms.clone());
+                            partitions = restored.partitions;
+                        }
+                        None => Box::pin(self.read_server_rooms(&mut snapshot)).await,
+                    }
                     snapshot.prepare_restored(
                         &inputs,
                         &domain,
-                        planned.candidate_graph(),
+                        planned.candidate_graph().cloned(),
                         inputs.scheduled(),
-                        restored_partitions,
+                        partitions,
                     )
                 };
                 let mut prepared = match prepared {
@@ -1351,48 +1363,36 @@ impl SessionServiceImpl {
                 }
             };
             let requires_domain_pause = classified_level.requires_domain_pause();
-            let model_gate = match &transaction_decision {
-                Some(decision) => decision.model_gate.clone(),
-                None if matches!(domain_state.status, DomainStatus::Running)
-                    && classified_level.requires_entity_pause() =>
-                {
-                    let mut affected_entities = if base_classified_level.requires_entity_pause() {
-                        affected_entities.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    let mut changed_entities = if base_classified_level.requires_entity_pause() {
-                        entity_pause_roots.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    let schedule_gate_entities = schedule_delta.entity_gate_entities();
-                    affected_entities.extend(schedule_gate_entities.iter().cloned());
-                    changed_entities.extend(schedule_gate_entities);
-                    EntityGatePlan::for_model_change(
-                        expected_schedule
-                            .as_ref()
-                            .map(|expected| &expected.schedule),
-                        affected_entities,
-                        changed_entities,
-                    )
-                }
-                None => EntityGatePlan::default(),
-            };
-            let ownership_gate = match &transaction_decision {
-                Some(decision) => decision.ownership_gate.clone(),
+            let (model_gate, ownership_gate) = match &transaction_decision {
+                Some(decision) => (decision.model_gate.clone(), decision.ownership_gate.clone()),
                 None => {
-                    let moved_entities = planned_ownership_moves(
+                    let mut moved_units = BTreeSet::new();
+                    for moved in planned_ownership_moves(
                         expected_schedule.as_ref(),
                         prepared_schedule.as_ref(),
-                    )
-                    .into_iter()
-                    .map(|moved| nervix_models::NodeUnitRef::new(moved.entity, moved.unit));
-                    EntityGatePlan::for_ownership_handoff(
+                    ) {
+                        moved_units
+                            .insert(nervix_models::NodeUnitRef::new(moved.entity, moved.unit));
+                    }
+                    let model_gate = if matches!(domain_state.status, DomainStatus::Running)
+                        && classified_level.requires_entity_pause()
+                    {
+                        EntityGatePlan::beside_planned_moves(
+                            expected_schedule.as_ref(),
+                            prepared_schedule.as_ref(),
+                            Some(planned.quiesce()),
+                            &schedule_delta,
+                            &moved_units,
+                        )
+                    } else {
+                        EntityGatePlan::default()
+                    };
+                    let ownership_gate = EntityGatePlan::for_ownership_handoff(
                         expected_schedule.as_ref(),
                         prepared_schedule.as_ref(),
-                        moved_entities,
-                    )
+                        moved_units,
+                    );
+                    (model_gate, ownership_gate)
                 }
             };
             if is_noop {
@@ -2328,6 +2328,9 @@ impl SessionServiceImpl {
             Statement::CreateUser(create) => self.create_user(create).await,
             Statement::SetUserPassword(_) => command_error(
                 "submit ALTER USER SET PASSWORD as a separate cluster command".to_owned(),
+            ),
+            Statement::SetUserAccess(_) => command_error(
+                "submit ALTER USER DISABLE or ENABLE as a separate cluster command".to_owned(),
             ),
             Statement::CreateResource(create) => {
                 self.create_resource(

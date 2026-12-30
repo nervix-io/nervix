@@ -243,7 +243,6 @@ capability_group! {
         resource_replication_retry_interval: ResourceReplicationRetryInterval => ("control-plane-resource-replication-retry-interval", Duration, Duration::from_secs(1)),
         health_probe_interval: HealthProbeInterval => ("control-plane-health-probe-interval", Duration, Duration::from_secs(1)),
         runtime_state_retry_interval: RuntimeStateRetryInterval => ("control-plane-runtime-state-retry-interval", Duration, Duration::from_millis(500)),
-        restore_staging_memory_retry_interval: RestoreStagingMemoryRetryInterval => ("control-plane-restore-staging-memory-retry-interval", Duration, Duration::from_secs(1)),
         transaction_recovery_concurrency: TransactionRecoveryConcurrency => ("control-plane-transaction-recovery-concurrency", Count, 8),
         resource_replication_concurrency: ResourceReplicationConcurrency => ("control-plane-resource-replication-concurrency", Count, 4),
         model_inspection_timeout: ModelInspectionTimeout => ("control-plane-model-inspection-timeout", Duration, Duration::from_secs(30)),

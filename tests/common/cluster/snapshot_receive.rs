@@ -81,6 +81,7 @@ impl fmt::Display for FollowedCopy<'_> {
 
 struct SnapshotProbe {
     transport: Transport,
+    executor: Executor,
     end: oneshot::Sender<()>,
     cleanup: JoinHandle<()>,
 }
@@ -118,6 +119,7 @@ impl Cluster {
         .await
         .map_err(|error| io::Error::other(format!("{error:#}")))?;
         let port = SnapshotProbePort(next_port()?);
+        let executor = Executor::default();
         let (transport, _incoming) = Transport::bind(
             std::net::SocketAddr::from(([127, 0, 0, 1], port.0)),
             TransportIdentity {
@@ -128,7 +130,7 @@ impl Cluster {
             },
             tls,
             TransportOptions::default(),
-            Executor::default(),
+            executor.clone(),
             PeerResolver::new(dns),
         )
         .await
@@ -154,6 +156,7 @@ impl Cluster {
         });
         let probe = SnapshotProbe {
             transport,
+            executor,
             end,
             cleanup,
         };
@@ -205,25 +208,29 @@ impl Cluster {
                 read: StateCheckpointRead::Published,
             };
             let baseline = probe.fetch(node, request.clone(), &snapshot).await?;
-            let executor = self.fault_injection.executor_on(&node_name(node));
+            let executor = &probe.executor;
+            let data = executor
+                .reserve(
+                    nervix_execution::DataKind::Source,
+                    executor.data_limits().data.as_u64(),
+                )
+                .await
+                .assured("the probe fills Data");
             let hold = PhaseDeadline::after(std::time::Duration::from_secs(60))
                 .poll_until(
                     std::time::Duration::from_millis(10),
-                    |_| async { try_hold_snapshot_receive_memory(&executor, 0) },
+                    |_| async { try_hold_snapshot_receive_memory(executor, 0) },
                     |_| true,
                 )
                 .await
-                .assured("the snapshot probe admits its bounded bulk hold");
-            // A receive charges exactly what its body and decoding take, which a small checkpoint
-            // keeps to a few hundred bytes, so the probe holds the whole class: every charge the
-            // receive takes waits for room, and a full class holds it back without refusing it.
+                .assured("the probe can hold the Transfer Extra too");
             let mut held = Box::pin(probe.fetch(node, request, &snapshot));
             if let Ok(ended) =
                 nervix_primitives::time::timeout(std::time::Duration::from_secs(2), held.as_mut())
                     .await
             {
                 panic!(
-                    "the receive waits while the bulk class is full, but it ended: {:?}",
+                    "the receive ended while Data and the Transfer Extra were full: {:?}",
                     ended.map(|bytes| bytes.len())
                 );
             }
@@ -232,12 +239,17 @@ impl Cluster {
                 nervix_primitives::time::timeout(std::time::Duration::from_secs(60), held)
                     .await
                     .map_err(|_| {
-                        io::Error::other("the held receive did not end once the class freed room")
+                        io::Error::other(
+                            "the receive did not end once the Transfer Extra freed room",
+                        )
                     })??;
             assert_eq!(
                 recovered, baseline,
-                "the exact complete checkpoint transfers once the class frees room"
+                "the complete checkpoint transfers through the Transfer Extra while Data stays \
+                 full"
             );
+            assert_eq!(executor.data_memory().total_bytes, data.bytes());
+            drop(data);
         }
         Ok(())
     }

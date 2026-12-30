@@ -168,7 +168,7 @@ async fn work_of_a_page_waits_until_it_has_its_permit() {
         let work = attempt.executor();
         work.run_behind(
             CpuSemaphore::Control,
-            work.charge_nothing(MemoryClass::Bulk),
+            work.charge_nothing(MemoryClass::Commands),
             |_charge, _cancellation| Answer,
         )
         .await
@@ -187,7 +187,7 @@ async fn work_of_a_page_waits_until_it_has_its_permit() {
         let work = attempt.executor();
         work.run_behind(
             CpuSemaphore::Control,
-            work.charge_nothing(MemoryClass::Bulk),
+            work.charge_nothing(MemoryClass::Commands),
             move |_charge, _cancellation| {
                 held.recv().assured("the test releases the work it holds");
                 Answer

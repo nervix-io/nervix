@@ -440,6 +440,7 @@ pub(super) fn branch_lifecycle_snapshot(
             key: key.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1),
             incarnation: 1,
+            wasm: nervix_models::BranchWasmStates::none(),
             claimed_in: None,
         });
     }
@@ -1431,6 +1432,7 @@ impl EntrypointTestDomain<'_> {
                 NodeSchedule::new(
                     nervix_models::Model::Relay(CreateRelay {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named(relay),
                         schema: named("entrypoint_payload"),
                         buffer: nonzero_capacity(2),
@@ -1598,6 +1600,7 @@ pub(super) fn test_junction(name: &str, input: &str, output: &str) -> NodeSchedu
     scheduled_model(nervix_models::Model::Junction(
         nervix_models::CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             from: nervix_models::ProcessorInputs::single(named(input)),
             output_routes,
@@ -1629,6 +1632,7 @@ pub(super) fn test_event_relays(relays: &[&str]) -> Vec<NodeSchedule> {
         nodes.push(scheduled_model(nervix_models::Model::Relay(
             nervix_models::CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named(relay),
                 schema: named("event"),
                 buffer: NonZeroUsize::new(2).assured("two is not zero"),
@@ -1954,6 +1958,7 @@ pub(super) fn test_tenant_relay(
 ) -> nervix_models::Model {
     nervix_models::Model::Relay(nervix_models::CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: named(name),
         schema: named("event"),
         buffer: NonZeroUsize::new(2).assured("two is not zero"),
@@ -2324,6 +2329,77 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
     }
 }
 
+/// One buffered batch whose rows hold `values`, each with an acknowledgement root of its own, and
+/// the completions of those roots in row order.
+pub(super) fn acknowledged_batch(
+    values: &[i64],
+    execution_now: i64,
+) -> (EmitterPublishBatch, Vec<AckCompletion>) {
+    acknowledged_batch_from("test_relay", values, execution_now)
+}
+
+/// The batch and completions of [`acknowledged_batch`], from the source relay `relay`.
+pub(super) fn acknowledged_batch_from(
+    relay: &str,
+    values: &[i64],
+    execution_now: i64,
+) -> (EmitterPublishBatch, Vec<AckCompletion>) {
+    let mut messages = Vec::with_capacity(values.len());
+    let mut completions = Vec::with_capacity(values.len());
+    for value in values {
+        let (acks, completion) = AckSet::root();
+        messages.push(RelayMessage {
+            key: None,
+            record: test_runtime_row([("value".to_string(), RuntimeValue::I64(*value))]),
+            acks,
+        });
+        completions.push(completion);
+    }
+    let batch = RelayRecordBatch::from_messages(input_schema(), messages)
+        .assured("the fixture's rows match the emitter input schema");
+    (
+        EmitterPublishBatch::from_input(
+            named(relay),
+            batch,
+            Timestamp::from_unix_nanos(execution_now),
+        ),
+        completions,
+    )
+}
+
+/// The projection of an emitter of `kind` whose `VALUES` map each named column to its expression
+/// over rows of `schema`.
+pub(super) fn values_projection(
+    kind: nervix_models::ConnectorKind,
+    schema: &CompiledSchema,
+    values: &[(&str, &str)],
+) -> MappedValuesProjection {
+    let emitter: EmitterName = named("test_emitter");
+    let mut mappings = Vec::with_capacity(values.len());
+    for (column, raw) in values {
+        mappings.push(nervix_models::EmitterValueMapping {
+            column: (*column).to_string(),
+            expression: expression(raw),
+        });
+    }
+    let mapping = MappedValuesPlan::decide(
+        &emitter,
+        &crate::emitter_start_plan::EmitterPlanLabel::new(kind),
+        &mappings,
+        None,
+    )
+    .assured("the fixture's mapping lowers");
+    MappedValuesProjection::compile(MappedValuesProjectionInit {
+        vm_settings: nervix_vm::VmSettings::default(),
+        emitter: &emitter,
+        mapping: &mapping,
+        input_schema: schema.arrow_schema(),
+        input_sensitivity: schema.vm_sensitivity(),
+        udfs: None,
+    })
+    .assured("the fixture's mapping compiles over its schema")
+}
+
 /// A completed owner must leave no runtime event queued. Refresh the task's cooperative budget
 /// before polling the shared asynchronous receive API, so budget exhaustion cannot hide an event.
 pub(crate) async fn assert_no_runtime_events(events: &mut broadcast::Receiver<RuntimeEvent>) {
@@ -2351,14 +2427,20 @@ pub(crate) fn single_worker_executor() -> Executor {
     .expect("the default budgets hold the default operation limits")
 }
 
-/// An executor whose whole bulk class is half a mebibyte, for tests of work too large for it.
-pub(crate) fn small_bulk_executor() -> Executor {
+/// An executor with half a mebibyte of Data and Quiesce Extra combined.
+pub(crate) fn small_quiesce_executor() -> Executor {
     Executor::new(nervix_execution::ExecutionConfig {
-        budgets: nervix_execution::MemoryBudgets {
-            bulk: ubyte::ByteUnit::Kibibyte(512),
-            ..nervix_execution::MemoryBudgets::default()
+        data: nervix_execution::DataLimits {
+            data: ubyte::ByteUnit::Byte((ubyte::ByteUnit::Kibibyte(512)).as_u64() / 2),
+            quiesce_extra: ubyte::ByteUnit::Byte(
+                (ubyte::ByteUnit::Kibibyte(512)).as_u64().div_ceil(2),
+            ),
+            ..nervix_execution::ExecutionConfig::default().data
         },
         limits: nervix_execution::OperationLimits {
+            relay_encoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_decoded_bytes: ubyte::ByteUnit::Kibibyte(1),
+            relay_scratch_bytes: ubyte::ByteUnit::Kibibyte(1),
             snapshot_section_bytes: ubyte::ByteUnit::Kibibyte(64),
             snapshot_record_bytes: ubyte::ByteUnit::Kibibyte(16),
             snapshot_header_bytes: ubyte::ByteUnit::Kibibyte(16),
@@ -2367,7 +2449,7 @@ pub(crate) fn small_bulk_executor() -> Executor {
         },
         ..nervix_execution::ExecutionConfig::default()
     })
-    .expect("a small bulk budget above two sections is valid")
+    .expect("the small quiesce budget can hold a section")
 }
 
 /// The CPU semaphore a job a test holds runs behind.
@@ -2586,18 +2668,18 @@ impl FilledCpuPlace {
         .await
     }
 
-    /// The modeled semaphore requires positive acquisitions. These dummy jobs take the admission
-    /// token of Bulk memory each, leaving the real branch's charges in the node's total
+    /// The modeled semaphore requires positive acquisitions. These dummy jobs take one admission
+    /// token from Commands each, leaving the real branch's charges in the node's total
     /// independently observable.
     #[cfg(feature = "shuttle")]
-    pub(crate) async fn fill_with_bulk_charge(
+    pub(crate) async fn fill_with_command_charge(
         executor: &Executor,
         place: impl Into<CpuPlace>,
     ) -> Self {
         Self::fill_with_charge(
             executor,
             place.into(),
-            nervix_execution::MemoryClass::Bulk.into(),
+            nervix_execution::MemoryClass::Commands.into(),
             nervix_execution::ADMISSION_TOKEN_BYTES,
         )
         .await

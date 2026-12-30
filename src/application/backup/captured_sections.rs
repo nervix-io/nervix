@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_backup::{RecordKind, SectionContent, SectionPath};
-use nervix_execution::{ChargedBytes, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{RemoteOperationFailure, backup::CaptureRoom};
 use nervix_models::DomainName;
 use nervix_primitives::sync::Arc;
@@ -63,7 +63,10 @@ impl<'a> SectionCapture<'a> {
         bytes: Vec<u8>,
     ) -> Result<(), Report<RemoteOperationFailure>> {
         let bytes = executor
-            .charge_owned(MemoryClass::Bulk, bytes)
+            .charge_owned(
+                executor.working_data_kind(nervix_execution::DataKind::Source),
+                bytes,
+            )
             .await
             .change_context_lazy(|| {
                 failure_context(self.domain, "state section admission failed")

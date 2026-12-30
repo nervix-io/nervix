@@ -26,7 +26,7 @@ use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::ClaimOrigin;
 use nervix_checkpoint_replication::CheckpointReplication;
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, Reservation};
 use nervix_models::{
     CheckpointLineage, CheckpointRevision, ClusterNodeName, InheritedCopyStanding,
 };
@@ -234,7 +234,7 @@ pub(super) struct ReplicatedMaterializedRelayState {
     publications: StdArc<MaterializedPublications>,
     held_state: Option<nervix_execution::HeldLine>,
     arrow: Option<crate::runtime_schema::HeldArrowPool>,
-    observations: Option<super::state_memory::StateMemoryObservations>,
+    observations: Option<super::state_memory::UnitStateObservations>,
     _observe: Option<super::state_memory::ObserveStateMemory>,
     /// Advances whenever a branch appears in or leaves this state. A capture records it, so a
     /// snapshot sealed before an eviction cannot resurrect the branch that eviction dropped.
@@ -453,17 +453,20 @@ impl ReplicatedMaterializedRelayState {
     }
 
     fn account(mut self, runtime: &super::Runtime) -> Self {
-        let measures = runtime.state_memory_observations();
         let read = StdArc::downgrade(&self.publications);
-        self._observe = Some(
-            measures.observe(Some(self.placement.entity()), move |memory| {
+        let unit = self.placement.unit_ref();
+        let memory = runtime.unit_memory(&unit);
+        self.held_state = Some(memory.line(nervix_models::HeldMemoryHolder::State));
+        self.arrow = Some(crate::runtime_schema::HeldArrowPool::new(memory));
+        let measures = runtime.unit_state_observations(unit);
+        self._observe = Some(measures.observe(
+            super::state_memory::StateReading::Kept,
+            move |memory| {
                 if let Some(publications) = read.upgrade() {
                     publications.measure_memory(memory);
                 }
-            }),
-        );
-        self.held_state = Some(super::state_memory::line(runtime.executor()));
-        self.arrow = Some(crate::runtime_schema::HeldArrowPool::of(runtime.executor()));
+            },
+        ));
         self.observations = Some(measures);
         self
     }
@@ -808,7 +811,7 @@ impl MaterializedRelayStateRead {
 
     /// Admit the row-view and grouping arrays before capturing a backup cut. Carrier columns and
     /// branch identities remain shared; the charge follows the immutable generation until its
-    /// archive sections have been staged. One capture cannot monopolize the bulk memory budget.
+    /// archive sections have been staged. The charge counts against the node's total.
     pub(super) fn capture_for_backup(
         &self,
         executor: &Executor,
@@ -831,7 +834,7 @@ impl MaterializedRelayStateRead {
                 return Err(Report::new(MaterializedSnapshotError::MetadataTooLarge));
             }
             let charge = executor
-                .try_reserve(MemoryClass::Bulk, bytes.max(1))
+                .try_reserve(nervix_execution::DataKind::Quiesce, bytes.max(1))
                 .map_err(|error| error.change_context(MaterializedSnapshotError::Admission))?;
             Ok((self.capture_generation(), charge))
         })

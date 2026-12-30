@@ -52,12 +52,14 @@ mod consumer;
 mod decimal;
 mod delivery;
 mod domain_clock;
+mod domain_memory;
 mod endpoint;
 mod entity_labels;
 mod event;
 mod failure;
 mod fields;
 mod inspection;
+mod memory_warnings;
 mod node_inspection;
 mod notice;
 mod user_inspection;
@@ -91,6 +93,12 @@ pub use consumer::Consumer;
 pub use decimal::HostDecimal;
 pub use delivery::{Delivery, Settlement};
 pub use domain_clock::DomainClock;
+pub use domain_memory::{
+    ConnectorBuffer, DomainMemory, GraphNodeHoldings, GraphNodeMemory, GraphNodeOnServer,
+    GraphNodePlan, HeldInMemory, LimitedResource, LimitedUse, LiveBranches, MeasuredMemory,
+    MemoryTotal, PhysicalMemory, PhysicalMemoryClass, ServerMemory, ServerReading,
+    UncountedPartitions, UncountedReason,
+};
 pub use endpoint::{
     EndpointState, OpenRefusal, Reopen, ReopenReason, Window, WindowKind, credit, nanos,
 };
@@ -99,6 +107,10 @@ pub use event::{
 };
 pub use failure::{Failure, FailureKind};
 pub use fields::Fields;
+pub use memory_warnings::{
+    AwaitingMemory, CrowdedParametrizer, MemoryRoom, MemoryRoomBound, MemoryWarnings,
+    NodeShortfall, PlanBasis, PlannedMemory, ServerShortfall,
+};
 pub use notice::{Notice, NoticeKind, NoticeLevel};
 pub use outcome::{Disposition, Outcome, RestoreSummary, UploadFailure};
 pub use producer::{Admission, Producer};

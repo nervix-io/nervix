@@ -18,7 +18,7 @@ use futures_util::FutureExt as _;
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
     CommandExecutionReference, CoordinationIdentity, EntityGateTargets, ModelKind, NodeRef,
-    ParseAsType, RelayName, WasmStateReset, WasmStateResetReason,
+    ParseAsType, RelayName,
 };
 
 use super::*;
@@ -436,8 +436,7 @@ async fn claim_reports_go_on_once_the_unit_committed_the_reset() {
 #[nervix_primitives::test]
 async fn the_cover_follows_the_reset_from_its_preparation_until_it_is_ready() {
     let request = CommandExecutionReference::parse("reset-alpha").expect("the reference is valid");
-    let publishing =
-        WasmStateReset::publishing(request.clone(), EVERY_KEY, WasmStateResetReason::Operator);
+    let publishing = WasmStateResetFence::preparing(request.clone(), EVERY_KEY);
     let mut steps = UnitSteps::new();
     assert_eq!(
         ResetCover::of(&steps, None, None),

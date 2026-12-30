@@ -401,6 +401,9 @@ requests likewise never transmit an in-progress password literal.
 Submit `ALTER USER … SET PASSWORD` from an interactive prompt over TLS. When the affected login
 ends, restart the CLI with the current password. If the command's reply was lost, the CLI reports
 the execution reference so the same account can recover its outcome after signing in.
+`ALTER USER <name> DISABLE` and `ALTER USER <name> ENABLE` carry no secret and remain eligible for
+history; a permitted request for the account's current status succeeds with an unchanged outcome
+(exit status `0`), while missing-user, self-target, and last-enabled refusals exit with status `1`.
 
 ### Asynchronous Output
 
@@ -697,8 +700,11 @@ nervix-cli restore domain payments --input payments.nvxb --resume --format json
 materialized rows, deduplicator keys and windows. The default leaves it stopped; a subsequent
 normal `START` advances its generation and clears materialized state, while deduplicator keys and
 windows continue. A window whose model or branch incarnation changed starts empty, and the report
-lists it among its warnings. Text and JSON reports include each domain's status and
-start generation, including the planned lifecycle of a dry run.
+lists it among its warnings. A domain that is
+[planned to hold more memory](memory-planning.md#when-nervix-warns) than its servers have room for is
+listed there too, and the JSON report carries its figures under `memory_warnings`. Text and JSON
+reports include each domain's status and start generation, including the planned lifecycle of a dry
+run.
 
 `--dry-run` verifies the archive and plans the restore without changing anything, and `--format
 json` prints the report, or the failure, as one JSON document. The Rust client sends the archive

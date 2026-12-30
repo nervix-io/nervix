@@ -23,7 +23,7 @@
 
 use error_stack::{Report, ResultExt as _};
 
-use super::*;
+use super::{wasm_guest_save::SealedGuestSave, *};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum WasmStateResetRuntimeError {
@@ -72,6 +72,17 @@ pub(crate) enum WasmStateResetRuntimeError {
     )]
     FreshBranch { processor: ModelName },
     #[error(
+        "failed to record a reset branch's guest-state generation of WASM processor '{}' at its \
+         parametrizer partition",
+        .processor.as_str()
+    )]
+    RecordBranchGeneration { processor: ModelName },
+    #[error(
+        "failed to end the guest state a reset replaced for WASM processor '{}'",
+        .processor.as_str()
+    )]
+    RetireSupersededGeneration { processor: ModelName },
+    #[error(
         "failed to restore WASM processor '{}' after its reset was aborted",
         .processor.as_str()
     )]
@@ -88,7 +99,6 @@ pub(crate) struct WasmStateResetPreparation {
     pub(super) scope: WasmStateResetScope,
     pub(super) branch_key: Option<BranchKey>,
     pub(super) published: bool,
-    pub(super) reason: nervix_models::WasmStateResetReason,
 }
 
 impl WasmStateResetPreparation {
@@ -98,7 +108,6 @@ impl WasmStateResetPreparation {
         scope: WasmStateResetScope,
         branch_key: nervix_models::RemoteBranchKey,
         published: bool,
-        reason: nervix_models::WasmStateResetReason,
     ) -> error_stack::Result<Self, WasmStateResetRuntimeError> {
         let branch_key = BranchKey::from_remote_key(branch_key).change_context_lazy(|| {
             WasmStateResetRuntimeError::InvalidBranchKey {
@@ -110,7 +119,6 @@ impl WasmStateResetPreparation {
             scope,
             branch_key,
             published,
-            reason,
         })
     }
 }
@@ -122,6 +130,8 @@ pub(super) struct PreparedWasmStateResetBranch {
     /// and the partition that decided this one ends a branch that runs under any other. Absent when
     /// neither the unit nor a partition named one.
     pub(super) incarnation: Option<u64>,
+    /// The lifetime every save of the branch's fresh guest names, the one the branch keeps.
+    pub(super) lifetime: nervix_branches::BranchLifetime,
     /// The first state of the branch's fresh guest. Absent when no fresh guest came up, and once a
     /// commit made it the branch's newest save.
     pub(super) initial_state: Option<Vec<u8>>,
@@ -175,8 +185,9 @@ impl PreparedWasmStateReset {
 
 impl BranchTemplate {
     /// Instantiate a selected branch without a saved state and capture the state its fresh guest
-    /// reports. The returned bytes stay in memory until a new generation has been published; this
-    /// method never writes them under the generation it is replacing.
+    /// reports, sealed as a save of the branch's `lifetime`, which a reset keeps. The returned
+    /// save stays in memory until a new generation has been published; this method never writes
+    /// it under the generation it is replacing.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -190,6 +201,7 @@ impl BranchTemplate {
         runtime: &Runtime,
         domain: &DomainName,
         key: Option<BranchKey>,
+        lifetime: nervix_branches::BranchLifetime,
     ) -> error_stack::Result<Vec<u8>, WasmStateResetRuntimeError> {
         let processor = self.owner.node.identifier.clone();
         let fresh = || WasmStateResetRuntimeError::FreshInitialization {
@@ -201,6 +213,7 @@ impl BranchTemplate {
                 domain,
                 key.clone(),
                 1,
+                BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await
@@ -270,26 +283,25 @@ impl BranchTemplate {
         let module = WasmBranchModule {
             processor: processor.clone(),
             branch: key,
+            lifetime,
             resource: ResourceId::new(domain.clone(), resource.clone(), *resource_version),
             file: file.clone(),
         };
         let init = module.branch_init(input_relay, &input_schema, &output_schemas);
         let mut live = compiled
-            .instantiate_branch(
-                runtime.executor(),
-                module,
-                *limits,
-                init,
-                execution_now,
-                None,
-            )
+            .instantiate_branch(&branch.executor, module, *limits, init, execution_now, None)
             .await
             .change_context_lazy(fresh)?;
-        live.guest
-            .save_state_in_context(nervix_wasm::WasmExecutionContext::new(execution_now))
+        let guest = live
+            .guest
+            .save_state_with_spare_capacity(
+                nervix_wasm::WasmExecutionContext::new(execution_now),
+                SealedGuestSave::SEAL_CAPACITY,
+            )
             .await
             .map_err(|error| live.module.guest_failure(error, None))
-            .change_context_lazy(fresh)
+            .change_context_lazy(fresh)?;
+        Ok(guest)
     }
 }
 
@@ -476,8 +488,9 @@ impl Runtime {
         Ok(())
     }
 
-    /// Make the first state of `branch`'s fresh guest the branch's newest save in the currently
-    /// published generation, unless an earlier commit of the reset did.
+    /// Make the first state of `branch`'s fresh guest the branch's newest save in `generation`, the
+    /// one the reset began for the branch, unless an earlier commit of the reset did. The save is
+    /// sealed with the lifetime the branch keeps through the reset.
     ///
     /// The save counts at once, as the one after any callback does. A reset whose owner is lost
     /// before the first copy starts the new lifetime empty again, which is the same state.
@@ -494,14 +507,15 @@ impl Runtime {
         processor: &ModelName,
         unit: Unit,
         branch: &mut PreparedWasmStateResetBranch,
+        generation: WasmStateGeneration,
     ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
         let Some(bytes) = branch.initial_state.take() else {
             return Ok(());
         };
-        match self.fresh_wasm_state(domain, processor, unit, branch.key.clone()) {
+        match self.fresh_wasm_state(domain, processor, unit, branch.key.clone(), generation) {
             Ok(state) => {
                 let _publication = self.backup_publication(domain);
-                state.save(bytes);
+                state.save(bytes, branch.lifetime);
                 Ok(())
             }
             Err(error) => {
@@ -511,8 +525,8 @@ impl Runtime {
         }
     }
 
-    /// The state of the branch `key` in the currently published generation, in the history in which
-    /// this node's own run forms its state. The node must still own the unit.
+    /// The state of the branch `key` in `generation`, the one the reset began for it, in the history
+    /// in which this node's own run forms its state. The node must still own the unit.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -526,19 +540,13 @@ impl Runtime {
         processor: &ModelName,
         unit: Unit,
         key: Option<BranchKey>,
+        generation: WasmStateGeneration,
     ) -> error_stack::Result<Arc<ReplicatedWasmProcessorState>, WasmStateResetRuntimeError> {
         let failed = || WasmStateResetRuntimeError::FreshBranch {
             processor: processor.clone(),
         };
         let placement = self
-            .run_state_placement_for_unit(
-                domain,
-                RuntimeStateKind::WasmProcessor,
-                ModelKind::WasmProcessor,
-                processor,
-                unit,
-                key,
-            )
+            .run_wasm_state_placement_for_branch(domain, processor, unit, key, Some(generation))
             .change_context_lazy(failed)?;
         let state = self
             .replicated_wasm_processor_state(placement)

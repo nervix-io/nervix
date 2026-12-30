@@ -6,7 +6,9 @@
 
 mod cluster_status;
 mod command_reports;
+mod domain_memory;
 mod inspection;
+mod memory_warnings;
 mod notices;
 mod server;
 mod state_change;
@@ -24,6 +26,9 @@ fn ruby_boundary_preserves_kinds_values_views_and_interruptible_waits() {
     inspection::check(&ruby).assured("inspection views preserve their metadata and native owners");
     command_reports::check(&ruby).assured("every report keeps its facts in its Ruby views");
     state_change::check(&ruby).assured("a state change report keeps every fact in its Ruby views");
+    memory_warnings::check(&ruby).assured("memory warnings keep every fact in their Ruby views");
+    domain_memory::check(&ruby)
+        .assured("a domain memory report keeps every fact in its Ruby views");
     cluster_status::check(&ruby).assured("a cluster status keeps every fact in its Ruby view");
     notices::check(&ruby).assured("notices read their level, kind, text and reported error");
     let cases = [

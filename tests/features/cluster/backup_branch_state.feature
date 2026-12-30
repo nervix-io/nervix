@@ -88,10 +88,10 @@ Feature: Deduplicator and window state in backup archives
     Then the current leader node is saved as placeholder "leader"
     # Leave 4 MiB plus 128 KiB, enough for the writer alone but short of the writer and the
     # checkpoint's three 64 KiB segments and framing: the capture waits for its share.
-    When bulk memory on every node keeps only "4325376" bytes free
+    When quiesce memory on every node keeps only "4325376" bytes free
     And the CLI begins backing up "domain {{domain}} --timeout 60s" from node "{{leader}}" into "accepted.nvxb" in the background
     Then the background CLI backup remains pending for "3s"
-    When bulk memory on every node is released
+    When quiesce memory on every node is released
     Then the background CLI backup finishes
     And the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     When the CLI describes backup archive "accepted.nvxb" as json
@@ -300,10 +300,10 @@ Feature: Deduplicator and window state in backup archives
       | 1            | 0             |
       | 3            | 1             |
 
-  # Each branch of a window saves its rows as the domain stops, and every save takes Bulk memory.
+  # Each branch of a window saves its rows as the domain stops, and every save takes quiesce memory.
   # With the periodic snapshot ten minutes away, that save is the only copy a stopped cut can read,
   # so one that finds the memory full waits for room instead of leaving its branch out.
-  Scenario Outline: A stopped cut holds every branch's window when Bulk memory is full as STOP saves them on <cluster_size> nodes
+  Scenario Outline: A stopped cut holds every branch's window when quiesce memory is full as STOP saves them on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -353,14 +353,14 @@ Feature: Deduplicator and window state in backup archives
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "running.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
-    When bulk memory on every node keeps only "1" bytes free
+    When quiesce memory on every node keeps only "1" bytes free
     And these Plexus commands begin executing in the background
       """
       STOP;
       """
-    Then within "30s" a charge waits for bulk memory on node "{{window_owner}}"
+    Then within "30s" a charge waits for quiesce memory on node "{{window_owner}}"
     And the background Plexus execution is still running after "3s"
-    When bulk memory on every node is released
+    When quiesce memory on every node is released
     Then the background Plexus execution succeeds
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "stopped.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"

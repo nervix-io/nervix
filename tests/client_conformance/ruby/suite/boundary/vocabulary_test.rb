@@ -137,6 +137,30 @@ module RubySuite
           NX::OwnershipStateComponent::ICEBERG_STAGED_ROWS => 13,
           NX::OwnershipStateComponent::RATE_LIMIT_ALLOWANCES => 14,
         },
+        NX::PlanBasis => {
+          NX::PlanBasis::REQUEST => 1,
+          NX::PlanBasis::MAXIMUM => 2,
+        },
+        NX::MemoryRoomBound => {
+          NX::MemoryRoomBound::DATA => 1,
+          NX::MemoryRoomBound::AVAILABLE_RAM => 2,
+          NX::MemoryRoomBound::CONTROL_GROUP => 3,
+        },
+        NX::PhysicalMemoryClass => {
+          NX::PhysicalMemoryClass::HOST => 1,
+          NX::PhysicalMemoryClass::GPU => 2,
+        },
+        NX::LimitedResource => {
+          NX::LimitedResource::WINDOW_STATE => 1,
+          NX::LimitedResource::CARRIED_STATE => 2,
+          NX::LimitedResource::GUEST_MEMORY => 3,
+          NX::LimitedResource::GUEST_TABLES => 4,
+        },
+        NX::UncountedReason => {
+          NX::UncountedReason::WITHOUT_SERVER => 1,
+          NX::UncountedReason::UNANSWERED => 2,
+          NX::UncountedReason::NOT_INSTALLED => 3,
+        },
         NX::FailureKind => {
           NX::FailureKind::INVALID_ARGUMENT => 1,
           NX::FailureKind::CONNECT => 2,
@@ -167,6 +191,13 @@ module RubySuite
           NX::Disposition::USER_NOT_FOUND => 10,
           NX::Disposition::PASSWORD_TOO_SHORT => 11,
           NX::Disposition::PASSWORD_TOO_LONG => 12,
+          NX::Disposition::UNCHANGED => 13,
+          NX::Disposition::USER_ACCESS_SELF_TARGET => 14,
+          NX::Disposition::LAST_ENABLED_USER => 15,
+        },
+        NX::UserAccessStatus => {
+          NX::UserAccessStatus::ENABLED => 1,
+          NX::UserAccessStatus::DISABLED => 2,
         },
         NX::UploadFailure => {
           NX::UploadFailure::INVALID_STREAM => 1,
@@ -333,6 +364,8 @@ module RubySuite
           NX::SubmissionRowResult::ACK_TIMED_OUT => 1,
           NX::SubmissionRowResult::REJECTED => 2,
           NX::SubmissionRowResult::INTERRUPTED => 3,
+          NX::SubmissionRowResult::THROTTLED => 4,
+          NX::SubmissionRowResult::NOT_TAKEN => 5,
         },
         NX::Uncertainty => {
           NX::Uncertainty::OWNER_LOST => 2,

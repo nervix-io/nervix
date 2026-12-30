@@ -137,6 +137,12 @@ envelope = "This implementation maps payloads; it declares no additional per-rec
 mirror = "The ClickHouse connector inserts mapped rows into an existing table; its client declares TCP keep-alive and HTTP pool idle-reuse intervals. It declares no change-data-capture or query ingestor."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 
+[entity."ELASTICSEARCH INDEX"]
+emit_headers = "The emitter uses the named client's mounted credential. Field mappings contain document data."
+envelope = "DOCUMENT ID supplies create metadata separately from document VALUES."
+mirror = "Nervix appends to a provisioned index and settles each Bulk create independently. See [Elasticsearch emission](emitters.md#elasticsearch)."
+properties = "Document fields belong in VALUES."
+
 [entity."POSTGRES TABLE"]
 emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
@@ -153,6 +159,12 @@ properties = "This entity declares no typed PROPERTIES block; any encoded record
 emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
 mirror = "The MongoDB connector writes mapped documents to a collection; MongoDB can create it on the first write. The connector declares no change-stream ingestor."
+properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
+
+[entity."SNOWFLAKE TABLE"]
+emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
+envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
+mirror = "The Snowflake connector appends mapped rows to an existing table, one statement of the Snowflake SQL API for each batch. It declares no query or stream ingestor. See [Snowflake emission](emitters.md#snowflake)."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 
 [entity."ICEBERG TABLE"]
@@ -181,7 +193,6 @@ written = "Once the acknowledgement is written to the connection. AMQP does not 
 
 [rate_limit]
 paced = "The entity reads on its `EVERY` cadence, which already decides how often it reads."
-pause_and_skip = "Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors."
 pause_and_skip_return = "Reads the delivery mode's batch and returns excess messages unconsumed on `PAUSE` (supports both counting and measured `PAUSE`). `SKIP` clauses consume excess messages as `THROTTLED` errors."
 pause_in = "Acknowledged modes accept both `PAUSE` and `SKIP`. Other modes accept `SKIP` only."
 skip_only = "Every excess message becomes a `THROTTLED` error; `PAUSE` is refused."

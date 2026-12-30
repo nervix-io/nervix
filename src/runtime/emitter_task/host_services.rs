@@ -33,7 +33,7 @@ use nervix_connector::{
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::{Executor, HeldLine};
-use nervix_models::{HeldMemoryHolder, MessageErrorClass, ModelKind, NodeRef};
+use nervix_models::{BufferName, HeldMemoryHolder, MessageErrorClass, ModelKind, NodeRef};
 use nervix_primitives::{
     sync::{CancellationToken, atomic::Ordering},
     time::Instant,
@@ -197,17 +197,17 @@ impl nervix_connector::EmitterPayloadObserver for EmitterConnectorContext {
 }
 
 impl EmitterBoundedExecution for EmitterConnectorContext {
+    /// The node's executor, which the emitter's quiesce does not engage. What the connector
+    /// reserves through it counts for the emitter.
     fn executor(&self) -> Executor {
-        self.runtime.executor().clone()
+        self.runtime
+            .executor()
+            .counting_for(self.executor.held_memory())
     }
 
-    fn held_buffer_line(&self) -> Option<HeldLine> {
-        Some(
-            self.runtime
-                .executor()
-                .held_memory()
-                .line(HeldMemoryHolder::Emitters),
-        )
+    fn held_buffer_line(&self, buffer: BufferName) -> Option<HeldLine> {
+        let counted = self.runtime.buffer_memory(&self.registry_key(), buffer);
+        Some(counted.line(HeldMemoryHolder::Emitters))
     }
 }
 
