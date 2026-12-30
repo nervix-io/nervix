@@ -355,15 +355,6 @@ impl OwnerTransition {
         self.inherited_catalog.is_finished()
     }
 
-    #[cfg(test)]
-    pub(super) fn has_finished_catalogs(&self) -> bool {
-        self.inherited_catalog.is_finished()
-            && self
-                .catalogs
-                .values()
-                .all(|catalog| matches!(catalog, ClaimCatalog::Finished { .. }))
-    }
-
     /// Follows a newly applied schedule that keeps this owner. From now on `keepers` may keep state
     /// of the branches, and nobody waits any longer for a node that runs none of their parts.
     pub(super) fn reschedule(&mut self, keepers: Arc<BranchStateKeepers>) {
