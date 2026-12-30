@@ -311,9 +311,15 @@ async fn store_lifecycle(
         // back with the keys of an earlier lifecycle.
         return LifecycleSaveEnd::Stored { revision };
     };
+    let executor = nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "a key's claim and its forget store their unit's lifecycle once each; the record path \
+         does not invoke it",
+        runtime.executor_for_unit(&placement.unit_ref())
+    );
     let encoded = waits
         .run_until_cancelled_owned(encode_lifecycle(
-            runtime.executor(),
+            &executor,
             placement.checkpoint_lineage.clone(),
             revision,
             branches,
@@ -375,7 +381,7 @@ async fn encode_lifecycle(
     let mut cooperative = CooperativeUnits::new();
     for branch in &branches {
         cooperative.item().await;
-        footprint.add(&branch.key).ok_or_else(too_large)?;
+        footprint.add(branch).ok_or_else(too_large)?;
     }
     if let Some(transition) = &transition {
         footprint.add_transition(transition).ok_or_else(too_large)?;

@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** A command's typed disposition, its message and diagnostics, the outcomes of the
 //!   statements of a multi-statement command, and the transaction binding, admitted operation,
-//!   typed transaction or WASM-state inspection, typed resource description, backup archive
-//!   summary, and drop, stop and sync reports a command reports.
+//!   typed transaction or WASM-state inspection, typed resource description, domain memory report,
+//!   backup archive summary, and drop, stop and sync reports a command reports.
 //! - **Depends on.** The vocabulary for transaction status, admission, preview identity and
 //!   inspections, cluster node names and service URLs, and consensus for the ways a reused
 //!   execution reference can conflict and for the diagnostics its durable records keep.
@@ -28,7 +28,7 @@ use nervix_consensus::{
     TransactionDiagnostic,
 };
 use nervix_models::{
-    BackupArchiveSummary, ClusterNodeName, DomainNodeRef, DropReport, MemoryWarnings,
+    BackupArchiveSummary, ClusterNodeName, DomainMemory, DomainNodeRef, DropReport, MemoryWarnings,
     NodeServiceUrl, ResourceDescription, RestoreReport, StateChangeReport,
     StateInspectionRejection, StopReport, SyncReport, TransactionInspection,
     TransactionOperationAdmission, TransactionPreviewIdentity, TransactionStatus, UserName,
@@ -43,12 +43,18 @@ pub(in crate::application) enum CommandDisposition {
         /// The statement found the entity it creates already present and changed nothing.
         already_existed: bool,
     },
+    /// The command was permitted and succeeded because the target already had the requested state.
+    Unchanged,
     /// The command failed definitively; the message and diagnostics say why.
     Failed,
-    /// A password change named an account that did not exist.
+    /// A password or user access change named an account that did not exist.
     UserNotFound(UserName),
     /// A password change was refused before it could prepare a credential.
     PasswordProfileRefused(PasswordProfileRefusal),
+    /// A user access change or restore attempted to disable the submitting user.
+    UserAccessSelfTarget(UserName),
+    /// A user access change or restore would leave zero enabled accounts.
+    LastEnabledUser,
     /// The command needs the writable cluster leader, and this node cannot act as it: another
     /// node leads, no leader is known, or this node could not confirm its lease. Nothing was
     /// admitted.
@@ -315,6 +321,9 @@ pub(in crate::application) struct CommandResult {
     pub(in crate::application) inspection: Option<Box<TransactionInspection>>,
     pub(in crate::application) entity_labels: Option<Box<nervix_models::EntityLabelsInspection>>,
     pub(in crate::application) node_inspection: Option<Box<nervix_models::NodeInspection>>,
+    /// What the graph of a described domain is planned to hold in memory, and what it holds on
+    /// each server.
+    pub(in crate::application) domain_memory: Option<Box<DomainMemory>>,
     pub(in crate::application) state: Option<Box<RenderedStateInspection>>,
     /// The versions, entries and bindings a resource description read.
     pub(in crate::application) resource: Option<Box<ResourceDescription>>,
@@ -358,6 +367,7 @@ impl CommandResult {
             inspection: None,
             entity_labels: None,
             node_inspection: None,
+            domain_memory: None,
             state: None,
             resource: None,
             backup: None,

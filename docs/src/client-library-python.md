@@ -301,6 +301,43 @@ planned for all of them together. `crowded` lists each `CrowdedParametrizer` who
 {{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:memory_warnings}}
 ```
 
+### Read A Domain's Memory
+
+`outcome.domain_memory` holds a `DomainMemory` after `DESCRIBE DOMAIN`: what the domain's graph asks for,
+what limits it and what it holds now, on every server at once ([Read What A Graph
+Holds](memory-planning.md#read-what-a-graph-holds)). It is `None` for every other statement, and when the
+plan could not be calculated, which the message then says.
+
+A measured figure is a `MeasuredMemory`: its `bytes`, and `at_least` when something it stands for was not
+measured. `None` and `0` are different answers. A buffer whose `held_bytes` is `None` was not measured,
+and one with `0` was measured and is empty.
+
+`graph_nodes` lists every graph node that has a plan or holds something. Each `GraphNodeMemory` has its
+`entity_kind` as Plexus names it, its `entity`, its `plan` and its `totals`, one `MemoryTotal` for each
+`PhysicalMemoryClass`. A `GraphNodePlan` has the `request_bytes` of one running copy, or `None` where the
+statement writes no `MEMORY REQUEST`, what is `planned` for all copies with the `basis` of that figure,
+and the `maximum` they can hold. `servers` shows the same graph node on each server: what is `planned`
+there, or `None` where nothing is, as on a server that keeps a replica, and its `holdings`, which are
+`None` when the server gave no answer.
+
+One `GraphNodeHoldings` is what the graph node holds in one memory of the server. `own_bytes` are its
+alone. `shared_bytes` are data it keeps by reference, which other graph nodes can keep too. Each
+`LimitedUse` in `limits` has the `limit_bytes` of one running copy beside the `copies` that run, the
+`used_bytes` of all of them and the `fullest_bytes` of the fullest one. Each `ConnectorBuffer` in
+`buffers` has its `held_bytes`, or says in `bounded_by` what bounds it where nobody measures it.
+
+`servers` lists each server with a `reading`, or with the reason it is `unavailable`. A `ServerReading`
+has the `held_bytes` of all domains, the `data_limit_bytes`, the `room` that is left and, in `memories`,
+what this domain holds in each memory of the server. Data that several graph nodes keep counts for each
+of them and once for the server, so a server can hold less than its graph nodes add up to. `totals` adds
+the servers up. `branches` has the live branches of each parametrizer beside its `max_branches`, and the
+partitions nobody `counted`, and `crowded` is the list the memory warnings have. The object outlives the
+outcome.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:domain_memory}}
+```
+
 ### Inspect Materialized State
 
 `outcome.state_inspection` returns an independently retained `Inspection`, or `None` when the
@@ -741,7 +778,7 @@ for the statements.
 
 ## Errors
 
-`AuthenticationRevokedError` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `USER_NOT_FOUND`, `PASSWORD_TOO_SHORT` and `PASSWORD_TOO_LONG` describe definitive password-change refusals.
+`AuthenticationRevokedError` means the credential that opened the session was superseded or the account was disabled. Open a fresh session with the current password once the account is enabled before using it again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `USER_NOT_FOUND`, `PASSWORD_TOO_SHORT`, `PASSWORD_TOO_LONG`, `USER_ACCESS_SELF_TARGET`, and `LAST_ENABLED_USER` describe definitive user-management refusals, while `UNCHANGED` reports a permitted access-status request that already matched the account's current status. `UserAccessStatus` reports `ENABLED` or `DISABLED`.
 
 Every failure raises one subclass of `ClientError`, named after its `kind`, a `FailureKind`. Branch on
 the class or the kind, never on the message, which is the whole chain of the failure's report (N-3).

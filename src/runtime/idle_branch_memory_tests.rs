@@ -43,6 +43,7 @@ use super::{
     string_branch_key,
 };
 use crate::{
+    memory_accounts::MemoryAccounts,
     metrics::{DeliveryObservation, NodeBatchMetricsSpec, RelayMetricsHandle, RuntimeMetrics},
     runtime_ack::{AckRootTracker, AckSet},
 };
@@ -115,7 +116,7 @@ fn idle_branch_metrics_allocation_is_bounded_and_counted() {
     let total_u64 = u64::try_from(total).expect("total fits u64");
 
     let held = HeldMemory::new();
-    let metrics = RuntimeMetrics::with_held_memory(&held);
+    let metrics = RuntimeMetrics::counting_in(MemoryAccounts::of_node(&held));
     let domain = DomainName::parse("chaos_rows").expect("valid domain");
     let node = ClusterNodeName::parse("worker").expect("valid node");
     let ingestor = ModelName::parse("rows_in").expect("valid ingestor");
@@ -415,6 +416,7 @@ async fn idle_junction_branch_task_allocation_is_bounded_and_counted() {
             key.clone(),
             ProcessorBranchLifetime::Appeared,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await

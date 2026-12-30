@@ -830,8 +830,8 @@ one operation into the transaction, the typed inspection, WASM state, or resourc
 describing statement produced, the summary of a backup's archive or the report of a restore, the
 [drop report or stop report](#drop-and-stop-reports) of a command that dropped entities or stopped a
 domain, the [state change report](#state-change-report) of a statement that changed state rows, the
-[sync report](#sync-reports) of a `SYNC`, and the [memory warnings](#memory-warnings) of a change its
-servers may lack the memory for.
+[sync report](#sync-reports) of a `SYNC`, the [memory warnings](#memory-warnings) of a change its
+servers may lack the memory for, and the [memory report](#domain-memory) of a `DESCRIBE DOMAIN`.
 
 Before interpreting any outcome, the client checks that its execution reference equals the
 request's. A matching transport request identity alone does not establish that the outcome belongs
@@ -1030,9 +1030,10 @@ The first reply is itself rebuilt from the durable record, so the reply to the o
 the reply to a repetition are identical except for their origin. The record keeps the disposition,
 message, diagnostics, per-statement outcomes, transaction status, operation admission, the
 archive summary of a completed backup, the report of a restore, the drop and stop reports, and the
-[memory warnings](#memory-warnings). It does not keep the typed inspection, WASM state, or resource
-description that a describing statement returns, because those statements are reads and record
-nothing, nor the report of a `DELETE ... STATE`, of an `UPDATE ... STATE` or of a `SYNC`, which
+[memory warnings](#memory-warnings). It does not keep the typed inspection, WASM state, resource
+description or [memory report](#domain-memory) that a describing statement returns, because those
+statements are reads and record nothing, nor the report of a `DELETE ... STATE`, of an
+`UPDATE ... STATE` or of a `SYNC`, which
 record nothing either: a [sync report](#sync-reports) travels only in the reply of the request that
 waited for it.
 
@@ -3300,7 +3301,7 @@ return one typed `CommandOutcome.user_inspection` (`UserInspection` wrapping a r
 `UserInspectionBody` union) independently of the requested `FORMAT TEXT` or `FORMAT JSON` message:
 
 - `UserDirectoryPage`: the applied `revision`, strictly ascending `users` (`UserDirectoryEntry` with
-  canonical `name` and required `UserAccessStatus`, currently `Enabled`), and optional `next_after`
+  canonical `name` and required `UserAccessStatus`, `Enabled` or `Disabled`), and optional `next_after`
   matching the last entry of a non-empty page when more entries remain.
 - `CurrentUserInspection`: the authenticated session's own canonical `current_user`, kept distinct
   from any inspected target name.
@@ -3374,19 +3375,18 @@ ascending order of their entity's kind's text and name and then of their `StopCu
 and a kind at most once and never with a count of zero. Every request that joined one stop receives
 the same report. A `STOP` that was refused, cancelled or withdrawn carries none.
 
-`StopCutKind` first names the states of motion work was cut in: `NodeWorkInMotion` counts the
-steps a node had in hand and the batches it had queued, collected or buffered for a route,
-`RelayBatchesInMotion` the batches a relay was still delivering, `RelayAdmitting` a relay that took a
-batch as its node looked at what the domain held, `EmitterRecordsInMotion` the records an emitter
+`StopCutKind` first names the states of motion work was cut in: `NodeWorkInMotion` counts the steps
+a node had in hand and the batches it had queued, collected or buffered for a route,
+`RelayBatchesInMotion` the batches a relay was still delivering, `RelayAdmitting` a relay that took
+a batch as its node looked at what the domain held, `EmitterRecordsInMotion` the records an emitter
 held to publish and its connector had not confirmed, the records of a publish on the wire included,
-and `PublishOnTheWire` the publish attempts on the wire. An enforced stop can carry each of them, and
-a completed one `RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its drain
-had rested. The other kinds are held work that has no saved form yet and an ingestor's discarded
-pause buffer. Each kind names what its count is, and the counts of the states of motion overlap: one
-record whose publish is on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one
-`PublishOnTheWire`. A reader reports each count under its own kind and never adds the counts of
-different kinds together. [Stopping A Domain](domains-and-time.md#stopping-a-domain) owns what each
-state counts.
+and `PublishOnTheWire` the publish attempts on the wire. An enforced stop can carry each of them,
+and a completed one `RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its
+drain had rested. The other kinds are held work and an ingestor's discarded pause buffer. Each kind
+names what its count is, and the counts of the states of motion overlap: one record whose publish is
+on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one `PublishOnTheWire`. A
+reader reports each count under its own kind and never adds the counts of different kinds together.
+[Stopping A Domain](domains-and-time.md#stopping-a-domain) owns what each state counts.
 
 The message of either answer is rendered from the same value, so a client reads the tables and shows
 the message. Every entity and node name, domain and execution reference is validated as the
@@ -3551,6 +3551,50 @@ a `max_branches` of zero, a union without its value and an undeclared value. In 
 servers, parametrizers or copies that are out of order or listed twice, and a plan whose parts describe none,
 such as a holding of a parametrizer its units serve no branches of. Counts and bytes use unsigned 64-bit
 integers.
+
+## Domain Memory
+
+A single-statement `DESCRIBE DOMAIN` returns `CommandOutcome.domain_memory`. The `DomainMemory` says what is
+planned for the domain's graph and what each server measured when the node that answered asked it. [Read
+What A Graph Holds](./memory-planning.md#read-what-a-graph-holds) owns what the figures mean. The field is
+absent for every other command, and when the plan could not be calculated, which the message then says.
+
+`plans` has the `NodeMemoryPlan` of every graph node that something is planned for, in the form a [memory
+assessment](#memory-warnings) carries it. `crowded` has the parametrizers whose input has more partitions
+than `max_branches`. `branches` has every parametrizer with the branches that live under it: a
+`CountedBranches`, whose `uncounted` partitions each give their reason, or `NoBranchRuns` while the domain
+is stopped. `servers` has every server that runs a part of the graph, keeps a replica of it in memory or
+holds something for it, with a `DomainHoldings` or, when it gave no answer, a `DomainHoldingsUnavailable`
+with the reason. What such a server answered before is not sent. `DomainHoldingsUnavailable.replicas` names
+the graph nodes whose rows the server keeps as a replica, because no plan names a server for that.
+
+A `DomainHoldings` has the server's `NodeMemoryReading`, which covers every domain, what this domain holds in
+each physical memory of the server, and a `GraphNodeHoldings` for each graph node and each memory. A
+`GraphNodeHoldings` keeps apart what nothing else holds, `own_bytes`, and what the graph node keeps by
+reference, `shared_bytes`. `limited` has the resources with a limit of their own, each with its limit for one
+running copy beside what the copies use. `buffers` has the buffers of the connector: a `MeasuredBuffer` with
+its bytes, zero included, or an `UnmeasuredBuffer` with what its connector declares about its size.
+
+Only what a server measured is on the wire. A reader works out the rest, and every reader does it alike:
+
+- A graph node holds its own and its shared bytes together in one memory, and the sum of those in several.
+  The figure is `at_least` when a buffer of its connector is not measured, or when one of its servers gave
+  no answer, whether that server runs a part of it or keeps a replica.
+- What the domain holds on a server is the entry in `memories`, never the sum of the graph nodes. Memory that
+  several graph nodes keep counts for each of them and once for the server.
+- What the domain holds on the cluster is the sum of `memories` over the servers that answered. It is
+  `at_least` when one of those figures is, or when a server gave no answer.
+- A server that answered, and that a plan names, holds nothing for the graph node when it lists nothing for
+  it. A graph node that no server runs holds nothing either.
+
+The message is rendered from the same value, so a client reads the tables and shows the message. Plans keep
+the order the graph is planned in. Parametrizers and servers come in name order, a graph node's rows in the
+order of its kind's text, its name and the memory, `replicas` in the order of the kind's text and the name,
+and memories with the RAM first, then whole GPUs, then GPU instances. The receiver refuses an entry that is
+out of its order or listed twice, a `max_branches` or a number of partitions of zero, a GPU identifier the
+driver would not give, a union without its value and an undeclared value. It also refuses a report whose
+measured bytes and copies add up to more than 64 bits hold, so a reader can add any of them without a check.
+Large reports use the ordinary reply-transfer and `ReplyTooLarge` contracts.
 
 ## State Inspection Envelope
 

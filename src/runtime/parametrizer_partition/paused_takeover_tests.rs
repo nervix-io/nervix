@@ -288,6 +288,7 @@ async fn a_pause_without_a_copy_holds_no_key_back() {
             .await
             .assured("a pause refuses no record that is already in the domain");
 
+        node.take_keys_over(moving.claimant).await;
         moving.has_moved(&node).await;
         node.pause_and_begin_copy();
         assert_eq!(
@@ -373,8 +374,8 @@ async fn no_takeover_begins_while_a_node_copies_the_paused_domain() {
         .assured("a partition that takes nothing over waits for no turn");
 }
 
-/// A partition is waiting for the former one to forget a key when its node begins its copy. The
-/// copy waits for that answer alone: the partition reads no list of keys to take over any more.
+/// A partition has taken over a key when its node begins its copy. Its separate forget worker may
+/// finish beside the copy, which must still find the branch on the claimant and nowhere else.
 #[nervix_primitives::test]
 async fn a_takeover_under_way_ends_with_the_forget_in_hand_when_its_node_begins_its_copy() {
     let (node, moving) = KeyToMove::start().await;
@@ -397,17 +398,10 @@ async fn a_takeover_under_way_ends_with_the_forget_in_hand_when_its_node_begins_
         !node.holds(moving.holder, &moving.key).await,
         "the former partition was asked before the copy, so it forgets the key"
     );
-    let read_catalog = node
-        .owner(moving.claimant, |owner| {
-            let transition = owner.transition.as_ref();
-            transition
-                .assured("the count change has not ended")
-                .has_finished_catalogs()
-        })
-        .await;
-    assert!(
-        !read_catalog,
-        "the partition went on to read which keys the former one holds"
+    assert_eq!(
+        node.copied_branches(moving.claimant).await,
+        HashSet::from_iter([moving.key.clone()]),
+        "the copy keeps the branch on its claimant"
     );
 }
 

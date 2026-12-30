@@ -274,6 +274,43 @@ bytes and counts keep unsigned bits.
 {{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:memory_warnings}}
 ```
 
+### Read A Domain's Memory
+
+`outcome.domainMemory()` returns a `DomainMemory` record after `DESCRIBE DOMAIN`: what the domain's graph
+asks for, what limits it and what it holds now, on every server at once ([Read What A Graph
+Holds](memory-planning.md#read-what-a-graph-holds)). It returns `null` for every other statement, and when
+the plan could not be calculated, which the message then says.
+
+A measured figure is a `MeasuredMemory`: its `bytes()`, and `atLeast()` when something it stands for was
+not measured. `null` and `0` are different answers. A buffer whose `heldBytes()` is `null` was not
+measured, and one with `0` was measured and is empty.
+
+`graphNodes()` lists every graph node that has a plan or holds something. Each `GraphNodeMemory` has its
+`entityKind()` as Plexus names it, its `entity()`, its `plan()` and its `totals()`, one `MemoryTotal` for
+each `PhysicalMemoryClass`. A `GraphNodePlan` has the `requestBytes()` of one running copy, or `null`
+where the statement writes no `MEMORY REQUEST`, what is `planned()` for all copies with the `basis()` of
+that figure, and the `maximum()` they can hold. `servers()` shows the same graph node on each server: what
+is `planned()` there, or `null` where nothing is, as on a server that keeps a replica, and its
+`holdings()`, which are `null` when the server gave no answer.
+
+One `GraphNodeHoldings` is what the graph node holds in one memory of the server. `ownBytes()` are its
+alone. `sharedBytes()` are data it keeps by reference, which other graph nodes can keep too. Each
+`LimitedUse` in `limits()` has the `limitBytes()` of one running copy beside the `copies()` that run, the
+`usedBytes()` of all of them and the `fullestBytes()` of the fullest one. Each `ConnectorBuffer` in
+`buffers()` has its `heldBytes()`, or says in `boundedBy()` what bounds it where nobody measures it.
+
+`servers()` lists each server with a `reading()`, or with the reason it is `unavailable()`. A
+`ServerReading` has the `heldBytes()` of all domains, the `dataLimitBytes()`, the `room()` that is left
+and, in `memories()`, what this domain holds in each memory of the server. Data that several graph nodes
+keep counts for each of them and once for the server, so a server can hold less than its graph nodes add
+up to. `totals()` adds the servers up. `branches()` has the live branches of each parametrizer beside its
+`maxBranches()`, and the partitions nobody `counted()`, and `crowded()` is the list the memory warnings
+have. The records are copies, so they outlive the outcome, and their bytes and counts keep unsigned bits.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:domain_memory}}
+```
+
 ### Inspect Materialized State
 
 `Outcome.stateInspection()` returns an independently retained `Nervix.Inspection`, or `null` when
@@ -613,7 +650,7 @@ well as the report.
 
 ## Errors
 
-`AuthenticationRevokedException` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `USER_NOT_FOUND`, `PASSWORD_TOO_SHORT` and `PASSWORD_TOO_LONG` describe definitive password-change refusals.
+`AuthenticationRevokedException` means the credential that opened the session was superseded or the account was disabled. Open a fresh session with the current password once the account is enabled before using it again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `USER_NOT_FOUND`, `PASSWORD_TOO_SHORT`, `PASSWORD_TOO_LONG`, `USER_ACCESS_SELF_TARGET`, and `LAST_ENABLED_USER` describe definitive user-management refusals, while `UNCHANGED` reports a permitted access-status request that already matched the account's current status. `UserAccessStatus` reports `ENABLED` or `DISABLED`.
 
 Every classified failure derives from `ClientException`. Its `kind()`, optional execution reference
 and optional open refusal let the application branch on typed information. Its message preserves

@@ -46,6 +46,7 @@ fn view(report: StateChangeReport) -> crate::state_change::StateChangeReport {
         stop_report: None,
         state_change: Some(Box::new(report)),
         memory_warnings: None,
+        domain_memory: None,
         cluster_status: None,
         sync_report: None,
         user_inspection: None,

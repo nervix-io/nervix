@@ -325,6 +325,20 @@ the views, the JVM and Python properties read them back through JNI and pyo3, an
 tests read every bound and basis. The bindings expose no transaction inspection, so the plan behind a
 warning is in the text of `DESCRIBE TRANSACTION` there.
 
+`Outcome::domain_memory()` supplies the retained memory report of a described domain. Every native binding
+exposes the same facts: what the domain holds in each class of memory; each server with its reading, its room
+and each physical memory, or with the reason it gave no answer; each graph node with its request, its plan,
+what it holds in all and what it holds on each server, with its own and shared bytes, its limits beside their
+use and its connector's buffers; the live branches of each parametrizer with the partitions nobody counted;
+and the crowded parametrizers. The shared view joins plans and measurements and derives every sum from the
+vocabulary's own arithmetic, so no binding adds bytes up. It keeps three absences apart: a graph node without
+a request, a server without an answer and a buffer without a measurement are absent in the host's own way,
+never zero and never empty. It leaves out what only the plan of a transaction needs, the runs of equal units
+and every single holding, which the text of the command shows. The registered host property rebuilds what
+every server holds from the views and compares every other figure with the report. The C, Python and JVM
+properties and the Ruby owner test read each fact that `nervix_arbitrary::domain_memory_facts` spells out back
+through their own boundary.
+
 `Outcome::state_inspection()` supplies the existing owned `Inspection`. Its state is the
 verified `StateInspection`, and its cached JSON is that envelope's lossless serialization.
 Bindings retain this owner for flat `Table` (`StateTablePage`: table name, returned row count,

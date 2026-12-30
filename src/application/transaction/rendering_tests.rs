@@ -324,6 +324,7 @@ fn planned_output(limit: u64) -> MemoryAssessment {
             runs: vec![PlannedUnitRun {
                 range: PlannedUnitRange::Single,
                 branches: BTreeMap::new(),
+                partitions: BTreeMap::new(),
                 servers: BTreeMap::from([(
                     server.clone(),
                     UnitsOnServer {

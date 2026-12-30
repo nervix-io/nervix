@@ -214,6 +214,7 @@ mod tests {
                 key: BranchKey::to_remote_key(&Some(key(fields))),
                 incarnation: 1,
                 standing: BranchTableStanding::Living,
+                wasm: nervix_models::BranchWasmStates::none(),
             })
             .collect();
         let owner = ClusterNodeName::parse("node-1").expect("a valid test node");

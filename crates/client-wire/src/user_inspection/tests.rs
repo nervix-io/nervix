@@ -50,7 +50,7 @@ pub(crate) fn directory_sample() -> UserInspection {
             vec![
                 UserDirectoryEntry {
                     name: name("alex"),
-                    status: UserAccessStatus::Enabled,
+                    status: UserAccessStatus::Disabled,
                 },
                 UserDirectoryEntry {
                     name: name("default"),
@@ -200,7 +200,23 @@ fn every_user_inspection_variant_round_trips_wire_and_json_at_boundary_revisions
     }
 
     for &status in ALL_USER_ACCESS_STATUSES {
-        assert_eq!(status, UserAccessStatus::Enabled);
+        let sample = UserInspection::Description(
+            UserDescription::new(name("sam"), status, 1, exact_labels(), policy())
+                .assured("description"),
+        );
+        assert_eq!(
+            round_trip(
+                sample.clone(),
+                CommandDisposition::Completed {
+                    already_existed: false,
+                },
+            ),
+            sample
+        );
+        let json = sample.render_json();
+        let parsed: UserInspection =
+            serde_json::from_str(&json).assured("status JSON projection round-trips losslessly");
+        assert_eq!(parsed, sample);
     }
 
     for &reason in ALL_USER_INSPECTION_REFUSALS {
@@ -373,7 +389,9 @@ fn generated_user_inspection(bytes: &[u8]) -> UserInspection {
                 .into_iter()
                 .map(|name| UserDirectoryEntry {
                     name,
-                    status: UserAccessStatus::Enabled,
+                    status: arbitrary
+                        .entropy()
+                        .pick([UserAccessStatus::Enabled, UserAccessStatus::Disabled]),
                 })
                 .collect();
             let next_after = if !users.is_empty() && arbitrary.entropy().flag() {
@@ -400,7 +418,9 @@ fn generated_user_inspection(bytes: &[u8]) -> UserInspection {
             UserInspection::Description(
                 UserDescription::new(
                     generated_user_name(&mut arbitrary),
-                    UserAccessStatus::Enabled,
+                    arbitrary
+                        .entropy()
+                        .pick([UserAccessStatus::Enabled, UserAccessStatus::Disabled]),
                     revision,
                     labels,
                     policy,
@@ -419,7 +439,9 @@ fn generated_user_inspection(bytes: &[u8]) -> UserInspection {
             UserInspection::CreateDeclaration(
                 UserCreateDeclaration::new(
                     generated_user_name(&mut arbitrary),
-                    UserAccessStatus::Enabled,
+                    arbitrary
+                        .entropy()
+                        .pick([UserAccessStatus::Enabled, UserAccessStatus::Disabled]),
                     revision,
                     labels,
                     policy,

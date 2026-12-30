@@ -3,7 +3,7 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Starting and finishing the save owed to claims and forgets.
-//! - **Depends on.** The processor partition move owner, its branch registry and the runtime state store.
+//! - **Depends on.** The processor partition move owner, its branch parts and the runtime state store.
 //! - **Must not know.** Plexus text, placement planning or transition retirement.
 
 #![cfg_attr(
@@ -24,16 +24,16 @@ use tracing::debug;
 
 use super::{
     super::{
-        BranchTemplate, ProcessorRuntimeContext, Runtime, StoredTransition,
-        branch_lru_state::BranchLruSnapshotError,
+        BranchTemplate, ProcessorParts, ProcessorRuntimeContext, Runtime,
+        branch_lru_state::{BranchLifecycle as _, BranchLruSnapshotError},
         branch_runtime::branch_lru_placement,
         claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     },
-    ProcessorBranches, ProcessorPartitionMoves,
+    ProcessorPartitionMoves,
 };
 
 impl ProcessorPartitionMoves {
-    /// Starts storing the lifecycle `instances` form as `save`, when a claim was installed or a key
+    /// Starts storing the lifecycle `parts` form as `save`, when a claim was installed or a key
     /// forgotten since the last save started and none runs. One save covers all of them that came
     /// before it starts. Forgotten keys leave the published holdings after the assigned replicas
     /// confirm the saved lifecycle.
@@ -42,7 +42,7 @@ impl ProcessorPartitionMoves {
         save: &mut ClaimedLifecycleSave,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
     ) {
         if save.runs() {
             return;
@@ -56,10 +56,9 @@ impl ProcessorPartitionMoves {
         let runtime = &context.runtime_handle;
         match branch_lru_placement(runtime, &context.domain, template) {
             Ok(placement) => {
-                let revision = instances.version();
-                let branches = instances.snapshot_entries();
-                let transition = StoredTransition::naming(self.transition.epoch, instances);
-                let transition = Some(transition);
+                let revision = parts.version();
+                let branches = parts.snapshot_entries();
+                let transition = Some(parts.stored_transition(self.transition.epoch));
                 save.start(runtime, placement, revision, branches, transition, mode);
             }
             Err(error) => {
@@ -82,11 +81,11 @@ impl ProcessorPartitionMoves {
         runtime: &Runtime,
         domain: &DomainName,
         saved: Option<LifecycleSaveEnd>,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
     ) -> bool {
         match saved {
             Some(LifecycleSaveEnd::Stored { revision }) => {
-                self.observe_stored_lifecycle(runtime, domain, revision, instances);
+                self.observe_stored_lifecycle(runtime, domain, revision, parts);
             }
             Some(LifecycleSaveEnd::Failed(error)) => self.report_failed_save(domain, &error),
             Some(LifecycleSaveEnd::Oversized(error)) => {

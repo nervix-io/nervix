@@ -113,6 +113,8 @@ impl BoundRateLimit {
 /// Where a unit reports and counts what its allowance holds back and rejects.
 pub(super) struct RateLimitReporting {
     pub(super) runtime: Runtime,
+    /// The ingestor's executor, which its arms' programs run through.
+    pub(super) executor: Executor,
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     /// The routing publication of the domain execution the ingestor belongs to, whose ingestor's
@@ -664,6 +666,7 @@ impl UnitAllowance {
         }
         let RateLimitReporting {
             runtime,
+            executor,
             domain,
             ingestor,
             routing,
@@ -676,6 +679,7 @@ impl UnitAllowance {
                 offer_refused_payload_with_batch_rows(
                     runtime,
                     RefusalContext {
+                        executor,
                         routing,
                         domain,
                         node: &node,
@@ -691,6 +695,7 @@ impl UnitAllowance {
                 offer_refused_payload(
                     runtime,
                     RefusalContext {
+                        executor,
                         routing,
                         domain,
                         node: &node,

@@ -18,7 +18,7 @@ use super::*;
 use crate::runtime::{lifecycle_offers::LifecycleOffers, state_replication::LifecycleAudience};
 
 impl LifecycleOffers {
-    /// Store and offer the lifecycle of `instances` to the unit's replicas when the offer its new
+    /// Store and offer the lifecycle of `parts` to the unit's replicas when the offer its new
     /// branches ask for is due. Returns whether it made one. Only a unit whose branches publish
     /// state owes one, since only their replicas wait for a lifecycle to name a branch, and none of
     /// a processor whose new branch is offered as it is installed.
@@ -35,13 +35,13 @@ impl LifecycleOffers {
         runtime: &Runtime,
         domain: &DomainName,
         template: &BranchTemplate,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         last_persisted_lru_lsm: &mut u64,
     ) -> bool {
         if template.offers_lifecycle_as_branches_appear() {
             return false;
         }
-        let entered = instances.appearances();
+        let entered = parts.appearances();
         if self.asks_audience(entered) {
             let audience = match branch_lru_placement(runtime, domain, template) {
                 Ok(placement) => runtime.lifecycle_audience(&placement),
@@ -54,13 +54,9 @@ impl LifecycleOffers {
         if !self.is_due() {
             return false;
         }
-        if let Err(error) = persist_branch_lru_snapshot(
-            runtime,
-            domain,
-            template,
-            instances,
-            last_persisted_lru_lsm,
-        ) {
+        if let Err(error) =
+            persist_branch_lru_snapshot(runtime, domain, template, parts, last_persisted_lru_lsm)
+        {
             // The next branch that appears, or the next lifecycle snapshot, names these branches.
             warn!(
                 domain = domain.as_str(),
@@ -70,7 +66,7 @@ impl LifecycleOffers {
             );
         }
         self.published(
-            instances.appearances(),
+            parts.appearances(),
             *runtime.inner.state_publication_interval.value(),
         );
         true

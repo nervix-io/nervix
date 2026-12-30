@@ -41,6 +41,7 @@ use crate::runtime::{
     branch_lru_state::encode_branch_lru_snapshot,
     partition_claims::UnitPartitionTransition,
     partition_holdings::HolderReply,
+    processor_branch_task::run_processor_node_runtime,
     processor_partition_moves::{HolderKeyRequest, HolderStep, OfferedKey},
     test_fixtures::{
         install_committed_test_domain_revision, place_test_units, scheduled_model,
@@ -354,6 +355,7 @@ impl MovingWindowUnits {
                 key: branch.key.clone(),
                 last_ingestion: opened_at(),
                 incarnation: branch.incarnation,
+                wasm: nervix_models::BranchWasmStates::none(),
                 claimed_in: None,
             });
         }

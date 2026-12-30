@@ -99,6 +99,7 @@ async fn authentication(
                 name: name.clone(),
                 password_credential,
                 labels: nervix_models::EntityLabels::default(),
+                status: nervix_models::UserAccessStatus::Enabled,
             })
             .await
             .assured("the fixture leader installs its user");

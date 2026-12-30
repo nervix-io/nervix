@@ -964,3 +964,144 @@ async fn an_emitter_holds_the_drain_open_until_it_finished_a_batch_of_delivered_
         "an emitter that holds nothing is at rest"
     );
 }
+
+/// A stop's release step only requests force flushes while the node holds work in motion. Records
+/// held by a retrying emitter are held work that a stopping domain's flush does not move, so an
+/// already-quiet node holding only retrying emitter records starts no spurious force flush.
+#[nervix_primitives::test]
+async fn a_stop_release_question_requests_no_force_flush_for_retrying_emitter_records() {
+    use nervix_interconnect::domain_stop::StopWaitKind;
+    use nervix_models::EmitterName;
+    use nervix_primitives::sync::watch;
+
+    use super::super::emitter_supervision::EmitterRetryKind;
+
+    let runtime = Runtime::default();
+    let domain = domain(DOMAIN);
+    let stopping = DomainStopping {
+        began_at_revision: 1,
+        operators: BTreeMap::from([(
+            CommandExecutionReference::parse("operator-stop").expect("valid reference"),
+            OperatorStopRequest {
+                requested_at: Timestamp::from_unix_nanos(1),
+                limit: None,
+            },
+        )]),
+        licensing: None,
+    };
+    apply(
+        &runtime,
+        1,
+        state(DomainStatus::Stopping, Some(DomainStop::Stopping(stopping))),
+    )
+    .await;
+
+    let emitter_name = named::<EmitterName>("published");
+    let emitter_node = NodeRef::new(nervix_models::ModelKind::Emitter, emitter_name.clone());
+    let counters = runtime.node_quiesce_counters(&domain, emitter_node.clone());
+    let mut flush = runtime.force_flush_participant(&domain, counters);
+    if let Some(applying) = flush
+        .pending_completion()
+        .assured("the domain's flush coordinator stays open while the domain stops")
+    {
+        applying.complete();
+    }
+
+    let key = emitter_unit(&emitter_node, Unit::SINGLE);
+    runtime
+        .inner
+        .emitter_buffers
+        .insert(key.clone(), Arc::new(EmitterHeldMessages::counting(3, 3)));
+    runtime.emitter_status(&key);
+    runtime.record_emitter_retry_with_backoff(
+        &domain,
+        &emitter_name,
+        "destination unavailable",
+        Duration::from_secs(60),
+        EmitterRetryKind::Infrastructure,
+    );
+
+    assert!(
+        !runtime.domain_motion(&domain).holds_work(),
+        "stopping-domain motion excludes records held by a retrying emitter"
+    );
+
+    let (announced, mut views) = watch::channel(None);
+    let releasing = runtime.release_stopping_domain(&domain, |view| {
+        announced.send_replace(Some(view));
+    });
+    let quiet = async {
+        views
+            .wait_for(|view| match view {
+                Some(view) => {
+                    !view.moving()
+                        && view
+                            .entries
+                            .iter()
+                            .any(|entry| entry.kind == StopWaitKind::EmitterRetry)
+                }
+                None => false,
+            })
+            .await
+            .assured("the release question keeps its announcing sender");
+    };
+    nervix_primitives::select! {
+        never = releasing => match never {},
+        () = quiet => {}
+    }
+
+    assert!(
+        flush
+            .pending_completion()
+            .assured("the domain's flush coordinator stays open while the domain stops")
+            .is_none(),
+        "a release question must not request a force flush when only retrying emitter records \
+         remain"
+    );
+
+    // By contrast, buffered records without an active retry are in motion and do earn a flush.
+    runtime.emitter_status(&key).clear();
+    assert!(
+        runtime.domain_motion(&domain).holds_work(),
+        "non-retrying emitter buffers remain work in motion"
+    );
+    let (moving_tx, mut moving_rx) = watch::channel(None);
+    let releasing_moving = runtime.release_stopping_domain(&domain, |view| {
+        moving_tx.send_replace(Some(view));
+    });
+    let seen_moving = async {
+        moving_rx
+            .wait_for(|view| match view {
+                Some(view) => view.moving(),
+                None => false,
+            })
+            .await
+            .assured("the release question keeps its announcing sender");
+    };
+    nervix_primitives::select! {
+        never = releasing_moving => match never {},
+        () = seen_moving => {}
+    }
+    let requested = flush
+        .pending_completion()
+        .assured("the domain's flush coordinator stays open while the domain stops");
+    assert!(
+        requested.is_some(),
+        "a release question still requests a force flush while an emitter holds work in motion"
+    );
+    if let Some(completion) = requested {
+        completion.complete();
+    }
+
+    // Confirming while work is still in motion must not start an orphaned confirming generation
+    // that no settling step will wait on.
+    let moving_confirm = runtime.confirm_stopping_domain(&domain, 1);
+    assert!(moving_confirm.moving());
+    assert!(
+        flush
+            .pending_completion()
+            .assured("the domain's flush coordinator stays open while the domain stops")
+            .is_none(),
+        "confirming a moving node must not start an unsettled force-flush generation"
+    );
+}

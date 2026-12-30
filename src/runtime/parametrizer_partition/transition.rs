@@ -31,6 +31,16 @@ use nervix_models::InheritedCopyStanding;
 use super::{confirmation::OwnersWord, copy_home::KeyInUse, *};
 use crate::runtime::partition_claims::{GivenKey, KeyPartitionTarget};
 
+/// A partition transition held aside until a local entity swap passes its point of no return,
+/// together with whether an inherited transition carried `catalog_done` from the previous epoch.
+/// Per-branch `pending_forget` and `staged_given` state lives on the owner's [`BranchTable`].
+pub(super) struct PendingOwnerTransition {
+    pub(super) unit: UnitPartitionTransition,
+    pub(super) keepers: Arc<BranchStateKeepers>,
+    pub(super) resumed: bool,
+    pub(super) carried_catalog_done: bool,
+}
+
 /// The nodes that may keep state of a parametrizer's branches while its partition count changes, by
 /// the unit they run. The owners of its partitions on one node share one value.
 ///
@@ -90,9 +100,9 @@ pub(super) struct OwnerTransition {
     /// How far this owner is with the claim catalog of each partition that may hold a key for it,
     /// where the count decides a key's place.
     catalogs: BTreeMap<Unit, ClaimCatalog>,
-    /// Whether this owner has finished reading the claim catalogs for an inherited count, where a
-    /// catalog names only keys another partition already gave to this one.
-    pub(super) catalog_done: bool,
+    /// How many passes over the claim catalogs of an inherited count were asked for, and which of
+    /// those passes finished with every cataloged key taken over.
+    inherited_catalog: InheritedCatalogDemand,
     /// When this owner first scanned for idle branches in the transition.
     first_scan: Option<Timestamp>,
     /// Whether a claimant took a key over from this partition since its last expiry scan.
@@ -103,6 +113,49 @@ pub(super) struct OwnerTransition {
     /// recovery starts from. So a claimant may have taken over any branch outside its place, and
     /// the partition that any other one came from may have yet to forget it.
     resumed: bool,
+}
+
+/// How many passes over the claim catalogs of an inherited count were asked for, and which of
+/// those passes finished with every cataloged key taken over.
+///
+/// Tracking pass numbers instead of one boolean keeps a takeover question that arrived while a pass
+/// was already reading or settling keys from being overwritten when that earlier pass finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InheritedCatalogDemand {
+    requested: u64,
+    completed: u64,
+}
+
+impl InheritedCatalogDemand {
+    fn initial(needed: bool) -> Self {
+        Self {
+            requested: u64::from(needed),
+            completed: 0,
+        }
+    }
+
+    fn request(&mut self) {
+        self.requested = self
+            .requested
+            .checked_add(1)
+            .assured("an owner reconciles inherited catalogs fewer than 2^64 times");
+    }
+
+    fn due(self) -> Option<u64> {
+        (self.requested > self.completed).then_some(self.requested)
+    }
+
+    fn complete(&mut self, pass: u64) {
+        self.completed = self.completed.max(pass);
+    }
+
+    fn mark_finished(&mut self) {
+        self.completed = self.requested;
+    }
+
+    fn is_finished(self) -> bool {
+        self.completed >= self.requested
+    }
 }
 
 /// How far a partition's owner is with the keys that another partition holds for it, as that one's
@@ -179,7 +232,7 @@ impl OwnerTransition {
         subject: &BranchPartitionSubject,
         unit: UnitPartitionTransition,
         keepers: Arc<BranchStateKeepers>,
-        registry: &BranchRegistry<BranchKey, ()>,
+        registry: &BranchRegistry<BranchKey, BranchWasmStates>,
     ) -> Self {
         Self::begin_with_given(
             runtime,
@@ -199,7 +252,7 @@ impl OwnerTransition {
         subject: &BranchPartitionSubject,
         unit: UnitPartitionTransition,
         keepers: Arc<BranchStateKeepers>,
-        registry: &BranchRegistry<BranchKey, ()>,
+        registry: &BranchRegistry<BranchKey, BranchWasmStates>,
         given: impl IntoIterator<Item = (BranchKey, GivenKey)>,
     ) -> Self {
         let holdings = HoldingsTracker::begin_with_given(
@@ -226,13 +279,14 @@ impl OwnerTransition {
         // once its producer shows where it lies. So a catalog names one only when it was given to
         // this partition before, and this owner has yet to learn of that. Where the count decides a
         // key's place, `catalogs` tracks each holder separately.
-        let catalog_done = !unit.is_current_unit() || !unit.needs_key_lookup();
+        let inherited_catalog =
+            InheritedCatalogDemand::initial(unit.is_current_unit() && unit.needs_key_lookup());
         Self {
             unit,
             keepers,
             holdings,
             catalogs,
-            catalog_done,
+            inherited_catalog,
             first_scan: None,
             gave_since_scan: false,
             resumed: false,
@@ -276,9 +330,34 @@ impl OwnerTransition {
         self.catalogs.insert(read.holder, catalog);
     }
 
+    /// Asks for a pass over the claim catalogs of an inherited count that begins after this call.
+    pub(super) fn request_inherited_catalog_pass(&mut self) {
+        self.inherited_catalog.request();
+    }
+
+    /// The pass number to record when an inherited-catalog reconciliation starting now finishes, or
+    /// nothing while no pass is due.
+    pub(super) fn due_inherited_catalog_pass(&self) -> Option<u64> {
+        self.inherited_catalog.due()
+    }
+
+    /// Records that the inherited-catalog pass started for `pass` finished with every cataloged key
+    /// taken over.
+    pub(super) fn finish_inherited_catalog_pass(&mut self, pass: u64) {
+        self.inherited_catalog.complete(pass);
+    }
+
+    pub(super) fn mark_inherited_catalogs_finished(&mut self) {
+        self.inherited_catalog.mark_finished();
+    }
+
+    fn inherited_catalogs_finished(&self) -> bool {
+        self.inherited_catalog.is_finished()
+    }
+
     #[cfg(test)]
     pub(super) fn has_finished_catalogs(&self) -> bool {
-        self.catalog_done
+        self.inherited_catalog.is_finished()
             && self
                 .catalogs
                 .values()
@@ -336,12 +415,16 @@ impl OwnerTransition {
         self.catalogs.get(&former) == Some(&ClaimCatalog::Unread)
     }
 
-    /// Input of the current epoch reached this partition with `key`. A key held since before the
-    /// change therefore stays here, and is no longer pending. Under inherited partitioning, a
-    /// report carrying an earlier epoch's origin (such as timer output from a branch that has not
-    /// seen new input yet) leaves the key pending for claimants.
+    /// Input of the current epoch reached this partition with `key`. Under inherited partitioning,
+    /// a key held since before the change in a surviving partition therefore stays here and is no
+    /// longer pending, while a report carrying an earlier epoch's origin (such as timer output from
+    /// a branch that has not seen new input yet) leaves the key pending for claimants. Under direct
+    /// partitioning, the count itself places every key and a misplaced key is never confirmed here.
     pub(super) fn confirm(&mut self, key: &BranchKey) {
-        if self.unit.needs_key_lookup() && !key.is_of_epoch(self.unit.epoch) {
+        if !self.unit.is_current_unit()
+            || !self.unit.needs_key_lookup()
+            || !key.is_of_epoch(self.unit.epoch)
+        {
             return;
         }
         let key = Some(key.clone());
@@ -354,7 +437,7 @@ impl OwnerTransition {
     /// Numbers the lifetime that begins next in `registry`, this owner's, above every lifetime given
     /// before the change. While records of a key can reach several partitions, another one of them may
     /// go on with the branch the key had before, and the two are told apart by their numbers.
-    pub(super) fn number_next_branch(&self, registry: &mut BranchRegistry<BranchKey, ()>) {
+    pub(super) fn number_next_branch<S>(&self, registry: &mut BranchRegistry<BranchKey, S>) {
         if self.unit.needs_key_lookup() {
             registry.number_from(EpochLifetimes::of(self.unit.epoch).first());
         }
@@ -462,7 +545,7 @@ impl OwnerTransition {
 
     /// Keep a forgotten key in the published holdings until the saved registry without it reaches
     /// every replica assigned to this partition.
-    pub(super) fn forgot(&mut self, registry: &BranchRegistry<BranchKey, ()>) {
+    pub(super) fn forgot(&mut self, registry: &BranchRegistry<BranchKey, BranchWasmStates>) {
         self.holdings
             .leave_once_replicated(registry.version(), |key| registry.contains_key(key));
     }
@@ -477,6 +560,11 @@ impl OwnerTransition {
         if self.holdings.observe_replicated(revision) {
             self.holdings.publish(0, 0);
         }
+    }
+
+    /// Re-registers this transition's holdings publication after a failed later epoch rolled back.
+    pub(super) fn restore_holdings(&self) {
+        self.holdings.restore_registration();
     }
 }
 
@@ -595,11 +683,11 @@ impl ParametrizerPartition {
         }
         let Some(former_transition) = &former.transition else {
             // Every key had its place before this change, so none was given to this partition.
-            transition.catalog_done = true;
+            transition.mark_inherited_catalogs_finished();
             return;
         };
-        if former_transition.catalog_done {
-            transition.catalog_done = true;
+        if former_transition.inherited_catalogs_finished() {
+            transition.mark_inherited_catalogs_finished();
         }
         let current_units = transition.unit.current.units();
         let mut gave = false;
@@ -629,6 +717,43 @@ impl ParametrizerPartition {
                 .holdings
                 .publish_keys(former.table.branches.keys(), 0, 0);
         }
+    }
+
+    /// Stages in-flight inherited claims from `former` directly onto this owner's [`BranchTable`]
+    /// so [`Runtime::commit_swapped_parametrizer_partitions`] can begin the transition with them
+    /// once the swap commits. Returns whether `catalog_done` carries over.
+    pub(super) fn stage_claims_from(
+        &mut self,
+        former: &Self,
+        unit: &UnitPartitionTransition,
+    ) -> bool {
+        if !unit.needs_key_lookup() {
+            return false;
+        }
+        let Some(former_transition) = &former.transition else {
+            return true;
+        };
+        let current_units = unit.current.units();
+        for key in former.table.branches.keys() {
+            let Some(entry) = former.table.branches.get(key) else {
+                continue;
+            };
+            let given = former
+                .given(key)
+                .filter(|given| current_units.contains(&given.claimant));
+            if given.is_none() && entry.pending_forget.is_none() {
+                continue;
+            }
+            if self.table.entry(key).is_none() {
+                continue;
+            }
+            self.table.owe_forget(key, entry.pending_forget.clone());
+            if let Some(given) = given {
+                self.table.release(key);
+                self.table.stage_given(key, given);
+            }
+        }
+        former_transition.inherited_catalogs_finished()
     }
 }
 
@@ -671,9 +796,10 @@ impl Runtime {
         let service = self.branch_partition_service(&transition.partition_of(domain, unit))?;
         let table = service.view.load_full();
         if service.decides_here {
-            // A round keeps the owner locked until it ends.
+            // A round keeps the owner locked until it ends. An owner staged for an uncommitted
+            // local swap has not announced a table yet.
             let owner = self.installed_partition_owner(&service).await;
-            if owner.is_none() {
+            if owner.as_ref().is_none_or(|owner| owner.swap_pending) {
                 return Err(Report::new(BranchOwnershipError::Unavailable));
             }
         } else {
@@ -763,6 +889,9 @@ impl Runtime {
         let Some(service) = self.inner.parametrizer_partitions.get(partition) else {
             return;
         };
+        // Its followers on this node end with the revision; waking them lets each notice that its
+        // partition unit no longer runs here.
+        service.supersede();
         self.inner
             .previous_parametrizer_partitions
             .insert((partition.clone(), service.subject.epoch), service);
@@ -839,6 +968,7 @@ impl Runtime {
                 BranchDecisionKind::Create => self.observe_owned_branch_created(
                     &owner.subject.domain,
                     &owner.subject.parametrizer,
+                    owner.subject.unit,
                     &changed_key,
                 ),
                 BranchDecisionKind::Remove => self.observe_owned_branch_removed(
@@ -849,7 +979,8 @@ impl Runtime {
                 ),
                 BranchDecisionKind::Keep
                 | BranchDecisionKind::Release
-                | BranchDecisionKind::Drain => {}
+                | BranchDecisionKind::Drain
+                | BranchDecisionKind::Record => {}
             }
         }
         self.settle_claim_step(service, owner, Some(&publication))

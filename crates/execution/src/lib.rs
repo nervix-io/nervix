@@ -131,7 +131,7 @@ pub use crate::{
         ExecutorSnapshot, INLINE_JOB_BYTES,
     },
     growing::Attempt,
-    held::{HeldBytes, HeldClaim, HeldGrowth, HeldLine, HeldMemory},
+    held::{HeldAccount, HeldBytes, HeldClaim, HeldGrowth, HeldLine, HeldMemory},
     limits::{
         CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets, MemoryClass,
         OperationLimits,

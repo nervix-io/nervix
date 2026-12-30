@@ -479,6 +479,7 @@ fn user_table_view(branches: impl IntoIterator<Item = (BranchKey, u64)>) -> Bran
                 key: BranchKey::to_remote_key(&Some(key)),
                 incarnation,
                 standing: nervix_interconnect::BranchTableStanding::Living,
+                wasm: nervix_models::BranchWasmStates::none(),
             })
             .collect(),
     )

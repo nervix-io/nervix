@@ -63,7 +63,7 @@ impl NewUnit {
     }
 
     fn claims(&self) -> DrivenClaims<'_> {
-        DrivenClaims::begin(&self.unit, ProcessorBranches::new())
+        DrivenClaims::begin(&self.unit, self.unit.parts())
     }
 }
 

@@ -18,7 +18,7 @@
 use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_model_harness::shuttle::check_spinning_interleavings;
+use nervix_model_harness::shuttle::{check_pct, check_random, check_spinning_interleavings};
 use nervix_models::{CheckpointLineage, ParametrizerPartitionEpoch};
 
 use super::super::{
@@ -248,6 +248,41 @@ impl GrownTopic {
         self.runtime.inner.state_replication_tasks.close();
         self.runtime.inner.state_replication_tasks.wait().await;
     }
+
+    /// Marks every installed partition service of this topic as taking part in its transition so
+    /// branch-table views track the change as production installation does.
+    async fn enter_views_in_transition(&self) -> Vec<Arc<ParametrizerPartitionService>> {
+        let mut entered = Vec::new();
+        for unit in [Unit::partition(0), self.former.subject.unit]
+            .into_iter()
+            .chain(self.current.iter().map(|part| part.service.subject.unit))
+        {
+            let subject = BranchPartitionSubject {
+                domain: domain("default"),
+                parametrizer: named("by_tenant"),
+                unit,
+                epoch: self.epoch,
+            };
+            let service = self
+                .runtime
+                .branch_partition_service(&subject)
+                .assured("the topic installed every partition service");
+            let transition = service
+                .owner
+                .lock()
+                .await
+                .as_ref()
+                .assured(OWNED)
+                .transition
+                .as_ref()
+                .assured("every partition runs in the transition")
+                .unit
+                .clone();
+            self.runtime.note_departures(&service, transition, None);
+            entered.push(service);
+        }
+        entered
+    }
 }
 
 /// Two older records of acme come to partition 1 while partition 2 claims acme for a new one. The
@@ -307,6 +342,10 @@ fn an_older_record_meets_the_claim_of_its_key() {
 
         for service in [&current.service, &topic.former] {
             topic.runtime.claim_moved_keys(service, &topic.clock).await;
+            topic
+                .runtime
+                .finish_queued_partition_forgets_for_test(service, &topic.clock)
+                .await;
         }
         let continued = topic
             .hand_over(&current.service, &current.acme)
@@ -386,6 +425,10 @@ fn two_partitions_ask_for_one_branch() {
                 .runtime
                 .claim_moved_keys(&partition.service, &topic.clock)
                 .await;
+            topic
+                .runtime
+                .finish_queued_partition_forgets_for_test(&partition.service, &topic.clock)
+                .await;
             assert_eq!(
                 topic.goes_on_with(&partition.service).await,
                 Some(lifetime),
@@ -406,4 +449,94 @@ fn shuttle_an_older_record_gets_its_branch_whatever_becomes_of_the_claim_of_its_
 #[test]
 fn shuttle_a_branch_goes_on_in_one_partition_although_two_ask_for_it() {
     check_spinning_interleavings(two_partitions_ask_for_one_branch);
+}
+
+/// A branch is released by partition 1 to partition 2 whose owner was replaced without the branch,
+/// while partition 2's maintenance runs its initial inherited-catalog pass concurrently (holding
+/// `service.claims` and finishing its pass at any interleaving against `answer_key_takeover`).
+/// `confirm_given_branches` must never miss the wakeup or return before partition 2's published
+/// view names the released branch at its original lifetime.
+fn a_statement_recovers_a_released_branch_racing_takeover_passes_and_claims() {
+    shuttle::future::block_on(async {
+        let topic = Arc::new(GrownTopic::grown_to(3));
+        let entered = topic.enter_views_in_transition().await;
+        let [current] = topic.current.as_slice() else {
+            panic!("the topic grew by one partition");
+        };
+        let claimant_transition = current
+            .service
+            .view
+            .load()
+            .change()
+            .assured("the claimant service entered the transition")
+            .as_ref()
+            .clone();
+        let ended = CancellationToken::new();
+        let maintenance = {
+            let (topic, ended) = (topic.clone(), ended.clone());
+            let service = current.service.clone();
+            nervix_primitives::task::spawn(
+                async move { topic.take_keys_over(&service, &ended).await },
+            )
+        };
+        // Race partition 1 releasing the branch to partition 2 against maintenance's initial pass.
+        let release_subject = PartitionClaimSubject {
+            domain: domain("default"),
+            entity: NodeRef::new(ModelKind::Parametrizer, named::<ModelName>("by_tenant")),
+            epoch: topic.epoch,
+            holder: topic.former.subject.unit,
+            claimant: current.service.subject.unit,
+        };
+        let_the_raced_work_go_on().await;
+        let released = topic
+            .runtime
+            .answer_parametrizer_partition_claim(
+                &release_subject,
+                Some(current.acme.clone()),
+                PartitionClaimStep::Release,
+            )
+            .await
+            .assured("partition 1 releases the key to partition 2");
+        assert!(matches!(
+            released,
+            PartitionTransitionAnswer::Claim(PartitionClaimOutcome::Released { .. })
+        ));
+
+        let confirmed = topic
+            .runtime
+            .confirm_given_branches(&domain("default"), &claimant_transition)
+            .await;
+        assert_eq!(confirmed, ChangeConfirmation::Confirmed);
+        assert_eq!(
+            current
+                .service
+                .view
+                .load()
+                .entry(&topic.older)
+                .map(|entry| entry.incarnation),
+            Some(topic.lifetime),
+            "confirm_given_branches returns only once the replacement owner's view names the \
+             released branch"
+        );
+
+        ended.cancel();
+        maintenance.await.assured(MODEL_TASK_JOINS);
+        for service in &entered {
+            service.leave_transition();
+        }
+        topic.end().await;
+    });
+}
+
+#[test]
+fn shuttle_a_statement_recovers_a_released_branch_racing_takeover_passes_and_claims() {
+    check_random(
+        a_statement_recovers_a_released_branch_racing_takeover_passes_and_claims,
+        1_000,
+    );
+    check_pct(
+        a_statement_recovers_a_released_branch_racing_takeover_passes_and_claims,
+        1_000,
+        3,
+    );
 }

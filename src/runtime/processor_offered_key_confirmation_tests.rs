@@ -73,7 +73,7 @@ async fn offered_keys_are_forgotten_together_once_the_replica_has_them() {
     let [beta, zeta] = ["beta", "zeta"].map(tenant);
     let mut unit = RepartitionedUnit::replicated(&["node-2"]).await;
     let _partition = unit.use_keys(&[&beta, &zeta]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     claims.take_over_offered(&[&beta, &zeta]).await;
     let mut holder = AskedHolder::beside(&unit);
 
@@ -132,7 +132,7 @@ async fn a_unit_without_replicas_lets_the_next_offer_of_a_key_end_in_its_forget(
     let [beta, zeta] = ["beta", "zeta"].map(tenant);
     let mut unit = RepartitionedUnit::replicated(&[]).await;
     let _partition = unit.use_keys(&[&beta, &zeta]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     claims.take_over_offered(&[&beta, &zeta]).await;
     let mut holder = AskedHolder::beside(&unit);
 
@@ -158,7 +158,7 @@ async fn a_key_its_holder_got_back_is_forgotten_only_while_every_replica_has_it(
     let beta = tenant("beta");
     let mut unit = RepartitionedUnit::replicated(&["node-2"]).await;
     let _partition = unit.use_keys(&[&beta]);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     claims.take_over_offered(&[&beta]).await;
     let mut holder = AskedHolder::beside(&unit);
     assert_eq!(

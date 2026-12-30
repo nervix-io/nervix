@@ -477,6 +477,9 @@ fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
 
         install_test_domain_status(&runtime, &domain, DomainStatus::Running);
         runtime.claim_moved_keys(&current, &clock).await;
+        runtime
+            .finish_queued_partition_forgets_for_test(&current, &clock)
+            .await;
         for (service, holds) in [(former, false), (current, true)] {
             let guard = service.owner.lock().await;
             let owner = guard.as_ref().assured(OWNED);

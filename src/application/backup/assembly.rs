@@ -113,6 +113,7 @@ pub(super) fn plan_sections(
                     labels: credentials.labels.clone(),
                     name: credentials.name.clone(),
                     password_credential: credentials.password_credential.clone(),
+                    status: credentials.status,
                 })
                 .collect(),
         };
@@ -608,6 +609,7 @@ mod tests {
                         210000, [33; 16], [33; 64],
                     )
                     .assured("the fixed credential has a bounded iteration count"),
+                    status: nervix_models::UserAccessStatus::Enabled,
                 },
             )]),
             resource_labels: BTreeMap::from([(

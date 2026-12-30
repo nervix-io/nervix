@@ -349,6 +349,7 @@ pub(crate) fn command_outcome(disposition: CommandDisposition) -> CommandOutcome
     CommandOutcome {
         entity_labels: None,
         node_inspection: None,
+        domain_memory: None,
         user_inspection: None,
         execution_reference: reference("0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44"),
         origin: OutcomeOrigin::Recovered,
@@ -404,8 +405,11 @@ pub(crate) fn command_dispositions() -> Vec<CommandDisposition> {
         CommandDisposition::Completed {
             already_existed: true,
         },
+        CommandDisposition::Unchanged,
         CommandDisposition::Failed,
         CommandDisposition::UserNotFound(name("operator")),
+        CommandDisposition::UserAccessSelfTarget(name("operator")),
+        CommandDisposition::LastEnabledUser,
         CommandDisposition::NotLeader(LeaderRedirect {
             leader: Some(leader()),
         }),

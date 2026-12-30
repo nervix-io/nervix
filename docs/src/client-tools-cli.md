@@ -401,6 +401,9 @@ requests likewise never transmit an in-progress password literal.
 Submit `ALTER USER … SET PASSWORD` from an interactive prompt over TLS. When the affected login
 ends, restart the CLI with the current password. If the command's reply was lost, the CLI reports
 the execution reference so the same account can recover its outcome after signing in.
+`ALTER USER <name> DISABLE` and `ALTER USER <name> ENABLE` carry no secret and remain eligible for
+history; a permitted request for the account's current status succeeds with an unchanged outcome
+(exit status `0`), while missing-user, self-target, and last-enabled refusals exit with status `1`.
 
 ### Asynchronous Output
 

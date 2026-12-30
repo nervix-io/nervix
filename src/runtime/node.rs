@@ -61,6 +61,8 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) materialized_state_instances: AtomicU64,
     pub(in crate::runtime) inspection_settings: StateInspectionSettings,
     pub(in crate::runtime) state_memory: state_memory::StateMemoryObservations,
+    /// Which account each part of the graphs on this node counts what it holds in.
+    pub(in crate::runtime) memory_accounts: MemoryAccounts,
     /// Installed at node startup and shared by each connector that opens an HTTP connection.
     /// Unit-only runtimes without external connectors have no resolver.
     pub(in crate::runtime) dns: Option<DnsResolver>,
@@ -418,7 +420,6 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) wasm_state_recovery_requests:
         ArcSwapOption<mpsc::Sender<WasmStateRecoveryRequest>>,
     /// The refused guest-state lifetimes this node has raised and not yet seen answered.
-    pub(in crate::runtime) raised_wasm_state_recoveries: RaisedWasmStateRecoveries,
     #[cfg_attr(
         nervix_lint,
         expect(

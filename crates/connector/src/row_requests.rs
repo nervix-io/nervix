@@ -1,4 +1,4 @@
-//! How a row emitter or a row request emitter divides mapped rows into the requests its destination
+//! How a row, row request or row write emitter divides mapped rows into the requests its destination
 //! takes.
 //!
 //! Layer: engines and infrastructure.
@@ -32,7 +32,7 @@ use nervix_models::{EmitterBatchPolicy, PayloadSizeLimit, Timestamp};
 
 use crate::emitter::RejectedEmitterMember;
 
-/// The most rows and measured bytes one request of a row or row request emitter carries.
+/// The most rows and measured bytes one request of a row, row request or row write emitter carries.
 ///
 /// They start as the emitter's `BATCH MAX MESSAGES` and `MAX SIZE`, and an emitter narrows them to what
 /// its destination accepts in one request, such as the placeholders one MySQL statement binds or

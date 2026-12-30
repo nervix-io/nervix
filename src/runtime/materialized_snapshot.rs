@@ -505,7 +505,7 @@ impl MaterializedGeneration {
     pub(super) fn account(
         mut self,
         line: Option<&nervix_execution::HeldLine>,
-        observations: Option<&super::state_memory::StateMemoryObservations>,
+        observations: Option<&super::state_memory::UnitStateObservations>,
     ) -> Self {
         self._private = line.map(|line| {
             Arc::new(
@@ -516,15 +516,18 @@ impl MaterializedGeneration {
         });
         if let Some(observations) = observations {
             let records = self.records.clone();
-            self._observe = Some(Arc::new(observations.observe(None, move |memory| {
-                let mut batches = ahash::HashSet::default();
-                for record in records.iter() {
-                    let batch = record.row.batch();
-                    if batches.insert(Arc::as_ptr(batch)) {
-                        memory.include_input(batch);
+            self._observe = Some(Arc::new(observations.observe(
+                super::state_memory::StateReading::Captured,
+                move |memory| {
+                    let mut batches = ahash::HashSet::default();
+                    for record in records.iter() {
+                        let batch = record.row.batch();
+                        if batches.insert(Arc::as_ptr(batch)) {
+                            memory.include_input(batch);
+                        }
                     }
-                }
-            })));
+                },
+            )));
         }
         self
     }

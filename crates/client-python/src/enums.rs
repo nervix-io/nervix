@@ -61,6 +61,7 @@ host_enum! { UserInspectionKind from UserInspectionKind {
 
 host_enum! { UserAccessStatus from UserAccessStatus {
     Enabled = 1 as "ENABLED",
+    Disabled = 2 as "DISABLED",
 } }
 
 host_enum! { UserInspectionRefusal from UserInspectionRefusal {
@@ -197,6 +198,24 @@ host_enum! { MemoryRoomBound from MemoryRoomBound {
     ControlGroup = 3 as "CONTROL_GROUP",
 } }
 
+host_enum! { PhysicalMemoryClass from PhysicalMemoryClass {
+    Host = 1 as "HOST",
+    Gpu = 2 as "GPU",
+} }
+
+host_enum! { LimitedResource from LimitedResource {
+    WindowState = 1 as "WINDOW_STATE",
+    CarriedState = 2 as "CARRIED_STATE",
+    GuestMemory = 3 as "GUEST_MEMORY",
+    GuestTables = 4 as "GUEST_TABLES",
+} }
+
+host_enum! { UncountedReason from UncountedReason {
+    WithoutServer = 1 as "WITHOUT_SERVER",
+    Unanswered = 2 as "UNANSWERED",
+    NotInstalled = 3 as "NOT_INSTALLED",
+} }
+
 host_enum! { InspectionRejection from InspectionRejection {
     UnknownEntity = 1 as "UNKNOWN_ENTITY",
     NotMaterialized = 2 as "NOT_MATERIALIZED",
@@ -267,6 +286,9 @@ host_enum! {
         UserNotFound = 10 as "USER_NOT_FOUND",
         PasswordTooShort = 11 as "PASSWORD_TOO_SHORT",
         PasswordTooLong = 12 as "PASSWORD_TOO_LONG",
+        Unchanged = 13 as "UNCHANGED",
+        UserAccessSelfTarget = 14 as "USER_ACCESS_SELF_TARGET",
+        LastEnabledUser = 15 as "LAST_ENABLED_USER",
     }
 }
 
@@ -614,6 +636,9 @@ fn register_report_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<OwnershipStateComponent>()?;
     module.add_class::<PlanBasis>()?;
     module.add_class::<MemoryRoomBound>()?;
+    module.add_class::<PhysicalMemoryClass>()?;
+    module.add_class::<LimitedResource>()?;
+    module.add_class::<UncountedReason>()?;
     Ok(())
 }
 

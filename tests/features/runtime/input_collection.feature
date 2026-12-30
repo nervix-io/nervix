@@ -143,3 +143,70 @@ Feature: Runtime node input collection
       | cluster_size |
       | 1            |
       | 3            |
+
+  Scenario Outline: A reingestor releases every branch of its input relay together at the relay's size boundary
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a repeated text placeholder "note" of 8192 bytes is prepared
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA notification (
+        tenant STRING,
+        sequence I64,
+        note STRING
+      );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (
+        tenant string,
+        sequence integer,
+        note string
+      );
+      CREATE WIRE JSON CODEC notification_codec
+      FROM WIRE SCHEMA notification_wire
+      TO SCHEMA notification;
+      CREATE SCHEMA tenant_branch (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_tenant;
+      CREATE RELAY collected SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT input_collection_ingress
+      ON edge
+      PATH '/input-collection';
+      CREATE HTTP ENDPOINT INGESTOR input_collection_ingestor
+      FROM input_collection_ingress MODE NO ACK
+      ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+      TO incoming
+        INHERIT ALL
+        PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE REINGESTOR input_collector
+        FROM incoming COLLECT FOR 1h MAX BATCH SIZE 12KiB
+        TO collected INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION collected_subscription TO collected;
+      START;
+      """
+    # One branch's record stays below the boundary. The boundary counts every branch of the relay,
+    # so the second branch's record releases both branches, long before the hour the timer allows.
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/input-collection"
+      """
+      {"tenant":"alpha","sequence":1,"note":"{{note}}"}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/input-collection"
+      """
+      {"tenant":"beta","sequence":2,"note":"{{note}}"}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"alpha" | "sequence":1
+      "tenant":"beta" | "sequence":2
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

@@ -17,6 +17,7 @@ mod inspection_fixture;
 
 mod cluster_status;
 mod command_reports;
+mod domain_memory;
 mod memory_warnings;
 mod state_change;
 
@@ -240,6 +241,7 @@ fn vm() -> &'static JavaVM {
                 crate::sessions::METHODS,
                 crate::state_change::METHODS,
                 crate::memory_warnings::METHODS,
+                crate::domain_memory::METHODS,
             ] {
                 // SAFETY: Every descriptor comes from native_method!'s checked static export,
                 // with JClass as its second argument. Registering this harness's implementations

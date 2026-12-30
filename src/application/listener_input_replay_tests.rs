@@ -37,7 +37,7 @@ use ubyte::ByteUnit;
 
 use super::{AccountedIo, InputAccounting, collect};
 use crate::application::{
-    listener_io::http_builder,
+    listener_io::{OwedAnswers, http_builder},
     listener_settings::{ListenerOverrides, ListenerSettings},
 };
 
@@ -302,7 +302,13 @@ async fn replay(
         async move {
             let reads = observations.lock().windows.len();
             observations.lock().reads_before_collection = Some(reads);
-            let (status, outcome) = match collect(request.body_mut(), &executor, &accounting).await
+            let (status, outcome) = match collect(
+                request.body_mut(),
+                &executor,
+                &accounting,
+                &OwedAnswers::for_test(),
+            )
+            .await
             {
                 Ok(body) => {
                     let collected = CollectedBody {

@@ -17,12 +17,10 @@
     nervix::layer(engine, reason = "owns the infrastructure boundary declared above")
 )]
 
-use std::collections::BTreeMap;
-
 use nervix_approx_into::ApproxInto as _;
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainPlacement, NodeMemoryPlan, ParametrizerName,
-    PhysicalMemoryClass, PlanBasis, PlannedMemory, PlannedUnitRange, PlannedUnits, Unit,
+    ClusterNodeName, DomainName, DomainPlacement, NodeMemoryPlan, PhysicalMemoryClass, PlanBasis,
+    PlannedMemory, PlannedUnitRange, PlannedUnitRun, PlannedUnits, Unit,
 };
 use prometheus::{GaugeVec, Registry, proto::MetricFamily};
 use strum::AsRefStr;
@@ -90,8 +88,8 @@ impl PlannedMemorySeries<'_> {
 /// A unit that runs on the scraped server.
 struct UnitHere<'plan> {
     unit: Unit,
-    /// The most branches it serves of each parametrizer the node works with.
-    branches: &'plan BTreeMap<ParametrizerName, u64>,
+    /// The run of the plan it belongs to, which says what one of its units serves.
+    run: &'plan PlannedUnitRun,
 }
 
 impl<'plan> UnitHere<'plan> {
@@ -111,20 +109,16 @@ impl<'plan> UnitHere<'plan> {
             if !run.servers.contains_key(server) {
                 continue;
             }
-            let branches = &run.branches;
             match run.range {
                 // Every server may run the same single unit, whichever one the schedule names.
                 PlannedUnitRange::Single => here.push(Self {
                     unit: Unit::SINGLE,
-                    branches,
+                    run,
                 }),
                 PlannedUnitRange::Partitions { .. } | PlannedUnitRange::Instances { .. } => {
                     for (unit, scheduled) in units {
                         if run.range.contains(*unit) && scheduled.execution_node() == Some(server) {
-                            here.push(Self {
-                                unit: *unit,
-                                branches,
-                            });
+                            here.push(Self { unit: *unit, run });
                         }
                     }
                 }
@@ -232,10 +226,10 @@ impl PlannedFamilies {
                     .with_label_values(&[name, kind, node, server.as_str(), class])
                     .set(request.bytes().get().approx_into());
             }
-            for UnitHere { unit, branches } in units {
+            for UnitHere { unit, run } in units {
                 let partition = partition_label(unit);
                 let instance = instance_label(unit);
-                for (parametrizer, count) in branches {
+                for (parametrizer, count) in &run.branches {
                     self.branches
                         .with_label_values(&[
                             name,
@@ -248,7 +242,7 @@ impl PlannedFamilies {
                         ])
                         .set((*count).approx_into());
                 }
-                let planned = plan.unit_planned(branches);
+                let planned = plan.unit_planned(run);
                 self.planned
                     .with_label_values(&[
                         name,
@@ -262,7 +256,7 @@ impl PlannedFamilies {
                         Coverage::from(planned).as_ref(),
                     ])
                     .set(planned.known_bytes().approx_into());
-                let maximum = plan.unit_maximum(branches);
+                let maximum = plan.unit_maximum(run);
                 self.maximum
                     .with_label_values(&[
                         name,

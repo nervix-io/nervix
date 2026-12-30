@@ -144,38 +144,9 @@ target = "lib"
 bound_seconds = 120
 evidence = true
 features = ["testing"]
-id = "emitter-branch-retirement"
-kind = "libtest-each"
-marker = "runtime::emitter_buffer::tests::retiring_one_source_branch_settles_only_its_unresolved_host_rows"
-package = "nervix-server"
-selections = [
-  "deloxide",
-  "deloxide-order",
-  "deloxide-stress",
-  "deloxide-stress-restore",
-]
-target = "lib"
-
-[[workload]]
-coverage = "Production buffer retirement settles real ACK roots through the tracked completion-sender mutex, preserves connector-staged ownership and counts delivered rows once. The exclusively owned branch collections, async timer and parked-wait orchestration are outside detector evidence."
-id = "owner.emitter-branch-retirement"
-invariant = "Retiring a source branch NoACKs only its unresolved host rows and leaves independent source/key rows and connector-owned acknowledgements intact."
-invocation = "emitter-branch-retirement"
-selections = [
-  "deloxide",
-  "deloxide-order",
-  "deloxide-stress",
-  "deloxide-stress-restore",
-]
-test = "runtime::emitter_buffer::tests::retiring_one_source_branch_settles_only_its_unresolved_host_rows"
-
-[[invocation]]
-bound_seconds = 120
-evidence = true
-features = ["testing"]
 id = "shared-pool-maintenance"
 kind = "libtest-each"
-marker = "runtime::shared_clients::tests::shared_pool_maintenance_ends_with_its_last_lease"
+marker = "runtime::shared_clients::tests::diagnostic_shared_pool_maintenance_ends_with_its_last_lease"
 package = "nervix-server"
 selections = [
   "deloxide",
@@ -196,7 +167,7 @@ selections = [
   "deloxide-stress",
   "deloxide-stress-restore",
 ]
-test = "runtime::shared_clients::tests::shared_pool_maintenance_ends_with_its_last_lease"
+test = "runtime::shared_clients::tests::diagnostic_shared_pool_maintenance_ends_with_its_last_lease"
 
 [[workload]]
 coverage = "The engine's selected blocking shard locks, concurrent key leases, exact rollback, global eviction, TTL removal and fresh keyed-store restoration; governor internals and atomic memory ordering are outside detector evidence."
@@ -1005,6 +976,7 @@ tags = [
   "@staging_room",
   "@password_credentials",
   "@password_rotation",
+  "@user_access",
   "@client_ingestor_alter_drain",
   "@syslog_suspend_handoff",
   "@syslog_listener_rebind",
@@ -2857,6 +2829,16 @@ scenario = "A prepared takeover does not confirm newer guest saves to the former
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
+coverage = "Three in-process nodes pause forced-recovery publication while an unrelated schema transaction commits before failover publishes. Blocking store, consensus and interconnect locks are tracked; async publication gates are untracked."
+examples = 1
+feature = "tests/features/cluster/forced_recovery_schedule.feature"
+id = "scenario.forced-recovery-change-before-failover"
+invariant = "An unrelated change committed after owner loss and before failover preserves the lost WASM processor's committed guest-state generation so the promoted replica continues each branch without resetting."
+invocation = "scenarios"
+scenario = "An unrelated change committed before failover keeps a WASM processor's replicated guest state"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
 coverage = "Under scheduling stress: replica store reopening, forced-recovery checkpoint selection and guest restoration during destination installation. Async application mutexes and installation watches are untracked."
 examples = 1
 feature = "tests/features/cluster/forced_recovery_schedule.feature"
@@ -2874,6 +2856,16 @@ id = "stress.forced-recovery-confirmation-hold"
 invariant = "A prepared takeover does not let a newer replica save be confirmed to the former owner before the takeover can preserve it."
 invocation = "stress-restore-scenarios"
 scenario = "A prepared takeover does not confirm newer guest saves to the former owner"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: three in-process nodes pause forced-recovery publication while an unrelated schema transaction commits before failover publishes. Blocking store, consensus and interconnect locks are tracked; async publication gates are untracked."
+examples = 1
+feature = "tests/features/cluster/forced_recovery_schedule.feature"
+id = "stress.forced-recovery-change-before-failover"
+invariant = "An unrelated change committed after owner loss and before failover preserves the lost WASM processor's committed guest-state generation so the promoted replica continues each branch without resetting."
+invocation = "stress-restore-scenarios"
+scenario = "An unrelated change committed before failover keeps a WASM processor's replicated guest state"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -5573,7 +5565,7 @@ workloads = [
 ]
 
 [[owner]]
-gap = "The listed workloads reach the view-update lock whenever a node's view of a partition begins, takes in a decision or a whole table, or ends, and when a node looks for the draining branches it finished. Only the lock of one branch's count is acquired under it, always in that order. No registered workload undoes a failed schedule change, so none reaches the lock where a view that was given up is followed again; the tests of counted_ahead_tests run that path outside the lane. The partition owner's async owner lock and the immutable publication of the view are outside Deloxide; the registered Shuttle checks and the Turmoil test of a delayed answer cover them."
+gap = "The listed workloads reach the view-update lock whenever a node's view of a partition begins, takes in a decision or a whole table, holds or releases branch parts, or ends, and when a node looks for the draining branches it finished. Only the lock of one branch's count or parts container is acquired under it, always in that order. No registered workload undoes a failed schedule change, so none reaches the lock where a view that was given up is followed again; the tests of counted_ahead_tests run that path outside the lane. The partition owner's async owner lock and the immutable publication of the view are outside Deloxide; the registered Shuttle checks and the Turmoil test of a delayed answer cover them."
 path = "src/runtime/parametrizer_partition/counted_view.rs"
 workloads = [
   "scenario.branch-state-resume",
@@ -5590,6 +5582,22 @@ workloads = [
   "stress.branch-state-resume",
   "scenario.inherited-count-agreement",
   "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "These workloads reach each branch's tracked parts lock as processor and generator units build, visit, take and end their parts, and as removed lifetimes are unlinked newest first. Two units of the same branch racing a part's creation against an earlier lifetime's unlink is not forced by these public scenarios. The partition view's publication and the units' async channels are outside Deloxide."
+path = "src/runtime/parametrizer_partition/parts.rs"
+workloads = [
+  "scenario.processor-partitions-deduplicator",
+  "stress.processor-partitions-deduplicator",
+  "scenario.processor-partitions-generator",
+  "stress.processor-partitions-generator",
+  "scenario.processor-partitions-window",
+  "stress.processor-partitions-window",
+  "scenario.processor-partitions-wasm",
+  "stress.processor-partitions-wasm",
+  "scenario.processor-partition-recovery-drain",
+  "stress.processor-partition-recovery-drain",
 ]
 
 [[owner]]
@@ -6040,6 +6048,14 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The tracked lock holding the coordinator's end of guest state resets is taken once, as the node's one coordinator attaches while the node starts. No other path takes it, so it has no order with another tracked lock. The request channel and each branch's waiting flag are async primitives and atomics outside Deloxide."
+path = "src/runtime/wasm_guest_state_reset.rs"
+workloads = [
+  "scenario.wasm-reset-authority-recovery",
+  "stress.wasm-reset-authority-recovery",
+]
+
+[[owner]]
 path = "src/runtime/relay_boundary.rs"
 workloads = [
   "scenario.inherited-kafka-readers",
@@ -6216,7 +6232,6 @@ path = "src/runtime_ack.rs"
 workloads = [
   "scenario.inferencer-promoted-acknowledgement",
   "stress.inferencer-promoted-acknowledgement",
-  "owner.emitter-branch-retirement",
   "scenario.sqs-parallel-batch",
   "stress.sqs-parallel-batch",
   "scenario.client-alter-drain",
@@ -6806,6 +6821,51 @@ id = "parameters.websocket-header-cap"
 invariant = "A cluster header cap protects existing and newly admitted WebSocket connection ingestors."
 invocation = "cluster-parameters"
 scenario = "A lower WebSocket upgrade header <parameter> cap protects stored and new ingestors on a cluster of <cluster_size>"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+
+[[workload]]
+coverage = "One- and three-node clusters publish the same receive limits. An increase that cannot fit Data on an admitted node leaves the committed record intact."
+examples = 2
+feature = "tests/features/cluster/cluster_parameters.feature"
+id = "parameters.websocket-receive-capacity"
+invariant = "The cluster commits only WebSocket limits its admitted nodes can honor."
+invocation = "cluster-parameters"
+scenario = "WebSocket receive limits are shared and a live change must fit every node on a cluster of <cluster_size>"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+
+[[workload]]
+coverage = "A restarted node tries to specify a different receive limit. Startup refuses it and the cluster's limit remains in force."
+examples = 1
+feature = "tests/features/cluster/cluster_parameters.feature"
+id = "parameters.websocket-restart-seed"
+invariant = "A returning server cannot replace a committed WebSocket limit with a command-line seed."
+invocation = "cluster-parameters"
+scenario = "A returning node cannot override the cluster's WebSocket frame limit"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+
+[[workload]]
+coverage = "In one- and three-node clusters, a returning server attempts startup with less Data than a fragmented receive needs. Its startup reports the required and available bytes."
+examples = 2
+feature = "tests/features/cluster/cluster_parameters.feature"
+id = "parameters.websocket-restart-capacity"
+invariant = "A returning server cannot become ready with too little Data for the committed WebSocket limits."
+invocation = "cluster-parameters"
+scenario = "A returning server cannot start with too little Data for the cluster's WebSocket limits on <cluster_size> nodes"
 selections = [
   "deloxide",
   "deloxide-order",
@@ -7996,6 +8056,12 @@ workloads = [
   "scenario.password-replacement-restore",
   "stress.password-rotation",
   "stress.password-replacement-restore",
+  "scenario.user-access-suspend-restore",
+  "stress.user-access-suspend-restore",
+  "scenario.user-access-mutual-disable",
+  "stress.user-access-mutual-disable",
+  "scenario.user-access-restore-safety",
+  "stress.user-access-restore-safety",
 ]
 
 [[workload]]
@@ -8036,6 +8102,66 @@ id = "stress.password-replacement-restore"
 invariant = "A skipped user keeps its session and replacing a user ends only the sessions that used its previous password."
 invocation = "stress-restore-scenarios"
 scenario = "Replacing a restored password ends the matching sessions"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Disabling and re-enabling an account with open gRPC, console, and backpressured sessions, a held transaction, label edits, create-if-absent, and password reset reach the tracked applied-state and credential locks on one and three nodes."
+examples = 2
+feature = "tests/features/cluster/user_access.feature"
+id = "scenario.user-access-suspend-restore"
+invariant = "Disabling a user ends its sessions without losing its credential, ownership, or labels, and re-enabling requires a fresh sign-in."
+invocation = "scenarios"
+scenario = "Another login suspends and restores Sam without changing the account"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: disabling and re-enabling an account reach the tracked applied-state, credential, and in-flight cancellation locks."
+examples = 2
+feature = "tests/features/cluster/user_access.feature"
+id = "stress.user-access-suspend-restore"
+invariant = "Disabling a user ends its sessions without losing its credential, ownership, or labels, and re-enabling requires a fresh sign-in."
+invocation = "stress-scenarios"
+scenario = "Another login suspends and restores Sam without changing the account"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Disabling the initial bootstrap user across restart and racing mutual disables between two administrators reach the tracked applied-state and credential locks on one and three nodes."
+examples = 2
+feature = "tests/features/cluster/user_access.feature"
+id = "scenario.user-access-mutual-disable"
+invariant = "Disabling the bootstrap user survives restart and concurrent mutual disables always leave at least one enabled administrator."
+invocation = "scenarios"
+scenario = "Two administrators cannot disable each other and leave no login"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: bootstrap suspension across restart and concurrent mutual disables reach the tracked consensus and credential locks."
+examples = 2
+feature = "tests/features/cluster/user_access.feature"
+id = "stress.user-access-mutual-disable"
+invariant = "Disabling the bootstrap user survives restart and concurrent mutual disables always leave at least one enabled administrator."
+invocation = "stress-scenarios"
+scenario = "Two administrators cannot disable each other and leave no login"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Cluster and domain backup/restore with disabled users under FAIL, SKIP, and REPLACE (including self-disable refusal and credential-only self-replace) reach the tracked backup, restore, and credential locks on one and three nodes."
+examples = 2
+feature = "tests/features/cluster/user_access.feature"
+id = "scenario.user-access-restore-safety"
+invariant = "Restoring users preserves archived access state, rejects self-disable and zero-enabled states before mutating any user, and leaves accounts untouched for domain archives."
+invocation = "scenarios"
+scenario = "Restoring suspended and active users enforces access safety rules"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: cluster and domain backup/restore with suspended and active users reach the tracked backup, restore, and credential locks."
+examples = 2
+feature = "tests/features/cluster/user_access.feature"
+id = "stress.user-access-restore-safety"
+invariant = "Restoring users preserves archived access state, rejects self-disable and zero-enabled states before mutating any user, and leaves accounts untouched for domain archives."
+invocation = "stress-restore-scenarios"
+scenario = "Restoring suspended and active users enforces access safety rules"
 selections = ["deloxide-stress-restore"]
 
 [[invocation]]
@@ -8225,6 +8351,16 @@ invariant = "A descriptor with a foreign branch field is refused before installa
 invocation = "stress-restore-scenarios"
 scenario = "An inferencer descriptor with a foreign branch field is refused by parametrizer name on <cluster_size> nodes"
 selections = ["deloxide-stress-restore"]
+
+[[owner]]
+gap = "A guest's limiter takes the tracked lock of its unit's figures once when the guest starts, once for each growth Wasmtime asks for and once when the guest ends, and an observer takes it once to copy them. No other lock is taken under it and nothing awaits under it. These workloads start, reset, hand over and end guests; none of them forces an observer's read into the moment a guest of the same unit grows."
+path = "crates/nervix-wasm/src/lib.rs"
+workloads = [
+  "scenario.processor-partitions-wasm",
+  "stress.processor-partitions-wasm",
+  "scenario.wasm-large-handoff",
+  "stress.wasm-large-handoff",
+]
 
 [[owner]]
 gap = "The new per-template client/server cache mutex serializes one bounded config clone and provider replacement. Public outward TLS policy scenarios and the production-owner Shuttle check cover policy/capture behavior in ordinary and modeled modes. Diagnostic campaigns are deliberately unrun under the live Task Execution Template's temporary Deloxide CI/local cost policy; no tracked-lock execution evidence is claimed."

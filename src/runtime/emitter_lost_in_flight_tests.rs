@@ -25,30 +25,8 @@ use super::{
 };
 use crate::{
     metrics::EmitterWork,
-    runtime::test_fixtures::{emitter_context, input_schema},
+    runtime::test_fixtures::{acknowledged_batch as batch, emitter_context},
 };
-
-/// One buffered batch whose rows each carry an acknowledgement root of their own, and the
-/// completions of those roots in row order.
-fn batch(values: &[i64], execution_now: i64) -> (EmitterPublishBatch, Vec<AckCompletion>) {
-    let mut messages = Vec::with_capacity(values.len());
-    let mut completions = Vec::with_capacity(values.len());
-    for value in values {
-        let (acks, completion) = AckSet::root();
-        messages.push(RelayMessage {
-            key: None,
-            record: test_runtime_row([("value".to_string(), RuntimeValue::I64(*value))]),
-            acks,
-        });
-        completions.push(completion);
-    }
-    let batch = RelayRecordBatch::from_messages(input_schema(), messages)
-        .expect("the test rows match the emitter input schema");
-    (
-        EmitterPublishBatch::from_batch(batch, Timestamp::from_unix_nanos(execution_now)),
-        completions,
-    )
-}
 
 fn position(batch_index: usize, row_index: usize) -> EmitterRecordPosition {
     EmitterRecordPosition {

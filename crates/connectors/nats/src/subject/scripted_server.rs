@@ -49,7 +49,7 @@ pub(crate) struct ScriptedConnection {
 
 /// A subscription the client made: the subject it listens on and the id it named it by.
 pub(crate) struct Subscription {
-    subject: String,
+    pub(crate) subject: String,
     sid: String,
 }
 

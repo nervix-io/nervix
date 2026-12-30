@@ -113,6 +113,27 @@ pub enum ClusterParameterError {
         requested: u64,
         available: u64,
     },
+    #[error("endpoint WebSocket frame and message limits together exceed the Data byte range")]
+    EndpointWebsocketReceiveRange,
+    #[error(
+        "endpoint WebSocket limits require {} of Data on node '{node}', which has {}",
+        ubyte::ByteUnit::Byte(*.required),
+        ubyte::ByteUnit::Byte(*.available)
+    )]
+    EndpointWebsocketReceiveCapacity {
+        node: crate::ClusterNodeName,
+        required: u64,
+        available: u64,
+    },
+    #[error(
+        "endpoint-websocket-max-message-bytes ({message}B) cannot fit with node '{node}' \
+         public-listener-websocket-write-buffer-bytes ({write_buffer}B)"
+    )]
+    EndpointWebsocketWriteCapacity {
+        node: crate::ClusterNodeName,
+        message: u64,
+        write_buffer: u64,
+    },
     /// A node probes each peer once per health-probe interval and waits at most the probe timeout
     /// for each answer, while an observation stays fresh for the unavailability timeout. A
     /// timeout that does not exceed the interval plus the probe timeout lets every observation go
@@ -394,6 +415,8 @@ parameter_values! {
     udf_compile_budget: UdfCompileBudget(Duration) => Duration,
     http_header_bytes: HttpHeaderBytes(u64) => Bytes,
     http_header_fields: HttpHeaderFields(u64) => Count<u32>,
+    endpoint_websocket_max_message_bytes: EndpointWebsocketMaxMessageBytes(u64) => Bytes,
+    endpoint_websocket_max_frame_bytes: EndpointWebsocketMaxFrameBytes(u64) => Bytes,
     client_batch_rows: ClientBatchRows(u64) => Count<u32>,
     tls_cipher_suites: TlsCipherSuites(nervix_crypto_policy::TlsCipherSuites) => AlgorithmNames,
     tls_key_exchange_groups: TlsKeyExchangeGroups(nervix_crypto_policy::TlsKeyExchangeGroups) => AlgorithmNames,
@@ -539,11 +562,71 @@ impl ClusterParameterValues {
 impl ClusterParameterValues {
     fn validate_relationships(&self) -> Result<(), Report<ClusterParameterError>> {
         self.validate_tls()?;
+        if self.checked_websocket_receive_bytes().is_none() {
+            return Err(Report::new(
+                ClusterParameterError::EndpointWebsocketReceiveRange,
+            ));
+        }
         RemoteAckTiming::from_parameters(self).validate()
     }
 
-    /// Validate the local lifecycle budgets, database volumes and health-probe intervals captured
-    /// in the same commit fence as the policy.
+    fn checked_websocket_receive_bytes(&self) -> Option<u64> {
+        self.endpoint_websocket_max_message_bytes()
+            .checked_mul(2)?
+            .checked_add(self.endpoint_websocket_max_frame_bytes())
+    }
+
+    /// Data required to admit one fragmented message through completion. The incoming frame
+    /// can coexist with the old and new message buffers when the assembly moves.
+    pub fn endpoint_websocket_receive_bytes(&self) -> u64 {
+        use meticulous::OptionExt as _;
+
+        self.checked_websocket_receive_bytes()
+            .assured("cluster parameter validation checks the combined receive capacity")
+    }
+
+    fn validate_endpoint_websocket_data(
+        &self,
+        node: &crate::ClusterNodeName,
+        available: u64,
+    ) -> Result<(), Report<ClusterParameterError>> {
+        let required = self.endpoint_websocket_receive_bytes();
+        if required > available {
+            return Err(Report::new(
+                ClusterParameterError::EndpointWebsocketReceiveCapacity {
+                    node: node.clone(),
+                    required,
+                    available,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// A server must be able to receive a message at the cluster's limits and hold a reply
+    /// within the write buffer's native allocation range.
+    pub fn validate_endpoint_websocket_capacity(
+        &self,
+        node: &crate::ClusterNodeName,
+        capabilities: &crate::NodeCapabilities,
+    ) -> Result<(), Report<ClusterParameterError>> {
+        self.validate_endpoint_websocket_data(node, capabilities.data_memory.data.get())?;
+        let message = self.endpoint_websocket_max_message_bytes();
+        let write_buffer = capabilities.listeners.websocket_write_buffer_bytes.get();
+        if crate::websocket_write_capacity(write_buffer, message).is_none() {
+            return Err(Report::new(
+                ClusterParameterError::EndpointWebsocketWriteCapacity {
+                    node: node.clone(),
+                    message,
+                    write_buffer,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate local lifecycle, resource and listener capacities captured in the same commit
+    /// fence as the policy.
     pub fn validate_runtime_capabilities<'a>(
         &self,
         records: impl IntoIterator<Item = &'a crate::NodeCapabilityRecord>,
@@ -556,6 +639,7 @@ impl ClusterParameterValues {
                 node,
                 record.operational.control_plane.health_probe_interval(),
             )?;
+            self.validate_endpoint_websocket_capacity(node, &record.capabilities)?;
         }
         Ok(())
     }

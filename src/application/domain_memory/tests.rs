@@ -4,7 +4,7 @@ use std::num::NonZeroU16;
 
 use meticulous::ResultExt as _;
 use nervix_models::{
-    NodeSchedule, ParametrizerPartitionEpoch, ParametrizerPartitions,
+    ClusterNodeIncarnation, NodeSchedule, ParametrizerPartitionEpoch, ParametrizerPartitions,
     ResolvedParametrizerPartitions, SchemaFingerprint, SchemaName,
 };
 use nonzero_ext::nonzero;
@@ -95,7 +95,7 @@ fn the_owners_of_the_partitions_count_the_branches_between_them() {
         counted,
         LiveBranchCount::Running {
             counted: 12,
-            uncounted: BTreeMap::new(),
+            uncounted: Vec::new(),
         }
     );
 }
@@ -120,23 +120,81 @@ fn a_partition_nobody_counted_is_named_with_the_reason() {
             ),
         ],
     );
-    let unanswered = |server: &str, reason: &str| Uncounted::Unanswered {
-        server: node_named(server),
-        reason: reason.to_owned(),
+    let unanswered = |server: &str, reason: &str, partitions| UncountedPartitions {
+        because: Uncounted::Unanswered {
+            server: node_named(server),
+            reason: reason.to_owned(),
+        },
+        partitions,
     };
     assert_eq!(
         counted,
         LiveBranchCount::Running {
             counted: 7,
-            uncounted: BTreeMap::from([
-                (Uncounted::WithoutServer, nonzero!(1u64)),
-                (
-                    unanswered("node-2", "the connection closed"),
-                    nonzero!(2u64)
-                ),
-                (unanswered("node-3", "the node is not live"), nonzero!(1u64)),
-            ]),
+            uncounted: vec![
+                UncountedPartitions {
+                    because: Uncounted::WithoutServer,
+                    partitions: nonzero!(1u64),
+                },
+                unanswered("node-2", "the connection closed", nonzero!(2u64)),
+                unanswered("node-3", "the node is not live", nonzero!(1u64)),
+            ],
         }
+    );
+}
+
+/// No server runs as many branches, so one of the two owners counted wrongly.
+#[test]
+fn counts_that_pass_64_bits_leave_the_last_one_out() {
+    let counted = live_branches(
+        &[Some("node-1"), Some("node-2"), Some("node-3")],
+        [
+            ("node-1", answered(SECOND_EPOCH, &[(0, 7)])),
+            ("node-2", answered(SECOND_EPOCH, &[(1, u64::MAX - 6)])),
+            ("node-3", answered(SECOND_EPOCH, &[(2, 5)])),
+        ],
+    );
+    assert_eq!(
+        counted,
+        LiveBranchCount::Running {
+            counted: 12,
+            uncounted: vec![UncountedPartitions {
+                because: Uncounted::Unanswered {
+                    server: node_named("node-2"),
+                    reason: "its figures are too large to add to those of the other servers"
+                        .to_owned(),
+                },
+                partitions: nonzero!(1u64),
+            }],
+        }
+    );
+}
+
+/// The branches of a run end with it, so its count says nothing about the run that follows.
+#[test]
+fn a_count_is_shown_for_the_run_that_was_asked_and_for_no_other() {
+    let run = |name: &str, incarnation| {
+        ClusterNodeIdentity::new(node_named(name), ClusterNodeIncarnation::new(incarnation))
+    };
+    let answers = BranchCountAnswers {
+        by_run: ["node-1", "node-2", "node-3"]
+            .map(|name| (run(name, 5), answered(SECOND_EPOCH, &[(0, 7)])))
+            .into_iter()
+            .collect(),
+    };
+    // node-2 restarted after it was asked, node-3 left, and node-4 joined.
+    let live = [run("node-1", 5), run("node-2", 6), run("node-4", 1)];
+    let shown = answers.of_live_runs(&live);
+    let joined_later = || BranchCountAnswer::Failed {
+        reason: "the node joined after the live nodes were asked".to_owned(),
+    };
+    assert_eq!(
+        shown,
+        BTreeMap::from([
+            (node_named("node-1"), answered(SECOND_EPOCH, &[(0, 7)])),
+            (node_named("node-2"), joined_later()),
+            (node_named("node-4"), joined_later()),
+        ])
     );
 }
 
@@ -154,12 +212,12 @@ fn only_a_partition_of_the_committed_epoch_counts() {
         counted,
         LiveBranchCount::Running {
             counted: 7,
-            uncounted: BTreeMap::from([(
-                Uncounted::NotInstalled {
+            uncounted: vec![UncountedPartitions {
+                because: Uncounted::NotInstalled {
                     server: node_named("node-2"),
                 },
-                nonzero!(1u64)
-            )]),
+                partitions: nonzero!(1u64),
+            }],
         }
     );
 }

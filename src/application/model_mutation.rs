@@ -2310,6 +2310,9 @@ impl SessionServiceImpl {
             Statement::SetUserPassword(_) => command_error(
                 "submit ALTER USER SET PASSWORD as a separate cluster command".to_owned(),
             ),
+            Statement::SetUserAccess(_) => command_error(
+                "submit ALTER USER DISABLE or ENABLE as a separate cluster command".to_owned(),
+            ),
             Statement::CreateResource(create) => {
                 self.create_resource(
                     domain.as_ref().verified(

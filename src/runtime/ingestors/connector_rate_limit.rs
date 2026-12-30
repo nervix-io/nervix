@@ -100,7 +100,7 @@ impl RuntimeIngestorHost {
         let costs = match &self.allowance {
             Some(allowance) => {
                 let run = ProgramRun {
-                    executor: self.runtime.executor(),
+                    executor: self.handles.executor(),
                     now: actual_utc_now(),
                     ack_timing: self.handles.remote_ack_timing(),
                 };
@@ -143,7 +143,7 @@ impl RuntimeIngestorHost {
         let costs = match &self.allowance {
             Some(allowance) => {
                 let run = ProgramRun {
-                    executor: self.runtime.executor(),
+                    executor: self.handles.executor(),
                     now: actual_utc_now(),
                     ack_timing: self.handles.remote_ack_timing(),
                 };
@@ -195,7 +195,7 @@ impl RuntimeIngestorHost {
         let costs = match &self.allowance {
             Some(allowance) => {
                 let run = ProgramRun {
-                    executor: self.runtime.executor(),
+                    executor: self.handles.executor(),
                     now: actual_utc_now(),
                     ack_timing: self.handles.remote_ack_timing(),
                 };
@@ -264,7 +264,7 @@ impl RuntimeIngestorHost {
         let costs = match &self.allowance {
             Some(allowance) => {
                 let run = ProgramRun {
-                    executor: self.runtime.executor(),
+                    executor: self.handles.executor(),
                     now: actual_utc_now(),
                     ack_timing: self.handles.remote_ack_timing(),
                 };
@@ -337,6 +337,112 @@ impl RuntimeIngestorHost {
                 pause_until,
             },
             acknowledgement: Some(IngestorBatchAcknowledgement::new(acknowledgement)),
+        })
+    }
+
+    /// Takes in an independently settled acknowledged batch on a returning transport, judging each
+    /// payload once via `split_batch` and returning one settlement outcome per consumed message in
+    /// `0..consumed` while stopping at the first `PAUSE` refusal.
+    pub(super) async fn admit_and_take_in_individual_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+        mut maintenance: Option<&mut dyn IngestorReadHold>,
+    ) -> IngestorIntakeResult<SplitIndividualIntake> {
+        self.pause_before_intake_if_armed().await;
+        let total = messages.len();
+        let (consumed, pause_until, rejections) = if self.allowance.is_some() {
+            let metadata = metadata_rows(&messages);
+            let run = ProgramRun {
+                executor: self.handles.executor(),
+                now: actual_utc_now(),
+                ack_timing: self.handles.remote_ack_timing(),
+            };
+            let costs = self
+                .allowance
+                .as_ref()
+                .verified("allowance was checked above")
+                .costs(run, &metadata, None)
+                .await
+                .change_context(IngestorIntakeError::RateLimit)?;
+            let split = self
+                .allowance
+                .as_mut()
+                .verified("allowance was checked above")
+                .split_batch(costs, &metadata, actual_utc_now())
+                .change_context(IngestorIntakeError::RateLimit)?;
+            let consumed = split.prefix_len();
+            let pause_until = split.returned.map(|suffix| suffix.pause);
+            let mut rejections: Vec<Option<RateLimitRejection>> =
+                (0..consumed).map(|_| None).collect();
+            for skipped in split.skipped {
+                *rejections
+                    .get_mut(skipped.index)
+                    .verified("split_batch skipped index is within the consumed prefix") =
+                    Some(skipped.refusal);
+            }
+            (consumed, pause_until, rejections)
+        } else {
+            (total, None, (0..total).map(|_| None).collect())
+        };
+        if consumed == 0 {
+            return Ok(SplitIndividualIntake {
+                split: IngestorRateLimitSplit {
+                    consumed: 0,
+                    pause_until,
+                },
+                outcomes: Vec::new(),
+            });
+        }
+        let mut outcomes = Vec::with_capacity(consumed);
+        for (index, (message, rejection)) in messages
+            .into_iter()
+            .take(consumed)
+            .zip(rejections)
+            .enumerate()
+        {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(refusal) = rejection {
+                let mut acknowledgement = None;
+                self.reject_acknowledged(&refusal, &message, &mut acknowledgement)
+                    .await;
+                let acknowledgement = acknowledgement.unwrap_or_else(|| {
+                    self.batch_acknowledgement(BatchRoots::new(&self.ack_root_trackers, 0))
+                });
+                outcomes.push(IndividualIntakeOutcome::Acknowledged(
+                    IngestorBatchAcknowledgement::new(acknowledgement),
+                ));
+                continue;
+            }
+            let in_hand = self.count_in_hand();
+            match self
+                .take_in_acknowledged(
+                    vec![message],
+                    reborrow_maintenance(&mut maintenance),
+                    in_hand,
+                )
+                .await
+            {
+                Ok(acknowledgement) => outcomes.push(IndividualIntakeOutcome::Acknowledged(
+                    IngestorBatchAcknowledgement::new(acknowledgement),
+                )),
+                Err(error) if error.current_context().stopped() => {
+                    for _ in index..consumed {
+                        outcomes.push(IndividualIntakeOutcome::Stopped);
+                    }
+                    break;
+                }
+                Err(error) => {
+                    self.report_error(format!("{error:#}"));
+                    outcomes.push(IndividualIntakeOutcome::IntakeRefused);
+                }
+            }
+        }
+        Ok(SplitIndividualIntake {
+            split: IngestorRateLimitSplit {
+                consumed,
+                pause_until,
+            },
+            outcomes,
         })
     }
 }

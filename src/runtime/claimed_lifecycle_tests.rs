@@ -19,7 +19,9 @@
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
-use nervix_models::{CheckpointLineage, CheckpointRevision, ModelKind, ModelName, Timestamp, Unit};
+use nervix_models::{
+    BranchWasmStates, CheckpointLineage, CheckpointRevision, ModelKind, ModelName, Timestamp, Unit,
+};
 use nervix_primitives::time::{sleep, timeout};
 
 use super::*;
@@ -254,6 +256,7 @@ fn lifecycle_of(count: u64) -> Vec<BranchSnapshotEntry<Option<BranchKey>>> {
             key: string_branch_key("tenant", &format!("tenant-{incarnation}")),
             last_ingestion: Timestamp::from_unix_nanos(1_000),
             incarnation,
+            wasm: BranchWasmStates::none(),
             claimed_in: None,
         });
     }

@@ -50,8 +50,8 @@ use nervix_connector::{
 };
 use nervix_connector_syslog_declarations as syslog_decl;
 use nervix_models::{
-    ClientConfigEntry, SYSLOG_FRAME_LIMITS, SyslogFraming, SyslogListenerClient,
-    SyslogListenerTransport,
+    ClientConfigEntry, SYSLOG_COMPLETED_FRAMES, SYSLOG_DATAGRAMS, SYSLOG_FRAME_ASSEMBLY,
+    SYSLOG_FRAME_LIMITS, SyslogFraming, SyslogListenerClient, SyslogListenerTransport,
 };
 use nervix_primitives::{
     net::{TcpListener, TcpStream, UdpSocket},
@@ -262,9 +262,27 @@ struct SyslogUdpListener {
     _datagram_held: Option<HeldBytes>,
 }
 
+/// Where the listener counts each buffer its entity declares as measured.
+#[derive(Debug, Clone, Default)]
+struct SyslogBufferMemory {
+    datagrams: Option<HeldLine>,
+    frame_assembly: Option<HeldLine>,
+    completed_frames: Option<HeldLine>,
+}
+
+impl SyslogBufferMemory {
+    fn of(host: &IngestorHost) -> Self {
+        Self {
+            datagrams: host.held_buffer_line(SYSLOG_DATAGRAMS),
+            frame_assembly: host.held_buffer_line(SYSLOG_FRAME_ASSEMBLY),
+            completed_frames: host.held_buffer_line(SYSLOG_COMPLETED_FRAMES),
+        }
+    }
+}
+
 struct SyslogStreamListener {
     read_chunk_bytes: usize,
-    buffer_memory: Option<HeldLine>,
+    buffer_memory: SyslogBufferMemory,
     /// An accept failure retires only this socket; established connection tasks and queued
     /// frames remain owned by the same ingestor until resume rebinds it.
     listener: Option<TcpListener>,
@@ -280,7 +298,7 @@ struct SyslogStreamListener {
 
 pub struct SyslogListenerIngestor {
     settings: SyslogListenerSettings,
-    buffer_memory: Option<HeldLine>,
+    buffer_memory: SyslogBufferMemory,
     client: SyslogListenerClient,
     bind_addr: SocketAddr,
     connections: ConnectionDeadlines,
@@ -396,7 +414,7 @@ impl IngestorConnector for SyslogListenerIngestor {
                 client: plan.client,
                 bind_addr,
                 settings: plan.settings,
-                buffer_memory: host.held_buffer_line(),
+                buffer_memory: SyslogBufferMemory::of(host),
                 connections: plan.connections,
                 tls_acceptor,
                 listener: None,
@@ -545,6 +563,7 @@ impl SyslogListenerIngestor {
                 let datagram = vec![0_u8; 65_535];
                 let held = self
                     .buffer_memory
+                    .datagrams
                     .as_ref()
                     .map(|line| line.hold(buffer_bytes(datagram.capacity())));
                 Ok(SyslogListener::Udp(SyslogUdpListener {
@@ -735,11 +754,11 @@ async fn accept_tls(
     }
 }
 
-/// The frame limits and accounting handle a connection reads with.
+/// The frame limits a connection reads with, and where it counts its buffers.
 struct StreamReadLimits {
     max_message_size: NonZeroUsize,
     read_chunk_bytes: usize,
-    buffer_memory: Option<HeldLine>,
+    buffer_memory: SyslogBufferMemory,
 }
 
 fn buffer_bytes(capacity: usize) -> u64 {
@@ -768,7 +787,10 @@ async fn read_stream_connection(
         buffer_memory,
     } = limits;
     let mut decoder = StreamFrameDecoder::new(max_message_size, framing, read_chunk_bytes);
-    let mut held = buffer_memory.as_ref().map(|line| line.hold(0));
+    let mut held = buffer_memory
+        .frame_assembly
+        .as_ref()
+        .map(|line| line.hold(0));
     loop {
         nervix_primitives::task::consume_budget().await;
         if *paused.borrow() {
@@ -782,6 +804,7 @@ async fn read_stream_connection(
             .change_context(SyslogConnectionError::Frame)?
         {
             let frame_held = buffer_memory
+                .completed_frames
                 .as_ref()
                 .map(|line| line.hold(buffer_bytes(frame.capacity())));
             // Once decoded, this frame belongs to the intake handoff. A pause may stop the

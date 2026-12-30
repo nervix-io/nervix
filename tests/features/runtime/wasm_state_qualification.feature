@@ -98,11 +98,10 @@ Feature: WASM guest-state qualification across failures, stops and losses
       | 1            | 0             |
       | 3            | 1             |
 
-  # Two branches may live at once, so the third and the fourth key evict alpha and beta. No periodic
-  # write runs within the 10-minute interval, so each of them continues from the save it wrote as it
-  # stopped. Each message is counted before the next key arrives, so every eviction finds its branch
-  # idle and the order of the evictions is known.
-  Scenario Outline: A key that returns after its eviction continues from its branch's last save on <cluster_size> nodes
+  # Two branches may live at once, so the third and the fourth key evict alpha and beta. Eviction
+  # ends each branch's guest state on the owner and its replicas, so when alpha and beta return they
+  # start from an empty guest and emit "even" only on their second message of the new lifetime.
+  Scenario Outline: A key that returns after its eviction starts empty on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
@@ -141,13 +140,22 @@ Feature: WASM guest-state qualification across failures, stops and losses
       """
       {"tenant":"alpha","sequence":2}
       """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
     Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
       key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
       """
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
-      {"tenant":"beta","sequence":2}
+      {"tenant":"beta","sequence":3}
       """
     Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """

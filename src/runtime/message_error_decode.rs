@@ -235,6 +235,7 @@ fn collect_refused_fields(report: &Report<CodecError>, fields: &mut Vec<FieldPat
 /// reads the last of them from.
 #[derive(Clone)]
 pub(super) struct DecodeRejections {
+    executor: Executor,
     routing: SharedDomainRouting,
     metadata: Arc<IngestMetadataProjection>,
     count: prometheus::IntCounter,
@@ -253,12 +254,14 @@ pub(super) struct RefusedPayload<'a> {
 
 impl DecodeRejections {
     pub(super) fn new(
+        executor: Executor,
         routing: SharedDomainRouting,
         metadata: Arc<IngestMetadataProjection>,
         count: prometheus::IntCounter,
         status: Arc<IngestorStatus>,
     ) -> Self {
         Self {
+            executor,
             routing,
             metadata,
             count,
@@ -292,6 +295,7 @@ impl DecodeRejections {
         offer_refused_payload(
             runtime,
             RefusalContext {
+                executor: &self.executor,
                 routing: &self.routing,
                 domain,
                 node: &node,
@@ -324,6 +328,7 @@ impl DecodeRejections {
         offer_refused_payload(
             runtime,
             RefusalContext {
+                executor: &self.executor,
                 routing: &self.routing,
                 domain,
                 node: &node,
@@ -350,6 +355,8 @@ pub(super) struct RefusedPoll<'a> {
 
 /// Where a payload that failed before it became rows is offered to its ingestor's own arms.
 pub(super) struct RefusalContext<'a> {
+    /// The ingestor's executor, which its arms' programs run through.
+    pub(super) executor: &'a Executor,
     /// The routing publication of the domain execution the ingestor belongs to.
     pub(super) routing: &'a SharedDomainRouting,
     pub(super) domain: &'a DomainName,
@@ -379,17 +386,12 @@ pub(super) async fn offer_refused_payload_with_batch_rows(
     error: RaisedMessageError,
 ) {
     let RefusalContext {
+        executor,
         routing,
         domain,
         node,
         metadata,
     } = context;
-    let RefusalContext { .. } = RefusalContext {
-        routing,
-        domain,
-        node,
-        metadata,
-    };
     let RefusedPayload {
         bytes,
         metadata: row,
@@ -404,6 +406,7 @@ pub(super) async fn offer_refused_payload_with_batch_rows(
     let taken_in = RuntimeRecordMetadata::from_ingested_at_watermarks(occurred_at, occurred_at);
     let handling = runtime.handle_payload_message_error(
         MessageErrorSourceContext {
+            executor,
             routing: Some(&routing),
             domain,
             node_kind: node.kind,

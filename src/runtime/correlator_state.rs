@@ -316,8 +316,9 @@ impl ReplicatedCorrelatorState {
         initial: Option<PersistedRuntimeStateEntry>,
         runtime: &super::Runtime,
     ) -> Result<Self, Report<CorrelatorSnapshotError>> {
-        let line = super::state_memory::line(runtime.executor());
-        let state = Self::new(placement, initial, runtime.executor(), Some(&line))?;
+        let executor = runtime.executor_for_unit(&placement.unit_ref());
+        let line = super::state_memory::line(&executor);
+        let state = Self::new(placement, initial, &executor, Some(&line))?;
         Ok(state.account(runtime, |generation, memory| {
             if let Some(published) = &generation.value {
                 published.measure(memory);

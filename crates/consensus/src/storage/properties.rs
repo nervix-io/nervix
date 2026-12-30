@@ -130,6 +130,7 @@ fn password_credential_work_refuses_inconsistent_recovered_policy_and_users() {
                         cost, [1; 16], [2; 64],
                     )
                     .assured("the credential has a bounded current cost"),
+                    status: nervix_models::UserAccessStatus::Enabled,
                 },
                 credential_revision: state.credential_revision(),
                 credential_change: None,

@@ -326,9 +326,12 @@ clause. Omitting the clause is a parse error.
 Client CONFIG preflight renders mount templates against the candidate's pinned completed version
 before a standalone mutation or transaction commits, including a resource rebinding that changes a
 client. It checks the rendered schema and readability of Nervix-owned file keys without selecting
-a newer version or contacting the connector's service. Client initialization retains its material
-and network checks at the load boundary above. The [Connector Contract](connector-contract.md)
-defines the shared key schema and offline driver checks.
+a newer version or contacting the connector's service. Some keys take their file only from the
+version the client itself mounts: Elasticsearch's API key and certificate files and Snowflake's
+access token and certificate files. The check follows links and parent components, and it refuses a
+path that leads anywhere else. It also reads what these files hold. Client initialization retains
+its material and network checks at the load boundary above. The [Connector
+Contract](connector-contract.md) defines the shared key schema and offline driver checks.
 
 Registry planning derives typed lookup and WASM resource inputs from each committed schedule. The
 lookup input carries the exact resource identity, version, file path, codec, and key field. The
@@ -447,7 +450,8 @@ sees models that earlier statements of the same transaction create or drop.
    target contributes no change and is reported as `unchanged`.
 5. The rebuilt models pass the same checks as `CREATE`: registry validation of the complete
    candidate graph, and the leader's content checks for each changed VHOST, hash map, signaling
-   protocol, inferencer, and WASM processor against the target version. One failing model rejects the
+   protocol, inferencer, WASM processor and client against the target version. One failing model
+   rejects the
    whole statement, and the error names it, for example
    `INFERENCER '<name>' binding validation failed in domain '<domain>': ...`.
 
@@ -465,8 +469,8 @@ commit.
 
 The remaining content that only a consumer can prove is proven when nodes build the consumers
 from the committed schedule's typed plans: the protobuf sources a codec compiles, and every line of a
-hash-map file. A client mount only needs the version's directory; the connector reads the files it
-names when it uses them. A version that fails during activation fails the command after its models
+hash-map file. A client reads the files its settings name again when it opens, although each was
+checked before the commit. A version that fails during activation fails the command after its models
 were committed, as described in [Failure Semantics And Recovery](#failure-semantics-and-recovery). A
 stopped domain builds its codecs, signaling protocols and hash maps, so an unusable version bound by
 one of its other consumers surfaces when the domain starts.

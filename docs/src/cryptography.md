@@ -233,15 +233,15 @@ provider's. Rustls's process default remains AWS-LC's default provider for SDKs 
 own configurations; its first-installation ownership stays unchanged.
 
 The governed shared-provider paths are HTTP requests, ClickHouse, Iceberg catalog/object storage,
-Pulsar, Redis subscriptions and command pools, WebSocket connections, Syslog, Prometheus, Sentry and
-OTEL HTTP. Driver-owned TLS configurations are known gaps: Kafka/librdkafka, MQTT, NATS, RabbitMQ,
-Postgres/MySQL pools, MongoDB, SQS/Smithy, the storage keys' AWS KMS client in `nervix-cli`
-(Smithy) and OTEL gRPC. Their existing AWS-LC/provider and driver filtering contracts remain in
-place; the cluster policy does not claim to govern them. The AWS KMS client, like SQS, projects the
-boundary's typed outward choice into Smithy's mode and keeps the SDK's cipher filtering, and it
-trusts the platform's roots or the provider's CA file alone. A new outward
-TLS listener or client takes the committed policy through `nervix-tls`, or, when its driver owns
-the configuration, joins this list of gaps in the same change.
+Pulsar, Redis subscriptions and command pools, WebSocket connections, Syslog, Prometheus, Sentry,
+OTEL HTTP, Elasticsearch and Snowflake. Driver-owned TLS configurations are known gaps:
+Kafka/librdkafka, MQTT, NATS, RabbitMQ, Postgres/MySQL pools, MongoDB, SQS/Smithy, the storage keys'
+AWS KMS client in `nervix-cli` (Smithy) and OTEL gRPC. Their existing AWS-LC/provider and driver
+filtering contracts remain in place; the cluster policy does not claim to govern them. The AWS KMS
+client, like SQS, projects the boundary's typed outward choice into Smithy's mode and keeps the
+SDK's cipher filtering, and it trusts the platform's roots or the provider's CA file alone. A new
+outward TLS listener or client takes the committed policy through `nervix-tls`, or, when its driver
+owns the configuration, joins this list of gaps in the same change.
 
 Nervix reviews its own licensing client's TLS as a service of the product. For customer connector
 traffic, the deployment assessment covers the configured transport, credentials and peer. This
@@ -334,7 +334,9 @@ Nervix refuses input outside the profile before it has any effect:
 - A stored, restored or archived credential whose cost is below 1,000 fails to decode. State that
   holds one fails to load.
 - A sign-in that presents a password outside the profile is refused the way a wrong password is,
-  with the same answer for every name, and costs no password work.
+  with the same answer for every name, and costs no password work. A disabled account with an
+  in-profile password is refused with the same equal-work verification, pacing, generic response,
+  and log policy as an absent account.
 
 Accounts created with a shorter password before the profile existed can no longer sign in and are
 created again. A cluster where every account has such a password is recreated.

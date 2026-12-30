@@ -33,8 +33,8 @@ pub use outcomes::{
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -154,6 +154,8 @@ pub struct NatsSubjectIngestor {
 
 /// The same receive buffer serves subscriptions, emitter replies and the connection handshake.
 const NATS_CONNECTION_RECEIVE_BUFFER: DeclaredBuffer = DeclaredBuffer {
+    name: BufferName::new("receive_frame"),
+    counting: BufferCounting::Unknown,
     holds: "one incoming NATS protocol frame, including its line, headers and terminators",
     bound: BufferBound::Bounded {
         capacity: BufferCapacity::Setting(
@@ -174,6 +176,8 @@ const NATS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         NATS_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
+            name: BufferName::new("receive_queue"),
+            counting: BufferCounting::Unknown,
             holds: "messages the subscription holds ahead of the host",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Driver("65,536 messages"),
@@ -209,6 +213,8 @@ const NATS_SUBJECT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         NATS_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
+            name: BufferName::new("command_queue"),
+            counting: BufferCounting::Unknown,
             holds: "commands queued for the connection",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Driver("2048 commands"),
@@ -244,6 +250,8 @@ const NATS_STREAM_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         NATS_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
+            name: BufferName::new("command_queue"),
+            counting: BufferCounting::Unknown,
             holds: "commands queued for the connection",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Driver("2048 commands"),
@@ -251,6 +259,8 @@ const NATS_STREAM_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("unsettled_answers"),
+            counting: BufferCounting::NoData,
             holds: "PubAck answers awaiting settlement",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
@@ -455,6 +465,8 @@ const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         NATS_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
+            name: BufferName::new("pulled_messages"),
+            counting: BufferCounting::Unknown,
             holds: "deliveries a pull request brought ahead of the host, including the original \
                     subject, acknowledgement subject, serialized headers and payload",
             bound: BufferBound::Bounded {
@@ -465,6 +477,8 @@ const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("pulled_messages"),
+            counting: BufferCounting::Unknown,
             holds: "the pull's inbox subscription, which holds one request's deliveries and two \
                     completion statuses",
             bound: BufferBound::Bounded {
@@ -570,10 +584,13 @@ impl IngestorDeclaration for NatsStreamIngestor {
             DeclaredQuiesce::BUFFER,
             DeclaredQuiesce::DROP,
         ],
-        // The stream keeps what the pull consumer has not asked for yet, within the operator's
-        // retention limits, so the ingestor can hold its reads back.
+        // Each returned delivery is negatively acknowledged and answered by the server, and any
+        // outstanding pull is closed so nothing arrives during the pause.
         rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
-            returns: crate::RateLimitReturn::BudgetedRead,
+            returns: crate::RateLimitReturn::Return {
+                guarantee: "each returned delivery has been negatively acknowledged and answered \
+                            by the server, and no pull request remains outstanding while paused",
+            },
         },
         locator: Some(LocatorDeclaration {
             keywords: "STREAM",

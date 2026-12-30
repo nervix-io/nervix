@@ -1125,11 +1125,12 @@ async fn deliver_front_batch(
         return FrontDeliveryStep::Continue;
     };
 
+    let executor = services.executor_for_relay(dispatcher.executor());
     let delivery = services
         .remote_ack_timing
         .keep_alive_while_pending(
             keepalive,
-            services.deliver_deferred_to_owner(domain, relay, unit, batch, dispatcher.executor()),
+            services.deliver_deferred_to_owner(domain, relay, unit, batch, &executor),
         )
         .await;
     match delivery {
@@ -1403,6 +1404,7 @@ impl RelayBoundaryServices {
             partitioning,
             owners: ArcSwap::from_pointee(RelayOwnerRoutes::default()),
             domain_ack_tracker,
+            domain_clock: None,
             channels: RelayChannels::for_units(&partitioning.units()),
             deferred_owner_deliveries,
             deferred_services_epoch,

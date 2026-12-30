@@ -1190,9 +1190,11 @@ fn choices_for(request: &ChoiceLookupRequest) -> Result<Vec<Choice>, ChoiceStatu
         | ChoiceTarget::EmitterOtelTracesReference
         | ChoiceTarget::EmitterOtelMetricsReference
         | ChoiceTarget::EmitterClickHouseTableReference
+        | ChoiceTarget::EmitterElasticsearchIndexReference
         | ChoiceTarget::EmitterPostgresTableReference
         | ChoiceTarget::EmitterMySqlTableReference
         | ChoiceTarget::EmitterMongoDbCollectionReference
+        | ChoiceTarget::EmitterSnowflakeTableReference
         | ChoiceTarget::EmitterIcebergTableReference
         | ChoiceTarget::EmitterPrometheusExpositionReference
         | ChoiceTarget::EmitterIcebergCatalog
@@ -1468,9 +1470,11 @@ impl SessionServiceImpl {
             | ChoiceTarget::EmitterOtelTracesReference
             | ChoiceTarget::EmitterOtelMetricsReference
             | ChoiceTarget::EmitterClickHouseTableReference
+            | ChoiceTarget::EmitterElasticsearchIndexReference
             | ChoiceTarget::EmitterPostgresTableReference
             | ChoiceTarget::EmitterMySqlTableReference
             | ChoiceTarget::EmitterMongoDbCollectionReference
+            | ChoiceTarget::EmitterSnowflakeTableReference
             | ChoiceTarget::EmitterIcebergTableReference
             | ChoiceTarget::EmitterPrometheusExpositionReference
             | ChoiceTarget::EmitterIcebergCatalog
@@ -1749,12 +1753,14 @@ impl SessionServiceImpl {
             && client_statements.iter().any(|parsed| {
                 matches!(
                     parsed.statement,
-                    ClientStatement::Server(Statement::SetUserPassword(_))
+                    ClientStatement::Server(
+                        Statement::SetUserPassword(_) | Statement::SetUserAccess(_)
+                    )
                 )
             })
         {
             return Ok(CommandResponse::executed(command_error(
-                "submit ALTER USER SET PASSWORD as a separate command".to_owned(),
+                "submit ALTER USER as a separate command".to_owned(),
             )));
         }
 

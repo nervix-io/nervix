@@ -204,6 +204,19 @@ async fn refused_credential_command(
             outcome.disposition,
             CommandDisposition::ExecutionReferenceConflict(ExecutionReferenceConflict::Content)
         ),
+        "self target" => assert!(
+            matches!(
+                outcome.disposition,
+                CommandDisposition::UserAccessSelfTarget(_)
+            ),
+            "expected UserAccessSelfTarget, got {:?}",
+            outcome.disposition
+        ),
+        "last enabled" => assert_eq!(outcome.disposition, CommandDisposition::LastEnabledUser),
+        "unchanged" => {
+            assert_eq!(outcome.disposition, CommandDisposition::Unchanged);
+            assert!(outcome.succeeded(), "Unchanged must count as succeeded");
+        }
         _ => anyhow::bail!("unexpected credential refusal in scenario: {refusal}"),
     }
     Ok(())
@@ -820,5 +833,326 @@ async fn retrying_create_user_joins_and_different_password_conflicts(
         "a different password on the same execution reference must conflict, got {:?}",
         conflict.disposition
     );
+    Ok(())
+}
+
+#[when(expr = "users {string} and {string} concurrently try to disable each other on the leader")]
+async fn concurrent_mutual_disable_on_leader(
+    world: &mut ScenarioWorld,
+    first: String,
+    second: String,
+) -> anyhow::Result<()> {
+    let leader = current_leader_node(world).await;
+    let first_session = world
+        .credential_sessions
+        .get_mut(&first)
+        .and_then(|sessions| sessions.remove(&leader))
+        .with_context(|| format!("no held leader session for {first}"))?;
+    let second_session = world
+        .credential_sessions
+        .get_mut(&second)
+        .and_then(|sessions| sessions.remove(&leader))
+        .with_context(|| format!("no held leader session for {second}"))?;
+    let first_ref = fresh_execution_reference();
+    let second_ref = fresh_execution_reference();
+    let first_query = format!("ALTER USER {second} DISABLE;");
+    let second_query = format!("ALTER USER {first} DISABLE;");
+
+    let run_one = |mut session: crate::common::raw_session::TestSession,
+                   query: String,
+                   reference: String| async move {
+        let _ = nervix_primitives::time::timeout(
+            Duration::from_secs(30),
+            session.run_command_result_with_reference(&query, &reference),
+        )
+        .await;
+    };
+    let ((), ()) = tokio::join!(
+        run_one(first_session, first_query, first_ref),
+        run_one(second_session, second_query, second_ref),
+    );
+    Ok(())
+}
+
+#[then(
+    expr = "at least one of {string} with password {string} or {string} with password {string} \
+            remains enabled and can administer the cluster"
+)]
+async fn at_least_one_admin_remains_enabled(
+    world: &mut ScenarioWorld,
+    first: String,
+    first_password: String,
+    second: String,
+    second_password: String,
+) -> anyhow::Result<()> {
+    let first_node = world
+        .cluster()
+        .node_ids()
+        .into_iter()
+        .next()
+        .context("cluster has no nodes")?;
+    let uri = world.cluster().grpc_uri(&first_node)?;
+    let mut survivors = Vec::new();
+    for (user, password) in [(&first, &first_password), (&second, &second_password)] {
+        let options = client_connect_options(&uri)?.with_basic_auth(user, password);
+        if let Ok(client) = Client::connect_with_options(&uri, None, options).await {
+            let outcome = client
+                .execute("SHOW USERS;")
+                .await
+                .map_err(|error| anyhow::anyhow!("SHOW USERS failed for {user}: {error:#}"))?;
+            assert!(
+                outcome.succeeded(),
+                "surviving admin {user} must administer cluster without a selected domain: {}",
+                outcome.message
+            );
+            survivors.push(user.clone());
+        }
+    }
+    assert!(
+        !survivors.is_empty(),
+        "at least one of {first} or {second} must remain enabled after concurrent mutual disable"
+    );
+    Ok(())
+}
+
+#[when(
+    expr = "user {string} with password {string} restores {string} with policy {string} and mode \
+            {string} and receives {string}"
+)]
+async fn user_restores_with_expected_disposition(
+    world: &mut ScenarioWorld,
+    user: String,
+    password: String,
+    file: String,
+    policy: String,
+    mode: String,
+    expected: String,
+) -> anyhow::Result<()> {
+    use nervix_client_core::CommandDisposition;
+    use nervix_models::{
+        ExistingUserPolicy, Restore, RestoreLifecycle, RestoreMode, RestoreScope, RestoreState,
+    };
+
+    let existing_users = match policy.as_str() {
+        "fail" => ExistingUserPolicy::Fail,
+        "skip" => ExistingUserPolicy::Skip,
+        "replace" => ExistingUserPolicy::Replace,
+        other => anyhow::bail!("unknown restore user policy: {other}"),
+    };
+    let restore_mode = match mode.as_str() {
+        "dry-run" => RestoreMode::DryRun,
+        "apply" => RestoreMode::Apply,
+        other => anyhow::bail!("unknown restore mode: {other}"),
+    };
+    let archive = crate::backup::archive_path(world, &file);
+    let restore = Restore {
+        scope: RestoreScope::Cluster { existing_users },
+        source: archive
+            .to_str()
+            .context("the archive path is Unicode")?
+            .to_owned(),
+        mode: restore_mode,
+        state: RestoreState::All,
+        lifecycle: RestoreLifecycle::Stopped,
+    };
+    let leader = current_leader_node(world).await;
+    let uri = world.cluster().grpc_uri(&leader)?;
+    let options = client_connect_options(&uri)?.with_basic_auth(&user, &password);
+    let client = Client::connect_with_options(&uri, None, options)
+        .await
+        .map_err(|error| anyhow::anyhow!("{user} sign-in failed: {error:#}"))?;
+    let outcome = client
+        .restore(&restore, |_| {})
+        .await
+        .map_err(|error| anyhow::anyhow!("restore call failed: {error:#}"))?;
+    match expected.as_str() {
+        "completed" => assert!(
+            outcome.succeeded(),
+            "expected restore to succeed, got {:?}: {}",
+            outcome.disposition,
+            outcome.message
+        ),
+        "failed" => assert_eq!(
+            outcome.disposition,
+            CommandDisposition::Failed,
+            "expected Failed, got {:?}: {}",
+            outcome.disposition,
+            outcome.message
+        ),
+        "self target" => assert!(
+            matches!(outcome.disposition, CommandDisposition::UserAccessSelfTarget(ref name) if name.as_str() == user),
+            "expected UserAccessSelfTarget({user}), got {:?}: {}",
+            outcome.disposition,
+            outcome.message
+        ),
+        "last enabled" => assert_eq!(
+            outcome.disposition,
+            CommandDisposition::LastEnabledUser,
+            "expected LastEnabledUser, got {:?}: {}",
+            outcome.disposition,
+            outcome.message
+        ),
+        other => anyhow::bail!("unknown expected restore disposition: {other}"),
+    }
+    Ok(())
+}
+
+#[when(
+    expr = "user {string} with password {string} opens a held transaction on domain {string} and \
+            records its id as {string}"
+)]
+async fn user_opens_held_transaction(
+    world: &mut ScenarioWorld,
+    user: String,
+    password: String,
+    domain: String,
+    alias: String,
+) -> anyhow::Result<()> {
+    let leader = current_leader_node(world).await;
+    let uri = world.cluster().grpc_uri(&leader)?;
+    let options = client_connect_options(&uri)?.with_basic_auth(&user, &password);
+    let domain_name = nervix_models::DomainName::parse(&domain)
+        .map_err(|error| anyhow::anyhow!("invalid domain {domain}: {error:#}"))?;
+    let client = Client::connect_with_options(&uri, Some(domain_name), options)
+        .await
+        .map_err(|error| anyhow::anyhow!("{user} sign-in failed: {error:#}"))?;
+    let outcome = client
+        .execute("BEGIN;")
+        .await
+        .map_err(|error| anyhow::anyhow!("BEGIN failed: {error:#}"))?;
+    assert!(outcome.succeeded(), "BEGIN failed: {}", outcome.message);
+    let tx_id = outcome
+        .transaction
+        .as_ref()
+        .context("BEGIN did not return a transaction status")?
+        .transaction_id()
+        .to_string();
+    world
+        .transaction_clients
+        .insert(format!("user_access_tx_{alias}"), client);
+    world.placeholders.insert(alias, tx_id);
+    Ok(())
+}
+
+#[then(
+    expr = "user {string} with password {string} can attach and revert transaction {string} on \
+            domain {string}"
+)]
+async fn user_attaches_and_reverts_transaction(
+    world: &mut ScenarioWorld,
+    user: String,
+    password: String,
+    tx_placeholder: String,
+    domain: String,
+) -> anyhow::Result<()> {
+    let tx_id = expand_placeholders(world, &tx_placeholder);
+    let leader = current_leader_node(world).await;
+    let uri = world.cluster().grpc_uri(&leader)?;
+    let options = client_connect_options(&uri)?.with_basic_auth(&user, &password);
+    let domain_name = nervix_models::DomainName::parse(&domain)
+        .map_err(|error| anyhow::anyhow!("invalid domain {domain}: {error:#}"))?;
+    let client = Client::connect_with_options(&uri, Some(domain_name), options)
+        .await
+        .map_err(|error| anyhow::anyhow!("{user} sign-in failed: {error:#}"))?;
+    let attach = client
+        .attach_transaction(&tx_id)
+        .await
+        .map_err(|error| anyhow::anyhow!("ATTACH TRANSACTION failed: {error:#}"))?;
+    assert!(
+        attach.succeeded(),
+        "ATTACH TRANSACTION failed for {tx_id}: {} ({:?})",
+        attach.message,
+        attach.disposition
+    );
+    let revert = client
+        .execute("REVERT;")
+        .await
+        .map_err(|error| anyhow::anyhow!("REVERT failed: {error:#}"))?;
+    assert!(revert.succeeded(), "REVERT failed: {}", revert.message);
+    Ok(())
+}
+
+#[then(
+    expr = "the user directory, description, and create declaration report user {string} as \
+            {string}"
+)]
+async fn user_inspections_report_status(
+    world: &mut ScenarioWorld,
+    target: String,
+    expected_status: String,
+) -> anyhow::Result<()> {
+    let expected = match expected_status.as_str() {
+        "enabled" => nervix_models::UserAccessStatus::Enabled,
+        "disabled" => nervix_models::UserAccessStatus::Disabled,
+        other => anyhow::bail!("unknown expected status: {other}"),
+    };
+    let leader = current_leader_node(world).await;
+    let uri = world.cluster().grpc_uri(&leader)?;
+    let options =
+        client_connect_options(&uri)?.with_basic_auth(TEST_AUTH_USERNAME, TEST_AUTH_PASSWORD);
+    let client = Client::connect_with_options(&uri, None, options)
+        .await
+        .map_err(|error| anyhow::anyhow!("leader sign-in failed: {error:#}"))?;
+
+    let dir = client
+        .execute("SHOW USERS;")
+        .await
+        .map_err(|error| anyhow::anyhow!("SHOW USERS failed: {error:#}"))?;
+    let Some(nervix_models::UserInspection::Directory(page)) = dir.user_inspection.as_deref()
+    else {
+        anyhow::bail!("SHOW USERS returned no directory inspection");
+    };
+    let entry = page
+        .users()
+        .iter()
+        .find(|entry| entry.name.as_str() == target)
+        .with_context(|| format!("SHOW USERS did not list {target}"))?;
+    assert_eq!(entry.status, expected, "SHOW USERS status for {target}");
+
+    let desc = client
+        .execute(&format!("DESCRIBE USER {target};"))
+        .await
+        .map_err(|error| anyhow::anyhow!("DESCRIBE USER failed: {error:#}"))?;
+    let Some(nervix_models::UserInspection::Description(description)) =
+        desc.user_inspection.as_deref()
+    else {
+        anyhow::bail!("DESCRIBE USER returned no description");
+    };
+    assert_eq!(
+        description.status(),
+        expected,
+        "DESCRIBE USER status for {target}"
+    );
+
+    let show_create = client
+        .execute(&format!("SHOW CREATE USER {target};"))
+        .await
+        .map_err(|error| anyhow::anyhow!("SHOW CREATE USER failed: {error:#}"))?;
+    let Some(nervix_models::UserInspection::CreateDeclaration(created)) =
+        show_create.user_inspection.as_deref()
+    else {
+        anyhow::bail!("SHOW CREATE USER returned no declaration");
+    };
+    assert_eq!(
+        created.status(),
+        expected,
+        "SHOW CREATE USER status for {target}"
+    );
+    Ok(())
+}
+
+#[when(expr = "the cluster is restarted with status user {string} and password {string}")]
+async fn cluster_is_restarted_with_status_user(
+    world: &mut ScenarioWorld,
+    user: String,
+    password: String,
+) -> anyhow::Result<()> {
+    world.forget_session_observations();
+    let cluster = world.cluster_mut();
+    cluster.set_status_authorization(&user, &password);
+    cluster
+        .restart()
+        .await
+        .context("failed to restart cluster with alternate status user")?;
     Ok(())
 }

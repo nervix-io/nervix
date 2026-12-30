@@ -92,6 +92,8 @@ impl Arbitrary<'_> {
             entity_labels_max_value_bytes: Some(entropy.boundary_biased(0..=u64::MAX)),
             entity_labels_max_bytes: Some(entropy.boundary_biased(0..=u64::MAX)),
             http_header_bytes: Some(entropy.boundary_biased(1..=u64::MAX)),
+            endpoint_websocket_max_message_bytes: Some(entropy.boundary_biased(1..=1_073_741_824)),
+            endpoint_websocket_max_frame_bytes: Some(entropy.boundary_biased(1..=1_073_741_824)),
             http_header_fields: Some(
                 entropy.boundary_biased(1..=nervix_models::HttpHeaderFields::MAXIMUM),
             ),

@@ -271,13 +271,7 @@ impl DomainSchedulePlanningSnapshot {
                     topology,
                     restored,
                 )?;
-                SessionServiceImpl::merge_existing_schedule_data(
-                    &mut schedule,
-                    current,
-                    &self.live_voters,
-                );
-                prefer_former_owners_as_replicas(current, &mut schedule, &self.live_voters);
-                leave_lost_assignments_to_failover(
+                preserve_existing_schedule_for_change(
                     current,
                     &mut schedule,
                     &self.live_voters,
@@ -663,6 +657,23 @@ impl SessionServiceImpl {
     }
 }
 
+/// Merges committed placement and WASM state lifetimes into a planned change while leaving lost
+/// owners (and, for unrelated executing changes, lost replicas) to failover.
+fn preserve_existing_schedule_for_change(
+    current: Option<&ScheduledDomain>,
+    planned: &mut ScheduledDomain,
+    live_voters: &[ClusterNodeName],
+    defer_replica_repairs: bool,
+) {
+    SessionServiceImpl::merge_existing_schedule_data_leaving_lost_owners_to_failover(
+        planned,
+        current,
+        live_voters,
+    );
+    prefer_former_owners_as_replicas(current, planned, live_voters);
+    leave_lost_assignments_to_failover(current, planned, live_voters, defer_replica_repairs);
+}
+
 /// Leaves unreachable assignments for failover to repair.
 ///
 /// An owner whose run is recorded lost and whose probes fail can neither drain nor hand its
@@ -762,14 +773,24 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_consensus::{CountedNodes, DomainReadConflict, TransactionScheduleEligibility};
     use nervix_models::{
-        ClusterNodeName, DomainName, DomainStatus, ModelKind, ResourceName, ScheduledDomain,
+        BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, DomainName, DomainStatus,
+        Model, ModelKind, ResourceName, ScheduledDomain, Unit, WasmStateGenerations,
+        WasmStateResetReason, WasmStateResetScope,
     };
     use nervix_recovery::Discarded as _;
 
-    use super::{SchedulePlanningStale, leave_lost_assignments_to_failover};
-    use crate::application::{
-        ownership_handoff::planned_relocation_count,
-        test_fixtures::{TestService, build_test_service, node_named, scheduled_node, single_unit},
+    use super::{
+        SchedulePlanningStale, leave_lost_assignments_to_failover,
+        preserve_existing_schedule_for_change,
+    };
+    use crate::{
+        application::{
+            ownership_handoff::planned_relocation_count,
+            test_fixtures::{
+                TestService, build_test_service, node_named, scheduled_node, single_unit,
+            },
+        },
+        registry::ScheduleDelta,
     };
 
     #[nervix_primitives::test]
@@ -1141,5 +1162,179 @@ mod tests {
             Some(node_named("node-1"))
         );
         assert_eq!(planned_relocation_count(Some(&current), Some(&planned)), 2);
+    }
+
+    #[test]
+    fn a_change_beside_a_lost_owner_keeps_the_guest_state_generation() {
+        let domain =
+            DomainName::parse("payments").assured("payments is an identifier-shaped literal");
+        let schedule = |owner: &str, replica: &str| {
+            ScheduledDomain::new(
+                domain.clone(),
+                vec![
+                    scheduled_node("counting_guest", ModelKind::WasmProcessor).placed_on(
+                        Some(node_named(owner)),
+                        vec![node_named(owner), node_named(replica)],
+                    ),
+                ],
+                Vec::new(),
+            )
+        };
+        let current = schedule("node-2", "node-3");
+        let mut planned = schedule("node-1", "node-3");
+        let live = [node_named("node-1"), node_named("node-3")];
+
+        preserve_existing_schedule_for_change(Some(&current), &mut planned, &live, true);
+
+        assert_eq!(single_unit(&planned, 0), single_unit(&current, 0));
+        assert_eq!(
+            ScheduleDelta::between(Some(&current), Some(&planned)),
+            ScheduleDelta::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_module_rebind_beside_a_lost_owner_begins_the_guest_state_generation_once() {
+        let domain =
+            DomainName::parse("payments").assured("payments is an identifier-shaped literal");
+        let current = ScheduledDomain::new(
+            domain.clone(),
+            vec![
+                scheduled_node("counting_guest", ModelKind::WasmProcessor).placed_on(
+                    Some(node_named("node-2")),
+                    vec![node_named("node-2"), node_named("node-3")],
+                ),
+            ],
+            Vec::new(),
+        );
+        let mut rebound = scheduled_node("counting_guest", ModelKind::WasmProcessor).placed_on(
+            Some(node_named("node-1")),
+            vec![node_named("node-1"), node_named("node-3")],
+        );
+        let Model::WasmProcessor(config) = rebound.node.config.as_mut() else {
+            panic!("the fixture configures a WASM processor");
+        };
+        config.resource_version = 2;
+        let mut planned = ScheduledDomain::new(domain, vec![rebound], Vec::new());
+        let live = [node_named("node-1"), node_named("node-3")];
+
+        preserve_existing_schedule_for_change(Some(&current), &mut planned, &live, true);
+
+        let mut expected_generations = WasmStateGenerations::first();
+        expected_generations.begin_every_branch();
+        let planned_unit = single_unit(&planned, 0);
+        assert_eq!(planned_unit.primary_node, Some(node_named("node-2")));
+        assert_eq!(
+            planned_unit.assigned_nodes,
+            vec![node_named("node-2"), node_named("node-3")]
+        );
+        assert_eq!(
+            planned_unit.wasm_state_generations,
+            Some(expected_generations)
+        );
+    }
+
+    #[test]
+    fn a_change_beside_a_lost_owner_preserves_an_intentional_state_reset() {
+        let domain =
+            DomainName::parse("payments").assured("payments is an identifier-shaped literal");
+        let mut reset_node = scheduled_node("counting_guest", ModelKind::WasmProcessor).placed_on(
+            Some(node_named("node-2")),
+            vec![node_named("node-2"), node_named("node-3")],
+        );
+        let request = CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000001")
+            .assured("the fixture reference is a valid UUIDv7");
+        let branch = BranchKeyFingerprint::new([9; 32]);
+        assert!(reset_node.placement.begin_wasm_state_reset(
+            request,
+            WasmStateResetScope::Branch(branch),
+            WasmStateResetReason::Transaction,
+            None,
+        ));
+        let current = ScheduledDomain::new(domain.clone(), vec![reset_node], Vec::new());
+        let mut planned = ScheduledDomain::new(
+            domain,
+            vec![
+                scheduled_node("counting_guest", ModelKind::WasmProcessor).placed_on(
+                    Some(node_named("node-1")),
+                    vec![node_named("node-1"), node_named("node-3")],
+                ),
+            ],
+            Vec::new(),
+        );
+        let live = [node_named("node-1"), node_named("node-3")];
+
+        preserve_existing_schedule_for_change(Some(&current), &mut planned, &live, true);
+
+        assert_eq!(single_unit(&planned, 0), single_unit(&current, 0));
+    }
+
+    #[test]
+    fn a_change_beside_a_lost_partition_owner_keeps_only_that_partition_for_failover() {
+        let domain =
+            DomainName::parse("payments").assured("payments is an identifier-shaped literal");
+        let mut current_node = scheduled_node("counting_guest", ModelKind::WasmProcessor);
+        current_node.placement.units.clear();
+        current_node.placement.units.insert(
+            Unit::partition(0),
+            nervix_models::ScheduledUnit {
+                primary_node: Some(node_named("node-2")),
+                assigned_nodes: vec![node_named("node-2"), node_named("node-3")],
+                ownership_transition: None,
+                wasm_state_generations: Some(WasmStateGenerations::first()),
+                wasm_state_reset: None,
+                wasm_state_recovery: None,
+            },
+        );
+        current_node.placement.units.insert(
+            Unit::partition(1),
+            nervix_models::ScheduledUnit {
+                primary_node: Some(node_named("node-3")),
+                assigned_nodes: vec![node_named("node-3"), node_named("node-1")],
+                ownership_transition: None,
+                wasm_state_generations: Some(WasmStateGenerations::first()),
+                wasm_state_reset: None,
+                wasm_state_recovery: None,
+            },
+        );
+        let mut planned_node = scheduled_node("counting_guest", ModelKind::WasmProcessor);
+        planned_node.placement.units.clear();
+        planned_node.placement.units.insert(
+            Unit::partition(0),
+            nervix_models::ScheduledUnit {
+                primary_node: Some(node_named("node-1")),
+                assigned_nodes: vec![node_named("node-1"), node_named("node-3")],
+                ownership_transition: None,
+                wasm_state_generations: Some(WasmStateGenerations::first()),
+                wasm_state_reset: None,
+                wasm_state_recovery: None,
+            },
+        );
+        planned_node.placement.units.insert(
+            Unit::partition(1),
+            nervix_models::ScheduledUnit {
+                primary_node: Some(node_named("node-1")),
+                assigned_nodes: vec![node_named("node-1"), node_named("node-3")],
+                ownership_transition: None,
+                wasm_state_generations: Some(WasmStateGenerations::first()),
+                wasm_state_reset: None,
+                wasm_state_recovery: None,
+            },
+        );
+        let identity = current_node.node.identity();
+        let current = ScheduledDomain::new(domain.clone(), vec![current_node], Vec::new());
+        let mut planned = ScheduledDomain::new(domain, vec![planned_node], Vec::new());
+        let live = [node_named("node-1"), node_named("node-3")];
+
+        preserve_existing_schedule_for_change(Some(&current), &mut planned, &live, true);
+
+        assert_eq!(
+            planned.placement.of(&identity),
+            current.placement.of(&identity)
+        );
+        assert_eq!(
+            ScheduleDelta::between(Some(&current), Some(&planned)),
+            ScheduleDelta::Unchanged
+        );
     }
 }

@@ -1088,6 +1088,7 @@ async fn a_moving_key_counts_only_in_the_partition_it_lives_in() {
     node.place(&moving.key, at(2))
         .await
         .assured("the new partition takes the key over");
+    node.take_keys_over(moving.claimant).await;
     assert!(!node.holds(moving.holder, &moving.key).await);
     assert_eq!(
         node.reported_branches(),
@@ -1167,6 +1168,7 @@ async fn a_node_out_of_reach_holds_back_no_key_it_has_no_state_of() {
             .assured("a node out of reach holds back no record");
     }
 
+    node.take_keys_over(kept_in_reach.claimant).await;
     assert!(
         !node.holds(kept_in_reach.holder, &kept_in_reach.key).await,
         "every node with state of the key knows where it lies"
@@ -1198,6 +1200,7 @@ async fn a_node_without_state_of_the_key_holds_back_no_forget() {
         .await
         .assured("a node out of reach holds back no record");
 
+    node.take_keys_over(moving.claimant).await;
     assert!(
         !node.holds(moving.holder, &moving.key).await,
         "the node that keeps the key's state knows where the key lies"

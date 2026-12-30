@@ -52,6 +52,7 @@ mod consumer;
 mod decimal;
 mod delivery;
 mod domain_clock;
+mod domain_memory;
 mod endpoint;
 mod entity_labels;
 mod event;
@@ -92,6 +93,12 @@ pub use consumer::Consumer;
 pub use decimal::HostDecimal;
 pub use delivery::{Delivery, Settlement};
 pub use domain_clock::DomainClock;
+pub use domain_memory::{
+    ConnectorBuffer, DomainMemory, GraphNodeHoldings, GraphNodeMemory, GraphNodeOnServer,
+    GraphNodePlan, HeldInMemory, LimitedResource, LimitedUse, LiveBranches, MeasuredMemory,
+    MemoryTotal, PhysicalMemory, PhysicalMemoryClass, ServerMemory, ServerReading,
+    UncountedPartitions, UncountedReason,
+};
 pub use endpoint::{
     EndpointState, OpenRefusal, Reopen, ReopenReason, Window, WindowKind, credit, nanos,
 };

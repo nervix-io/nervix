@@ -206,6 +206,7 @@ fn answer(frame: &VerifiedFrame<ClientFrame>) -> Option<Reply> {
             inspection: None,
             entity_labels: None,
             node_inspection: None,
+            domain_memory: None,
             state: None,
             resource: None,
             backup: None,

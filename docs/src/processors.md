@@ -74,9 +74,17 @@ nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) lists which ea
 Without `COLLECT FOR`, each relay batch is executed immediately and Nervix creates no additional
 input buffer. With it, the duration starts when data enters an empty input collector. The node
 executes the accumulated batch when that timer expires or the optional maximum size is reached.
-Collection is independent for each source relay and branch, and occurs before
-source-specific `WHERE`, node-wide `FILTER WHERE`, and node-specific execution. The duration is a
-domain-logical wait that begins only when an empty collector receives data.
+Collection occurs before source-specific `WHERE`, node-wide `FILTER WHERE`, and node-specific
+execution. The duration is a domain-logical wait that begins only when an empty collector receives
+data.
+
+A processor that preserves the parametrization collects each source relay separately in each
+branch, because every branch holds its own part of the processor. A reingestor is an edge of the
+branch's subgraph and keeps nothing per branch: it collects all branches of a source relay together,
+under one timer and one size boundary, and each branch's rows enter execution as a batch of their
+own when the collection releases. The maximum size therefore bounds what the reingestor holds for
+the whole relay, and a relay with many active branches releases smaller, more frequent batches than
+one with few.
 
 This clause is available on junctions, deduplicators, reorderers, window processors, inferencers,
 WASM processors, and reingestors. Correlators configure it independently after each complete
@@ -87,7 +95,7 @@ Each accepted input batch receives one domain execution snapshot. Source predica
 filter, construction, keys, aggregate expressions, route predicates, message-error construction,
 and any Roto or WASM call made for that execution all see that same instant. A batch released from
 `COLLECT FOR` starts a new execution with a fresh snapshot; the collection deadline itself remains
-bound to the source relay, branch, domain, and `START` generation.
+bound to the source relay, domain and `START` generation, and in a processor to the branch.
 
 Parametrization-preserving processors declare one node-wide contract:
 
@@ -140,8 +148,11 @@ owned unit per partition. A branch key selects the same partition index througho
 Each unit has its own supervisor, branch handles, collection and output buffers, retained state,
 and state replicas. The scheduled parametrizer partition owns the branch registry and makes the
 TTL and `MAX BRANCHES` decisions for its partition. A processor follows its published table and
-removes its local branch part when that owner removes or replaces the branch. The owner removes a
-branch by its `TTL` only once no node [has anything of it in motion](relay.md#ttl). Each partition's
+creates its local branch part as soon as that owner creates the branch, before any row of the branch
+arrives, and removes it when that owner removes or replaces the branch. A processor that a branch's
+rows never reach, because an earlier filter drops them, still lists that branch, empty, in its
+`STATE` and its `DESCRIBE` counts. The owner removes a branch by its `TTL` only once no node [has
+anything of it in motion](relay.md#ttl). Each partition's
 share of `MAX BRANCHES` bounds its live branches, and the shares add up to the parametrizer's total
 (see [The Branch Maximum](relay.md#the-branch-maximum)).
 
@@ -486,8 +497,8 @@ went. The statement waits while the domain is stopped and for a partition whose 
 the end of the session or `CANCEL AFTER <duration>` ends it early. The keys that went by then stay
 forgotten, and the reply names the partitions that did not finish.
 
-The keys go from memory at once and from the saved state with the next snapshot, so a key can come
-back when the node that ran the partition is lost before that. A
+The keys go from memory at once and from the [saved copies](shutdown.md#saving-state) a little
+later, so a key can come back when the node that ran the partition is lost before that. A
 [`SYNC`](domains-and-time.md#saving-a-domain-on-request) after the statement saves the change at
 once. [Changing State](state-inspection.md#changing-state) describes this, alterations and moves
 that meet the statement, and the complete reply. The statement cannot be part of a `BEGIN ...
@@ -748,12 +759,11 @@ node is lost. With one replica, the node that takes over continues with the noti
 last copy and releases them in the order of their keys. Without a replica, only the disk of the lost
 node has the copy: the node continues from it when it comes back before another node has taken over.
 
-A branch whose held rows changed publishes a new copy at most once per
-`--runtime-state-publication-interval`, one second by default. A replica receives it as soon as the
-node has saved it, and a node without replicas saves the newest one on the runtime state snapshot
-interval. The branch copies no row to publish and waits for no disk and no replica, so the copies
-hold up neither its input nor its output. They cost no write and no message for each row either: a
-reorderer that releases every row before the next publication writes nothing.
+Nervix saves and copies the held rows of a branch [like every other
+state](shutdown.md#saving-state), and only when they changed. The branch copies no row for that and
+waits for no disk and no replica, so the copies hold up neither its input nor its output. They cost
+no write and no message for each row either: a reorderer that releases every row before the next
+copy is taken writes nothing.
 
 After the loss of a node, a crash of the whole cluster, a power loss, or a stop that was enforced,
 every branch continues from its newest surviving copy:
@@ -850,12 +860,14 @@ allocation size. The node keeps counting any input and argument allocations pinn
 until the last reference is released. See [Resident memory](state-inspection.md#resident-memory).
 
 `MAX STATE SIZE <bytes>` caps the live state of each branch. It charges retained Arrow
-input and argument allocations, row handles, branch keys, and the reserved capacity of every
-sketch in every active pane. A row that would exceed the cap, or a row whose aggregate arguments
-fail, is refused before it changes the window. The refusal, with operation `window`, is `LIMIT` for
-a row over the cap and `EVALUATION` for a failed argument, and goes to the window processor's own
-[error arms](#errors-before-the-routes), which read the refused row as `input`; a refusal they do
-not handle is reported and the row is not acknowledged. Sketches require this clause and duration
+input and argument allocations, with room to rebuild them after a restart or a move, row handles,
+branch keys, and the reserved capacity of every sketch in every active pane. `DESCRIBE DOMAIN` shows
+[what the fullest branch takes of the cap](memory-planning.md#read-what-a-graph-holds). A row that
+would exceed the cap, or a row whose aggregate arguments fail, is refused before it changes the
+window. The refusal, with operation `window`, is `LIMIT` for a row over the cap and `EVALUATION` for
+a failed argument, and goes to the window processor's own [error arms](#errors-before-the-routes),
+which read the refused row as `input`; a refusal they do not handle is reported and the row is not
+acknowledged. Sketches require this clause and duration
 `WIDTH` and `STEP`. The parametrizer's required `MAX BRANCHES` bounds live sketch state across all
 its partitions to `MAX STATE SIZE * MAX BRANCHES`, and each partition to `MAX STATE SIZE` times its
 share. An unparametrized window has one state.
@@ -1236,26 +1248,23 @@ preceding state intact as well, so each comes again and counts once. Route count
 decide whether the state advances.
 
 Each admitted batch that advances the state publishes an immutable generation of the record. Nervix
-persists the newest generation on the runtime state snapshot interval, when a
-[`SYNC`](domains-and-time.md#saving-a-domain-on-request) asks for it and once more during a graceful
-stop; replicas receive the same generation. A restart continues from the newest surviving snapshot
-for that model binding and branch incarnation. Recovery can skip updates made after that
-snapshot. Inference hands each input's acknowledgement share on with the output row it dispatches
-for it, so an input stays unacknowledged, and holds the ingestor's position, until that row and
-every other attached consumer of the input have finished. A redelivered input invokes the model
-again, including when the restored state already reflects it. A graceful stop persists the final
-generation before the branch ends. `STOP` followed by `START` retains it.
-A planned ownership handoff, by `RELOCATE`, a node drain or a placement change, carries the
-generation each branch published at the handoff's freeze, so the new owner continues every branch
-from every input the former owner admitted. An owner loss continues from the newest surviving
-snapshot, or reports the branches it reset; see
-[When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone).
-A [backup](backup-and-restore.md) also carries each active branch's published record with its
-shapes, pinned model identity and branch incarnation. Quiesced capture forces publication;
-`WITHOUT PAUSE` captures the latest published generation without a common quiesced boundary.
-Restore validates that identity and installs exact float bits on the scheduled owner and replicas.
-Both `RESUME` and a later normal `START` preserve the record; `WITHOUT STATE` on backup or restore
-starts branches from `INITIALIZE`.
+saves and copies the newest generation [like every other state](shutdown.md#saving-state). A restart
+continues from the newest surviving snapshot for that model binding and branch incarnation. Recovery
+can skip updates made after that snapshot. Inference hands each input's acknowledgement share on
+with the output row it dispatches for it, so an input stays unacknowledged, and holds the ingestor's
+position, until that row and every other attached consumer of the input have finished. A redelivered
+input invokes the model again, including when the restored state already reflects it. A graceful
+stop persists the final generation before the branch ends. `STOP` followed by `START` retains it. A
+planned ownership handoff, by `RELOCATE`, a node drain or a placement change, carries the generation
+each branch published at the handoff's freeze, so the new owner continues every branch from every
+input the former owner admitted. An owner loss continues from the newest surviving snapshot, or
+reports the branches it reset; see [When The Former Owner Is
+Gone](shutdown.md#when-the-former-owner-is-gone). A [backup](backup-and-restore.md) also carries
+each active branch's published record with its shapes, pinned model identity and branch incarnation.
+Quiesced capture forces publication; `WITHOUT PAUSE` captures the latest published generation
+without a common quiesced boundary. Restore validates that identity and installs exact float bits on
+the scheduled owner and replicas. Both `RESUME` and a later normal `START` preserve the record;
+`WITHOUT STATE` on backup or restore starts branches from `INITIALIZE`.
 
 Branch eviction by `TTL` or `MAX BRANCHES` discards the record and publishes an empty final
 generation, so a returning key starts from `INITIALIZE`. Dropping the inferencer removes its stored
@@ -1614,7 +1623,9 @@ stops halfway.
 
 The normal client and CLI command path returns success only after the new generation is committed
 and every fresh guest has started, with its first state saved in its owner's memory. It waits for no
-disk and no replica: a failover before the first copy starts the new lifetime empty too. Repeating
+disk and no replica: for an unparametrized or every-branch reset (and for a single-branch reset once
+its partition entry has reached a replica), a failover before the first copy starts the new lifetime
+empty too. Repeating
 the same command execution reference returns the retained outcome without creating another
 generation. A fresh command is a new reset. See [Command Completion](command-completion.md) for
 retry validity and expired references.
@@ -1712,18 +1723,15 @@ order when it arrives, and an order whose payment never comes gets its `ON CORRE
 action. Without a replica another server that takes over starts without the orders, while a single
 server that crashed and runs again continues from the copy on its own disk.
 
-Each branch saves its own copy, and only when what it holds changed. A replica is at most about one
-[`--runtime-state-publication-interval`](node-settings.md#data-plane-runtime-policy-and-capacity)
-behind, one second by default. The server that runs the branch writes the copy to its own disk
-before a replica takes it, and otherwise once every
-[`RUNTIME_STATE_SNAPSHOT_INTERVAL`](sizing.md#membership-and-replication). A copy holds every
-waiting record of both sides, its place in the arrival order, the time it arrived, its key and the
-materialized values it read on arrival. `MATCH EARLIEST` and `MATCH LATEST` therefore choose the
-partner they would have chosen, `MAX TIME` still counts from the original arrival, and a pair's
-output reads the values the record saw then. A record whose time ran out while no server ran its
-branch gets its timeout action as soon as the branch continues. A domain can start again at an
-earlier time than the one it stopped at. A record that arrived later than that counts as arrived at
-the start, so it never waits longer than `MAX TIME` from there.
+Each branch is saved and copied on its own, [like every other state](shutdown.md#saving-state), and
+only when what it holds changed. A copy holds every waiting record of both sides, its place in the
+arrival order, the time it arrived, its key and the materialized values it read on arrival. `MATCH
+EARLIEST` and `MATCH LATEST` therefore choose the partner they would have chosen, `MAX TIME` still
+counts from the original arrival, and a pair's output reads the values the record saw then. A record
+whose time ran out while no server ran its branch gets its timeout action as soon as the branch
+continues. A domain can start again at an earlier time than the one it stopped at. A record that
+arrived later than that counts as arrived at the start, so it never waits longer than `MAX TIME`
+from there.
 
 What becomes of the records depends on how their branch stopped running:
 

@@ -227,6 +227,7 @@ async fn a_rejection_no_arm_handles_is_reported_and_its_payload_consumed() {
     offer_refused_payload(
         &runtime,
         RefusalContext {
+            executor: runtime.executor(),
             routing: &routing,
             domain: &domain,
             node: &node,

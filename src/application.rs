@@ -239,6 +239,7 @@ mod listener_settings;
 mod local_database_testing;
 mod local_databases;
 mod partition_topology;
+mod websocket_input;
 pub use listener_settings::{ListenerOverrides, ListenerSettings, ListenerSettingsError};
 mod node_file_reload;
 mod node_rule_observation;
@@ -905,7 +906,6 @@ impl Application {
         let domain_syncs = domain_sync::DomainSyncs::default();
         let node_observations = NodeObservations::new(
             runtime.executor().clone(),
-            runtime.state_memory_observations(),
             interconnect.clone(),
             consensus.observer(),
             domain_syncs.subscribe(),
@@ -1289,14 +1289,14 @@ impl Application {
         };
         let http_server = serve_http(
             runtime.clone(),
-            service.inner.initialization.clone(),
+            service.clone(),
             service.inner.service_tasks.clone(),
             http_listener,
             listener_shutdown.clone(),
         );
         let https_server = serve_https(
             runtime.clone(),
-            service.inner.initialization.clone(),
+            service.clone(),
             service.inner.service_tasks.clone(),
             service.inner.https_certificates.clone(),
             https_listener,
@@ -2102,7 +2102,7 @@ impl Application {
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
-        service.register_branch_count_handler()?;
+        service.register_domain_memory_handlers()?;
 
         let describe_lookup_service = service.clone();
         interconnect
@@ -2617,7 +2617,7 @@ impl Application {
                         let Some(message) = message else {
                             break;
                         };
-                        debug!(
+                        tracing::trace!(
                             peer_addr = %message.peer_addr,
                             peer_node_id = %message.peer_node_id,
                             "received interconnect envelope"

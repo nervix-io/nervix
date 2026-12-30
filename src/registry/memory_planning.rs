@@ -2,8 +2,8 @@
 //!
 //! Layer: decisions.
 //! - **Owns.** Which clause of which Model limits something its node holds, how often one unit holds
-//!   it, how many branches one unit serves, which nodes every server holds, and the memory plan of
-//!   every node that follows.
+//!   it, how many branches one unit serves and how many partitions it reads, which nodes every
+//!   server holds, and the memory plan of every node that follows.
 //! - **Depends on.** The Models and units of a validated graph, its partition layouts, the
 //!   vocabulary of memory plans, which emitters construct their records and the WASM host's charge
 //!   for a table slot.
@@ -293,6 +293,30 @@ enum ServedBranches {
     Any,
 }
 
+/// What one unit of a node collects the input of a relay for, each apart from the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollectedFor {
+    /// Each branch the unit serves. A processor runs apart for each of them.
+    EachBranch,
+    /// Each partition of the relay the unit reads, whatever branches it has.
+    EachPartition,
+    /// All the unit reads of the relay.
+    TheUnit,
+}
+
+impl CollectedFor {
+    /// How often a unit holds what it collects from a relay of `parametrizer`.
+    fn held_per(self, parametrizer: Option<&ParametrizerName>) -> HeldPer {
+        match (self, parametrizer) {
+            (Self::EachPartition, Some(parametrizer)) => HeldPer::Partition {
+                parametrizer: parametrizer.clone(),
+            },
+            (Self::EachBranch, _) => held_per(parametrizer),
+            (Self::EachPartition, None) | (Self::TheUnit, _) => HeldPer::Unit,
+        }
+    }
+}
+
 /// How a parametrizer's `MAX BRANCHES` is divided among its partitions.
 struct ParametrizerLayout<'graph> {
     declaration: &'graph CreateParametrizer,
@@ -369,6 +393,24 @@ impl<'graph> ParametrizerLayout<'graph> {
                 _,
             ) => self.total(),
         }
+    }
+
+    /// How many partitions `unit` of a node reads, once their number is known.
+    fn read_by(&self, unit: Unit, served: ServedBranches) -> Option<u64> {
+        let shares = self.current?;
+        let read = match (served, unit.kind()) {
+            (ServedBranches::OfThePartitionsDealtToIt { instances }, UnitKind::Instance(index)) => {
+                shares.partitions_of_instance(index, instances)
+            }
+            (ServedBranches::OfItsPartition | ServedBranches::OfThePartitionItNumbers, _) => 1,
+            (
+                ServedBranches::Any
+                | ServedBranches::OfTheTransportPartitionsItReads
+                | ServedBranches::OfThePartitionsDealtToIt { instances: _ },
+                _,
+            ) => u64::from(shares.partitions().count().get()),
+        };
+        Some(read)
     }
 }
 
@@ -527,55 +569,83 @@ impl<'graph> GraphDeclarations<'graph> {
         Ok(Some(plan))
     }
 
+    /// The layouts of `parametrizers`, by which `node` is planned.
+    fn layouts_of<'plan>(
+        &'plan self,
+        node: &NodeRef,
+        parametrizers: BTreeSet<&'plan ParametrizerName>,
+    ) -> error_stack::Result<
+        BTreeMap<&'plan ParametrizerName, &'plan ParametrizerLayout<'graph>>,
+        MemoryPlanningError,
+    > {
+        let mut layouts = BTreeMap::new();
+        for parametrizer in parametrizers {
+            let Some(layout) = self.parametrizers.get(parametrizer) else {
+                return Err(Report::new(MemoryPlanningError::MissingReference {
+                    node: node.clone(),
+                    missing: NodeRef::new(ModelKind::Parametrizer, parametrizer),
+                }));
+            };
+            layouts.insert(parametrizer, layout);
+        }
+        Ok(layouts)
+    }
+
     /// The units of `node`, neighbours that serve alike in one run.
     fn units_of(
         &self,
         node: &GraphNode<'graph>,
         declaration: &NodeDeclaration,
     ) -> error_stack::Result<PlannedUnits, MemoryPlanningError> {
-        let parametrizers = declaration.parametrizers();
-        let mut layouts = Vec::with_capacity(parametrizers.len());
-        for parametrizer in &parametrizers {
-            let Some(layout) = self.parametrizers.get(*parametrizer) else {
-                return Err(Report::new(MemoryPlanningError::MissingReference {
-                    node: node.identity.clone(),
-                    missing: NodeRef::new(ModelKind::Parametrizer, *parametrizer),
-                }));
-            };
-            layouts.push(layout);
-        }
+        let by_branch = self.layouts_of(&node.identity, declaration.counted_by_branch())?;
+        let by_partition = self.layouts_of(&node.identity, declaration.counted_by_partition())?;
         // Instances that share the partitions out between them already run, but what each of them
         // serves follows from how many partitions there are.
         let dealt = matches!(
             declaration.served,
             ServedBranches::OfThePartitionsDealtToIt { instances: _ }
         );
-        let unknown = layouts.iter().any(|layout| layout.current.is_none());
-        if node.units.is_empty() || (dealt && unknown) {
-            let totals = layouts.iter().map(|layout| layout.total());
+        let shares_unknown = by_branch.values().any(|layout| layout.current.is_none());
+        let count_unknown = by_partition.values().any(|layout| layout.current.is_none());
+        if node.units.is_empty() || count_unknown || (dealt && shares_unknown) {
+            let mut branches = BTreeMap::new();
+            for (parametrizer, layout) in by_branch {
+                branches.insert(parametrizer.clone(), layout.total());
+            }
             return Ok(PlannedUnits::AwaitingPartitions {
                 units: NonZeroU64::new(node.units.len().arch_into()),
-                branches: parametrizers.into_iter().cloned().zip(totals).collect(),
+                branches,
             });
         }
         let mut runs: Vec<PlannedUnitRun> = Vec::new();
-        let mut served = Vec::with_capacity(layouts.len());
+        let mut served = Vec::with_capacity(by_branch.len());
+        let mut read = Vec::with_capacity(by_partition.len());
         for unit in &node.units {
             served.clear();
-            for layout in &layouts {
+            for layout in by_branch.values() {
                 served.push(layout.served_by(*unit, declaration.served));
+            }
+            read.clear();
+            for layout in by_partition.values() {
+                let partitions = layout
+                    .read_by(*unit, declaration.served)
+                    .verified("a plan by partitions nobody has counted yet returned above");
+                read.push(partitions);
             }
             if let Some(run) = runs.last_mut()
                 && run.branches.values().eq(&served)
+                && run.partitions.values().eq(&read)
                 && let Some(range) = run.range.followed_by(*unit)
             {
                 run.range = range;
                 continue;
             }
-            let names = parametrizers.iter().copied().cloned();
+            let branch_names = by_branch.keys().copied().cloned();
+            let partition_names = by_partition.keys().copied().cloned();
             runs.push(PlannedUnitRun {
                 range: PlannedUnitRange::of(*unit),
-                branches: names.zip(served.iter().copied()).collect(),
+                branches: branch_names.zip(served.iter().copied()).collect(),
+                partitions: partition_names.zip(read.iter().copied()).collect(),
                 servers: BTreeMap::new(),
             });
         }
@@ -627,10 +697,12 @@ impl<'graph> GraphDeclarations<'graph> {
             | Model::ClientIcebergRest(_)
             | Model::ClientHttp(_)
             | Model::ClientClickHouse(_)
+            | Model::ClientElasticsearch(_)
             | Model::ClientRedis(_)
             | Model::ClientPostgres(_)
             | Model::ClientMySql(_)
             | Model::ClientMongoDb(_)
+            | Model::ClientSnowflake(_)
             | Model::ClientWebsockets(_)
             | Model::Vhost(_)
             | Model::Endpoint(_)
@@ -753,7 +825,7 @@ impl<'graph> GraphDeclarations<'graph> {
             .checked_add(input_relays)
             .assured("a statement names fewer relays than 64 bits count");
         let mut holdings = NodeHoldings::of(self, node);
-        holdings.add_inputs(from)?;
+        holdings.add_inputs(from, CollectedFor::TheUnit)?;
         holdings.add_routes(output_routes, buffers)?;
         Ok(NodeDeclaration {
             request: *memory_request,
@@ -781,7 +853,7 @@ impl<'graph> GraphDeclarations<'graph> {
             error_arms: _,
         } = junction;
         let mut holdings = NodeHoldings::of(self, node);
-        holdings.add_inputs(from)?;
+        holdings.add_inputs(from, CollectedFor::EachBranch)?;
         holdings.add_waiting_input(materialized_state, parametrized_by);
         holdings.add_routes(output_routes, NonZeroU64::MIN)?;
         Ok(holdings.of_processor(*memory_request, parametrized_by))
@@ -807,7 +879,7 @@ impl<'graph> GraphDeclarations<'graph> {
             error_arms: _,
         } = deduplicator;
         let mut holdings = NodeHoldings::of(self, node);
-        holdings.add_inputs(from)?;
+        holdings.add_inputs(from, CollectedFor::EachBranch)?;
         holdings.add_waiting_input(materialized_state, parametrized_by);
         holdings.add(
             PlannedHoldingKind::RememberedKeys,
@@ -840,7 +912,7 @@ impl<'graph> GraphDeclarations<'graph> {
             error_arms: _,
         } = reorderer;
         let mut holdings = NodeHoldings::of(self, node);
-        holdings.add_inputs(from)?;
+        holdings.add_inputs(from, CollectedFor::EachBranch)?;
         holdings.add_waiting_input(materialized_state, parametrized_by);
         holdings.add(
             PlannedHoldingKind::OrderingKeys,
@@ -874,8 +946,8 @@ impl<'graph> GraphDeclarations<'graph> {
             error_arms: _,
         } = correlator;
         let mut holdings = NodeHoldings::of(self, node);
-        holdings.add_inputs(left)?;
-        holdings.add_inputs(right)?;
+        holdings.add_inputs(left, CollectedFor::EachBranch)?;
+        holdings.add_inputs(right, CollectedFor::EachBranch)?;
         holdings.add_waiting_input(materialized_state, parametrized_by);
         holdings.add(
             PlannedHoldingKind::WaitingRecords,
@@ -911,7 +983,7 @@ impl<'graph> GraphDeclarations<'graph> {
             WindowStateLimit::Unbounded => without_limit(UnlimitedHolding::WithoutMaxStateSize),
         };
         let mut holdings = NodeHoldings::of(self, node);
-        holdings.add_inputs(from)?;
+        holdings.add_inputs(from, CollectedFor::EachBranch)?;
         holdings.add_waiting_input(materialized_state, parametrized_by);
         holdings.add(
             PlannedHoldingKind::WindowState,
@@ -946,7 +1018,7 @@ impl<'graph> GraphDeclarations<'graph> {
             error_arms: _,
         } = inferencer;
         let mut holdings = NodeHoldings::of(self, node);
-        holdings.add_inputs(from)?;
+        holdings.add_inputs(from, CollectedFor::EachBranch)?;
         holdings.add_waiting_input(materialized_state, parametrized_by);
         if state.is_some() {
             holdings.add(
@@ -987,7 +1059,7 @@ impl<'graph> GraphDeclarations<'graph> {
             max_table_elements,
         } = limits;
         let mut holdings = NodeHoldings::of(self, node);
-        holdings.add_inputs(from)?;
+        holdings.add_inputs(from, CollectedFor::EachBranch)?;
         holdings.add_waiting_input(materialized_state, parametrized_by);
         let per = held_per(parametrized_by.parametrizer());
         // The guest names each row it is done with, whenever it likes. A batch stays as long as one
@@ -1061,8 +1133,24 @@ impl<'graph> GraphDeclarations<'graph> {
             construction: _,
             materialized_state,
         } = emitter;
+        // An instance reads each partition dealt to it apart from the others, and so it collects
+        // them. The only instance reads all of a relay at once, and one for each partition reads
+        // just that.
+        let (served, collected) = match instances {
+            EmitterInstances::PerPartition => (
+                ServedBranches::OfThePartitionItNumbers,
+                CollectedFor::TheUnit,
+            ),
+            EmitterInstances::Count(instances) if instances.get() > 1 => (
+                ServedBranches::OfThePartitionsDealtToIt {
+                    instances: *instances,
+                },
+                CollectedFor::EachPartition,
+            ),
+            EmitterInstances::Count(_) => (ServedBranches::Any, CollectedFor::TheUnit),
+        };
         let mut holdings = NodeHoldings::of(self, node);
-        holdings.add_inputs(from)?;
+        holdings.add_inputs(from, collected)?;
         let limit = holdings.flush_limit(flush_policy)?;
         holdings.add(PlannedHoldingKind::Emission, HeldPer::Unit, limit.clone());
         // An arm reads the row a record was made from, and the state it was made with. The records
@@ -1077,15 +1165,6 @@ impl<'graph> GraphDeclarations<'graph> {
             );
         }
         holdings.add_error_arms(error_arms, &limit)?;
-        let served = match instances {
-            EmitterInstances::PerPartition => ServedBranches::OfThePartitionItNumbers,
-            EmitterInstances::Count(instances) if instances.get() > 1 => {
-                ServedBranches::OfThePartitionsDealtToIt {
-                    instances: *instances,
-                }
-            }
-            EmitterInstances::Count(_) => ServedBranches::Any,
-        };
         Ok(NodeDeclaration {
             request: *memory_request,
             copies: copies_of(None),
@@ -1129,10 +1208,21 @@ struct NodeDeclaration {
 
 impl NodeDeclaration {
     /// The parametrizers whose branches the node's figures depend on, in order.
-    fn parametrizers(&self) -> BTreeSet<&ParametrizerName> {
+    fn counted_by_branch(&self) -> BTreeSet<&ParametrizerName> {
         let mut parametrizers = self.copies.parametrizers.iter().collect::<BTreeSet<_>>();
         for holding in &self.holdings {
             if let HeldPer::Branch { parametrizer } = &holding.per {
+                parametrizers.insert(parametrizer);
+            }
+        }
+        parametrizers
+    }
+
+    /// The parametrizers whose partitions they depend on, in order.
+    fn counted_by_partition(&self) -> BTreeSet<&ParametrizerName> {
+        let mut parametrizers = BTreeSet::new();
+        for holding in &self.holdings {
+            if let HeldPer::Partition { parametrizer } = &holding.per {
                 parametrizers.insert(parametrizer);
             }
         }
@@ -1160,11 +1250,12 @@ impl<'a, 'graph> NodeHoldings<'a, 'graph> {
         self.held.push(PlannedHolding { kind, per, limit });
     }
 
-    /// Adds what `inputs` collect until the node takes it: one buffer for each branch of each relay.
-    /// Without `COLLECT FOR` the node takes every batch as it comes.
+    /// Adds what `inputs` collect until the node takes it: one buffer of each relay for whatever a
+    /// unit `collected` it for. Without `COLLECT FOR` the node takes every batch as it comes.
     fn add_inputs(
         &mut self,
         inputs: &ProcessorInputs,
+        collected: CollectedFor,
     ) -> error_stack::Result<(), MemoryPlanningError> {
         let ProcessorInputs {
             from,
@@ -1190,7 +1281,7 @@ impl<'a, 'graph> NodeHoldings<'a, 'graph> {
                 PlannedHoldingKind::CollectedInput {
                     relay: relay.clone(),
                 },
-                held_per(parametrizer),
+                collected.held_per(parametrizer),
                 limit.clone(),
             );
         }

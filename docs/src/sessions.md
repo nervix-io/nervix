@@ -603,6 +603,14 @@ that asks again under the same execution reference gets the same ones. See [When
 Warns](./memory-planning.md#when-nervix-warns) and [Memory
 Warnings](./client-session-protocol.md#memory-warnings).
 
+## Domain Memory
+
+`DESCRIBE DOMAIN` returns the typed `CommandOutcome.domain_memory`: what is planned for the domain's graph
+beside what every server measured for it. A server that gave no answer is named with the reason. The report is
+a read, so nothing records it, and each `DESCRIBE DOMAIN` asks the servers again. See [Read What A Graph
+Holds](./memory-planning.md#read-what-a-graph-holds) and [Domain
+Memory](./client-session-protocol.md#domain-memory).
+
 ## Listener Lifetimes
 
 Sessions are carried by connections subject to the serving node's

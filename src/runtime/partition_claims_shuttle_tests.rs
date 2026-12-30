@@ -547,9 +547,8 @@ fn a_step_that_found_newer_guest_state_and_its_own_nodes_reset() {
         let before = GuestGenerations::before_the_reset();
         let after = before.after_the_reset();
         let node = ClaimantsNode::start(&before);
-        let key = node.key.fingerprint();
-        let released = after.holder.of_branch(Some(&key));
-        let begun = after.claimant.of_branch(Some(&key));
+        let released = after.holder.default_generation();
+        let begun = after.claimant.default_generation();
         let applying = nervix_primitives::task::spawn({
             let node = node.clone();
             async move { node.apply(&after) }
@@ -584,9 +583,8 @@ fn a_check_of_state_from_before_a_reset_and_the_claimants_node() {
         let before = GuestGenerations::before_the_reset();
         let after = before.after_the_reset();
         let node = ClaimantsNode::start(&before);
-        let key = node.key.fingerprint();
-        let released = before.holder.of_branch(Some(&key));
-        let ending = before.claimant.of_branch(Some(&key));
+        let released = before.holder.default_generation();
+        let ending = before.claimant.default_generation();
         let applying = nervix_primitives::task::spawn({
             let node = node.clone();
             async move { node.apply(&after) }

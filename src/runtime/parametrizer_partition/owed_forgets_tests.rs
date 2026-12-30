@@ -268,6 +268,7 @@ async fn a_branch_given_for_a_record_of_an_earlier_change_goes_on_where_the_next
         .await
         .assured("the partition that has the branch gives it on");
     assert_eq!(goes_on, released, "the branch goes on");
+    node.take_keys_over(Unit::partition(9)).await;
     assert!(!node.holds(first.claimant, &next).await);
     assert_eq!(node.pending(&epoch), 0, "the branch is where it belongs");
 }

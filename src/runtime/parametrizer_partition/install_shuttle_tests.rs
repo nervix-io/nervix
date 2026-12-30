@@ -169,6 +169,9 @@ fn a_look_racing_a_schedule_that_brings_a_key_back() {
             .assured("this node installs the partitions of the schedule");
         looking.await.assured(JOINS);
         runtime.claim_moved_keys(&current, &clock).await;
+        runtime
+            .finish_queued_partition_forgets_for_test(&current, &clock)
+            .await;
 
         let former = runtime
             .branch_partition_service(&former)

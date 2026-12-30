@@ -11,6 +11,8 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+#[cfg(test)]
+use meticulous::ResultExt as _;
 use nervix_interconnect::MemberReturns;
 
 use super::{
@@ -27,6 +29,40 @@ enum MaintenanceWake {
     Look,
     /// Something happened that the maintenance answers at once.
     Event(MaintenanceEvent),
+}
+
+#[cfg(test)]
+impl Runtime {
+    /// Drives the same completion event as installed maintenance after a test calls one takeover
+    /// pass directly. These fixtures install partition services without maintenance tasks.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a test drives each final-forget worker started by its takeover pass"
+        )
+    )]
+    pub(super) async fn finish_queued_partition_forgets_for_test(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        clock: &DomainClockLifecycle,
+    ) {
+        let mut finished = service.forget_finished.subscribe();
+        loop {
+            let pending = service.forget_request.lock().is_some();
+            if !pending {
+                return;
+            }
+            if !service.has_completed_forget() {
+                finished
+                    .changed()
+                    .await
+                    .assured("the test keeps the partition's completion sender");
+            }
+            self.answer_maintenance_event(service, clock, MaintenanceEvent::ForgetFinished)
+                .await;
+        }
+    }
 }
 
 /// What the maintenance of a partition answers as soon as it hears of it, whenever its next tick is
@@ -315,7 +351,7 @@ impl Runtime {
         turn: &MutexGuard<'_, ()>,
         clock: &DomainClockLifecycle,
     ) {
-        let (transition, due, inherited_due) = {
+        let (transition, due, inherited_pass) = {
             let owner = nervix_primitives::expect_lint!(
                 nervix::sync_acquisition,
                 "one short owner lock per maintenance tick of a transition reads which catalogs \
@@ -332,15 +368,15 @@ impl Runtime {
                 (
                     transition.unit.clone(),
                     Vec::new(),
-                    !transition.catalog_done,
+                    transition.due_inherited_catalog_pass(),
                 )
             } else {
                 let due = transition.due_catalogs(self, &service.subject.domain);
-                (transition.unit.clone(), due, false)
+                (transition.unit.clone(), due, None)
             }
         };
-        if inherited_due {
-            self.reconcile_inherited_claim_catalogs(service, turn, clock, &transition)
+        if let Some(pass) = inherited_pass {
+            self.reconcile_inherited_claim_catalogs(service, turn, clock, &transition, pass)
                 .await;
             return;
         }
@@ -399,6 +435,7 @@ impl Runtime {
         turn: &MutexGuard<'_, ()>,
         clock: &DomainClockLifecycle,
         transition: &UnitPartitionTransition,
+        pass: u64,
     ) {
         if clock.is_held_for_capture() {
             return;
@@ -458,7 +495,7 @@ impl Runtime {
             return;
         };
         if complete && let Some(transition) = owner.transition.as_mut() {
-            transition.catalog_done = true;
+            transition.finish_inherited_catalog_pass(pass);
         }
         owner.unpin_settled();
     }
@@ -553,7 +590,7 @@ impl Runtime {
             reason = "one round for each time membership lists a node again"
         )
     )]
-    async fn tell_returned_followers(&self, service: &ParametrizerPartitionService) {
+    pub(super) async fn tell_returned_followers(&self, service: &ParametrizerPartitionService) {
         // The table stays as it is while its followers learn it. An owner that rests tells them as
         // well, because it decides nothing here.
         let Some(mut installed) = self.installed_partition_owner(service).await else {
@@ -871,7 +908,9 @@ impl Runtime {
                 if scan_due && removes_branches {
                     next_expiration_scan = Instant::now() + scan_interval;
                 }
-                if let Err(error) = runtime.persist_partition_registry(owner) {
+                if owner.transition.is_some()
+                    && let Err(error) = runtime.persist_partition_registry(owner)
+                {
                     runtime.events().report_error(format!(
                         "failed to persist parametrizer partition before handoff: {error:#}"
                     ));

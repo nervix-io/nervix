@@ -146,13 +146,13 @@ pub(crate) fn decode_warnings(
 }
 
 /// One entry of a collection that is sent in the order of its keys.
-struct Entry<K, V> {
-    key: K,
-    value: V,
+pub(crate) struct Entry<K, V> {
+    pub(crate) key: K,
+    pub(crate) value: V,
 }
 
 /// The map `entries` make up, unless one of them repeats a key or comes before an earlier one.
-fn ordered_map<K: Ord, V>(
+pub(crate) fn ordered_map<K: Ord, V>(
     field: &'static str,
     entries: Vec<Entry<K, V>>,
 ) -> Result<BTreeMap<K, V>, Report<WireDecodeError>> {
@@ -184,7 +184,7 @@ fn encode_node<'fbb>(
     node: &AssessedNode,
     encoder: &mut Encoder<'fbb>,
 ) -> Result<WIPOffset<wire::AssessedNode<'fbb>>, Report<WireEncodeError>> {
-    let plan = encode_plan(encoder, &node.plan)?;
+    let plan = encode_plan(&node.plan, encoder)?;
     encoder.entries("AssessedNode.elsewhere", node.elsewhere.len())?;
     let mut elsewhere = Vec::with_capacity(node.elsewhere.len());
     for (server, other) in &node.elsewhere {
@@ -227,9 +227,9 @@ fn decode_node(
     })
 }
 
-fn encode_plan<'fbb>(
-    encoder: &mut Encoder<'fbb>,
+pub(crate) fn encode_plan<'fbb>(
     plan: &NodeMemoryPlan,
+    encoder: &mut Encoder<'fbb>,
 ) -> Result<WIPOffset<wire::NodeMemoryPlan<'fbb>>, Report<WireEncodeError>> {
     let node = encode_node_ref(encoder, plan.node())?;
     let copies = plan.copies();
@@ -262,7 +262,7 @@ fn encode_plan<'fbb>(
     ))
 }
 
-fn decode_plan(
+pub(crate) fn decode_plan(
     decoder: Decoder<'_>,
     plan: wire::NodeMemoryPlan<'_>,
 ) -> Result<NodeMemoryPlan, Report<WireDecodeError>> {
@@ -311,19 +311,15 @@ fn encode_holding<'fbb>(
     encoder: &mut Encoder<'fbb>,
 ) -> Result<WIPOffset<wire::PlannedHolding<'fbb>>, Report<WireEncodeError>> {
     let kind = encode_holding_kind(encoder, &holding.kind)?;
-    let for_each_branch_of = match &holding.per {
-        HeldPer::Unit => None,
-        HeldPer::Branch { parametrizer } => {
-            Some(encoder.text("PlannedHolding.for_each_branch_of", parametrizer.as_str())?)
-        }
-    };
+    let per = encode_held_per(encoder, &holding.per)?;
     let limit = encode_limit(encoder, &holding.limit)?;
     Ok(wire::PlannedHolding::create(
         encoder.fbb(),
         &wire::PlannedHoldingArgs {
             kind_type: kind.discriminant,
             kind: Some(kind.value),
-            for_each_branch_of,
+            per_type: per.discriminant,
+            per: Some(per.value),
             limit_type: limit.discriminant,
             limit: Some(limit.value),
         },
@@ -334,20 +330,70 @@ fn decode_holding(
     decoder: Decoder<'_>,
     holding: wire::PlannedHolding<'_>,
 ) -> Result<PlannedHolding, Report<WireDecodeError>> {
-    let kind = decode_holding_kind(decoder, holding)?;
-    let parametrizer = decoder.optional_name(
-        "PlannedHolding.for_each_branch_of",
-        holding.for_each_branch_of(),
-    )?;
-    let per = match parametrizer {
-        Some(parametrizer) => HeldPer::Branch { parametrizer },
-        None => HeldPer::Unit,
-    };
     Ok(PlannedHolding {
-        kind,
-        per,
+        kind: decode_holding_kind(decoder, holding)?,
+        per: decode_held_per(decoder, holding)?,
         limit: decode_limit(decoder, holding)?,
     })
+}
+
+fn encode_held_per(
+    encoder: &mut Encoder<'_>,
+    per: &HeldPer,
+) -> Result<EncodedUnion<wire::HeldPer>, Report<WireEncodeError>> {
+    match per {
+        HeldPer::Unit => Ok(EncodedUnion::new(
+            wire::HeldPer::HeldPerUnit,
+            wire::HeldPerUnit::create(encoder.fbb(), &wire::HeldPerUnitArgs {}),
+        )),
+        HeldPer::Branch { parametrizer } => {
+            let parametrizer = encoder.text("HeldPerBranch.parametrizer", parametrizer.as_str())?;
+            let per_branch = wire::HeldPerBranch::create(
+                encoder.fbb(),
+                &wire::HeldPerBranchArgs {
+                    parametrizer: Some(parametrizer),
+                },
+            );
+            Ok(EncodedUnion::new(wire::HeldPer::HeldPerBranch, per_branch))
+        }
+        HeldPer::Partition { parametrizer } => {
+            let parametrizer =
+                encoder.text("HeldPerPartition.parametrizer", parametrizer.as_str())?;
+            let per_partition = wire::HeldPerPartition::create(
+                encoder.fbb(),
+                &wire::HeldPerPartitionArgs {
+                    parametrizer: Some(parametrizer),
+                },
+            );
+            Ok(EncodedUnion::new(
+                wire::HeldPer::HeldPerPartition,
+                per_partition,
+            ))
+        }
+    }
+}
+
+fn decode_held_per(
+    decoder: Decoder<'_>,
+    holding: wire::PlannedHolding<'_>,
+) -> Result<HeldPer, Report<WireDecodeError>> {
+    if let Some(per_branch) = holding.per_as_held_per_branch() {
+        return Ok(HeldPer::Branch {
+            parametrizer: decoder.name("HeldPerBranch.parametrizer", per_branch.parametrizer())?,
+        });
+    }
+    if let Some(per_partition) = holding.per_as_held_per_partition() {
+        return Ok(HeldPer::Partition {
+            parametrizer: decoder.name(
+                "HeldPerPartition.parametrizer",
+                per_partition.parametrizer(),
+            )?,
+        });
+    }
+    match holding.per_type() {
+        wire::HeldPer::HeldPerUnit => Ok(HeldPer::Unit),
+        undeclared => Err(decoder.unknown_union("PlannedHolding.per", undeclared.0)),
+    }
 }
 
 fn encode_holding_kind(
@@ -693,6 +739,7 @@ fn encode_run<'fbb>(
 ) -> Result<WIPOffset<wire::PlannedUnitRun<'fbb>>, Report<WireEncodeError>> {
     let range = encode_range(encoder, run.range);
     let branches = encode_branches(encoder, "PlannedUnitRun.branches", &run.branches)?;
+    let partitions = encode_partitions(encoder, &run.partitions)?;
     encoder.entries("PlannedUnitRun.servers", run.servers.len())?;
     let mut servers = Vec::with_capacity(run.servers.len());
     for (server, on_server) in &run.servers {
@@ -714,6 +761,7 @@ fn encode_run<'fbb>(
             range_type: range.discriminant,
             range: Some(range.value),
             branches: Some(branches),
+            partitions: Some(partitions),
             servers: Some(servers),
         },
     ))
@@ -725,6 +773,7 @@ fn decode_run(
 ) -> Result<PlannedUnitRun, Report<WireDecodeError>> {
     let range = decode_range(decoder, run)?;
     let branches = decode_branches(decoder, "PlannedUnitRun.branches", run.branches())?;
+    let partitions = decode_partitions(decoder, run.partitions())?;
     let entries = decoder.table_vector("PlannedUnitRun.servers", run.servers(), |on_server| {
         Ok(Entry {
             key: decoder.name("UnitsOnServer.server", on_server.server())?,
@@ -737,6 +786,7 @@ fn decode_run(
     Ok(PlannedUnitRun {
         range,
         branches,
+        partitions,
         servers: ordered_map("PlannedUnitRun.servers", entries)?,
     })
 }
@@ -816,6 +866,44 @@ fn decode_branches<'a>(
         Ok(Entry {
             key: decoder.name("ServedBranches.parametrizer", served.parametrizer())?,
             value: served.branches(),
+        })
+    })?;
+    ordered_map(field, entries)
+}
+
+/// The partitions of each parametrizer, in the order of their names.
+type ReadPartitionsVector<'fbb> = Vector<'fbb, ForwardsUOffset<wire::ReadPartitions<'fbb>>>;
+
+fn encode_partitions<'fbb>(
+    encoder: &mut Encoder<'fbb>,
+    partitions: &BTreeMap<ParametrizerName, u64>,
+) -> Result<WIPOffset<ReadPartitionsVector<'fbb>>, Report<WireEncodeError>> {
+    let field = "PlannedUnitRun.partitions";
+    encoder.entries(field, partitions.len())?;
+    let mut tables = Vec::with_capacity(partitions.len());
+    for (parametrizer, partitions) in partitions {
+        let parametrizer = encoder.text("ReadPartitions.parametrizer", parametrizer.as_str())?;
+        tables.push(wire::ReadPartitions::create(
+            encoder.fbb(),
+            &wire::ReadPartitionsArgs {
+                parametrizer: Some(parametrizer),
+                partitions: *partitions,
+            },
+        ));
+        encoder.within_limit(field)?;
+    }
+    encoder.tables(field, &tables)
+}
+
+fn decode_partitions<'a>(
+    decoder: Decoder<'_>,
+    partitions: Vector<'a, ForwardsUOffset<wire::ReadPartitions<'a>>>,
+) -> Result<BTreeMap<ParametrizerName, u64>, Report<WireDecodeError>> {
+    let field = "PlannedUnitRun.partitions";
+    let entries = decoder.table_vector(field, partitions, |read| {
+        Ok(Entry {
+            key: decoder.name("ReadPartitions.parametrizer", read.parametrizer())?,
+            value: read.partitions(),
         })
     })?;
     ordered_map(field, entries)
@@ -1042,7 +1130,7 @@ fn decode_missing(
     })
 }
 
-fn encode_crowded<'fbb>(
+pub(crate) fn encode_crowded<'fbb>(
     crowded: &CrowdedParametrizer,
     encoder: &mut Encoder<'fbb>,
 ) -> Result<WIPOffset<wire::CrowdedParametrizer<'fbb>>, Report<WireEncodeError>> {
@@ -1060,7 +1148,7 @@ fn encode_crowded<'fbb>(
     ))
 }
 
-fn decode_crowded(
+pub(crate) fn decode_crowded(
     decoder: Decoder<'_>,
     crowded: wire::CrowdedParametrizer<'_>,
 ) -> Result<CrowdedParametrizer, Report<WireDecodeError>> {
