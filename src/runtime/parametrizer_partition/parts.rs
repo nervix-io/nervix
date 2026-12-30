@@ -47,8 +47,18 @@ struct BranchPartsInner {
     held: blocking::Mutex<HeldParts>,
 }
 
+fn parts_map() -> ahash::HashMap<NodeRef, HeldNodePart> {
+    #[cfg(any(feature = "shuttle", feature = "turmoil"))]
+    {
+        ahash::HashMap::with_hasher(ahash::RandomState::with_seeds(0, 0, 0, 0))
+    }
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    {
+        ahash::HashMap::default()
+    }
+}
+
 /// What one branch incarnation holds on this node.
-#[derive(Default)]
 struct HeldParts {
     /// One part (or in-flight build reservation) for each graph node that serves the partition on
     /// this node. The container is already one branch, so the graph node alone keys its parts.
@@ -56,6 +66,15 @@ struct HeldParts {
     /// The parts of an earlier incarnation of the same key that this node still holds, newest
     /// first. Each container links the one before it, so no list of incarnations exists.
     earlier: Option<BranchParts>,
+}
+
+impl Default for HeldParts {
+    fn default() -> Self {
+        Self {
+            by_node: parts_map(),
+            earlier: None,
+        }
+    }
 }
 
 enum HeldNodePart {
@@ -147,7 +166,7 @@ impl BranchParts {
         Self(Arc::new(BranchPartsInner {
             incarnation,
             held: blocking::Mutex::new(HeldParts {
-                by_node: ahash::HashMap::default(),
+                by_node: parts_map(),
                 earlier,
             }),
         }))

@@ -1089,28 +1089,6 @@ pub(in crate::runtime) async fn run_processor_unit(
                         owner_removal_due |= followed.ended || parts.has_undecided();
                         if let Some(latest) = followed.created {
                             parts.branches_appeared(latest);
-                            // A WASM branch acknowledges nothing before its replicas hold its
-                            // checkpoint, and a replica takes one only for a branch it knows.
-                            if template.owner.node.kind == ModelKind::WasmProcessor
-                                && let Err(error) = nervix_primitives::expect_lint!(
-                                    nervix::lifecycle_call,
-                                    "a pass that created branches offers the unit's lifecycle to \
-                                     its replicas once",
-                                    publish_branch_lru_snapshot(
-                                        &runtime_handle,
-                                        &domain,
-                                        &template,
-                                        &parts,
-                                    )
-                                )
-                            {
-                                warn!(
-                                    domain = domain.as_str(),
-                                    processor = processor.as_str(),
-                                    error = %format_args!("{error:#}"),
-                                    "failed to offer created processor branches to their replicas"
-                                );
-                            }
                         }
                     }
                     StepDone::Stopped(stopped) => {
