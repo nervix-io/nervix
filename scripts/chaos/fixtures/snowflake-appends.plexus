@@ -44,7 +44,8 @@ CREATE HTTP ENDPOINT INGESTOR chaos_appends_source
 
 // Both emitters share this client. One insert at a time runs at first, so they take turns. An insert
 // has five seconds, after which the emitter cancels it and asks how it ended.
-CREATE SNOWFLAKE CLIENT chaos_appends_writer MAX REQUESTS 1
+CREATE SNOWFLAKE CLIENT chaos_appends_writer
+  MAX REQUESTS 1
   MOUNT chaos_appends_identity VERSION 1
   CONFIG {
     endpoint = 'https://snowflake:8443',
@@ -54,10 +55,12 @@ CREATE SNOWFLAKE CLIENT chaos_appends_writer MAX REQUESTS 1
     role = 'CHAOS_WRITER',
     token_file = '{{ chaos_appends_identity }}/pat',
     tls_ca_file = '{{ chaos_appends_identity }}/ca.pem',
-    connect_timeout_ms = 5000,
-    status_interval_ms = 250
+    connect_timeout_ms = '5000',
+    status_interval_ms = '250'
   }
-  EMITTER { timeout_ms = 5000 };
+  EMITTER {
+    timeout_ms = '5000'
+  };
 
 CREATE SNOWFLAKE TABLE EMITTER chaos_appends_readings
   FROM chaos_appends_records

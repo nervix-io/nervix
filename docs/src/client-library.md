@@ -942,6 +942,34 @@ server's room, as [Inspecting A Transaction](#inspecting-a-transaction) shows.
 A restore warns for each domain it creates. `RestoredDomain::memory_warnings` gives the warnings of one
 domain, for an applied restore and for a dry run alike.
 
+## Read A Domain's Memory
+
+`CommandOutcome::domain_memory` says what the graph of a domain asks for, what limits it and what it holds
+now, on every server at once ([Read What A Graph Holds](memory-planning.md#read-what-a-graph-holds)). It is
+present after `DESCRIBE DOMAIN`. It is `None` for every other command, and when the plan could not be
+calculated, which the message then says.
+
+`DomainMemory` keeps the plan of each graph node, the live branches of each parametrizer and, in `servers`,
+what each server answered: `ServerDomainMemory::Reported` with the server's `NodeMemoryReading` and its
+`DomainHoldings`, or `Unavailable` with the reason. The figures of the whole cluster are worked out from it:
+
+- `DomainMemory::graph_nodes` puts the plan of each graph node beside what every server holds for it.
+  `GraphNodeMemory::totals` adds its servers up for each `PhysicalMemoryClass`. A `GraphNodeOnServer` shows one
+  server. It has no plan on a server that only keeps a replica, and its `HeldOnServer` is `NotKnown` when the
+  server gave no answer.
+- `DomainMemory::totals` adds up what the domain holds on all servers. It takes each server's own figure,
+  because memory that several graph nodes keep counts for each of them and once for the server.
+
+`NodeHoldings` is what one graph node holds in one memory. Its `own_bytes` are its alone, and its
+`shared_bytes` are data it keeps by reference, which other graph nodes can keep too. Each `LimitedUse` puts the
+limit of one running copy beside what the copies use. Each `BufferMemory` is a buffer of the connector, whose
+`BufferMeasurement` is `Measured`, zero included, or `Unknown` with what bounds it.
+
+A figure is a `MeasuredMemory`: `Exactly` that many bytes, or `AtLeast` that many when something it stands for
+was not measured. A `PlannedMemory` is another type, so a program can't take a plan for a measurement.
+`GraphNodeMemory::text`, `ServerDomainMemory::text` and `DomainMemory::total_text` give the lines the message
+shows.
+
 ## Transaction Handles And Attach
 
 `SHOW LABELS ON <entity> FORMAT TEXT|JSON` also returns

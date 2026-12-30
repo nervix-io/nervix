@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
@@ -176,7 +176,8 @@ const fn answer(
 ///
 /// A statement that ran and failed answers with Snowflake's own six-digit code and a SQLSTATE of five
 /// characters. The emitter looks the six-digit code up first, compared whole, and the SQLSTATE after
-/// it. A request the SQL API refused before it ran a statement is looked up by its HTTP status alone.
+/// it. A request the SQL API refused before it ran a statement is looked up in the same way, and
+/// where its answer names no declared code, by its HTTP status.
 ///
 /// Only an answer that can mean nothing but a value the table will not take refuses its rows: a null
 /// for a column that holds none (`100072`), a text longer than its column (`100078`), and the
@@ -341,9 +342,12 @@ const STATUS_INTERVAL: WaitBound = WaitBound::ClientKey {
 /// What the connector of a SNOWFLAKE TABLE holds and how long it waits.
 const SNOWFLAKE_BOUNDS: DeclaredBounds = DeclaredBounds {
     // BATCH is required, so every statement request is divided at the emitter's MAX SIZE: a
-    // candidate above it is halved, and a record that alone exceeds it is rejected.
+    // candidate above it is halved, and a record that alone exceeds it is rejected. The memory of
+    // a request and of its answers is reserved through the emitter's executor, which counts it.
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("statement_request"),
+            counting: BufferCounting::WithHolder,
             holds: "one statement request while it is sent: the insert's SQL text, its bound \
                     values and the statement's context as one JSON document, at most BATCH MAX \
                     SIZE bytes",
@@ -354,6 +358,8 @@ const SNOWFLAKE_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
+            name: BufferName::new("statement_answer"),
+            counting: BufferCounting::WithHolder,
             holds: "an answer of the SQL API, read as it arrives, including after decompression",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Bytes(SNOWFLAKE_ANSWER_BYTES),
@@ -382,8 +388,8 @@ const SNOWFLAKE_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredWait {
-            wait: "each lookup of the table's definition: connection, submission, status reads \
-                   and the answer",
+            wait: "each lookup that checks the table: connection, submission, status reads and \
+                   the answer",
             bound: WaitBound::Key {
                 key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Required,
@@ -421,7 +427,8 @@ impl EmitterDeclaration for SnowflakeTableEmitter {
         batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: SnowflakeTablePublishingMode::KINDS,
-        // One autocommit statement writes every row of a request or none of them.
+        // One statement writes every row of a request or none of them, and commits itself. The
+        // emitter writes only for a user whose statements do.
         lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TABLE",

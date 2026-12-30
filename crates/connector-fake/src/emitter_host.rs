@@ -19,8 +19,10 @@ use nervix_connector::{
     PooledClientLease, UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
-use nervix_execution::{Executor, HeldLine};
-use nervix_models::{ConnectorEvent, DeclaredEvents, HeldMemoryHolder, MessageErrorClass};
+use nervix_execution::{Executor, HeldLine, HeldMemory};
+use nervix_models::{
+    BufferName, ConnectorEvent, DeclaredEvents, HeldMemoryHolder, MessageErrorClass,
+};
 use nervix_primitives::sync::{
     Arc, CancellationToken,
     atomic::{AtomicU64, Ordering},
@@ -41,6 +43,8 @@ pub struct EmitterHostObservations {
     pub reported_errors: Vec<String>,
     /// Every batch failure the emitter reported, in order.
     pub batch_failures: Vec<(MessageErrorClass, String)>,
+    /// What the emitter counts now in each buffer it took a line for, in bytes.
+    pub counted_buffers: BTreeMap<BufferName, u64>,
 }
 
 /// A test host for one emitter instance.
@@ -58,6 +62,8 @@ pub struct FakeEmitterHost {
     declared_events: DeclaredEvents,
     events: BTreeMap<ConnectorEvent, Arc<AtomicU64>>,
     exposition_series: Arc<(AtomicU64, AtomicU64)>,
+    /// Where each buffer the emitter took a line for counts, within the executor's memory.
+    buffers: Arc<Mutex<BTreeMap<BufferName, HeldMemory>>>,
 }
 
 impl Default for FakeEmitterHost {
@@ -72,6 +78,7 @@ impl Default for FakeEmitterHost {
             declared_events: DeclaredEvents::NONE,
             events: BTreeMap::new(),
             exposition_series: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
+            buffers: Arc::default(),
         }
     }
 }
@@ -152,6 +159,14 @@ impl FakeEmitterHost {
             .iter()
             .map(|(event, counter)| (*event, counter.load(Ordering::Relaxed)))
             .collect();
+        for (buffer, memory) in &*self.buffers.lock() {
+            let counted = memory
+                .account()
+                .verified("the host opened an account for every buffer it keeps here");
+            observations
+                .counted_buffers
+                .insert(*buffer, counted.own_bytes);
+        }
         observations
     }
 }
@@ -363,9 +378,19 @@ impl EmitterBoundedExecution for FakeEmitterHost {
             .clone()
     }
 
-    fn held_buffer_line(&self) -> Option<HeldLine> {
-        self.executor
-            .as_ref()
-            .map(|executor| executor.held_memory().line(HeldMemoryHolder::Emitters))
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "one fake emitter host's buffer accounts",
+            bound = "one synchronous lookup or insertion; no guard crosses await",
+            reason = "the harness counts each buffer by itself before its test inspects it"
+        )
+    )]
+    fn held_buffer_line(&self, buffer: BufferName) -> Option<HeldLine> {
+        let node = self.executor.as_ref()?.held_memory();
+        let mut buffers = self.buffers.lock();
+        let counted = buffers.entry(buffer).or_insert_with(|| node.open_account());
+        Some(counted.line(HeldMemoryHolder::Emitters))
     }
 }

@@ -288,7 +288,10 @@ fn a_row_is_refused_for_a_value_its_column_needs_or_does_not_take() {
 
 #[test]
 fn rows_of_several_batches_are_written_in_the_order_they_were_handed_over() {
-    let ids = |ids: Vec<i64>| batch(&[("Id", StdArc::new(Int64Array::from(ids)) as ArrayRef)]);
+    let ids = |ids: Vec<i64>| {
+        let ids: ArrayRef = StdArc::new(Int64Array::from(ids));
+        batch(&[("Id", ids)])
+    };
     let handed = HandedRows::of(vec![
         HandedBatch {
             batch: ids(vec![10, 11, 12, 13]),

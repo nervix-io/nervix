@@ -23,21 +23,21 @@ use super::{
 };
 use crate::{
     BigQueryEmitter, ClickHouseEmitter, ClientProducerIngestor, ElasticsearchEmitter,
-    EmitterEntity, EmitterEntityKind, EmitterReference, HttpEmitter, HttpEndpointIngestor,
-    HttpIngestor, HttpRequestHeader, HttpRequestHeaderValue, HttpRequestIngestor, IcebergCatalog,
-    IcebergEmitter, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntity,
-    IngestorEntityBody, IngestorEntityKind, IngestorEntityModel, IngestorInput, KafkaEmitter,
-    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, LocatorDeclaration, MongoDbEmitter,
-    MqttEmitter, MqttIngestor, MqttTopicIngestor, MySqlEmitter, NatsEmitter, NatsIngestor,
-    NatsStreamIngestor, NatsSubjectIngestor, OptionDeclaration, OptionPresence, OtelEmitter,
-    OtelMetric, OtelMetricKind, OtelScope, PostgresEmitter, PrometheusEmitter,
-    PrometheusExpositionEmitter, PrometheusIngestor, PrometheusQueryIngestor, PulsarEmitter,
-    PulsarIngestor, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
-    PulsarTopicIngestor, RabbitMqEmitter, RabbitMqIngestor, RabbitMqQueueIngestor, RedisEmitter,
-    RedisIngestor, RedisPubSubIngestor, SentryEmitter, SnowflakeEmitter, SqsEmitter, SqsIngestor,
-    SqsQueueIngestor, SyslogIngestor, SyslogListenerIngestor, WebsocketsConnectionIngestor,
-    WebsocketsEndpointIngestor, WebsocketsIngestor, WebsocketsUpgradeHeader, ZeroMqIngestor,
-    ZeroMqPullIngestor,
+    ElasticsearchIndexEmitter, EmitterEntity, EmitterEntityKind, EmitterReference, HttpEmitter,
+    HttpEndpointIngestor, HttpIngestor, HttpRequestHeader, HttpRequestHeaderValue,
+    HttpRequestIngestor, IcebergCatalog, IcebergEmitter, IngestAcknowledgement, IngestQuiesceMode,
+    IngestorDeclaration, IngestorEntity, IngestorEntityBody, IngestorEntityKind,
+    IngestorEntityModel, IngestorInput, KafkaEmitter, KafkaIngestor, KafkaOffsetMode,
+    KafkaTopicIngestor, LocatorDeclaration, MongoDbEmitter, MqttEmitter, MqttIngestor,
+    MqttTopicIngestor, MySqlEmitter, NatsEmitter, NatsIngestor, NatsStreamIngestor,
+    NatsSubjectIngestor, OptionDeclaration, OptionPresence, OtelEmitter, OtelMetric,
+    OtelMetricKind, OtelScope, PostgresEmitter, PrometheusEmitter, PrometheusExpositionEmitter,
+    PrometheusIngestor, PrometheusQueryIngestor, PulsarEmitter, PulsarIngestor, PulsarSubscription,
+    PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarTopicIngestor, RabbitMqEmitter,
+    RabbitMqIngestor, RabbitMqQueueIngestor, RedisEmitter, RedisIngestor, RedisPubSubIngestor,
+    SentryEmitter, SnowflakeEmitter, SqsEmitter, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
+    SyslogListenerIngestor, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor,
+    WebsocketsIngestor, WebsocketsUpgradeHeader, ZeroMqIngestor, ZeroMqPullIngestor,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -715,14 +715,7 @@ impl EmitterEntity {
             Self::Pulsar(PulsarEmitter::Topic(entity)) => {
                 presentation.external_locator(entity.topic.as_str())
             }
-            Self::RabbitMq(RabbitMqEmitter::Queue(entity)) => {
-                presentation.external_locator(entity.queue.as_str())
-            }
-            Self::RabbitMq(RabbitMqEmitter::Exchange(entity)) => {
-                presentation.external_locator(entity.exchange.as_str());
-                presentation
-                    .written_option("ROUTING KEY", expression_to_plexus(&entity.routing_key)?);
-            }
+            Self::RabbitMq(entity) => entity.present_options(presentation)?,
             Self::Redis(RedisEmitter::PubSub(entity)) => {
                 presentation.external_locator(entity.channel.as_str())
             }
@@ -751,17 +744,7 @@ impl EmitterEntity {
                 presentation.external_locator(entity.table.as_str())
             }
             Self::Elasticsearch(ElasticsearchEmitter::Index(entity)) => {
-                presentation.external_locator(entity.index.as_str());
-                let provisioned = presentation.declaration("PROVISIONED");
-                presentation.options.insert(
-                    provisioned.keywords,
-                    PresentedOption::WrittenInFull(provisioned.keywords.to_owned()),
-                );
-                let document_id = match &entity.document_id {
-                    Some(id) => Some(expression_to_plexus(id.expression())?),
-                    None => None,
-                };
-                presentation.optional_option("DOCUMENT ID", document_id);
+                presentation.elasticsearch_index_options(entity)?;
             }
             Self::Postgres(PostgresEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str());
@@ -806,7 +789,42 @@ impl NatsEmitter {
     }
 }
 
+impl RabbitMqEmitter {
+    fn present_options(
+        &self,
+        presentation: &mut EntityPresentation,
+    ) -> error_stack::Result<(), CanonicalPlexusError> {
+        match self {
+            Self::Queue(entity) => presentation.external_locator(entity.queue.as_str()),
+            Self::Exchange(entity) => {
+                presentation.external_locator(entity.exchange.as_str());
+                presentation
+                    .written_option("ROUTING KEY", expression_to_plexus(&entity.routing_key)?);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl EntityPresentation {
+    fn elasticsearch_index_options(
+        &mut self,
+        entity: &ElasticsearchIndexEmitter,
+    ) -> error_stack::Result<(), CanonicalPlexusError> {
+        self.external_locator(entity.index.as_str());
+        let provisioned = self.declaration("PROVISIONED");
+        self.options.insert(
+            provisioned.keywords,
+            PresentedOption::WrittenInFull(provisioned.keywords.to_owned()),
+        );
+        let document_id = match &entity.document_id {
+            Some(id) => Some(expression_to_plexus(id.expression())?),
+            None => None,
+        };
+        self.optional_option("DOCUMENT ID", document_id);
+        Ok(())
+    }
+
     fn otel_options(
         &mut self,
         entity: &OtelEmitter,

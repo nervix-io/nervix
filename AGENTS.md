@@ -420,13 +420,15 @@ checklists.
   `just validate-connector-capabilities`. The generated capability matrix is checked against the
   declarations by `just validate-connector-matrix`. Unit tests never replace required scenarios
   or concurrency evidence.
-- Every buffer between transport and host is declared in the entity's `DeclaredBounds` with capacity
-  and overflow, and every network wait with what ends it, unbounded ones included. A change adds no
-  unbounded buffer and no wait only the host's stop ends, and an existing one stays declared
-  unbounded until bounded. Client deadline keys (`timeout_ms`, `connect_timeout_ms`) keep their one
-  contract meaning and are read through `ConfiguredDeadline`, no thread-parking driver call runs on
-  an async worker, and every deadline key an entity's waits name has its `STALLED PEER` scenario in
-  the capability inventory ([Bounds and
+- Every buffer between transport and host is declared in the entity's `DeclaredBounds` with its name,
+  capacity and overflow and [who counts its
+  bytes](docs/src/connector-contract.md#counting-what-a-buffer-holds), and every network wait with
+  what ends it, unbounded ones included. A buffer nobody measures is declared so, and no report or
+  metric shows it as empty. A change adds no unbounded buffer and no wait only the host's stop ends,
+  and an existing one stays declared unbounded until bounded. Client deadline keys (`timeout_ms`,
+  `connect_timeout_ms`) keep their one contract meaning and are read through `ConfiguredDeadline`,
+  no thread-parking driver call runs on an async worker, and every deadline key an entity's waits
+  name has its `STALLED PEER` scenario in the capability inventory ([Bounds and
   deadlines](docs/src/connector-contract.md#bounds-and-deadlines)).
 - A connector loses, duplicates or stalls nothing beyond its declarations. An ingestor entity declares
   the position class and acknowledgement confirmation its transport gives, and `acknowledge` returns
@@ -691,7 +693,8 @@ own contract.
   [Resource Versions And Bindings](docs/src/resource-versions.md)
 - What each graph node can hold by the limits its graph declares, `MEMORY REQUEST`, how branches and
   units multiply both, their part in choosing a server, the warnings of a change that does not fit,
-  and where the plan is shown. [Planning Memory For A Graph](docs/src/memory-planning.md) The order
+  where the plan is shown, and what a graph holds now beside it: what counts for whom, and what
+  nobody measures. [Planning Memory For A Graph](docs/src/memory-planning.md) The order
   of all placement inputs belongs in [Placement Policies](docs/src/placement.md#memory-for-new-units)
   and the room of a server in [Sizing A Node](docs/src/sizing.md#how-much-room-a-server-has).
 - Guest save contents, the save that completes a callback and the acknowledgements it holds, the
@@ -1192,7 +1195,10 @@ in the same change.
 
 - **One total.** A node accounts for everything its graphs hold in one total. It includes work in
   motion, batches at rest and state, including inferencer sessions and WASM guest memory. Data is
-  a limit on that total. The embedded database stays outside it.
+  a limit on that total. The embedded database stays outside it. What a unit holds counts in the
+  unit's account too, so a new holder takes its executor or its line from its unit, and what serves
+  no single domain takes the node's ([What Counts For
+  Whom](docs/src/memory-planning.md#what-counts-for-whom)).
 - **Streaming and allocation.** Stream data wherever possible. When an operation needs a buffer,
   identify which bytes must coexist and derive the bound from the operation's contract or set it
   through an explicit operator control. Charge and allocate bytes only as arriving or running work

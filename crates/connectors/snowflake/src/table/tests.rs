@@ -1,16 +1,17 @@
 //! Outside the layer order: the whole emitter against a scripted account, from opening it to what
 //! the host is told about every write.
 
-use std::{num::NonZeroU32, pin::pin, time::Duration};
+use std::{collections::BTreeSet, num::NonZeroU32, pin::pin, time::Duration};
 
-use arrow_array::{ArrayRef, Int64Array, StringArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use error_stack::{AttachmentKind, FrameKind};
 use http::StatusCode;
 use nervix_connector::{EmitterConnector as _, EmitterRecordId, HostServiceError};
 use nervix_connector_fake::{FakeEmitterHost, FakePooledClientWaits};
+use nervix_execution::HeldAccount;
 use nervix_models::{
-    BatchMessageLimit, ExternalErrorCode, MessageErrorOperation, RaisedMessageError,
-    RejectedErrorClass,
+    BatchMessageLimit, EmitterEntityCapabilities, ExternalErrorCode, MessageErrorOperation,
+    RaisedMessageError, RejectedErrorClass,
 };
 use nervix_primitives::{sync::StdArc, time::timeout};
 use nervix_test_environment::snowflake::{CapturedRequest, ScriptedReply};
@@ -24,13 +25,13 @@ use crate::{
         HANDLE, MISSING_HOST, Settings, TOKEN, TestAccount, executor_with, failed,
         failed_as_finished, finished, inserted, refused, result, running,
     },
-    test_catalog::{FACTS, LAST_DDL, ShownColumn, ShownTable},
+    test_catalog::{FACTS, LAST_DDL, ShownColumn, ShownTable, autocommit},
 };
 
 /// A value of a row, which no message may show.
 const SECRET: &str = "secret-of-a-row";
 /// The requests that one check of a table takes.
-const LOOKUPS: usize = 2;
+const LOOKUPS: usize = 3;
 
 fn readings() -> ShownTable {
     ShownTable::with(vec![
@@ -39,14 +40,14 @@ fn readings() -> ShownTable {
     ])
 }
 
+fn readings_batch(ids: &[i64], notes: &[&str]) -> RecordBatch {
+    let ids: ArrayRef = StdArc::new(Int64Array::from(ids.to_vec()));
+    let notes: ArrayRef = StdArc::new(StringArray::from(notes.to_vec()));
+    batch(&[("Id", ids), ("Note", notes)])
+}
+
 fn rows(ids: &[i64], notes: &[&str]) -> HandedRows {
-    HandedRows::every(batch(&[
-        (
-            "Id",
-            StdArc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
-        ),
-        ("Note", StdArc::new(StringArray::from(notes.to_vec()))),
-    ]))
+    HandedRows::every(readings_batch(ids, notes))
 }
 
 fn two_rows() -> HandedRows {
@@ -69,7 +70,7 @@ struct Attempt {
 }
 
 impl Attempt {
-    fn is_delivered(self) {
+    fn delivered(self) {
         assert!(matches!(self.answer, Some(RowWriteAnswer::Delivered)));
         assert!(self.failure.is_none());
     }
@@ -152,10 +153,13 @@ impl Insert {
         assert_eq!(request.path, "/api/v2/statements");
         let query = request.query.as_deref().expect("a request has an ID");
         let query = query.strip_prefix("requestId=").expect("the ID is first");
-        let (id, is_repeated) = match query.strip_suffix("&retry=true") {
-            Some(id) => (id, true),
+        let (query, is_repeated) = match query.strip_suffix("&retry=true") {
+            Some(query) => (query, true),
             None => (query, false),
         };
+        let id = query
+            .strip_suffix("&async=true")
+            .expect("the statement is to be named at once");
         Self {
             id: id.to_owned(),
             is_repeated,
@@ -310,7 +314,7 @@ async fn rows_are_appended_by_one_insert_under_the_key_of_their_write() {
     assert!(preparation.rejected.is_empty());
 
     let key = EmitterRowWriteKey::issue();
-    fixture.publish(&rows, key).await.is_delivered();
+    fixture.publish(&rows, key).await.delivered();
 
     let inserts = fixture.inserts(LOOKUPS);
     let [insert] = inserts.as_slice() else {
@@ -364,7 +368,7 @@ async fn a_write_without_a_clear_answer_is_repeated_unchanged_under_its_key() {
         // The table is still the one that was checked.
         assert!(!fixture.emitter.needs_resume());
 
-        fixture.publish(&rows, key).await.is_delivered();
+        fixture.publish(&rows, key).await.delivered();
         let inserts = fixture.inserts(LOOKUPS);
         let [first, second] = inserts.as_slice() else {
             panic!("the insert is sent twice: {inserts:?}");
@@ -395,7 +399,7 @@ async fn a_write_that_was_cut_off_is_repeated_and_never_begun_anew() {
         }
     }
     fixture.assert_holds_nothing();
-    fixture.publish(&rows, key).await.is_delivered();
+    fixture.publish(&rows, key).await.delivered();
     let inserts = fixture.inserts(LOOKUPS);
     let [first, second] = inserts.as_slice() else {
         panic!("the insert is sent twice: {inserts:?}");
@@ -411,7 +415,7 @@ async fn a_statement_snowflake_named_is_asked_for_and_not_sent_again() {
     let rows = two_rows();
     let key = EmitterRowWriteKey::issue();
     fixture.publish(&rows, key).await.unanswered().message();
-    fixture.publish(&rows, key).await.is_delivered();
+    fixture.publish(&rows, key).await.delivered();
     let mut asked = Vec::new();
     for request in fixture.requests(LOOKUPS) {
         asked.push((request.method, request.path));
@@ -465,7 +469,7 @@ async fn a_statement_that_states_another_count_confirms_nothing() {
                 "SNOWFLAKE insert failed: the statement states {stated} appended rows instead of 2"
             )
         );
-        fixture.publish(&rows, key).await.is_delivered();
+        fixture.publish(&rows, key).await.delivered();
         let methods: Vec<String> = fixture
             .requests(LOOKUPS)
             .into_iter()
@@ -486,7 +490,7 @@ async fn a_statement_snowflake_no_longer_knows_is_sent_again_under_its_key() {
         forgotten.message(),
         "SNOWFLAKE insert failed: the statement is no longer known"
     );
-    fixture.publish(&rows, key).await.is_delivered();
+    fixture.publish(&rows, key).await.delivered();
     let mut requests = fixture.requests(LOOKUPS);
     let first = Insert::of(&requests.remove(0));
     requests.remove(0);
@@ -516,7 +520,7 @@ async fn a_table_that_changed_is_read_again_before_the_rows_are_written() {
     fixture.verify().await.expect("the table takes the values");
     // Rows that were not written may be written in any other way, under a key of their own.
     let key = EmitterRowWriteKey::issue();
-    fixture.publish(&rows, key).await.is_delivered();
+    fixture.publish(&rows, key).await.delivered();
     let first = Insert::of(&fixture.requests(LOOKUPS)[0]);
     let second = Insert::of(&fixture.requests(LOOKUPS)[1 + LOOKUPS]);
     assert!(!second.is_repeated);
@@ -540,7 +544,7 @@ async fn a_repeated_write_keeps_its_statement_whatever_the_table_is_by_now() {
     // Something else showed that the table may have changed.
     fixture.emitter.plan = None;
     fixture.verify().await.expect("the table takes the values");
-    fixture.publish(&rows, key).await.is_delivered();
+    fixture.publish(&rows, key).await.delivered();
     let first = Insert::of(&fixture.requests(LOOKUPS)[0]);
     let second = Insert::of(&fixture.requests(LOOKUPS)[1 + LOOKUPS]);
     assert!(second.is_repeated);
@@ -559,7 +563,7 @@ async fn a_write_the_host_gave_up_does_not_touch_the_next_one() {
         .unanswered()
         .message();
     let key = EmitterRowWriteKey::issue();
-    fixture.publish(&rows, key).await.is_delivered();
+    fixture.publish(&rows, key).await.delivered();
     let next = Insert::of(&fixture.requests(LOOKUPS)[2]);
     assert_eq!(next.id, Uuid::from(key).to_string());
     assert!(!next.is_repeated);
@@ -614,6 +618,12 @@ async fn a_failure_that_is_not_the_rows_frees_them_and_says_what_to_change() {
             format!("{request}401 Unauthorized, 390303"),
         ),
         (
+            refused(StatusCode::UNPROCESSABLE_ENTITY, Some("390201")),
+            Misconfiguration,
+            Some("390201"),
+            format!("{request}422 Unprocessable Entity, 390201"),
+        ),
+        (
             failed("000603", "XX000"),
             Transient,
             Some("000603 (XX000)"),
@@ -652,10 +662,59 @@ async fn a_token_that_is_refused_after_a_lost_answer_leaves_the_write_open() {
     let refused = fixture.publish(&rows, key).await.unanswered();
     assert_eq!(refused.outcome(), ConnectorOutcome::Misconfiguration);
     assert_eq!(refused.code(), Some("390303"));
-    fixture.publish(&rows, key).await.is_delivered();
+    fixture.publish(&rows, key).await.delivered();
     let inserts = fixture.inserts(LOOKUPS);
     let repeated: Vec<bool> = inserts.iter().map(|insert| insert.is_repeated).collect();
     assert_eq!(repeated, [false, true, true]);
+}
+
+/// Snowflake can refuse a repeat before it looks for the statement, for example because the role
+/// may no longer use the warehouse. The first request may have stored the rows by then.
+#[nervix_primitives::test]
+async fn a_repeat_that_becomes_no_statement_leaves_the_write_open() {
+    for status in [
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::REQUEST_TIMEOUT,
+    ] {
+        let replies = vec![
+            ScriptedReply::Disconnect,
+            refused(status, Some("390201")),
+            inserted(2),
+        ];
+        let mut fixture = Fixture::checked(replies).await;
+        let rows = two_rows();
+        let key = EmitterRowWriteKey::issue();
+        fixture.publish(&rows, key).await.unanswered().message();
+        let refused = fixture.publish(&rows, key).await.unanswered();
+        assert_eq!(refused.outcome(), ConnectorOutcome::Misconfiguration);
+        assert_eq!(refused.code(), Some("390201"));
+        fixture.publish(&rows, key).await.delivered();
+        let inserts = fixture.inserts(LOOKUPS);
+        let [first, second, third] = inserts.as_slice() else {
+            panic!("the insert is sent three times: {inserts:?}");
+        };
+        assert!(!first.is_repeated && second.is_repeated && third.is_repeated);
+        for repeat in [second, third] {
+            assert_eq!((&repeat.id, &repeat.body), (&first.id, &first.body));
+        }
+    }
+}
+
+/// Snowflake has taken the insert it names, so the refusal of a question about it frees no row.
+#[nervix_primitives::test]
+async fn a_question_that_is_refused_leaves_the_write_it_is_about_open() {
+    let unauthorized = refused(StatusCode::UNAUTHORIZED, Some("390303"));
+    let replies = vec![running(), unauthorized, inserted(2)];
+    let mut fixture = Fixture::checked(replies).await;
+    let rows = two_rows();
+    let key = EmitterRowWriteKey::issue();
+    let refused = fixture.publish(&rows, key).await.unanswered();
+    assert_eq!(refused.outcome(), ConnectorOutcome::Misconfiguration);
+    assert_eq!(refused.code(), Some("390303"));
+    fixture.publish(&rows, key).await.delivered();
+    let requests = fixture.requests(LOOKUPS);
+    let asked: Vec<&str> = requests.iter().map(|asked| asked.method.as_str()).collect();
+    assert_eq!(asked, ["POST", "GET", "GET"]);
 }
 
 #[nervix_primitives::test]
@@ -776,6 +835,50 @@ async fn every_request_waits_for_a_place_of_its_client() {
     assert!(publish.await.into_parts().infrastructure_error.is_none());
 }
 
+/// The declaration says that the buffers of a request and of its answers count with the rest the
+/// emitter holds, and that none of them is measured by itself.
+#[nervix_primitives::test]
+async fn what_an_insert_reserves_counts_for_its_emitter_until_the_insert_ends() {
+    let mut replies = readings().lookups().to_vec();
+    replies.push(ScriptedReply::Silence);
+    let node = Executor::default();
+    let memory = node.held_memory().open_account();
+    let counted = || memory.account().expect("the account was opened");
+    let policy = limits(1_000, "1MiB");
+    let executor = node.counting_for(&memory);
+    let mut fixture = Fixture::open(replies, &readings(), policy, executor).await;
+    fixture.verify().await.expect("the table takes the values");
+    assert_eq!(counted(), HeldAccount::default());
+
+    let rows = two_rows();
+    let write = EmitterRowWrite {
+        id: EmitterRecordId::new(0),
+        key: EmitterRowWriteKey::issue(),
+        rows: rows.rows(),
+    };
+    {
+        let mut publish = pin!(fixture.emitter.publish(vec![write]));
+        while fixture.account.requests().len() == LOOKUPS {
+            nervix_primitives::task::consume_budget().await;
+            let waited = timeout(Duration::from_millis(10), publish.as_mut()).await;
+            assert!(waited.is_err(), "nobody answers the insert");
+        }
+        let on_the_node = node.snapshot().data.total_bytes;
+        assert!(on_the_node > 0, "the room for the answer is reserved");
+        assert_eq!(counted().total_bytes(), on_the_node);
+    }
+    assert_eq!(counted(), HeldAccount::default());
+
+    let lines: BTreeSet<_> = fixture
+        .host
+        .observations()
+        .counted_buffers
+        .into_keys()
+        .collect();
+    let entity = EmitterEntityCapabilities::of(SnowflakeTableEmitter::KIND);
+    assert_eq!(lines, entity.bounds.measured_buffers());
+}
+
 #[nervix_primitives::test]
 async fn a_row_the_table_cannot_take_is_refused_without_a_request_for_it() {
     let mut fixture = Fixture::open(
@@ -847,10 +950,10 @@ async fn rows_that_cannot_be_checked_are_neither_refused_nor_written() {
         ),
     ] {
         let policy = limits(1_000, "1MiB");
-        let mut fixture =
-            Fixture::open(vec![reply], &readings(), policy, Executor::default()).await;
-        let failure = fixture.prepare(&two_rows()).await;
-        let failure = Failure(failure.err().expect("the table is not known"));
+        let replies = vec![autocommit("true"), reply];
+        let mut fixture = Fixture::open(replies, &readings(), policy, Executor::default()).await;
+        let prepared = fixture.prepare(&two_rows()).await;
+        let failure = Failure(prepared.expect_err("the table is not known"));
         assert_eq!(failure.outcome(), outcome);
         assert_eq!(failure.message(), message);
         assert!(fixture.emitter.needs_resume());
@@ -859,16 +962,7 @@ async fn rows_that_cannot_be_checked_are_neither_refused_nor_written() {
 
 #[nervix_primitives::test]
 async fn rows_are_divided_by_both_limits_and_the_host_learns_how_often() {
-    let batch_of = |ids: &[i64]| {
-        let notes = vec!["note"; ids.len()];
-        batch(&[
-            (
-                "Id",
-                StdArc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
-            ),
-            ("Note", StdArc::new(StringArray::from(notes))),
-        ])
-    };
+    let batch_of = |ids: &[i64]| readings_batch(ids, &vec!["note"; ids.len()]);
     let handed = HandedRows::of(vec![
         HandedBatch {
             batch: batch_of(&[1, 2, 3]),
@@ -890,9 +984,7 @@ async fn rows_are_divided_by_both_limits_and_the_host_learns_how_often() {
     // The exact size of a request with one of these rows.
     let mut one = Fixture::checked(vec![inserted(1)]).await;
     let key = EmitterRowWriteKey::issue();
-    one.publish(&rows(&[1], &["note"]), key)
-        .await
-        .is_delivered();
+    one.publish(&rows(&[1], &["note"]), key).await.delivered();
     let one = one.host.observations().payloads[0].encoded_bytes;
 
     let mut fixture = Fixture::checked_with(Vec::new(), limits(1_000, &format!("{one}B"))).await;

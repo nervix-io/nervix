@@ -1,7 +1,7 @@
 //! Outside the layer order: whatever rows the host hands over, each is stored once and exactly as
 //! it is, or refused because its table cannot take it or no request may carry it.
 
-use std::{fmt::Debug, panic::AssertUnwindSafe};
+use std::{collections::BTreeSet, fmt::Debug, panic::AssertUnwindSafe};
 
 use arrow_array::{
     ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array,
@@ -82,7 +82,7 @@ enum Sample {
 fn power_of_ten(exponent: u8) -> i256 {
     let mut power = i256::ONE;
     for _ in 0..exponent {
-        power = power * i256::from_i128(10);
+        power *= i256::from_i128(10);
     }
     power
 }
@@ -333,7 +333,7 @@ fn stored(sample: &Sample) -> Stored {
             let mut unscaled = *unscaled;
             let mut scale = u32::from(*scale);
             while scale > 0 && unscaled % ten == i256::ZERO {
-                unscaled = unscaled / ten;
+                unscaled /= ten;
                 scale -= 1;
             }
             let unscaled = unscaled.to_i128().expect("a NUMBER has at most 38 digits");
@@ -592,15 +592,16 @@ impl Case<'_> {
         assert_eq!(length, encoded.size);
         let body: Json = serde_json::from_slice(&encoded.body).expect("the body is JSON");
         let members = body.as_object().expect("the body is an object");
-        let names = members.keys().map(String::as_str).collect::<Vec<_>>();
-        let known = [
+        // A JSON object has no order of its own, and the library keeps one or not as it was built.
+        let names: BTreeSet<&str> = members.keys().map(String::as_str).collect();
+        let known = BTreeSet::from([
             "bindings",
             "database",
             "role",
             "schema",
             "statement",
             "warehouse",
-        ];
+        ]);
         assert_eq!(names, known);
         let context = context();
         assert_eq!(body["database"], context.database.as_str());

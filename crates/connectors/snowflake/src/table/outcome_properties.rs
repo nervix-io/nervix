@@ -26,11 +26,13 @@ const SECRET: &str = "secret-of-a-row";
 const SQL_STATE_CHARACTERS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 /// The code of an answer that says nothing of how a statement ended.
 const UNKNOWN_STATEMENT: &str = "000709";
+const HANDLE: &str = "01b8f2a1-0000-1111-2222-333344445555";
 
 /// An answer that refuses an insert: a failed statement, or a request that was not taken.
 #[derive(Debug, Clone)]
 struct Refused {
     status: u16,
+    names_statement: bool,
     code: Option<String>,
     sql_state: Option<String>,
 }
@@ -81,40 +83,65 @@ fn declared_class(sql_state: &str) -> Option<ConnectorOutcome> {
     None
 }
 
+/// The outcome of an SQLSTATE: its own, or that of its class.
+fn declared_sql_state(sql_state: &str) -> Option<ConnectorOutcome> {
+    match declared_whole(sql_state) {
+        Some(outcome) => Some(outcome),
+        None => declared_class(sql_state),
+    }
+}
+
+/// The outcome of the first declared HTTP status that is `status`.
+fn declared_status(status: u16) -> Option<ConnectorOutcome> {
+    for rule in SNOWFLAKE_ERROR_CODES.outcomes {
+        if rule.answer == ExternalResponseCode::Number(status.into()) {
+            return Some(rule.outcome);
+        }
+    }
+    None
+}
+
 impl Refused {
-    /// Whether the statement was taken and failed, which its codes then explain.
+    /// Whether the statement was taken and failed. The two statuses say so where the answer names
+    /// the statement, and otherwise there was none.
     fn is_failed_statement(&self) -> bool {
-        matches!(self.status, 408 | 422)
+        self.names_statement && matches!(self.status, 408 | 422)
     }
 
-    /// Whether Snowflake says by the status that it did not take the request.
+    /// Whether Snowflake says that it did not take the request.
     fn is_untaken_request(&self) -> bool {
-        matches!(self.status, 400 | 401 | 403 | 404 | 405 | 413 | 415 | 429)
+        !self.is_failed_statement()
+            && matches!(
+                self.status,
+                400 | 401 | 403 | 404 | 405 | 408 | 413 | 415 | 422 | 429
+            )
     }
 
-    /// The outcome the entity declares: a failed statement has that of Snowflake's own code, then
-    /// that of its SQLSTATE, then that of the SQLSTATE's class, and a refused request that of its
-    /// status alone. What is not declared is transient.
+    /// Whether codes can stand beside the status, so that the answer is searched for them.
+    fn can_have_codes(&self) -> bool {
+        matches!(
+            self.status,
+            400 | 401 | 403 | 404 | 405 | 408 | 415 | 422 | 429 | 500 | 503 | 504
+        )
+    }
+
+    /// The outcome the entity declares: that of Snowflake's own code, then that of the SQLSTATE,
+    /// then that of the SQLSTATE's class, and then, for a refused request, that of its status. What
+    /// is not declared is transient.
     fn declared_outcome(&self) -> ConnectorOutcome {
         let mut declared = None;
-        if self.is_failed_statement() {
+        if self.can_have_codes() {
             if let Some(code) = &self.code {
                 declared = declared_whole(code);
             }
             if declared.is_none()
                 && let Some(sql_state) = &self.sql_state
             {
-                declared = match declared_whole(sql_state) {
-                    Some(outcome) => Some(outcome),
-                    None => declared_class(sql_state),
-                };
+                declared = declared_sql_state(sql_state);
             }
-        } else {
-            for rule in SNOWFLAKE_ERROR_CODES.outcomes {
-                if rule.answer == ExternalResponseCode::Number(self.status.into()) {
-                    declared = Some(rule.outcome);
-                }
-            }
+        }
+        if declared.is_none() && !self.is_failed_statement() {
+            declared = declared_status(self.status);
         }
         match declared {
             Some(outcome) => outcome,
@@ -125,12 +152,9 @@ impl Refused {
     /// The code the failure is published with: Snowflake's own, with the SQLSTATE where there is
     /// one, or the status of a request that was refused without a code.
     fn published_code(&self) -> Option<String> {
-        let has_documented_codes = self.is_failed_statement()
-            || matches!(
-                self.status,
-                400 | 401 | 403 | 404 | 405 | 415 | 429 | 500 | 503 | 504
-            );
-        if has_documented_codes && let Some(code) = &self.code {
+        if self.can_have_codes()
+            && let Some(code) = &self.code
+        {
             return Some(match &self.sql_state {
                 Some(sql_state) => format!("{code} ({sql_state})"),
                 None => code.clone(),
@@ -146,6 +170,7 @@ impl Refused {
             "code": self.code,
             "sqlState": self.sql_state,
             "message": SECRET,
+            "statementHandle": self.names_statement.then_some(HANDLE),
         });
         let body = body.to_string();
         let status = StatusCode::from_u16(self.status).expect("a status has three digits");
@@ -189,21 +214,29 @@ impl Refused {
     }
 }
 
-/// Every declared answer, as an answer of Snowflake gives it, beside codes that must not matter.
+/// Every declared answer, as an answer of Snowflake gives it, beside others that must not matter.
 fn declared_refusals(entropy: &mut Entropy<'_>) -> Vec<Declared> {
     let declared = SNOWFLAKE_ERROR_CODES.outcomes;
     let mut refusals = Vec::with_capacity(declared.len());
     for (index, rule) in declared.iter().enumerate() {
         let hiding = |answer| ExternalOutcomeDeclaration::outcome_of(&declared[..index], answer);
-        let failed = entropy.pick([422, 422, 408]);
+        // Codes count for a failed statement and for a refused request.
+        let names_statement = !entropy.flag();
+        let status = match names_statement {
+            true => entropy.pick([422, 408]),
+            false => entropy.pick([422, 400, 401, 403, 404, 405, 408, 415, 429, 500, 503, 504]),
+        };
         let other_code = code(entropy).filter(|code| declared_whole(code).is_none());
         let refused = match rule.answer {
             ExternalResponseCode::Number(status) => {
                 assert_eq!(hiding(rule.answer), None, "{status} is declared twice");
+                let other_state = sql_state(entropy, 5);
                 Refused {
                     status: u16::try_from(status).expect("a status has three digits"),
-                    code: code(entropy),
-                    sql_state: Some(sql_state(entropy, 5)),
+                    names_statement: false,
+                    code: other_code,
+                    sql_state: Some(other_state)
+                        .filter(|state| declared_sql_state(state).is_none()),
                 }
             }
             ExternalResponseCode::Code(own) => {
@@ -217,7 +250,8 @@ fn declared_refusals(entropy: &mut Entropy<'_>) -> Vec<Declared> {
                     _ => (other_code, own.to_owned()),
                 };
                 Refused {
-                    status: failed,
+                    status,
+                    names_statement,
                     code,
                     sql_state: Some(sql_state),
                 }
@@ -225,7 +259,8 @@ fn declared_refusals(entropy: &mut Entropy<'_>) -> Vec<Declared> {
             ExternalResponseCode::Class(class) => {
                 let within = format!("{class}{}", sql_state(entropy, 5 - class.len()));
                 let within = Refused {
-                    status: failed,
+                    status,
+                    names_statement,
                     code: other_code,
                     sql_state: Some(within),
                 };
@@ -252,14 +287,12 @@ fn any_refusal(entropy: &mut Entropy<'_>) -> Declared {
     let status = match entropy.byte() % 3 {
         0 => 422,
         1 => 408,
-        _ => match entropy.between(300..=599) {
-            // A request that is refused is neither of the statuses of a failed statement.
-            408 | 422 => 502,
-            status => status,
-        },
+        _ => entropy.between(300..=599),
     };
     let refused = Refused {
         status: u16::try_from(status).expect("a status has three digits"),
+        // A throttled answer that names a statement says that it still runs.
+        names_statement: !entropy.flag() && status != 429,
         code: code(entropy),
         sql_state: (entropy.byte() % 4 != 1).then(|| sql_state(entropy, 5)),
     };
@@ -269,9 +302,10 @@ fn any_refusal(entropy: &mut Entropy<'_>) -> Declared {
 
 /// Each code, SQLSTATE, class and status the emitter's table names, and any other, reaches the
 /// outcome the table declares for it through the emitter's own handling of a failed insert:
-/// Snowflake's code decides first, then the SQLSTATE beside it, a refused request goes by its
-/// status alone, and what is not declared is transient. The failure keeps the answer as its
-/// external code and never shows its message, and no row of the table is hidden behind another.
+/// Snowflake's code decides first, then the SQLSTATE beside it, then the status of a refused
+/// request, and what is not declared is transient. Only a failure that names its statement proves
+/// that nothing was written whatever was sent before. The failure keeps the answer as its external
+/// code and never shows its message, and no row of the table is hidden behind another.
 #[test]
 fn bolero_every_snowflake_answer_reaches_its_declared_outcome_through_a_failed_insert() {
     bolero::check!()

@@ -367,48 +367,7 @@ impl Arbitrary<'_> {
                     client: self.name(),
                 }))
             }
-            EmitterEntityKind::Otel(OtelEmitterEntity::Logs) => {
-                let fields = defined_names(ConnectorKind::Otel)
-                    .values_for(kind)
-                    .assured("OTEL LOGS declares its closed VALUES")
-                    .shapes[0]
-                    .fields;
-                EmitterEntity::from(OtelLogsEmitter {
-                    mode: self.otel_logs_publication(),
-                    client: self.name(),
-                    mappings: self.otel_mappings(fields, false),
-                })
-            }
-            EmitterEntityKind::Otel(OtelEmitterEntity::Traces) => {
-                let fields = defined_names(ConnectorKind::Otel)
-                    .values_for(kind)
-                    .assured("OTEL TRACES declares its closed VALUES")
-                    .shapes[0]
-                    .fields;
-                EmitterEntity::from(OtelTracesEmitter {
-                    mode: self.otel_traces_publication(),
-                    client: self.name(),
-                    mappings: self.otel_mappings(fields, false),
-                })
-            }
-            EmitterEntityKind::Otel(OtelEmitterEntity::Metrics) => {
-                let metric = self.otel_metric();
-                let shapes = defined_names(ConnectorKind::Otel)
-                    .values_for(kind)
-                    .assured("OTEL METRICS declares its closed VALUES")
-                    .shapes;
-                let fields = match metric.kind {
-                    OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => shapes[0].fields,
-                    OtelMetricKind::Histogram { .. } => shapes[1].fields,
-                };
-                let mappings = self.otel_mappings(fields, metric.kind.is_delta());
-                EmitterEntity::from(OtelMetricsEmitter {
-                    mode: self.otel_metrics_publication(),
-                    client: self.name(),
-                    metric,
-                    mappings,
-                })
-            }
+            EmitterEntityKind::Otel(entity) => self.otel_emitter(entity),
             EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table) => {
                 EmitterEntity::ClickHouse(ClickHouseEmitter::Table(ClickHouseTableEmitter {
                     mode: self.clickhouse_table_publication(),
@@ -602,6 +561,55 @@ impl Arbitrary<'_> {
             });
         }
         mappings
+    }
+
+    /// An OTEL emitter of the requested entity, with a mapping of the closed names it declares.
+    fn otel_emitter(&mut self, entity: OtelEmitterEntity) -> EmitterEntity {
+        let kind = EmitterEntityKind::Otel(entity);
+        match entity {
+            OtelEmitterEntity::Logs => {
+                let fields = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL LOGS declares its closed VALUES")
+                    .shapes[0]
+                    .fields;
+                EmitterEntity::from(OtelLogsEmitter {
+                    mode: self.otel_logs_publication(),
+                    client: self.name(),
+                    mappings: self.otel_mappings(fields, false),
+                })
+            }
+            OtelEmitterEntity::Traces => {
+                let fields = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL TRACES declares its closed VALUES")
+                    .shapes[0]
+                    .fields;
+                EmitterEntity::from(OtelTracesEmitter {
+                    mode: self.otel_traces_publication(),
+                    client: self.name(),
+                    mappings: self.otel_mappings(fields, false),
+                })
+            }
+            OtelEmitterEntity::Metrics => {
+                let metric = self.otel_metric();
+                let shapes = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL METRICS declares its closed VALUES")
+                    .shapes;
+                let fields = match metric.kind {
+                    OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => shapes[0].fields,
+                    OtelMetricKind::Histogram { .. } => shapes[1].fields,
+                };
+                let mappings = self.otel_mappings(fields, metric.kind.is_delta());
+                EmitterEntity::from(OtelMetricsEmitter {
+                    mode: self.otel_metrics_publication(),
+                    client: self.name(),
+                    metric,
+                    mappings,
+                })
+            }
+        }
     }
 
     /// The mappings every OTEL signal shares, with an optional instrumentation scope.

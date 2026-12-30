@@ -310,7 +310,7 @@ provides.
 | Live backup cut | The `DomainReadConflict` its comparison of the domain's committed records returns, not the failure of an owner | Capture the domain again; at the end of the budget, the cut's timeout above that conflict |
 | Session transaction binding | `SessionTransactionBindingError` as the current context | The `TransactionTakenOver` or `TransactionDetached` disposition |
 | Postgres, MySQL and ClickHouse emitters | The driver's SQLSTATE, code or named rejection in the current context | Classify the answer as a record rejection, a transient failure or a misconfiguration |
-| Snowflake emitter | The code and SQLSTATE of a failed statement, or the HTTP status of a refused request, in a typed context beneath the failure | Classify the answer as a record rejection, a transient failure or a misconfiguration |
+| Snowflake emitter | The code and SQLSTATE of a failed statement, or those of a refused request with its HTTP status, in a typed context beneath the failure | Classify the answer as a record rejection, a transient failure or a misconfiguration |
 | Snowflake emitter | The statement's handle attached to the report of an answer that does not say how the statement ended | Ask for that statement's status next, in place of sending the insert again |
 | Connectors that resolve through a driver's DNS hook | `DnsLookupError::find_in` over the causes the driver wraps around the lookup | Keep the typed lookup failure beneath the connection failure |
 | Emitter host | The back-off hint an emitter attached to a transient publish failure | Extend the retry delay up to the configured `MAX` |
@@ -1795,10 +1795,11 @@ classification; diagnostics do not quote the row payload.
 
 The Snowflake connector keeps the reasons of a failure apart. `RequestError` is an exchange that
 brought no usable answer, such as a broken connection or an elapsed deadline. `AnswerError` is an
-answer that refuses the request, contradicts itself or has a form the SQL API does not document.
-`StatementFailure` says why an insert does not count as done: it failed, was cancelled, is no longer
-known, states another number of rows than were sent, or found the table changed. `TargetError`
-names the first thing that is wrong with the table. Each keeps its own cause beneath it, so
+answer that refuses the request, contradicts itself or has a form the SQL API does not document. A
+reported failure that names no statement is a refusal of its request. `StatementFailure` says why an
+insert does not count as done: it failed, was cancelled, is no longer known, states another number
+of rows than were sent, or found the table changed. `TargetError` names the first thing that is
+wrong with the table or with its user's `AUTOCOMMIT`. Each keeps its own cause beneath it, so
 `DESCRIBE EMITTER` can show `SNOWFLAKE insert failed: the statement failed: 000904 (42000)`. The
 `message` of an answer can quote a bound value, so it is never read. Every transport error loses
 its address before it is reported.

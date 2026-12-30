@@ -124,8 +124,13 @@ server has less room than a change could need. The change was made: name the gra
 lists, what each figure comes from and the limit to lower, as
 [When Nervix Warns](../../../docs/src/memory-planning.md#when-nervix-warns) explains.
 `DESCRIBE TRANSACTION` shows the same plan before the commit and `DESCRIBE DOMAIN` that of the whole
-graph, with every sum behind it. `physical memory:` lists the server's RAM and its GPUs, each by a permanent
-identity; a listed GPU is not proof that a model can run on it.
+graph, with every sum behind it. Below the plan, `memory now:` says what each graph node holds on all
+servers, beside what is planned for it and beside the limit its statement sets. A figure that reads `at
+least` misses something: name the buffer that is `not measured` or the server that is `not known`, and
+never read either as zero. Lines of graph nodes that share memory need not add up, as [Read What A Graph
+Holds](../../../docs/src/memory-planning.md#read-what-a-graph-holds) explains. `physical memory:` lists the
+server's RAM and its GPUs, each by a permanent identity; a listed GPU is not proof that a model can run on
+it.
 
 For applications submitting Plexus, use [Client Libraries](../../../docs/src/client-libraries.md)
 to select the host guide; Python programs follow [Python Client Library](../../../docs/src/client-library-python.md),
@@ -1209,11 +1214,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   the name was created in double quotes. There is no conflict action and no loss action.
   A named `SNOWFLAKE CLIENT` requires `MAX REQUESTS`, a `MOUNT`, an HTTPS `endpoint`, `database`,
   `schema`, `warehouse`, `role`, a mounted `token_file` with a programmatic access token,
-  `connect_timeout_ms`, `status_interval_ms` and `EMITTER { timeout_ms = ... }`. Replace an expiring
-  token with a new resource version and `REBIND RESOURCE`. A lost answer is asked about again under
-  the same request ID, but a crash or a stop can still add a row twice, so map a key of your own
-  where that matters. See [Snowflake emission](../../../docs/src/emitters.md#snowflake) for column
-  types, grants and outcomes.
+  `connect_timeout_ms`, `status_interval_ms` and `EMITTER { timeout_ms = ... }`. The token's user
+  needs Snowflake's default `AUTOCOMMIT = TRUE`. Replace an expiring token with a new resource
+  version and `REBIND RESOURCE`. A lost answer is asked about again under the same request ID, but a
+  crash or a stop can still add a row twice, so map a key of your own where that matters. See
+  [Snowflake emission](../../../docs/src/emitters.md#snowflake) for column types, grants and
+  outcomes.
 - Write a supported emitter's optional `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` after the complete
   emitter clause and route construction, before `FLUSH`; it is required for CLIENT, ClickHouse,
   BigQuery, Postgres, MySQL, MongoDB, Elasticsearch and Snowflake emitters and limited to `1MiB`

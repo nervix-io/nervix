@@ -164,7 +164,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    fn planned_node(&mut self) -> NodeRef {
+    pub(crate) fn planned_node(&mut self) -> NodeRef {
         NodeRef::new(self.model_kind(), self.name::<ModelName>())
     }
 
@@ -186,7 +186,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    fn crowded_parametrizers(&mut self) -> Vec<CrowdedParametrizer> {
+    pub(crate) fn crowded_parametrizers(&mut self) -> Vec<CrowdedParametrizer> {
         let mut crowded = Vec::new();
         for _ in 0..self.entropy.count(LISTED) {
             let partitions = self.entropy.boundary_biased(1..=u64::from(u16::MAX));

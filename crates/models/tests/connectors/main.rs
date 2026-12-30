@@ -13,6 +13,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::collections::BTreeMap;
+
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, ModelVariant};
 use nervix_models::{
@@ -771,6 +773,35 @@ fn a_source_references_the_client_or_endpoint_its_body_names() {
         stream.kind(),
         IngestorEntityKind::Websockets(WebsocketsIngestorEntity::Endpoint)
     );
+}
+
+/// A memory report, a metric label and the connector's own request for a line all call a buffer by
+/// its declared name, so within one entity a name stands for one buffer however many settings bound
+/// it, and it is a word a label can carry.
+#[test]
+fn a_buffers_name_stands_for_one_buffer_of_its_entity() {
+    let ingestors = IngestorEntityKind::all()
+        .map(|kind| (kind.phrase(), IngestorEntityCapabilities::of(kind).bounds));
+    let emitters = EmitterEntityKind::all()
+        .map(|kind| (kind.phrase(), EmitterEntityCapabilities::of(kind).bounds));
+    for (entity, bounds) in ingestors.chain(emitters) {
+        let mut declared = BTreeMap::new();
+        for buffer in bounds.buffers {
+            let name = buffer.name.as_str();
+            let is_a_word = name.starts_with(|first: char| first.is_ascii_lowercase())
+                && !name.ends_with('_')
+                && !name.contains("__")
+                && name
+                    .chars()
+                    .all(|each| each.is_ascii_lowercase() || each.is_ascii_digit() || each == '_');
+            assert!(is_a_word, "{entity} names a buffer '{name}'");
+            let counting = *declared.entry(buffer.name).or_insert(buffer.counting);
+            assert_eq!(
+                counting, buffer.counting,
+                "{entity} counts its buffer '{name}' in two ways"
+            );
+        }
+    }
 }
 
 #[test]

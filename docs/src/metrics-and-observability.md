@@ -591,10 +591,13 @@ lifetimes when a broker stops answering.
   waiting for room in a relay and a forwarder's pending batch, deliveries between nodes (the
   sender's encoded body, and on the receiver the body, the room to decode it and the decoded
   batch), emitters' buffered records and what they prepared from them, a client consumer's
-  deliveries included until its application settles them, and generators' output. A buffer counts
-  from the moment its batch is made or reaches its first counted holder until the buffer is freed,
-  so memory that work outside these holders still keeps alive, such as a processor working on a
-  batch, stays in it.
+  deliveries included until its application settles them, the copy of such a delivery that the node
+  serving the consumer keeps until the client has it when another node runs the emitter, the buffers a
+  connector [measures itself](connector-contract.md#counting-what-a-buffer-holds), and generators'
+  output. While a write to an external system is out, an emitter's payloads count twice: the ones it
+  keeps to send again and the copies it handed to its connector. A buffer counts from the moment its
+  batch is made or reaches its first counted holder until the buffer is freed, so memory that work
+  outside these holders still keeps alive, such as a processor working on a batch, stays in it.
   The total also covers resident state, every reservation of work in motion, by its kind, in
   the node's total, which [Data](execution-primitives.md#data-admission) limits (including the
   temporary reservation for a lookup's long line), the copies the host makes of a WASM guest's
@@ -629,6 +632,10 @@ lifetimes when a broker stops answering.
   units of that graph node on the server. Each graph node retaining part of the same input
   reports that allocation independently. The server reports its physical bytes once in
   `nervix_held_memory_bytes`.
+- `nervix_domain_memory_measured_bytes`, `nervix_graph_node_measured_memory_bytes` and the families
+  beside them: [what each domain and each of its graph nodes holds](#measured-memory-of-a-graph) of
+  `nervix_held_memory_bytes`, the limits its statements set, and the connector buffers that nobody
+  measures.
 - `nervix_graph_node_memory_request_bytes`, `nervix_graph_node_planned_branches`,
   `nervix_graph_node_planned_memory_bytes`, `nervix_graph_node_maximum_memory_bytes` and
   `nervix_domain_memory_planned_bytes`: what the units on this server are
@@ -819,6 +826,80 @@ min by (physical_node_id) (nervix_physical_memory_room_bytes)
 The room already lacks what the graphs hold now, so the two are no before and after of one figure: the
 planned bytes say what the server's graphs may come to hold in all, and the room how much more the
 server can take today.
+
+## Measured Memory Of A Graph
+
+Each server exposes what the graph of each domain holds there. [Read What A Graph
+Holds](memory-planning.md#read-what-a-graph-holds) explains the figures and shows them for the whole
+cluster in `DESCRIBE DOMAIN`. A scrape shows its own server alone: `physical_node_id` is the scraped node.
+It reads the counts when it is asked and keeps none, so a unit that left the server, a domain that holds
+nothing there any more and a coverage that no longer applies are absent from the next scrape.
+
+What a domain holds:
+
+- `nervix_domain_memory_measured_bytes{domain,physical_node_id,memory_class,coverage}`: what the domain
+  holds on the server. A buffer that several graph nodes keep counts once. A domain that runs a unit here
+  and holds nothing has a sample of zero.
+- `nervix_domain_physical_memory_measured_bytes{domain,physical_node_id,memory_class,memory,coverage}`:
+  the same for each physical memory. `memory` names it as in
+  [`nervix_physical_memory_capacity_bytes`](#memory-room-of-the-server). A GPU without memory of its own
+  uses the server's RAM, so what it holds counts there.
+
+What a unit holds:
+
+- `nervix_graph_node_measured_memory_bytes{domain,kind,node,partition,instance,physical_node_id,memory_class,coverage}`:
+  everything the unit holds, alone or by reference. A buffer that two units keep counts for both, so the
+  units of a domain can add up to more than the domain holds.
+- `nervix_graph_node_shared_memory_bytes{domain,kind,node,partition,instance,physical_node_id,memory_class}`:
+  the part of it that the unit keeps by reference. It stays in this series when the unit is the last one
+  that keeps it.
+- `nervix_graph_node_memory_limit_bytes{domain,kind,node,physical_node_id,memory_class,resource}`: the most
+  one running copy may take of a resource its statement limits. `resource` is `state` for the `MAX STATE
+  SIZE` of a window and for the state an inferencer carries, and `guest_memory` or `guest_tables` for a
+  WASM guest. A graph node without such a limit has no sample.
+- `nervix_graph_node_memory_limit_used_bytes{domain,kind,node,partition,instance,physical_node_id,memory_class,resource}`:
+  what the fullest running copy of the unit takes of the same resource. For a window it is the figure that
+  the window compares with [`MAX STATE SIZE`](processors.md#window-processor) before it takes a row in,
+  which can be more than the unit holds.
+
+What the connector of an ingestor keeps, with the same two families under `nervix_emitter_…` and `emitter`
+for an emitter:
+
+- `nervix_ingestor_buffer_measurement_state{domain,physical_node_id,ingestor,connector,entity,buffer,memory_class,state}`:
+  1 for the state of the buffer, which is `measured` or `unknown`.
+- `nervix_ingestor_buffer_measured_bytes{domain,physical_node_id,ingestor,connector,entity,buffer,memory_class}`:
+  what a measured buffer holds, and zero while it is empty. An `unknown` buffer has no sample here.
+
+`kind` and `node` name the graph node, and `partition` and `instance` the unit, with `-` where a unit has
+none. What a graph node with partitions keeps for no single one of them shows under `-` too, such as the
+rows an error route holds until its next flush, so add a graph node's samples up to get all it holds.
+`memory_class` is `host` today, because nothing a graph runs uses a GPU yet.
+
+`coverage` is `complete`, or `partial` while a connector that belongs to the figure keeps a buffer nobody
+measures. A partial figure is what is known to be held, and the real one is at least as large. Each figure
+has one sample at a time, whose `coverage` can change, so aggregate that label away to follow a figure over
+time.
+
+For example, a server has 24 MiB of the domain `orders` in its relays, and the domain also reads from
+Pulsar, whose client library keeps received messages in a queue of its own:
+
+```text
+nervix_domain_memory_measured_bytes{coverage="partial",domain="orders",memory_class="host",physical_node_id="n1"} 25165824
+nervix_ingestor_buffer_measurement_state{buffer="receive_queue",connector="PULSAR",domain="orders",entity="TOPIC",ingestor="events_in",memory_class="host",physical_node_id="n1",state="unknown"} 1
+```
+
+To compare what the domains of a server hold with what is planned for them, and to find the buffers behind
+a partial figure:
+
+```text
+sum by (domain, physical_node_id) (nervix_domain_memory_measured_bytes)
+sum by (domain, physical_node_id) (nervix_domain_memory_planned_bytes)
+nervix_ingestor_buffer_measurement_state{state="unknown"} or nervix_emitter_buffer_measurement_state{state="unknown"}
+```
+
+The domains of a server can add up to less than `nervix_held_memory_bytes`. That total also covers what
+the server holds for no single domain, such as a batch that is still on its way between two servers, a copy
+of state that servers exchange, and the work of a statement or a backup.
 
 ## Restore Staging Metrics
 
@@ -1228,15 +1309,16 @@ DESCRIBE DOMAIN;
 `DESCRIBE DOMAIN` is answered by the node that receives it and summarizes active-domain traffic
 from that node's own metric state. Traffic is counted on the node that observed it, under that
 node's `physical_node`, so the traffic another node observed is in that node's answer: run
-`DESCRIBE DOMAIN` on each node to see the whole cluster. Its
+`DESCRIBE DOMAIN` on each node to see the traffic of the whole cluster. Its
 `input_output` section aggregates ingestor and emitter metrics. Its `processed`
 section aggregates metrics for all runtime nodes in the domain, including
 processing nodes.
 
 Its memory sections cover the whole cluster, whichever node answers. `memory plan:` lists what each
-graph node is planned to hold, and `memory now:` the live branches of each parametrizer and the memory
-of each server that runs a part of the domain. [Read The Plan](memory-planning.md#read-the-plan)
-explains both.
+graph node is planned to hold. `memory now:` lists the live branches of each parametrizer, what each
+graph node holds beside its plan and its limits, and what each server and the whole cluster hold for the
+domain. [Read The Plan](memory-planning.md#read-the-plan) and [Read What A Graph
+Holds](memory-planning.md#read-what-a-graph-holds) explain them.
 
 `DESCRIBE EMITTER` reports a `status:` of `OK`, `WAITING`, or `ERROR`, with a `detail:` line
 explaining anything other than ordinary operation. `WAITING` means the emitter is healthy but holds

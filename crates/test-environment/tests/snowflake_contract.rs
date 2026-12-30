@@ -785,26 +785,61 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
     let client = SnowflakeClient::new(&front.origin(), front.ca_pem(), SYNTHETIC_BEARER_TOKEN)?;
     let scope = service.create_scope("front", 1).await?;
     let outcome = async {
-        let table = scope.qualified_table("Front Cases")?;
-        scope
+        let cases = FrontCases {
+            service,
+            front: &front,
+            client: &client,
+            scope: &scope,
+            table: scope.qualified_table("Front Cases")?,
+        };
+        cases.verify().await
+    }
+    .await;
+    let cleanup = scope.cleanup().await;
+    outcome?;
+    cleanup?;
+    Ok(())
+}
+
+/// The recording front before one table of the service, and a client that reaches the service
+/// through it.
+struct FrontCases<'a> {
+    service: &'a SnowflakeService,
+    front: &'a SnowflakeFront,
+    client: &'a SnowflakeClient,
+    scope: &'a SnowflakeScope,
+    table: String,
+}
+
+impl FrontCases<'_> {
+    /// Every case in turn, because the last one reads what the front recorded about the others.
+    async fn verify(&self) -> Result<(), SnowflakeClientError> {
+        let table = &self.table;
+        self.scope
             .execute_ok(StatementRequest::new(format!(
                 "CREATE TABLE {table} (ID INTEGER NOT NULL, \"Triple\" ARRAY)"
             )))
             .await?;
-        let insert = |id: u32| {
-            StatementRequest::new(format!("INSERT INTO {table} (ID) VALUES (?)"))
-                .with_bindings(vec![BindingValue::fixed(id.to_string())])
-        };
-        let named = |request_id: &Uuid, retry: bool| ExecutionOptions {
-            request_id: Some(request_id.to_string()),
-            retry,
-            ..ExecutionOptions::default()
-        };
+        let lost = self.lose_an_answer().await?;
+        self.keep_inserts_running().await?;
+        self.run_an_insert_until_it_is_cancelled().await?;
+        self.keep_inserts_from_the_service().await?;
+        self.describe_a_list_column().await?;
+        self.show_autocommit().await?;
+        self.change_tokens().await?;
+        self.verify_record(lost);
+        Ok(())
+    }
 
-        // A lost answer: the service wrote the row, and the client hears nothing.
+    /// A lost answer: the service writes the row, and the client hears nothing.
+    async fn lose_an_answer(&self) -> Result<Uuid, SnowflakeClientError> {
         let lost = Uuid::new_v4();
-        front.intervene_in_insert(InsertIntervention::LoseAnswer);
-        let unanswered = client.execute(&insert(1), &named(&lost, false)).await;
+        self.front
+            .intervene_in_insert(InsertIntervention::LoseAnswer);
+        let unanswered = self
+            .client
+            .execute(&self.insert(1), &Self::waiting(lost))
+            .await;
         assert!(
             unanswered.is_err_and(|error| matches!(
                 error.current_context(),
@@ -812,109 +847,171 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
             )),
             "the connection ends before the answer"
         );
-        assert_eq!(stored_ids(&scope, &table).await?, ["1"]);
-        let repeated = client.execute(&insert(1), &named(&lost, true)).await?;
+        self.verify_rows(&["1"]).await?;
+        let repeat = ExecutionOptions {
+            retry: true,
+            ..Self::waiting(lost)
+        };
+        let repeated = self.client.execute(&self.insert(1), &repeat).await?;
         assert_eq!(
             repeated.into_completed()?.data,
             vec![vec![Some("1".into())]]
         );
-        assert_eq!(stored_ids(&scope, &table).await?, ["1"]);
+        self.verify_rows(&["1"]).await?;
+        Ok(lost)
+    }
 
+    async fn keep_inserts_running(&self) -> Result<(), SnowflakeClientError> {
         // An insert that still runs for two questions about it.
-        front.intervene_in_insert(InsertIntervention::KeepRunning { reads: 2 });
-        let started = client
-            .execute(&insert(2), &named(&Uuid::new_v4(), false))
-            .await?;
-        let StatementOutcome::Running(running) = started else {
-            panic!("the front answers that the insert still runs: {started:?}");
-        };
-        for _ in 0..2 {
-            let asked = client.statement_status(&running.statement_handle).await?;
-            assert!(matches!(asked, StatementOutcome::Running(_)), "{asked:?}");
-        }
-        let finished = finished_statement(&client, &running.statement_handle).await?;
-        assert_eq!(finished.data, vec![vec![Some("1".into())]]);
-        assert_eq!(stored_ids(&scope, &table).await?, ["1", "2"]);
+        self.front
+            .intervene_in_insert(InsertIntervention::KeepRunning { reads: 2 });
+        let handle = self.begin(2, Self::waiting(Uuid::new_v4())).await?;
+        self.verify_running(&handle, 2).await?;
+        self.verify_appended(&handle).await?;
+        self.verify_rows(&["1", "2"]).await?;
 
         // One that runs until the test ends it, however often it is asked about.
-        front.intervene_in_insert(InsertIntervention::KeepRunningUntilFinished);
-        let started = client
-            .execute(&insert(3), &named(&Uuid::new_v4(), false))
-            .await?;
-        let StatementOutcome::Running(running) = started else {
-            panic!("the front answers that the insert still runs: {started:?}");
-        };
-        for _ in 0..4 {
-            let asked = client.statement_status(&running.statement_handle).await?;
-            assert!(matches!(asked, StatementOutcome::Running(_)), "{asked:?}");
-        }
-        front.finish_running_inserts();
-        let finished = finished_statement(&client, &running.statement_handle).await?;
-        assert_eq!(finished.data, vec![vec![Some("1".into())]]);
-        assert_eq!(stored_ids(&scope, &table).await?, ["1", "2", "3"]);
+        self.front
+            .intervene_in_insert(InsertIntervention::KeepRunningUntilFinished);
+        let handle = self.begin(3, Self::waiting(Uuid::new_v4())).await?;
+        self.verify_running(&handle, 4).await?;
+        self.front.finish_running_inserts();
+        self.verify_appended(&handle).await?;
+        self.verify_rows(&["1", "2", "3"]).await?;
 
-        // An answer the service never gave, and none at all: neither insert reaches the service.
-        front.intervene_in_insert(InsertIntervention::Reply(ScriptedReply::json_with_headers(
-            StatusCode::TOO_MANY_REQUESTS,
-            vec![("Retry-After".to_string(), "2".to_string())],
-            serde_json::json!({"code": "390505", "message": "too many requests"}),
-        )));
-        let throttled = client
-            .execute(&insert(4), &named(&Uuid::new_v4(), false))
+        // A client that does not wait for the end of its insert gets the service's own answers.
+        let handle = self.begin(4, Self::at_once(Uuid::new_v4())).await?;
+        self.verify_appended(&handle).await?;
+        self.verify_rows(&["1", "2", "3", "4"]).await
+    }
+
+    /// An insert that nothing but its client's cancellation ends, and that writes no row.
+    async fn run_an_insert_until_it_is_cancelled(&self) -> Result<(), SnowflakeClientError> {
+        self.front
+            .intervene_in_insert(InsertIntervention::RunUntilCancelled);
+        let handle = self.begin(5, Self::at_once(Uuid::new_v4())).await?;
+        self.front.finish_running_inserts();
+        assert_eq!(self.front.running_inserts(), 1, "the test does not end it");
+        self.verify_running(&handle, 1).await?;
+        self.client.cancel_statement(&handle).await?;
+        let cancelled = self
+            .client
+            .statement_status(&handle)
+            .await?
+            .into_rejected()?;
+        assert_eq!(cancelled.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(cancelled.code.as_deref(), Some("000604"));
+        assert_eq!(cancelled.sql_state.as_deref(), Some("57014"));
+        assert_eq!(self.front.running_inserts(), 0);
+        self.verify_rows(&["1", "2", "3", "4"]).await
+    }
+
+    /// An answer the service never gave, and none at all: no insert reaches the service.
+    async fn keep_inserts_from_the_service(&self) -> Result<(), SnowflakeClientError> {
+        self.front.intervene_in_insert(InsertIntervention::Reply(
+            ScriptedReply::json_with_headers(
+                StatusCode::TOO_MANY_REQUESTS,
+                vec![("Retry-After".to_string(), "2".to_string())],
+                serde_json::json!({"code": "390505", "message": "too many requests"}),
+            ),
+        ));
+        let throttled = self
+            .client
+            .execute(&self.insert(6), &Self::waiting(Uuid::new_v4()))
             .await?
             .into_rejected()?;
         assert_eq!(throttled.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(throttled.retry_after.as_deref(), Some("2"));
-        front.leave_inserts_unanswered();
+
         let impatient = SnowflakeClient::with_timeout(
-            &front.origin(),
-            front.ca_pem(),
+            &self.front.origin(),
+            self.front.ca_pem(),
             SYNTHETIC_BEARER_TOKEN,
             Duration::from_millis(300),
         )?;
+        self.front.leave_inserts_unanswered();
         let held = impatient
-            .execute(&insert(5), &named(&Uuid::new_v4(), false))
+            .execute(&self.insert(7), &Self::waiting(Uuid::new_v4()))
             .await;
         assert!(held.is_err(), "nobody answers the insert: {held:?}");
-        front.answer_inserts();
-        assert_eq!(stored_ids(&scope, &table).await?, ["1", "2", "3"]);
+        self.front.answer_inserts();
+        // Nor is there an answer for a client that waits for the end of an insert without one.
+        self.front
+            .intervene_in_insert(InsertIntervention::RunUntilCancelled);
+        let held = impatient
+            .execute(&self.insert(8), &Self::waiting(Uuid::new_v4()))
+            .await;
+        assert!(held.is_err(), "the insert has not ended: {held:?}");
+        self.verify_rows(&["1", "2", "3", "4"]).await
+    }
 
-        // The element type the service leaves out of a list column.
-        // Fakesnow describes a table only for a request that names its database and schema.
-        let describe = StatementRequest::new(format!("DESCRIBE TABLE {table}"))
-            .with_scope(scope.database(), scope.schema());
+    /// The element type the service leaves out of a list column.
+    async fn describe_a_list_column(&self) -> Result<(), SnowflakeClientError> {
+        let describe = self.describe();
         assert_eq!(
-            described_type(&client, &describe, "Triple").await?,
+            described_type(self.client, &describe, "Triple").await?,
             "VARIANT"
         );
         let list_type = ("Triple".to_owned(), "ARRAY(NUMBER(20,0))".to_owned());
-        front.describe_list_columns(&table, BTreeMap::from([list_type]));
+        self.front
+            .describe_list_columns(&self.table, BTreeMap::from([list_type]));
         assert_eq!(
-            described_type(&client, &describe, "Triple").await?,
+            described_type(self.client, &describe, "Triple").await?,
             "ARRAY(NUMBER(20,0))"
         );
         assert_eq!(
-            described_type(&client, &describe, "ID").await?,
+            described_type(self.client, &describe, "ID").await?,
             "NUMBER(38,0)"
         );
+        Ok(())
+    }
 
-        // The first token goes on working beside a further one until it is revoked. A refused
-        // request never reaches the service.
-        front.accept_token("another-token");
+    /// The parameter the service does not know, for a client that waits for its value and for one
+    /// that asks for it later.
+    async fn show_autocommit(&self) -> Result<(), SnowflakeClientError> {
+        let shown = StatementRequest::new("SHOW PARAMETERS LIKE 'AUTOCOMMIT' IN SESSION");
+        let waited = self
+            .client
+            .execute(&shown, &ExecutionOptions::default())
+            .await?
+            .into_completed()?;
+        assert_eq!(shown_parameter(&waited), ("AUTOCOMMIT", "true"));
+        self.front.set_autocommit(false);
+        let started = self
+            .client
+            .execute(&shown, &Self::at_once(Uuid::new_v4()))
+            .await?
+            .into_running()?;
+        let asked = finished_statement(self.client, &started.statement_handle).await?;
+        assert_eq!(shown_parameter(&asked), ("AUTOCOMMIT", "false"));
+        self.front.set_autocommit(true);
+        Ok(())
+    }
+
+    /// The first token goes on working beside a further one until it is revoked. A refused request
+    /// never reaches the service.
+    async fn change_tokens(&self) -> Result<(), SnowflakeClientError> {
+        self.front.accept_token("another-token");
         assert_eq!(
-            described_type(&client, &describe, "ID").await?,
+            described_type(self.client, &self.describe(), "ID").await?,
             "NUMBER(38,0)"
         );
-        front.revoke_token(service.synthetic_token());
-        let refused = client
-            .execute(&insert(6), &named(&Uuid::new_v4(), false))
+        self.front.revoke_token(self.service.synthetic_token());
+        let refused = self
+            .client
+            .execute(&self.insert(9), &Self::waiting(Uuid::new_v4()))
             .await?
             .into_rejected()?;
         assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(stored_ids(&scope, &table).await?, ["1", "2", "3"]);
+        self.verify_rows(&["1", "2", "3", "4"]).await
+    }
 
+    /// What the front recorded about the requests of every case, where `lost` is the insert whose
+    /// answer it lost.
+    fn verify_record(&self, lost: Uuid) {
         let mut inserts = Vec::new();
-        for request in front.requests() {
+        let mut outcomes = Vec::new();
+        for request in self.front.requests() {
             assert!(!contains_secret(&request.request.body));
             assert!(request.request.has_authorization);
             assert_eq!(
@@ -925,50 +1022,96 @@ async fn verify_recording_front(service: &SnowflakeService) -> Result<(), Snowfl
                 keyword,
                 request_id,
                 retry,
+                asynchronous: _,
             } = request.operation
                 && keyword == "INSERT"
             {
-                // Only an insert the service answered itself says how many rows it appended.
-                let counted = match request.answer {
-                    Some(FrontAnswer::Sent(status) | FrontAnswer::Lost(status)) => {
-                        status == StatusCode::OK
-                    }
-                    Some(FrontAnswer::Dropped) | None => false,
-                };
-                assert_eq!(request.appended_rows, counted.then_some(1));
-                inserts.push((request_id, retry, request.answer));
+                inserts.push((request_id, retry));
+                outcomes.push((request.answer, request.appended_rows));
             }
         }
         let lost = Some(lost.to_string());
+        assert_eq!(inserts[0], (lost.clone(), false));
+        assert_eq!(inserts[1], (lost, true));
+        let sent = |status| Some(FrontAnswer::Sent(status));
         assert_eq!(
-            inserts[0],
-            (lost.clone(), false, Some(FrontAnswer::Lost(StatusCode::OK)))
-        );
-        assert_eq!(
-            inserts[1],
-            (lost, true, Some(FrontAnswer::Sent(StatusCode::OK)))
-        );
-        let answers = inserts[2..]
-            .iter()
-            .map(|(_, _, answer)| *answer)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            answers,
+            outcomes,
             [
-                Some(FrontAnswer::Sent(StatusCode::ACCEPTED)),
-                Some(FrontAnswer::Sent(StatusCode::ACCEPTED)),
-                Some(FrontAnswer::Sent(StatusCode::TOO_MANY_REQUESTS)),
-                None,
-                Some(FrontAnswer::Sent(StatusCode::UNAUTHORIZED)),
+                (Some(FrontAnswer::Lost(StatusCode::OK)), Some(1)),
+                (sent(StatusCode::OK), Some(1)),
+                // The service said later how many rows these three appended.
+                (sent(StatusCode::ACCEPTED), Some(1)),
+                (sent(StatusCode::ACCEPTED), Some(1)),
+                (sent(StatusCode::ACCEPTED), Some(1)),
+                (sent(StatusCode::ACCEPTED), None),
+                (sent(StatusCode::TOO_MANY_REQUESTS), None),
+                (None, None),
+                (None, None),
+                (sent(StatusCode::UNAUTHORIZED), None),
             ]
         );
-        Ok::<(), Report<SnowflakeClientError>>(())
     }
-    .await;
-    let cleanup = scope.cleanup().await;
-    outcome?;
-    cleanup?;
-    Ok(())
+
+    /// The insert of the row `id`.
+    fn insert(&self, id: u32) -> StatementRequest {
+        StatementRequest::new(format!("INSERT INTO {} (ID) VALUES (?)", self.table))
+            .with_bindings(vec![BindingValue::fixed(id.to_string())])
+    }
+
+    /// Fakesnow describes a table only for a request that names its database and schema.
+    fn describe(&self) -> StatementRequest {
+        StatementRequest::new(format!("DESCRIBE TABLE {}", self.table))
+            .with_scope(self.scope.database(), self.scope.schema())
+    }
+
+    /// A request whose client waits for the end of its statement.
+    fn waiting(request_id: Uuid) -> ExecutionOptions {
+        ExecutionOptions {
+            request_id: Some(request_id.to_string()),
+            ..ExecutionOptions::default()
+        }
+    }
+
+    /// A request whose client asks later how its statement ended.
+    fn at_once(request_id: Uuid) -> ExecutionOptions {
+        ExecutionOptions {
+            async_exec: true,
+            ..Self::waiting(request_id)
+        }
+    }
+
+    /// Sends the insert of the row `id`, is told that it runs and gives its handle.
+    async fn begin(
+        &self,
+        id: u32,
+        options: ExecutionOptions,
+    ) -> Result<String, SnowflakeClientError> {
+        let started = self.client.execute(&self.insert(id), &options).await?;
+        Ok(started.into_running()?.statement_handle)
+    }
+
+    /// Asks `times` times about an insert, and hears each time that it still runs.
+    async fn verify_running(&self, handle: &str, times: usize) -> Result<(), SnowflakeClientError> {
+        for _ in 0..times {
+            nervix_primitives::task::consume_budget().await;
+            let asked = self.client.statement_status(handle).await?;
+            assert!(matches!(asked, StatementOutcome::Running(_)), "{asked:?}");
+        }
+        Ok(())
+    }
+
+    /// Waits for the end of an insert, which appended one row.
+    async fn verify_appended(&self, handle: &str) -> Result<(), SnowflakeClientError> {
+        let finished = finished_statement(self.client, handle).await?;
+        assert_eq!(finished.data, vec![vec![Some("1".into())]]);
+        Ok(())
+    }
+
+    /// The table holds exactly the rows `ids`.
+    async fn verify_rows(&self, ids: &[&str]) -> Result<(), SnowflakeClientError> {
+        assert_eq!(stored_ids(self.scope, &self.table).await?, ids);
+        Ok(())
+    }
 }
 
 /// The `ID` of every row of `table`, in order.
@@ -1003,6 +1146,20 @@ async fn finished_statement(
         }
     }
     panic!("statement {handle} still runs");
+}
+
+/// The name and the value of the one parameter in the result of a `SHOW PARAMETERS`.
+fn shown_parameter(shown: &CompletedStatement) -> (&str, &str) {
+    let [row] = shown.data.as_slice() else {
+        panic!("one parameter is shown: {:?}", shown.data);
+    };
+    let cell = |name: &str| {
+        let columns = &shown.metadata.row_type;
+        let place = columns.iter().position(|column| column.name == name);
+        let place = place.unwrap_or_else(|| panic!("SHOW PARAMETERS shows no '{name}'"));
+        row[place].as_deref().expect("the parameter has a value")
+    };
+    (cell("key"), cell("value"))
 }
 
 /// The type `DESCRIBE TABLE` shows for `column`.

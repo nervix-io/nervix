@@ -111,7 +111,8 @@ impl CpuForm {
 /// [`CapacityWaits`], a second refcount, because that owner keeps the count to watch it, and a
 /// handle from [`Self::within_quiesce_scope`] holds the quiesce scope of the work it runs, another,
 /// because the scope's owner engages it. A charge against the node's total keeps one refcount, on
-/// the quiesce scope it was taken within, which also leads to the node's held memory.
+/// the quiesce scope it was taken within, which also leads to the held memory the charge counts in:
+/// the node's, or an account of it for the part of the node the scope was made for.
 #[derive(Clone, Debug)]
 pub struct Executor {
     inner: Arc<ExecutorInner>,
@@ -255,16 +256,38 @@ impl Executor {
     }
 
     /// A new quiesce scope of this node, for the work of one unit. Its owner engages it while a
-    /// quiesce holds the unit, and the unit's work runs through [`Self::within_quiesce_scope`].
+    /// quiesce holds the unit, and the unit's work runs through [`Self::within_quiesce_scope`],
+    /// which counts what the work holds where this handle counts it.
     pub fn quiesce_scope(&self) -> QuiesceScope {
-        QuiesceScope::of(self.inner.held.clone())
+        QuiesceScope::of(self.held_memory().clone())
+    }
+
+    /// A handle on the same semaphores, budgets and allowances whose charges against the node's
+    /// total, and the holders that resolve their line through it, count for `memory`, an account of
+    /// this node. It admits as the node's own work is admitted: no quiesce engages it. A held memory
+    /// of another node leaves what the handle counts for as it is.
+    pub fn counting_for(&self, memory: &HeldMemory) -> Self {
+        self.within_quiesce_scope(&QuiesceScope::of(memory.clone()))
+    }
+
+    /// This handle for work its unit does beside what a quiesce of the unit holds: it is admitted
+    /// as the node's own work is, also while the scope this handle runs within is engaged. What it
+    /// holds counts where this handle counts it.
+    pub fn outside_quiesce(&self) -> Self {
+        self.counting_for(self.held_memory())
+    }
+
+    /// The scope a charge taken through this handle keeps: its own, or the node's.
+    pub(crate) fn charge_scope(&self) -> &QuiesceScope {
+        self.quiesce.as_ref().unwrap_or(&self.inner.node_scope)
     }
 
     /// A handle on the same semaphores, budgets and allowances whose charges against the node's
     /// total belong to the work `scope` stands for: while a quiesce holds the scope, a charge of
     /// accepted work whose own extra is full may go on into the Quiesce Extra. It admits exactly as
-    /// this handle does otherwise. A scope of no executor, or of another node, leaves the handle's
-    /// own scope: engaging it lets nothing through here.
+    /// this handle does otherwise, and counts what its work holds where the scope was made to count
+    /// it. A scope of no executor, or of another node, leaves the handle's own scope: engaging it
+    /// lets nothing through here.
     pub fn within_quiesce_scope(&self, scope: &QuiesceScope) -> Self {
         let quiesce = if scope.belongs_to(&self.inner.held) {
             Some(scope.clone())
@@ -344,10 +367,12 @@ impl Executor {
         }
     }
 
-    /// The node's total of the memory its graphs hold, and its line for each kind of holder. A
-    /// holder resolves its line here when it is bound.
+    /// The memory the node's graphs hold, with a line for each kind of holder, as this handle counts
+    /// it: for the account its quiesce scope was made for, or for the node alone. A holder resolves
+    /// its line here when it is bound.
     pub fn held_memory(&self) -> &HeldMemory {
-        &self.inner.held
+        let of_scope = self.quiesce.as_ref().and_then(QuiesceScope::memory);
+        of_scope.unwrap_or(&self.inner.held)
     }
 
     /// The per-operation maxima every decoder and writer bounds itself by.
@@ -372,7 +397,8 @@ impl Executor {
                     return allowance.reserve(bytes, false);
                 }
                 let above = self
-                    .held_memory()
+                    .inner
+                    .held
                     .total()
                     .try_take(bytes, self.request(kind))?;
                 Ok(self.data_reservation(kind, bytes, above))
@@ -407,7 +433,8 @@ impl Executor {
                     return allowance.reserve(bytes, true);
                 }
                 let above = self
-                    .held_memory()
+                    .inner
+                    .held
                     .total()
                     .take(bytes, self.request(kind), self.waits.as_ref())
                     .await?;
@@ -454,7 +481,8 @@ impl Executor {
             receive_headroom: Some(send_headroom),
         };
         let above = self
-            .held_memory()
+            .inner
+            .held
             .total()
             .take(bytes, request, self.waits.as_ref())
             .await?;
@@ -498,8 +526,7 @@ impl Executor {
         bytes: u64,
         above: crate::data::DataAbove,
     ) -> Reservation {
-        let scope = self.quiesce.as_ref().unwrap_or(&self.inner.node_scope);
-        Reservation::data(kind, bytes, above, scope.clone())
+        Reservation::data(kind, bytes, above, self.charge_scope().clone())
     }
 
     /// The node's Data and extras.

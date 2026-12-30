@@ -888,6 +888,19 @@ impl NodeMemoryPlan {
         added
     }
 
+    /// The servers that run a unit of this node. One that runs units of several runs comes more than
+    /// once.
+    pub fn servers(&self) -> impl Iterator<Item = &ClusterNodeName> {
+        let runs = match &self.parts.units {
+            PlannedUnits::Scheduled { runs } => runs.as_slice(),
+            PlannedUnits::AwaitingPartitions {
+                units: _,
+                branches: _,
+            } => &[],
+        };
+        runs.iter().flat_map(|run| run.servers.keys())
+    }
+
     /// What is planned for every unit of this node that runs on `server`.
     pub fn planned_on(&self, server: &ClusterNodeName) -> PlannedMemory {
         let mut planned = PlannedMemory::NOTHING;

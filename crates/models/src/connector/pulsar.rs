@@ -32,8 +32,8 @@ pub use outcomes::{
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -387,6 +387,8 @@ impl PulsarIngestMode {
 /// The frame a Pulsar connection is reading, which every connection of a client bounds the same way:
 /// its consumers' messages, its producers' receipts and its lookups' answers.
 const PULSAR_CONNECTION_RECEIVE_BUFFER: DeclaredBuffer = DeclaredBuffer {
+    name: BufferName::new("receive_frame"),
+    counting: BufferCounting::Unknown,
     holds: "the frame the broker is sending, held whole once its length is read: a message of up \
             to max_message_size and 10 KiB of room for the frame's command and metadata",
     bound: BufferBound::Bounded {
@@ -408,6 +410,8 @@ const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         PULSAR_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
+            name: BufferName::new("flow_permit_window"),
+            counting: BufferCounting::Unknown,
             holds: "messages the broker sends each partition consumer under its flow-permit \
                     window, in the driver's channels before the receiver queue; the driver asks \
                     for more once fewer than half its permits remain, stops sending flow permits \
@@ -419,6 +423,8 @@ const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("receive_queue"),
+            counting: BufferCounting::Unknown,
             holds: "messages each partition consumer receives ahead of the host",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Driver("a receiver queue of 1000 messages"),
@@ -484,6 +490,8 @@ const PULSAR_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         PULSAR_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
+            name: BufferName::new("receipts"),
+            counting: BufferCounting::NoData,
             holds: "receipts held under NO ACK",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
@@ -494,6 +502,8 @@ const PULSAR_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("send_queue"),
+            counting: BufferCounting::Unknown,
             holds: "messages the driver queues for its broker connection, shared by the producers \
                     on that connection",
             bound: BufferBound::Bounded {
@@ -505,6 +515,8 @@ const PULSAR_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("unconfirmed_records"),
+            counting: BufferCounting::NoData,
             holds: "records awaiting confirmation under ACK",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("ACK PARALLEL MAX"),

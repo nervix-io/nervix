@@ -20,14 +20,14 @@ use serde::{Deserialize, Serialize};
 
 use super::{configured_client::configured_client, entity_union::connector_emitters};
 use crate::{
-    BufferBound, BufferCapacity, BufferOverflow, ClientName, ConnectorKind, ConnectorOutcome,
-    DeclaredBounds, DeclaredBuffer, DeclaredWait, EmitterBatchLegality, EmitterBodyForm,
-    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
-    EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings, Expression,
-    ExternalCodeDeclaration, ExternalNameError, ExternalOutcomeDeclaration, ExternalResponseCode,
-    LocatorDeclaration, LocatorName, OmittedDeadline, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, ScalarEncoding, StoreEncoding, StoreEncodings, StoreScalar,
-    WaitBound,
+    BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, ClientName,
+    ConnectorKind, ConnectorOutcome, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
+    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
+    EmitterValueMapping, EmitterValueMappings, Expression, ExternalCodeDeclaration,
+    ExternalNameError, ExternalOutcomeDeclaration, ExternalResponseCode, LocatorDeclaration,
+    LocatorName, OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
+    ScalarEncoding, StoreEncoding, StoreEncodings, StoreScalar, WaitBound,
 };
 
 configured_client!(Elasticsearch: required_request_limit, CreateClientElasticsearch => ElasticsearchConfigEntry);
@@ -193,6 +193,8 @@ pub const ELASTICSEARCH_ERROR_TYPES: ExternalCodeDeclaration = ExternalCodeDecla
 const BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("bulk_request"),
+            counting: BufferCounting::WithHolder,
             holds: "one encoded bulk request and its document positions",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("BATCH MAX SIZE and BATCH MAX MESSAGES"),
@@ -200,6 +202,8 @@ const BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("bulk_reply"),
+            counting: BufferCounting::WithHolder,
             holds: "one bulk reply and its checked item results",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Bytes(MAX_BULK_REPLY_BYTES),
@@ -207,6 +211,8 @@ const BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("index_metadata"),
+            counting: BufferCounting::WithHolder,
             holds: "one index metadata reply",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Bytes(MAX_INDEX_METADATA_BYTES),

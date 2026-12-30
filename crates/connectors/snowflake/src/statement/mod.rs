@@ -34,7 +34,7 @@ mod text_properties;
 
 use error_stack::{Report, ResultExt as _};
 use sqlparser::{
-    ast::{DescribeAlias, ObjectName, Statement},
+    ast::{DescribeAlias, Ident, ObjectName, Statement},
     dialect::SnowflakeDialect,
     parser::{Parser, ParserError},
 };
@@ -57,6 +57,27 @@ use crate::sql_api::Binding;
     )
 )]
 const READ_DEPTH: usize = 50;
+
+/// The parameter that has every statement commit what it wrote. An account, a user and a session
+/// can each set it.
+pub(crate) const AUTOCOMMIT: &str = "AUTOCOMMIT";
+
+/// Asks how [`AUTOCOMMIT`] is set for the statements of the client. Of `SHOW PARAMETERS` the library
+/// knows only that words follow `SHOW`, so the text the parameter is searched by is one of them.
+pub(crate) fn autocommit_lookup() -> BoundStatement<'static> {
+    BoundStatement {
+        tree: Statement::ShowVariable {
+            variable: vec![
+                nodes::word("PARAMETERS"),
+                nodes::word("LIKE"),
+                Ident::with_quote('\'', AUTOCOMMIT),
+                nodes::word("IN"),
+                nodes::word("SESSION"),
+            ],
+        },
+        bindings: Vec::new(),
+    }
+}
 
 /// A reader of `text` that follows it no deeper than [`READ_DEPTH`].
 fn reader_of<'a>(dialect: &'a SnowflakeDialect, text: &str) -> Result<Parser<'a>, ParserError> {

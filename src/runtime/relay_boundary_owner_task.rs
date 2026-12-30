@@ -80,9 +80,9 @@ impl RelayOwnerBranchState {
     }
 }
 
-impl Runtime {
-    /// Accounts for one relay owner branch entry on the node's `branches` held-memory line.
-    pub(super) fn hold_relay_owner_branch(&self) -> nervix_execution::HeldBytes {
+impl RelayOwnerBranchState {
+    /// Counts one part this owner keeps for a branch among the memory its unit holds for branches.
+    fn hold_branch_part(&self) -> nervix_execution::HeldBytes {
         let held_bytes = std::mem::size_of::<BranchKey>()
             .checked_add(std::mem::size_of::<RelayOwnerBranch>())
             .assured("constant struct sizes of one relay owner branch fit in usize");
@@ -92,12 +92,14 @@ impl Runtime {
         let held_bytes = held_bytes
             .checked_add(16)
             .assured("constant struct sizes of one relay owner branch fit in usize");
-        self.executor()
+        self.executor
             .held_memory()
             .line(nervix_models::HeldMemoryHolder::Branches)
             .hold(held_bytes.arch_into())
     }
+}
 
+impl Runtime {
     /// Starts the owner task of `unit` of `relay` on this node: its buffer, its metric series, its
     /// fan-out and the parts of the branches it delivers. A partitioned relay has one such task for
     /// each partition this node owns, and each enforces `CAPACITY` on the batches of its own
@@ -141,6 +143,7 @@ impl Runtime {
             domain,
             NodeUnitRef::new(NodeRef::new(ModelKind::Relay, relay), unit),
         ));
+        let session_executor = executor.outside_quiesce();
         let runtime = self.clone();
         let domain = domain.clone();
         let relay = relay.clone();
@@ -174,6 +177,7 @@ impl Runtime {
                 orders: followed.clone(),
                 tenure: tenure_rx,
                 executor,
+                session_executor,
             };
             let mut held_unplaced =
                 VecDeque::<(RelayRecordBatch, RelayOwnerBatchCompletion)>::new();
@@ -448,12 +452,13 @@ impl Runtime {
             RELAY_BUFFER_DIRECTION_CONCRETE,
             Some(key.fingerprint()),
         ));
+        let held = branches.hold_branch_part();
         branches.instances.insert(
             key.clone(),
             RelayOwnerBranch {
                 incarnation,
                 recorders: recorders.clone(),
-                _held: self.hold_relay_owner_branch(),
+                _held: held,
             },
         );
         RelayOwnerBatchBranch::Held(recorders)

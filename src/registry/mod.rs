@@ -77,6 +77,7 @@ pub(crate) use scheduler::uniform_records;
 mod unit_placement;
 pub(crate) use memory_assessment::{PlacedMemory, PlannedChange, placed_memory};
 pub(crate) use memory_fit::ServerMemory;
+pub(crate) use memory_planning::MemoryPlanningError;
 pub(crate) use scheduler::{DomainSchedulingInputs, MemoryPlacement, assign_server_listener_nodes};
 #[cfg(test)]
 pub(crate) mod test_fixtures;

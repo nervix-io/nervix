@@ -149,13 +149,12 @@ pub(super) async fn report_failed_window_output(
     branch
         .runtime
         .handle_result_message_error(
-            MessageErrorSourceContext {
-                routing,
-                domain: &branch.domain,
-                node_kind: dispatch.node_kind,
-                node: dispatch.processor,
-                execution_now: dispatch.execution_now,
-            },
+            MessageErrorSourceContext::in_branch(
+                branch,
+                dispatch.node_kind,
+                dispatch.processor,
+                dispatch.execution_now,
+            ),
             output_index,
             MessageErrorProgramInput {
                 record: None,

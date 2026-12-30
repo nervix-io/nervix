@@ -73,9 +73,8 @@ impl MemoryWarnings {
             self.owner
                 .crowded()
                 .iter()
-                .map(|crowded| CrowdedParametrizer {
-                    crowded: crowded.clone(),
-                })
+                .cloned()
+                .map(CrowdedParametrizer::new)
                 .collect()
         })
     }
@@ -96,23 +95,17 @@ impl ServerShortfall {
 
     #[getter]
     fn room(&self) -> PyResult<MemoryRoom> {
-        crate::errors::guarded_value(None, || MemoryRoom {
-            room: self.shortfall.room().clone(),
-        })
+        crate::errors::guarded_value(None, || MemoryRoom::new(self.shortfall.room().clone()))
     }
 
     #[getter]
     fn planned(&self) -> PyResult<PlannedMemory> {
-        crate::errors::guarded_value(None, || PlannedMemory {
-            planned: self.shortfall.planned(),
-        })
+        crate::errors::guarded_value(None, || PlannedMemory::new(self.shortfall.planned()))
     }
 
     #[getter]
     fn short_by(&self) -> PyResult<PlannedMemory> {
-        crate::errors::guarded_value(None, || PlannedMemory {
-            planned: self.shortfall.short_by(),
-        })
+        crate::errors::guarded_value(None, || PlannedMemory::new(self.shortfall.short_by()))
     }
 
     #[getter]
@@ -127,10 +120,16 @@ impl ServerShortfall {
     }
 }
 
-/// The room a server had for more memory when the change was planned.
+/// The room a server had for more memory when it was read.
 #[pyclass(frozen, module = "nervix_client")]
 pub(crate) struct MemoryRoom {
     room: host::MemoryRoom,
+}
+
+impl MemoryRoom {
+    pub(crate) fn new(room: host::MemoryRoom) -> Self {
+        Self { room }
+    }
 }
 
 #[pymethods]
@@ -183,9 +182,7 @@ impl NodeShortfall {
 
     #[getter]
     fn planned(&self) -> PyResult<PlannedMemory> {
-        crate::errors::guarded_value(None, || PlannedMemory {
-            planned: self.node.planned(),
-        })
+        crate::errors::guarded_value(None, || PlannedMemory::new(self.node.planned()))
     }
 
     #[getter]
@@ -220,9 +217,7 @@ impl AwaitingMemory {
 
     #[getter]
     fn planned(&self) -> PyResult<PlannedMemory> {
-        crate::errors::guarded_value(None, || PlannedMemory {
-            planned: self.awaiting.planned(),
-        })
+        crate::errors::guarded_value(None, || PlannedMemory::new(self.awaiting.planned()))
     }
 
     #[getter]
@@ -235,6 +230,12 @@ impl AwaitingMemory {
 #[pyclass(frozen, module = "nervix_client")]
 pub(crate) struct CrowdedParametrizer {
     crowded: host::CrowdedParametrizer,
+}
+
+impl CrowdedParametrizer {
+    pub(crate) fn new(crowded: host::CrowdedParametrizer) -> Self {
+        Self { crowded }
+    }
 }
 
 #[pymethods]
@@ -255,10 +256,16 @@ impl CrowdedParametrizer {
     }
 }
 
-/// An amount of memory a change is planned to need, only a lower bound when `at_least` is true.
+/// An amount of memory a graph is planned to need, only a lower bound when `at_least` is true.
 #[pyclass(frozen, module = "nervix_client")]
 pub(crate) struct PlannedMemory {
     planned: host::PlannedMemory,
+}
+
+impl PlannedMemory {
+    pub(crate) fn new(planned: host::PlannedMemory) -> Self {
+        Self { planned }
+    }
 }
 
 #[pymethods]

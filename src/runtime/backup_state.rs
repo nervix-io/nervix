@@ -2365,6 +2365,7 @@ mod tests {
             super::super::window_state::WindowPublishedSnapshot::Live(
                 super::super::WindowProcessorStateSnapshot {
                     live_private_bytes: 0,
+                    charge: None,
                     retained: None,
                     private: None,
                     entries: Vec::new(),

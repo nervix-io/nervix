@@ -454,8 +454,12 @@ impl<'a> ListLevel<'a> {
                 start..Self::end(start, length)
             }
             Self::Fixed(lists) => {
-                let start = place(lists.value_offset(list));
                 let length = place(lists.value_length());
+                // Arrow's own offset of a fixed list is an i32, which counts fewer elements than one
+                // batch can hold.
+                let start = list
+                    .checked_mul(length)
+                    .assured("the elements of a list lie within an array that is held in memory");
                 start..Self::end(start, length)
             }
         }

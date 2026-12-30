@@ -37,7 +37,7 @@
     )
 )]
 
-use std::future::Future;
+use std::{collections::BTreeSet, future::Future};
 
 use arch_into::ArchInto as _;
 use arrow_schema::Schema;
@@ -49,16 +49,17 @@ use meticulous::OptionExt as _;
 use nervix_connector::{
     ClientPlaces, ConnectorDeclarations, ConnectorDefinedNames, EmitterConnector, EmitterFinish,
     EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError,
-    EmitterPayloadMeasurement, EmitterRecordPosition, EmitterRowWrite, EmitterStartResult,
-    EmitterWriteError, EmitterWriteResult, EntityVerification, EntityVerificationError, HeldLine,
-    MappedEmitterRows, MeasuredRequest, MissingExternalEntity, PooledClientLease, PreparedRowWrite,
-    RejectedEmitterMember, RowRequest, RowRequestLimits, RowWriteAnswer, RowWriteEmitter,
-    RowWriteOutcome, RowWritePreparation,
+    EmitterPayloadMeasurement, EmitterRecordId, EmitterRecordPosition, EmitterRowWrite,
+    EmitterRowWriteKey, EmitterStartResult, EmitterWriteError, EmitterWriteResult,
+    EntityVerification, EntityVerificationError, HeldLine, MappedEmitterRows, MeasuredRequest,
+    MissingExternalEntity, PooledClientLease, PreparedRowWrite, RejectedEmitterMember, RowRequest,
+    RowRequestLimits, RowWriteAnswer, RowWriteEmitter, RowWriteOutcome, RowWritePreparation,
 };
 use nervix_connector_bigquery_declarations::BigQueryDeclarations;
 use nervix_models::{
-    BigQueryEmitterEntity, BigQueryTableName, ClientConfigEntry, ConnectorKind, ConnectorOutcome,
-    EmitterBatchPolicy, EmitterEntityKind, ExternalErrorCode, FieldPath, Timestamp,
+    BIGQUERY_APPEND_REQUEST, BigQueryEmitterEntity, BigQueryTableName, ClientConfigEntry,
+    ConnectorKind, ConnectorOutcome, EmitterBatchPolicy, EmitterEntityKind, ExternalErrorCode,
+    FieldPath, Timestamp,
 };
 use nervix_primitives::{sync::StdArc, time::Instant};
 use thiserror::Error;
@@ -105,11 +106,9 @@ struct PreparedRowSizing {
     entry_bytes: u64,
 }
 
-struct EncodedRowItem {
+struct EncodedRowMeta {
     position: EmitterRecordPosition,
     occurred_at: Timestamp,
-    bytes: Vec<u8>,
-    entry_bytes: u64,
 }
 
 /// The BigQuery Storage Write API `_default`-stream table emitter.
@@ -124,6 +123,10 @@ pub struct BigQueryTableEmitter {
     mapped_schema: StdArc<Schema>,
     limits: RowRequestLimits,
     compiled_schema: Option<CompiledTableSchema>,
+    /// Keys of writes that were already sent to BigQuery without a confirmed or definitive
+    /// no-effect answer. A retry failure on any such key leaves the write unanswered so the host
+    /// preserves its exact membership instead of re-grouping it.
+    uncertain_writes: BTreeSet<EmitterRowWriteKey>,
 }
 
 impl BigQueryTableEmitter {
@@ -167,7 +170,7 @@ impl BigQueryTableEmitter {
         let limits =
             RowRequestLimits::from(batch).with_native_bytes(BIGQUERY_MAX_APPEND_ROWS_BYTES);
         let places = host.client_places();
-        let buffer_memory = host.held_buffer_line();
+        let buffer_memory = host.held_buffer_line(BIGQUERY_APPEND_REQUEST);
 
         Ok(Self {
             host,
@@ -180,6 +183,7 @@ impl BigQueryTableEmitter {
             mapped_schema,
             limits,
             compiled_schema: None,
+            uncertain_writes: BTreeSet::new(),
         })
     }
 
@@ -275,13 +279,44 @@ impl BigQueryTableEmitter {
         report.attach_printable(message)
     }
 
+    /// Marks `write_id` `NotWritten` only when it has never been sent ambiguously; otherwise
+    /// leaves it unanswered so the host preserves the original uncertain write's exact membership.
+    fn settle_not_written_if_fresh(
+        &mut self,
+        write_key: EmitterRowWriteKey,
+        write_id: EmitterRecordId,
+        was_uncertain: bool,
+        outcome: &mut RowWriteOutcome,
+    ) {
+        if !was_uncertain {
+            self.uncertain_writes.remove(&write_key);
+            outcome.answer(write_id, RowWriteAnswer::NotWritten);
+        }
+    }
+
+    /// Marks remaining unattempted writes `NotWritten` unless they were already sent ambiguously
+    /// on an earlier attempt.
+    fn mark_remaining_not_written<'a>(
+        &self,
+        remaining: impl Iterator<Item = EmitterRowWrite<'a>>,
+        outcome: &mut RowWriteOutcome,
+    ) {
+        for write in remaining {
+            if !self.uncertain_writes.contains(&write.key) {
+                outcome.answer(write.id, RowWriteAnswer::NotWritten);
+            }
+        }
+    }
+
     /// Classifies a definitive `AppendRowsResponse` without an `AppendResult` (proving zero rows
-    /// were accepted by BigQuery).
+    /// were accepted by BigQuery for this attempt).
     fn handle_rejected_response(
         &mut self,
-        write_id: nervix_connector::EmitterRecordId,
+        write_key: EmitterRowWriteKey,
+        write_id: EmitterRecordId,
+        was_uncertain: bool,
         response: AppendRowsResponse,
-        items: &[EncodedRowItem],
+        items: &[EncodedRowMeta],
         outcome: &mut RowWriteOutcome,
     ) {
         if response.updated_schema.is_some() {
@@ -300,19 +335,21 @@ impl BigQueryTableEmitter {
                     external_code,
                 ));
             }
+            self.uncertain_writes.remove(&write_key);
             outcome.answer(write_id, RowWriteAnswer::RowsRefused(rejected));
             return;
         }
 
         // Malformed row_errors indices or service/schema rejection: never manufacture rejected
-        // rows. A structured RPC error proves zero rows were accepted, so mark NotWritten.
+        // rows. A structured RPC error proves zero rows were accepted on this attempt; only mark
+        // NotWritten if the write was not already uncertain from an earlier lost reply.
         if let Some(AppendResponseKind::Error(rpc_err)) = response.response {
             let classification = GrpcFailureClassification::from_rpc_status(rpc_err.code);
             let message = format!(
                 "{BIGQUERY} AppendRows rejected batch with {}",
                 classification.code_name
             );
-            outcome.answer(write_id, RowWriteAnswer::NotWritten);
+            self.settle_not_written_if_fresh(write_key, write_id, was_uncertain, outcome);
             let report = self.write_error_from_classification(classification, message);
             outcome.fail(report);
             return;
@@ -364,6 +401,7 @@ impl EmitterLifecycle for BigQueryTableEmitter {
 
     fn close(&mut self) -> nervix_connector::EmitterLifecycleStep<'_, ()> {
         self.transport.close_stream();
+        self.uncertain_writes.clear();
         nervix_connector::EmitterLifecycleStep::ready(Ok(()))
     }
 }
@@ -479,17 +517,18 @@ impl RowWriteEmitter for BigQueryTableEmitter {
 
     async fn publish(&mut self, writes: Vec<EmitterRowWrite<'_>>) -> RowWriteOutcome {
         let mut outcome = RowWriteOutcome::with_capacity(writes.len());
+        // Drop any keys the host already gave up on so the tracked set stays bounded by `writes`.
+        self.uncertain_writes
+            .retain(|key| writes.iter().any(|write| write.key == *key));
+
         let mut iter = writes.into_iter();
         while let Some(write) = iter.next() {
+            let was_uncertain = self.uncertain_writes.contains(&write.key);
             if self.compiled_schema.is_none()
                 && let Err(report) = self.verify_table_schema().await
             {
-                // Leave `write` unanswered if this is a retry of an already-sent write whose
-                // schema was invalidated, while marking any later never-attempted writes
-                // NotWritten.
-                for remaining in iter {
-                    outcome.answer(remaining.id, RowWriteAnswer::NotWritten);
-                }
+                self.settle_not_written_if_fresh(write.key, write.id, was_uncertain, &mut outcome);
+                self.mark_remaining_not_written(iter, &mut outcome);
                 outcome.fail(Self::write_error_from_verification(report));
                 return outcome;
             }
@@ -500,9 +539,12 @@ impl RowWriteEmitter for BigQueryTableEmitter {
                 .assured("verified compiled_schema is present above");
             let sizer = FirstRequestSizer::new(&self.write_stream, &compiled.descriptor);
 
-            // Re-encode the exact retained Arrow rows for this write under held buffer memory.
+            // Re-encode the exact retained Arrow rows once under held buffer memory.
             let mut held_memory = EncodedBatchMemory::new(self.buffer_memory.as_ref());
-            let mut items = Vec::with_capacity(write.rows.member_count());
+            let member_count = write.rows.member_count();
+            let mut items = Vec::with_capacity(member_count);
+            let mut serialized_rows = Vec::with_capacity(member_count);
+            let mut inner_bytes = 0_u64;
             let mut rejected = Vec::new();
             for carrier in &write.rows.carriers {
                 for &row_index in carrier.selected_rows {
@@ -514,12 +556,14 @@ impl RowWriteEmitter for BigQueryTableEmitter {
                         Ok(bytes) => {
                             held_memory.add(bytes.capacity());
                             let entry_bytes = FirstRequestSizer::row_entry_bytes(bytes.len());
-                            items.push(EncodedRowItem {
+                            inner_bytes = inner_bytes
+                                .checked_add(entry_bytes)
+                                .assured("encoded row bytes fit u64");
+                            items.push(EncodedRowMeta {
                                 position,
                                 occurred_at: carrier.occurred_at,
-                                bytes,
-                                entry_bytes,
                             });
+                            serialized_rows.push(bytes);
                         }
                         Err(value_error) => {
                             // Possible only if table schema changed on refresh (e.g. tighter
@@ -536,11 +580,11 @@ impl RowWriteEmitter for BigQueryTableEmitter {
                 }
             }
             if !rejected.is_empty() {
+                self.uncertain_writes.remove(&write.key);
                 outcome.answer(write.id, RowWriteAnswer::RowsRefused(rejected));
                 continue;
             }
 
-            let inner_bytes: u64 = items.iter().map(|item| item.entry_bytes).sum();
             let measured_first_bytes = sizer.measure_with_rows_inner_bytes(inner_bytes);
             let count: u64 = items.len().arch_into();
             self.host
@@ -549,8 +593,9 @@ impl RowWriteEmitter for BigQueryTableEmitter {
                     measured_first_bytes,
                 ));
 
-            let serialized_rows: Vec<Vec<u8>> =
-                items.iter().map(|item| item.bytes.clone()).collect();
+            // Record the key before awaiting I/O so even a future cancellation after send
+            // preserves this write's uncertain status on the next retry.
+            self.uncertain_writes.insert(write.key);
             let write_stream = self.write_stream.clone();
 
             let append_outcome = {
@@ -572,6 +617,7 @@ impl RowWriteEmitter for BigQueryTableEmitter {
 
             match append_outcome {
                 AppendOutcome::Confirmed { updated_schema } => {
+                    self.uncertain_writes.remove(&write.key);
                     outcome.answer(write.id, RowWriteAnswer::Delivered);
                     if updated_schema {
                         debug!(
@@ -584,11 +630,16 @@ impl RowWriteEmitter for BigQueryTableEmitter {
                     }
                 }
                 AppendOutcome::RejectedResponse(response) => {
-                    self.handle_rejected_response(write.id, response, &items, &mut outcome);
+                    self.handle_rejected_response(
+                        write.key,
+                        write.id,
+                        was_uncertain,
+                        response,
+                        &items,
+                        &mut outcome,
+                    );
                     if outcome.has_infrastructure_error() {
-                        for remaining in iter {
-                            outcome.answer(remaining.id, RowWriteAnswer::NotWritten);
-                        }
+                        self.mark_remaining_not_written(iter, &mut outcome);
                         return outcome;
                     }
                 }
@@ -596,10 +647,13 @@ impl RowWriteEmitter for BigQueryTableEmitter {
                     classification,
                     message,
                 } => {
-                    outcome.answer(write.id, RowWriteAnswer::NotWritten);
-                    for remaining in iter {
-                        outcome.answer(remaining.id, RowWriteAnswer::NotWritten);
-                    }
+                    self.settle_not_written_if_fresh(
+                        write.key,
+                        write.id,
+                        was_uncertain,
+                        &mut outcome,
+                    );
+                    self.mark_remaining_not_written(iter, &mut outcome);
                     let report = self.write_error_from_classification(classification, message);
                     outcome.fail(report);
                     return outcome;
@@ -610,11 +664,14 @@ impl RowWriteEmitter for BigQueryTableEmitter {
                     message,
                 } => {
                     if !uncertain {
-                        outcome.answer(write.id, RowWriteAnswer::NotWritten);
+                        self.settle_not_written_if_fresh(
+                            write.key,
+                            write.id,
+                            was_uncertain,
+                            &mut outcome,
+                        );
                     }
-                    for remaining in iter {
-                        outcome.answer(remaining.id, RowWriteAnswer::NotWritten);
-                    }
+                    self.mark_remaining_not_written(iter, &mut outcome);
                     let report = self.write_error_from_classification(classification, message);
                     outcome.fail(report);
                     return outcome;
@@ -625,9 +682,7 @@ impl RowWriteEmitter for BigQueryTableEmitter {
                         "BigQuery append reply lost after send; leaving write unanswered for \
                          exact-membership retry"
                     );
-                    for remaining in iter {
-                        outcome.answer(remaining.id, RowWriteAnswer::NotWritten);
-                    }
+                    self.mark_remaining_not_written(iter, &mut outcome);
                     let report = Report::new(BigQueryAppendFailure::Classified {
                         message: message.clone(),
                     })
@@ -1342,5 +1397,231 @@ mod tests {
         );
         assert!(out.infrastructure_error.is_some());
         peer.close().await.expect("peer exhausted");
+    }
+
+    #[nervix_primitives::test]
+    async fn opened_measured_buffers_match_bigquery_declaration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, "-----BEGIN CERTIFICATE-----\n").expect("write dummy ca");
+        let token_path = dir.path().join("access-token");
+        std::fs::write(&token_path, TOKEN).expect("write token");
+        let config = vec![
+            ClientConfigEntry {
+                key: "endpoint".into(),
+                value: "https://127.0.0.1:1".into(),
+            },
+            ClientConfigEntry {
+                key: "write_endpoint".into(),
+                value: "https://127.0.0.1:1".into(),
+            },
+            ClientConfigEntry {
+                key: "project".into(),
+                value: PROJECT.into(),
+            },
+            ClientConfigEntry {
+                key: "dataset".into(),
+                value: "lab".into(),
+            },
+            ClientConfigEntry {
+                key: "token_file".into(),
+                value: token_path.to_string_lossy().into_owned(),
+            },
+            ClientConfigEntry {
+                key: "connect_timeout_ms".into(),
+                value: "5000".into(),
+            },
+            ClientConfigEntry {
+                key: "timeout_ms".into(),
+                value: "5000".into(),
+            },
+        ];
+        let dns = nervix_dns::DnsResolver::load(
+            nervix_dns::DnsConfiguration::system(),
+            nervix_dns::DnsSettings::default(),
+        )
+        .await
+        .expect("dns");
+        let test_host = FakeEmitterHost::on(nervix_execution::Executor::default()).with_dns(dns);
+        let _emitter = BigQueryTableEmitter::open(
+            BigQueryTableEmitterConfig {
+                config,
+                table: BigQueryTableName::parse("Readings").expect("table"),
+                target_columns: vec!["device_id".into(), "temperature".into()],
+                mapped_schema: readings_schema(),
+                batch: EmitterBatchPolicy {
+                    max_messages: BatchMessageLimit::try_from(10_u32).expect("limit"),
+                    max_size: "64KiB".parse().expect("size"),
+                },
+            },
+            test_host.host(),
+        )
+        .await
+        .expect("open");
+        let counted: BTreeSet<_> = test_host
+            .observations()
+            .counted_buffers
+            .into_keys()
+            .collect();
+        let entity = nervix_models::EmitterEntityCapabilities::of(BigQueryTableEmitter::KIND);
+        assert_eq!(counted, entity.bounds.measured_buffers());
+    }
+
+    #[nervix_primitives::test]
+    async fn retry_after_lost_reply_that_fails_before_send_stays_unanswered() {
+        let table = "RetryUnanswered";
+        let schema = readings_schema();
+        let meta_json = readings_table_json(table);
+        let meta: crate::schema::TableMetadata =
+            serde_json::from_value(meta_json.clone()).expect("meta");
+        let compiled = CompiledTableSchema::compile(
+            &meta,
+            &["device_id".to_owned(), "temperature".to_owned()],
+            &schema,
+        )
+        .expect("compile");
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                StdArc::new(StringArray::from(vec!["d1"])),
+                StdArc::new(Float64Array::from(vec![20.5])),
+            ],
+        )
+        .expect("batch");
+        let row_bytes = encode_row(&batch, 0, &compiled).expect("encode row");
+        let write_stream =
+            format!("projects/{PROJECT}/datasets/lab/tables/{table}/streams/_default");
+        let req = AppendRowsRequest {
+            write_stream,
+            offset: None,
+            rows: Some(Rows::ProtoRows(ProtoData {
+                writer_schema: Some(ProtoSchema {
+                    proto_descriptor: Some(compiled.descriptor),
+                }),
+                rows: Some(ProtoRows {
+                    serialized_rows: vec![row_bytes],
+                }),
+            })),
+            ..AppendRowsRequest::default()
+        };
+        let bearer: &'static str = Box::leak(format!("Bearer {TOKEN}").into_boxed_str());
+        let mut env = DependencyEnvironment::from_environment("bq-retry-uncertain".to_owned());
+        let peer = env
+            .start_bigquery_peer(
+                vec![RestStep {
+                    method: Method::GET,
+                    target: format!("/bigquery/v2/projects/{PROJECT}/datasets/lab/tables/{table}"),
+                    authorization: Some(bearer),
+                    request_body: None,
+                    received: None,
+                    timing: ReplyTime::Now,
+                    status: StatusCode::OK,
+                    response: RestBody::Json(meta_json),
+                }],
+                vec![WriteStep {
+                    authorization: Some(bearer),
+                    request: req,
+                    received: None,
+                    timing: ReplyTime::Now,
+                    reply: WriteReply::EndWithoutReply,
+                }],
+            )
+            .await
+            .expect("peer");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let origin = peer.origin().as_str().trim_end_matches('/').to_owned();
+        let config = config_for_peer(dir.path(), &origin, peer.authority());
+        let dns = nervix_dns::DnsResolver::load(
+            nervix_dns::DnsConfiguration::system(),
+            nervix_dns::DnsSettings::default(),
+        )
+        .await
+        .expect("dns");
+        let test_host = FakeEmitterHost::on(nervix_execution::Executor::default()).with_dns(dns);
+        let mut emitter = BigQueryTableEmitter::open(
+            BigQueryTableEmitterConfig {
+                config,
+                table: BigQueryTableName::parse(table).expect("table"),
+                target_columns: vec!["device_id".into(), "temperature".into()],
+                mapped_schema: schema.clone(),
+                batch: EmitterBatchPolicy {
+                    max_messages: BatchMessageLimit::try_from(10_u32).expect("limit"),
+                    max_size: "64KiB".parse().expect("size"),
+                },
+            },
+            test_host.host(),
+        )
+        .await
+        .expect("open");
+        emitter.verify_entity().unwrap().await.expect("verify");
+
+        let target_cols = ["device_id".to_owned(), "temperature".to_owned()];
+        let key = EmitterRowWriteKey::issue();
+
+        // Attempt 1: server drops reply after receiving the append -> unanswered.
+        let out1 = emitter
+            .publish(vec![EmitterRowWrite {
+                id: EmitterRecordId::new(0),
+                key,
+                rows: MappedEmitterRows {
+                    target_columns: &target_cols,
+                    carriers: vec![MappedEmitterCarrier {
+                        batch_index: 0,
+                        batch: &batch,
+                        selected_rows: &[0],
+                        occurred_at: Timestamp::from_unix_nanos(100),
+                        acknowledgements: None,
+                    }],
+                },
+            }])
+            .await
+            .into_parts();
+        assert!(out1.answers.is_empty());
+        assert!(out1.infrastructure_error.is_some());
+
+        // Shut down the peer so attempt 2 fails before send (connection refused).
+        peer.close().await.expect("peer exhausted");
+
+        // Attempt 2 with the same uncertain key + a fresh second write: the uncertain write MUST
+        // stay unanswered (preserving its exact membership), while the fresh write is NotWritten.
+        let fresh_key = EmitterRowWriteKey::issue();
+        let out2 = emitter
+            .publish(vec![
+                EmitterRowWrite {
+                    id: EmitterRecordId::new(0),
+                    key,
+                    rows: MappedEmitterRows {
+                        target_columns: &target_cols,
+                        carriers: vec![MappedEmitterCarrier {
+                            batch_index: 0,
+                            batch: &batch,
+                            selected_rows: &[0],
+                            occurred_at: Timestamp::from_unix_nanos(100),
+                            acknowledgements: None,
+                        }],
+                    },
+                },
+                EmitterRowWrite {
+                    id: EmitterRecordId::new(1),
+                    key: fresh_key,
+                    rows: MappedEmitterRows {
+                        target_columns: &target_cols,
+                        carriers: vec![MappedEmitterCarrier {
+                            batch_index: 0,
+                            batch: &batch,
+                            selected_rows: &[0],
+                            occurred_at: Timestamp::from_unix_nanos(200),
+                            acknowledgements: None,
+                        }],
+                    },
+                },
+            ])
+            .await
+            .into_parts();
+        assert!(out2.infrastructure_error.is_some());
+        assert_eq!(out2.answers.len(), 1);
+        assert_eq!(out2.answers[0].id, EmitterRecordId::new(1));
+        assert!(matches!(out2.answers[0].answer, RowWriteAnswer::NotWritten));
     }
 }

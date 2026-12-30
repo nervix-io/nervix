@@ -13,7 +13,7 @@ use nervix_primitives::sync::{
 use thiserror::Error;
 
 use crate::{
-    CapacityWaits, DataKind, HeldBytes, HeldLine, HeldMemory, MemoryClass, QuiesceScope,
+    CapacityWaits, DataKind, Executor, HeldBytes, HeldLine, HeldMemory, MemoryClass, QuiesceScope,
     data::{DataAbove, DataRequest},
     executor::SemaphoreRef,
 };
@@ -584,8 +584,9 @@ struct ClassCharge {
 /// above Data it took to the extras it took it from.
 ///
 /// It keeps a single handle, the quiesce scope of the executor it was taken through, which leads to
-/// the node's held memory too, and derives the largest charge of its kind from the total's limits,
-/// so it takes no more room than a class charge and a reservation is no larger for it.
+/// the held memory the executor counts in too, and derives the largest charge of its kind from the
+/// total's limits, so it takes no more room than a class charge and a reservation is no larger for
+/// it. While that held memory is an account, the charge's bytes count as the account's own.
 #[derive(Debug)]
 struct DataCharge {
     kind: DataKind,
@@ -694,12 +695,14 @@ impl GrowthCeiling {
 impl Reservation {
     /// A charge against the node's total, which the total granted with `above` past Data.
     pub(crate) fn data(kind: DataKind, bytes: u64, above: DataAbove, scope: QuiesceScope) -> Self {
-        Self::backed_by(Backing::Data(DataCharge {
+        let charge = DataCharge {
             kind,
             bytes,
             above,
             scope,
-        }))
+        };
+        charge.memory().count_reserved(0, bytes);
+        Self::backed_by(Backing::Data(charge))
     }
 
     fn backed_by(backing: Backing) -> Self {
@@ -828,9 +831,10 @@ impl Reservation {
     /// that already shows in a line moves to `line`.
     ///
     /// For a charge that stands for bytes a graph holds, such as a delivery's encoded body and the
-    /// room to decode it. A charge of a memory class counts its bytes in the node's total too, so
-    /// the total sees the bytes the class bounds without a second measurement that could disagree
-    /// with it; a charge against the node's total is already in it, and shows in the line alone.
+    /// room to decode it. A charge of a memory class counts its bytes in the node's total too, and
+    /// for the line's account, so the total sees the bytes the class bounds without a second
+    /// measurement that could disagree with it; a charge against the node's total is already in it,
+    /// and counts for the account it was taken for, so it shows in the line alone.
     pub fn held_as(mut self, line: &HeldLine) -> Self {
         self.hold_as(line);
         self
@@ -840,9 +844,25 @@ impl Reservation {
         let bytes = self.bytes();
         let held = match &self.backing {
             Backing::Class(_) => line.hold(bytes),
-            Backing::Data(_) | Backing::DataShare(_) => line.hold_shared(bytes),
+            Backing::Data(_) | Backing::DataShare(_) => line.hold_reserved(bytes),
         };
         self.held = Some(Box::new(held));
+    }
+
+    /// Count this charge against the node's total for what `executor` counts for from now on,
+    /// instead of what it was taken for: a delivery that its transport took room for belongs to the
+    /// graph node it reaches. The budget it is counted against stays as it is. A charge of a memory
+    /// class, and one drawn from an allowance, count for no account by themselves and stay as they
+    /// are.
+    pub fn counted_for(mut self, executor: &Executor) -> Self {
+        self.count_for(executor);
+        self
+    }
+
+    fn count_for(&mut self, executor: &Executor) {
+        if let Backing::Data(charge) = &mut self.backing {
+            charge.move_to(executor.charge_scope());
+        }
     }
 
     /// Charge the budget for everything up to `bytes`, so an incremental writer knows it may grow
@@ -1074,7 +1094,7 @@ impl ClassCharge {
 }
 
 impl DataCharge {
-    /// The node's held memory the charge counts in.
+    /// The held memory the charge counts in, of the node whose total admitted it.
     fn memory(&self) -> &HeldMemory {
         self.scope
             .memory()
@@ -1111,8 +1131,18 @@ impl DataCharge {
         Ok(part)
     }
 
+    /// Keep `scope`, of the same node, from now on. The bytes count for the account it leads to.
+    fn move_to(&mut self, scope: &QuiesceScope) {
+        let before = std::mem::replace(&mut self.scope, scope.clone());
+        self.memory().count_reserved(0, self.bytes);
+        before
+            .memory()
+            .assured("a charge keeps a scope of the node whose executor granted it")
+            .count_reserved(self.bytes, 0);
+    }
+
     /// Take over `other`'s bytes and part above Data, of the same kind and total, and return the
-    /// bytes the two charges hold together.
+    /// bytes the two charges hold together, which count for this charge's account.
     fn merge(&mut self, mut other: Self) -> Result<u64, Report<AdmissionError>> {
         if self.kind != other.kind || !self.memory().is(other.memory()) {
             return Err(Report::new(AdmissionError::DifferentBudget {
@@ -1120,6 +1150,8 @@ impl DataCharge {
                 second: other.kind.budget_name(),
             }));
         }
+        self.memory().count_reserved(0, other.bytes);
+        other.memory().count_reserved(other.bytes, 0);
         self.bytes = self
             .bytes
             .checked_add(other.bytes)
@@ -1145,6 +1177,7 @@ impl DataCharge {
         };
         match self.memory().total().try_take(additional, request) {
             Ok(above) => {
+                self.memory().count_reserved(self.bytes, bytes);
                 self.above.absorb(above);
                 self.bytes = bytes;
                 Ok(())
@@ -1173,6 +1206,7 @@ impl DataCharge {
             return false;
         }
         let released = self.above.released_by(excess);
+        self.memory().count_reserved(self.bytes, bytes);
         self.memory().total().give_back(excess, self.kind, released);
         self.bytes = bytes;
         true
@@ -1181,9 +1215,9 @@ impl DataCharge {
 
 impl Drop for DataCharge {
     fn drop(&mut self) {
-        self.memory()
-            .total()
-            .give_back(self.bytes, self.kind, self.above);
+        let memory = self.memory();
+        memory.count_reserved(self.bytes, 0);
+        memory.total().give_back(self.bytes, self.kind, self.above);
     }
 }
 
@@ -1726,6 +1760,16 @@ impl ChargedBytes {
     pub fn held_as(mut self, line: &HeldLine) -> Self {
         if let Some(allocation) = Arc::get_mut(&mut self.allocation) {
             allocation.reservation.hold_as(line);
+        }
+        self
+    }
+
+    /// Count this allocation's charge for what `executor` counts for from now on, when this handle
+    /// is its only one; a shared allocation goes on counting where its first holder took it. See
+    /// [`Reservation::counted_for`].
+    pub fn counted_for(mut self, executor: &Executor) -> Self {
+        if let Some(allocation) = Arc::get_mut(&mut self.allocation) {
+            allocation.reservation.count_for(executor);
         }
         self
     }

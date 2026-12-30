@@ -49,8 +49,7 @@ impl BranchRuntime {
             .checked_add(processor_map_bytes)
             .assured("retained branch runtime byte count fits in usize");
         self._held = Some(
-            self.runtime
-                .executor()
+            self.executor
                 .held_memory()
                 .line(nervix_models::HeldMemoryHolder::Branches)
                 .hold(bytes.arch_into()),
@@ -81,8 +80,7 @@ impl BranchRuntime {
             let task_overhead = task_overhead
                 .checked_add(4096)
                 .assured("constant processor branch task overhead fits in usize");
-            self.runtime
-                .executor()
+            self.executor
                 .held_memory()
                 .line(nervix_models::HeldMemoryHolder::Branches)
                 .hold(task_overhead.arch_into())

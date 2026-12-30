@@ -60,8 +60,8 @@ use nervix_connector::{
 use nervix_connector_http_declarations as http_decl;
 use nervix_dns::{LookupShare, OperationBudget};
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ExternalErrorCode, HttpRequestHeader, HttpResponseOutcome,
-    HttpResponseRules, PayloadSizeLimit, RejectedErrorClass, Timestamp,
+    ClientConfigEntry, ConnectorKind, ExternalErrorCode, HTTP_RESPONSE_BODY, HttpRequestHeader,
+    HttpResponseOutcome, HttpResponseRules, PayloadSizeLimit, RejectedErrorClass, Timestamp,
 };
 use nervix_primitives::time::Instant;
 use nervix_recovery::Reported as _;
@@ -238,7 +238,7 @@ impl IngestorConnector for HttpRequestIngestor {
         .change_context(failed_open)?;
         Ok(Self {
             client,
-            buffer_memory: host.held_buffer_line(),
+            buffer_memory: host.held_buffer_line(HTTP_RESPONSE_BODY),
             endpoint,
             method,
             headers,
@@ -1125,19 +1125,39 @@ mod tests {
         plan: HttpRequestIngestorPlan,
         executor: nervix_execution::Executor,
     ) -> HttpRequestIngestor {
+        opened_through(plan, nervix_connector_fake::FakeIngestorHost::on(executor)).await
+    }
+
+    /// The ingestor `plan` describes, opened through `host` with this machine's resolver.
+    async fn opened_through(
+        plan: HttpRequestIngestorPlan,
+        host: nervix_connector_fake::FakeIngestorHost,
+    ) -> HttpRequestIngestor {
         let dns = nervix_dns::DnsResolver::load(
             nervix_dns::DnsConfiguration::system(),
             nervix_dns::DnsSettings::default(),
         )
         .await
         .expect("the host resolver configuration loads in tests");
-        let host = nervix_connector_fake::FakeIngestorHost::default()
-            .with_dns(dns)
-            .with_executor(executor)
-            .host();
-        HttpRequestIngestor::open(plan, &host, 0)
+        HttpRequestIngestor::open(plan, &host.with_dns(dns).host(), 0)
             .await
             .expect("a valid polling plan opens")
+    }
+
+    /// The ingestor counts exactly the buffers its entity declares as measured, so a memory report
+    /// shows each of them by itself.
+    #[nervix_primitives::test]
+    async fn the_ingestor_counts_the_buffers_its_entity_declares_as_measured() {
+        use std::collections::BTreeSet;
+
+        use nervix_models::IngestorEntityCapabilities;
+
+        let host = nervix_connector_fake::FakeIngestorHost::on(Default::default());
+        let plan = polling_plan("http://127.0.0.1:9/events".to_string(), "false");
+        let _ingestor = opened_through(plan, host.clone()).await;
+        let counted: BTreeSet<_> = host.observations().counted_buffers.into_keys().collect();
+        let entity = IngestorEntityCapabilities::of(HttpRequestIngestor::KIND);
+        assert_eq!(counted, entity.bounds.measured_buffers());
     }
 
     #[nervix_primitives::test]

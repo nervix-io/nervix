@@ -43,6 +43,7 @@ mod common;
 mod consumer;
 mod domain;
 mod domain_clock;
+mod domain_memory;
 mod entity_labels;
 mod node_inspection;
 pub use node_inspection::node_inspection_json;

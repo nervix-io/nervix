@@ -782,7 +782,10 @@ wire fingerprint fences that request shape during connection setup. The fingerpr
 the opening of a client consumer stream with the largest delivery chunk its serving node announces.
 It also covers the node memory observation: the `describe_node_memory` request and the reading
 that answers it, the run that took it, what the node's graphs hold and what bounds the room for more
-([Node Memory Observation](#node-memory-observation)), the `count_branches` request with the domain it
+([Node Memory Observation](#node-memory-observation)), the `describe_domain_memory` request with the
+domain it names, and the answer that adds to that reading what the domain holds in each physical memory
+and what each of its graph nodes holds, with its limits and the buffers of its connector
+([Domain Memory Observation](#domain-memory-observation)), the `count_branches` request with the domain it
 names, and the answer with the branches of each partition the asked node owns and the epoch it owns
 them in ([Live Branch Counts](#live-branch-counts)), and the
 `client_endpoints_awaited` request with the client endpoints it names and the answer that names
@@ -5008,11 +5011,49 @@ coordinated stop and start with every node on the same version, never a rolling 
 [Memory planning](memory-planning.md) asks for the same readings. `COMMIT` of a change that can give a
 server more to hold, `DESCRIBE TRANSACTION`, `RESTORE` and its dry run ask every live node at once
 before they choose servers and check what fits. So does the leader when an input reports its partitions
-for the first time or reports another number of them. `DESCRIBE DOMAIN` asks only the nodes that run a
-part of the domain. Queueing a statement in a transaction asks nobody. All of them wait as described
-above, and a node that gives no reading is shown as a server whose room is not known. The readings are
-no part of a transaction's [preview
-identity](transaction-quiescence.md#coherent-preview-and-guarded-commit).
+for the first time or reports another number of them. Queueing a statement in a transaction asks nobody.
+All of them wait as described above, and a node that gives no reading is shown as a server whose room is
+not known. The readings are no part of a transaction's [preview
+identity](transaction-quiescence.md#coherent-preview-and-guarded-commit). `DESCRIBE DOMAIN` gets the same
+reading with [what the domain holds of it](#domain-memory-observation).
+
+## Domain Memory Observation
+
+`DESCRIBE DOMAIN` shows what every server holds for the domain beside what is planned for it ([Read What A
+Graph Holds](memory-planning.md#read-what-a-graph-holds)). The node that answers the command reads its own
+figures and sends every other live node a `describe_domain_memory` request with the name of the domain, all
+at once and in the Commands class. It doesn't choose the nodes by the schedule, because a node that runs no
+part of the domain can still hold rows for a subscription or a replica's copy of state. The answer is what
+the node reads when the request arrives:
+
+- the node's [memory reading](#node-memory-observation), which covers all its domains and names the run that
+  took it;
+- what the domain holds there. That is one figure for each physical memory, in which every shared buffer
+  counts once, and for each graph node in each memory its own bytes, the bytes it keeps by reference, its
+  limits with their use, and the buffers of its connector, each measured or named as not measured. This part
+  is absent when the node runs no part of the domain and holds nothing for it.
+
+A node adds the units of a graph node up before it answers. So an answer grows with the graph, and not with
+its partitions or branches, and it carries no payload and no branch key. An answer that passes the payload
+limit of the class, which takes a graph of thousands of nodes, fails its request.
+
+The node that answers the command reads the live runs again after the last answer, and shows an answer only
+for the run that took it, as for a [node's memory](#node-memory-observation). A live node that gave no
+answer has a row with the reason, whether or not a part of the domain is planned for it, because nobody can
+say what it holds. So has a node that is not live and is to run a part of the domain or keep a replica of a
+relay with materialized state. Its row names those relays, because a replica keeps their rows in memory and
+the plan does not count them. The figures these rows belong to then read `at least`. What a node answered
+before is never shown in place of a missing answer, because no node keeps it. Figures of a node that pass 64
+bits when they are added to those of the others are refused, and its row says so.
+
+Gossip never carries the figures and no node publishes them on a timer. The request has no timer of its own:
+it ends with the peer's answer, or when the transport's liveness gives up on the peer. The
+`domain-memory-wire` Bolero target checks the request and every answer through the production typed-request
+codec. The [whole-node simulation](interconnect-simulation.md)
+`whole_nodes_add_up_what_a_domain_holds_or_name_the_server_they_miss` holds an answer back, crashes a server
+that owes one and restarts it while another question is still open. The request and its answer are part of the
+[wire contract](#wire-contract-and-payloads), so a cluster moves to this observation through a coordinated stop
+and start, as it does for a node's memory.
 
 ## Live Branch Counts
 
@@ -5025,6 +5066,9 @@ The asked node answers with each partition it owns: the parametrizer, the unit, 
 owns the partition in, and its branches. That counts the branches that take input and those that finish
 what they hold before they end. While nodes change over to another partition epoch, a node can own the
 same partition in both, and it answers for each. An answer names no branch key.
+
+An answer counts only while the run that was asked is still live after the last answer came. A node that
+restarted in the meantime lost its branches with its former run, so nobody counted those of its partitions.
 
 The node that answers the command counts only the partition and the epoch the committed schedule names.
 It adds the partitions up, and says beside the sum how many partitions nobody counted and why: no

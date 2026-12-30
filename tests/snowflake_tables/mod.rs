@@ -52,6 +52,17 @@ impl SubmittedInsert {
         matches!(self.answer, None | Some(FrontAnswer::Lost(_)))
     }
 
+    /// Whether the emitter was told what became of the insert, or under which handle to ask for
+    /// that. A refusal of the request tells it nothing about an insert that arrived before.
+    fn is_answered(&self) -> bool {
+        matches!(
+            self.answer,
+            Some(FrontAnswer::Sent(
+                reqwest::StatusCode::OK | reqwest::StatusCode::ACCEPTED
+            ))
+        )
+    }
+
     /// The table the insert names, as its statement writes it.
     fn target(&self) -> String {
         let submission: serde_json::Value =
@@ -201,6 +212,19 @@ async fn further_token_accepted(world: &mut ScenarioWorld, token: String) {
     snowflake(world).front.accept_token(token);
 }
 
+/// Sets the parameter that has each statement of a session commit itself, as an administrator can
+/// for a user.
+#[given(expr = "AUTOCOMMIT is {word} for the Snowflake user")]
+#[when(expr = "the administrator sets AUTOCOMMIT to {word} for the Snowflake user")]
+async fn autocommit_is_set(world: &mut ScenarioWorld, value: String) {
+    let is_on = match value.as_str() {
+        "TRUE" => true,
+        "FALSE" => false,
+        other => panic!("AUTOCOMMIT is TRUE or FALSE, not {other}"),
+    };
+    snowflake(world).front.set_autocommit(is_on);
+}
+
 /// Refuses the token the scenario started with, as after it expired or an administrator revoked it.
 #[when("Snowflake revokes the first access token")]
 async fn first_token_revoked(world: &mut ScenarioWorld) {
@@ -334,6 +358,45 @@ async fn next_insert_keeps_running(world: &mut ScenarioWorld) {
         .intervene_in_insert(InsertIntervention::KeepRunningUntilFinished);
 }
 
+/// Lets Snowflake take the next insert and say that it still runs, until its client cancels it. The
+/// insert stores nothing.
+#[given("the next Snowflake insert keeps running until it is cancelled")]
+#[when("the next Snowflake insert keeps running until it is cancelled")]
+async fn next_insert_runs_until_cancelled(world: &mut ScenarioWorld) {
+    snowflake(world)
+        .front
+        .intervene_in_insert(InsertIntervention::RunUntilCancelled);
+}
+
+/// Waits until Snowflake was asked to cancel exactly that many statements, each of them once.
+#[then(expr = "within {string} Snowflake is asked to cancel {int} statement(s)")]
+async fn statements_are_cancelled(world: &mut ScenarioWorld, within: String, expected: usize) {
+    let within = parse_duration_text(&within).expect("within must be a valid duration");
+    let front = &snowflake(world).front;
+    let deadline = Instant::now() + within;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let mut cancelled = BTreeSet::new();
+        for received in front.requests() {
+            if let SnowflakeOperation::Cancel { handle } = received.operation {
+                assert!(
+                    cancelled.insert(handle),
+                    "Snowflake is asked to cancel the same statement again"
+                );
+            }
+        }
+        if cancelled.len() == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Snowflake was asked to cancel {} statements instead of {expected} after {within:?}",
+            cancelled.len()
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Waits until Snowflake runs exactly that many of the inserts the scenario keeps running.
 #[then(expr = "within {string} Snowflake is running {int} insert(s)")]
 async fn inserts_are_running(world: &mut ScenarioWorld, within: String, expected: usize) {
@@ -439,7 +502,8 @@ async fn every_insert_arrived_once(world: &mut ScenarioWorld) {
 
 /// Checks that the insert the emitter learned no answer to was asked about again until an answer
 /// arrived and not after that, each time under the same request ID, marked as a repetition and with
-/// the same bytes, and that every other insert is new work of its own.
+/// the same bytes, and that every other insert is new work of its own. A repetition that was
+/// refused, or whose answer was lost too, left the insert without an answer.
 #[then("Snowflake received the unanswered insert again, unchanged and under its request ID")]
 async fn unanswered_insert_arrived_again(world: &mut ScenarioWorld) {
     let inserts = snowflake(world).inserts();
@@ -460,12 +524,12 @@ async fn unanswered_insert_arrived_again(world: &mut ScenarioWorld) {
         panic!("the unanswered insert never arrived again");
     };
     assert!(
-        !answered.stayed_unanswered(),
+        answered.is_answered(),
         "the last repetition stayed without an answer"
     );
     for repeat in unanswered_too {
         assert!(
-            repeat.stayed_unanswered(),
+            !repeat.is_answered(),
             "the insert arrived again after it was answered"
         );
     }

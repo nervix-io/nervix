@@ -54,7 +54,7 @@ fn a_failed_statement_is_judged_by_its_code_and_then_by_its_sqlstate() {
 }
 
 #[test]
-fn a_refused_request_is_judged_by_its_status_alone() {
+fn a_refused_request_is_judged_by_its_codes_and_then_by_its_status() {
     use ConnectorOutcome::{Misconfiguration, RecordRejection, Transient};
 
     for (status, outcome) in [
@@ -69,20 +69,36 @@ fn a_refused_request_is_judged_by_its_status_alone() {
         (500, Transient),
         (503, Transient),
         (504, Transient),
+        // The statuses of a failed statement, where there was no statement.
+        (408, Transient),
+        (422, Transient),
         // Statuses the SQL API does not document.
         (302, Transient),
         (418, Transient),
         (502, Transient),
     ] {
-        // A code that would be a refused row in a failed statement says nothing here.
-        let codes = codes(Some("100072"), Some("22000"));
-        for codes in [None, Some(&codes)] {
-            let refusal = Refusal::Request {
-                status: StatusCode::from_u16(status).expect("the number is a status"),
-                codes,
-            };
+        let status = StatusCode::from_u16(status).expect("the number is a status");
+        let is_too_large = status == StatusCode::PAYLOAD_TOO_LARGE;
+        // The entity declares none of these codes.
+        let unknown = codes(Some("999999"), Some("22000"));
+        for codes in [None, Some(&codes(None, None)), Some(&unknown)] {
+            let refusal = Refusal::Request { status, codes };
             assert_eq!(refusal.outcome(), outcome, "{status}");
-            assert_eq!(refusal.is_too_large(), status == 413, "{status}");
+            assert_eq!(refusal.is_too_large(), is_too_large, "{status}");
+        }
+        for (code, sql_state, outcome) in [
+            (Some("390201"), Some("08004"), Misconfiguration),
+            (Some("999999"), Some("42501"), Misconfiguration),
+            (Some("100072"), Some("22000"), RecordRejection),
+            (None, Some("57014"), Transient),
+        ] {
+            let codes = codes(code, sql_state);
+            let refusal = Refusal::Request {
+                status,
+                codes: Some(&codes),
+            };
+            assert_eq!(refusal.outcome(), outcome, "{status}, {codes}");
+            assert_eq!(refusal.is_too_large(), is_too_large, "{status}, {codes}");
         }
     }
 }
@@ -243,6 +259,13 @@ fn every_end() -> Vec<End> {
         ),
         (
             Err(no_outcome(refused(429, codes(None, None)))),
+            Evidence::NotTaken,
+            NotWritten,
+            Open,
+        ),
+        // An answer with the status of a failed statement that names none.
+        (
+            Err(no_outcome(refused(422, codes(Some("390201"), None)))),
             Evidence::NotTaken,
             NotWritten,
             Open,

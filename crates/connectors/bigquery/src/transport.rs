@@ -99,6 +99,10 @@ const HTTP2_CONNECTION_WINDOW_BYTES: u32 = 512 * 1024;
     )
 )]
 const MAX_TABLES_GET_BODY_BYTES: usize = 4 * 1024 * 1024;
+const _: () = assert!(
+    nervix_models::BIGQUERY_TABLE_METADATA_BYTES == 4 * 1024 * 1024,
+    "REST tables.get body limit must match DeclaredBounds"
+);
 
 /// Maximum gRPC `AppendRowsResponse` decoding size.
 #[cfg_attr(
@@ -110,6 +114,10 @@ const MAX_TABLES_GET_BODY_BYTES: usize = 4 * 1024 * 1024;
     )
 )]
 const MAX_GRPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const _: () = assert!(
+    nervix_models::BIGQUERY_GRPC_RESPONSE_BYTES == 4 * 1024 * 1024,
+    "gRPC response decoding limit must match DeclaredBounds"
+);
 
 /// Maximum bounded queue depth for a strictly sequential bidirectional `AppendRows` stream.
 #[cfg_attr(

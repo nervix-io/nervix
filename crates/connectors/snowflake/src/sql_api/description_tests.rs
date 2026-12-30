@@ -187,6 +187,7 @@ impl<'a> Operation<'a> {
             let is_one = match parameter["schema"]["type"].as_str() {
                 Some("string") => Uuid::parse_str(&value).is_ok(),
                 Some("integer") => value.parse::<u64>().is_ok(),
+                Some("boolean") => value.parse::<bool>().is_ok(),
                 other => panic!("{name} is of the type {other:?}"),
             };
             assert!(is_one, "{name} is {value}");
@@ -222,7 +223,11 @@ impl<'a> Operation<'a> {
         assert_eq!(bindings.len(), 7);
         for binding in bindings.values() {
             let binding = binding.as_object().expect("a bound value is an object");
-            assert!(binding.keys().eq(example.keys()), "{binding:?}");
+            assert_eq!(binding.len(), example.len(), "{binding:?}");
+            assert!(
+                binding.keys().all(|name| example.contains_key(name)),
+                "{binding:?}"
+            );
             assert!(binding.values().all(Json::is_string), "{binding:?}");
         }
     }

@@ -367,7 +367,7 @@ impl InferenceSession {
             Acquired::Load(loading) => {
                 let path = path.to_path_buf();
                 let working_memory = prepared.working_memory;
-                let sessions = models.sessions().clone();
+                let held = models.held().clone();
                 // ONNX Runtime allocates a session's memory itself and keeps it for as long as a
                 // branch runs the session, which no transient budget can stand for, so the load
                 // takes only the admission token behind the data-path semaphore. The session counts
@@ -381,7 +381,7 @@ impl InferenceSession {
                         CpuForm::Behind(CpuSemaphore::DataPath),
                         reservation,
                         move |_charge, cancellation| {
-                            LoadedModel::load(&path, working_memory, &sessions, cancellation)
+                            LoadedModel::load(&path, working_memory, &held, cancellation)
                         },
                     )
                     .await
@@ -439,9 +439,6 @@ impl InferenceSession {
                             .state
                             .as_ref()
                             .verified("only a run that carries state returns a successor");
-                        let held = executor
-                            .held_memory()
-                            .line(nervix_models::HeldMemoryHolder::State);
                         let bytes = state.plan.bytes_per_branch;
                         // The job handed the branch's use back with its outcome.
                         let pool = match &self.bound {
@@ -449,8 +446,13 @@ impl InferenceSession {
                             None => None,
                         };
                         let next = match pool {
-                            Some(pool) => next.account_in_pool(&held, bytes, pool),
-                            None => next.account(&held, bytes),
+                            Some(pool) => next.account_in_pool(bytes, pool),
+                            None => {
+                                let held = executor
+                                    .held_memory()
+                                    .line(nervix_models::HeldMemoryHolder::State);
+                                next.account(&held, bytes)
+                            }
                         };
                         successor = Some(Arc::new(next));
                     }

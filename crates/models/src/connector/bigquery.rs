@@ -21,7 +21,10 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    bounds::{DeclaredBounds, DeclaredWait, OmittedDeadline, WaitBound},
+    bounds::{
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
+    },
     configured_client::configured_client,
     entity_union::connector_emitters,
 };
@@ -180,9 +183,62 @@ pub const BIGQUERY_ERROR_CODES: ExternalCodeDeclaration = ExternalCodeDeclaratio
     ],
 };
 
+/// The buffer that holds one Storage Write API `AppendRows` request while it is encoded and sent.
+pub const BIGQUERY_APPEND_REQUEST: BufferName = BufferName::new("append_request");
+/// The maximum decoded Storage Write API `AppendRowsResponse` size, in bytes (4 MiB).
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "4 MiB holds AppendRowsResponse including updated_schema and row_errors while \
+                  preventing unbounded allocation"
+    )
+)]
+pub const BIGQUERY_GRPC_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+/// The maximum REST `tables.get` metadata response size, in bytes (4 MiB).
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "4 MiB comfortably holds any BigQuery table schema metadata response while \
+                  bounding memory against a misbehaving peer"
+    )
+)]
+pub const BIGQUERY_TABLE_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+
 /// What the connector of a `BIGQUERY TABLE` holds and how long it waits.
 const BIGQUERY_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[],
+    buffers: &[
+        DeclaredBuffer {
+            name: BIGQUERY_APPEND_REQUEST,
+            counting: BufferCounting::Measured,
+            holds: "one Storage Write API AppendRows request while it is encoded and sent: the \
+                    serialized proto2 rows, at most the smaller of BATCH MAX SIZE and 20 MB",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("the smaller of BATCH MAX SIZE and 20 MB"),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        DeclaredBuffer {
+            name: BufferName::new("grpc_response"),
+            counting: BufferCounting::Unknown,
+            holds: "a decoded Storage Write API AppendRowsResponse, bounded by the gRPC client's \
+                    max decoding message size",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Bytes(BIGQUERY_GRPC_RESPONSE_BYTES),
+                overflow: BufferOverflow::FailPublish,
+            },
+        },
+        DeclaredBuffer {
+            name: BufferName::new("table_metadata"),
+            counting: BufferCounting::Unknown,
+            holds: "a REST tables.get metadata response read while verifying the destination table",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Bytes(BIGQUERY_TABLE_METADATA_BYTES),
+                overflow: BufferOverflow::FailPublish,
+            },
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "a client place under the required MAX REQUESTS ceiling",

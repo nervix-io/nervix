@@ -170,9 +170,9 @@ mod tests {
             runs.add(needs(1, MAX_CONSTANTS + 1)),
             Placed::TooManyConstants
         );
-        // The rows around them stay together.
         assert_eq!(runs.add(needs(50, 1)), Placed::InRun);
-        assert_eq!(runs.finish(), [0..2]);
+        let the_rows_around_them = 0..2;
+        assert_eq!(runs.finish(), [the_rows_around_them]);
     }
 
     #[test]

@@ -250,6 +250,7 @@ mod deadlock_reports;
 mod delivery_lower_bounds;
 mod describe_summary;
 mod domain_clock_attachment;
+mod domain_memory;
 mod domain_resume;
 mod domain_sync;
 mod elasticsearch_emission;

@@ -28,7 +28,7 @@ use crate::{
     wire,
 };
 
-mod memory;
+pub(crate) mod memory;
 
 wire_enum!(NODE_UNDETECTED_REASONS: UndetectedReason => wire::NodeUndetectedReason {
     NotReported,

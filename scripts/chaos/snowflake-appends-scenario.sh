@@ -14,11 +14,11 @@
 # posts every record once, from sixteen workers that each wait for their answer. On three nodes the
 # emitters run on node-3, the relay runs on node-2, and the posts go to nodes 1 and 2.
 #
-# No broken answer means a broken insert. The connection ends before the answer of an insert that was
-# applied, or in the middle of it. The front turns an insert away for a moment. Or it says that an
-# insert still runs that was applied long ago, in one case for so long that the emitter cancels it.
-# The run waits until each of these happened to both tables, and then makes every planned change of
-# the emitters while such a long insert is open:
+# No broken answer means a broken insert. The connection ends before an insert's emitter hears that
+# the service took it, or halfway through the answer that states its rows. The front turns an insert
+# away for a moment. Or it says that an insert still runs that was applied long ago, in one case for so
+# long that the emitter cancels it. The run waits until each of these happened to both tables, and then
+# makes every planned change of the emitters while such a long insert is open:
 #
 #   1. on three nodes, both emitters move to node-1 and back to node-3;
 #   2. one emitter gets smaller batches, and the client a second request place;
@@ -26,8 +26,8 @@
 #      token is revoked once the statement has answered.
 #
 # The answers are whole again before the run stops and starts the domain three times and, on three
-# nodes, stops node-3 in order and starts it again. They are only slow then, so each stop meets an
-# insert on the wire. An answer that got lost there would leave the stop with a write whose outcome it
+# nodes, stops node-3 in order and starts it again. The inserts are only slow then, so each stop meets
+# one on the wire. An answer that got lost there would leave the stop with a write whose outcome it
 # cannot learn: its sender would hear that the record failed, whether the table holds it or not.
 # The last STOP comes after the posts have ended, so nothing can write any more once the tables are
 # read. The run also measures two steady windows, one with each number of request places.
@@ -63,10 +63,10 @@ snowflake_appends_stops=3
 # How long each steady window lasts, in seconds.
 snowflake_appends_window_seconds=20
 # How long ago, in milliseconds, an insert may have begun that a planned step has to meet. A change
-# meets one the front keeps open for five seconds, and a stop one whose answer it holds for two. The
-# CLI needs less than one to send a statement.
+# meets an overdue one, which its emitter gives up after five seconds, and a stop a slow one, which
+# runs for two. The CLI needs less than one to send a statement.
 snowflake_appends_overdue_age_ms=2000
-snowflake_appends_held_age_ms=500
+snowflake_appends_slow_age_ms=500
 # External bounds, in seconds.
 snowflake_appends_destination_bound=120
 snowflake_appends_placement_bound=60
@@ -145,7 +145,8 @@ snowflake_appends_make_identity() (
     printf 'first\nsecond\n' >control/accepted-tokens
 )
 
-# Asks the front to break the answers of inserts (break-answers), or to give them late (slow-answers).
+# Asks the front to break the answers to inserts (break-answers), or to let inserts run for long
+# (slow-inserts).
 snowflake_appends_front_begin() {
     : >"${CHAOS_SNOWFLAKE_DIR}/control/$1"
 }
@@ -198,8 +199,8 @@ snowflake_appends_recent() {
     run_bounded 30 docker logs --tail "$2" "${container_id}" 2>/dev/null
 }
 
-# True once each table has taken rows, in an insert that arrived after SINCE_MS, from the node of HOST,
-# or from another node when WHERE is elsewhere.
+# True once the node of HOST, or another node when WHERE is elsewhere, has asked after SINCE_MS for an
+# answer that states appended rows, for each table.
 snowflake_appends_appended() {
     local where="$1"
     local address since_ms="$3"
@@ -225,16 +226,16 @@ snowflake_appends_serving() {
         ' >/dev/null
 }
 
-# True when an insert has begun within the last AGE_MS that the front keeps open: until its emitter
-# cancels it when KIND is overdue, or while it holds the answer when KIND is held.
+# True when an insert has begun within the last AGE_MS that the front lets run for long: until its
+# emitter cancels it when KIND is overdue, or for two seconds when KIND is slow.
 snowflake_appends_insert_begun() {
     local kind="$1"
     local since_ms
     since_ms=$(($(epoch_ms) - $2))
     snowflake_appends_recent snowflake 200 \
         | jq -e -s --arg kind "${kind}" --argjson since "${since_ms}" '
-            any(.[]; if $kind == "overdue" then .broken == "overdue" and .received_ms >= $since
-                     else .kind == "held" and .at_ms >= $since end)
+            any(.[]; .received_ms >= $since
+                     and (if $kind == "overdue" then .broken == "overdue" else .slow end))
         ' >/dev/null
 }
 
@@ -274,11 +275,12 @@ snowflake_appends_every_break() {
     [[ "$(snowflake_appends_missing_breaks "${case_dir}")" == '[]' ]]
 }
 
-# True once the emitters know how every insert with a broken answer ended.
+# True once the emitters know how every insert with a broken answer ended. While posts arrive, an
+# insert without one is always open.
 snowflake_appends_settled() {
     local case_dir="$1"
     snowflake_appends_read_writes "${case_dir}" || return 1
-    jq -e '.unsettled == []' "${case_dir}/writes.json" >/dev/null
+    jq -e 'all(.unsettled[]; .broken == null)' "${case_dir}/writes.json" >/dev/null
 }
 
 # True once DESCRIBE EMITTER names the node of HOST as the owner of both emitters and reports each OK.
@@ -331,14 +333,14 @@ snowflake_appends_made() {
     tail -n 1 "$1/steps.ndjson" | jq -e '.exit_code == 0' >/dev/null
 }
 
-# Waits until an insert has begun that the front keeps open (snowflake_appends_insert_begun).
+# Waits until an insert has begun that runs for long (snowflake_appends_insert_begun).
 snowflake_appends_meet() {
     failure_category=product
     snowflake_appends_await_insert "$@" \
         || snowflake_appends_fail product "the emitters sent no insert for the next step to meet within ${snowflake_appends_break_bound}s; see snowflake-appends/front.ndjson"
 }
 
-# Makes the planned change TEXT while the front keeps an insert open that was applied long ago.
+# Makes the planned change TEXT while an insert that was applied long ago is said to run.
 snowflake_appends_change() {
     local case_dir="$1"
     local text="$2"
@@ -366,7 +368,7 @@ snowflake_appends_stop_round() {
     local case_dir="$1"
     local round="$2"
     phase "snowflake appends: STOP ${round} of ${snowflake_appends_stops} with an insert on the wire"
-    snowflake_appends_meet held "${snowflake_appends_held_age_ms}"
+    snowflake_appends_meet slow "${snowflake_appends_slow_age_ms}"
     snowflake_appends_statement "${case_dir}" stop 'STOP;'
     snowflake_appends_statement "${case_dir}" start 'START;'
     local since_ms
@@ -397,7 +399,7 @@ snowflake_appends_restart_node() {
         || snowflake_appends_fail setup "the container of ${host} is gone"
     snowflake_appends_step=$((snowflake_appends_step + 1))
     local requested_ms stopped_ms exit_code
-    snowflake_appends_meet held "${snowflake_appends_held_age_ms}"
+    snowflake_appends_meet slow "${snowflake_appends_slow_age_ms}"
     requested_ms="$(epoch_ms)"
     recovery_node_stopped "${container_id}"
     run_bounded 135 docker stop --time 120 "${container_id}" >"${node_dir}/stop.txt" 2>&1 \
@@ -525,27 +527,29 @@ snowflake_appends_answers() {
 # Records what the run exercised in CASE_DIR/exercise.json, as what it left out: a break that never
 # happened to a table, a change that met no insert with a broken answer, a STOP that met no insert on
 # the wire, a node that was stopped without one of its own, a step no post waited through, and a
-# failure of the run's own Snowflake.
+# failure of the run's own Snowflake. An insert without a broken answer is on the wire from its
+# submission until its emitter has read how many rows it appended.
 snowflake_appends_exercise() {
     local case_dir="$1"
     jq -n --argjson missing_breaks "$(snowflake_appends_missing_breaks "${case_dir}")" \
         --slurpfile steps "${case_dir}/steps.ndjson" --slurpfile writes "${case_dir}/writes.json" \
-        --slurpfile answers "${case_dir}/answers.json" --slurpfile requests "${case_dir}/front.ndjson" '
+        --slurpfile answers "${case_dir}/answers.json" '
         [$steps[] | select(.kind == "change" and .exit_code == 0)] as $changes
         | [$steps[] | select((.kind == "stop" and .exit_code == 0) or .kind == "restart")] as $stops
         | {missing_breaks: $missing_breaks,
            changes_without_broken_answer:
                [$changes[] | . as $change
-                | select(any($writes[0].broken[];
-                             .received_ms <= $change.answered_ms
+                | select(any($writes[0].inserts[];
+                             .broken != null and .received_ms <= $change.answered_ms
                              and (.settled_ms == null or .settled_ms >= $change.requested_ms)) | not)
                 | .step],
            stops_without_insert:
                [$stops[] | . as $stop
-                | select(any($requests[];
-                             .operation == "submit" and .keyword == "INSERT"
+                | select(any($writes[0].inserts[];
+                             .broken == null
                              and ($stop.kind != "restart" or .source == $stop.source)
-                             and .received_ms <= $stop.stopping_ms and .ended_ms >= $stop.stopping_ms) | not)
+                             and .received_ms <= $stop.stopping_ms
+                             and (.settled_ms == null or .settled_ms >= $stop.stopping_ms)) | not)
                 | .step],
            steps_without_posts: [$answers[0].in_hand[] | select(.posts == 0) | .step],
            service_failures: $writes[0].service_failures}
@@ -780,7 +784,7 @@ run_snowflake_appends() {
     snowflake_appends_change_under_broken_answers "${case_dir}"
     snowflake_appends_measure "${case_dir}" two-places
 
-    snowflake_appends_front_begin slow-answers
+    snowflake_appends_front_begin slow-inserts
     local round
     for ((round = 1; round <= snowflake_appends_stops; round++)); do
         snowflake_appends_stop_round "${case_dir}" "${round}"
@@ -788,15 +792,15 @@ run_snowflake_appends() {
     if ((node_count == 3)); then
         snowflake_appends_restart_node "${case_dir}" "$(snowflake_appends_owner)"
     fi
-    snowflake_appends_front_end slow-answers
+    snowflake_appends_front_end slow-inserts
     snowflake_appends_end_posts "${case_dir}"
     check_support_containers
 
     snowflake_appends_verify "${case_dir}"
     failure_category=observation
-    jq -n --slurpfile posts "${case_dir}/posts.ndjson" --slurpfile requests "${case_dir}/front.ndjson" \
+    jq -n --slurpfile posts "${case_dir}/posts.ndjson" --slurpfile writes "${case_dir}/writes.json" \
         --slurpfile windows "${case_dir}/windows.ndjson" --slurpfile samples "${case_dir}/samples.ndjson" \
-        --slurpfile steps "${case_dir}/steps.ndjson" --slurpfile writes "${case_dir}/writes.json" \
+        --slurpfile steps "${case_dir}/steps.ndjson" \
         -f "${script_dir}/snowflake-appends-measures.jq" >"${case_dir}/measures.json" \
         || snowflake_appends_fail observation 'the measurements could not be read from the ledgers'
     recovery_final_boundary

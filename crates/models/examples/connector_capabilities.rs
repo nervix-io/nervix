@@ -14,10 +14,10 @@
 )]
 
 use nervix_models::{
-    BufferBound, BufferCapacity, BufferOverflow, ChoiceRequirement, ClientConfigEntity,
-    ClientConfigFile, ClientConfigKey, ClientConfigNamespace, ClientConfigOwner,
-    ClientConfigPresence, ClientConfigReaders, ClientConfigValue, ClientDeclaration, ClientPooling,
-    ConnectorKind, DeclaredBounds, DeclaredPolls, EmitterBatchLegality, EmitterBodyForm,
+    BufferBound, BufferOverflow, ChoiceRequirement, ClientConfigEntity, ClientConfigFile,
+    ClientConfigKey, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
+    ClientConfigReaders, ClientConfigValue, ClientDeclaration, ClientPooling, ConnectorKind,
+    DeclaredBounds, DeclaredPolls, EmitterBatchLegality, EmitterBodyForm,
     EmitterEntityCapabilities, EmitterEntityKind, EmitterInstancingCapability,
     EmitterReferenceKind, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
     HeaderModel, IngestorDrive, IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy,
@@ -388,7 +388,12 @@ fn bounds(declared: DeclaredBounds) -> Value {
     } = declared;
     let buffers: Vec<_> = buffers
         .iter()
-        .map(|buffer| json!({ "holds": buffer.holds, "bound": buffer_bound(buffer.bound) }))
+        .map(|buffer| {
+            json!({
+                "name": buffer.name.as_str(), "counting": buffer.counting.meaning(),
+                "holds": buffer.holds, "bound": buffer_bound(buffer.bound),
+            })
+        })
         .collect();
     let waits: Vec<_> = waits
         .iter()
@@ -406,19 +411,13 @@ fn bounds(declared: DeclaredBounds) -> Value {
 }
 
 fn buffer_bound(bound: BufferBound) -> String {
-    let (capacity, overflow) = match bound {
-        BufferBound::Bounded { capacity, overflow } => (capacity, overflow),
-        BufferBound::Unbounded => return "unbounded".to_owned(),
-    };
-    let capacity = match capacity {
-        BufferCapacity::Items { count, unit } => format!("at most {count} {unit}"),
-        BufferCapacity::Bytes(bytes) => format!("at most {bytes} bytes"),
-        BufferCapacity::Setting(setting) => format!("set by {setting}"),
-        BufferCapacity::NodeSetting(setting) => format!("set by node setting `--{setting}`"),
-        BufferCapacity::ClusterParameter(parameter) => {
-            format!("set by cluster parameter `{}`", parameter.keyword())
-        }
-        BufferCapacity::Driver(default) => format!("driver default, {default}"),
+    let capacity = bound.capacity_in_words();
+    let BufferBound::Bounded {
+        capacity: _,
+        overflow,
+    } = bound
+    else {
+        return capacity;
     };
     let overflow = match overflow {
         BufferOverflow::Backpressure => "when full, holds back what fills it",

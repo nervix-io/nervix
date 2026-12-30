@@ -365,7 +365,8 @@ fn a_cancelled_statement_is_told_by_either_code() {
         ("002140", "42601", false),
         ("", "", false),
     ] {
-        let body = json!({"code": code, "sqlState": sql_state}).to_string();
+        let body = json!({"code": code, "sqlState": sql_state, "statementHandle": HANDLE});
+        let body = body.to_string();
         let read = StatementAnswer::read(
             Question::Submission,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -383,7 +384,8 @@ fn a_cancelled_statement_is_told_by_either_code() {
 #[test]
 fn a_code_that_is_none_is_left_out() {
     for code in ["", "a value of a row", "12345678901234567", "4\u{fc}601"] {
-        let body = json!({"code": code, "sqlState": code}).to_string();
+        let body = json!({"code": code, "sqlState": code, "statementHandle": HANDLE});
+        let body = body.to_string();
         let read = StatementAnswer::read(
             Question::Submission,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -392,6 +394,44 @@ fn a_code_that_is_none_is_left_out() {
         match read.expect("the status says that the statement failed") {
             StatementAnswer::Failed(codes) => assert_eq!(codes, OutcomeCodes::default()),
             other => panic!("the statement failed and is no {other:?}"),
+        }
+    }
+}
+
+/// Snowflake documents that each answer about a failed statement names it. One that names none
+/// refuses the request before there was a statement, and an earlier request for the same statement
+/// may have written its rows.
+#[test]
+fn a_failure_that_names_no_statement_refuses_the_request() {
+    let codes = OutcomeCodes {
+        code: Some("390201".to_owned()),
+        sql_state: Some("08004".to_owned()),
+    };
+    let mut nameless = json!({
+        "code": "390201",
+        "sqlState": "08004",
+        "message": "The requested warehouse does not exist or not authorized.",
+    });
+    for writes_null in [false, true] {
+        if writes_null {
+            nameless["statementHandle"] = Json::Null;
+        }
+        let body = nameless.to_string();
+        for (question, status) in [
+            (Question::Submission, StatusCode::UNPROCESSABLE_ENTITY),
+            (Question::Submission, StatusCode::REQUEST_TIMEOUT),
+            (
+                Question::Status(&handle()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let read = StatementAnswer::read(question, status, body.as_bytes());
+            let error = read.expect_err("no statement failed");
+            let codes = codes.clone();
+            assert_eq!(
+                *error.current_context(),
+                AnswerError::Refused { status, codes }
+            );
         }
     }
 }
@@ -407,10 +447,11 @@ fn a_status_without_an_outcome_is_told_apart() {
         let status = StatusCode::from_u16(number).expect("the number is a status");
         for question in [Question::Submission, Question::Status(&handle())] {
             let expected = match (number, question) {
-                (200 | 202 | 422, _) | (408, Question::Submission) => continue,
+                (200 | 202, _) => continue,
                 // Tested with the other way Snowflake says that it does not have a statement.
                 (404, Question::Status(_)) => continue,
-                (400 | 401 | 403 | 404 | 405 | 415 | 429, _) => AnswerError::Refused {
+                (400 | 401 | 403 | 404 | 405 | 415 | 422 | 429, _)
+                | (408, Question::Submission) => AnswerError::Refused {
                     status,
                     codes: codes.clone(),
                 },
@@ -453,8 +494,10 @@ fn a_statement_snowflake_does_not_have_did_not_fail() {
         "statementHandle": HANDLE,
     })
     .to_string();
+    let nameless = json!({"code": "000709", "sqlState": "02000"}).to_string();
     for (status, body) in [
         (StatusCode::UNPROCESSABLE_ENTITY, not_found.as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, nameless.as_str()),
         (StatusCode::NOT_FOUND, not_found.as_str()),
         (StatusCode::NOT_FOUND, ""),
     ] {

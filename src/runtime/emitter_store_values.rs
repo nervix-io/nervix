@@ -154,10 +154,13 @@ fn holds(array: &dyn Array, index: usize, domain: StorePrecision) -> bool {
         return holds_every(list.values().as_ref(), start..end, domain);
     }
     if let Some(list) = any.downcast_ref::<FixedSizeListArray>() {
-        let start = usize::try_from(list.value_offset(index))
-            .verified("Arrow fixed-size list offsets are non-negative");
         let width = usize::try_from(list.value_length())
             .verified("Arrow fixed-size list widths are non-negative");
+        // Arrow's own offset of a row is an i32, which counts fewer elements than one batch can
+        // hold.
+        let start = index
+            .checked_mul(width)
+            .verified("a fixed-size list row starts inside its element array");
         let end = start
             .checked_add(width)
             .verified("a fixed-size list row ends inside its element array");

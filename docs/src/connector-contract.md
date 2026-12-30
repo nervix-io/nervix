@@ -282,7 +282,7 @@ Every public method of a handle hands over one service:
 | --- | --- | --- | --- |
 | `status` | `record_transient_error`, `clear_transient_error`, `report_error`. Emitters can also report `record_misconfiguration` and withdraw their status with `clear_connector_error`. | Both | The failure status the entity shows and the error events it reports. A connector publishes beside the host task that drives it, and each withdraws only what it published. A successful read leaves a connector's separate connection failure visible. A connector that recovers withdraws its own status. |
 | `readiness` | `mark_ready`, `mark_unready` | Emitter | The readiness of the exact emitter instance. |
-| `executor` | `executor`, `held_buffer_line` | Both | The node's bounded executor and the line where a connector records the buffers it owns. See [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) and [Bounds and deadlines](#bounds-and-deadlines). |
+| `executor` | `executor`, `held_buffer_line` | Both | The node's bounded executor, through which what the connector reserves counts for its entity, and the line of a buffer the connector measures, which it takes by the buffer's name. See [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) and [Counting what a buffer holds](#counting-what-a-buffer-holds). |
 | `dns` | `dns` | Both | The node's resolver, through which a connector dials every host it names. |
 | `tls_policy` | `tls_policy` | Both | The node's committed outward TLS policy. The handle hands over the node's own publication, so a client built from it follows a later commit as [Live Outward TLS Algorithms](#live-outward-tls-algorithms) describes. |
 | `cancellation` | `cancellation` | Both | A token cancelled once the host has let the instance go, for work a connector started beside its reads or publishes. |
@@ -1438,15 +1438,8 @@ read, which the host makes at a stop, a pause, a quiesce change or the instance'
 read of a Pulsar instance dealt no partition topic is such a wait: no peer can stall it, so no
 deadline bounds it.
 
-The node's held-memory report includes storage the connector itself keeps. A Syslog listener
-counts frame assembly and completed frames waiting for intake. `HTTP REQUEST` and `PROMETHEUS
-QUERY` ingestors count whole response bodies as their storage grows. OTLP emitters count the
-request storage they hold while preparing and sending an export.
-
-The host supplies the accounting handle when the connector opens. Ingestors report under
-`ingest` and emitters under `emitters`. The current owner's count follows its allocation until
-the owner releases the storage or hands it on. Each buffer's capacity and each wait still
-follow the entity's declaration.
+Each buffer also has a name and a mark that says whether the node knows how many bytes it holds, as
+[Counting what a buffer holds](#counting-what-a-buffer-holds) describes.
 
 A connector that reads an answer's body whole reads it into the contract's `BoundedBody`. The
 body takes chunks as they arrive and refuses one that would take it past its bound, which the
@@ -1607,6 +1600,45 @@ bounds the handshake and the request that follow. A connection the Redis command
 in both: its lookup takes at most the node's hook budget, and its answers are all tried at once
 within everything that is left, as [DNS for Redis](#dns-for-redis) describes.
 
+### Counting what a buffer holds
+
+An operator reads how much memory a graph holds in [`DESCRIBE
+DOMAIN`](memory-planning.md#read-what-a-graph-holds) and in the [node's
+metrics](metrics-and-observability.md#measured-memory-of-a-graph). A buffer whose size nobody knows must not
+look like an empty one there. So every `DeclaredBuffer` has a `BufferName` and a `BufferCounting`:
+
+| `BufferCounting` | Who counts the bytes | What an operator sees |
+| --- | --- | --- |
+| `Measured` | The connector, on a line of the buffer's own. | The buffer with its bytes, and zero while it is empty. |
+| `WithHolder` | The host, among everything the ingestor or emitter holds. What the connector reserves through its `executor` counts there too. | The bytes in that sum, and no line for the buffer. |
+| `Unknown` | Nobody. A driver keeps the bytes and does not say how many. | The buffer as not measured, with its declared capacity. Every sum it belongs to reads `at least`. |
+| `SharedListener` | The node's listener, which serves every domain. | Nothing in the domain. |
+| `NoData` | Nobody has to. It keeps connections, positions, receipts or commands, or records on disk. | Nothing. |
+
+The name is a short word such as `receive_queue`. It is a metric label and part of what `DESCRIBE DOMAIN`
+prints, so it names the buffer and never its size, a record or a branch. Declarations of one entity share a
+name, and then the mark too, only where they state one buffer under different settings: a test in
+`nervix-models` holds every entity to that. [Connector Capabilities](connector-capabilities.md) lists the
+name and the mark of each buffer.
+
+A connector takes the line of each buffer it measures once, when it opens, with
+`held_buffer_line(buffer)`. The bytes on it count for the entity, for its domain and in the node's held
+memory, under `ingest` for an ingestor and `emitters` for an emitter. The current owner of the storage
+raises the line with its allocation and holds the bytes until it releases the storage or hands it on. These
+buffers are measured today:
+
+- the frame assembly, the completed frames and the datagrams of a `SYSLOG LISTENER`;
+- the response bodies of `HTTP REQUEST` and `PROMETHEUS QUERY` ingestors, as their storage grows, and those
+  the `HTTP REQUEST` emitter reads for its `ON RESPONSE` arms;
+- the Export requests of the OTLP emitters while they prepare and send them, and the answers they read.
+
+A mark states what the code does, so changing how a buffer is counted changes its mark in the same change.
+`Measured` means that all the buffer holds is counted: a number of messages, a capacity or an estimate is no
+measurement, and a buffer that is counted in part stays `Unknown`. The connector's tests compare the lines
+it opened with its declaration's `measured_buffers`, so an entity can't declare a buffer as measured and
+leave it uncounted, or count one it does not declare. The capacity of a buffer and the end of each wait
+follow the declaration whatever the mark is.
+
 ### Stalled peers
 
 Each deadline key an entity's waits name is a runtime capability, `STALLED PEER <key>`, and the
@@ -1629,8 +1661,11 @@ read but not handled yet when its connection ends.
 
 A change that adds or alters a connector's buffers or network waits checks that:
 
-- every buffer between the transport and the host is declared with its capacity and overflow, and
-  only a buffer already declared unbounded stays so;
+- every buffer between the transport and the host is declared with its name, its capacity, its overflow
+  and [who counts its bytes](#counting-what-a-buffer-holds), and only a buffer already declared unbounded
+  stays so;
+- every buffer the connector fills itself is measured, or marked `Unknown` with its bound, and a test
+  compares the lines the connector opened with its declaration's `measured_buffers`;
 - every network wait is bounded by a declared deadline key, protocol interval key, clause, node
   setting, fixed bound or driver default, and only a wait already declared unbounded stays so;
 - every refusal it declares says whether its sender may retry the request or the request is too
@@ -1688,6 +1723,7 @@ The declaration crosses each boundary once, without becoming runtime graph polic
 | Registry and planner | Reference kinds, exact value and option requirements, legal modes, envelopes and batching; validation produces a typed plan before execution. |
 | Connector host | The validated plan, the declared [host policy](#ingestor-host-policy), metadata, payload facts, bounds and waits; the host owns routing, retry, quiesce, flush and acknowledgements. |
 | Console and inspection | Entity choices, confidential client keys, effective defaults and the canonical or descriptive presentation. |
+| Memory report and metrics | The name, the mark and the capacity of each buffer, so that one nobody measures is [named and not left out](#counting-what-a-buffer-holds). |
 | Manuals and checks | The generated capability matrix, conformance tests and scenario inventory described below. |
 
 Three evidence layers hold this boundary to its declaration. Generated Plexus conformance tests
@@ -4489,6 +4525,10 @@ call for that key until it answers for it. A key that arrives without such a rec
 The write stays with the connector instance that took it, across `suspend` and `resume` too, so
 settings that changed since never reach it.
 
+What the host keeps of a write [counts for the emitter](#counting-what-a-buffer-holds): its rows as
+buffered batches, and the columns `VALUES` computed for them, once for all the writes that share
+them.
+
 `RowsRefused` and `Refused` state that the destination applied no row of the write. A connector that
 cannot prove that leaves the write unanswered and reports the failure with
 `RowWriteOutcome::fail`. It never divides such a write and never sends its rows under another
@@ -4518,7 +4558,9 @@ carry, by the constants one `VALUES` takes and the memory the node has for one r
 exactly one run unless it passes a limit alone. `WriteState` says what an attempt has shown about
 its write: that its rows are stored, that they are not, or neither. Only an answer about the insert
 settles a write, or the refusal of the only request that was ever sent for it. The refusal of a
-repeat leaves it open, because the first request may have stored the rows.
+repeat leaves it open, because the first request may have stored the rows. A failure whose answer
+names no statement is such a refusal, not the failure of an insert: Snowflake names every statement
+it has taken.
 
 ### Database emitters
 
@@ -4616,7 +4658,7 @@ rotated membership sequence.
 `snowflake-requests` runs the emitter's statements, text and bound values alike, in an independent
 interpreter and checks that every row is stored once and exactly or refused, within both limits.
 `snowflake-answers` and `snowflake-malformed-answers` check what each answer of the SQL API means,
-and `snowflake-error-outcomes` that each code reaches its declared outcome.
+and `snowflake-error-outcomes` that each code and status reaches its declared outcome.
 `snowflake-statement-names`, `snowflake-column-types` and `snowflake-malformed-column-types` hold
 the names a statement writes and the column types a table shows.
 `mongodb-write-answers` checks the rows a failed MongoDB write delivers, rejects and leaves unresolved.
@@ -5807,21 +5849,24 @@ scheduled, so a capped hint reads shorter there.
   with a new resource version. The connector sends the token only in the authorization header and
   only to the declared origin.
 
-  One statement runner serves table lookups and inserts. It submits a statement, asks for a running
-  one at the declared interval, reads every part of its result, and cancels one that outlasts
-  `timeout_ms`. Only the statement's own status shows how a cancelled one ended. An answer the SQL
-  API does not document settles nothing, but the statement it names is asked about next. All of this
-  happens under one request place. The emitter waits for the place first and for memory second, and
-  neither wait counts against a deadline. The memory for a request and for its answers is Emitting
-  memory. Rows that wait for this emitter can fill Data and the Data Completion Extra, so an answer
-  that needed room there could wait for itself.
+  One statement runner serves table lookups and inserts. It submits every statement as an
+  asynchronous one, asks for its outcome at the declared interval, reads every part of its result,
+  and cancels one that outlasts `timeout_ms`. Snowflake would hold the answer to a synchronous
+  submission back for up to 45 seconds, and until then nobody could cancel the statement, because
+  the answer is what names it. Only the statement's own status shows how a cancelled one ended. An
+  answer the SQL API does not document settles nothing, but the statement it names is asked about
+  next. All of this happens under one request place. The emitter waits for the place first and for
+  memory second, and neither wait counts against a deadline. The memory for a request and for its
+  answers is Emitting memory. Rows that wait for this emitter can fill Data and the Data Completion
+  Extra, so an answer that needed room there could wait for itself.
 
-  A table lookup reads the facts of the table and its columns from `INFORMATION_SCHEMA`, then the
-  whole column types with `DESCRIBE TABLE`. It creates and changes nothing. The checked definition
-  becomes the plan of every insert until an answer shows that the table may have changed. Each insert
-  compares the facts again in its own statement, so a table altered after the check takes no row. A
-  value that does not fit the remembered definition is refused only after the definition was read
-  again.
+  A check of the table first asks with `SHOW PARAMETERS` whether the user's statements commit
+  themselves, and stops there if they do not. It then reads the facts of the table and its columns
+  from `INFORMATION_SCHEMA`, and the whole column types with `DESCRIBE TABLE`. It creates and changes
+  nothing. The checked definition becomes the plan of every insert until an answer shows that the
+  table may have changed. Each insert compares the facts again in its own statement, so a table
+  altered after the check takes no row. A value that does not fit the remembered definition is
+  refused only after the definition was read again.
 
   Statements are built as syntax trees and printed by the SQL library. Every row value, and every
   name the guard compares, is a bound value and never part of the text. Such a tree takes several
@@ -6324,7 +6369,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
 | `MONGODB COLLECTION` | None. The emitter sends its first insert or upsert directly, allowing MongoDB to create a missing collection. A later `NamespaceNotFound` answer fails the write and is retried without a lookup. | Permission to insert, and to update under `ON CONFLICT`; server authorization determines whether the write may create a missing collection. |
 | `ELASTICSEARCH INDEX` | The emitter resolves one open concrete index and reads its mapping and effective settings. | `view_index_metadata` on the provisioned index. |
-| `SNOWFLAKE TABLE` | The emitter reads the facts of the table and its columns from `INFORMATION_SCHEMA` and the whole column types with `DESCRIBE TABLE`, before its first write and after an answer that shows the definition may have changed. Snowflake shows a role only the tables it has a privilege on, so a table without a grant is reported as missing. Each insert compares the facts again in its own statement. | `USAGE` on the database, schema and warehouse, and a privilege that shows the table's structure, such as `REFERENCES`. [Snowflake access control privileges](https://docs.snowflake.com/en/user-guide/security-access-control-privileges) |
+| `SNOWFLAKE TABLE` | The emitter reads the user's `AUTOCOMMIT` with `SHOW PARAMETERS`, the facts of the table and its columns from `INFORMATION_SCHEMA` and the whole column types with `DESCRIBE TABLE`, before its first write and after an answer that shows the definition may have changed. Snowflake shows a role only the tables it has a privilege on, so a table without a grant is reported as missing. Each insert compares the facts again in its own statement. | `USAGE` on the database, schema and warehouse, and a privilege that shows the table's structure, such as `REFERENCES`. [Snowflake access control privileges](https://docs.snowflake.com/en/user-guide/security-access-control-privileges) |
 | `CLICKHOUSE TABLE` | The emitter reads the mapped column types with `DESCRIBE TABLE` before its first write and after an answer that invalidates the cached definition. | `SHOW COLUMNS` on the table, which the emitter’s `INSERT` privilege implies. [ClickHouse SHOW privileges](https://clickhouse.com/docs/sql-reference/statements/grant#show) |
 | `BIGQUERY TABLE` | The emitter verifies the literal table in the configured project and dataset with a read-only REST `tables.get` call on resume, reconnect, schema mismatch, or after a confirmed response reports `updated_schema`. It validates table kind, mapped columns, modes, lengths, decimal precision/scale, nested `RECORD`/`STRUCT` depth (at most 15), and unmapped column omission rules, and compiles a self-contained proto2 `DescriptorProto`. | `bigquery.tables.get` for verification and `bigquery.tables.updateData` on the target table's `_default` stream for appends. No query job permission is required. |
 | `MYSQL TABLE` | The emitter prepares its insert for one row, which the server answers as it would the insert without storing anything, and keeps that until an insert's answer says the setup is wrong. When the answer is a missing column, it reads the table's columns from `information_schema.COLUMNS` to name it. | The insert's own privileges: `INSERT` on the table or on its mapped columns, and `UPDATE` under `ON CONFLICT`. Naming a missing column reads only the columns the client may see. |
@@ -6487,10 +6532,10 @@ The BSON construction check separately declares its exact semantic record/config
 it does not classify network or server failures as validation outcomes. HTTP response parsing
 retains its UTF-8 and numeric parsing causes beneath the response-head failure.
 
-A Snowflake failure retains the service's code and SQLSTATE, or the HTTP status of a request that
-was refused before a statement ran. The message in such an answer can repeat a value of a row, so
-it is neither kept nor read. An answer that names its statement but does not say how it ended leaves
-the statement's handle in the report, where the runner finds it for the next attempt.
+A Snowflake failure retains the service's code and SQLSTATE and, for a request that was refused
+before a statement ran, the HTTP status. The message in such an answer can repeat a value of a row,
+so it is neither kept nor read. An answer that names its statement but does not say how it ended
+leaves the statement's handle in the report, where the runner finds it for the next attempt.
 
 A MySQL mapped column that the emitter cannot bind fails the whole publish with its exact column
 and Arrow type retained beneath the publish context. It is not a per-record rejection. A mapping

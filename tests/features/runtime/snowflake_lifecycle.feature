@@ -71,15 +71,15 @@ Feature: Changes around a running Snowflake insert
       | device | value |
       | 1      | 20.25 |
     Then within "30s" Snowflake is running 1 insert
-    # Two lookups of the table and the insert. Labels change nothing about how an entity runs, so
-    # they add no statement and no connection.
+    # The question whether a statement commits itself, two lookups of the table and the insert.
+    # Labels change nothing about how an entity runs, so they add no statement and no connection.
     When these Plexus commands are executed on the leader node
       """
       SET LABELS ON EMITTER archive_readings { 'owner' = 'Platform' };
       SET LABELS ON CLIENT readings_writer { 'owner' = 'Platform' };
       """
     Then batch "running" remains pending for "200ms"
-    And Snowflake received 3 statements
+    And Snowflake received 4 statements
     Given client "operator" is connected to the leader node
     And the next entity drain waiting for an emitter in domain "{{domain}}" is observed
     When client "operator" begins executing these Plexus commands in the background

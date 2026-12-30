@@ -122,6 +122,70 @@ Feature: Rows that Snowflake does not simply confirm
       | 1            |
       | 3            |
 
+  # The SQL API needs AUTOCOMMIT to be TRUE. Without it, Snowflake could answer that an insert stored
+  # its rows and take them back afterwards, so the emitter writes nothing.
+  Scenario Outline: A Snowflake user whose statements do not commit themselves gets no rows on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And Snowflake table "Measurements" exists with columns
+      | name   | type         |
+      | Device | NUMBER(19,0) |
+      | Value  | NUMBER(6,2)  |
+    And AUTOCOMMIT is FALSE for the Snowflake user
+    And node "node-1" has the Snowflake sign-in in resource directory "writer_identity_path"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE writer_identity;
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE writer_identity VERSION "{{writer_identity_path}}";
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      {{intake}}
+      CREATE SNOWFLAKE CLIENT readings_writer MAX REQUESTS 4
+        MOUNT writer_identity VERSION 1
+        CONFIG {
+          endpoint = '{{snowflake_endpoint}}', {{names}}, {{files}},
+          connect_timeout_ms = 5000, status_interval_ms = 250
+        }
+        EMITTER { timeout_ms = 30000 };
+      CREATE SNOWFLAKE TABLE EMITTER archive_readings FROM readings
+        TO readings_writer TABLE 'Measurements'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+          VALUES { 'Device' = input.device, 'Value' = input.value }
+        BATCH MAX MESSAGES 1000 MAX SIZE 512KiB FLUSH IMMEDIATE;
+      START;
+      """
+    Given client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "device I64, value DECIMAL< 6, 2 >"
+    And producer "measurements" submits batch "held" with rows
+      | device | value |
+      | 7      | 20.25 |
+    Then within "30s" DESCRIBE EMITTER "archive_readings" on the leader node contains
+      """
+      misconfigured: table 'Measurements' cannot be used as configured: AUTOCOMMIT is FALSE for the client's user, and the SQL API needs it to be TRUE
+      """
+    And batch "held" remains pending for "200ms"
+    And Snowflake received 0 inserts
+    When the administrator sets AUTOCOMMIT to TRUE for the Snowflake user
+    Then batch "held" completes
+    And within "30s" DESCRIBE EMITTER "archive_readings" on the leader node contains
+      """
+      misconfigured: -
+      """
+    And the Snowflake table "Measurements" eventually holds exactly these rows of "Device, Value"
+      """
+      7 | 20.25
+      """
+    And Snowflake received 1 insert
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # The emitter remembers the definition it checked and does not read it before every insert. So each
   # insert carries that definition, and stores nothing when the table has another one by then.
   Scenario Outline: A Snowflake table changed after its check never gets a rounded value on <cluster_size> nodes
@@ -303,6 +367,116 @@ Feature: Rows that Snowflake does not simply confirm
       7 | 20.25
       8 | 18.50
       """
+    And Snowflake received the unanswered insert again, unchanged and under its request ID
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # Snowflake names a statement as soon as it has it. So the emitter can end an insert that takes
+  # longer than timeout_ms, and it learns from Snowflake that the insert stored nothing.
+  Scenario Outline: A Snowflake insert that outlasts timeout_ms is cancelled and its rows are written anew on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And Snowflake table "Measurements" exists with columns
+      | name   | type         |
+      | Device | NUMBER(19,0) |
+      | Value  | NUMBER(6,2)  |
+    And the next Snowflake insert keeps running until it is cancelled
+    And node "node-1" has the Snowflake sign-in in resource directory "writer_identity_path"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE writer_identity;
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE writer_identity VERSION "{{writer_identity_path}}";
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      {{intake}}
+      CREATE SNOWFLAKE CLIENT readings_writer MAX REQUESTS 4
+        MOUNT writer_identity VERSION 1
+        CONFIG {
+          endpoint = '{{snowflake_endpoint}}', {{names}}, {{files}},
+          connect_timeout_ms = 5000, status_interval_ms = 250
+        }
+        EMITTER { timeout_ms = 2000 };
+      CREATE SNOWFLAKE TABLE EMITTER archive_readings FROM readings
+        TO readings_writer TABLE 'Measurements'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+          VALUES { 'Device' = input.device, 'Value' = input.value }
+        BATCH MAX MESSAGES 1000 MAX SIZE 512KiB FLUSH IMMEDIATE;
+      START;
+      """
+    Given client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "device I64, value DECIMAL< 6, 2 >"
+    And producer "measurements" submits batch "slow" with rows
+      | device | value |
+      | 7      | 20.25 |
+    Then within "30s" Snowflake is asked to cancel 1 statement
+    And batch "slow" completes
+    And the Snowflake table "Measurements" eventually holds exactly these rows of "Device, Value"
+      """
+      7 | 20.25
+      """
+    And Snowflake received 2 inserts
+    And Snowflake received every insert once
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # Snowflake refuses the repeated request because the role lost the warehouse. That says nothing
+  # about the first request, which had stored the row.
+  Scenario Outline: A refused question about an unanswered Snowflake insert does not count as its answer on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And Snowflake table "Measurements" exists with columns
+      | name   | type         |
+      | Device | NUMBER(19,0) |
+      | Value  | NUMBER(6,2)  |
+    And the connection ends before the answer to the next Snowflake insert arrives
+    And Snowflake refuses the next insert with HTTP status 422, code "390201" and a wait of 0 seconds
+    And node "node-1" has the Snowflake sign-in in resource directory "writer_identity_path"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE writer_identity;
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE writer_identity VERSION "{{writer_identity_path}}";
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      {{intake}}
+      CREATE SNOWFLAKE CLIENT readings_writer MAX REQUESTS 4
+        MOUNT writer_identity VERSION 1
+        CONFIG {
+          endpoint = '{{snowflake_endpoint}}', {{names}}, {{files}},
+          connect_timeout_ms = 5000, status_interval_ms = 250
+        }
+        EMITTER { timeout_ms = 30000 };
+      CREATE SNOWFLAKE TABLE EMITTER archive_readings FROM readings
+        TO readings_writer TABLE 'Measurements'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+          VALUES { 'Device' = input.device, 'Value' = input.value }
+        BATCH MAX MESSAGES 1000 MAX SIZE 512KiB FLUSH IMMEDIATE;
+      START;
+      """
+    Given client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "device I64, value DECIMAL< 6, 2 >"
+    And producer "measurements" submits batch "unanswered" with rows
+      | device | value |
+      | 7      | 20.25 |
+    Then batch "unanswered" completes
+    And the Snowflake table "Measurements" eventually holds exactly these rows of "Device, Value"
+      """
+      7 | 20.25
+      """
+    And Snowflake received 3 inserts
     And Snowflake received the unanswered insert again, unchanged and under its request ID
 
     Examples:

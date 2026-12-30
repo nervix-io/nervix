@@ -22,8 +22,6 @@ use std::borrow::Cow;
 
 #[cfg(feature = "arrow")]
 use arrow_schema::{DataType, TimeUnit};
-#[cfg(feature = "arrow")]
-use meticulous::OptionExt as _;
 
 use crate::{DecimalType, ParseAsType};
 
@@ -161,6 +159,8 @@ impl<'a> InferredPosition<'a> {
     /// The position of the innermost scalar of `data_type`, or absence for an Arrow type no Nervix
     /// type takes.
     fn of(data_type: &'a DataType) -> Option<Self> {
+        use meticulous::OptionExt as _;
+
         let mut list_levels = 0_usize;
         let mut current = data_type;
         loop {
