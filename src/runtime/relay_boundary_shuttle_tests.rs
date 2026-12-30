@@ -22,7 +22,7 @@
 
 use std::num::{NonZeroU16, NonZeroU64};
 
-use nervix_model_harness::shuttle::check_interleavings;
+use nervix_model_harness::shuttle::{check_interleavings, check_spinning_interleavings};
 use nervix_models::ResolvedParametrizerPartitions;
 use nervix_primitives::{
     sync::oneshot,
@@ -1342,7 +1342,9 @@ fn shuttle_a_drop_racing_a_cut_batch_counts_each_message_once() {
 /// its batch, and delivers it to exactly one of the two consumers.
 #[test]
 fn shuttle_unplaced_and_replaced_consumer_races_owner_fanout() {
-    check_interleavings(|| {
+    // Waiting on an unplaced consumer renews acknowledgements on a periodic timer, which yields
+    // without blocking under Shuttle, so explore with random and PCT schedules rather than DFS.
+    check_spinning_interleavings(|| {
         shuttle::future::block_on(async {
             let relay = Arc::new(RelayUnderTest::with_places(nonzero!(2usize)));
             let mut old_consumer = relay.reader("sink", AckMode::Attached);

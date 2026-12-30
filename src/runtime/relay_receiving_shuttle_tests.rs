@@ -117,7 +117,7 @@ impl RelayOwnedElsewhere {
             relay: self.relay.clone(),
             unit: Unit::SINGLE,
             branch: None,
-            key: None,
+            key: BranchKey::to_remote_key(&None),
             batch_ipc: crate::runtime_schema::granted_relay_body(
                 self.runtime.executor(),
                 Vec::new(),

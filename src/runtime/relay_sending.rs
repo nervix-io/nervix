@@ -211,21 +211,29 @@ pub(super) struct PausedRoutedEntry {
 async fn wait_for_unplaced_or_stopping(
     unplaced_changes: &mut watch::Receiver<u64>,
     domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
+    keepalive: Option<(&SharedRemoteAckTiming, &RelayRecordBatch)>,
 ) {
-    match domain_stopping {
-        Some(stopping) => {
-            nervix_primitives::select! {
-                biased;
-                _ = unplaced_changes.changed() => {}
-                _ = stopping.wait_for(|state| *state != DomainStopping::Nowhere) => {}
+    let wait = async {
+        match domain_stopping {
+            Some(stopping) => {
+                nervix_primitives::select! {
+                    biased;
+                    _ = unplaced_changes.changed() => {}
+                    _ = stopping.wait_for(|state| *state != DomainStopping::Nowhere) => {}
+                }
+            }
+            None => {
+                unplaced_changes.changed().await.discarded(
+                    "closing the unplaced-reader watch means the relay unit ended; the caller \
+                     re-checks its route on the next iteration",
+                );
             }
         }
-        None => {
-            unplaced_changes.changed().await.discarded(
-                "closing the unplaced-reader watch means the relay unit ended; the caller \
-                 re-checks its route on the next iteration",
-            );
-        }
+    };
+    if let Some((timing, batch)) = keepalive {
+        timing.keep_alive_while_pending(batch, wait).await;
+    } else {
+        wait.await;
     }
 }
 
@@ -235,12 +243,17 @@ impl<'part> Entrance<'part, '_> {
         &self,
         services: &RelayBoundaryServices,
     ) -> Result<Entered, NotEntered> {
-        let entry = self.enter().await?;
+        let unplaced_keepalive =
+            matches!(self.sender, Sender::Producer(_)).then_some(&services.remote_ack_timing);
+        let entry = self.enter(unplaced_keepalive).await?;
         self.store(services, entry)
     }
 
     /// Waits for the batch's turn and then for the gates.
-    pub(super) async fn enter(&self) -> Result<Entry<'part>, NotEntered> {
+    pub(super) async fn enter(
+        &self,
+        unplaced_keepalive: Option<&SharedRemoteAckTiming>,
+    ) -> Result<Entry<'part>, NotEntered> {
         let unit = self.part.unit();
         let held_messages = unit.relay().held_messages();
         let mut waiting = None;
@@ -315,6 +328,7 @@ impl<'part> Entrance<'part, '_> {
                             self.while_wanted(wait_for_unplaced_or_stopping(
                                 &mut unplaced_changes,
                                 domain_stopping.as_mut(),
+                                unplaced_keepalive.map(|timing| (timing, self.batch)),
                             ))
                             .await?;
                             continue;
@@ -345,7 +359,7 @@ impl<'part> Entrance<'part, '_> {
         &self,
         span: RelayMessageSpan,
     ) -> Result<PausedRoutedEntry, NotEntered> {
-        let entry = self.enter().await?;
+        let entry = self.enter(None).await?;
         let unit = self.part.unit();
         let reached = self.who_gets_it()?;
         let held_messages = unit.relay().held_messages();
@@ -660,10 +674,16 @@ impl RelayBoundaryServices {
                 sender: Sender::Producer(sending.producer),
             };
             let mut entry = std::pin::pin!(entrance.pass(self));
-            let entered = self
-                .remote_ack_timing
-                .keep_alive_while_pending(sending.batch, entry.as_mut())
-                .await;
+            let entered = if left.is_some() {
+                // The unit moved here after its former owner took the batch's other rows. The
+                // producer's share of those goes on as well until the rest has its place, and
+                // nobody but this node can speak for it.
+                self.remote_ack_timing
+                    .keep_alive_while_pending(sending.batch, entry.as_mut())
+                    .await
+            } else {
+                entry.await
+            };
             let refusal = match entered {
                 // The producer counts the batch among its own work until it answered its share.
                 Ok(entered) => {

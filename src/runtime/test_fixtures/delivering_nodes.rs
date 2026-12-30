@@ -185,6 +185,7 @@ impl DeliveringNode {
 
 impl TakenBatch {
     /// Extracts a relay batch from an envelope the receiving transport handed its application.
+    #[cfg(not(feature = "shuttle"))]
     pub(in crate::runtime) fn from_received(
         received: nervix_interconnect::ReceivedEnvelope,
     ) -> Self {
@@ -201,6 +202,7 @@ impl TakenBatch {
     }
 
     /// Admits the batch and delivers its admission acknowledgement directly to `sender`.
+    #[cfg(not(feature = "shuttle"))]
     pub(in crate::runtime) fn admit_to(&self, sender: &Runtime) {
         assert_eq!(self.admission.admit(), RelayAdmissionDecision::Admitted);
         let registration = self
@@ -213,6 +215,7 @@ impl TakenBatch {
 
     /// Decides to admit the batch without telling its sender, and says whether the batch was still
     /// there to admit.
+    #[cfg(not(feature = "shuttle"))]
     pub(in crate::runtime) fn decide(self) -> RelayAdmissionDecision {
         self.admission.admit()
     }
