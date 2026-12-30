@@ -4239,7 +4239,8 @@ branch's own part narrows it to the key ([Branch Ownership
 06](https://app.clickup.com/t/86bd1z3bd)).
 
 The registered `materialized-publication-lifetimes` property exercises bounded updates, captures,
-deletes and rebinding, then restores every captured schema, logical value, watermark and branch.
+deletes and rebinding, then restores every captured schema, logical value, watermark and branch, and
+requires that the node which keeps them saves the same bytes.
 Production-owner Shuttle checks cover update/capture, eviction/recreation, assignment replacement
 and required-wait registration without a polling timer. The Loom invariant
 `server.state-assignment.drained-publication` proves the synchronous admission drain observes
