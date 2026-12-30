@@ -40,8 +40,8 @@ Feature: Each branch of a relay holds back only its own senders
       CREATE JUNCTION split FROM orders PARAMETRIZED BY by_tenant
         TO acme_orders INHERIT ALL WHERE input.tenant = 'acme' FLUSH IMMEDIATE
         TO globex_orders INHERIT ALL WHERE input.tenant = 'globex' FLUSH IMMEDIATE;
-      CREATE HTTP CLIENT acme_api CONFIG { 'endpoint' = '{{http_receiver.acme}}', 'timeout_ms' = 600000 };
-      CREATE HTTP CLIENT globex_api CONFIG { 'endpoint' = '{{http_receiver.globex}}', 'timeout_ms' = 600000 };
+      CREATE HTTP CLIENT acme_api CONFIG { endpoint = '{{http_receiver.acme}}', timeout_ms = 600000 };
+      CREATE HTTP CLIENT globex_api CONFIG { endpoint = '{{http_receiver.globex}}', timeout_ms = 600000 };
       CREATE HTTP REQUEST EMITTER acme_out FROM acme_orders ATTACHED
         TO acme_api METHOD 'POST' PATH '/orders'
           ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
@@ -113,8 +113,8 @@ Feature: Each branch of a relay holds back only its own senders
       CREATE JUNCTION split FROM orders PARAMETRIZED BY by_tenant
         TO acme_orders INHERIT ALL WHERE input.tenant = 'acme' FLUSH IMMEDIATE
         TO globex_orders INHERIT ALL WHERE input.tenant = 'globex' FLUSH IMMEDIATE;
-      CREATE HTTP CLIENT acme_api CONFIG { 'endpoint' = '{{http_receiver.acme}}', 'timeout_ms' = 600000 };
-      CREATE HTTP CLIENT globex_api CONFIG { 'endpoint' = '{{http_receiver.globex}}', 'timeout_ms' = 600000 };
+      CREATE HTTP CLIENT acme_api CONFIG { endpoint = '{{http_receiver.acme}}', timeout_ms = 600000 };
+      CREATE HTTP CLIENT globex_api CONFIG { endpoint = '{{http_receiver.globex}}', timeout_ms = 600000 };
       CREATE HTTP REQUEST EMITTER acme_out FROM acme_orders ATTACHED
         TO acme_api METHOD 'POST' PATH '/orders'
           ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
@@ -181,8 +181,8 @@ Feature: Each branch of a relay holds back only its own senders
       CREATE JUNCTION split FROM orders PARAMETRIZED BY by_tenant
         TO acme_orders INHERIT ALL WHERE input.tenant = 'acme' FLUSH IMMEDIATE
         TO globex_orders INHERIT ALL WHERE input.tenant = 'globex' FLUSH IMMEDIATE;
-      CREATE HTTP CLIENT acme_api CONFIG { 'endpoint' = '{{http_receiver.acme}}', 'timeout_ms' = 600000 };
-      CREATE HTTP CLIENT globex_api CONFIG { 'endpoint' = '{{http_receiver.globex}}', 'timeout_ms' = 600000 };
+      CREATE HTTP CLIENT acme_api CONFIG { endpoint = '{{http_receiver.acme}}', timeout_ms = 600000 };
+      CREATE HTTP CLIENT globex_api CONFIG { endpoint = '{{http_receiver.globex}}', timeout_ms = 600000 };
       CREATE HTTP REQUEST EMITTER acme_out FROM acme_orders ATTACHED
         TO acme_api METHOD 'POST' PATH '/orders'
           ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
@@ -241,7 +241,7 @@ Feature: Each branch of a relay holds back only its own senders
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH EACH 1m MAX BATCH SIZE 1B;
-      CREATE HTTP CLIENT orders_api CONFIG { 'endpoint' = '{{http_receiver.orders}}', 'timeout_ms' = 600000 };
+      CREATE HTTP CLIENT orders_api CONFIG { endpoint = '{{http_receiver.orders}}', timeout_ms = 600000 };
       CREATE HTTP REQUEST EMITTER orders_out FROM orders ATTACHED
         TO orders_api METHOD 'POST' PATH '/orders'
           ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
@@ -326,7 +326,7 @@ Feature: Each branch of a relay holds back only its own senders
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH EACH 1m MAX BATCH SIZE 1B;
-      CREATE HTTP CLIENT orders_api CONFIG { 'endpoint' = '{{http_receiver.orders}}', 'timeout_ms' = 600000 };
+      CREATE HTTP CLIENT orders_api CONFIG { endpoint = '{{http_receiver.orders}}', timeout_ms = 600000 };
       CREATE HTTP REQUEST EMITTER orders_out FROM orders ATTACHED
         TO orders_api METHOD 'POST' PATH '/orders'
           ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED

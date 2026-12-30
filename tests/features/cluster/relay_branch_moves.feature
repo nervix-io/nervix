@@ -123,7 +123,7 @@ Feature: A planned change holds and moves a relay's branches and refuses nothing
         MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING incoming_codec
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
-      CREATE HTTP CLIENT orders_api CONFIG { 'endpoint' = '{{http_receiver.orders}}', 'timeout_ms' = 600000 };
+      CREATE HTTP CLIENT orders_api CONFIG { endpoint = '{{http_receiver.orders}}', timeout_ms = 600000 };
       CREATE HTTP REQUEST EMITTER orders_out FROM orders ATTACHED
         TO orders_api METHOD 'POST' PATH '/orders'
           ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
@@ -188,7 +188,7 @@ Feature: A planned change holds and moves a relay's branches and refuses nothing
         MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 10ms ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING incoming_codec
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
-      CREATE HTTP CLIENT orders_api CONFIG { 'endpoint' = '{{http_receiver.orders}}', 'timeout_ms' = 600000 };
+      CREATE HTTP CLIENT orders_api CONFIG { endpoint = '{{http_receiver.orders}}', timeout_ms = 600000 };
       CREATE HTTP REQUEST EMITTER orders_out FROM orders ATTACHED
         TO orders_api METHOD 'POST' PATH '/orders'
           ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
@@ -249,7 +249,7 @@ Feature: A planned change holds and moves a relay's branches and refuses nothing
           FLUSH IMMEDIATE;
       CREATE JUNCTION both FROM east, west PARAMETRIZED BY by_tenant
         TO readings INHERIT ALL FLUSH IMMEDIATE;
-      CREATE HTTP CLIENT readings_api CONFIG { 'endpoint' = '{{http_receiver.readings}}', 'timeout_ms' = 600000 };
+      CREATE HTTP CLIENT readings_api CONFIG { endpoint = '{{http_receiver.readings}}', timeout_ms = 600000 };
       CREATE HTTP REQUEST EMITTER readings_out FROM readings ATTACHED
         TO readings_api METHOD 'POST' PATH '/readings'
           ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED

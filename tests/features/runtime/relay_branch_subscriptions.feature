@@ -31,7 +31,7 @@ Feature: A session subscription reads a relay's branches without keeping any of 
         MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
-      CREATE HTTP CLIENT orders_api CONFIG { 'endpoint' = '{{http_receiver.orders}}', 'timeout_ms' = 600000 };
+      CREATE HTTP CLIENT orders_api CONFIG { endpoint = '{{http_receiver.orders}}', timeout_ms = 600000 };
       CREATE HTTP REQUEST EMITTER orders_out FROM orders ATTACHED
         TO orders_api METHOD 'POST' PATH '/orders'
           ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
@@ -92,7 +92,7 @@ Feature: A session subscription reads a relay's branches without keeping any of 
         MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
-      CREATE HTTP CLIENT orders_api CONFIG { 'endpoint' = '{{http_receiver.orders}}', 'timeout_ms' = 600000 };
+      CREATE HTTP CLIENT orders_api CONFIG { endpoint = '{{http_receiver.orders}}', timeout_ms = 600000 };
       CREATE HTTP REQUEST EMITTER orders_out FROM orders ATTACHED
         TO orders_api METHOD 'POST' PATH '/orders'
           ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
@@ -158,7 +158,7 @@ Feature: A session subscription reads a relay's branches without keeping any of 
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
       CREATE JUNCTION pass_on FROM orders PARAMETRIZED BY by_tenant
         TO passed_orders INHERIT ALL FLUSH IMMEDIATE;
-      CREATE HTTP CLIENT orders_api CONFIG { 'endpoint' = '{{http_receiver.orders}}', 'timeout_ms' = 600000 };
+      CREATE HTTP CLIENT orders_api CONFIG { endpoint = '{{http_receiver.orders}}', timeout_ms = 600000 };
       CREATE HTTP REQUEST EMITTER orders_out FROM passed_orders ATTACHED
         TO orders_api METHOD 'POST' PATH '/orders'
           ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
@@ -227,7 +227,7 @@ Feature: A session subscription reads a relay's branches without keeping any of 
         MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO other_orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
-      CREATE HTTP CLIENT orders_api CONFIG { 'endpoint' = '{{http_receiver.orders}}', 'timeout_ms' = 600000 };
+      CREATE HTTP CLIENT orders_api CONFIG { endpoint = '{{http_receiver.orders}}', timeout_ms = 600000 };
       CREATE HTTP REQUEST EMITTER orders_out FROM orders ATTACHED
         TO orders_api METHOD 'POST' PATH '/orders'
           ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
