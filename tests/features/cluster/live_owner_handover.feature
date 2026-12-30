@@ -233,7 +233,8 @@ Feature: A live node that was declared gone hands over the work it holds rows fo
       relay="handover_input"
       """
     # The next keeper of the branch list has to know the branches before the loss.
-    When these Plexus commands are executed on the leader node
+    Given client "checkpoint" is connected to the leader node
+    When client "checkpoint" executes these Plexus commands
       """
       SYNC IN MEMORY TO ALL REPLICAS CANCEL AFTER 60s;
       """

@@ -273,7 +273,8 @@ Feature: Deduplicator state replication
       "tenant":"beta" | "visit":1
       """
     # Save both branches on the replica before acme is evicted.
-    When these Plexus commands are executed on the leader node
+    Given client "checkpoint" is connected to the leader node
+    When client "checkpoint" executes these Plexus commands
       """
       SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
       """
@@ -293,7 +294,7 @@ Feature: Deduplicator state replication
       """
       DESCRIBE RELAY visits WHERE (tenant = 'acme');
       """
-    When these Plexus commands are executed on the leader node
+    When client "checkpoint" executes these Plexus commands
       """
       SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
       """
