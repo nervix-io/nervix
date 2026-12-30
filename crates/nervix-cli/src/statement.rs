@@ -666,7 +666,7 @@ impl<'a> PrintedOutcome<'a> {
     /// The lines printed for the outcome ahead of its diagnostics.
     fn summary(&self) -> Vec<String> {
         match &self.disposition {
-            CommandDisposition::Completed { .. } => {
+            CommandDisposition::Completed { .. } | CommandDisposition::Unchanged => {
                 if self.message.is_empty() {
                     return Vec::new();
                 }
@@ -683,6 +683,8 @@ impl<'a> PrintedOutcome<'a> {
             CommandDisposition::Failed
             | CommandDisposition::UserNotFound(_)
             | CommandDisposition::PasswordProfileRefused(_)
+            | CommandDisposition::UserAccessSelfTarget(_)
+            | CommandDisposition::LastEnabledUser
             | CommandDisposition::TransactionDetached { .. }
             | CommandDisposition::TransactionTakenOver { .. }
             | CommandDisposition::ExecutionReferenceConflict(_)
@@ -711,7 +713,7 @@ fn print_outcome(outcome: &PrintedOutcome<'_>, query_source: &str) {
         emit_terminal_line(line);
     }
     match outcome.disposition {
-        CommandDisposition::Completed { .. } => {}
+        CommandDisposition::Completed { .. } | CommandDisposition::Unchanged => {}
         CommandDisposition::OutcomeUnknown(_) => {
             if !outcome.diagnostics.is_empty() {
                 print_diagnostics("remote", query_source, outcome.diagnostics);
@@ -720,6 +722,8 @@ fn print_outcome(outcome: &PrintedOutcome<'_>, query_source: &str) {
         CommandDisposition::Failed
         | CommandDisposition::UserNotFound(_)
         | CommandDisposition::PasswordProfileRefused(_)
+        | CommandDisposition::UserAccessSelfTarget(_)
+        | CommandDisposition::LastEnabledUser
         | CommandDisposition::NotLeader(_)
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }

@@ -59,6 +59,7 @@ Usage:
   just chaos run missed-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-inherited-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run lost-list-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -217,6 +218,7 @@ prerequisite-refusal  A follower restarted with a Raft heartbeat outside the com
                       keep serving, then restored (three-node)
 credential-renewal  SIGHUP file reloads under load: unchanged files, interconnect credentials renewed
 password-rotation   An election and account password replacement under continuous traffic
+user-access         An election, account suspension, and re-enablement under continuous traffic
                     in place from the run's authority, held until the signal and then presented to
                     new handshakes, and a key that does not match its certificate, refused while the
                     node keeps its files, then corrected; judged strictly: no restart, leadership or
@@ -360,6 +362,10 @@ missed-inherited-move  Branches that their producer writes to other partitions o
                        cluster, and that node's return, judged by exact result ledgers (three-node)
 missed-rows  A SHOW and a DELETE of a relay's materialized rows while the node with the rows has not
              heard where a branch went, judged by the exact rows shown, deleted and left (three-node)
+lost-list-owner  A SHOW and a DELETE of a relay's materialized rows after the server with a new
+                 partition's list is lost for good before its replica has a moved branch, while the
+                 next owner's periodic scan is an hour away, judged by the exact rows shown, deleted
+                 and left (three-node)
 replaced-owner  A window whose node is paused until another one replaces it, which returns as the
                 replica of its successor and takes over again once that one is lost, judged by an
                 exact result ledger (three-node)
@@ -646,8 +652,8 @@ case "${command_name}" in
             hostname-handover | drained-expiry)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | password-rotation \
-                | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys | missed-move | missed-inherited-move | missed-rows)
+            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | password-rotation | user-access \
+                | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys | missed-move | missed-inherited-move | missed-rows | lost-list-owner)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             moved-timers | claimed-timers | stopped-timers | unplaced-reader | prometheus-exposition)

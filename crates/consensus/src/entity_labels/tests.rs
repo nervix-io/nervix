@@ -85,6 +85,7 @@ fn publication(
         )
         .assured("the synthetic credential has a bounded cost"),
         labels,
+        status: nervix_models::UserAccessStatus::Enabled,
     });
     state.parameters = Some(ClusterParameterRecord {
         revision: policy_revision,

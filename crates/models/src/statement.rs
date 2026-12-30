@@ -71,6 +71,7 @@ pub enum Statement {
     CreateDomain(CreateStatement<CreateDomain>),
     CreateUser(CreateStatement<CreateUser>),
     SetUserPassword(SetUserPassword),
+    SetUserAccess(crate::SetUserAccess),
     ShowUsers(crate::ShowUsers),
     ShowCurrentUser(crate::ShowCurrentUser),
     DescribeUser(crate::DescribeUser),
@@ -239,6 +240,7 @@ impl Statement {
             | Self::CreateDomain(_)
             | Self::CreateUser(_)
             | Self::SetUserPassword(_)
+            | Self::SetUserAccess(_)
             | Self::ShowUsers(_)
             | Self::ShowCurrentUser(_)
             | Self::DescribeUser(_)

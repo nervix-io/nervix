@@ -1166,6 +1166,11 @@ impl ParametrizerPartitionService {
         self.decisions.subscribe()
     }
 
+    /// Watches incremental branch creations applied to this node's view of the partition.
+    pub(super) fn creations(&self) -> watch::Receiver<u64> {
+        self.created.subscribe()
+    }
+
     fn drains(&self) -> watch::Receiver<u64> {
         self.drains.subscribe()
     }

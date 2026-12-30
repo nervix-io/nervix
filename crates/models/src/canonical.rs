@@ -962,6 +962,7 @@ impl Statement {
                 change.name.as_str(),
                 string_literal(&change.password),
             )),
+            Self::SetUserAccess(change) => Ok(change.to_canonical_plexus()),
             Self::CreateResource(create) => {
                 let modifier = if create.if_not_exists {
                     "IF NOT EXISTS "

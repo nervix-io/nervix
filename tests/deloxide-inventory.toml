@@ -976,6 +976,7 @@ tags = [
   "@staging_room",
   "@password_credentials",
   "@password_rotation",
+  "@user_access",
   "@client_ingestor_alter_drain",
   "@syslog_suspend_handoff",
   "@syslog_listener_rebind",
@@ -8050,6 +8051,12 @@ workloads = [
   "scenario.password-replacement-restore",
   "stress.password-rotation",
   "stress.password-replacement-restore",
+  "scenario.user-access-suspend-restore",
+  "stress.user-access-suspend-restore",
+  "scenario.user-access-mutual-disable",
+  "stress.user-access-mutual-disable",
+  "scenario.user-access-restore-safety",
+  "stress.user-access-restore-safety",
 ]
 
 [[workload]]
@@ -8090,6 +8097,66 @@ id = "stress.password-replacement-restore"
 invariant = "A skipped user keeps its session and replacing a user ends only the sessions that used its previous password."
 invocation = "stress-restore-scenarios"
 scenario = "Replacing a restored password ends the matching sessions"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Disabling and re-enabling an account with open gRPC, console, and backpressured sessions, a held transaction, label edits, create-if-absent, and password reset reach the tracked applied-state and credential locks on one and three nodes."
+examples = 2
+feature = "tests/features/cluster/user_access.feature"
+id = "scenario.user-access-suspend-restore"
+invariant = "Disabling a user ends its sessions without losing its credential, ownership, or labels, and re-enabling requires a fresh sign-in."
+invocation = "scenarios"
+scenario = "Another login suspends and restores Sam without changing the account"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: disabling and re-enabling an account reach the tracked applied-state, credential, and in-flight cancellation locks."
+examples = 2
+feature = "tests/features/cluster/user_access.feature"
+id = "stress.user-access-suspend-restore"
+invariant = "Disabling a user ends its sessions without losing its credential, ownership, or labels, and re-enabling requires a fresh sign-in."
+invocation = "stress-scenarios"
+scenario = "Another login suspends and restores Sam without changing the account"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Disabling the initial bootstrap user across restart and racing mutual disables between two administrators reach the tracked applied-state and credential locks on one and three nodes."
+examples = 2
+feature = "tests/features/cluster/user_access.feature"
+id = "scenario.user-access-mutual-disable"
+invariant = "Disabling the bootstrap user survives restart and concurrent mutual disables always leave at least one enabled administrator."
+invocation = "scenarios"
+scenario = "Two administrators cannot disable each other and leave no login"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: bootstrap suspension across restart and concurrent mutual disables reach the tracked consensus and credential locks."
+examples = 2
+feature = "tests/features/cluster/user_access.feature"
+id = "stress.user-access-mutual-disable"
+invariant = "Disabling the bootstrap user survives restart and concurrent mutual disables always leave at least one enabled administrator."
+invocation = "stress-scenarios"
+scenario = "Two administrators cannot disable each other and leave no login"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Cluster and domain backup/restore with disabled users under FAIL, SKIP, and REPLACE (including self-disable refusal and credential-only self-replace) reach the tracked backup, restore, and credential locks on one and three nodes."
+examples = 2
+feature = "tests/features/cluster/user_access.feature"
+id = "scenario.user-access-restore-safety"
+invariant = "Restoring users preserves archived access state, rejects self-disable and zero-enabled states before mutating any user, and leaves accounts untouched for domain archives."
+invocation = "scenarios"
+scenario = "Restoring suspended and active users enforces access safety rules"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: cluster and domain backup/restore with suspended and active users reach the tracked backup, restore, and credential locks."
+examples = 2
+feature = "tests/features/cluster/user_access.feature"
+id = "stress.user-access-restore-safety"
+invariant = "Restoring users preserves archived access state, rejects self-disable and zero-enabled states before mutating any user, and leaves accounts untouched for domain archives."
+invocation = "stress-restore-scenarios"
+scenario = "Restoring suspended and active users enforces access safety rules"
 selections = ["deloxide-stress-restore"]
 
 [[invocation]]

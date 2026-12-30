@@ -67,7 +67,7 @@ public final class Nervix {
         static Part of(int code) { return decode(values(), code); }
     }
     public enum Disposition implements Coded {
-        COMPLETED(1), FAILED(2), NOT_LEADER(3), TRANSACTION_DETACHED(4), TRANSACTION_TAKEN_OVER(5), OUTCOME_UNKNOWN(6), EXECUTION_REFERENCE_CONFLICT(7), EXECUTION_REFERENCE_EXPIRED(8), PREVIEW_STALE(9), USER_NOT_FOUND(10), PASSWORD_TOO_SHORT(11), PASSWORD_TOO_LONG(12);
+        COMPLETED(1), FAILED(2), NOT_LEADER(3), TRANSACTION_DETACHED(4), TRANSACTION_TAKEN_OVER(5), OUTCOME_UNKNOWN(6), EXECUTION_REFERENCE_CONFLICT(7), EXECUTION_REFERENCE_EXPIRED(8), PREVIEW_STALE(9), USER_NOT_FOUND(10), PASSWORD_TOO_SHORT(11), PASSWORD_TOO_LONG(12), UNCHANGED(13), USER_ACCESS_SELF_TARGET(14), LAST_ENABLED_USER(15);
         private final int code;
         Disposition(int code) { this.code = code; }
         public int code() { return code; }
@@ -314,7 +314,7 @@ public final class Nervix {
     }
     /** Effective access status of a committed cluster user account. */
     public enum UserAccessStatus implements Coded {
-        ENABLED(1);
+        ENABLED(1), DISABLED(2);
         private final int code;
         UserAccessStatus(int code) { this.code = code; }
         public int code() { return code; }
@@ -1537,7 +1537,11 @@ public final class Nervix {
                 for (int index = 0; index < entries.length; index += 2) {
                     String entryName = (String) entries[index];
                     String entryStatus = (String) entries[index + 1];
-                    UserAccessStatus status = "enabled".equals(entryStatus) ? UserAccessStatus.ENABLED : null;
+                    UserAccessStatus status = switch (entryStatus) {
+                        case "enabled" -> UserAccessStatus.ENABLED;
+                        case "disabled" -> UserAccessStatus.DISABLED;
+                        default -> null;
+                    };
                     if (status == null) throw new IllegalStateException("unknown user access status: " + entryStatus);
                     result.add(new UserDirectoryEntry(entryName, status));
                 }

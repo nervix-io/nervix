@@ -100,9 +100,9 @@ pub(super) struct OwnerTransition {
     /// How far this owner is with the claim catalog of each partition that may hold a key for it,
     /// where the count decides a key's place.
     catalogs: BTreeMap<Unit, ClaimCatalog>,
-    /// Whether this owner has finished reading the claim catalogs for an inherited count, where a
-    /// catalog names only keys another partition already gave to this one.
-    pub(super) catalog_done: bool,
+    /// How many passes over the claim catalogs of an inherited count were asked for, and which of
+    /// those passes finished with every cataloged key taken over.
+    inherited_catalog: InheritedCatalogDemand,
     /// When this owner first scanned for idle branches in the transition.
     first_scan: Option<Timestamp>,
     /// Whether a claimant took a key over from this partition since its last expiry scan.
@@ -113,6 +113,49 @@ pub(super) struct OwnerTransition {
     /// recovery starts from. So a claimant may have taken over any branch outside its place, and
     /// the partition that any other one came from may have yet to forget it.
     resumed: bool,
+}
+
+/// How many passes over the claim catalogs of an inherited count were asked for, and which of
+/// those passes finished with every cataloged key taken over.
+///
+/// Tracking pass numbers instead of one boolean keeps a takeover question that arrived while a pass
+/// was already reading or settling keys from being overwritten when that earlier pass finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InheritedCatalogDemand {
+    requested: u64,
+    completed: u64,
+}
+
+impl InheritedCatalogDemand {
+    fn initial(needed: bool) -> Self {
+        Self {
+            requested: u64::from(needed),
+            completed: 0,
+        }
+    }
+
+    fn request(&mut self) {
+        self.requested = self
+            .requested
+            .checked_add(1)
+            .assured("an owner reconciles inherited catalogs fewer than 2^64 times");
+    }
+
+    fn due(self) -> Option<u64> {
+        (self.requested > self.completed).then_some(self.requested)
+    }
+
+    fn complete(&mut self, pass: u64) {
+        self.completed = self.completed.max(pass);
+    }
+
+    fn mark_finished(&mut self) {
+        self.completed = self.requested;
+    }
+
+    fn is_finished(self) -> bool {
+        self.completed >= self.requested
+    }
 }
 
 /// How far a partition's owner is with the keys that another partition holds for it, as that one's
@@ -236,13 +279,14 @@ impl OwnerTransition {
         // once its producer shows where it lies. So a catalog names one only when it was given to
         // this partition before, and this owner has yet to learn of that. Where the count decides a
         // key's place, `catalogs` tracks each holder separately.
-        let catalog_done = !unit.is_current_unit() || !unit.needs_key_lookup();
+        let inherited_catalog =
+            InheritedCatalogDemand::initial(unit.is_current_unit() && unit.needs_key_lookup());
         Self {
             unit,
             keepers,
             holdings,
             catalogs,
-            catalog_done,
+            inherited_catalog,
             first_scan: None,
             gave_since_scan: false,
             resumed: false,
@@ -286,9 +330,34 @@ impl OwnerTransition {
         self.catalogs.insert(read.holder, catalog);
     }
 
+    /// Asks for a pass over the claim catalogs of an inherited count that begins after this call.
+    pub(super) fn request_inherited_catalog_pass(&mut self) {
+        self.inherited_catalog.request();
+    }
+
+    /// The pass number to record when an inherited-catalog reconciliation starting now finishes, or
+    /// nothing while no pass is due.
+    pub(super) fn due_inherited_catalog_pass(&self) -> Option<u64> {
+        self.inherited_catalog.due()
+    }
+
+    /// Records that the inherited-catalog pass started for `pass` finished with every cataloged key
+    /// taken over.
+    pub(super) fn finish_inherited_catalog_pass(&mut self, pass: u64) {
+        self.inherited_catalog.complete(pass);
+    }
+
+    pub(super) fn mark_inherited_catalogs_finished(&mut self) {
+        self.inherited_catalog.mark_finished();
+    }
+
+    fn inherited_catalogs_finished(&self) -> bool {
+        self.inherited_catalog.is_finished()
+    }
+
     #[cfg(test)]
     pub(super) fn has_finished_catalogs(&self) -> bool {
-        self.catalog_done
+        self.inherited_catalog.is_finished()
             && self
                 .catalogs
                 .values()
@@ -595,11 +664,11 @@ impl ParametrizerPartition {
         }
         let Some(former_transition) = &former.transition else {
             // Every key had its place before this change, so none was given to this partition.
-            transition.catalog_done = true;
+            transition.mark_inherited_catalogs_finished();
             return;
         };
-        if former_transition.catalog_done {
-            transition.catalog_done = true;
+        if former_transition.inherited_catalogs_finished() {
+            transition.mark_inherited_catalogs_finished();
         }
         let current_units = transition.unit.current.units();
         let mut gave = false;
@@ -661,7 +730,7 @@ impl ParametrizerPartition {
                 self.table.stage_given(key, given);
             }
         }
-        former_transition.catalog_done
+        former_transition.inherited_catalogs_finished()
     }
 }
 

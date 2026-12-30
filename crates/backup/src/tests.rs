@@ -95,6 +95,7 @@ fn users() -> UsersRecord {
                     210000, [249; 16], [249; 64],
                 )
                 .assured("the fixed credential has a bounded iteration count"),
+                status: nervix_models::UserAccessStatus::Disabled,
             },
             UserRecord {
                 labels: labels(),
@@ -103,6 +104,7 @@ fn users() -> UsersRecord {
                     210000, [39; 16], [39; 64],
                 )
                 .assured("the fixed credential has a bounded iteration count"),
+                status: nervix_models::UserAccessStatus::Enabled,
             },
         ],
     }

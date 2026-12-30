@@ -32,12 +32,16 @@ pub enum Disposition {
     UserNotFound = 10,
     PasswordTooShort = 11,
     PasswordTooLong = 12,
+    Unchanged = 13,
+    UserAccessSelfTarget = 14,
+    LastEnabledUser = 15,
 }
 
 impl From<&CommandDisposition> for Disposition {
     fn from(disposition: &CommandDisposition) -> Self {
         match disposition {
             CommandDisposition::Completed { .. } => Self::Completed,
+            CommandDisposition::Unchanged => Self::Unchanged,
             CommandDisposition::Failed => Self::Failed,
             CommandDisposition::UserNotFound(_) => Self::UserNotFound,
             CommandDisposition::PasswordProfileRefused(
@@ -46,6 +50,8 @@ impl From<&CommandDisposition> for Disposition {
             CommandDisposition::PasswordProfileRefused(
                 nervix_client_core::wire::PasswordProfileRefusal::TooLong,
             ) => Self::PasswordTooLong,
+            CommandDisposition::UserAccessSelfTarget(_) => Self::UserAccessSelfTarget,
+            CommandDisposition::LastEnabledUser => Self::LastEnabledUser,
             CommandDisposition::NotLeader(_) => Self::NotLeader,
             CommandDisposition::TransactionDetached { .. } => Self::TransactionDetached,
             CommandDisposition::TransactionTakenOver { .. } => Self::TransactionTakenOver,

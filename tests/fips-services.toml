@@ -30,7 +30,7 @@ parameters = [
   "equal_work_parameters",
 ]
 reason = "A login must verify a password without revealing whether an account exists. NIST SP 800-63B-4 section 3.1.1.2 is the written basis for PBKDF2 at a verifier; see the Service Coverage For Sign-In section of docs/src/cryptography.md."
-scope = "Credential creation for CREATE USER, ALTER USER SET PASSWORD and the default user, comparison with admitted credentials on replay, successful and failed login, and the equal-work dummy verification and padding, each within the module's approved PBKDF2 bounds."
+scope = "Credential creation for CREATE USER, ALTER USER SET PASSWORD and the default user, comparison with admitted credentials on replay, successful and failed login (including disabled accounts using the exact same dummy work and pacing as absent accounts), and the equal-work dummy verification and padding, each within the module's approved PBKDF2 bounds."
 service = "Key derivation with PBKDF"
 sources = [
   "src/application/authentication.rs",

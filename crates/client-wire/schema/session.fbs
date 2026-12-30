@@ -1746,6 +1746,9 @@ table PreviewStale {
 table UserNotFound { name: string (required); }
 enum PasswordProfileRefusal : ubyte { TooShort, TooLong }
 table PasswordProfileRefused { reason: PasswordProfileRefusal = null; }
+table CommandUnchanged {}
+table UserAccessSelfTarget { name: string (required); }
+table LastEnabledUser {}
 
 union CommandDisposition {
   CommandCompleted,
@@ -1758,7 +1761,10 @@ union CommandDisposition {
   ExecutionReferenceExpired,
   PreviewStale,
   UserNotFound,
-  PasswordProfileRefused
+  PasswordProfileRefused,
+  CommandUnchanged,
+  UserAccessSelfTarget,
+  LastEnabledUser
 }
 
 union StatementDisposition {
@@ -2125,7 +2131,8 @@ table EntityLabelsInspection { owner: EntityLabelOwner (required); labels: [Labe
 // Cluster user directory, current session login, single-user description, redacted creation
 // declaration and typed refusals for user-inspection commands.
 enum UserAccessStatus : ubyte {
-  Enabled
+  Enabled,
+  Disabled
 }
 enum UserInspectionRefusal : ubyte {
   InvalidLimit,

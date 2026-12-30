@@ -705,7 +705,7 @@ its outcome is known; recovery streams the same archive again (B-10).
 
 ## Errors
 
-`NX_ERROR_AUTHENTICATION_REVOKED` means the credential that opened the session was superseded. Open a fresh session with the current password before using the account again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `NX_DISPOSITION_USER_NOT_FOUND`, `NX_DISPOSITION_PASSWORD_TOO_SHORT` and `NX_DISPOSITION_PASSWORD_TOO_LONG` describe definitive password-change refusals.
+`NX_ERROR_AUTHENTICATION_REVOKED` means the credential that opened the session was superseded or the account was disabled. Open a fresh session with the current password once the account is enabled before using it again. If a command or upload outcome was uncertain, retain its original execution reference or upload identity and recover it from the same account after signing in. The command dispositions `NX_DISPOSITION_USER_NOT_FOUND`, `NX_DISPOSITION_PASSWORD_TOO_SHORT`, `NX_DISPOSITION_PASSWORD_TOO_LONG`, `NX_DISPOSITION_USER_ACCESS_SELF_TARGET`, and `NX_DISPOSITION_LAST_ENABLED_USER` describe definitive user-management refusals, while `NX_DISPOSITION_UNCHANGED` reports a permitted access-status request that already matched the account's current status. `nx_user_access_status` reports `NX_USER_ACCESS_ENABLED` or `NX_USER_ACCESS_DISABLED`.
 
 A fallible call returns NULL on success or an owned `nx_error *`. Read `nx_error_kind_of` and
 `nx_error_message`, then release it with `nx_error_free`. Out-parameters are written only on

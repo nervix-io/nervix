@@ -352,7 +352,7 @@ async fn uploaded(service: &SessionServiceImpl, bytes: &[u8]) -> Arc<StagedResto
 /// The restore of `archive` planned against the empty cluster of `service`.
 async fn planned(service: &SessionServiceImpl, archive: &VerifiedArchive) -> RestorePlan {
     service
-        .plan_restore(&restore(), archive, &BTreeSet::new())
+        .plan_restore(&restore(), archive, &BTreeSet::new(), None)
         .await
         .assured("the restore of the archive plans")
 }

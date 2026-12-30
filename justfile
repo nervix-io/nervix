@@ -2685,7 +2685,7 @@ test-password-scenarios build="ordinary" *args: build-deps build-plexus-format b
     ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
     export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
-        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/password_rotation,cluster/authentication,cluster/user_directory,runtime/client_traffic}.feature") }} \
+        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/password_rotation,cluster/authentication,cluster/user_directory,cluster/user_access,runtime/client_traffic}.feature") }} \
         {{ quote(args) }}
 
 # Run the node transport's production owners and their protocol fixtures.
@@ -6291,6 +6291,11 @@ test-chaos-missed-inherited-move:
 # without the other external harness checks.
 test-chaos-missed-rows:
     exec bash scripts/chaos/tests/missed-rows-self-test.sh
+
+# Run the lost-list-owner option checks, failover-state gate, kill/statement order, answers it reads
+# and its strict verdict without the other external harness checks.
+test-chaos-lost-list-owner:
+    exec bash scripts/chaos/tests/lost-list-owner-self-test.sh
 
 # Run the controls of a run's own name server, its overlay, its answers, the questions read in its
 # log and the start in which the last node comes late, without the other external harness checks.

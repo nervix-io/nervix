@@ -110,7 +110,10 @@ pub struct ResourceUploadOutcome {
 impl CommandOutcome {
     /// Whether the statement completed.
     pub fn succeeded(&self) -> bool {
-        matches!(self.disposition, CommandDisposition::Completed { .. })
+        matches!(
+            self.disposition,
+            CommandDisposition::Completed { .. } | CommandDisposition::Unchanged
+        )
     }
 
     /// Whether the statement found the entity it creates already present and changed nothing.
@@ -244,9 +247,12 @@ impl CommandOutcome {
             }
             CommandDisposition::OutcomeUnknown(_) => Routing::AwaitOutcome,
             CommandDisposition::Completed { .. }
+            | CommandDisposition::Unchanged
             | CommandDisposition::Failed
             | CommandDisposition::UserNotFound(_)
             | CommandDisposition::PasswordProfileRefused(_)
+            | CommandDisposition::UserAccessSelfTarget(_)
+            | CommandDisposition::LastEnabledUser
             | CommandDisposition::TransactionTakenOver { .. }
             | CommandDisposition::ExecutionReferenceConflict(_)
             | CommandDisposition::ExecutionReferenceExpired

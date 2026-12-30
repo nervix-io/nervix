@@ -1462,10 +1462,10 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_6a059ecef7db1778_*` consensus namespace
-and `ClusterState` encoding 128. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_b7e34a91d2f08c56_*` consensus namespace
+and `ClusterState` encoding 129. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
-User backup records require version 3 and contain the complete typed credential and the user's
-labels. Nervix checks that version in the record header before decoding the payload. Protect
-archives as secrets.
+User backup records require version 4 and contain the complete typed credential, the user's
+access status (`enabled` or `disabled`), and the user's labels. Nervix checks that version in the
+record header before decoding the payload. Protect archives as secrets.

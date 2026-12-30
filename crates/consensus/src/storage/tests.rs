@@ -1447,6 +1447,7 @@ async fn snapshots_recover_state_and_snapshot_metadata_atomically() -> TestResul
         name: nervix_models::UserName::parse("operator")?,
         password_credential: PasswordCredential::from_parts(1000, [11; 16], [17; 64])?,
         labels: labels.clone(),
+        status: nervix_models::UserAccessStatus::Enabled,
     };
     let commands = [
         ConsensusCommand::SeedClusterParameters {
