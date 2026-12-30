@@ -54,7 +54,7 @@ use crate::{
         decode_branch_lru_snapshot,
         deduplicator::decode_deduplicator_snapshot,
         domain,
-        entity_swap::DeferredSwapWork,
+        entity_swap::{DeferredSwapWork, EntitySwapContext},
         entity_swap_restore::EntitySwapJournal,
         install_test_domain_revision, install_unpaced_test_domain, named,
         parametrizer_partition::TestBranchPartition,
@@ -64,13 +64,14 @@ use crate::{
             deduplicator, unique_users, user_schema,
         },
         published_generation::Generation,
+        relay_readers::KeptReaders,
         reorderer::held_copy::tests::{by_rank, holding_rows_for, row_schema},
         reorderer_state::{ReordererGeneration, ReplicatedReordererState},
         scheduled_node::ScheduledNodeTask,
         spawn_processor_node_runtime_with_handoffs,
         state_replication::{FollowedEntity, InProcessOwner, routing::ReplicatedState},
         string_branch_key,
-        test_fixtures::{FreezingMove, ProcessorFeed},
+        test_fixtures::{FreezingMove, processor_feed::ProcessorFeed},
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -552,11 +553,15 @@ impl CheckedServer {
         self.runtime.install_state_identities(&revision);
         self.runtime
             .rebind_reassigned_nodes(
-                &revision,
+                EntitySwapContext {
+                    domain: &self.domain,
+                    revision: &revision,
+                    installed: None,
+                    local_node_id: Some(&self.name),
+                },
                 std::slice::from_ref(&self.unit.node),
-                Some(&self.name),
                 &BTreeSet::new(),
-                &mut EntitySwapJournal::new(None),
+                &mut EntitySwapJournal::new(None, KeptReaders::default()),
                 &mut DeferredSwapWork::default(),
             )
             .await

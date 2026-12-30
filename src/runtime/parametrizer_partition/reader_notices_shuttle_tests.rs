@@ -21,7 +21,7 @@ use super::{
     super::{
         expiry::tests::{drain_idle, remove_drained},
         followers::{
-            FollowerNews,
+            FollowerNews, FollowerTellRefusal,
             tests::{Stored, complete_table, node, owner_from, owning, service},
         },
         tests::{at, ordered, tenant},
@@ -48,14 +48,14 @@ impl FollowerNews for Nodes {
         &self,
         _follower: &ClusterNodeName,
         news: BranchPublicationRequest,
-    ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
+    ) -> Result<HeldBranchTable, FollowerTellRefusal> {
         yield_now().await;
         self.follower
             .take_news(&owning(), &news, FormerViews::default, |version| {
                 std::future::ready(complete_table(&self.home, version))
             })
             .await
-            .map_err(BranchExchangeRefusal::Operation)
+            .map_err(FollowerTellRefusal::Operation)
     }
 }
 

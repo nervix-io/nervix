@@ -572,7 +572,7 @@ impl DeduplicatorNode {
         let mut template = unique_users();
         template.parametrizer = Some(by_tenant());
         let parts =
-            ProcessorParts::following_test_partition(&self.runtime, &self.domain, &template.owner);
+            ProcessorParts::over_test_partition(&self.runtime, &self.domain, &template.owner);
         let input = self.orders.input(&template.owner);
         let (shutdown, _) = watch::channel(false);
         let task = spawn_processor_unit(

@@ -534,6 +534,12 @@ mod shuttle_checks {
                             !taken.contains(&value),
                             "the branch took batch {value}, which was refused: {reason}"
                         ),
+                        AckOutcome::Stopped => {
+                            assert!(
+                                !taken.contains(&value),
+                                "the branch took batch {value}, which was stopped"
+                            );
+                        }
                     }
                 }
             });

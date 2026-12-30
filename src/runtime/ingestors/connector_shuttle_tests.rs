@@ -1943,6 +1943,10 @@ impl IngestorLoopServices for SplittingReturnHost {
         nervix_connector_fake::FakeIngestorHost::default().host()
     }
 
+    fn transport_reports(&self) -> Box<dyn IngestorTransportReports> {
+        Box::new(NeverServiced)
+    }
+
     fn record_read(&self, _outcome: nervix_connector::IngestorReadOutcome) {}
     fn record_read_payloads(&self, _payloads: usize, _bytes: u64) {}
 
