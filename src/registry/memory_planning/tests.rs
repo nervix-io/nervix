@@ -84,8 +84,7 @@ fn errors_for(relay: &str, buffers: NonZeroU64) -> PlannedHoldingKind {
     }
 }
 
-/// The units of a plan with the branches each of its runs serves of its only parametrizer.
-fn branches_by_range(plan: &NodeMemoryPlan) -> Vec<(PlannedUnitRange, u64)> {
+fn runs(plan: &NodeMemoryPlan) -> &[PlannedUnitRun] {
     let PlannedUnits::Scheduled { runs } = plan.units() else {
         panic!(
             "the units of {:?} are known: {:?}",
@@ -93,14 +92,31 @@ fn branches_by_range(plan: &NodeMemoryPlan) -> Vec<(PlannedUnitRange, u64)> {
             plan.units()
         );
     };
-    runs.iter()
-        .map(|run| {
-            let branches = run.branches.values().copied().collect::<Vec<_>>();
-            let [branches] = branches.as_slice() else {
-                panic!("the plan names one parametrizer: {run:?}");
-            };
-            (run.range, *branches)
-        })
+    runs
+}
+
+/// What a run counts of the only parametrizer it counts by.
+fn only_count(run: &PlannedUnitRun, counts: &BTreeMap<ParametrizerName, u64>) -> u64 {
+    let counts = counts.values().copied().collect::<Vec<_>>();
+    let [count] = counts.as_slice() else {
+        panic!("the plan names one parametrizer: {run:?}");
+    };
+    *count
+}
+
+/// The units of a plan with the branches each of its runs serves of its only parametrizer.
+fn branches_by_range(plan: &NodeMemoryPlan) -> Vec<(PlannedUnitRange, u64)> {
+    runs(plan)
+        .iter()
+        .map(|run| (run.range, only_count(run, &run.branches)))
+        .collect()
+}
+
+/// The units of a plan with the partitions each of its runs reads of its only parametrizer.
+fn partitions_by_range(plan: &NodeMemoryPlan) -> Vec<(PlannedUnitRange, u64)> {
+    runs(plan)
+        .iter()
+        .map(|run| (run.range, only_count(run, &run.partitions)))
         .collect()
 }
 
@@ -415,7 +431,7 @@ fn every_kind_counts_each_thing_its_statement_lets_it_hold() {
                 outside_branches: true,
             },
             vec![
-                held(collected("incoming"), per_tenant(), mebibytes(2)),
+                held(collected("incoming"), HeldPer::Unit, mebibytes(2)),
                 held(
                     output_in("amounts", nonzero!(2u64)),
                     per_branch_of("by_amount"),
@@ -433,8 +449,8 @@ fn every_kind_counts_each_thing_its_statement_lets_it_hold() {
             "sender",
             once(),
             vec![
-                held(collected("incoming"), per_tenant(), mebibytes(2)),
-                held(collected("fresh"), per_tenant(), mebibytes(2)),
+                held(collected("incoming"), HeldPer::Unit, mebibytes(2)),
+                held(collected("fresh"), HeldPer::Unit, mebibytes(2)),
                 held(PlannedHoldingKind::Emission, HeldPer::Unit, mebibytes(10)),
             ],
         ),
@@ -965,35 +981,46 @@ fn work_outside_branches_is_requested_once_and_an_omitted_request_plans_the_maxi
     );
 }
 
+/// An emitter that gathers what it reads of `from` in batches of 1 MiB, with this `INSTANCES`
+/// clause and these error arms.
+fn collecting_emitter(name: &str, from: &str, instances: &str, arms: &str) -> String {
+    format!(
+        "CREATE KAFKA TOPIC EMITTER {name} FROM {from} COLLECT FOR 1s MAX BATCH SIZE 1MiB
+           {instances}
+           TO broker TOPIC 'out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+           ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB {arms};"
+    )
+}
+
 #[test]
 fn an_uneven_total_gives_the_first_partitions_one_branch_more_wherever_it_is_served() {
-    let memory = memory(
+    // What an emitter gathers for the records it could not send is apart for each branch.
+    let emitters = [
+        ("alone", ""),
+        ("by_partition", "INSTANCES PER PARTITION"),
+        ("three", "INSTANCES 3"),
+        ("six", "INSTANCES 6"),
+    ]
+    .map(|(name, instances)| {
+        let arms = "ON ANY ERROR SEND TO unsent
+            SET tenant = input.tenant, id = input.id, amount = input.amount";
+        collecting_emitter(name, "joined", instances, arms)
+    });
+    let memory = memory(&format!(
         "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 10
            EVICT LRU;
          CREATE RELAY incoming SCHEMA orders PARAMETRIZED BY by_tenant;
          CREATE RELAY joined SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE RELAY unsent SCHEMA orders PARAMETRIZED BY by_tenant;
          CREATE JUNCTION forward FROM incoming PARAMETRIZED BY by_tenant
            TO joined INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
          CREATE KAFKA TOPIC INGESTOR reader FROM broker TOPIC 'orders' OFFSET BY CONSUMER GROUP
            'shop' START AT EARLIEST INSTANCES 2 MODE NO ACK ON QUIESCE SUSPEND
            DECODE USING order_codec TO incoming INHERIT ALL PARAMETRIZED BY by_tenant
              SET tenant = message.tenant FLUSH EACH 1s MAX BATCH SIZE 1MiB;
-         CREATE KAFKA TOPIC EMITTER alone FROM joined COLLECT FOR 1s MAX BATCH SIZE 1MiB
-           TO broker TOPIC 'out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-           ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
-         CREATE KAFKA TOPIC EMITTER by_partition FROM joined COLLECT FOR 1s MAX BATCH SIZE 1MiB
-           INSTANCES PER PARTITION
-           TO broker TOPIC 'out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-           ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
-         CREATE KAFKA TOPIC EMITTER three FROM joined COLLECT FOR 1s MAX BATCH SIZE 1MiB
-           INSTANCES 3
-           TO broker TOPIC 'out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-           ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
-         CREATE KAFKA TOPIC EMITTER six FROM joined COLLECT FOR 1s MAX BATCH SIZE 1MiB
-           INSTANCES 6
-           TO broker TOPIC 'out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-           ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;",
-    );
+         {}",
+        emitters.concat()
+    ));
     let shares = vec![(partitions(0, 1), 3), (partitions(2, 3), 2)];
     for (kind, name) in [
         (ModelKind::Relay, "incoming"),
@@ -1040,8 +1067,66 @@ fn an_uneven_total_gives_the_first_partitions_one_branch_more_wherever_it_is_ser
     );
     assert_eq!(
         plan(&memory, ModelKind::Emitter, "six").maximum(),
-        PlannedMemory::Exactly(16 * MIB),
-        "ten branches to collect for, and the buffer of each of six instances"
+        PlannedMemory::Exactly(26 * MIB),
+        "four partitions to collect, the records and the rows of each of six instances, and ten \
+         branches whose errors are gathered"
+    );
+}
+
+#[test]
+fn an_emitter_gathers_a_relay_once_or_each_partition_its_instances_share_out_between_them() {
+    let once = HeldPer::Unit;
+    let per_partition = HeldPer::Partition {
+        parametrizer: named("by_tenant"),
+    };
+    let exactly = |mebibytes: u64| PlannedMemory::Exactly(mebibytes * MIB);
+    // Each of the ten thousand branches would count for 1 MiB if it was gathered for apart.
+    for (from, instances, per, units, planned) in [
+        ("incoming", "", &once, 1, exactly(2)),
+        ("incoming", "INSTANCES PER PARTITION", &once, 5, exactly(10)),
+        ("incoming", "INSTANCES 2", &per_partition, 2, exactly(7)),
+        ("incoming", "INSTANCES 7", &per_partition, 7, exactly(12)),
+        ("audit", "", &once, 1, exactly(2)),
+        ("audit", "INSTANCES 2", &once, 2, exactly(4)),
+    ] {
+        let memory = memory(&format!(
+            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 5
+               MAX BRANCHES 10000 EVICT LRU;
+             CREATE RELAY incoming SCHEMA orders PARAMETRIZED BY by_tenant;
+             CREATE RELAY audit SCHEMA orders UNPARAMETRIZED;
+             {}",
+            collecting_emitter("sender", from, instances, "")
+        ));
+        let sender = plan(&memory, ModelKind::Emitter, "sender");
+        assert_eq!(
+            sender.holdings(),
+            [
+                held(collected(from), per.clone(), mebibytes(1)),
+                held(PlannedHoldingKind::Emission, HeldPer::Unit, mebibytes(1)),
+            ],
+            "{from} {instances}"
+        );
+        let mut running = 0;
+        for run in runs(sender) {
+            assert_eq!(run.branches, BTreeMap::new(), "{from} {instances}");
+            running += run.planned_units();
+        }
+        assert_eq!(running, units, "{from} {instances}");
+        assert_eq!(sender.planned(), planned, "{from} {instances}");
+    }
+
+    let memory = memory(&format!(
+        "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 5 MAX BRANCHES 10000
+           EVICT LRU;
+         CREATE RELAY incoming SCHEMA orders PARAMETRIZED BY by_tenant;
+         {}",
+        collecting_emitter("sender", "incoming", "INSTANCES 3", "")
+    ));
+    let sender = plan(&memory, ModelKind::Emitter, "sender");
+    assert_eq!(
+        partitions_by_range(sender),
+        [(instances(0, 1), 2), (instances(2, 2), 1)],
+        "partitions 0 and 3 are dealt to the first instance, 1 and 4 to the second"
     );
 }
 
@@ -1050,6 +1135,7 @@ const FOLLOWED: &str = "
     CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 3000
       EVICT LRU;
     CREATE RELAY incoming SCHEMA orders PARAMETRIZED BY by_tenant MEMORY REQUEST 1MiB;
+    CREATE RELAY unsent SCHEMA orders PARAMETRIZED BY by_tenant;
     CREATE KAFKA TOPIC INGESTOR reader FROM broker TOPIC 'orders' OFFSET BY DOMAIN
       INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND DECODE USING order_codec
       MEMORY REQUEST 2MiB
@@ -1057,7 +1143,8 @@ const FOLLOWED: &str = "
         FLUSH EACH 1s MAX BATCH SIZE 1MiB;
     CREATE KAFKA TOPIC EMITTER alone FROM incoming COLLECT FOR 1s MAX BATCH SIZE 1MiB
       TO broker TOPIC 'out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-      ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+      ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB
+      ON ANY ERROR SEND TO unsent SET tenant = input.tenant, id = input.id, amount = input.amount;
     CREATE KAFKA TOPIC EMITTER by_partition FROM incoming COLLECT FOR 1s MAX BATCH SIZE 1MiB
       INSTANCES PER PARTITION
       TO broker TOPIC 'out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
@@ -1074,39 +1161,42 @@ const FOLLOWED: &str = "
 fn until_the_input_reports_its_partitions_only_the_total_is_planned() {
     let memory = memory(FOLLOWED);
     let all = || BTreeMap::from([(named::<ParametrizerName>("by_tenant"), 3_000)]);
-    for (kind, name, units, planned) in [
+    for (kind, name, units, branches, planned) in [
         (
             ModelKind::Ingestor,
             "reader",
             None,
+            all(),
             PlannedMemory::Exactly(6_000 * MIB),
         ),
         (
             ModelKind::Relay,
             "incoming",
             None,
+            all(),
             PlannedMemory::Exactly(3_000 * MIB),
         ),
+        // Each partition has an instance with what it collects and the records it sends.
         (
             ModelKind::Emitter,
             "by_partition",
             None,
-            PlannedMemory::AtLeast(3_001 * MIB),
+            BTreeMap::new(),
+            PlannedMemory::AtLeast(2 * MIB),
         ),
+        // Each of the two has the records it sends, and between them they collect each partition.
         (
             ModelKind::Emitter,
             "two",
             Some(nonzero!(2u64)),
-            PlannedMemory::Exactly(3_002 * MIB),
+            BTreeMap::new(),
+            PlannedMemory::AtLeast(3 * MIB),
         ),
     ] {
         let plan = plan(&memory, kind, name);
         assert_eq!(
             plan.units(),
-            &PlannedUnits::AwaitingPartitions {
-                units,
-                branches: all(),
-            },
+            &PlannedUnits::AwaitingPartitions { units, branches },
             "{name}"
         );
         assert_eq!(plan.planned(), planned, "{name}");
@@ -1147,14 +1237,14 @@ fn once_the_input_reports_three_partitions_each_has_its_share_of_the_same_total(
         served(ModelKind::Relay, "incoming"),
         [(partitions(0, 2), 1_000)]
     );
+    let by_partition = plan(&memory, ModelKind::Emitter, "by_partition");
+    assert_eq!(by_partition.planned(), PlannedMemory::Exactly(6 * MIB));
+    let two = plan(&memory, ModelKind::Emitter, "two");
     assert_eq!(
-        served(ModelKind::Emitter, "by_partition"),
-        [(instances(0, 2), 1_000)]
+        partitions_by_range(two),
+        [(instances(0, 0), 2), (instances(1, 1), 1)]
     );
-    assert_eq!(
-        served(ModelKind::Emitter, "two"),
-        [(instances(0, 0), 2_000), (instances(1, 1), 1_000)]
-    );
+    assert_eq!(two.planned(), PlannedMemory::Exactly(5 * MIB));
     assert_eq!(memory.crowded().next(), None);
 }
 

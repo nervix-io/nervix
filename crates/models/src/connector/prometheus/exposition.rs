@@ -27,7 +27,10 @@ use strum::AsRefStr;
 use thiserror::Error;
 
 use super::super::{
-    bounds::{BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer},
+    bounds::{
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer,
+    },
     entity_union::connector_emitters,
     external_name::{ExternalNameError, external_names},
 };
@@ -411,6 +414,8 @@ const LABELS_OPTION: OptionDeclaration = OptionDeclaration {
 /// histograms, `MAX SERIES × (buckets + 3)` samples) and no network waits or driver limits.
 const PROMETHEUS_EXPOSITION_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
+        name: BufferName::new("exposed_series"),
+        counting: BufferCounting::Unknown,
         holds: "the series held for exposition (for histograms, MAX SERIES × (buckets + 3) \
                 samples)",
         bound: BufferBound::Bounded {

@@ -259,6 +259,7 @@ impl BranchTableBenchmark {
                 key: BranchKey::to_remote_key(&Some(key.clone())),
                 incarnation: entry.incarnation,
                 standing: entry.standing,
+                wasm: entry.wasm.clone(),
             })
             .collect();
         let table = BranchTable::from_wire(keys.order(), owner.table.version, entries)

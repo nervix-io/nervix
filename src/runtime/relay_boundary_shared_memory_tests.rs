@@ -9,8 +9,10 @@
 //!   node. That such a batch arrives once and in order in several deliveries, and that a failure,
 //!   the end of its producer, its bound and a route change in one of them reach only the rows no
 //!   node admitted yet. That a batch whose body is longer than its node encodes at once goes in
-//!   several deliveries too, whether or not the node has room. And that a consumer that answers for
-//!   no row and gets none of them fails none either, and keeps none from the consumer after it.
+//!   several deliveries too, whether or not the node has room. That a consumer that answers for
+//!   no row and gets none of them fails none either, and keeps none from the consumer after it. And
+//!   that a quiesce, which adds room for the work it holds, adds none for what sessions read or for
+//!   the records of an error route.
 //! - **Depends on.** The runtime relay boundary, authenticated loopback transports between two
 //!   nodes and the fixtures of the tests for a batch in parts.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -23,9 +25,10 @@
 use std::ops::Range;
 
 use nervix_execution::{
-    DataKind, DataLimits, ExecutionConfig, Executor, OperationLimits, Reservation,
+    DataExtra, DataKind, DataLimits, ExecutionConfig, Executor, OperationLimits, QuiesceEngagement,
+    Reservation,
 };
-use nervix_models::RemoteRuntimeRecordMetadata;
+use nervix_models::{RemoteRuntimeRecordMetadata, StopCuts};
 use nervix_primitives::{
     task::{JoinHandle, spawn},
     time::{sleep, timeout},
@@ -36,8 +39,8 @@ use super::{
     parts_tests::{
         ArrivedPart, NO_ROW, NumberedRows, ROWS, WAITING, assert_consumes_the_rest,
         assert_relay_memory_is_back, assert_waits, carried, commit_body_bound, delivery_bound,
-        dispatcher_of, end_of, let_time_pass, numbers, orders_consumed_by, small_node,
-        spawn_hand_on,
+        dispatcher_of, end_of, enqueue, let_time_pass, numbers, orders_consumed_by, small_node,
+        spawn_hand_on, start_owner, stop_gracefully,
     },
     reroute_tests::{
         FailoverInstallation, HANG_GUARD, HeldBatch, LiveFormerOwner,
@@ -45,7 +48,11 @@ use super::{
     },
     *,
 };
-use crate::runtime::{remote_dispatch::RemoteDispatchError, test_fixtures::start_loopback_member};
+use crate::runtime::{
+    message_error_delivery::{MessageErrorDelivery, MessageErrorRouteTarget, tests::test_plan},
+    remote_dispatch::RemoteDispatchError,
+    test_fixtures::start_loopback_member,
+};
 
 /// Rows a [`small_node`] sends in one delivery while nothing else needs its relay memory. While
 /// [`UnfinishedWork`] does, they go in two, and the second finds no room before the records of the
@@ -185,6 +192,37 @@ fn orders_consumed_as(
         .collect();
     services.replace_remote_runtime_consumers(consumers);
     services
+}
+
+/// Has the node of `subscriber` show relay `orders` to a session, and returns that node's membership
+/// once the node of `runtime` learned of it.
+async fn subscribe_elsewhere(
+    runtime: &Runtime,
+    subscriber: &LiveFormerOwner,
+) -> crate::cluster::ClusterHandle {
+    let dispatcher = dispatcher_of(runtime);
+    let seed = dispatcher.interconnect.local_addr();
+    let member = start_loopback_member(&named("node-2"), &subscriber.transport, Some(seed)).await;
+    member
+        .reconcile_local_subscription_interest("default", "orders", || true)
+        .await;
+    let subscribing = member.local_node_identity().await;
+    let learned =
+        dispatcher
+            .cluster
+            .wait_for_subscription_interest(&subscribing, "default", "orders", 1);
+    timeout(HANG_GUARD, learned)
+        .await
+        .expect("the owner's node learns that the other one has a subscriber");
+    member
+}
+
+/// Holds the unit of `node` on `runtime` as a quiesce does until the returned engagement is
+/// dropped, which adds room for the work of that unit.
+fn quiesce(runtime: &Runtime, node: NodeRef) -> QuiesceEngagement {
+    runtime
+        .node_quiesce_counters(&domain("default"), node)
+        .engage_quiesce()
 }
 
 /// Everything that is free of the transfer room of `runtime`, for work that takes all of it.
@@ -577,42 +615,28 @@ async fn a_batch_without_room_for_all_of_it_reaches_another_nodes_subscribers_in
  {
     let (runtime, services, mut subscriber) =
         node_forwarding_to_a_live_owner(node_decoding_little()).await;
+    let _member = subscribe_elsewhere(&runtime, &subscriber).await;
     let dispatcher = dispatcher_of(&runtime);
-    let seed = dispatcher.interconnect.local_addr();
-    let member = start_loopback_member(&named("node-2"), &subscriber.transport, Some(seed)).await;
-    member
-        .reconcile_local_subscription_interest("default", "orders", || true)
-        .await;
-    let subscribing = member.local_node_identity().await;
-    let learned =
-        dispatcher
-            .cluster
-            .wait_for_subscription_interest(&subscribing, "default", "orders", 1);
-    timeout(HANG_GUARD, learned)
-        .await
-        .expect("the owner's node learns that the other one has a subscriber");
     let work = UnfinishedWork::begin(&runtime);
     let rows = NumberedRows::new(0..WHOLE);
     let batch = rows.batch.clone();
     let mut fan_out = spawn(async move {
         let domain = domain("default");
         let relay = named::<RelayName>("orders");
-        let channels = services.subscription_channels(
-            &batch.key,
-            Unit::SINGLE,
-            dispatcher.subscription_interests(),
-            &domain,
-            &relay,
-        );
-        dispatcher
-            .dispatch_subscription_fanout(
-                &channels,
+        let nodes = SubscribedNodes {
+            domain: &domain,
+            relay: &relay,
+            channels: services.subscription_channels(
+                &batch.key,
+                Unit::SINGLE,
+                dispatcher.subscription_interests(),
                 &domain,
                 &relay,
-                Unit::SINGLE,
-                &batch,
-                &BTreeSet::new(),
-            )
+            ),
+            executor: dispatcher.executor(),
+        };
+        dispatcher
+            .dispatch_subscription_fanout(&nodes, Unit::SINGLE, &batch, &BTreeSet::new())
             .await;
         Ok(())
     });
@@ -627,6 +651,101 @@ async fn a_batch_without_room_for_all_of_it_reaches_another_nodes_subscribers_in
     }
     assert_relay_memory_is_back(&runtime).await;
     subscriber.stop_with_nothing_more().await;
+}
+
+/// A quiesce of the relay adds room for what its owner sends the relay's consumers. The rows that
+/// sessions on another node read take none of it, so they go in several deliveries as before.
+#[nervix_primitives::test]
+async fn a_quiesce_of_the_relay_adds_no_room_for_sessions_on_another_node() {
+    let (runtime, _, mut subscriber) =
+        node_forwarding_to_a_live_owner(node_decoding_little()).await;
+    let _member = subscribe_elsewhere(&runtime, &subscriber).await;
+    let services = orders_consumed_by(&runtime, &[]);
+    let owner = start_owner(&runtime, &services);
+    let _quiesce = quiesce(
+        &runtime,
+        NodeRef::new(ModelKind::Relay, named::<ModelName>("orders")),
+    );
+    let work = UnfinishedWork::begin(&runtime);
+    let mut rows = NumberedRows::new(0..WHOLE);
+    enqueue(&services, &rows.batch).await;
+    let mut handed_on = spawn(async move {
+        stop_gracefully(owner).await;
+        Ok(())
+    });
+
+    let arrived = take_everything_beside(work, &runtime, &mut subscriber, &mut handed_on).await;
+
+    let deliveries = sent_to(&arrived, "orders");
+    assert!(deliveries.len() > 1, "the node had no room for the batch");
+    assert_carry_every_row_in_order(&deliveries, WHOLE);
+    rows.assert_each_answered_once(0..WHOLE).await;
+    let memory = runtime.executor().data_memory();
+    assert_eq!(memory.extra_grants_of(DataExtra::Quiesce), 0);
+    assert_relay_memory_is_back(&runtime).await;
+    subscriber.stop_with_nothing_more().await;
+}
+
+/// The records an error route batches wait for room as the node's own work does, also while a
+/// quiesce holds the graph node whose messages failed.
+#[nervix_primitives::test]
+async fn a_quiesce_of_the_failing_node_adds_no_room_for_the_records_of_its_error_route() {
+    let (runtime, services, mut owner) =
+        node_forwarding_to_a_live_owner(node_decoding_little()).await;
+    let failing = NodeRef::new(ModelKind::Emitter, named::<ModelName>("notifications"));
+    let route = test_plan(
+        MessageErrorRouteKey {
+            domain: domain("default"),
+            node: failing.clone(),
+            site: ErrorArmsSite::Node,
+            arm: ErrorArmPosition::of_index(0),
+            action: 0,
+            error_relay: named("orders"),
+        },
+        MessageErrorRouteTarget { services },
+        RuntimeFlushPolicy::Each {
+            interval: Duration::from_secs(3_600),
+            max_batch_size: u64::MAX,
+        },
+    );
+    let worker = runtime.install_message_error_route(&route);
+    let mut rows = NumberedRows::new(0..WHOLE);
+    for (row, failed) in rows.batch.acks.iter().enumerate() {
+        nervix_primitives::task::consume_budget().await;
+        let delivery = MessageErrorDelivery {
+            batch: NumberedRows::new(row..row + 1).batch.detached(),
+            source_acks: vec![failed.attached()],
+            work: None,
+        };
+        runtime
+            .buffer_message_error_delivery(runtime.executor(), &route, &worker, delivery)
+            .await
+            .expect("the route takes the record");
+    }
+    let _quiesce = quiesce(&runtime, failing);
+    let work = UnfinishedWork::begin(&runtime);
+    // The teardown has the route send what it buffered.
+    let mut flushed = {
+        let runtime = runtime.clone();
+        spawn(async move {
+            let cut = runtime
+                .stop_message_error_routes_for_domain(&domain("default"))
+                .await;
+            assert_eq!(cut, StopCuts::default(), "the route delivers every record");
+            Ok(())
+        })
+    };
+
+    let arrived = take_everything_beside(work, &runtime, &mut owner, &mut flushed).await;
+
+    let deliveries = sent_to(&arrived, "orders");
+    assert!(deliveries.len() > 1, "the node had no room for the batch");
+    assert_carry_every_row_in_order(&deliveries, WHOLE);
+    rows.assert_each_answered_once(0..WHOLE).await;
+    let memory = runtime.executor().data_memory();
+    assert_eq!(memory.extra_grants_of(DataExtra::Quiesce), 0);
+    assert_relay_memory_is_back(&runtime).await;
+    owner.stop_with_nothing_more().await;
 }
 
 /// The owner's node takes nothing more of the batch once it admitted the first delivery of it. The

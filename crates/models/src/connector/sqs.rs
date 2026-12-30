@@ -32,8 +32,8 @@ use thiserror::Error;
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -158,6 +158,8 @@ pub struct SqsQueueIngestor {
 const SQS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("receive_response"),
+            counting: BufferCounting::Unknown,
             holds: "one ReceiveMessage response, which the SDK reads whole before it is parsed; \
                     the service sends at most the messages it asks for, each at most 1 MiB",
             bound: BufferBound::Bounded {
@@ -166,6 +168,8 @@ const SQS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("gathered_messages"),
+            counting: BufferCounting::Unknown,
             holds: "messages gathered for one host read",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(
@@ -216,7 +220,19 @@ const SQS_ACK_PARALLEL: DeclaredDelivery = DeclaredDelivery {
 
 /// What the connector of a SQS QUEUE emitter holds and how long it waits.
 const SQS_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[],
+    buffers: &[DeclaredBuffer {
+        name: BufferName::new("send_request"),
+        counting: BufferCounting::Unknown,
+        holds: "the request being sent: the SDK's copies of the records it carries, and the same \
+                records serialized",
+        bound: BufferBound::Bounded {
+            capacity: BufferCapacity::Items {
+                count: 10,
+                unit: "records, within 1 MiB before the SDK serializes them",
+            },
+            overflow: BufferOverflow::Backpressure,
+        },
+    }],
     waits: &[
         DeclaredWait {
             wait: "connection: name resolution, TCP and TLS",

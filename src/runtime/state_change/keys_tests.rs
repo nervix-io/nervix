@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::{KeyHold, StateOrigin};
-use nervix_interconnect::EntityGatePurpose;
+use nervix_interconnect::{BranchDecisionKind, EntityGatePurpose};
 use nervix_models::{
     CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef, EntityGateTargets,
     FailedBranchChange, FieldName, ModelKind, ParseAsType, RelayName, SchemaField,
@@ -35,7 +35,7 @@ use nervix_primitives::{
 use super::*;
 use crate::runtime::{
     BranchKeyOrder, BranchTemplate, DeduplicatorKey, DomainRoutingSnapshot, EntityGateLease,
-    EntityGateOperationError, ProcessorBranches, RelayBoundaryFanout, ReorderKeyPart,
+    EntityGateOperationError, ProcessorParts, RelayBoundaryFanout, ReorderKeyPart,
     ReplicatedDeduplicatorState, Runtime, RuntimeStateKind, UnitRestore,
     branch_listing::ListConfirmation,
     entity_gate::OwnershipHandoffFreezeWatch,
@@ -67,7 +67,7 @@ pub(in crate::runtime::state_change) struct PlayedSupervisor {
     pub(in crate::runtime::state_change) runtime: Runtime,
     pub(in crate::runtime::state_change) domain: DomainName,
     template: BranchTemplate,
-    instances: ProcessorBranches,
+    parts: ProcessorParts,
     /// The partition that decides about the unit's branches.
     partition: TestBranchPartition,
     confirmation: ListConfirmation,
@@ -95,10 +95,11 @@ impl PlayedSupervisor {
             task: blocking::Mutex::new(None),
             continued_copy: None,
             claimed: None,
+            wasm_generation: None,
             claim_rest: None,
             claimed_copy: None,
         };
-        self.instances.insert_restored(
+        self.parts.restored(
             Some(key.clone()),
             Timestamp::from_unix_nanos(1),
             incarnation,
@@ -141,7 +142,7 @@ impl PlayedSupervisor {
             runtime: &self.runtime,
             domain: &self.domain,
             template: &self.template,
-            instances: &self.instances,
+            parts: &self.parts,
             restoring: false,
             building: None,
             confirmation: &self.confirmation,
@@ -220,10 +221,11 @@ impl PlayedUnit {
             },
             reads,
             supervisor: PlayedSupervisor {
+                // The unit follows the partition installed above, which decides about its branches.
+                parts: ProcessorParts::new(&runtime, &domain, &template),
                 runtime,
                 domain,
                 template,
-                instances: ProcessorBranches::new(),
                 partition,
                 confirmation: ListConfirmation::without_restored_branches(),
                 restore,
@@ -317,6 +319,16 @@ async fn a_branch_that_began_again_beside_the_change_is_not_changed_after_it() {
         forget_one_key(&mut changed).await;
         let move_waits = unit.counters.admitted_count().observe();
         drop(removed);
+        // The partition removes the branch, whose part the unit ends, and a new record of its key
+        // begins it again in a lifetime of its own, which the unit follows.
+        drop(supervisor.parts.remove(&Some(second.clone())));
+        supervisor.partition.publish(
+            2,
+            [
+                (second.clone(), 1, BranchDecisionKind::Remove),
+                (second.clone(), 2, BranchDecisionKind::Create),
+            ],
+        );
         let began_again = supervisor.run(second, 2);
         supervisor.answer_lookup().await;
         (move_waits, began_again)
@@ -392,7 +404,7 @@ async fn a_branch_whose_task_ended_is_named_and_the_page_is_done_with_it() {
             match ends {
                 TaskEnded::LeavingItsPlace => {}
                 TaskEnded::LeavingItsKeys => {
-                    drop(supervisor.instances.remove(&Some(first.clone())));
+                    drop(supervisor.parts.remove(&Some(first.clone())));
                 }
                 TaskEnded::BeforeTheNextTask => next_task = Some(supervisor.run(first, 1)),
                 TaskEnded::WithItsUnit => {

@@ -2685,7 +2685,7 @@ test-password-scenarios build="ordinary" *args: build-deps build-plexus-format b
     ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
     export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
-        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/password_rotation,cluster/authentication,cluster/user_directory,runtime/client_traffic}.feature") }} \
+        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/password_rotation,cluster/authentication,cluster/user_directory,cluster/user_access,runtime/client_traffic}.feature") }} \
         {{ quote(args) }}
 
 # Run the node transport's production owners and their protocol fixtures.
@@ -4435,6 +4435,8 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench relay_interaction --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench admitted_work --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench emitter_flush --features benchmarks -- --rows 1 --iterations 1 --trials 1 --warmup 0
+    cargo bench --profile dev --package nervix-server --bench emitter_flush --features benchmarks -- --rows 1 --iterations 1 --trials 1 --warmup 0 --emitter mapped-rows
+    cargo bench --profile dev --package nervix-server --bench emitter_flush --features benchmarks -- --rows 1 --iterations 1 --trials 1 --warmup 0 --emitter keyed-row-writes
     cargo bench --profile dev --package nervix-server --bench subscription_row_encoding --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench wasm_checkpoint --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
@@ -4486,7 +4488,7 @@ bench-inferencer-state-cluster: build-deps
 bench-wasm-state-cluster: build-deps
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "benches/wasm-state.feature") }} --concurrency 1 --retry 0 --suite-budget 15m
 
-# Measure retained full emitter flushes; every iteration checks the delivered-row count.
+# Measure retained full flushes of the emitter `--emitter` names; every iteration checks the delivered-row count.
 bench-emitter-flush *args: build-web-console
     cargo bench --package nervix-server --bench emitter_flush --features benchmarks -- {{ quote(args) }}
 
@@ -4877,7 +4879,7 @@ clippy_foundation_packages_3 := ["nervix-licensing-vocabulary", "nervix-licensin
 # brokers, and the streams and stores of messages.
 clippy_service_connector_packages_1 := ["nervix-connector", "nervix-connector-http", "nervix-connector-otel", "nervix-connector-prometheus", "nervix-connector-sentry"]
 
-clippy_service_connector_packages_2 := ["nervix-connector-clickhouse", "nervix-connector-elasticsearch", "nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres"]
+clippy_service_connector_packages_2 := ["nervix-connector-clickhouse", "nervix-connector-elasticsearch", "nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres", "nervix-connector-snowflake", "nervix-connector-snowflake-writes"]
 
 clippy_messaging_connector_packages_1 := ["nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-nats", "nervix-connector-pulsar", "nervix-connector-rabbitmq"]
 
@@ -4886,7 +4888,7 @@ clippy_messaging_connector_packages_2 := ["nervix-connector-redis", "nervix-conn
 # The libraries linted under the Shuttle mode, by lane: the connectors, and the runtime below them.
 clippy_shuttle_connector_packages_1 := ["nervix-connector-fake", "nervix-connector", "nervix-connector-http", "nervix-connector-otel", "nervix-connector-prometheus", "nervix-connector-sentry", "nervix-connector-clickhouse"]
 
-clippy_shuttle_connector_packages_2 := ["nervix-connector-elasticsearch", "nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres", "nervix-connector-mqtt", "nervix-connector-nats"]
+clippy_shuttle_connector_packages_2 := ["nervix-connector-elasticsearch", "nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres", "nervix-connector-snowflake", "nervix-connector-mqtt", "nervix-connector-nats"]
 
 clippy_shuttle_connector_packages_3 := [
     "nervix-connector-pulsar",
@@ -5369,7 +5371,7 @@ validate-targets: fmt lint-targets validate-skill validate-client-suites validat
 validate-dns-dependencies:
     #!/usr/bin/env bash
     set -euo pipefail
-    for package in nervix-connector-http nervix-connector-prometheus nervix-connector-sentry nervix-connector-otel nervix-connector-iceberg nervix-connector-elasticsearch; do
+    for package in nervix-connector-http nervix-connector-prometheus nervix-connector-sentry nervix-connector-otel nervix-connector-iceberg nervix-connector-elasticsearch nervix-connector-snowflake; do
         graph="$(cargo tree --package "${package}" --edges normal --format '{p} {f}' --prefix none)"
         if ! rg -q '^reqwest v0\.13\.[0-9]+ .*hickory-dns' <<< "${graph}"; then
             echo "${package} lacks Reqwest 0.13 Hickory DNS" >&2
@@ -6262,6 +6264,11 @@ test-chaos-missed-inherited-move:
 test-chaos-missed-rows:
     exec bash scripts/chaos/tests/missed-rows-self-test.sh
 
+# Run the lost-list-owner option checks, failover-state gate, kill/statement order, answers it reads
+# and its strict verdict without the other external harness checks.
+test-chaos-lost-list-owner:
+    exec bash scripts/chaos/tests/lost-list-owner-self-test.sh
+
 # Run the controls of a run's own name server, its overlay, its answers, the questions read in its
 # log and the start in which the last node comes late, without the other external harness checks.
 test-chaos-name-server:
@@ -6276,6 +6283,11 @@ test-chaos-wasm-replica-loss:
 # the server that took over, and its strict verdict without the other external harness checks.
 test-chaos-wasm-reset-owner-loss:
     exec bash scripts/chaos/tests/wasm-reset-owner-loss-self-test.sh
+
+# Run the wasm-change-before-failover option checks, its ungrouped fixture, its rounds, how it
+# recognizes takeover, and its strict verdict without the other external harness checks.
+test-chaos-wasm-change-before-failover:
+    exec bash scripts/chaos/tests/wasm-change-before-failover-self-test.sh
 
 # Run the replaced-owner option checks, its record generator, the parts it gives the nodes, the lead
 # it requires of the former owner, its expected results and its strict verdict without the other
@@ -6451,6 +6463,10 @@ test-chaos-new-keys:
 test-chaos-late-switch:
     exec bash scripts/chaos/tests/late-switch-self-test.sh
 
+# Run the failed-swap option checks and strict verdict without the other external harness checks.
+test-chaos-failed-swap:
+    exec bash scripts/chaos/tests/failed-swap-self-test.sh
+
 # Run the grown-topic option checks, its record generator, its deployment overlay, how it places a
 # burst, what it reads from a description of the parametrizer and its strict verdict without the other
 # external harness checks; rendering the overlay needs the Compose plugin but no daemon.
@@ -6509,6 +6525,13 @@ test-chaos-stopped-retry:
 # the argument rules of its storage stall, without the other external harness checks or Docker.
 test-chaos-iceberg-commit-drop:
     exec bash scripts/chaos/tests/iceberg-commit-drop-self-test.sh
+
+# Run the snowflake-appends option checks, its record generator, the certificates and tokens it makes,
+# its reading of the ledgers and of its planned steps, what counts as exercised, its verdict, and its
+# HTTPS front and tables client against a stub service, without the other external harness checks or
+# Docker.
+test-chaos-snowflake-appends:
+    exec bash scripts/chaos/tests/snowflake-appends-self-test.sh
 
 # Run the paused-subscriber option checks, its record generator, its client and transcript, the proof
 # that gossip gave the frozen node up and its strict verdict without the other external harness

@@ -1991,11 +1991,12 @@ The harness keeps these boundaries explicit.
   the status path described below is harness-owned, and it is a separate test-only boundary: it
   opens its own session and never redirects, reconnects, or retries by itself, so it adds no second
   client policy.
-- **Node-local inspection.** `DESCRIBE DOMAIN`, and `DESCRIBE INGESTOR` of an ingestor that runs on
-  every live node, are answered from the metric state of the node that receives them, and the node
-  that leads can change between two steps, through a move the scenario requests or an election on
-  a loaded runner. A step that asserts one node's counters therefore sends the command to that node
-  rather than to the leader. The domain and ingestor metrics outlines post their payloads to node-1
+- **Node-local inspection.** The traffic in `DESCRIBE DOMAIN`, and `DESCRIBE INGESTOR` of an ingestor
+  that runs on every live node, come from the metric state of the node that receives the command, and
+  the node that leads can change between two steps, through a move the scenario requests or an election
+  on a loaded runner. A step that asserts one node's counters therefore sends the command to that node
+  rather than to the leader. The memory in `DESCRIBE DOMAIN` covers every server whichever node answers,
+  so its scenarios ask a node that holds nothing itself where the cluster has one. The domain and ingestor metrics outlines post their payloads to node-1
   and describe them on node-1 after moving leadership: on three nodes one example moves it to
   node-1 and another to node-2, so node-1 answers both as the leader and as a follower. A step that
   totals a counter across the cluster sends `DESCRIBE DOMAIN` to every node and keeps, for each
@@ -3918,8 +3919,9 @@ listening on container port `8443` mapped to a dynamic loopback port (`https://l
 The proxy presents the test certificate authority's leaf certificate for `localhost` and
 `*.nervix.test`, disables request and response buffering (`proxy_buffering off` and
 `proxy_request_buffering off`), and forwards requests without rewriting or stripping bodies or
-parameters. Unrelated suites never start the fixture, and `scripts/chaos/tool-images.sh` pins the
-same image digests for downstream Snowflake chaos scenarios.
+parameters. Unrelated suites never start the fixture. `scripts/chaos/tool-images.sh` pins the same
+Fakesnow image for the [snowflake-appends](./cluster-chaos.md#snowflake-appends) chaos scenario,
+which puts an HTTPS front of its own before it.
 
 Because Fakesnow logs nothing on startup and returns HTTP `404` on `/health`, startup readiness is
 verified through the TLS front by sending an authenticated HTTPS `POST /api/v2/statements` running
@@ -3957,6 +3959,26 @@ instead by the independent in-process scripted HTTPS peer (`ScriptedSnowflakeSer
   element fields, `INFORMATION_SCHEMA.ELEMENT_TYPES`, query-bound `DESCRIBE RESULT '<handle>'`,
   and exact decimal JSON array tokens, alongside negative checks proving that `variant` metadata or
   silently rounded decimals cannot qualify.
+
+The Snowflake emitter's scenarios reach the service through `SnowflakeFront`, a second HTTPS server
+in the test process with a certificate authority of its own. It passes every request on and the
+service's answer back, and it keeps a record of both, with the time a request arrived and the
+number of rows an insert appended. Its certificate names `localhost`, `127.0.0.1` and
+`snowflake.nervix.test`, so a scenario can publish it under that name in the nodes' DNS, or under
+another one to see its certificate refused. Beside that it does only what Fakesnow leaves out:
+
+- It accepts the access tokens a scenario names and refuses any other with HTTP `401`, so a token
+  can be replaced or revoked while a graph runs.
+- It shows the element types of a list column in the answer to `DESCRIBE TABLE`, as the scenario
+  created the table. Without them the product has to refuse the table, which a scenario checks.
+- It shows the parameter `AUTOCOMMIT`, which Fakesnow does not know, as the scenario sets it. It
+  does not imitate what `FALSE` does to an insert.
+- It interferes with inserts: it loses the answer to one the service has carried out, calls one
+  running until the scenario finishes it or its client cancels it, answers one with a refusal such as
+  HTTP `429`, or leaves inserts without an answer for a while.
+
+The emitter's unit tests run it against the scripted peer instead, which can also break a
+connection, stay silent or stop in the middle of a body.
 
 Run the standalone contract suite with:
 

@@ -607,8 +607,9 @@ mod tests {
         }
     }
 
-    /// Runs the shared-pool maintenance test in a fresh diagnostic process of the Deloxide lane.
-    /// The detector starts first, before the async test constructs its runtime or any tracked lock.
+    // The diagnostic workload runs in a fresh process and installs the detector before the
+    // ordinary async test entry point constructs its runtime, whose fault injection state holds
+    // a tracked lock.
     #[cfg(feature = "deloxide")]
     #[test]
     fn diagnostic_shared_pool_maintenance_ends_with_its_last_lease() {

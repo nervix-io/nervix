@@ -419,6 +419,9 @@ impl EmitterDestinationDraft {
             EmitterEntityKind::MongoDb(vocabulary::MongoDbEmitterEntity::Collection) => {
                 self.mongodb_entity()
             }
+            EmitterEntityKind::Snowflake(vocabulary::SnowflakeEmitterEntity::Table) => {
+                self.snowflake_entity()
+            }
             EmitterEntityKind::Iceberg(vocabulary::IcebergEmitterEntity::Table) => {
                 self.iceberg_entity()
             }
@@ -607,6 +610,17 @@ impl EmitterDestinationDraft {
         Ok(EmitterEntity::ClickHouse(
             vocabulary::ClickHouseEmitter::Table(vocabulary::ClickHouseTableEmitter {
                 mode: self.publication.clickhouse()?,
+                client: self.client()?,
+                table: self.locator()?,
+                values: Self::mappings(&self.values)?,
+            }),
+        ))
+    }
+
+    fn snowflake_entity(&self) -> error_stack::Result<EmitterEntity, EmitterDraftError> {
+        Ok(EmitterEntity::Snowflake(
+            vocabulary::SnowflakeEmitter::Table(vocabulary::SnowflakeTableEmitter {
+                mode: self.publication.snowflake()?,
                 client: self.client()?,
                 table: self.locator()?,
                 values: Self::mappings(&self.values)?,

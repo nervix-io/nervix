@@ -136,6 +136,7 @@ tests = [
 [[invocation]]
 name = "whole-nodes"
 tests = [
+  "whole_nodes_add_up_what_a_domain_holds_or_name_the_server_they_miss",
   "whole_nodes_answer_a_returning_node_from_one_committed_revision_after_a_leader_change",
   "whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapshot_catch_up",
   "whole_nodes_admit_a_learner_when_its_replication_link_returns",
@@ -185,6 +186,7 @@ tests = [
   "whole_nodes_resume_placement_work_after_a_partition_and_election",
   "whole_nodes_retire_a_partition_transition_through_lost_answers_restarts_and_leader_changes",
   "whole_nodes_retry_a_topology_publication_once_a_node_answers_or_returns",
+  "whole_nodes_revoke_a_suspended_and_restored_session_after_a_partition_and_snapshot",
   "whole_nodes_run_the_graph_through_client_sessions",
   "whole_nodes_send_a_moves_requests_again_when_their_link_returns_and_end_them_with_membership",
   "whole_nodes_sync_a_domain_across_broken_links_to_its_owner_and_replica",

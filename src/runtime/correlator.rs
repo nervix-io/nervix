@@ -900,13 +900,12 @@ pub(super) async fn enqueue_correlator_output(
                 branch
                     .runtime
                     .handle_message_error(
-                        MessageErrorSourceContext {
-                            routing: branch.routing_snapshot.as_deref(),
-                            domain: &branch.domain,
+                        MessageErrorSourceContext::in_branch(
+                            branch,
                             node_kind,
-                            node: processor,
+                            processor,
                             execution_now,
-                        },
+                        ),
                         message,
                         // Its output relay's schema is installed with the correlator, so a missing
                         // one is Nervix breaking its own contract.
@@ -1067,13 +1066,12 @@ pub(super) async fn handle_correlator_timeout_action(
                     branch
                         .runtime
                         .handle_message_error(
-                            MessageErrorSourceContext {
-                                routing: branch.routing_snapshot.as_deref(),
-                                domain: &branch.domain,
+                            MessageErrorSourceContext::in_branch(
+                                branch,
                                 node_kind,
-                                node: processor,
+                                processor,
                                 execution_now,
-                            },
+                            ),
                             message,
                             MessageErrorFailure::new(
                                 None,

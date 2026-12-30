@@ -19,12 +19,13 @@
     )
 )]
 
+use arrow_array::RecordBatch;
 use meticulous::OptionExt as _;
 use nervix_execution::{Executor, HeldBytes, HeldLine};
 use nervix_models::HeldMemoryHolder;
 
 use super::RelayRecordBatch;
-use crate::runtime_schema::HeldArrowPool;
+use crate::runtime_schema::{ArrowBackings, HeldArrowPool};
 
 /// Where holders of one kind report the batches they hold, resolved when the holder is bound.
 #[derive(Debug, Clone)]
@@ -57,6 +58,18 @@ impl HeldBatchLine {
     pub(super) fn hold(&self, batch: &mut RelayRecordBatch) -> HeldBytes {
         batch.claim_once(&self.pool);
         self.line.hold_shared(batch.held_bytes())
+    }
+
+    /// Count what `computed` holds beyond the buffers it shares with `source`, the batch its columns
+    /// were computed from, from now until the returned guard is dropped. The holder of `source`
+    /// counts the shared ones.
+    pub(super) fn hold_computed(&self, computed: &RecordBatch, source: &RecordBatch) -> HeldBytes {
+        let mut held = ArrowBackings::default();
+        held.include_batch(computed);
+        let mut counted = ArrowBackings::default();
+        counted.include_batch(source);
+        held.claim_outside(&counted, &self.pool);
+        self.line.hold_shared(held.bytes_outside(&counted))
     }
 
     /// An empty count of what one buffer of batches holds.

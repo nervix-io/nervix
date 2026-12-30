@@ -35,8 +35,9 @@ pub const API_KEY_FILE: ClientConfigKey = ClientConfigKey::required(
     "api_key_file",
     ClientConfigValue::File(ClientConfigFile::MountedFile),
 )
-.secret();
-pub const TLS_CA: ClientConfigKey = ClientConfigKey::TLS_CA;
+.secret()
+.from_mount();
+pub const TLS_CA: ClientConfigKey = ClientConfigKey::TLS_CA.from_mount();
 pub const TIMEOUT: ClientConfigKey = ClientConfigKey::TIMEOUT.as_required().in_block(
     ClientConfigBlock::Emitter,
     ClientConfigReaders::Only(&[ClientConfigEntity::Emitter(INDEX_WRITER)]),
@@ -131,7 +132,8 @@ pub const CLIENT_CONFIG: ClientConfigSchema = ClientConfigSchema::new(
     &[API_KEY_FILE, CONNECT_TIMEOUT, ENDPOINT, TIMEOUT, TLS_CA],
     &[],
     &[],
-);
+)
+.with_single_use(&[ClientConfigBlock::Emitter]);
 
 pub struct ElasticsearchDeclarations;
 

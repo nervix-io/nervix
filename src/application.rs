@@ -906,7 +906,6 @@ impl Application {
         let domain_syncs = domain_sync::DomainSyncs::default();
         let node_observations = NodeObservations::new(
             runtime.executor().clone(),
-            runtime.state_memory_observations(),
             interconnect.clone(),
             consensus.observer(),
             domain_syncs.subscribe(),
@@ -2103,7 +2102,7 @@ impl Application {
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
-        service.register_branch_count_handler()?;
+        service.register_domain_memory_handlers()?;
 
         let describe_lookup_service = service.clone();
         interconnect
@@ -2618,7 +2617,7 @@ impl Application {
                         let Some(message) = message else {
                             break;
                         };
-                        debug!(
+                        tracing::trace!(
                             peer_addr = %message.peer_addr,
                             peer_node_id = %message.peer_node_id,
                             "received interconnect envelope"

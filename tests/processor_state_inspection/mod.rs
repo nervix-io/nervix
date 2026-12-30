@@ -659,6 +659,54 @@ async fn holds_every_load_payload_once(
     record(world, held.outcome);
 }
 
+/// Reads the primary table of `kind` until it holds `rows` and `DESCRIBE` counts `branches`.
+///
+/// A branch part exists from the moment its partition creates the branch, so a branch no row has
+/// reached yet counts in `DESCRIBE` while the table, which lists rows, has nothing of it.
+#[then(
+    expr = "within {string} client {string} sees {word} {string} hold {int} rows in {int} branches"
+)]
+async fn holds_in_branches(
+    world: &mut ScenarioWorld,
+    duration: String,
+    client: String,
+    kind: String,
+    name: String,
+    rows: u64,
+    branches: u64,
+) {
+    let duration = parse_duration_text(&duration).assured("the scenario names a valid bound");
+    let name = expand_placeholders(world, &name);
+    let statement = format!(
+        "SHOW {} {name} STATE {} FORMAT JSON;",
+        statement_kind(&kind),
+        primary_table(&kind)
+    );
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let outcome = execute(world, &client, statement.clone()).await;
+        let held = table_rows_count(&outcome);
+        let described = match outcome.state.as_deref() {
+            Some(state) if held == Some(rows) => {
+                Some(describe_entity(world, &state.entity).await.branches)
+            }
+            _ => None,
+        };
+        if described == Some(branches) {
+            record(world, outcome);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{statement} never held {rows} rows in {branches} branches within the bound; last \
+             rows {held:?}, branches {described:?}: {}",
+            outcome.message
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[then(expr = "the last processor state counts {int} rows in {int} branches")]
 async fn counts(world: &mut ScenarioWorld, rows: u64, branches: u64) {
     let state = last_state(world).clone();

@@ -231,6 +231,14 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 			return nil, errors.New("a password profile refusal has no reason")
 		}
 		lines = append(lines, "PASSWORD_PROFILE_REFUSED reason="+session.EnumNamesPasswordProfileRefusal[*reason])
+	case session.CommandDispositionUserAccessSelfTarget:
+		refused := new(session.UserAccessSelfTarget)
+		if err := union(outcome.Disposition, refused); err != nil {
+			return nil, err
+		}
+		lines = append(lines, "USER_ACCESS_SELF_TARGET name="+string(refused.Name()))
+	case session.CommandDispositionLastEnabledUser:
+		lines = append(lines, "LAST_ENABLED_USER")
 	case session.CommandDispositionLeaderRedirect:
 		redirect := new(session.LeaderRedirect)
 		if err := union(outcome.Disposition, redirect); err != nil {
@@ -294,6 +302,13 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 			return nil, err
 		}
 		lines = append(lines, warned...)
+	}
+	if memory := outcome.DomainMemory(nil); memory != nil {
+		held, err := domainMemoryLines(memory)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, held...)
 	}
 	if status := outcome.ClusterStatus(nil); status != nil {
 		answered, err := clusterStatusLines(status)
@@ -1024,10 +1039,14 @@ func memoryWarningLines(warnings *session.MemoryWarnings) ([]string, error) {
 		if !warnings.Crowded(crowded, index) {
 			return nil, errors.New("a crowded parametrizer is missing")
 		}
-		lines = append(lines, fmt.Sprintf("MEMORY_CROWDED parametrizer=%s partitions=%d max_branches=%d",
-			crowded.Parametrizer(), crowded.Partitions(), crowded.MaxBranches()))
+		lines = append(lines, crowdedParametrizerLine(crowded))
 	}
 	return lines, nil
+}
+
+func crowdedParametrizerLine(crowded *session.CrowdedParametrizer) string {
+	return fmt.Sprintf("MEMORY_CROWDED parametrizer=%s partitions=%d max_branches=%d",
+		crowded.Parametrizer(), crowded.Partitions(), crowded.MaxBranches())
 }
 
 // uploadLines renders one frame of a resource upload stream.

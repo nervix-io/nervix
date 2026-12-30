@@ -244,17 +244,15 @@ pub(in crate::runtime) struct ScheduledStateIdentity {
 }
 
 impl ScheduledStateIdentity {
-    /// Whether `state` for `branch` is the state this identity currently names.
+    /// Whether `state` is the state this identity currently names.
     ///
     /// State that depends on no schema is current for as long as its node is scheduled. Every other
     /// kind is current only under this identity's schema fingerprint, and WASM guest state only in
-    /// the generation this identity names for its branch, so a snapshot of an earlier lifetime is
-    /// never current, whatever revision it carries.
-    pub(in crate::runtime) fn names(
-        &self,
-        state: RuntimeState,
-        branch: Option<&BranchKeyFingerprint>,
-    ) -> bool {
+    /// a generation this identity's unit can still run, so a snapshot of a lifetime every branch
+    /// has left is never current, whatever revision it carries. Which of those generations one
+    /// branch runs is its partition's record, which the branch's owner and the unit's lifecycle
+    /// hold; the bound is what every node checks without it.
+    pub(in crate::runtime) fn names(&self, state: RuntimeState) -> bool {
         if let StateSchema::Fingerprinted(schema) = state.schema()
             && schema != self.schema_fingerprint
         {
@@ -269,16 +267,14 @@ impl ScheduledStateIdentity {
         let Some(generations) = self.wasm_state_generations.as_ref() else {
             return false;
         };
-        generations.of_branch(branch) == generation
+        generations.admits(generation)
     }
 
-    /// The state of `kind` for `branch` in the lifetime this identity names, or `None` for WASM
-    /// guest state when this identity names no guest-state generation.
-    pub(in crate::runtime) fn state_of(
-        &self,
-        kind: RuntimeStateKind,
-        branch: Option<&BranchKeyFingerprint>,
-    ) -> Option<RuntimeState> {
+    /// The state of `kind` in the lifetime this identity names, or `None` for WASM
+    /// guest state when this identity names no guest-state generation. WASM guest state is named
+    /// in the generation of every branch that has not started one of its own; a branch that did
+    /// places its state in that generation through `Runtime::wasm_state_placement_for_branch`.
+    pub(in crate::runtime) fn state_of(&self, kind: RuntimeStateKind) -> Option<RuntimeState> {
         let schema = self.schema_fingerprint;
         let state = match kind {
             RuntimeStateKind::Inferencer => RuntimeState::Inferencer {
@@ -294,7 +290,7 @@ impl ScheduledStateIdentity {
                 let generations = self.wasm_state_generations.as_ref()?;
                 RuntimeState::WasmProcessor {
                     schema,
-                    generation: generations.of_branch(branch),
+                    generation: generations.default_generation(),
                 }
             }
             RuntimeStateKind::WindowProcessor => RuntimeState::WindowProcessor { schema },
@@ -1230,6 +1226,37 @@ impl LatestSnapshotWriter {
         })
     }
 
+    /// Remove the checkpoint `placement` selects, with its revision index entry and its chunk set,
+    /// so the placement holds no state. A placement that holds none is left as it is.
+    fn remove_latest_snapshot(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        self.with_installation(|| {
+            let view = self.db.snapshot();
+            let namespace = self.active_namespace(&view, &placement.domain)?;
+            let placement_key = namespace.key(placement)?;
+            let current = self.selected(&view, &placement_key)?;
+            let Some(revision) = current.revision else {
+                return Ok(());
+            };
+            let mut batch = self.db.batch();
+            batch.remove(&self.latest, placement_key.clone());
+            batch.remove(
+                &self.lsm_index,
+                generation::revision_index_key(&placement_key, revision),
+            );
+            batch
+                .commit()
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
+                .change_context(RuntimePersistenceError::WriteValue)?;
+            if let Some(chunks) = current.chunks {
+                self.release_chunks(&placement_key, &chunks)?;
+            }
+            Ok(())
+        })
+    }
+
     /// What `view` selects for `placement_key`: the selected revision, and the chunk set it
     /// selects when it is stored in pieces. Neither reads an inline payload.
     fn selected(
@@ -1590,8 +1617,9 @@ impl RuntimeStatePlacement {
     }
 
     /// This placement in the lifetimes a committed schedule publishes for its node. WASM guest
-    /// state moves to the generation `generations` names for its branch; every other kind of state
-    /// has a single lifetime and keeps its placement.
+    /// state moves to the generation `generations` names for every branch, which a forced recovery
+    /// begins anew for its unit; every other kind of state has a single lifetime and keeps its
+    /// placement.
     pub(in crate::runtime) fn published_in(
         self,
         generations: Option<&WasmStateGenerations>,
@@ -1602,11 +1630,10 @@ impl RuntimeStatePlacement {
         let Some(generations) = generations else {
             return self;
         };
-        let branch = self.branch_key.as_ref().map(BranchKey::fingerprint);
         Self {
             state: RuntimeState::WasmProcessor {
                 schema,
-                generation: generations.of_branch(branch.as_ref()),
+                generation: generations.default_generation(),
             },
             ..self
         }
@@ -2485,6 +2512,17 @@ impl RuntimeStateStore {
             .change_context(RuntimePersistenceError::StorageExecution)?
     }
 
+    /// Remove the guest state a WASM processor branch saved under `placement`, once the branch
+    /// ended and its state with it, and return once the removal is on stable storage.
+    pub(in crate::runtime) fn remove_wasm_guest_state(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let writer = self.latest_snapshot_writer();
+        writer.remove_latest_snapshot(placement)?;
+        writer.persist(PersistMode::Buffer)
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2855,7 +2893,7 @@ impl RuntimeStateStore {
             let (_, stored) = physical_placement(&key)?;
             let node = NodeUnitRef::new(NodeRef::new(stored.kind, stored.identifier), stored.unit);
             let is_current = match current.get(&node) {
-                Some(identity) => identity.names(stored.state, stored.branch.as_ref()),
+                Some(identity) => identity.names(stored.state),
                 None => false,
             };
             if !is_current {

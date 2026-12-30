@@ -249,6 +249,7 @@ mod deadlock_reports;
 mod delivery_lower_bounds;
 mod describe_summary;
 mod domain_clock_attachment;
+mod domain_memory;
 mod domain_resume;
 mod domain_sync;
 mod elasticsearch_emission;
@@ -339,6 +340,7 @@ mod session_leadership;
 mod session_protocol;
 mod session_settings;
 mod session_tls;
+mod snowflake_tables;
 mod standalone_transaction;
 mod start_placement;
 mod state_benchmark;
@@ -774,6 +776,7 @@ struct ScenarioWorld {
     /// The lookups of the scenario's collection, followed from its start marker on.
     mongodb_lookup_log: Option<mongodb_lookup_log::Collector>,
     mongodb_pool: Option<mongodb_pool::Fixture>,
+    snowflake: Option<snowflake_tables::SnowflakeTables>,
     domain: String,
     test_id: String,
     /// The address this scenario's nodes bind a ZeroMQ PULL socket to.
@@ -10697,6 +10700,23 @@ async fn given_parametrized_state_counting_wasm_reset_graph_is_running(world: &m
     configure_wasm_state_reset_graph(world, WasmStateResetGraph::parametrized()).await;
 }
 
+#[given(
+    expr = "a parametrized state-counting WASM reset graph with branch TTL {string} is running"
+)]
+async fn given_parametrized_state_counting_wasm_reset_graph_with_branch_ttl_is_running(
+    world: &mut ScenarioWorld,
+    branch_ttl: String,
+) {
+    configure_wasm_state_reset_graph(
+        world,
+        WasmStateResetGraph {
+            branch_ttl,
+            ..WasmStateResetGraph::parametrized()
+        },
+    )
+    .await;
+}
+
 #[given(expr = "a parametrized state-counting WASM reset graph is running on host {string}")]
 async fn given_parametrized_state_counting_wasm_reset_graph_is_running_on_host(
     world: &mut ScenarioWorld,
@@ -10835,6 +10855,8 @@ struct WasmStateResetGraph {
     /// The hostname the graph's VHOST serves, when it is not `wasm-reset-{{test_id}}.example.com`.
     /// A second domain's graph needs its own, because a hostname routes to one domain's endpoint.
     host: Option<String>,
+    /// The parametrizer's idle lifetime, as its `TTL` clause writes it.
+    branch_ttl: String,
 }
 
 impl WasmStateResetGraph {
@@ -10847,6 +10869,7 @@ impl WasmStateResetGraph {
             create_domain: true,
             second_wasm_usage: false,
             host: None,
+            branch_ttl: "5m".to_string(),
         }
     }
 }
@@ -10860,6 +10883,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
         create_domain,
         second_wasm_usage,
         host,
+        branch_ttl,
     } = graph;
     let host = match host {
         Some(host) => host,
@@ -10942,7 +10966,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
     let branch_schema = if parametrized {
         format!(
             "CREATE SCHEMA tenant_branch ( tenant STRING );\nCREATE PARAMETRIZER by_tenant SCHEMA \
-             tenant_branch TTL 5m PARTITIONS {partitions} MAX BRANCHES 1024 EVICT LRU;"
+             tenant_branch TTL {branch_ttl} PARTITIONS {partitions} MAX BRANCHES 1024 EVICT LRU;"
         )
     } else {
         String::new()
@@ -22805,6 +22829,24 @@ fn given_active_domain_is_saved_as_placeholder(world: &mut ScenarioWorld, placeh
     world.placeholders.insert(placeholder, world.domain.clone());
 }
 
+/// Saves text that several statements of a scenario share, with the placeholders in it expanded.
+#[given(expr = "placeholder {string} holds {string}")]
+fn given_placeholder_holds(world: &mut ScenarioWorld, placeholder: String, text: String) {
+    let text = expand_placeholders(world, &text);
+    world.placeholders.insert(placeholder, text);
+}
+
+/// Saves the docstring's lines the same way.
+#[given(expr = "placeholder {string} holds these lines")]
+fn given_placeholder_holds_lines(
+    world: &mut ScenarioWorld,
+    placeholder: String,
+    #[step] step: &cucumber::gherkin::Step,
+) {
+    let text = expand_placeholders(world, docstring(step));
+    world.placeholders.insert(placeholder, text);
+}
+
 /// Saves `count` repetitions of `text` as a placeholder, for a literal longer than a step can spell,
 /// such as a request target one byte past its bound.
 #[given(expr = "placeholder {string} holds {int} repetitions of {string}")]
@@ -33185,7 +33227,7 @@ fn then_last_client_outcome_reports_wasm_reset(
     );
     for reset in resets {
         assert_eq!(reset.reset.phase().as_ref(), phase);
-        assert_eq!(u64::from(reset.generation), generation);
+        assert_eq!(u64::from(reset.generation()), generation);
     }
 }
 
@@ -47255,6 +47297,13 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                     Some(fixture) => fixture.shutdown().await,
                     None => Ok(()),
                 };
+                if let Some(tables) = world.snowflake.take()
+                    && let Err(error) = tables.cleanup().await
+                {
+                    append_cucumber_log_line(&format!(
+                        "scenario teardown failed: Snowflake tables: {error:#}"
+                    ));
+                }
                 let elasticsearch_cleanup = match world.elasticsearch_emission.take() {
                     Some(index) => index.close().await,
                     None => Ok(()),

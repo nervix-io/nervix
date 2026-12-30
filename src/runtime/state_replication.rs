@@ -526,12 +526,13 @@ impl Runtime {
         // the only time this node holds all of it.
         self.verify_replica_copy(owner, placement, lifecycle)?;
         if placement.branch_key.is_some() {
-            let named = lifecycle
-                .names(placement.branch_key.as_ref())
+            let held = lifecycle
+                .holds(placement)
                 .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
-            if !named {
+            if !held {
                 return Err(RuntimeStateOperationError::replication(
-                    "runtime state checkpoint belongs to an evicted branch",
+                    "runtime state checkpoint belongs to an evicted branch or a replaced \
+                     generation",
                 ));
             }
         }
@@ -686,8 +687,8 @@ impl Runtime {
         let branches = held
             .branches()
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
-        lifecycle.prune_passive_checkpoints(branches);
-        Ok(())
+        let ended = lifecycle.prune_passive_checkpoints(branches);
+        self.retire_ended_replica_wasm_guest_states(&ended)
     }
 
     /// Wait for what should make a replica task synchronize again: its first synchronization, the
@@ -1103,14 +1104,7 @@ impl Runtime {
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
             {
                 let placement = self
-                    .owner_state_placement_for_unit(
-                        domain,
-                        state_kind,
-                        node.kind(),
-                        node.identifier.clone(),
-                        unit,
-                        entry.key,
-                    )
+                    .owner_branch_state_placement_for_entry(domain, state_kind, node, unit, &entry)
                     .change_context_lazy(unplaceable)?;
                 expected.insert(placement);
             }
@@ -1886,7 +1880,7 @@ impl Runtime {
     /// decodes the copy. The charge waits for room while holding nothing of the class, and covers
     /// exactly the copy read: when another copy replaced the one described while the charge
     /// waited, the charge is given back and taken again for that copy. `None` when the store
-    /// holds none.
+    /// holds none. The charge counts for the unit.
     async fn read_selected_copy(
         &self,
         placement: &RuntimeStatePlacement,
@@ -1894,6 +1888,7 @@ impl Runtime {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
+        let executor = self.executor_for_unit(&placement.unit_ref());
         loop {
             nervix_primitives::task::consume_budget().await;
             let Some(described) = store.selected_copy(placement)? else {
@@ -1902,9 +1897,7 @@ impl Runtime {
             let length = described.metadata.length;
             // The described copy's database view is given back before the charge waits.
             drop(described);
-            let charge = self
-                .inner
-                .executor
+            let charge = executor
                 .reserve(nervix_execution::DataKind::Quiesce, length.max(1))
                 .await
                 .change_context(RuntimePersistenceError::StorageAdmission)?;
@@ -2551,18 +2544,15 @@ impl Runtime {
         };
         let store = store.clone();
         let opening = placement.clone();
-        let charge = self
-            .inner
-            .executor
+        let executor = self.executor_for_unit(&placement.unit_ref());
+        let charge = executor
             .reserve(
                 nervix_execution::DataKind::Quiesce,
                 crate::runtime::RESTORE_STATE_WORKING_BYTES,
             )
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
-        let selected = self
-            .inner
-            .executor
+        let selected = executor
             .run_blocking(charge, move |_charge, cancellation| {
                 cancellation
                     .check()
@@ -2575,7 +2565,7 @@ impl Runtime {
             return Ok(());
         };
         let lineage = selected.metadata.lineage;
-        let source = SealedSource::stored(self.inner.executor.clone(), selected.reader);
+        let source = SealedSource::stored(executor, selected.reader);
         self.install_materialized_stream_restore(placement, schema, lineage, source)
             .await
     }
@@ -2590,8 +2580,8 @@ impl Runtime {
         lineage: nervix_models::CheckpointLineage,
         source: SealedSource<'_>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let opened =
-            RestoredMaterializedSnapshot::open_relay(&self.inner.executor, schema, source).await;
+        let executor = self.executor_for_unit(&placement.unit_ref());
+        let opened = RestoredMaterializedSnapshot::open_relay(&executor, schema, source).await;
         let restored = match opened {
             Ok(mut restored) => {
                 restored.lineage = lineage;

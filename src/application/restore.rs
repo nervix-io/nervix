@@ -627,7 +627,7 @@ impl SessionServiceImpl {
         let applied = loop {
             nervix_primitives::task::consume_budget().await;
             let plan = match self
-                .plan_restore(&restore.restore, &archive, &recorded)
+                .plan_restore(&restore.restore, &archive, &recorded, Some(&owner))
                 .await
             {
                 Ok(plan) => plan,
@@ -681,6 +681,22 @@ impl SessionServiceImpl {
                     let stopped = self.restored_domains_stopped_by_licensing(&report).await;
                     settle_licensing_stops(&mut report, &stopped);
                     return restore_failed_at(&step, &reason, report);
+                }
+                RestoreRunEnd::Rejected {
+                    step,
+                    disposition,
+                    reason,
+                } => {
+                    self.count_restored_memory(&plan, None, &mut memory).await;
+                    let restored = self.restored_users(&execution.reference).await;
+                    let mut report =
+                        restore_report(&restore, &plan, &archive, restored, steps, &memory);
+                    let stopped = self.restored_domains_stopped_by_licensing(&report).await;
+                    settle_licensing_stops(&mut report, &stopped);
+                    return CommandResult {
+                        disposition,
+                        ..restore_failed_at(&step, &reason, report)
+                    };
                 }
             }
         };
@@ -984,9 +1000,18 @@ fn state_skip_reason(
 /// A restore refused before it wrote anything.
 fn restore_refused(refusal: &Report<RestoreRefusal>) -> CommandResult {
     let message = format!("restore refused: {refusal:#}");
+    let disposition = match refusal.downcast_ref::<crate::registry::RestorePlanError>() {
+        Some(crate::registry::RestorePlanError::UserAccessSelfTarget { user }) => {
+            CommandDisposition::UserAccessSelfTarget(user.clone())
+        }
+        Some(crate::registry::RestorePlanError::LastEnabledUser) => {
+            CommandDisposition::LastEnabledUser
+        }
+        _ => CommandDisposition::Failed,
+    };
     CommandResult {
         diagnostics: vec![CommandDiagnostic::unlocated(message.clone())],
-        ..command_error(message)
+        ..CommandResult::new(disposition, message)
     }
 }
 

@@ -265,6 +265,19 @@ where
         position_class: policy.position_class,
         retry,
     };
+    if let (IngestorSettlement::Individual, IngestorAckPolicy::Parallel { timeout, .. }) =
+        (C::SETTLEMENT, policy.acknowledgement)
+    {
+        return handle_individual_splitting_batch(
+            connector,
+            host,
+            settlement,
+            timeout,
+            messages,
+            held_payloads,
+        )
+        .await;
+    }
     let mut positions = messages
         .iter()
         .map(|message| message.position().clone())
@@ -464,6 +477,97 @@ where
     match pause_until {
         Some(until) => BatchDisposition::PauseUntil(until),
         None => BatchDisposition::Accepted,
+    }
+}
+
+/// Handles one independently settled `ACK PARALLEL` batch for an entity that returns excess
+/// records unconsumed on `RATE LIMIT … PAUSE`: releases returned payload bytes immediately,
+/// returns the paused suffix via [`BrokerIngestorConnector::return_positions`] so only accepted
+/// deliveries stay pending on the broker while in the graph, and settles each consumed delivery
+/// independently through [`IndividualBatch`].
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the ingestor driver owns position cloning while this admitted batch separates \
+                  its independently settled prefix from its returned suffix"
+    )
+)]
+async fn handle_individual_splitting_batch<C>(
+    connector: &mut C,
+    host: &mut IngestorLoopHost,
+    settlement: BatchSettlement,
+    timeout: Duration,
+    messages: Vec<C::Message>,
+    held_payloads: Option<nervix_execution::HeldBytes>,
+) -> BatchDisposition<C::Position>
+where
+    C: BrokerIngestorConnector,
+{
+    let mut positions = messages
+        .iter()
+        .map(|message| message.position().clone())
+        .collect::<Vec<_>>();
+    let intake_messages = messages
+        .iter()
+        .map(|message| IngestorIntakeMessage {
+            payload: message.payload(),
+            metadata: message.metadata(),
+        })
+        .collect();
+    let intake = host
+        .intake_acknowledged_individual_splitting(intake_messages, connector.hold_maintenance())
+        .await;
+    host.end_read();
+    drop(messages);
+    drop(held_payloads);
+    let SplitIndividualIntake { split, outcomes } = match intake {
+        Ok(intake) => intake,
+        Err(error) => {
+            if error.current_context().stopped() {
+                settlement.record_unconfirmed_stop(host, positions.len());
+                return BatchDisposition::Shutdown;
+            }
+            host.report_error(format!("{error:#}"));
+            return reject_batch(connector, host, settlement, positions).await;
+        }
+    };
+    let returned = positions.split_off(split.consumed);
+    let stopped = outcomes
+        .iter()
+        .any(|outcome| matches!(outcome, IndividualIntakeOutcome::Stopped));
+    let return_retry = if stopped {
+        None
+    } else {
+        return_suffix_positions(connector, host, settlement, returned).await
+    };
+    if positions.is_empty() {
+        return match return_retry {
+            Some(retry) => BatchDisposition::Retry(retry),
+            None => match split.pause_until {
+                Some(until) => BatchDisposition::PauseUntil(until),
+                None => BatchDisposition::Accepted,
+            },
+        };
+    }
+    let batch = IndividualBatch::from_outcomes(positions, outcomes, timeout);
+    match batch.settle(connector, host, settlement).await {
+        BatchDisposition::Shutdown => BatchDisposition::Shutdown,
+        BatchDisposition::Retry(mut prefix_retry) => {
+            if let Some(return_retry) = return_retry {
+                prefix_retry.pending_return = return_retry.pending_return;
+                if let Some(return_error) = return_retry.failure {
+                    prefix_retry.keep_failure(return_error);
+                }
+            }
+            BatchDisposition::Retry(prefix_retry)
+        }
+        BatchDisposition::Accepted | BatchDisposition::PauseUntil(_) => match return_retry {
+            Some(retry) => BatchDisposition::Retry(retry),
+            None => match split.pause_until {
+                Some(until) => BatchDisposition::PauseUntil(until),
+                None => BatchDisposition::Accepted,
+            },
+        },
     }
 }
 

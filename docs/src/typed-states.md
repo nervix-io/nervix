@@ -50,6 +50,11 @@ ClickHouse's rendered CONFIG validation requires a positive request deadline and
 refuses TLS file keys on HTTP. The case-preserving `ClickHouseTableName` is constructed only from
 one or two nonempty locator parts; the connector receives that validated name and quotes its parts
 for SQL without reparsing a Plexus statement.
+A `SnowflakeTableName` and every column name of its emitter are one exact name each, checked by one
+rule before the Model is stored, so the connector never splits, folds or repairs a name. A Snowflake
+client's `endpoint` is an HTTPS origin, its file keys name only files of the resource the client
+mounts, and its access-token file is read and checked as one line of visible ASCII before the client
+is stored.
 
 A direct-value expression's inference refusal carries its declared section and destination key
 separately from the VM's typed compile cause. The registry associates that cause's operation span
@@ -371,7 +376,8 @@ result type, including in statements preserved by
 transactions. The layout also carries an inferencer's state declaration and the
 `INPUTS` bindings that read a state field whole,
 the shared and per-use client settings blocks and the order of entries in each block,
-the optional positive `MAX REQUESTS` count on `HTTP` and `CLICKHOUSE` clients,
+the optional positive `MAX REQUESTS` count on `HTTP` and `CLICKHOUSE` clients and the required one
+on `SNOWFLAKE` clients, a `SNOWFLAKE TABLE` emitter's exact table and column names,
 the `parametrizer` kind with its required positive branch maximum, that union, a
 placement's colocation or node rule with its `FOR` members or domain-wide scope and its
 `REQUIRE NODES`, `PREFER NODES` or `ANY NODE` policy and selector, the ordered `RATE LIMIT` clauses every supported ingestor body writes, including NATS subjects, Redis pub/sub and WebSocket connections, the endpoint kind and an endpoint pause buffer’s response timing, the separate JSON and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec
@@ -401,8 +407,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_35a959ec8081cd59_` keyspaces and `ClusterState`
-metadata encoding 127 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_020dff24ef757d12_` keyspaces and `ClusterState`
+metadata encoding 131 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report, the stop report and the memory warnings a command's stored result keeps,
 the `MEMORY REQUEST` a graph node's Model can carry with the `ALTER` that sets or drops it, the memory
 planned for each step of a transaction report,

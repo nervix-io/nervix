@@ -264,14 +264,10 @@ impl NativeGeneration {
 
     /// Counts a generation a run of a session that keeps its working memory returned: its tensors
     /// live in that session's `pool`, whose count holds their memory in the node's total, so they
-    /// count in `line` alone, and the generation keeps the pool's count for as long as it lives.
-    pub(super) fn account_in_pool(
-        mut self,
-        line: &HeldLine,
-        bytes: u64,
-        pool: StdArc<SessionPool>,
-    ) -> Self {
-        self.held = Some(line.hold_shared(bytes));
+    /// only show in the line for state, and the generation keeps the pool's count for as long as it
+    /// lives.
+    pub(super) fn account_in_pool(mut self, bytes: u64, pool: StdArc<SessionPool>) -> Self {
+        self.held = Some(pool.hold_state(bytes));
         self.pool = Some(pool);
         self
     }

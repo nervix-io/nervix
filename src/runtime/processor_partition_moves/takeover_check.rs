@@ -32,7 +32,6 @@
 use std::collections::BTreeSet;
 
 use error_stack::Report;
-use meticulous::OptionExt as _;
 use nervix_interconnect::{PartitionClaimSubject, PartitionKeyTakeover, RemoteOperationFailure};
 use nervix_models::{BranchKeyFingerprint, DomainName, NodeRef, Unit};
 use nervix_primitives::sync::{CancellationToken, mpsc};
@@ -40,7 +39,7 @@ use nervix_recovery::NoReceiver as _;
 use tracing::warn;
 
 use super::{
-    BranchKey, BranchTemplate, ClaimProgress, ProcessorBranches, ProcessorNodeCommand, Runtime,
+    BranchKey, BranchTemplate, ClaimProgress, ProcessorNodeCommand, ProcessorParts, Runtime,
     UnitPartitionTransition,
 };
 use crate::runtime::{
@@ -66,7 +65,7 @@ pub(super) struct TakeoverCheckContext<'a> {
 }
 
 impl RestedTakeoverChecks {
-    /// Checks resting misplaced branches in `instances` that still await a claimant check.
+    /// Checks resting misplaced branches in `parts` that still await a claimant check.
     ///
     /// Called once `confirmation.every_list_decides()` is true so `lists` can confirm each branch
     /// is still named by a partition table. For inherited partitions, a branch named only by this
@@ -76,27 +75,25 @@ impl RestedTakeoverChecks {
     pub(super) fn check_resting_misplaced(
         &mut self,
         context: &TakeoverCheckContext<'_>,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         lists: &UnitBranchLists<'_>,
     ) {
         let Some(parametrizer) = context.template.parametrizer.as_ref() else {
             return;
         };
-        for (key, slot) in instances.branches() {
-            let Some(task) = slot.live() else {
+        let read = parts.read();
+        for branch in read.held(parts.node()) {
+            let Some(task) = branch.slot.live() else {
                 continue;
             };
             if !task.needs_claim_rest_check() {
                 continue;
             }
-            let Some(branch_key) = key else {
+            let Some(branch_key) = branch.key.as_ref() else {
                 task.wake_claim_rest();
                 continue;
             };
-            let incarnation = instances
-                .incarnation_of(key)
-                .verified("the registry holds the key it just listed");
-            if lists.find(key, incarnation) != ListedLifetime::Named {
+            if lists.find(&branch.key, branch.incarnation) != ListedLifetime::Named {
                 continue;
             }
             match resolve_claimant_target(
@@ -105,7 +102,7 @@ impl RestedTakeoverChecks {
                 parametrizer,
                 context.transition,
                 branch_key,
-                incarnation,
+                branch.incarnation,
             ) {
                 ClaimantTarget::WakeNow => task.wake_claim_rest(),
                 ClaimantTarget::WaitForViews => {}
@@ -116,12 +113,12 @@ impl RestedTakeoverChecks {
         }
     }
 
-    /// Applies one claimant's answer to `instances` and starts the next event-driven check for any
+    /// Applies one claimant's answer to `parts` and starts the next event-driven check for any
     /// remaining resting misplaced branch targeting `claimant`.
     pub(super) fn apply_checked(
         &mut self,
         context: &TakeoverCheckContext<'_>,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         lists: &UnitBranchLists<'_>,
         claimant: Unit,
         fingerprint: BranchKeyFingerprint,
@@ -131,24 +128,23 @@ impl RestedTakeoverChecks {
         match status {
             PartitionKeyTakeover::Claiming => {}
             PartitionKeyTakeover::Taken => {
-                if let Some((_, task)) = find_live_by_fingerprint(instances, fingerprint) {
+                if let Some(branch) = find_live_by_fingerprint(parts, fingerprint)
+                    && let Some(task) = branch.slot.live()
+                {
                     task.mark_claim_rest_taken();
                 }
             }
             PartitionKeyTakeover::Absent => {
-                if let Some((key, task)) = find_live_by_fingerprint(instances, fingerprint)
+                if let Some(branch) = find_live_by_fingerprint(parts, fingerprint)
+                    && let Some(task) = branch.slot.live()
                     && task.needs_claim_rest_check()
+                    && lists.find(&branch.key, branch.incarnation) == ListedLifetime::Named
                 {
-                    let incarnation = instances
-                        .incarnation_of(key)
-                        .verified("the registry holds the key it just listed");
-                    if lists.find(key, incarnation) == ListedLifetime::Named {
-                        task.wake_claim_rest();
-                    }
+                    task.wake_claim_rest();
                 }
             }
         }
-        self.check_resting_misplaced(context, instances, lists);
+        self.check_resting_misplaced(context, parts, lists);
     }
 
     fn spawn_if_idle(
@@ -275,13 +271,15 @@ fn resolve_claimant_target(
 }
 
 fn find_live_by_fingerprint(
-    instances: &ProcessorBranches,
+    parts: &ProcessorParts,
     fingerprint: BranchKeyFingerprint,
-) -> Option<(&Option<BranchKey>, &super::ProcessorBranchTask)> {
-    instances.branches().find_map(|(key, slot)| {
-        let concrete = key.as_ref()?;
-        (concrete.fingerprint() == fingerprint)
-            .then(|| slot.live().map(|task| (key, task)))
-            .flatten()
+) -> Option<crate::runtime::HeldBranch> {
+    let read = parts.read();
+    read.held(parts.node()).find(|branch| {
+        branch
+            .key
+            .as_ref()
+            .is_some_and(|concrete| concrete.fingerprint() == fingerprint)
+            && branch.slot.live().is_some()
     })
 }

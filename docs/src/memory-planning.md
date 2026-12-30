@@ -43,7 +43,7 @@ nothing, and no change is refused for its figure. What a node's graphs may reall
 | Relay with materialized state | The last row of each branch | Nothing |
 | Ingestor | What each route gathers for a branch | The route's `MAX BATCH SIZE` |
 | | What `ON QUIESCE BUFFER` keeps during a pause, once for each instance | `MAX SIZE` |
-| Reingestor | What `COLLECT FOR` gathers from each input relay for a branch | Its `MAX BATCH SIZE` |
+| Reingestor | What `COLLECT FOR` gathers from each input relay, all branches together | Its `MAX BATCH SIZE` |
 | | What each route gathers for a branch: once for each input relay, and once more where their rows meet | The route's `MAX BATCH SIZE` |
 | Processor | What `COLLECT FOR` gathers from each input relay for a branch | Its `MAX BATCH SIZE` |
 | | The input of each branch that waits for [`REQUIRED WAIT`](processors.md#materialized-relay-state) state | Nothing |
@@ -58,7 +58,7 @@ nothing, and no change is refused for its figure. What a node's graphs may reall
 | | The linear memory of each branch's guest | `MAX MEMORY` |
 | | The tables of each branch's guest | `MAX TABLE ELEMENTS`, one pointer for each |
 | | Two [saves](wasm-state.md#the-save) of each branch's guest: the newest, and the one being written | `MAX MEMORY` for each |
-| Emitter | What `COLLECT FOR` gathers from each input relay for a branch | Its `MAX BATCH SIZE` |
+| Emitter | What `COLLECT FOR` gathers from each input relay, all branches together: once for each instance, or once for each partition an instance reads under `INSTANCES <n>` | Its `MAX BATCH SIZE` |
 | | The batch it is about to publish, once for each instance | The emitter's `MAX BATCH SIZE` |
 | | The rows its error arms read, once for each instance | The emitter's `MAX BATCH SIZE` |
 | Error arms of a route or an emitter | What each `SEND TO` gathers for a branch of the relay it names | The `MAX BATCH SIZE` of the route or the emitter |
@@ -66,8 +66,11 @@ nothing, and no change is refused for its figure. What a node's graphs may reall
 
 A graph node that is `UNPARAMETRIZED` holds each of these once instead of once for each branch.
 
-Three of these in more detail:
+Four of these in more detail:
 
+- `COLLECT FOR 100ms MAX BATCH SIZE 8MiB` on a relay with 2,000 branches is planned as 16,000 MiB for a
+  junction and as 8 MiB for an emitter. A processor collects the input of every branch on its own, a
+  reingestor and an emitter that of a whole relay.
 - The rows of a reorderer wait for their turn in the route's buffer. They leave in order after
   `MAX TIME` or when the route flushes, whichever comes first, so the route's `MAX BATCH SIZE` limits
   them.
@@ -101,7 +104,9 @@ A figure covers what a graph node keeps from one batch to the next. Four things 
 - The rows that take a buffer past its size. A buffer flushes once it reaches its size, with the whole
   batch that filled it.
 - Batches that wait because the relay they go to is full, and rows on their way to another server.
-- Payloads an emitter has sent, until the destination answers.
+- Payloads an emitter has sent, until the destination answers. An emitter that asks about an
+  unanswered write again, as [Snowflake's](emitters.md#lost-snowflake-answers) does, also keeps what
+  its `VALUES` computed for that write.
 
 **What stays a moment longer:**
 
@@ -125,7 +130,8 @@ A figure covers what a graph node keeps from one batch to the next. Four things 
 
 - What a connector holds, such as the messages a Kafka consumer reads ahead or the series a Prometheus
   emitter exposes. Each entity's manual names those bounds, and
-  [Sizing Knobs](capacity-planning.md#sizing-knobs) shows how to add them up.
+  [Sizing Knobs](capacity-planning.md#sizing-knobs) shows how to add them up. `DESCRIBE DOMAIN` says
+  [what each buffer holds](#measured-empty-and-unknown) and which of them nobody measures.
 - The [model an inferencer loads](capacity-planning.md#what-a-model-session-holds), and the working
   memory of its runs.
 - What every live branch takes for itself, such as its tasks, channels and metrics, and the list of
@@ -160,6 +166,11 @@ Take a deduplicator that is planned to hold 2 MiB for each branch. With
 `PARTITIONS 2 MAX BRANCHES 2000` each partition serves 1,000 branches and is planned to hold 2,000 MiB,
 4,000 MiB in all. With `PARTITIONS 4` each partition is planned to hold 1,000 MiB, still 4,000 MiB in
 all. Where the partitions do not divide `MAX BRANCHES` evenly, the first ones serve one branch more.
+
+What an emitter collects does not grow with the branches. Under `INSTANCES <n>` it grows with the
+partitions, because an instance collects each partition it reads on its own. With `PARTITIONS 5`,
+`INSTANCES 2` and `COLLECT FOR 1s MAX BATCH SIZE 1MiB`, the first instance reads three partitions and is
+planned to collect 3 MiB, the second one reads two and is planned to collect 2 MiB.
 
 While a parametrizer moves to another partition count, the partitions of the former count still run
 and hold their branches. Each stays planned with the share it had.
@@ -306,6 +317,10 @@ warning: an input has not reported its partitions yet, so what each partition is
   ingestor orders: 6000MiB in all, by its MEMORY REQUEST
 ```
 
+What a graph node holds once for each partition, such as the batches of a relay or the input an emitter
+with several instances collects, has no total before that. Its figure counts one partition and reads
+`at least`.
+
 A graph node without any limit has no total to show and reads `nothing limits what it can hold`. One
 that holds nothing yet, such as a relay nobody writes to, is left out.
 
@@ -354,7 +369,7 @@ step of the transaction. The web console's
 graph. Reading the servers' memory is no part of the preview's identity, so two inspections of one
 transaction can show another room, and another server for a new unit.
 
-`DESCRIBE DOMAIN` shows the plan of the whole graph, and below it what lives in the domain now:
+`DESCRIBE DOMAIN` shows the plan of the whole graph:
 
 ```text
 memory plan:
@@ -363,15 +378,11 @@ memory plan:
   relay first_notifications: planned 2MiB, the most it can hold
     …
   server node-1: planned 4002MiB
-memory now:
-  live branches of by_tenant: 12, MAX BRANCHES 2000
-  server node-1: all domains hold 12MiB, room 1012MiB limited by data
 ```
 
-The two halves answer different questions and are never added up. The plan follows from the statements
-alone, so a stopped domain has the same plan as a running one. The live branches are counted by the
-servers that run the partitions, and the count reads `at least` and names what is missing when one of
-them does not answer. The memory a server's graphs hold covers all domains.
+Below the plan it shows under `memory now:` [what the graph holds](#read-what-a-graph-holds). The two
+halves answer different questions and are never added up. The plan follows from the statements alone, so a
+stopped domain has the same plan as a running one.
 
 Each server exports the plan of the units it runs to Prometheus:
 
@@ -388,6 +399,148 @@ Each server exports the plan of the units it runs to Prometheus:
 `nervix_physical_memory_room_bytes`, and the planned branches with `nervix_branches`.
 [Planned Memory](metrics-and-observability.md#planned-memory) lists the labels.
 
+## Read What A Graph Holds
+
+The second half of `DESCRIBE DOMAIN` says what the graph holds at this moment. You can ask any server: it
+asks every live one and adds up what they answer.
+
+Take a graph that reads orders from Pulsar. The relay `orders` keeps the newest order of each customer as
+its materialized state. A window keeps every order of the hour and adds them up:
+
+```text
+memory now:
+  live branches of by_customer: 2, MAX BRANCHES 20
+  ingestor orders_in: holds at least 5136B; planned 20MiB
+    PULSAR TOPIC receive_frame: not measured, set by max_message_size
+    PULSAR TOPIC flow_permit_window: not measured, driver default, a flow-permit window of 1000 messages
+    PULSAR TOPIC receive_queue: not measured, driver default, a receiver queue of 1000 messages
+  relay hourly: holds 0B; planned 20KiB
+  relay orders: holds 1574.35KiB, 1570.02KiB of it shared; planned 20MiB
+  window processor per_hour: holds 24.58MiB, 24.54MiB of it shared; planned 20MiB
+    window state: the fullest of 2 copies takes 24.24MiB of MAX STATE SIZE 32MiB
+  parametrizer by_customer: holds 480B
+  server node-1: all domains hold 24.59MiB, room 4265.22MiB limited by available RAM
+    this domain holds at least 24.58MiB in RAM
+  its servers together hold at least 24.58MiB in RAM: 3 buffers not measured
+```
+
+**Request, limit and use.** Each graph node shows what it holds beside what is
+[planned](#read-the-plan) for it. The window holds more than its 20 MiB, and that is allowed: a plan is for
+choosing servers and limits nothing. What does limit a graph node has a line of its own, with what the
+fullest running copy takes of it, because such a limit is for one copy: `MAX STATE SIZE` of a window, `MAX
+MEMORY` and `MAX TABLE ELEMENTS` of a WASM guest, and the state an inferencer carries.
+
+A window refuses a row that would take it past `MAX STATE SIZE`, so its line shows the figure it compares
+with this limit. That can be several times what its rows hold. Here each customer's window keeps about
+12 MiB of orders and counts 24.24 MiB. The window also [sets room aside](processors.md#window-processor)
+for its sketches and to rebuild the rows after a restart or a move. And the columns of a row that came from
+another server share one piece of memory, which counts for every column.
+
+**Shared memory.** Graph nodes pass batches on without copying them. The window keeps the two orders that
+the relay holds too, so their 1,570 KiB show in both lines. The domain counts them once: it holds 24.58 MiB,
+not the sum of the two lines. Memory a graph node holds by reference reads as shared even when no other one
+is left that holds it. A row keeps the whole batch it arrived in, so a few small rows can hold a large
+batch.
+
+### Measured, Empty And Unknown
+
+A connector keeps data too, and its client library does not always say how much:
+
+| The line | What it means |
+| --- | --- |
+| `SYSLOG LISTENER completed_frames: 3KiB` | Nervix counted the bytes in this buffer |
+| `SYSLOG LISTENER completed_frames: 0B` | Nervix counted, and the buffer is empty |
+| `PULSAR TOPIC receive_queue: not measured, driver default, a receiver queue of 1000 messages` | Nobody counts the bytes. The rest of the line says what limits the buffer |
+
+A limit of 1,000 messages says nothing about bytes, so it never changes a figure. A figure that misses
+something reads `at least` instead: it is what Nervix counted, and what the graph really holds is that or
+more. Everything the figure belongs to reads `at least` as well, up to the last line, which says how many
+buffers and servers are missing. Drop `orders_in`, and the domain is exact again.
+
+[Connector Capabilities](connector-capabilities.md) lists every buffer of every connector and says whether
+it is measured.
+
+### Several Servers
+
+A graph node that runs on several servers has a line for each of them. Every server counts its own memory,
+so a batch that was sent on to another server counts there as well while both have it.
+
+A relay with materialized state also has a line for each server that keeps a replica, because a replica
+keeps the rows in memory too. That line shows no plan: the plan [leaves replicas
+out](#what-the-figure-leaves-out).
+
+When a server that the graph needs does not answer, its rows say so, the ones for replicas included, and no
+earlier figure takes their place. Here the orders come in over HTTP on every live server, and the window
+`per_hour` runs on `node-1`. The window `per_day` belongs to `node-2`, which is away. The relays are left
+out:
+
+```text
+  ingestor intake: holds 5136B; planned at least 2MiB
+    on node-1: 5136B; planned at least 1MiB
+    on node-3: 0B; planned at least 1MiB
+  window processor per_day: not known; planned 20MiB
+  window processor per_hour: holds 12.05MiB, 12.02MiB of it shared; planned 20MiB
+    window state: the fullest of 2 copies takes 12.03MiB of MAX STATE SIZE 32MiB
+  server node-1: all domains hold 12.06MiB, room 4621.85MiB limited by available RAM
+    this domain holds 12.06MiB in RAM
+  server node-2: not known: the node is not live
+  server node-3: all domains hold 0B, room 4620.71MiB limited by available RAM
+    this domain holds 0B in RAM
+  its servers together hold at least 12.05MiB in RAM: 1 server not known
+```
+
+Once the server is back, the next `DESCRIBE DOMAIN` is complete again. The live branches work the same way:
+the servers that run the partitions count them, and the count reads `at least` and names the partitions
+nobody counted.
+
+### What Counts For Whom
+
+| Memory | Counts for |
+| --- | --- |
+| The batches a graph node keeps, its state, and what it reserves while it decodes, computes, encodes or sends | That graph node |
+| Saving the state of a graph node, and reading it back as the graph node starts | That graph node |
+| The rows of a relay with [materialized state](relay.md#materialized-state) that a replica keeps | That relay, on the replica's server |
+| What an [HTTP or WebSocket endpoint](ingestors.md#http-endpoint-and-websockets-endpoint) receives, from its first byte | The first ingestor of its route. An open WebSocket stays with the ingestor that was the first when it connected |
+| What a client producer sends, and what a client consumer has yet to settle | The ingestor or the emitter the client uses, on its own server and on the one the client is connected to |
+| A loaded model | Every inferencer that runs it, as shared memory, and the domain once |
+| The rows a session subscription holds back for its client | The domain |
+| A batch on its way to another server, until its relay there takes it in | The server alone |
+| Copies of state that servers exchange, for replicas, moves and a new partition count | The server alone |
+| Backups, restores, uploads, compiling and inspection | The server alone |
+
+`all domains hold` covers everything in the table, so it can be more than the domains add up to. While a
+write to an external system is out, an emitter shows its payloads twice: the ones it keeps to send again,
+and the copies it handed to its connector. A delivery to a client consumer that is connected to another
+server counts on both servers.
+
+What Nervix does not count at all is in none of the figures: the buffers that read `not measured`, the
+rows a generator keeps ready from a relay on another server, the embedded database, and the memory of
+connections, tasks and code. [Sizing A Node](sizing.md) says what to leave for them.
+
+### In Prometheus And In Clients
+
+Each server exports what it holds itself:
+
+| Metric | What it shows |
+| --- | --- |
+| `nervix_domain_memory_measured_bytes` | What a domain holds on the server |
+| `nervix_graph_node_measured_memory_bytes` | What each unit holds |
+| `nervix_graph_node_shared_memory_bytes` | The part of it that the unit holds by reference |
+| `nervix_graph_node_memory_limit_bytes` | A limit of one running copy |
+| `nervix_graph_node_memory_limit_used_bytes` | What the fullest running copy takes of it |
+| `nervix_ingestor_buffer_measurement_state`, `nervix_emitter_buffer_measurement_state` | Whether each connector buffer is `measured` or `unknown` |
+| `nervix_ingestor_buffer_measured_bytes`, `nervix_emitter_buffer_measured_bytes` | What a measured buffer holds |
+
+`coverage="partial"` marks a figure that reads `at least`. An unknown buffer has no sample of its bytes,
+and a measured one that is empty has a zero. Add the servers up in your query, and compare
+`nervix_domain_memory_measured_bytes` with `nervix_domain_memory_planned_bytes`. [Measured Memory Of A
+Graph](metrics-and-observability.md#measured-memory-of-a-graph) lists the labels.
+
+Client libraries return the same report with exact bytes, so a program never reads the text:
+[Rust](client-library.md#read-a-domains-memory), [Python](client-library-python.md#read-a-domains-memory),
+[Ruby](client-library-ruby.md#read-a-domains-memory), [the JVM](client-library-jvm.md#read-a-domains-memory)
+and [C and C++](client-library-c.md#read-a-domains-memory).
+
 ## How It Works
 
 One calculation serves everyone who shows or uses a figure:
@@ -402,9 +555,15 @@ One calculation serves everyone who shows or uses a figure:
 | `src/registry/memory_assessment.rs` | What a planned change adds to each server, and which other server has the room |
 | `src/application/schedule_planning.rs` | Asking the servers for their room when a change is planned |
 | `src/application/transaction.rs` | When a transaction asks for that room, and when it is placed without it |
-| `src/application/domain_memory.rs` | The plan, the live branches and the memory `DESCRIBE DOMAIN` and a scrape read |
 | `crates/models/src/memory_plan/text.rs` | The words of a plan, which the commands and the web console print alike |
+| `crates/models/src/domain_memory.rs` | The report on a domain: the plan, the live branches and what each server holds, with every sum and every `at least` that follows from them |
+| `crates/models/src/domain_memory/text.rs` | The words of what a graph holds |
+| `src/memory_accounts.rs` | One account for each unit, for each measured buffer of its connector and for what a domain's graph nodes hold together |
+| `src/runtime/domain_holdings.rs` | Which account a holder counts in, and one reading of every unit of a domain on this server |
+| `crates/interconnect/src/domain_memory.rs` | The question one server asks another about a domain |
+| `src/application/domain_memory.rs` | Asking the servers, and putting the plan, the live branches and what each server holds into one report |
 | `src/application/memory_report.rs` | The text of the warnings and of `DESCRIBE DOMAIN` |
+| `src/metrics/measured_memory.rs` | What a scrape shows of it |
 
 These rules hold:
 
@@ -426,5 +585,11 @@ These rules hold:
   and without them. The plan with the readings is taken only if both report the same.
 - **The admitted plan is final.** The assessment `COMMIT` made is stored with the transaction. A leader
   that takes over, or a client that asks again, gives the same warnings and asks no server again.
+- **What is held is counted where memory is taken and given back.** A graph node takes its account once, as
+  it starts, and counts through it from then on. A report reads the counts and keeps none. An account lasts
+  as long as something counts in it, so what a unit left behind on a server stays visible until it is gone.
+- **A gap is never a zero.** A buffer nobody measures and a server that gave no answer are values of their
+  own in the report, on the wire and in every client library. Each sum they belong to is derived as `at
+  least`.
 - **Nothing waits for a slow server on a timer.** A reading ends with the server's answer, or when the
   interconnect gives up on the server. The server then counts as one whose room is not known.

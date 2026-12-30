@@ -40,7 +40,10 @@ use std::future::Future;
 
 use meticulous::ResultExt as _;
 use nervix_interconnect::{HandoffRelease, RetryEnd};
-use nervix_primitives::sync::blocking::OnceLock;
+use nervix_primitives::sync::{
+    atomic::{AtomicBool, Ordering},
+    blocking::OnceLock,
+};
 
 use super::*;
 use crate::runtime::partition_claims::revision_changed;
@@ -77,6 +80,10 @@ pub(super) struct TableConfirmation {
     /// branch over that only another table on this node tells of, and this table can have come back
     /// into use after another one was in its place.
     needed_to_change: watch::Sender<u64>,
+    /// Whether this service replaced an earlier service of the same partition during an inherited
+    /// partition transition and no statement has yet checked that every branch released to this
+    /// partition has been taken over by the new owner. Whoever only lists branches does not wait.
+    given_branches_pending: AtomicBool,
     /// The last question before a read of the owner's complete table that this node made by itself.
     /// The table it holds is no older than that question.
     read: watch::Sender<u64>,
@@ -142,6 +149,7 @@ impl TableConfirmation {
             needed: watch::channel(0).0,
             doubts: OnceLock::new(),
             needed_to_change: watch::channel(0).0,
+            given_branches_pending: AtomicBool::new(false),
             read: watch::channel(0).0,
             confirmed: watch::channel(0).0,
             asking: Mutex::new(()),
@@ -190,6 +198,24 @@ impl TableConfirmation {
     /// Whether the table is new enough for whoever changes the state of all branches it names.
     fn serves_changes(&self) -> bool {
         self.is_current(*self.needed_to_change.borrow())
+    }
+
+    /// Requires the next statement that changes state by this table to check whether another
+    /// partition still holds a released branch given to this partition that the new owner lacks.
+    pub(super) fn need_given_branches_check(&self) {
+        self.given_branches_pending.store(true, Ordering::Release);
+    }
+
+    /// Whether a statement must check for branches released to this partition before going by this
+    /// table.
+    fn needs_given_branches_check(&self) -> bool {
+        self.given_branches_pending.load(Ordering::Acquire)
+    }
+
+    /// Records that this service's table has been checked for branches released to this partition,
+    /// or that the partition has left its transition.
+    pub(super) fn given_branches_checked(&self) {
+        self.given_branches_pending.store(false, Ordering::Release);
     }
 
     /// The question that a unit still needs an answer to, while the table may lack a branch the
@@ -477,7 +503,7 @@ impl ParametrizerPartitionService {
     /// [`Self::settled_view`], once it is also new enough for whoever changes their state.
     fn view_to_change(&self) -> Option<StdArc<BranchTableView>> {
         // Judged before the view is read, as in `settled_view`.
-        if !self.confirmation.serves_changes() {
+        if !self.confirmation.serves_changes() || self.confirmation.needs_given_branches_check() {
             return None;
         }
         self.settled_view()

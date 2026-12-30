@@ -26,8 +26,8 @@ use thiserror::Error;
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -382,6 +382,10 @@ const STATUS_ARMS: OptionChoice = OptionChoice {
     example: "ON RESPONSE 2xx OK ON RESPONSE ANY RETRY",
 };
 
+/// The buffer that holds one response of a HTTP REQUEST, whole or value by value, whatever reads
+/// it. The ingestor declares it once for each way it reads a response.
+pub const HTTP_RESPONSE_BODY: BufferName = BufferName::new("response_body");
+
 /// What the connector of a HTTP REQUEST ingestor holds and how long it waits.
 ///
 /// A codec that reads the response whole, and one that reads it value by value as it arrives
@@ -391,6 +395,8 @@ const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
+            name: HTTP_RESPONSE_BODY,
+            counting: BufferCounting::Measured,
             holds: "the response body, with a codec that reads it whole",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
@@ -398,6 +404,8 @@ const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: HTTP_RESPONSE_BODY,
+            counting: BufferCounting::Measured,
             holds: "the response body, read whole for either codec where the ON RESPONSE arms \
                     test it with WHERE JAQ",
             bound: BufferBound::Bounded {
@@ -406,6 +414,8 @@ const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: HTTP_RESPONSE_BODY,
+            counting: BufferCounting::Measured,
             holds: "one value of the response body and the bytes the transport delivered after \
                     it, with a codec that reads it value by value",
             bound: BufferBound::Bounded {
@@ -414,6 +424,8 @@ const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: HTTP_RESPONSE_BODY,
+            counting: BufferCounting::Measured,
             holds: "the body of an answer the ON RESPONSE arms refuse, read whole for its error's \
                     payload, with either codec",
             bound: BufferBound::Bounded {
@@ -422,6 +434,8 @@ const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("pause_buffer"),
+            counting: BufferCounting::WithHolder,
             holds: "response bodies retained during a BUFFER pause, per node and ingestor, a body \
                     read value by value read whole while it fits",
             bound: BufferBound::Bounded {
@@ -468,6 +482,8 @@ const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("request_head"),
+            counting: BufferCounting::SharedListener,
             holds: "a request head",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::NodeSetting("public-listener-http1-max-header-bytes"),
@@ -475,6 +491,8 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("header_lines"),
+            counting: BufferCounting::SharedListener,
             holds: "the header lines of a request head",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::NodeSetting("public-listener-http1-max-headers"),
@@ -482,6 +500,8 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("request_body"),
+            counting: BufferCounting::WithHolder,
             holds: "a request body",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::NodeSetting("endpoint-http-max-request-body-bytes"),
@@ -489,6 +509,8 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("connection_input"),
+            counting: BufferCounting::SharedListener,
             holds: "the request input of every HTTP endpoint connection on the node together, \
                     read buffers included",
             bound: BufferBound::Bounded {
@@ -497,6 +519,8 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("unresolved_requests"),
+            counting: BufferCounting::NoData,
             holds: "unresolved requests under MODE ACK, per node and ingestor",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("MODE ACK MAX"),
@@ -504,6 +528,8 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("pause_buffer"),
+            counting: BufferCounting::WithHolder,
             holds: "request bodies and their metadata retained during a pause, per node and \
                     ingestor",
             bound: BufferBound::Bounded {
@@ -548,6 +574,8 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 const HTTP_REQUEST_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("request_body"),
+            counting: BufferCounting::Unknown,
             holds: "the request of one record, held whole while it is sent",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
@@ -559,6 +587,8 @@ const HTTP_REQUEST_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
+            name: HTTP_RESPONSE_BODY,
+            counting: BufferCounting::Measured,
             holds: "the body of one answer the ON RESPONSE arms test with WHERE JAQ, held whole \
                     until they judge it, per instance",
             bound: BufferBound::Bounded {

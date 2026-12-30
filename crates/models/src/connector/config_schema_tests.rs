@@ -1099,6 +1099,150 @@ fn a_host_port_value_holds_a_host_and_a_port_and_nothing_else() {
 }
 
 #[test]
+fn an_origin_names_a_host_with_or_without_a_port_and_nothing_else() {
+    let origin = ClientConfigKey::required("endpoint", ClientConfigValue::Origin(&["https"]));
+    for accepted in [
+        "https://account.example.com",
+        "https://account.example.com/",
+        "https://account.example.com:8443",
+        "https://account.privatelink.example.com:443/",
+        "https://127.0.0.1:8443",
+        "https://[2001:db8::1]",
+        "https://[2001:db8::1]:8443",
+    ] {
+        origin
+            .validate(accepted)
+            .unwrap_or_else(|error| panic!("{accepted:?}: {error:#}"));
+    }
+    for refused in [
+        "",
+        "account.example.com",
+        "https://",
+        "http://account.example.com",
+        "ftp://account.example.com",
+        "https://account.example.com:0",
+        "https://account.example.com:65536",
+        "https://user@account.example.com",
+        "https://user:password@account.example.com",
+        "https://:password@account.example.com",
+        "https://account.example.com/api",
+        "https://account.example.com//",
+        "https://account.example.com?warehouse=other",
+        "https://account.example.com/?",
+        "https://account.example.com#fragment",
+        "https://account.example.com/.",
+        "https://@account.example.com",
+        " https://account.example.com",
+        "https:\\\\account.example.com",
+    ] {
+        let report = origin
+            .validate(refused)
+            .expect_err("an origin holds a declared scheme, a host and at most a port");
+        assert_eq!(
+            report.current_context(),
+            &ClientConfigSchemaError::InvalidValue {
+                key: "endpoint".to_string(),
+                expected: "origin URL with only a scheme, host and optional port",
+            },
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_client_written_for_one_use_takes_exactly_one_use_clause() {
+    const EMITTER_TIMEOUT: ClientConfigKey = ClientConfigKey::TIMEOUT
+        .as_required()
+        .in_block(ClientConfigBlock::Emitter, ClientConfigReaders::All);
+    const QUERY_LIMIT: ClientConfigKey =
+        ClientConfigKey::required("total_timeout_ms", ClientConfigValue::Milliseconds)
+            .in_block(ClientConfigBlock::Query, ClientConfigReaders::All);
+    const SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
+        &[
+            ClientConfigKey::required("database", ClientConfigValue::String),
+            EMITTER_TIMEOUT,
+            QUERY_LIMIT,
+        ],
+        &[],
+        &[],
+    )
+    .with_single_use(&[ClientConfigBlock::Emitter, ClientConfigBlock::Query]);
+
+    let connector = ConnectorKind::Snowflake;
+    let shared = ClientConfig {
+        global: vec![entry("database", "LAB")],
+        ..ClientConfig::default()
+    };
+    let emitter = ClientConfig {
+        emitter: Some(vec![entry("timeout_ms", "30000")]),
+        ..shared.clone()
+    };
+    let query = ClientConfig {
+        query: Some(vec![entry("total_timeout_ms", "60000")]),
+        ..shared.clone()
+    };
+    for one_use in [&emitter, &query] {
+        SCHEMA
+            .validate_blocks(connector, one_use)
+            .assured("a client may be written for either declared use");
+    }
+
+    let mixed = ClientConfig {
+        query: query.query.clone(),
+        ..emitter.clone()
+    };
+    let undeclared = ClientConfig {
+        ingestor: Some(Vec::new()),
+        ..emitter.clone()
+    };
+    let unfinished = ClientConfig {
+        emitter: Some(Vec::new()),
+        ..shared.clone()
+    };
+    for (config, refusal, message) in [
+        (
+            &shared,
+            ClientConfigSchemaError::MissingUse {
+                connector,
+                uses: &[ClientConfigBlock::Emitter, ClientConfigBlock::Query],
+            },
+            "SNOWFLAKE CLIENT is written for one use; add EMITTER or QUERY",
+        ),
+        (
+            &mixed,
+            ClientConfigSchemaError::MixedUses {
+                connector,
+                first: ClientConfigBlock::Emitter,
+                second: ClientConfigBlock::Query,
+            },
+            "SNOWFLAKE CLIENT is written for one use: it cannot hold both EMITTER and QUERY",
+        ),
+        (
+            &undeclared,
+            ClientConfigSchemaError::UnsupportedBlock {
+                connector,
+                block: ClientConfigBlock::Ingestor,
+            },
+            "SNOWFLAKE CLIENT does not declare INGESTOR settings",
+        ),
+        (
+            &unfinished,
+            ClientConfigSchemaError::MissingUseKey {
+                key: "timeout_ms",
+                block: ClientConfigBlock::Emitter,
+            },
+            "missing required client config key 'timeout_ms' in EMITTER",
+        ),
+    ] {
+        let report = SCHEMA
+            .validate_blocks(connector, config)
+            .expect_err("a client holds exactly one complete use its connector declares");
+        assert_eq!(report.current_context(), &refusal, "{config:?}");
+        assert_eq!(report.to_string(), message);
+    }
+}
+
+#[test]
 fn a_tls_address_requires_its_declared_trust_file() {
     let address = entry("addr", "mqtts://broker.example.com:8883");
     for validate in [
@@ -1439,10 +1583,24 @@ fn bolero_schema_checked_client_entries_round_trip() {
                 );
                 selected_exclusive = Some(keys[index]);
             }
+            let mut selected_use = None;
+            if let Some(uses) = schema.single_use() {
+                let index = arbitrary.entropy().index(
+                    NonZeroUsize::new(uses.len())
+                        .assured("a client written for one use declares at least one"),
+                );
+                selected_use = Some(uses[index]);
+            }
             for key in schema.keys() {
                 if let Some(keys) = schema.mutually_exclusive_keys()
                     && keys.binary_search(&key.name).is_ok()
                     && selected_exclusive != Some(key.name)
+                {
+                    continue;
+                }
+                if let Some(selected) = selected_use
+                    && key.block != ClientConfigBlock::Global
+                    && key.block != selected
                 {
                     continue;
                 }
@@ -1519,8 +1677,7 @@ fn bolero_schema_checked_client_entries_round_trip() {
                             address_scheme(&mut arbitrary, &address_schemes, key.name, schemes);
                         format!("{scheme}://user:password@example.com/api")
                     }
-                    ClientConfigValue::HostPortUrl(schemes)
-                    | ClientConfigValue::Origin(schemes) => {
+                    ClientConfigValue::HostPortUrl(schemes) => {
                         let scheme =
                             address_scheme(&mut arbitrary, &address_schemes, key.name, schemes);
                         let host =
@@ -1530,6 +1687,23 @@ fn bolero_schema_checked_client_entries_round_trip() {
                         let port = arbitrary.entropy().boundary_biased(1..=u64::from(u16::MAX));
                         let root = if arbitrary.entropy().flag() { "/" } else { "" };
                         format!("{scheme}://{host}:{port}{root}")
+                    }
+                    ClientConfigValue::Origin(schemes) => {
+                        let scheme =
+                            address_scheme(&mut arbitrary, &address_schemes, key.name, schemes);
+                        let host = arbitrary.entropy().pick([
+                            "account.example.com",
+                            "127.0.0.1",
+                            "[2001:db8::1]",
+                        ]);
+                        let port = if arbitrary.entropy().flag() {
+                            let port = arbitrary.entropy().boundary_biased(1..=u64::from(u16::MAX));
+                            format!(":{port}")
+                        } else {
+                            String::new()
+                        };
+                        let root = if arbitrary.entropy().flag() { "/" } else { "" };
+                        format!("{scheme}://{host}{port}{root}")
                     }
                     ClientConfigValue::DriverAddress => match address_schemes.get(key.name) {
                         Some(scheme) => format!("{scheme}://user:password@example.com/0"),

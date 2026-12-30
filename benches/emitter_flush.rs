@@ -9,7 +9,7 @@ use clap::{Parser, ValueEnum};
 use error_stack::ResultExt as _;
 use nervix_models::CodecJaqFormat;
 use nervix_primitives::time::Instant;
-use nervix_server::runtime::admitted_work_benchmark::EmitterFlushBenchmark;
+use nervix_server::runtime::admitted_work_benchmark::{EmitterFlushBenchmark, FlushedEmitter};
 
 #[derive(Parser)]
 struct Arguments {
@@ -24,28 +24,41 @@ struct Arguments {
     trials: u8,
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(0..=100))]
     warmup: u16,
-    /// Publish the flush as one JAQ JSON or CBOR batch.
-    #[arg(long, value_enum)]
-    batch_codec: Option<BatchCodec>,
+    #[arg(long, value_enum, default_value_t = Emitter::Records)]
+    emitter: Emitter,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum BatchCodec {
-    Json,
-    Cbor,
+/// The emitter that is flushed.
+#[derive(Clone, Copy, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Emitter {
+    /// Encodes each row as one JSON record.
+    Records,
+    /// Encodes the flush as one JAQ JSON batch.
+    JsonBatch,
+    /// Encodes the flush as one JAQ CBOR batch.
+    CborBatch,
+    /// Writes the flush's mapped VALUES columns, as most database emitters do.
+    MappedRows,
+    /// Writes them in keyed writes, which the host repeats whole when an answer is lost.
+    KeyedRowWrites,
 }
 
-impl From<BatchCodec> for CodecJaqFormat {
-    fn from(codec: BatchCodec) -> Self {
-        match codec {
-            BatchCodec::Json => Self::Json,
-            BatchCodec::Cbor => Self::Cbor,
+impl From<Emitter> for FlushedEmitter {
+    fn from(emitter: Emitter) -> Self {
+        match emitter {
+            Emitter::Records => Self::Records,
+            Emitter::JsonBatch => Self::Batch(CodecJaqFormat::Json),
+            Emitter::CborBatch => Self::Batch(CodecJaqFormat::Cbor),
+            Emitter::MappedRows => Self::MappedRows,
+            Emitter::KeyedRowWrites => Self::KeyedRowWrites,
         }
     }
 }
 
 #[derive(serde::Serialize)]
 struct Measurement {
+    emitter: Emitter,
     trial: u8,
     rows_per_flush: u16,
     iterations: u32,
@@ -65,8 +78,7 @@ fn main() -> error_stack::Result<(), MeasurementError> {
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
     for trial in 0..args.trials {
-        let mut driver =
-            EmitterFlushBenchmark::new(usize::from(args.rows), args.batch_codec.map(Into::into));
+        let mut driver = EmitterFlushBenchmark::new(usize::from(args.rows), args.emitter.into());
         for _ in 0..args.warmup {
             assert_eq!(driver.flush(), u64::from(args.rows));
         }
@@ -75,6 +87,7 @@ fn main() -> error_stack::Result<(), MeasurementError> {
             assert_eq!(driver.flush(), u64::from(args.rows));
         }
         let measurement = Measurement {
+            emitter: args.emitter,
             trial,
             rows_per_flush: args.rows,
             iterations: args.iterations,

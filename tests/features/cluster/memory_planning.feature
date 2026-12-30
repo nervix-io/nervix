@@ -449,6 +449,10 @@ Feature: Nervix plans memory for every graph node before it runs
         ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 10MiB
         ON ANY ERROR SEND TO unsent
           SET tenant = input.tenant, id = input.id, amount = input.amount;
+      CREATE KAFKA TOPIC EMITTER shared FROM incoming COLLECT FOR 100ms MAX BATCH SIZE 2MiB
+        INSTANCES 3
+        TO broker TOPIC 'orders' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        ENCODE USING order_codec INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 10MiB;
       DESCRIBE TRANSACTION;
       """
     Then the last command output contains
@@ -542,19 +546,32 @@ Feature: Nervix plans memory for every graph node before it runs
       """
     And the last command output contains
       """
-      reingestor regroup: planned 300MiB, the most it can hold
-          for each branch of by_tenant, input collected from incoming: 2MiB
+      reingestor regroup: planned 102MiB, the most it can hold
+          once, input collected from incoming: 2MiB
           for each branch of by_order, output to regrouped in 2 buffers: 2MiB
-          its one unit: 50 branches of by_order and 100 branches of by_tenant, planned 300MiB, on node-
+          its one unit: 50 branches of by_order, planned 102MiB, on node-
       """
     And the last command output contains
       """
-      emitter sender: planned 1220MiB, the most it can hold
-          for each branch of by_tenant, input collected from incoming: 2MiB
+      emitter sender: planned 1022MiB, the most it can hold
+          once, input collected from incoming: 2MiB
           once, records before they are sent: 10MiB
           once, rows kept for its error arms: 10MiB
           for each branch of by_tenant, error records for unsent: 10MiB
-          its one unit: 100 branches of by_tenant, planned 1220MiB, on node-
+          its one unit: 100 branches of by_tenant, planned 1022MiB, on node-
+      """
+    # Three instances share the four partitions of the relay out between them, and each of them
+    # collects every partition it reads apart from the others.
+    And the last command output contains
+      """
+      emitter shared: planned 38MiB, the most it can hold
+          for each partition of by_tenant, input collected from incoming: 2MiB
+          for each unit, records before they are sent: 10MiB
+          instance 0: 2 partitions of by_tenant, planned 14MiB, on node-
+      """
+    And the last command output contains
+      """
+          instances 1-2: 1 partition of by_tenant each, planned 12MiB each, on node-
       """
     # A window can write batches of any size, so the relay it fills has no limit either.
     And the last command output contains

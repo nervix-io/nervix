@@ -13,9 +13,7 @@
 
 use std::num::NonZeroU64;
 
-#[cfg(feature = "shuttle")]
-use meticulous::OptionExt as _;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 #[cfg(feature = "shuttle")]
 use nervix_models::{
     AdministrativeLabelTarget, CommandExecutionReference, EntityLabelMutation, LabelChange,
@@ -48,6 +46,7 @@ fn make_record(name: &str, labels: EntityLabels) -> UserRecord {
         name: user(name),
         password_credential: synthetic_credential(),
         labels,
+        status: UserAccessStatus::Enabled,
     }
 }
 
@@ -165,6 +164,54 @@ fn description_and_create_declaration_agree_and_redact_password() {
             .starts_with("CREATE USER sam WITH PASSWORD <redacted>")
     );
     assert!(decl.declaration().contains("'team' = 'Operations'"));
+}
+
+#[test]
+fn disabled_user_status_appears_in_directory_description_and_create_declaration() {
+    let mut state = base_state(16, NonZeroU64::MIN, 20);
+    state
+        .users
+        .get_mut(&user("sam"))
+        .assured("sam exists in base state")
+        .record
+        .status = UserAccessStatus::Disabled;
+    let published = RwLock::new(state);
+
+    let page = capture_user_directory_page(&published, None, 10).assured("directory page succeeds");
+    let sam_entry = page
+        .users()
+        .iter()
+        .find(|entry| entry.name.as_str() == "sam")
+        .assured("sam appears in directory page");
+    assert_eq!(sam_entry.status, UserAccessStatus::Disabled);
+    let default_entry = page
+        .users()
+        .iter()
+        .find(|entry| entry.name.as_str() == "default")
+        .assured("default appears in directory page");
+    assert_eq!(default_entry.status, UserAccessStatus::Enabled);
+
+    let desc = capture_user_description(&published, &user("sam"))
+        .assured("disabled sam description succeeds");
+    assert_eq!(desc.status(), UserAccessStatus::Disabled);
+    assert_eq!(desc.labels().get("team"), Some("Operations"));
+
+    let decl = capture_user_create_declaration(&published, &user("sam"))
+        .assured("disabled sam create declaration succeeds");
+    assert_eq!(decl.status(), UserAccessStatus::Disabled);
+    assert!(decl.render_text_contains_disabled());
+}
+
+trait UserCreateDeclarationTestExt {
+    fn render_text_contains_disabled(&self) -> bool;
+}
+
+impl UserCreateDeclarationTestExt for nervix_models::UserCreateDeclaration {
+    fn render_text_contains_disabled(&self) -> bool {
+        nervix_models::UserInspection::CreateDeclaration(self.clone())
+            .render_text()
+            .contains("status: disabled")
+    }
 }
 
 #[test]

@@ -6,7 +6,7 @@
 //!   batch, both off the async workers and both charged to the budget of the carriage they travel
 //!   under before they allocate.
 //! - **Depends on.** The executor that admits and charges the work, the IPC stream scan that checks
-//!   a body and opens Arrow's reader over it, and Arrow's IPC writer.
+//!   a body and opens Arrow's reader over it, Arrow's IPC writer and the shared counting writer.
 //! - **Must not know.** Who sends the body, how many destinations it has, or what happens to the
 //!   batch afterwards.
 //!
@@ -32,6 +32,7 @@ use arrow_schema::{
 };
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_bounded_write::CountedBytes;
 use nervix_execution::{
     Attempt, BudgetedBuffer, BufferLimitExceeded, Charge, ChargeReturn, ChargedBytes, CpuForm,
     CpuSemaphore, DataKind, ExecutionError, ExecutionFailure, Executor, Reservation,
@@ -516,7 +517,7 @@ impl RuntimeRecordBatch {
         writer.write(&empty).map_err(ArrowBodyError::writing)?;
         writer.finish().map_err(ArrowBodyError::writing)?;
         drop(writer);
-        Ok(counted.0)
+        Ok(counted.count())
     }
 
     /// What one snapshot section of `schema` takes beside the values of its rows, at most: the
@@ -924,25 +925,6 @@ fn project_and_write<E: error_stack::Context>(
             BodyWrite::Short { needed }
         }
         written @ BodyWrite::Written(_) => written,
-    }
-}
-
-/// A writer that keeps nothing of what is written to it and counts its bytes.
-#[derive(Debug, Default)]
-struct CountedBytes(u64);
-
-impl std::io::Write for CountedBytes {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let written: u64 = bytes.len().arch_into();
-        self.0 = self
-            .0
-            .checked_add(written)
-            .ok_or_else(|| std::io::Error::other("a counted stream past u64 bytes"))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 

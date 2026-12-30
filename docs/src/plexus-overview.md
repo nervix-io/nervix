@@ -78,10 +78,16 @@ innermost elements.
 
 A `CREATE USER` or `ALTER USER … SET PASSWORD` password needs at least 15 characters, each Unicode
 code point counted once, and at most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
-Submit a password change on its own, outside a domain transaction. Any signed-in user can change
-their own password or reset one for another existing account. The account keeps its labels and work.
-Each server ends the account's earlier sessions when it applies the change, so a person or program
-using the account signs in again. Repeating the same password still ends earlier sessions.
+Submit a password or access change on its own, outside a domain transaction. Any signed-in user can
+change their own password or reset one for another existing account. Another signed-in user can
+suspend (`ALTER USER <name> DISABLE;`) or restore (`ALTER USER <name> ENABLE;`) an existing account
+without changing its password, ownership, or labels; a user cannot disable themselves, and no
+operation may leave zero enabled accounts. Requesting the account's current access state succeeds
+with an unchanged outcome without ending sessions. The account keeps its labels and work.
+Each server ends the account's earlier sessions when it applies a password change or suspension, so
+a person or program using the account must sign in again after re-enablement or rotation. Repeating
+the same password still ends earlier sessions. Changing a disabled user's password or labels leaves
+it disabled.
 
 To inspect committed cluster accounts without exposing password material, Plexus provides four
 cluster-scoped read statements that work without `USE`, including beside an attached transaction:
@@ -95,7 +101,7 @@ SHOW CREATE USER <name> [FORMAT TEXT | JSON];
 
 - `SHOW USERS` returns one keyset-paged slice of the committed user directory at one applied
   revision, ordered by canonical lower-case login name, with each account's effective access status
-  (`enabled`). When omitted, `LIMIT` defaults to the session collection limit; a positive `LIMIT`
+  (`enabled` or `disabled`). When omitted, `LIMIT` defaults to the session collection limit; a positive `LIMIT`
   above that bound is refused. `AFTER <name>` starts strictly after the canonical name. When more
   entries remain or the session byte bound is reached, the page returns `next_after` to resume the
   walk.
@@ -109,8 +115,9 @@ SHOW CREATE USER <name> [FORMAT TEXT | JSON];
   and the unquoted password placeholder `<redacted>` beside the account's access status. `<redacted>`
   is not a valid password literal, so a copied template must be given a new password before it can
   execute.
-- Completion derives existing user names from the same committed directory for `DESCRIBE USER`,
-  `SHOW CREATE USER`, `SHOW USERS ... AFTER`, `SET LABELS ON USER`, and `SHOW LABELS ON USER`.
+- Completion derives existing user names from the same committed directory for `ALTER USER`,
+  `DESCRIBE USER`, `SHOW CREATE USER`, `SHOW USERS ... AFTER`, `SET LABELS ON USER`, and
+  `SHOW LABELS ON USER`.
 - Every read defaults to `FORMAT TEXT` and never exposes password hashes, salts, PBKDF2 iteration
   counts, or authentication history.
 
@@ -122,6 +129,7 @@ unit rule.
 ```plexus,ignore
 CREATE [IF NOT EXISTS] USER <name> WITH PASSWORD '<password>';
 ALTER USER <name> SET PASSWORD '<new password>';
+ALTER USER <name> DISABLE | ENABLE;
 
 CREATE [IF NOT EXISTS] SCHEMA <name> (<field> <type> [OPTIONAL], ...);
 CREATE [IF NOT EXISTS] WIRE JSON SCHEMA <name> MODE STRICT|LOOSE (<field> <json_type> [OPTIONAL], ...);
@@ -583,15 +591,17 @@ TO <relay>
 
 `COLLECT FOR` is optional on graph nodes that consume relay input through `FROM`. It is unavailable
 to ingestors, which read external systems rather than relays. When omitted, each incoming Arrow
-batch proceeds directly to node execution. When present, Nervix maintains an input batch
-independently for each source relay and branch, then executes the node when the duration
-expires or the optional size boundary is reached. Correlators configure the clause independently
-after each `LEFT FROM` and `RIGHT FROM` relay list. Emitters place it after their complete
-`FROM <relay> [WHERE ...] [, ...]` list. All emitter inputs declare the same payload schema, but
-they may belong to different parametrizers; collection remains independent for each source
-relay and branch. Generators do not read a `FROM` relay and therefore have no input
-collection clause. The duration is measured on the domain clock and starts when the source and
-branch collector changes from empty to non-empty. A paced domain's `TIME RATE` scales that wait.
+batch proceeds directly to node execution. When present, Nervix maintains an input batch for each
+source relay, then executes the node when the duration expires or the optional size boundary is
+reached. A processor that preserves the parametrization keeps that batch in each branch's part of
+the processor; a reingestor or an emitter, an edge of the branch's subgraph, keeps one for all
+branches of the relay and executes each branch's rows as a batch of their own when it releases.
+Correlators configure the clause independently after each `LEFT FROM` and `RIGHT FROM` relay list.
+Emitters place it after their complete `FROM <relay> [WHERE ...] [, ...]` list. All emitter inputs
+declare the same payload schema, but they may belong to different parametrizers; each source relay
+still collects on its own. Generators do not read a `FROM` relay and therefore have no input
+collection clause. The duration is measured on the domain clock and starts when the source's
+collector changes from empty to non-empty. A paced domain's `TIME RATE` scales that wait.
 
 Relay-consuming processors and emitters may write `ATTACHED | DETACHED` after their complete
 input list and optional `COLLECT FOR`; correlators place it after `RIGHT FROM` and that side's
@@ -988,12 +998,15 @@ namespace goes to the driver for the block that contains it.
 `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS` clients require `POOL SIZE MIN <n> MAX <n>` after the
 name and before the optional mount. See [Database Client Connection Pools](database-client-pools.md).
 `HTTP` and `CLICKHOUSE` clients accept `MAX REQUESTS <n>` in that position to limit simultaneous
-requests per node. An [Elasticsearch client](emitters.md#elasticsearch) requires that limit, a
-mounted resource, and an `EMITTER` configuration block. See [Limiting active requests](database-client-pools.md#limiting-active-requests).
-`DROP CLIENT`, `SHOW CREATE CLIENT`, and `DESCRIBE CLIENT` address the client's name
-without a connector in their head; `ALTER <CONNECTOR> CLIENT` repeats the client's connector. `DESCRIBE CLIENT <name>` reports the connector and the effective
-settings by block, marking declared defaults supplied for omitted keys. `SHOW CREATE CLIENT <name>`
-preserves the blocks and their authored settings. Both inspection commands redact confidential values.
+requests per node. An [Elasticsearch client](emitters.md#elasticsearch) or a
+[Snowflake client](emitters.md#snowflake) requires that limit, a
+mounted resource, and an `EMITTER` configuration block. See [Limiting active
+requests](database-client-pools.md#limiting-active-requests). `DROP CLIENT`, `SHOW CREATE CLIENT`,
+and `DESCRIBE CLIENT` address the client's name without a connector in their head;
+`ALTER <CONNECTOR> CLIENT` repeats the client's connector. `DESCRIBE CLIENT <name>` reports the
+connector and the effective settings by block, marking declared defaults supplied for omitted keys.
+`SHOW CREATE CLIENT <name>` preserves the blocks and their authored settings. Both inspection
+commands redact confidential values.
 
 ### Altering client settings
 
@@ -1013,7 +1026,8 @@ key at most once in the settings any single use receives. Nervix checks the resu
 and the entities that already use it before saving. A rejected change leaves the stored client
 definition in effect.
 
-Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP`, `CLICKHOUSE` or `ELASTICSEARCH` client.
+Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP`, `CLICKHOUSE`,
+`ELASTICSEARCH` or `SNOWFLAKE` client.
 
 ```plexus
 ALTER HTTP CLIENT partner SET MAX REQUESTS 4;
@@ -1083,6 +1097,7 @@ Current built-in client transport kinds include:
 - `POSTGRES`
 - `MYSQL`
 - `MONGODB`
+- `SNOWFLAKE`
 - `ICEBERG_REST`
 
 Resource management commands:

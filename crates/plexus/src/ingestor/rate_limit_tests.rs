@@ -233,17 +233,17 @@ fn disallowed_pause_is_refused_at_the_pause_word_with_its_entity_reason() {
              cannot go back to its sender",
         ),
         (
-            "CREATE NATS STREAM INGESTOR n FROM broker STREAM 's' CONSUMER 'c' MODE ACK \
-             SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 OF \
-             payload.bytes PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING codec TO events \
-             UNPARAMETRIZED FLUSH IMMEDIATE;",
-            "NATS STREAM ingestors cannot return a read message yet, so a measured RATE LIMIT \
+            "CREATE RABBITMQ QUEUE INGESTOR r FROM broker QUEUE 'q' MODE ACK SEQUENTIAL ACK \
+             TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 OF payload.bytes PER 1s \
+             BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH \
+             IMMEDIATE;",
+            "RABBITMQ QUEUE ingestors cannot return a read message yet, so a measured RATE LIMIT \
              clause cannot use PAUSE",
         ),
         (
-            "ALTER NATS STREAM INGESTOR n SET RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 \
+            "ALTER RABBITMQ QUEUE INGESTOR r SET RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 \
              PAUSE;",
-            "NATS STREAM ingestors cannot return a read message yet, so a measured RATE LIMIT \
+            "RABBITMQ QUEUE ingestors cannot return a read message yet, so a measured RATE LIMIT \
              clause cannot use PAUSE",
         ),
     ] {
@@ -366,6 +366,12 @@ fn completion_walks_a_clause_keyword_by_keyword() {
         "CREATE NATS STREAM INGESTOR limited FROM broker STREAM 'orders' CONSUMER 'readers' MODE \
          ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 OF \
          payload.bytes PER 1s BURST 10 ",
+        &["PAUSE", "SKIP"],
+    );
+    assert_offers_exactly(
+        "CREATE RABBITMQ QUEUE INGESTOR limited FROM broker QUEUE 'orders' MODE ACK SEQUENTIAL \
+         ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 OF payload.bytes PER 1s \
+         BURST 10 ",
         &["SKIP"],
     );
     assert_offers_exactly(

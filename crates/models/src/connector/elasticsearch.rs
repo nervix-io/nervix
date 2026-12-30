@@ -20,14 +20,14 @@ use serde::{Deserialize, Serialize};
 
 use super::{configured_client::configured_client, entity_union::connector_emitters};
 use crate::{
-    BufferBound, BufferCapacity, BufferOverflow, ClientName, ConnectorKind, ConnectorOutcome,
-    DeclaredBounds, DeclaredBuffer, DeclaredWait, EmitterBatchLegality, EmitterBodyForm,
-    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
-    EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings, Expression,
-    ExternalCodeDeclaration, ExternalNameError, ExternalOutcomeDeclaration, ExternalResponseCode,
-    LocatorDeclaration, LocatorName, OmittedDeadline, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, ScalarEncoding, StoreEncoding, StoreEncodings, StoreScalar,
-    WaitBound,
+    BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, ClientName,
+    ConnectorKind, ConnectorOutcome, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
+    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
+    EmitterValueMapping, EmitterValueMappings, Expression, ExternalCodeDeclaration,
+    ExternalNameError, ExternalOutcomeDeclaration, ExternalResponseCode, LocatorDeclaration,
+    LocatorName, OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
+    ScalarEncoding, StoreEncoding, StoreEncodings, StoreScalar, WaitBound,
 };
 
 configured_client!(Elasticsearch: required_request_limit, CreateClientElasticsearch => ElasticsearchConfigEntry);
@@ -193,6 +193,8 @@ pub const ELASTICSEARCH_ERROR_TYPES: ExternalCodeDeclaration = ExternalCodeDecla
 const BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("bulk_request"),
+            counting: BufferCounting::WithHolder,
             holds: "one encoded bulk request and its document positions",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("BATCH MAX SIZE and BATCH MAX MESSAGES"),
@@ -200,6 +202,8 @@ const BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("bulk_reply"),
+            counting: BufferCounting::WithHolder,
             holds: "one bulk reply and its checked item results",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Bytes(MAX_BULK_REPLY_BYTES),
@@ -207,6 +211,8 @@ const BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("index_metadata"),
+            counting: BufferCounting::WithHolder,
             holds: "one index metadata reply",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Bytes(MAX_INDEX_METADATA_BYTES),
@@ -292,6 +298,23 @@ impl EmitterEntityBody for ElasticsearchIndexEmitter {
             document_id: self.document_id.as_ref().map(|id| &id.0),
             ..EmitterValueMappings::values(&self.values)
         }
+    }
+
+    /// Elasticsearch keeps a document's ID beside its fields, so only `DOCUMENT ID` writes
+    /// `_id`. A field has a name, and no name holds a NUL.
+    fn check_value_key(&self, key: &str) -> Result<(), ExternalNameError> {
+        if key.is_empty() {
+            return Err(ExternalNameError::Empty);
+        }
+        if key == ELASTICSEARCH_DOCUMENT_ID {
+            return Err(ExternalNameError::Reserved {
+                name: ELASTICSEARCH_DOCUMENT_ID,
+            });
+        }
+        if key.contains('\0') {
+            return Err(ExternalNameError::InvalidChar { ch: '\0' });
+        }
+        Ok(())
     }
 }
 
@@ -407,4 +430,51 @@ fn elasticsearch_index_name(text: &str) -> Result<(), ExternalNameError> {
         return Err(ExternalNameError::InvalidChar { ch });
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use meticulous::ResultExt as _;
+
+    use super::*;
+    use crate::{EmitterRetryPolicy, LostInFlightAction, RetryPolicy};
+
+    #[test]
+    fn a_document_field_has_a_name_and_only_document_id_writes_the_id() {
+        let emitter = ElasticsearchIndexEmitter {
+            client: ClientName::try_from("writer").assured("the fixture is a client name"),
+            index: ElasticsearchIndexName::parse("readings").assured("the fixture is an index"),
+            document_id: None,
+            mode: ElasticsearchIndexPublishingMode::Ack {
+                retry_policy: EmitterRetryPolicy {
+                    pacing: RetryPolicy {
+                        backoff: "250ms".to_string(),
+                        max_backoff: "30s".to_string(),
+                    },
+                    give_up_after: None,
+                    lost_in_flight: Some(LostInFlightAction::Fail),
+                },
+            },
+            values: Vec::new(),
+        };
+        for name in ["device", "_ID", "id", "reading.value", "Größe"] {
+            assert_eq!(emitter.check_value_key(name), Ok(()), "{name:?}");
+        }
+        for (name, refusal) in [
+            ("", ExternalNameError::Empty),
+            (
+                "_id",
+                ExternalNameError::Reserved {
+                    name: ELASTICSEARCH_DOCUMENT_ID,
+                },
+            ),
+            ("device\0", ExternalNameError::InvalidChar { ch: '\0' }),
+        ] {
+            assert_eq!(emitter.check_value_key(name), Err(refusal), "{name:?}");
+        }
+    }
 }

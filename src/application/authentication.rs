@@ -439,6 +439,7 @@ pub(in crate::application) async fn prepare_user_record(
         name,
         password_credential,
         labels,
+        status: nervix_models::UserAccessStatus::Enabled,
     })
 }
 

@@ -20,7 +20,7 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use arrow_array::{Array as _, FixedSizeListArray, Float32Array, ListArray};
-use nervix_execution::{ExecutionConfig, Executor};
+use nervix_execution::{ExecutionConfig, Executor, HeldAccount, HeldMemory};
 use nervix_models::{
     Expression, HeldMemoryHolder, InferencerStateInitial, InferencerTensorDimension,
     InferencerTensorElementType, InferencerTensorRepresentation, InferencerTensorSchema, Literal,
@@ -733,10 +733,14 @@ async fn branches_run_their_one_session_at_the_same_time() {
 
 /// The state a session that keeps its working memory returns to a branch lives in the session's
 /// pool, which counts it in the node's total: the branch's state counts on the state line alone,
-/// so the total counts the tensors once.
+/// so the total counts the tensors once. The session belongs to the whole domain, and the state in
+/// its pool with it, so the unit that runs the model never shows the tensors a second time.
 #[nervix_primitives::test]
 async fn a_retained_sessions_carried_state_counts_once_in_the_nodes_total() {
-    let executor = Executor::default();
+    let node = Executor::default();
+    let of_models = node.held_memory().open_account();
+    let of_unit = node.held_memory().open_account();
+    let executor = node.counting_for(&of_unit);
     let state = running_state();
     let prepared = prepared_keeping(
         &executor,
@@ -757,7 +761,7 @@ async fn a_retained_sessions_carried_state_counts_once_in_the_nodes_total() {
         1024,
         state_metrics(),
     );
-    let models = LoadedModels::new(executor.held_memory());
+    let models = LoadedModels::new(&of_models);
     let mut session = InferenceSession::new(Some(carried), state_metrics());
     session
         .load(
@@ -774,11 +778,27 @@ async fn a_retained_sessions_carried_state_counts_once_in_the_nodes_total() {
         .await;
     assert!(run.advanced, "the accepted message advanced the state");
     assert_eq!(held(&executor, HeldMemoryHolder::State), 8);
+    let session_bytes = held(&executor, HeldMemoryHolder::Sessions);
     assert_eq!(
         executor.held_memory().report().total_bytes,
-        held(&executor, HeldMemoryHolder::Sessions),
+        session_bytes,
         "the total counts the session, whose pool holds the state, and nothing beside it"
     );
+    let account = |memory: &HeldMemory| {
+        memory
+            .account()
+            .assured("the test opened both of the accounts it asks for")
+    };
+    assert_eq!(
+        account(&of_models),
+        HeldAccount {
+            own_bytes: session_bytes,
+            shared_bytes: 8,
+            claimed_bytes: 0,
+        },
+        "the session is what the domain's models hold, and the state is a part of it"
+    );
+    assert_eq!(account(&of_unit), HeldAccount::default());
 }
 
 /// A load that fails leaves no session behind, so the next branch of the model loads it afresh and

@@ -168,6 +168,9 @@ async fn execute(ledger: &StdArc<Mutex<Ledger>>, node: usize) -> Option<&'static
         RestoreRunEnd::Failed { step, reason } => {
             panic!("no step of the model fails, yet {step} did: {reason}")
         }
+        RestoreRunEnd::Rejected { step, reason, .. } => {
+            panic!("no step of the model is rejected, yet {step} was: {reason}")
+        }
     }
 }
 

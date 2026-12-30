@@ -61,6 +61,7 @@ fn emitter_outcomes_register_every_child_at_zero_with_only_bounded_dimensions() 
         REJECTED,
         FAILED,
         RETRIED,
+        UNANSWERED,
         RETRIES,
         RETRY_WAIT,
         GIVE_UPS,
@@ -107,16 +108,16 @@ fn emitter_outcomes_register_every_child_at_zero_with_only_bounded_dimensions() 
             assert_eq!(value, 0.0);
         }
     }
-    assert_eq!(families, 14);
+    assert_eq!(families, 15);
     // The rejection family holds one child for each of the six classes of the REJECTED group,
     // `destination_limit` among them beside the `limit` it refines, and the lost-in-flight family
     // one for each `ON LOST IN FLIGHT` action.
-    assert_eq!(samples, 28);
+    assert_eq!(samples, 29);
     assert_eq!(
         sample(&metrics, OPENS, &[("outcome", "misconfigured")]),
         0.0
     );
-    assert_eq!(handle.describe_lines().len(), 44);
+    assert_eq!(handle.describe_lines().len(), 45);
     assert!(
         handle
             .describe_lines()
@@ -243,6 +244,33 @@ fn emitter_outcomes_keep_source_record_units_and_fractional_wait_seconds() {
          physical_node_id=\"node-1\",instance=\"-\",connector=\"REDIS\",entity=\"PUBSUB\"} \
          total=0.375"
     ));
+}
+
+/// The records an attempt has no answer for count once it ends, however it ends, and those it was
+/// answered for do not, whatever the answer was.
+#[test]
+fn records_without_an_answer_count_when_their_attempt_ends() {
+    let (metrics, handle) = fixture();
+    {
+        let mut owed = handle.owe_answers(5);
+        owed.answered(2);
+        assert_eq!(sample(&metrics, UNANSWERED, &[]), 0.0);
+    }
+    assert_eq!(sample(&metrics, UNANSWERED, &[]), 3.0);
+    let mut owed = handle.owe_answers(4);
+    owed.answered(4);
+    drop(owed);
+    assert_eq!(sample(&metrics, UNANSWERED, &[]), 3.0);
+    // A stop deadline drops an attempt before any answer came.
+    drop(handle.owe_answers(2));
+    assert_eq!(sample(&metrics, UNANSWERED, &[]), 5.0);
+    assert!(
+        handle
+            .describe_lines()
+            .iter()
+            .any(|line| line.starts_with(UNANSWERED) && line.ends_with("total=5")),
+        "DESCRIBE reports the records without an answer with their total"
+    );
 }
 
 #[test]

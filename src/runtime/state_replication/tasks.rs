@@ -443,6 +443,11 @@ impl Runtime {
     ) -> Option<JoinHandle<()>> {
         let store = self.inner.state_store.as_ref()?.clone();
         self.start_changed_branch_offers(state.placement());
+        let unit = NodeUnitRef::new(state.placement().entity().node, state.placement().unit);
+        let counters = self.unit_quiesce_counters(&state.placement().domain, unit);
+        // What a save reserves counts for the branch's unit, whose executor every branch of the
+        // unit shares. A hold of the unit admits a save no differently.
+        let executor = self.unit_executor(&counters);
         let mut cadence = SnapshotCadence::new(self.state_snapshot_interval(), Instant::now());
         let runtime = self.clone();
         let mut shutdown_rx = shutdown_tx.subscribe();
@@ -472,8 +477,7 @@ impl Runtime {
                 let unsaved = state.holds_unsaved_publication();
                 let published = state.published_revision();
                 if unsaved && state.persists_promptly() && prompt_save_failed != Some(published) {
-                    let executor = &runtime.inner.executor;
-                    if !runtime.persist_branch_state(&state, &store, executor, &reporter).await {
+                    if !runtime.persist_branch_state(&state, &store, &executor, &reporter).await {
                         prompt_save_failed = Some(published);
                     }
                     continue;
@@ -503,8 +507,9 @@ impl Runtime {
                                     "failed to publish branch state during shutdown"
                                 );
                             }
-                            let saved =
-                                runtime.persist_stopped_branch_state(&state, &store, &reporter).await;
+                            let saved = runtime
+                                .persist_stopped_branch_state(&state, &store, &executor, &reporter)
+                                .await;
                             // Only a last write that holds everything the branch changed answers
                             // a sync. After any other the sync looks the unit up again. The rows of
                             // an event that was cut off can have left without what it changed.
@@ -519,8 +524,9 @@ impl Runtime {
                         }
                     }
                     _ = runtime_stopping.cancelled() => {
-                        let _saved =
-                            runtime.persist_stopped_branch_state(&state, &store, &reporter).await;
+                        let _saved = runtime
+                            .persist_stopped_branch_state(&state, &store, &executor, &reporter)
+                            .await;
                         break;
                     }
                     () = &mut changed => {}
@@ -547,12 +553,11 @@ impl Runtime {
                         sleep_until(save_at.unwrap_or(now))
                     ), if save_at.is_some() => {
                         cadence.saved(Instant::now());
-                        let executor = &runtime.inner.executor;
                         let _saved =
-                            runtime.persist_branch_state(&state, &store, executor, &reporter).await;
+                            runtime.persist_branch_state(&state, &store, &executor, &reporter).await;
                     }
                     due = asked.asked(), if !is_ending() => {
-                        let executor = saves.executor(&runtime.inner.executor);
+                        let executor = saves.executor(&executor);
                         let ended = runtime
                             .save_branch_for_sync(
                                 &state,
@@ -650,17 +655,18 @@ impl Runtime {
             .await
     }
 
-    /// Write what a branch that has stopped published last, and offer the checkpoint to its
-    /// replicas. Answers whether that publication is saved.
+    /// Write what a branch that has stopped published last, encoding it through `executor`, and
+    /// offer the checkpoint to its replicas. Answers whether that publication is saved.
     pub(super) async fn persist_stopped_branch_state<R: SnapshotFailureReporter>(
         &self,
         state: &PublishedBranchState,
         store: &Arc<RuntimeStateStore>,
+        executor: &nervix_execution::Executor,
         reporter: &R,
     ) -> bool {
         self.wait_for_slow_last_write(state.placement()).await;
         let persisted = self
-            .write_published_branch_state(state, store, &self.inner.executor)
+            .write_published_branch_state(state, store, executor)
             .await;
         match persisted {
             Ok(Some(lsm)) => {
@@ -739,7 +745,7 @@ impl Runtime {
         let mut cadence = SnapshotCadence::new(self.state_snapshot_interval(), Instant::now());
         let mut parameters = self.cluster_parameter_installs();
         let runtime = self.clone();
-        let executor = self.inner.executor.clone();
+        let executor = self.executor_for_unit(&state.read().placement().unit_ref());
         let domain = state.read().placement().domain.clone();
         let saves = UnitSaves::default();
         let asked_executor = saves.executor(&executor);
@@ -2145,8 +2151,7 @@ impl Runtime {
                         identifier: unit.entity.node.identifier,
                     }));
                 };
-                let branch = branch_key.as_ref().map(BranchKey::fingerprint);
-                let Some(state) = assignment.identity.state_of(state, branch.as_ref()) else {
+                let Some(state) = assignment.identity.state_of(state) else {
                     return Err(Report::new(StateIdentityError::GuestGeneration {
                         domain: unit.entity.domain,
                         kind: unit.entity.node.kind,
@@ -2172,6 +2177,197 @@ impl Runtime {
             kind: unit.entity.node.kind,
             identifier: unit.entity.node.identifier,
             unit: unit.unit,
+            branch_key,
+        })
+    }
+
+    /// The placement of `processor`'s guest state for the branch of `branch_key` in `unit`, in the
+    /// generation the branch runs: the one it started of its own, `own`, while the unit's
+    /// generations still admit it, and every branch's otherwise. It is placed in the history of the
+    /// unit's committed owner, as [`Self::owner_state_placement_for_unit`] places other state.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a handoff, recovery, or departure resolves one unit's published guest state \
+                      identity"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the typed model-name conversion")
+    )]
+    pub(in crate::runtime) fn owner_wasm_state_placement_for_branch(
+        &self,
+        domain: &DomainName,
+        processor: impl Into<ModelName>,
+        unit: nervix_models::Unit,
+        branch_key: Option<BranchKey>,
+        own: Option<nervix_models::WasmStateGeneration>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        self.place_wasm_branch_state(
+            domain,
+            processor.into(),
+            unit,
+            UnitHistory::CommittedOwner,
+            branch_key,
+            own,
+        )
+    }
+
+    /// The placement of `entry`'s replicated branch state `state` in `unit` of `node`, in the
+    /// owner's history. For a WASM processor, the branch runs the newer of the generation its
+    /// lifecycle `entry` lists and the one its parametrizer partition's view records for that
+    /// lifetime, bounded by the unit's committed generations.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a handoff or forced recovery resolves each branch entry's published state \
+                      identity"
+        )
+    )]
+    pub(in crate::runtime) fn owner_branch_state_placement_for_entry(
+        &self,
+        domain: &DomainName,
+        state: RuntimeStateKind,
+        node: &ExecutionNode,
+        unit: nervix_models::Unit,
+        entry: &BranchSnapshotEntry<Option<BranchKey>>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        if state == RuntimeStateKind::WasmProcessor {
+            let from_lifecycle = entry.wasm.generation_of(&node.identifier);
+            let from_partition = entry
+                .key
+                .as_ref()
+                .zip(
+                    node.resolved_parametrization
+                        .as_ref()
+                        .and_then(|parametrization| parametrization.parametrizer()),
+                )
+                .and_then(|(key, parametrizer)| {
+                    self.recorded_branch_wasm_generation(
+                        domain,
+                        parametrizer,
+                        unit,
+                        key,
+                        entry.incarnation,
+                        &node.identifier,
+                    )
+                });
+            return self.owner_wasm_state_placement_for_branch(
+                domain,
+                node.identifier.clone(),
+                unit,
+                entry.key.clone(),
+                from_lifecycle.max(from_partition),
+            );
+        }
+        self.owner_state_placement_for_unit(
+            domain,
+            state,
+            node.kind(),
+            node.identifier.clone(),
+            unit,
+            entry.key.clone(),
+        )
+    }
+
+    /// The placement of `processor`'s guest state for the branch of `branch_key` in `unit`, in the
+    /// generation the branch runs: the one it started of its own, `own`, while the unit's
+    /// generations still admit it, and every branch's otherwise. It is placed in the history in
+    /// which this node's own run of `unit` forms its state, as
+    /// [`Self::run_state_placement_for_unit`] places other state.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a running unit resolves its own published guest state identity as it begins \
+                      or resets a branch"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the typed model-name conversion")
+    )]
+    pub(in crate::runtime) fn run_wasm_state_placement_for_branch(
+        &self,
+        domain: &DomainName,
+        processor: impl Into<ModelName>,
+        unit: nervix_models::Unit,
+        branch_key: Option<BranchKey>,
+        own: Option<nervix_models::WasmStateGeneration>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        self.place_wasm_branch_state(
+            domain,
+            processor.into(),
+            unit,
+            UnitHistory::LocalRun,
+            branch_key,
+            own,
+        )
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a branch's creation, restore or reset resolves one unit's published guest \
+                      state identity"
+        )
+    )]
+    fn place_wasm_branch_state(
+        &self,
+        domain: &DomainName,
+        identifier: ModelName,
+        unit: nervix_models::Unit,
+        history: UnitHistory,
+        branch_key: Option<BranchKey>,
+        own: Option<nervix_models::WasmStateGeneration>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        let kind = ModelKind::WasmProcessor;
+        let node = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(domain.clone(), kind, identifier.clone()),
+            unit,
+        );
+        let assignment = self
+            .inner
+            .state_replication_routing
+            .assignment_for_unit(&node)
+            .and_then(|slot| slot.load_full());
+        let Some(assignment) = assignment else {
+            return Err(Report::new(StateIdentityError::SchemaFingerprint {
+                domain: domain.clone(),
+                kind,
+                identifier,
+            }));
+        };
+        let Some(generations) = assignment.identity.wasm_state_generations.as_ref() else {
+            return Err(Report::new(StateIdentityError::GuestGeneration {
+                domain: domain.clone(),
+                kind,
+                identifier,
+            }));
+        };
+        if !cfg!(test) && assignment.checkpoint_lineage.raft_index() == 0 {
+            return Err(Report::new(StateIdentityError::CheckpointLineage {
+                domain: domain.clone(),
+                kind,
+                identifier,
+            }));
+        }
+        let checkpoint_lineage =
+            self.checkpoint_lineage_for_unit(&node, history, assignment.checkpoint_lineage);
+        Ok(RuntimeStatePlacement {
+            checkpoint_lineage,
+            domain: domain.clone(),
+            state: RuntimeState::WasmProcessor {
+                schema: assignment.identity.schema_fingerprint,
+                generation: generations.of_branch(own),
+            },
+            kind,
+            identifier,
+            unit,
             branch_key,
         })
     }

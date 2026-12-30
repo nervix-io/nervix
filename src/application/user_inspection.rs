@@ -99,6 +99,7 @@ fn probe_encode(
         inspection: None,
         entity_labels: None,
         node_inspection: None,
+        domain_memory: None,
         state: None,
         resource: None,
         backup: None,

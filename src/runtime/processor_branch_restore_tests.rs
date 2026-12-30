@@ -25,7 +25,7 @@ use crate::{
         parametrizer_partition::TestBranchPartition,
         processor_branch_task::{
             PreparedProcessorBranch, ProcessorBranchLifetime, ProcessorBranchStopMode,
-            ProcessorBranchTask, ProcessorNodeChannels, run_processor_node_runtime,
+            ProcessorBranchTask, ProcessorNodeChannels, ProcessorUnitStart, run_processor_unit,
             stop_processor_branch_task,
         },
         processor_partition_moves::{
@@ -317,6 +317,7 @@ impl OpenWindowFixture {
                 key: branch.key.clone(),
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation: branch.incarnation,
+                wasm: nervix_models::BranchWasmStates::none(),
                 claimed_in: None,
             });
             self.store_window(runtime, domain, 1, branch).await;
@@ -375,6 +376,7 @@ impl OpenWindowFixture {
             .expect("the argument batch has one row");
         let window = WindowProcessorStateSnapshot {
             live_private_bytes: 0,
+            charge: None,
             retained: None,
             private: None,
             entries: vec![WindowEntrySnapshot {
@@ -467,6 +469,7 @@ impl OpenWindowFixture {
             key.clone(),
             lifetime,
             incarnation,
+            BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -527,18 +530,6 @@ impl OpenWindowFixture {
         )
     }
 
-    /// Start the processor's task over `input` on `runtime`, scanning its branches for expiry
-    /// every `interval`.
-    fn start_scanning_every(
-        &self,
-        runtime: &Runtime,
-        domain: &DomainName,
-        input: &RelayBroadcast<RelayRecordBatch>,
-        interval: Duration,
-    ) -> RunningProcessor {
-        self.spawn(runtime, domain, input, Vec::new(), false, interval)
-    }
-
     /// Start the processor's task over `input` on `runtime` as a unit in its template's partition
     /// transition, whose claim tasks report through the task's own commands.
     fn start_in_transition(
@@ -580,9 +571,19 @@ impl OpenWindowFixture {
         } else {
             None
         };
-        let task = nervix_primitives::task::spawn(run_processor_node_runtime(
+        // A template that names a parametrizer follows the partition the test installed. The
+        // fixture otherwise feeds keyed batches straight to a unit whose template names none, so
+        // its parts follow a partition of this test node instead.
+        let parts = match self.template.parametrizer {
+            Some(_) => ProcessorParts::new(runtime, domain, &self.template),
+            None => ProcessorParts::over_test_partition(runtime, domain, &self.template.owner),
+        };
+        let task = nervix_primitives::task::spawn(run_processor_unit(
             context,
-            self.template.clone(),
+            ProcessorUnitStart {
+                template: self.template.clone(),
+                parts,
+            },
             vec![(
                 self.input_relay.clone(),
                 RelayRuntimeFanIn::new(input.new_receiver()),
@@ -779,7 +780,7 @@ async fn attempt_once(
     restore: &mut PendingProcessorBranchRestore,
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
-    instances: &mut ProcessorBranches,
+    instances: &mut ProcessorParts,
     last_persisted_lru_lsm: &mut u64,
 ) -> error_stack::Result<FinishedRestore, ProcessorBranchTaskError> {
     let mut attempt = restore.begin(context, template);
@@ -1174,14 +1175,15 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
     let released_at = Timestamp::from_unix_nanos(1_000);
 
     for forgotten_while_building in [false, true] {
-        let mut instances = ProcessorBranches::new();
-        instances.insert_restored(
+        let mut instances = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
+        instances.restored(
             beta.clone(),
             released_at,
             4,
             ProcessorBranchSlot::Released(ReleasedProcessorBranch {
                 last_activity: released_at,
                 incarnation: 4,
+                wasm_generation: None,
                 checkpoints: Vec::new(),
                 claimed_copy: None,
                 start: holder_start(1),
@@ -1380,9 +1382,9 @@ async fn a_promoted_window_unit_ends_and_reports_the_branch_its_partitions_list_
 }
 
 /// A crash can leave the unit's own list naming a lifetime of acme that another one had replaced.
-/// The partition's list names the present lifetime, so the unit ends the former one it brought back.
-/// That one has no copy of the window, and the present one's copy stays for acme's next record, so
-/// nothing counts as lost, although beta did continue from a running copy.
+/// The partition's list names the present lifetime, so the unit ends the former one it brought back
+/// and creates its part of the present one, which keeps that lifetime's copy of the window. The
+/// former one has no copy, so nothing counts as lost, although beta did continue from a running copy.
 #[nervix_primitives::test]
 async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
     const REPLACED: u64 = 4;
@@ -1417,6 +1419,7 @@ async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
             key: key.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1_000),
             incarnation,
+            wasm: nervix_models::BranchWasmStates::none(),
             claimed_in: None,
         });
     }
@@ -1447,7 +1450,9 @@ async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
-    processor.until_it_runs(&[(beta.clone(), 5)]).await;
+    processor
+        .until_it_runs(&[(acme.clone(), PRESENT), (beta.clone(), 5)])
+        .await;
 
     assert_eq!(
         window_counter(&runtime, "nervix_window_state_recoveries_total"),
@@ -1465,7 +1470,7 @@ async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
             .published_latencies(&runtime, &domain, &acme, PRESENT)
             .await,
         Some(vec![10]),
-        "the copy of acme's present lifetime stays for its next record"
+        "acme's present lifetime keeps its copy of the window"
     );
 }
 
@@ -1591,6 +1596,7 @@ async fn a_stale_branch_list_leaves_the_present_branchs_window_alone() {
             key: acme.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1_000),
             incarnation: REPLACED,
+            wasm: nervix_models::BranchWasmStates::none(),
             claimed_in: None,
         }],
         None,
@@ -1908,7 +1914,6 @@ async fn refuses_commands_until_it_has_restored() {
                 scope: WasmStateResetScope::AllBranches,
                 branch_key: None,
                 published: false,
-                reason: WasmStateResetReason::Operator,
             },
             response,
         })
@@ -1919,6 +1924,8 @@ async fn refuses_commands_until_it_has_restored() {
                 request.clone(),
                 WasmStateResetScope::AllBranches,
                 WasmStateResetReason::Operator,
+                nervix_models::WasmStateGeneration::try_from(2)
+                    .expect("the reset begins the processor's second generation"),
             ),
             response,
         })
@@ -2163,6 +2170,7 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
             key: alpha.clone(),
             restored_at: Timestamp::from_unix_nanos(2_000),
             incarnation: 3,
+            wasm_generation: None,
             claimed_in: None,
             claimed_copy: None,
             pending_materialized: VecDeque::new(),
@@ -2171,6 +2179,7 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
             key: beta.clone(),
             restored_at: Timestamp::from_unix_nanos(2_000),
             incarnation: 4,
+            wasm_generation: None,
             claimed_in: None,
             claimed_copy: None,
             pending_materialized: VecDeque::new(),
@@ -2379,12 +2388,14 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     let alpha = string_branch_key("tenant", "alpha");
     let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
-    let mut instances = ProcessorBranches::new();
+    let mut instances =
+        ProcessorParts::over_test_partition(&runtime, &domain, &fixture.template.owner);
     let mut last_persisted_lru_lsm = 0;
     let handoff = || ProcessorBranchHandoff {
         key: alpha.clone(),
         restored_at: Timestamp::from_unix_nanos(2_000),
         incarnation: 6,
+        wasm_generation: None,
         claimed_in: None,
         claimed_copy: None,
         pending_materialized: VecDeque::new(),
@@ -2448,7 +2459,7 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
     );
     assert_eq!(kept[0].incarnation, 6);
     assert!(
-        instances.states().is_empty() && instances.version() == 0 && last_persisted_lru_lsm == 0,
+        instances.slots().is_empty() && instances.version() == 0 && last_persisted_lru_lsm == 0,
         "a failed attempt installs nothing"
     );
 }
@@ -2463,7 +2474,8 @@ async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing(
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     fixture.store_checkpoints(&runtime, &domain, 4, &[]).await;
     let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
-    let mut instances = ProcessorBranches::new();
+    let mut instances =
+        ProcessorParts::over_test_partition(&runtime, &domain, &fixture.template.owner);
     let mut last_persisted_lru_lsm = 0;
     let mut restore = PendingProcessorBranchRestore::new(Vec::new());
 
@@ -2483,7 +2495,7 @@ async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing(
         )
         .expect("a lifecycle that names no branch restores");
 
-    assert!(instances.states().is_empty(), "no branch is installed");
+    assert!(instances.slots().is_empty(), "no branch is installed");
     assert_eq!(instances.version(), 4);
     assert_eq!(
         last_persisted_lru_lsm, 4,

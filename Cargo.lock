@@ -7092,6 +7092,7 @@ dependencies = [
 name = "nervix-bounded-write"
 version = "0.1.0-dev"
 dependencies = [
+ "arch-into",
  "bolero",
  "meticulous",
  "thiserror 2.0.24",
@@ -7299,6 +7300,7 @@ dependencies = [
  "cc",
  "magnus",
  "meticulous",
+ "nervix-arbitrary",
  "nervix-client-core",
  "nervix-client-host",
  "nervix-models",
@@ -7583,6 +7585,7 @@ dependencies = [
  "iceberg",
  "iceberg-catalog-rest",
  "meticulous",
+ "nervix-bounded-write",
  "nervix-connector",
  "nervix-connector-fake",
  "nervix-connector-iceberg-declarations",
@@ -8064,6 +8067,64 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-snowflake"
+version = "0.1.0-dev"
+dependencies = [
+ "alloc_count",
+ "arch-into",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
+ "async-trait",
+ "bolero",
+ "bytes",
+ "data-encoding",
+ "error-stack",
+ "flate2",
+ "http",
+ "meticulous",
+ "nervix-arbitrary",
+ "nervix-bounded-write",
+ "nervix-connector",
+ "nervix-connector-fake",
+ "nervix-connector-snowflake-declarations",
+ "nervix-connector-snowflake-writes",
+ "nervix-dns",
+ "nervix-execution",
+ "nervix-models",
+ "nervix-primitives",
+ "nervix-recovery",
+ "nervix-test-environment",
+ "reqwest 0.13.5",
+ "ryu",
+ "serde",
+ "serde_json",
+ "sqlparser",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "ubyte",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "nervix-connector-snowflake-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
+name = "nervix-connector-snowflake-writes"
+version = "0.1.0-dev"
+dependencies = [
+ "meticulous",
+]
+
+[[package]]
 name = "nervix-connector-sqs"
 version = "0.1.0-dev"
 dependencies = [
@@ -8435,6 +8496,7 @@ dependencies = [
  "imbl",
  "meticulous",
  "nervix-arbitrary",
+ "nervix-bounded-write",
  "nervix-crypto",
  "nervix-dns",
  "nervix-execution",
@@ -8595,6 +8657,7 @@ dependencies = [
  "nervix-connector-rabbitmq-declarations",
  "nervix-connector-redis-declarations",
  "nervix-connector-sentry-declarations",
+ "nervix-connector-snowflake-declarations",
  "nervix-connector-sqs-declarations",
  "nervix-connector-syslog-declarations",
  "nervix-connector-websockets-declarations",
@@ -9006,6 +9069,7 @@ dependencies = [
  "nervix-connector-rabbitmq",
  "nervix-connector-redis",
  "nervix-connector-sentry",
+ "nervix-connector-snowflake",
  "nervix-connector-sqs",
  "nervix-connector-syslog",
  "nervix-connector-websockets",
@@ -13406,6 +13470,15 @@ checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
  "der",
+]
+
+[[package]]
+name = "sqlparser"
+version = "0.64.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92e0d273b4f8ddd14a35ed36862acbc9cc96cec578e36ee1881a9d42e0e0f2c8"
+dependencies = [
+ "log",
 ]
 
 [[package]]

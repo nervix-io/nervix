@@ -682,8 +682,8 @@ done
 # Every tool image a run starts is pinned in tool-images.sh by a registry-qualified digest.
 qualified_digest_reference='^[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$'
 mapfile -t pinned_image_variables < <(compgen -v chaos_ | grep -E '^chaos_[a-z_]+_image$' | LC_ALL=C sort)
-[[ "${pinned_image_variables[*]}" == 'chaos_aws_cli_image chaos_iceberg_catalog_image chaos_kafka_image chaos_kcat_image chaos_mosquitto_image chaos_name_server_image chaos_nettools_image chaos_nginx_image chaos_object_store_image chaos_postgres_image chaos_probe_image chaos_pumba_image chaos_python_image chaos_snowflake_image chaos_storage_image' ]] \
-    || fail "tool-images.sh does not pin exactly the AWS CLI, Iceberg catalog, Kafka, kcat, Mosquitto, name server, nettools, nginx, object store, PostgreSQL, probe, Pumba, Python, Snowflake and storage images: ${pinned_image_variables[*]}"
+[[ "${pinned_image_variables[*]}" == 'chaos_aws_cli_image chaos_iceberg_catalog_image chaos_kafka_image chaos_kcat_image chaos_mosquitto_image chaos_name_server_image chaos_nettools_image chaos_object_store_image chaos_postgres_image chaos_probe_image chaos_pumba_image chaos_python_image chaos_snowflake_image chaos_storage_image' ]] \
+    || fail "tool-images.sh does not pin exactly the AWS CLI, Iceberg catalog, Kafka, kcat, Mosquitto, name server, nettools, object store, PostgreSQL, probe, Pumba, Python, Snowflake and storage images: ${pinned_image_variables[*]}"
 for pinned_image_variable in "${pinned_image_variables[@]}"; do
     [[ "${!pinned_image_variable}" =~ ${qualified_digest_reference} ]] \
         || fail "${pinned_image_variable} is not a registry-qualified digest reference: ${!pinned_image_variable}"
@@ -890,6 +890,68 @@ jq -e --arg image "${placeholder_image}" --arg staging "${tmp_dir}/storage" \
          | all(.volumes | all(.read_only == true)))
 ' "${iceberg_compose_json}" >/dev/null \
     || fail "the iceberg-commit-drop overlay does not bind each node's staging or start its destination from pinned images"
+
+# A snowflake-appends run starts its service, the front before it, the client of the tables and the
+# posts client from their pinned images, on the run's network alone. The run's certificates and
+# access tokens reach only the front and the client of the tables, which cannot change them.
+snowflake_compose_json="${tmp_dir}/compose-snowflake.json"
+NERVIX_IMAGE="${placeholder_image}" \
+CHAOS_RUN_ID="self-test" \
+CHAOS_CLUSTER_ID="chaos-self-test" \
+CHAOS_TLS_DIR="${tmp_dir}" \
+CHAOS_PASSWORD="self-test-password" \
+CHAOS_KAFKA_IMAGE="${chaos_kafka_image}" \
+CHAOS_KCAT_IMAGE="${chaos_kcat_image}" \
+CHAOS_PROBE_IMAGE="${chaos_probe_image}" \
+CHAOS_SCRIPT_DIR="${chaos_dir}" \
+CHAOS_LOAD_FILE="${expected}" \
+CHAOS_LOAD_INTERVAL_MS="1000" \
+CHAOS_TRAFFIC_DIR="${tmp_dir}" \
+CHAOS_NODE_COUNT="3" \
+CHAOS_SUBNET="10.213.7.0/24" \
+CHAOS_DYNAMIC_RANGE="10.213.7.128/25" \
+CHAOS_NODE_1_ADDRESS="10.213.7.11" \
+CHAOS_NODE_2_ADDRESS="10.213.7.12" \
+CHAOS_NODE_3_ADDRESS="10.213.7.13" \
+CHAOS_PYTHON_IMAGE="${chaos_python_image}" \
+CHAOS_BINDING_IMAGE="${test_image_id}" \
+CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
+CHAOS_SNOWFLAKE_IMAGE="${chaos_snowflake_image}" \
+CHAOS_SNOWFLAKE_DIR="${tmp_dir}/snowflake" \
+CHAOS_ENDPOINT_DIR="${tmp_dir}" \
+CHAOS_ENDPOINT_TARGETS="nervix-1:8080,nervix-2:8080" \
+CHAOS_ANSWERS_DIR="${tmp_dir}" \
+CHAOS_RETRY_DIR="${tmp_dir}" \
+CHAOS_ENDPOINT_INTERVAL_MS="250" \
+CHAOS_STATE_LOAD_FILE="${expected}" \
+CHAOS_STATE_LOAD_INTERVAL_MS="1000" \
+CHAOS_PACED_LOAD_FILE="${expected}" \
+CHAOS_PACED_LOAD_INTERVAL_MS="250" \
+CHAOS_LIFE_LOAD_FILE="${expected}" \
+CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
+CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
+CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS="200" \
+    docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
+    -f "${chaos_dir}/compose.snowflake-appends.yaml" --profile snowflake-appends config --format json \
+    >"${snowflake_compose_json}"
+jq -e --arg snowflake "${chaos_snowflake_image}" --arg python "${chaos_python_image}" \
+    --arg secrets "${tmp_dir}/snowflake" '
+    def option(name): .entrypoint | .[index(name) + 1];
+    (.services | {"snowflake-engine", snowflake, "snowflake-tables", "snowflake-appends-load"}) as $added
+    | $added["snowflake-engine"].image == $snowflake
+    and ([$added.snowflake, $added["snowflake-tables"], $added["snowflake-appends-load"]]
+         | all(.image == $python))
+    and ($added | map_values(.labels["io.nervix.chaos.role"]))
+        == {"snowflake-engine": "destination", snowflake: "destination", "snowflake-tables": "observer",
+            "snowflake-appends-load": "load"}
+    and all($added[]; .labels["io.nervix.chaos.run"] == "self-test"
+                      and (.networks | keys) == ["chaos"] and (.ports // []) == []
+                      and all((.volumes // [])[]; .read_only == true))
+    and ([.services | to_entries[] | select(any((.value.volumes // [])[]; .source == $secrets)) | .key]
+         | sort) == ["snowflake", "snowflake-tables"]
+    and ($added["snowflake-appends-load"] | option("--targets")) == "nervix-1:8080,nervix-2:8080"
+' "${snowflake_compose_json}" >/dev/null \
+    || fail "the snowflake-appends overlay does not start its services from pinned images, or shows another one the run's secrets"
 
 # A node-settings run starts every node through the launcher, which reads only its own node's
 # directory, and changes nothing else of the deployment.
@@ -1164,8 +1226,10 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/missed-move-self-test.sh"
 "${script_dir}/missed-inherited-move-self-test.sh"
 "${script_dir}/missed-rows-self-test.sh"
+"${script_dir}/lost-list-owner-self-test.sh"
 "${script_dir}/wasm-replica-loss-self-test.sh"
 "${script_dir}/wasm-reset-owner-loss-self-test.sh"
+"${script_dir}/wasm-change-before-failover-self-test.sh"
 "${script_dir}/replaced-owner-self-test.sh"
 "${script_dir}/returned-replica-self-test.sh"
 "${script_dir}/restarted-replica-self-test.sh"
@@ -1195,6 +1259,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/traded-keys-self-test.sh"
 "${script_dir}/new-keys-self-test.sh"
 "${script_dir}/late-switch-self-test.sh"
+"${script_dir}/failed-swap-self-test.sh"
 "${script_dir}/grown-topic-self-test.sh"
 "${script_dir}/second-growth-self-test.sh"
 "${script_dir}/twice-grown-topic-self-test.sh"
@@ -1208,6 +1273,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/stopped-timers-self-test.sh"
 "${script_dir}/stopped-retry-self-test.sh"
 "${script_dir}/iceberg-commit-drop-self-test.sh"
+"${script_dir}/snowflake-appends-self-test.sh"
 "${script_dir}/paused-subscriber-self-test.sh"
 "${script_dir}/state-defaults-self-test.sh"
 "${script_dir}/slow-replica-self-test.sh"

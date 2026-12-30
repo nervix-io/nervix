@@ -513,13 +513,12 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             let key = &branch.lifetime.key;
             let placement = self
-                .owner_state_placement_for_unit(
+                .owner_branch_state_placement_for_entry(
                     &request.domain,
                     state,
-                    scheduled.kind(),
-                    scheduled.identifier.clone(),
+                    scheduled,
                     request.unit,
-                    key.clone(),
+                    &branch.lifetime,
                 )
                 .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
                     kind: scheduled.kind(),

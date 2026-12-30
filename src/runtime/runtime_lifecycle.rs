@@ -270,6 +270,7 @@ impl Runtime {
             <nervix_models::EntityGateDeadline as nervix_models::SettingDefinition>::default_value(
                 &(),
             );
+        let memory_accounts = MemoryAccounts::of_node(executor.held_memory());
         Ok(Self {
             inner: StdArc::new(RuntimeInner {
                 data_plane: settings.data_plane,
@@ -379,7 +380,6 @@ impl Runtime {
                 replicated_window_processor_states: DashMap::default(),
                 replicated_wasm_processor_states: DashMap::default(),
                 wasm_state_recovery_requests: ArcSwapOption::empty(),
-                raised_wasm_state_recoveries: RaisedWasmStateRecoveries::default(),
                 replicated_branch_aggregated_states: DashMap::default(),
                 wasm_runtime: WasmRuntime::new(WasmRuntimeConfig {
                     engine: settings.wasm_engine,
@@ -423,7 +423,8 @@ impl Runtime {
                 replica_readiness: Default::default(),
                 stop_report_after: settings.data_plane.stop_report_after,
                 temp_dir,
-                metrics: RuntimeMetrics::with_held_memory(executor.held_memory()),
+                metrics: RuntimeMetrics::counting_in(memory_accounts.clone()),
+                memory_accounts,
                 executor,
             }),
         })
@@ -1351,6 +1352,7 @@ impl Runtime {
         for key in quiesce_keys {
             self.inner.node_quiesce_counters.remove(&key);
         }
+        self.inner.memory_accounts.end_unused();
         let cut_in_error_routes = self.stop_message_error_routes_for_domain(domain).await;
         if ending.asks_emitters {
             held_by_emitters.extend(cut_in_error_routes.list());

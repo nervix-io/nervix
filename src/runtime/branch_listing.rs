@@ -13,8 +13,8 @@
 //!   it that the list names it, finding the branches of a unit that wait for that signal, whether
 //!   the lists this node knows may decide about the branches a unit restored or took while no list
 //!   named them, and what they say about one lifetime of a key.
-//! - **Depends on.** The unit's branch registry, this node's views of a parametrizer's partitions
-//!   and their owners' confirmation of them.
+//! - **Depends on.** The parts the unit holds of its branches, this node's views of a
+//!   parametrizer's partitions and their owners' confirmation of them.
 //! - **Must not know.** What a copy holds, when a processor releases it, how a partition decides
 //!   which branches it has, or how its owner is asked.
 
@@ -546,9 +546,9 @@ impl<'a> UnitBranchLists<'a> {
         }
     }
 
-    /// Tell each branch of `instances` that continued from a copy whether its partition's list names
-    /// it, and return whether one is still to be told: the list that decides about it is not known
-    /// here yet, or no longer names it, in which case the unit ends the branch.
+    /// Tell each branch of `parts` that continued from a copy whether its partition's list names it,
+    /// and return whether one is still to be told: the list that decides about it is not known here
+    /// yet, or no longer names it, in which case the unit ends the branch.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -557,10 +557,11 @@ impl<'a> UnitBranchLists<'a> {
                       list changes, at its maintenance cadence and before it hands them over"
         )
     )]
-    pub(super) fn confirm(&self, instances: &ProcessorBranches) -> bool {
+    pub(super) fn confirm(&self, parts: &ProcessorParts) -> bool {
         let mut waiting = false;
-        for (key, slot) in instances.branches() {
-            let Some(branch) = slot.live() else {
+        let read = parts.read();
+        for held in read.held(parts.node()) {
+            let Some(branch) = held.slot.live() else {
                 continue;
             };
             let Some(copy) = &branch.continued_copy else {
@@ -569,10 +570,7 @@ impl<'a> UnitBranchLists<'a> {
             if !copy.is_unlisted() {
                 continue;
             }
-            let incarnation = instances
-                .incarnation_of(key)
-                .verified("the registry holds the key it just listed");
-            match self.find(key, incarnation) {
+            match self.find(&held.key, held.incarnation) {
                 ListedLifetime::Named => copy.listing().confirm(),
                 ListedLifetime::Unnamed | ListedLifetime::Unknown => waiting = true,
             }

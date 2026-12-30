@@ -146,6 +146,7 @@ impl Runtime {
                             self.observe_owned_branch_created(
                                 domain,
                                 &owner.subject.parametrizer,
+                                owner.subject.unit,
                                 key,
                             );
                         }
@@ -157,6 +158,9 @@ impl Runtime {
                     // What the nodes said of a draining branch meanwhile may have reached the
                     // service that is taken back.
                     owner.expiry.ask_again();
+                    if let Some(transition) = owner.transition.as_ref() {
+                        transition.restore_holdings();
+                    }
                     true
                 } else {
                     false

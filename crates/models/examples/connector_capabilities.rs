@@ -14,10 +14,10 @@
 )]
 
 use nervix_models::{
-    BufferBound, BufferCapacity, BufferOverflow, ChoiceRequirement, ClientConfigEntity,
-    ClientConfigFile, ClientConfigKey, ClientConfigNamespace, ClientConfigOwner,
-    ClientConfigPresence, ClientConfigReaders, ClientConfigValue, ClientDeclaration, ClientPooling,
-    ConnectorKind, DeclaredBounds, DeclaredPolls, EmitterBatchLegality, EmitterBodyForm,
+    BufferBound, BufferOverflow, ChoiceRequirement, ClientConfigEntity, ClientConfigFile,
+    ClientConfigKey, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
+    ClientConfigReaders, ClientConfigValue, ClientDeclaration, ClientPooling, ConnectorKind,
+    DeclaredBounds, DeclaredPolls, EmitterBatchLegality, EmitterBodyForm,
     EmitterEntityCapabilities, EmitterEntityKind, EmitterInstancingCapability,
     EmitterReferenceKind, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
     HeaderModel, IngestorDrive, IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy,
@@ -388,7 +388,12 @@ fn bounds(declared: DeclaredBounds) -> Value {
     } = declared;
     let buffers: Vec<_> = buffers
         .iter()
-        .map(|buffer| json!({ "holds": buffer.holds, "bound": buffer_bound(buffer.bound) }))
+        .map(|buffer| {
+            json!({
+                "name": buffer.name.as_str(), "counting": buffer.counting.meaning(),
+                "holds": buffer.holds, "bound": buffer_bound(buffer.bound),
+            })
+        })
         .collect();
     let waits: Vec<_> = waits
         .iter()
@@ -406,19 +411,13 @@ fn bounds(declared: DeclaredBounds) -> Value {
 }
 
 fn buffer_bound(bound: BufferBound) -> String {
-    let (capacity, overflow) = match bound {
-        BufferBound::Bounded { capacity, overflow } => (capacity, overflow),
-        BufferBound::Unbounded => return "unbounded".to_owned(),
-    };
-    let capacity = match capacity {
-        BufferCapacity::Items { count, unit } => format!("at most {count} {unit}"),
-        BufferCapacity::Bytes(bytes) => format!("at most {bytes} bytes"),
-        BufferCapacity::Setting(setting) => format!("set by {setting}"),
-        BufferCapacity::NodeSetting(setting) => format!("set by node setting `--{setting}`"),
-        BufferCapacity::ClusterParameter(parameter) => {
-            format!("set by cluster parameter `{}`", parameter.keyword())
-        }
-        BufferCapacity::Driver(default) => format!("driver default, {default}"),
+    let capacity = bound.capacity_in_words();
+    let BufferBound::Bounded {
+        capacity: _,
+        overflow,
+    } = bound
+    else {
+        return capacity;
     };
     let overflow = match overflow {
         BufferOverflow::Backpressure => "when full, holds back what fills it",
@@ -607,9 +606,16 @@ fn emitter(kind: EmitterEntityKind) -> Value {
 /// How a row store holds each mapped value: every scalar type at the top level and as a list
 /// element, successive types with the same encoding stated once.
 fn store_encodings(declaration: &'static nervix_models::StoreEncodings) -> Value {
+    let list = match declaration.maximum_list_levels() {
+        Some(levels) => format!(
+            "{}, with at most {levels} lists inside one another",
+            declaration.list()
+        ),
+        None => declaration.list().to_string(),
+    };
     json!({
         "top_level": scalar_encodings(declaration.top_levels()),
-        "list": declaration.list(),
+        "list": list,
         "elements": scalar_encodings(declaration.elements()),
     })
 }
@@ -865,6 +871,13 @@ fn client(kind: ConnectorKind) -> Option<Value> {
             keys.join(", ")
         ));
     }
+    if let Some(uses) = config.single_use() {
+        let uses: Vec<_> = uses.iter().map(|block| block.keyword()).collect();
+        constraints.push(format!(
+            "Written for one use, with exactly one of these blocks: {}.",
+            uses.join(", ")
+        ));
+    }
     Some(
         json!({ "kind": kind.keyword(), "pool": pool, "config_owner": config_owner, "options": options,
             "keys": keys, "namespaces": namespaces, "reserved": config.reserved(),
@@ -885,6 +898,7 @@ fn client_key(key: &ClientConfigKey) -> Value {
         block,
         readers,
         choice,
+        mounted,
     } = *key;
     let presence = match presence {
         ClientConfigPresence::Required => "required".to_owned(),
@@ -924,6 +938,9 @@ fn client_key(key: &ClientConfigKey) -> Value {
             "URL naming only a host and a port ({})",
             schemes.join(" or ")
         ),
+        ClientConfigValue::Origin(schemes) => {
+            format!("{} ({})", declared_value.label(), schemes.join(" or "))
+        }
         ClientConfigValue::DriverUrl(url) => {
             let mut owned_options = Vec::with_capacity(url.owned.len());
             for option in url.owned {
@@ -969,7 +986,15 @@ fn client_key(key: &ClientConfigKey) -> Value {
             "TLS private key; requires tls_cert_file"
         }
         ClientConfigValue::File(ClientConfigFile::MountedFile) => "driver file",
+        ClientConfigValue::File(ClientConfigFile::AccessToken) => {
+            "access token; one line and nothing else"
+        }
         _ => "none",
+    };
+    let file = if mounted {
+        format!("{file}; only from the resource the client mounts with MOUNT")
+    } else {
+        file.to_owned()
     };
     json!({ "name": name, "written": key.written_form().label(), "presence": presence,
         "type": value, "owner": owner, "confidential": confidential, "file": file,

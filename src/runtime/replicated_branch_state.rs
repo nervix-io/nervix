@@ -86,7 +86,7 @@ pub(super) struct ReplicatedBranchState<C: BranchSnapshotCodec> {
     catalog: Option<CatalogRegistration>,
     pub(super) held_state: Option<HeldLine>,
     state_memory: Option<super::state_memory::ObserveStateMemory>,
-    pub(super) state_observations: Option<super::state_memory::StateMemoryObservations>,
+    pub(super) state_observations: Option<super::state_memory::UnitStateObservations>,
 }
 
 impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
@@ -138,6 +138,10 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
 
     #[cfg_attr(
         nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a state owner takes the line of its unit once, as it is opened"
+        ),
         nervix::dispatch(reason = "the reader measures one immutable, published branch generation")
     )]
     pub(super) fn account(
@@ -149,16 +153,15 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
         ),
     ) -> Self {
         let read = self.generations.reader();
+        let unit = self.placement.unit_ref();
+        self.held_state = Some(runtime.state_line(&unit));
+        let observations = runtime.unit_state_observations(unit);
         self.state_memory = Some(
-            runtime
-                .inner
-                .state_memory
-                .observe(Some(self.placement.entity()), move |memory| {
-                    measure(&read.load_full(), memory)
-                }),
+            observations.observe(super::state_memory::StateReading::Kept, move |memory| {
+                measure(&read.load_full(), memory)
+            }),
         );
-        self.held_state = Some(super::state_memory::line(runtime.executor()));
-        self.state_observations = Some(runtime.state_memory_observations());
+        self.state_observations = Some(observations);
         self
     }
 

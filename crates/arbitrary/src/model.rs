@@ -90,11 +90,12 @@ pub enum ModelVariant {
     Placement,
     Udf,
     ClientElasticsearch,
+    ClientSnowflake,
 }
 
 impl ModelVariant {
     /// Every variant, in declaration order.
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 48] = [
         Self::Schema,
         Self::WireJsonSchema,
         Self::WireCborSchema,
@@ -142,6 +143,7 @@ impl ModelVariant {
         Self::Placement,
         Self::Udf,
         Self::ClientElasticsearch,
+        Self::ClientSnowflake,
     ];
 
     /// The variant `model` is. The match is exhaustive, so a new Model family does not compile
@@ -171,6 +173,7 @@ impl ModelVariant {
             Model::ClientPostgres(_) => Self::ClientPostgres,
             Model::ClientMySql(_) => Self::ClientMySql,
             Model::ClientMongoDb(_) => Self::ClientMongoDb,
+            Model::ClientSnowflake(_) => Self::ClientSnowflake,
             Model::ClientS3(_) => Self::ClientS3,
             Model::ClientGcs(_) => Self::ClientGcs,
             Model::ClientAzureBlob(_) => Self::ClientAzureBlob,
@@ -259,6 +262,14 @@ impl Arbitrary<'_> {
             }
             ModelVariant::ClientMySql => pooled_client!(self, ClientMySql, CreateClientMySql),
             ModelVariant::ClientMongoDb => pooled_client!(self, ClientMongoDb, CreateClientMongoDb),
+            ModelVariant::ClientSnowflake => {
+                unpooled_client!(
+                    self,
+                    ClientSnowflake,
+                    CreateClientSnowflake,
+                    max_requests = self.client_request_count()
+                )
+            }
             ModelVariant::ClientS3 => unpooled_client!(self, ClientS3, CreateClientS3),
             ModelVariant::ClientGcs => unpooled_client!(self, ClientGcs, CreateClientGcs),
             ModelVariant::ClientAzureBlob => {

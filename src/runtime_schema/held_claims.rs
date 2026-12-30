@@ -22,8 +22,13 @@
     )
 )]
 
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, hash_map::Entry},
+    marker::PhantomData,
+    num::NonZeroUsize,
+};
 
+use ahash::HashMap;
 use arch_into::ArchInto as _;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_buffer::{Buffer, MemoryPool, MemoryReservation};
@@ -47,6 +52,11 @@ impl HeldArrowPool {
     /// The pool of the node whose held memory is `memory`.
     pub(crate) fn new(memory: HeldMemory) -> Self {
         Self { memory }
+    }
+
+    /// The held memory the pool claims in.
+    pub(crate) fn memory(&self) -> &HeldMemory {
+        &self.memory
     }
 }
 
@@ -126,10 +136,8 @@ impl ArrowBackings {
         }
     }
 
-    pub(crate) fn extend(&mut self, other: &Self) {
-        for buffer in other.0.values() {
-            self.include_buffer(buffer);
-        }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// The buffers this holder keeps whose backing is absent from the other set.
@@ -140,11 +148,11 @@ impl ArrowBackings {
     }
 
     pub(crate) fn bytes(&self) -> u64 {
-        capacity_bytes(self.0.values())
+        self.0.values().fold(0, with_capacity_of)
     }
 
     pub(crate) fn bytes_outside(&self, other: &Self) -> u64 {
-        capacity_bytes(self.outside(other))
+        self.outside(other).fold(0, with_capacity_of)
     }
 
     /// Count only new buffers. A projection of input already carries the input's claim.
@@ -162,12 +170,69 @@ impl ArrowBackings {
     }
 }
 
-fn capacity_bytes<'a>(buffers: impl Iterator<Item = &'a Buffer>) -> u64 {
-    buffers.fold(0_u64, |total, buffer| {
-        total
-            .checked_add(buffer.capacity().arch_into())
-            .assured("live allocations fit the address space")
-    })
+/// `total` with the allocation behind `buffer`.
+fn with_capacity_of(total: u64, buffer: &Buffer) -> u64 {
+    total
+        .checked_add(buffer.capacity().arch_into())
+        .assured("live allocations fit the address space")
+}
+
+/// The allocations that several holders keep, counted for each holder on its own and for all of them
+/// together in one pass over their sets.
+///
+/// Holders come one after the other. An allocation counts once for each holder, however many of its
+/// sets name it, and once for all. It is told apart by its address alone, so every set is borrowed
+/// until the counting ends: while a set keeps an allocation, no other can have its address.
+#[derive(Debug, Default)]
+pub(crate) struct DistinctBackings<'a> {
+    /// Each allocation, with the holder it was found at last.
+    found: HashMap<NonZeroUsize, u64>,
+    /// Each set, with the holder it was added for last.
+    added: HashMap<*const ArrowBackings, u64>,
+    holder: u64,
+    bytes: u64,
+    sets: PhantomData<&'a ArrowBackings>,
+}
+
+impl<'a> DistinctBackings<'a> {
+    /// Goes on to the next holder, for which every allocation is new again.
+    pub(crate) fn next_holder(&mut self) {
+        self.holder = self
+            .holder
+            .checked_add(1)
+            .assured("fewer than 2^64 holders fit in memory");
+    }
+
+    /// Adds `sets` to what the current holder keeps. Returns the bytes of the allocations it was not
+    /// found to keep before.
+    pub(crate) fn add(&mut self, sets: impl IntoIterator<Item = &'a ArrowBackings>) -> u64 {
+        let mut new_to_holder = 0;
+        for set in sets {
+            // Two of a holder's readings often share one set, which need not be visited twice.
+            if self.added.insert(std::ptr::from_ref(set), self.holder) == Some(self.holder) {
+                continue;
+            }
+            for (address, buffer) in &set.0 {
+                match self.found.entry(*address) {
+                    Entry::Vacant(first) => {
+                        first.insert(self.holder);
+                        self.bytes = with_capacity_of(self.bytes, buffer);
+                    }
+                    Entry::Occupied(last) if *last.get() == self.holder => continue,
+                    Entry::Occupied(mut last) => {
+                        last.insert(self.holder);
+                    }
+                }
+                new_to_holder = with_capacity_of(new_to_holder, buffer);
+            }
+        }
+        new_to_holder
+    }
+
+    /// The bytes of every allocation added, each once however many holders keep it.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
 }
 
 /// What a batch's columns carry, as a holder's line counts it, measured the first time a holder
@@ -262,6 +327,39 @@ mod tests {
         drop(projected);
         drop(relay);
         assert_eq!(total(&executor), 0, "freed allocations leave the total");
+    }
+
+    /// Holders share allocations as whole columns, as slices of one column and as whole sets.
+    #[test]
+    fn a_shared_allocation_counts_once_for_each_holder_and_once_for_all() {
+        let set = |columns: &[&ArrayRef]| {
+            let mut backings = ArrowBackings::default();
+            for column in columns {
+                backings.include_column(column);
+            }
+            backings
+        };
+        let amounts =
+            |rows: i64| -> ArrayRef { StdArc::new(Int64Array::from_iter_values(0..rows)) };
+        let [large, small] = [1000, 10].map(amounts);
+        let slice = large.slice(500, 1);
+        let [large_alone, small_alone] = [&large, &small].map(|column| set(&[column]).bytes());
+        assert!(small_alone > 0 && large_alone > small_alone);
+
+        let whole = set(&[&large]);
+        let sliced = set(&[&slice, &small]);
+        let mut distinct = DistinctBackings::default();
+        assert_eq!(distinct.bytes(), 0);
+        assert_eq!(distinct.add([&whole]), large_alone);
+        assert_eq!(distinct.add([&whole, &sliced, &whole]), small_alone);
+        assert_eq!(distinct.add([&sliced]), 0, "the first holder has it all");
+
+        distinct.next_holder();
+        assert_eq!(distinct.add([&sliced, &whole]), large_alone + small_alone);
+        distinct.next_holder();
+        assert_eq!(distinct.add([]), 0);
+        assert_eq!(distinct.add([&whole]), large_alone);
+        assert_eq!(distinct.bytes(), large_alone + small_alone);
     }
 
     /// Arrow resizes a claim when its allocation grows or shrinks in place, and reads the pool's

@@ -20,7 +20,7 @@ use nervix_connector::{EmitterLifecycle, EmitterRecordPosition, HttpRequestEmitt
 
 use super::{
     emitter_encoding::{PendingRowPayload, encode_pending_broker_payloads},
-    internal_batch_payloads::PreparedContent as _,
+    internal_batch_payloads::RetainedContent as _,
     *,
 };
 
@@ -207,8 +207,9 @@ mod tests {
     use super::*;
     use crate::{
         runtime::{
+            emitter_buffer::EmitterPreparedPayloads,
             emitter_retry::EmitterGiveUp,
-            test_fixtures::{emitter_context, input_schema, named},
+            test_fixtures::{acknowledged_batch, emitter_context, input_schema, named},
         },
         runtime_schema::compile_codec,
     };
@@ -241,44 +242,9 @@ mod tests {
         .expect("the test codec and Arrow schema both define one required integer field")
     }
 
-    /// One buffered batch whose rows carry `values`, each with an acknowledgement root.
-    fn batch(values: &[i64]) -> (EmitterPublishBatch, Vec<AckCompletion>) {
-        let mut messages = Vec::with_capacity(values.len());
-        let mut completions = Vec::with_capacity(values.len());
-        for value in values {
-            let (acks, completion) = AckSet::root();
-            messages.push(RelayMessage {
-                key: None,
-                record: test_runtime_row([("value".to_string(), RuntimeValue::I64(*value))]),
-                acks,
-            });
-            completions.push(completion);
-        }
-        let batch = RelayRecordBatch::from_messages(input_schema(), messages)
-            .expect("the test rows match the emitter input schema");
-        let batch = EmitterPublishBatch::from_batch(batch, Timestamp::from_unix_nanos(100));
-        (batch, completions)
-    }
-
     /// The body the test codec encodes for a row carrying `value`.
     fn encoded(value: i64) -> Option<Vec<u8>> {
         Some(format!(r#"{{"value":{value}}}"#).into_bytes())
-    }
-
-    fn publication<'a>(
-        batches: &'a mut [EmitterPublishBatch],
-        requests: &'a mut PreparedPayloads<PreparedHttpRequest>,
-        payloads: &'a mut PreparedPayloads<EncodedPayload>,
-        row_requests: &'a mut RowRequestStore,
-        client_payloads: &'a mut PreparedPayloads<super::emitter_client::ClientPayload>,
-    ) -> EmitterPublication<'a> {
-        EmitterPublication {
-            batches,
-            payloads,
-            client_payloads,
-            requests,
-            row_requests,
-        }
     }
 
     #[nervix_primitives::test]
@@ -295,41 +261,22 @@ mod tests {
             Box::new(publisher),
             HttpRequestBody::Encoded(json_codec()),
         );
-        let (first, first_completions) = batch(&[1, 2]);
+        let (first, first_completions) = acknowledged_batch(&[1, 2], 100);
         let mut batches = vec![first];
-        let mut requests = PreparedPayloads::default();
-        let mut payloads = PreparedPayloads::default();
+        let mut retained = EmitterPreparedPayloads::default();
 
         let lost = connector
-            .publish_batches(
-                &context,
-                publication(
-                    &mut batches,
-                    &mut requests,
-                    &mut payloads,
-                    &mut RowRequestStore::default(),
-                    &mut PreparedPayloads::default(),
-                ),
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect_err("a lost response leaves its requests unresolved");
         assert!(emitter_publish_error_is_retryable(&lost));
         assert!(batches[0].pending_record_rows().is_empty());
 
         // A batch buffered after the lost write is prepared after the requests it retained.
-        let (second, second_completions) = batch(&[3]);
+        let (second, second_completions) = acknowledged_batch(&[3], 100);
         batches.push(second);
         connector
-            .publish_batches(
-                &context,
-                publication(
-                    &mut batches,
-                    &mut requests,
-                    &mut payloads,
-                    &mut RowRequestStore::default(),
-                    &mut PreparedPayloads::default(),
-                ),
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect("the retry is delivered");
 
@@ -343,9 +290,9 @@ mod tests {
             ],
             "each request is sent alone, and the one that failed before everything behind it"
         );
-        assert!(requests.is_empty());
+        assert!(retained.http.is_empty());
         assert!(
-            payloads.is_empty(),
+            retained.records.is_empty(),
             "an HTTP emitter retains no batch payload"
         );
         for completion in first_completions.into_iter().chain(second_completions) {
@@ -360,22 +307,12 @@ mod tests {
         let writes = publisher.observations();
         let mut connector =
             PreparedRequestEmitter::new(Box::new(publisher), HttpRequestBody::Absent);
-        let (only, completions) = batch(&[7, 8]);
+        let (only, completions) = acknowledged_batch(&[7, 8], 100);
         let mut batches = vec![only.published_without_body()];
-        let mut requests = PreparedPayloads::default();
-        let mut payloads = PreparedPayloads::default();
+        let mut retained = EmitterPreparedPayloads::default();
 
         connector
-            .publish_batches(
-                &context,
-                publication(
-                    &mut batches,
-                    &mut requests,
-                    &mut payloads,
-                    &mut RowRequestStore::default(),
-                    &mut PreparedPayloads::default(),
-                ),
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect("a rejection resolves its row and the other row is delivered");
 
@@ -390,31 +327,22 @@ mod tests {
             assert!(body.is_none());
         }
         assert_eq!(batches[0].resolved_rows(), vec![true, true]);
-        assert!(requests.is_empty());
+        assert!(retained.http.is_empty());
         let [rejected, delivered] = completions.try_into().expect("the batch has two rows");
         assert_eq!(delivered.wait().await, AckOutcome::Ack);
         // The rejected row's message error is logged, which does not acknowledge its source.
         assert!(matches!(rejected.wait().await, AckOutcome::NoAck(_)));
     }
 
-    /// Publishes `batches` through `connector`, with the requests earlier attempts retained.
+    /// Publishes `batches` through `connector`, with what earlier attempts retained.
     async fn publish(
         connector: &mut PreparedRequestEmitter,
         context: &EmitterConnectorContext,
         batches: &mut [EmitterPublishBatch],
-        requests: &mut PreparedPayloads<PreparedHttpRequest>,
+        retained: &mut EmitterPreparedPayloads,
     ) -> EmitterRuntimeResult<()> {
         connector
-            .publish_batches(
-                context,
-                publication(
-                    batches,
-                    requests,
-                    &mut PreparedPayloads::default(),
-                    &mut RowRequestStore::default(),
-                    &mut PreparedPayloads::default(),
-                ),
-            )
+            .publish_batches(context, retained.publication(batches))
             .await
     }
 
@@ -493,7 +421,7 @@ mod tests {
             &FlushPolicy::Immediate,
             Arc::new(EmitterBufferedMessages::new(held_messages.clone())),
         );
-        let (held, completions) = batch(&[1, 2, 3]);
+        let (held, completions) = acknowledged_batch(&[1, 2, 3], 100);
         buffer
             .retain_without_cadence(held)
             .expect("the fixture buffer has an initialized immediate flush policy");
@@ -547,11 +475,11 @@ mod tests {
             Box::new(publisher),
             HttpRequestBody::Encoded(json_codec()),
         );
-        let (only, completions) = batch(&[1, 2, 3, 4]);
+        let (only, completions) = acknowledged_batch(&[1, 2, 3, 4], 100);
         let mut batches = vec![only];
-        let mut requests = PreparedPayloads::default();
+        let mut retained = EmitterPreparedPayloads::default();
 
-        let lost = publish(&mut connector, &context, &mut batches, &mut requests)
+        let lost = publish(&mut connector, &context, &mut batches, &mut retained)
             .await
             .expect_err("the third request's outcome is unknown");
         assert!(emitter_publish_error_is_retryable(&lost));
@@ -561,10 +489,10 @@ mod tests {
             "the rows answered before it are resolved"
         );
 
-        publish(&mut connector, &context, &mut batches, &mut requests)
+        publish(&mut connector, &context, &mut batches, &mut retained)
             .await
             .expect("the retry is delivered");
-        assert!(requests.is_empty());
+        assert!(retained.http.is_empty());
         let mut sent = Vec::new();
         for write in writes.lock().bodies() {
             for body in write {
@@ -602,11 +530,11 @@ mod tests {
             1 => Some(delivered(id)),
             _ => Some(delivered(EmitterRecordId::new(7))),
         });
-        let (only, _completions) = batch(&[1, 2, 3]);
+        let (only, _completions) = acknowledged_batch(&[1, 2, 3], 100);
         let mut batches = vec![only];
-        let mut requests = PreparedPayloads::default();
+        let mut retained = EmitterPreparedPayloads::default();
 
-        let violation = publish(&mut connector, &context, &mut batches, &mut requests)
+        let violation = publish(&mut connector, &context, &mut batches, &mut retained)
             .await
             .expect_err("the third answer names a request the write did not carry");
 
@@ -668,7 +596,7 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn a_flush_sends_its_delivered_request_once_and_counts_only_a_codec_body_as_payload() {
-        let (bodyless, _completions) = batch(&[7, 8]);
+        let (bodyless, _completions) = acknowledged_batch(&[7, 8], 100);
         let sent = sent_by_a_flush_refusing_the_first(
             HttpRequestBody::Absent,
             bodyless.published_without_body(),
@@ -678,13 +606,13 @@ mod tests {
         assert_eq!(sent.messages, 1, "the refused request is not sent");
         assert_eq!(sent.bytes, 0, "a request without a body carries no payload");
 
-        let (with_bodies, _completions) = batch(&[7, 8]);
+        let (with_bodies, _completions) = acknowledged_batch(&[7, 8], 100);
         let sent =
             sent_by_a_flush_refusing_the_first(HttpRequestBody::Encoded(json_codec()), with_bodies)
                 .await
                 .expect("the second request was delivered");
         assert_eq!(sent.messages, 1, "the refused request is not sent");
-        let (delivered_alone, _completions) = batch(&[8]);
+        let (delivered_alone, _completions) = acknowledged_batch(&[8], 100);
         assert_eq!(
             sent.bytes,
             delivered_alone.relay_batch().estimated_bytes(),

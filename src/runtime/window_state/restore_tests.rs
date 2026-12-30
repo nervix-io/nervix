@@ -96,6 +96,7 @@ impl StoredWindow {
         }
         let snapshot = WindowProcessorStateSnapshot {
             live_private_bytes: 0,
+            charge: None,
             retained: None,
             private: None,
             entries,
