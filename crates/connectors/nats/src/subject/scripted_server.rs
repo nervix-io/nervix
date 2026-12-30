@@ -13,7 +13,7 @@ use std::time::Duration;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
     net::{
-        TcpListener, TcpSocket,
+        TcpListener, TcpSocket, TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
     sync::oneshot,
@@ -112,6 +112,21 @@ impl ScriptedServer {
         format!("nats://{address}")
     }
 
+    /// Accepts the client's next connection, on which each write leaves at once. Otherwise the
+    /// system holds a small write back until the client's system acknowledges the write before it,
+    /// which Linux puts off for about 40 ms.
+    async fn accept_client(&self) -> TcpStream {
+        let (stream, _) = self
+            .listener
+            .accept()
+            .await
+            .assured("the client connects to the scripted server");
+        stream
+            .set_nodelay(true)
+            .assured("a connection the server just accepted takes TCP_NODELAY");
+        stream
+    }
+
     /// Accepts the client's connection, greets it with a `max_payload` of `max_payload` bytes and
     /// answers its CONNECT. The server stops listening, so a later attempt to connect is refused.
     pub(crate) async fn accept(self, max_payload: usize) -> ScriptedConnection {
@@ -122,11 +137,7 @@ impl ScriptedServer {
     /// bytes, then reads until the client ends the connection. Returns what the client sent,
     /// which is nothing when it refuses the server before it logs in. The server keeps its port.
     pub(crate) async fn announce(&self, max_payload: usize) -> Vec<u8> {
-        let (stream, _) = self
-            .listener
-            .accept()
-            .await
-            .expect("the client connects to the scripted server");
+        let stream = self.accept_client().await;
         let (mut read, mut write) = stream.into_split();
         let info = serde_json::json!({
             "server_id": "scripted",
@@ -173,11 +184,7 @@ impl ScriptedServer {
     /// client without the identity it requires: with `-ERR 'Authorization Violation'`, after which
     /// it ends the connection. The server keeps its port.
     pub(crate) async fn refuse_login(&self) {
-        let (stream, _) = self
-            .listener
-            .accept()
-            .await
-            .expect("the client connects to the scripted server");
+        let stream = self.accept_client().await;
         let (read, write) = stream.into_split();
         let mut connection = ScriptedConnection {
             read: BufReader::new(read),
@@ -207,11 +214,7 @@ impl ScriptedServer {
     /// Accepts the client's next connection, greets it with a `max_payload` of `max_payload` bytes
     /// and answers its CONNECT, keeping the server's port.
     pub(crate) async fn greet(&self, max_payload: usize) -> ScriptedConnection {
-        let (stream, _) = self
-            .listener
-            .accept()
-            .await
-            .expect("the client connects to the scripted server");
+        let stream = self.accept_client().await;
         let (read, write) = stream.into_split();
         let mut connection = ScriptedConnection {
             read: BufReader::new(read),
