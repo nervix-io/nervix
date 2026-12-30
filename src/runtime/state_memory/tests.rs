@@ -1,6 +1,6 @@
 //! Allocation and owner-lifetime tests for state memory on a single server.
 
-use std::time::Duration;
+use std::{num::NonZeroU64, time::Duration};
 
 use arrow_array::{ArrayRef, RecordBatch, UInt8Array};
 use meticulous::ResultExt as _;
@@ -91,7 +91,7 @@ fn assert_sample(
         .assured("the report contains the state holder");
     let state = runtime.inner.state_memory.read();
     let total = state.report(memory);
-    let graphs = state.by_graph_node();
+    let graphs = state.into_graph_nodes();
     assert_eq!(graphs[window].shared_input_bytes, window_bytes);
     assert_eq!(graphs[correlator].shared_input_bytes, correlator_bytes);
     assert_eq!(total.total_bytes, private + physical_backing);
@@ -110,7 +110,9 @@ fn resident_state_counts_a_shared_backing_until_its_last_owner_or_snapshot_relea
             DomainNodeRef::node_in(domain.clone(), ModelKind::WindowProcessor, name("recent"));
         let correlator_node =
             DomainNodeRef::node_in(domain.clone(), ModelKind::Correlator, name("paired"));
-        let plan = WindowAccumulatorPlan::new([], None, None);
+        // What a window counts against a limit is shown only where its statement sets one.
+        let limit = NonZeroU64::new(1 << 40).assured("a fixture limit is above zero");
+        let plan = WindowAccumulatorPlan::new([], None, Some(limit));
         let state_line = line(runtime.executor());
         let mut windows = ["east", "west"].map(|tenant| {
             let key = branch(tenant);
@@ -199,11 +201,10 @@ fn resident_state_counts_a_shared_backing_until_its_last_owner_or_snapshot_relea
         let window_unit = NodeUnitRef::new(window_node.node.clone(), Unit::SINGLE);
         let window_state = || {
             let state = runtime.inner.state_memory.read();
-            state
+            *state
                 .of_domain(&domain)
                 .and_then(|units| units.get(&window_unit))
                 .assured("the windows are registered")
-                .clone()
         };
         assert_eq!(window_state().columns().shared_input_bytes, bytes);
         let copies = window_state().copies();
@@ -237,6 +238,63 @@ fn resident_state_counts_a_shared_backing_until_its_last_owner_or_snapshot_relea
     }
 }
 
+/// Two partitions of a graph node on one server can keep rows of the same batch. A save of one of
+/// them can hold rows the partition still keeps beside rows it let go.
+#[test]
+fn an_allocation_counts_once_for_each_unit_for_its_graph_node_and_for_the_server() {
+    let runtime = Runtime::new();
+    let domain = DomainName::parse("measure").assured("a fixture domain is valid");
+    let window = DomainNodeRef::node_in(domain.clone(), ModelKind::WindowProcessor, name("recent"));
+    let relay = DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, name("incoming"));
+    let [together, let_go] = [(); 2].map(|()| input(runtime.executor()));
+    let observed = |node: &DomainNodeRef, unit, reading, private_bytes, batches: &[&Arc<_>]| {
+        let batches: Vec<_> = batches.iter().copied().cloned().collect();
+        runtime
+            .unit_state_observations(DomainNodeUnitRef::new(node.clone(), unit))
+            .observe(reading, move |memory: &mut StateMemoryMeasure| {
+                memory.add_private(private_bytes);
+                for batch in &batches {
+                    memory.include_input(batch);
+                }
+            })
+    };
+    let partitions = [0, 1].map(Unit::partition);
+    let _observed = [
+        observed(&window, partitions[0], StateReading::Kept, 5, &[&together]),
+        observed(&window, partitions[1], StateReading::Kept, 7, &[&together]),
+        observed(
+            &window,
+            partitions[1],
+            StateReading::Captured,
+            0,
+            &[&together, &let_go],
+        ),
+        observed(&relay, Unit::SINGLE, StateReading::Kept, 0, &[&together]),
+    ];
+
+    let bytes: u64 = INPUT_BYTES.arch_into();
+    let state = runtime.inner.state_memory.read();
+    let units = state.of_domain(&domain).assured("the units are registered");
+    let shown = |node: &DomainNodeRef, unit| {
+        units[&NodeUnitRef::new(node.node.clone(), unit)]
+            .columns()
+            .shared_input_bytes
+    };
+    assert_eq!(shown(&window, partitions[0]), bytes);
+    assert_eq!(shown(&window, partitions[1]), 2 * bytes);
+    assert_eq!(shown(&relay, Unit::SINGLE), bytes);
+    let held = state.report(runtime.executor().held_memory());
+    assert_eq!(held.bytes_of(HeldMemoryHolder::State), Some(2 * bytes));
+    let kept = |private_bytes| ResidentStateMemory {
+        private_bytes,
+        shared_input_bytes: bytes,
+    };
+    assert_eq!(
+        state.into_graph_nodes(),
+        BTreeMap::from([(window, kept(5 + 7)), (relay, kept(0))])
+    );
+}
+
 /// A save can outlast the state it copied, by when the graph node may be gone.
 #[test]
 fn a_copy_alone_is_held_without_showing_state_of_its_graph_node() {
@@ -261,18 +319,18 @@ fn a_copy_alone_is_held_without_showing_state_of_its_graph_node() {
 
     let both = runtime.inner.state_memory.read();
     assert_eq!(
-        both.by_graph_node(),
+        both.into_graph_nodes(),
         BTreeMap::from([(window.clone(), backing)])
     );
     drop(state);
     let copy_alone = runtime.inner.state_memory.read();
-    assert_eq!(copy_alone.by_graph_node(), BTreeMap::new());
     let units = copy_alone
         .of_domain(&domain)
         .assured("the copy is registered");
     assert!(units[&unit].keeps_columns());
     assert_eq!(units[&unit].columns(), backing);
     assert_eq!(units[&unit].copies(), StateCopies::default());
+    assert_eq!(copy_alone.into_graph_nodes(), BTreeMap::new());
     drop(copy);
     assert!(
         runtime
@@ -354,7 +412,7 @@ fn deduplicator_key_and_index_memory_follows_both_branches_and_held_publications
         (state, keys)
     });
     let horizon = Duration::from_nanos(10);
-    let resident = || runtime.inner.state_memory.read().by_graph_node()[&node].private_bytes;
+    let resident = || runtime.inner.state_memory.read().into_graph_nodes()[&node].private_bytes;
     let total = || runtime.held_memory_report().total_bytes;
     for turn in 0..2 {
         for (_, keys) in &mut branches {
@@ -408,9 +466,11 @@ fn projected_arguments_keep_the_input_backing_and_computed_arguments_own_their_b
     shared.include_batch(input.batch());
     evaluated.include_batch(arguments.batch());
     evaluated.claim_outside(&shared, &HeldArrowPool::of(&executor));
+    let mut columns = StateColumns::default();
+    columns.include_input(&input);
+    columns.include_argument_batch(&arguments);
     let mut measured = StateMemoryMeasure::default();
-    measured.include_input(&input);
-    measured.include_argument_batch(&arguments);
+    measured.include_measured(Arc::new(columns));
     let shared = slots::<u8>(INPUT_BYTES);
     assert_eq!(
         measured.report(),

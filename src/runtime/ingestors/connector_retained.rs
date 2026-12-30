@@ -76,7 +76,8 @@ impl RuntimeIngestorHost {
         };
         loop {
             nervix_primitives::task::consume_budget().await;
-            match transport.serve(self.deliver_retained()).await {
+            let delivered = transport.serve(pin!(self.deliver_retained())).await;
+            match delivered {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
                 Err(error) if error.current_context().stopped() => return Err(error),

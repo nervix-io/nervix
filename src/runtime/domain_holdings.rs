@@ -180,7 +180,7 @@ impl Runtime {
         HeldMemorySample {
             node: state.report(self.executor().held_memory()),
             domains,
-            states: state.by_graph_node(),
+            states: state.into_graph_nodes(),
         }
     }
 

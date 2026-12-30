@@ -10,31 +10,67 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, btree_map::Entry},
-    fmt,
-};
+use std::{collections::BTreeMap, fmt};
 
 use arch_into::ArchInto as _;
 use meticulous::OptionExt as _;
 use nervix_execution::{Executor, HeldLine, HeldMemory};
 use nervix_models::{
     DomainName, DomainNodeRef, DomainNodeUnitRef, HeldMemoryHolder, HeldMemoryReport, NodeUnitRef,
-    ResidentStateMemory,
+    ResidentStateMemory, Unit,
 };
-use nervix_primitives::sync::{StdArc, StdWeak, blocking::Mutex};
+use nervix_primitives::sync::{Arc, StdArc, StdWeak, blocking::Mutex};
 
-use crate::runtime_schema::{ArrowBackings, RuntimeRecordBatch};
+use crate::runtime_schema::{ArrowBackings, DistinctBackings, RuntimeRecordBatch};
 
-/// One observation of private storage and the distinct backing of retained input rows.
+/// The backing of the columns that one holder of state keeps, each distinct allocation once.
+#[derive(Debug, Clone, Default)]
+pub(super) struct StateColumns {
+    /// Behind the input rows it keeps by reference.
+    input: ArrowBackings,
+    /// Behind the columns that belong to it. One that shows part of its input has the backing of
+    /// that input.
+    owned: ArrowBackings,
+}
+
+impl StateColumns {
+    pub(super) fn include_input(&mut self, batch: &RuntimeRecordBatch) {
+        self.input.include_batch(batch.batch());
+    }
+
+    pub(super) fn include_argument_batch(&mut self, batch: &RuntimeRecordBatch) {
+        self.owned.include_batch(batch.batch());
+    }
+
+    fn is_empty(&self) -> bool {
+        self.input.is_empty() && self.owned.is_empty()
+    }
+
+    /// What `columns` add to what the current holder of `distinct` keeps. Input counts first, so
+    /// that an owned column that shows part of it adds nothing.
+    fn count<'a>(
+        columns: impl Iterator<Item = &'a Self> + Clone,
+        distinct: &mut DistinctBackings<'a>,
+    ) -> ResidentStateMemory {
+        let shared_input_bytes = distinct.add(columns.clone().map(|columns| &columns.input));
+        let private_bytes = distinct.add(columns.map(|columns| &columns.owned));
+        ResidentStateMemory {
+            private_bytes,
+            shared_input_bytes,
+        }
+    }
+}
+
+/// One observation of private storage and of the columns kept beside it.
 #[derive(Debug, Clone, Default)]
 pub(super) struct StateMemoryMeasure {
     private_bytes: u64,
-    input: ArrowBackings,
-    owned_columns: ArrowBackings,
+    /// The columns this observation visited itself.
+    visited: StateColumns,
+    /// Columns that were measured before: by a publication as it was made, or by an observation
+    /// that became part of this one.
+    measured: Vec<Arc<StateColumns>>,
     /// What the measured copy counts against the limit of its statement, by a rule of its own.
-    /// Measurements that are combined have none, because such a limit is for one copy.
     counted_against_limit: Option<u64>,
 }
 
@@ -47,50 +83,48 @@ impl StateMemoryMeasure {
     }
 
     /// States that the copy counts `bytes` against the limit of its statement, which can be more
-    /// than it keeps. Without this the limit counts what the copy keeps.
+    /// than it keeps. Without this the limit counts the copy's private storage alone.
     pub(super) fn count_against_limit(&mut self, bytes: u64) {
         self.counted_against_limit = Some(bytes);
     }
 
     pub(super) fn include_input(&mut self, batch: &RuntimeRecordBatch) {
-        self.input.include_batch(batch.batch());
+        self.visited.include_input(batch);
     }
 
-    pub(super) fn include_argument_batch(&mut self, batch: &RuntimeRecordBatch) {
-        self.owned_columns.include_batch(batch.batch());
+    /// Includes columns that never change and were measured before, without visiting a row again.
+    pub(super) fn include_measured(&mut self, columns: Arc<StateColumns>) {
+        self.measured.push(columns);
     }
 
-    pub(super) fn include(&mut self, other: &Self) {
-        self.add_private(other.private_bytes);
-        self.input.extend(&other.input);
-        self.owned_columns.extend(&other.owned_columns);
-    }
-
+    /// Makes `other` part of this observation. Its columns stay in the sets they were measured in,
+    /// and [`StateColumns::count`] counts what several sets share once.
     fn absorb(&mut self, other: Self) {
         self.add_private(other.private_bytes);
-        self.input.absorb(other.input);
-        self.owned_columns.absorb(other.owned_columns);
+        if !other.visited.is_empty() {
+            self.measured.push(Arc::new(other.visited));
+        }
+        self.measured.extend(other.measured);
     }
 
     pub(super) fn report(&self) -> ResidentStateMemory {
-        let mut state = self.columns();
-        state.private_bytes = state
-            .private_bytes
-            .checked_add(self.private_bytes)
-            .assured("live private state fits the address space");
-        state
+        let columns = StateColumns::count(self.columns(), &mut DistinctBackings::default());
+        self.beside(columns)
     }
 
-    /// The columns alone, without the private storage beside them.
-    fn columns(&self) -> ResidentStateMemory {
+    fn columns(&self) -> impl Iterator<Item = &StateColumns> + Clone {
+        std::iter::once(&self.visited).chain(self.measured.iter().map(|columns| &**columns))
+    }
+
+    /// `columns` with the private storage of this observation.
+    fn beside(&self, columns: ResidentStateMemory) -> ResidentStateMemory {
         ResidentStateMemory {
-            private_bytes: self.owned_columns.bytes_outside(&self.input),
-            shared_input_bytes: self.input.bytes(),
+            private_bytes: columns
+                .private_bytes
+                .checked_add(self.private_bytes)
+                .assured("live private state fits the address space"),
+            ..columns
         }
-    }
-
-    fn keeps_columns(&self) -> bool {
-        !self.input.is_empty() || !self.owned_columns.is_empty()
     }
 }
 
@@ -173,15 +207,7 @@ pub(super) struct StateCopies {
 
 impl StateCopies {
     fn include(&mut self, copy: &StateMemoryMeasure) {
-        let bytes = match copy.counted_against_limit {
-            Some(bytes) => bytes,
-            None => {
-                let kept = copy.report();
-                kept.private_bytes
-                    .checked_add(kept.shared_input_bytes)
-                    .assured("the state of one copy fits the address space")
-            }
-        };
+        let bytes = copy.counted_against_limit.unwrap_or(copy.private_bytes);
         self.copies = self
             .copies
             .checked_add(1)
@@ -194,18 +220,18 @@ impl StateCopies {
     }
 }
 
-/// The state of one unit on this node at one reading.
-#[derive(Debug, Clone, Default)]
-pub(super) struct UnitState {
+/// What the holders of one unit's state measured at one reading.
+#[derive(Debug, Default)]
+struct MeasuredUnit {
     /// Its state and what its branches hold for their next step. None once no owner of its state is
     /// left, and only a copy outlasts it.
     live: Option<StateMemoryMeasure>,
-    /// Beside those, the immutable copies that saves and readers keep.
+    /// The immutable copies that saves and readers keep.
     captured: StateMemoryMeasure,
     copies: StateCopies,
 }
 
-impl UnitState {
+impl MeasuredUnit {
     fn include(&mut self, reading: StateReading, measured: StateMemoryMeasure) {
         match reading {
             StateReading::Kept => {
@@ -216,28 +242,26 @@ impl UnitState {
             StateReading::Captured => self.captured.absorb(measured),
         }
     }
+}
 
+/// The state of one unit on this node at one reading.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct UnitState {
+    columns: ResidentStateMemory,
+    copies: StateCopies,
+}
+
+impl UnitState {
     /// Whether the unit's state holds anything beyond the allocations its account counts.
     pub(super) fn keeps_columns(&self) -> bool {
-        self.live
-            .as_ref()
-            .is_some_and(StateMemoryMeasure::keeps_columns)
-            || self.captured.keeps_columns()
+        self.columns != ResidentStateMemory::default()
     }
 
     /// What the unit's state holds beyond the allocations its account counts: the columns it
-    /// computed, and the input rows it keeps by reference, each distinct allocation once.
+    /// computed, and the input rows it keeps by reference, each distinct allocation once. Copies
+    /// that saves and readers keep are part of it.
     pub(super) fn columns(&self) -> ResidentStateMemory {
-        let Some(live) = &self.live else {
-            return self.captured.columns();
-        };
-        // Most readings find no save or reader with a copy.
-        if !self.captured.keeps_columns() {
-            return live.columns();
-        }
-        let mut columns = live.clone();
-        columns.include(&self.captured);
-        columns.columns()
+        self.columns
     }
 
     /// What the running copies take of a limit on their state.
@@ -250,9 +274,62 @@ impl UnitState {
 #[derive(Debug, Clone, Default)]
 pub(super) struct NodeState {
     domains: BTreeMap<DomainName, BTreeMap<NodeUnitRef, UnitState>>,
+    /// What the units of each graph node keep as state between them, without the copies that saves
+    /// and readers keep beside it. A graph node of which only such a copy is left keeps no state.
+    graph_nodes: BTreeMap<DomainNodeRef, ResidentStateMemory>,
+    /// The bytes behind the columns that all units keep, each distinct allocation once.
+    column_bytes: u64,
 }
 
 impl NodeState {
+    /// Adds what `units`, the units of `node` on this server, measured. An allocation that several
+    /// of them keep counts for each of them, and once for the graph node.
+    fn include<'reading>(
+        &mut self,
+        node: &DomainNodeRef,
+        units: &'reading BTreeMap<Unit, MeasuredUnit>,
+        distinct: &mut DistinctBackings<'reading>,
+    ) {
+        struct LiveUnit<'reading> {
+            measured: &'reading StateMemoryMeasure,
+            columns: ResidentStateMemory,
+        }
+
+        let states = self.domains.entry(node.domain.clone()).or_default();
+        let mut live_units = Vec::with_capacity(units.len());
+        for (unit, unit_measured) in units {
+            distinct.next_holder();
+            let mut columns = ResidentStateMemory::default();
+            if let Some(measured) = &unit_measured.live {
+                columns = StateColumns::count(measured.columns(), distinct);
+                live_units.push(LiveUnit { measured, columns });
+            }
+            // Of a copy only what the unit no longer keeps itself is left to count.
+            let captured = StateColumns::count(unit_measured.captured.columns(), distinct);
+            let state = UnitState {
+                columns: columns
+                    .checked_add(captured)
+                    .assured("live allocations fit the address space"),
+                copies: unit_measured.copies,
+            };
+            states.insert(NodeUnitRef::new(node.node.clone(), *unit), state);
+        }
+
+        let mut state = match live_units.as_slice() {
+            [] => return,
+            [only] => only.columns,
+            several => {
+                distinct.next_holder();
+                let columns = several.iter().flat_map(|unit| unit.measured.columns());
+                StateColumns::count(columns, distinct)
+            }
+        };
+        for unit in &live_units {
+            state = unit.measured.beside(state);
+        }
+        self.graph_nodes.insert(node.clone(), state);
+    }
+
     /// The domains that keep state on this node.
     pub(super) fn domains(&self) -> impl Iterator<Item = &DomainName> {
         self.domains.keys()
@@ -270,49 +347,18 @@ impl NodeState {
     /// each distinct allocation of the node once, which the total counts with the batches they
     /// arrived in.
     pub(super) fn report(&self, held: &HeldMemory) -> HeldMemoryReport {
-        let mut resident = StateMemoryMeasure::default();
-        for units in self.domains.values() {
-            for state in units.values() {
-                if let Some(live) = &state.live {
-                    resident.include(live);
-                }
-                resident.include(&state.captured);
-            }
-        }
-        let columns = resident.columns();
         let mut report = held.report();
         let state = &mut report.lines[HeldMemoryHolder::State.index()];
         state.bytes = state
             .bytes
-            .checked_add(columns.private_bytes)
-            .and_then(|bytes| bytes.checked_add(columns.shared_input_bytes))
+            .checked_add(self.column_bytes)
             .assured("resident state fits in node memory");
         report
     }
 
-    /// What the units of each graph node keep as state between them, without the copies that saves
-    /// and readers keep beside it. A graph node of which only such a copy is left keeps no state.
-    pub(super) fn by_graph_node(&self) -> BTreeMap<DomainNodeRef, ResidentStateMemory> {
-        let mut nodes = BTreeMap::<DomainNodeRef, Cow<'_, StateMemoryMeasure>>::new();
-        for (domain, units) in &self.domains {
-            for (unit, state) in units {
-                let Some(live) = &state.live else {
-                    continue;
-                };
-                let node = DomainNodeRef::new(domain.clone(), unit.node.clone());
-                match nodes.entry(node) {
-                    // The only unit of most graph nodes on this node is read as it is.
-                    Entry::Vacant(first) => {
-                        first.insert(Cow::Borrowed(live));
-                    }
-                    Entry::Occupied(mut units) => units.get_mut().to_mut().include(live),
-                }
-            }
-        }
-        nodes
-            .into_iter()
-            .map(|(node, memory)| (node, memory.report()))
-            .collect()
+    /// What the units of each graph node that has state here keep between them.
+    pub(super) fn into_graph_nodes(self) -> BTreeMap<DomainNodeRef, ResidentStateMemory> {
+        self.graph_nodes
     }
 }
 
@@ -391,19 +437,24 @@ impl StateMemoryObservations {
     pub(super) fn read(&self) -> NodeState {
         // The registry is released before any publication is visited.
         let sources: Vec<_> = self.0.lock().sources.values().cloned().collect();
-        let mut state = NodeState::default();
-        for source in sources {
+        let mut graph_nodes = BTreeMap::<&DomainNodeRef, BTreeMap<Unit, MeasuredUnit>>::new();
+        for source in &sources {
             let mut measured = StateMemoryMeasure::default();
             (source.measure)(&mut measured);
             let DomainNodeUnitRef { entity, unit } = &source.unit;
-            state
-                .domains
-                .entry(entity.domain.clone())
+            graph_nodes
+                .entry(entity)
                 .or_default()
-                .entry(NodeUnitRef::new(entity.node.clone(), *unit))
+                .entry(*unit)
                 .or_default()
                 .include(source.reading, measured);
         }
+        let mut state = NodeState::default();
+        let mut distinct = DistinctBackings::default();
+        for (node, units) in &graph_nodes {
+            state.include(node, units, &mut distinct);
+        }
+        state.column_bytes = distinct.bytes();
         state
     }
 }

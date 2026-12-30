@@ -935,8 +935,10 @@ impl WaitingTransport<'_> {
     /// the transport. A failure the connector reports while servicing judged nothing of the
     /// payload: it is reported as an ingestor error and shown with the wait before the next
     /// service, which the ingestor's retry cadence gives. Only the delivery ends the wait.
-    async fn serve<T>(&mut self, delivery: impl Future<Output = T>) -> T {
-        let mut delivery = pin!(delivery);
+    ///
+    /// The delivery stays where its caller pinned it, for the reason [`unless_cut`] gives. Every
+    /// batch an ingestor takes in waits here.
+    async fn serve<T>(&mut self, mut delivery: Pin<&mut impl Future<Output = T>>) -> T {
         let mut retry_after = None;
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -1155,7 +1157,6 @@ impl RuntimeIngestorHost {
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
-                let next = decoding.next(&self.runtime, self.handles.executor(), &mut collector);
                 let mut transport = WaitingTransport {
                     maintenance: reborrow_maintenance(&mut maintenance),
                     runtime: &self.runtime,
@@ -1169,7 +1170,11 @@ impl RuntimeIngestorHost {
                     .run_until_redecided(
                         &mut decided,
                         &mut self.delivery_stop,
-                        transport.serve(next),
+                        transport.serve(pin!(decoding.next(
+                            &self.runtime,
+                            self.handles.executor(),
+                            &mut collector,
+                        ))),
                     )
                     .await;
                 match delivery {
@@ -1228,8 +1233,6 @@ impl RuntimeIngestorHost {
             let event = match decoded.pop_front() {
                 Some(event) => event,
                 None => {
-                    let next =
-                        decoding.next(&self.runtime, self.handles.executor(), &mut collector);
                     let mut transport = WaitingTransport {
                         maintenance: reborrow_maintenance(&mut maintenance),
                         runtime: &self.runtime,
@@ -1238,7 +1241,16 @@ impl RuntimeIngestorHost {
                         status: &self.status,
                         retry: self.retry.clone(),
                     };
-                    match until_stopped(&mut self.delivery_stop, transport.serve(next)).await {
+                    let delivered = until_stopped(
+                        &mut self.delivery_stop,
+                        transport.serve(pin!(decoding.next(
+                            &self.runtime,
+                            self.handles.executor(),
+                            &mut collector,
+                        ))),
+                    )
+                    .await;
+                    match delivered {
                         Some(Ok(event)) => event,
                         Some(Err(refusal)) => {
                             return Err(refusal.change_context(IngestorIntakeError::Stopped));
@@ -1361,8 +1373,6 @@ impl RuntimeIngestorHost {
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
-                let next =
-                    decoding.next(&self.runtime, self.handles.executor(), &mut self.collector);
                 let mut transport = WaitingTransport {
                     maintenance: reborrow_maintenance(&mut maintenance),
                     runtime: &self.runtime,
@@ -1376,7 +1386,11 @@ impl RuntimeIngestorHost {
                     .run_until_redecided(
                         &mut decided,
                         &mut self.delivery_stop,
-                        transport.serve(next),
+                        transport.serve(pin!(decoding.next(
+                            &self.runtime,
+                            self.handles.executor(),
+                            &mut self.collector,
+                        ))),
                     )
                     .await;
                 match delivery {
@@ -1456,8 +1470,6 @@ impl RuntimeIngestorHost {
             let event = match decoded.pop_front() {
                 Some(event) => event,
                 None => {
-                    let next =
-                        decoding.next(&self.runtime, self.handles.executor(), &mut self.collector);
                     let mut transport = WaitingTransport {
                         maintenance: reborrow_maintenance(&mut maintenance),
                         runtime: &self.runtime,
@@ -1466,7 +1478,14 @@ impl RuntimeIngestorHost {
                         status: &self.status,
                         retry: self.retry.clone(),
                     };
-                    match transport.serve(next).await {
+                    let delivered = transport
+                        .serve(pin!(decoding.next(
+                            &self.runtime,
+                            self.handles.executor(),
+                            &mut self.collector,
+                        )))
+                        .await;
+                    match delivered {
                         Ok(event) => event,
                         Err(refusal) => {
                             self.collector.discard_unaccepted();
@@ -1609,8 +1628,6 @@ impl RuntimeIngestorHost {
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
-                let next =
-                    decoding.next(&self.runtime, self.handles.executor(), &mut self.collector);
                 let mut transport = WaitingTransport {
                     maintenance: reborrow_maintenance(&mut maintenance),
                     runtime: &self.runtime,
@@ -1624,7 +1641,11 @@ impl RuntimeIngestorHost {
                     .run_until_redecided(
                         &mut decided,
                         &mut self.delivery_stop,
-                        transport.serve(next),
+                        transport.serve(pin!(decoding.next(
+                            &self.runtime,
+                            self.handles.executor(),
+                            &mut self.collector,
+                        ))),
                     )
                     .await;
                 match delivery {

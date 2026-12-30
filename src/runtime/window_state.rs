@@ -77,7 +77,8 @@ pub(super) struct WindowProcessorStateSnapshot {
     /// How the live window's admission counts its rows against `MAX STATE SIZE`. None for a window
     /// without that limit, and for a decoded copy that no window continues from.
     pub(super) charge: Option<WindowChargeRule>,
-    pub(super) retained: Option<Arc<super::state_memory::ObserveStateMemory>>,
+    /// None for a copy that no node reads the memory of.
+    pub(super) retained: Option<RetainedColumns>,
     pub(super) private: Option<nervix_execution::HeldBytes>,
     pub(super) entries: Vec<WindowEntrySnapshot>,
     pub(super) next_sequence: u64,
@@ -88,6 +89,16 @@ pub(super) struct WindowProcessorStateSnapshot {
     /// When the snapshot task persists this copy. A checkpoint never carries it: a decoded copy
     /// is already persisted.
     pub(super) pace: WindowSavePace,
+}
+
+/// The columns of a published window, which never change. They were measured once, as the window was
+/// published, for every reading that finds it.
+#[derive(Debug, Clone)]
+pub(super) struct RetainedColumns {
+    columns: Arc<super::state_memory::StateColumns>,
+    /// Shows them for as long as a save or a reader keeps the copy, also once the window has
+    /// published another.
+    _observation: Arc<super::state_memory::ObserveStateMemory>,
 }
 
 /// Whether a window copy holds every row its window confirmed to a source.
@@ -532,27 +543,40 @@ impl WindowProcessorStateSnapshot {
     ) {
         self.private = line.map(|line| line.hold(self.private_snapshot_bytes()));
         if let Some(observations) = observations {
-            let mut columns = super::state_memory::StateMemoryMeasure::default();
-            self.measure_columns(&mut columns);
-            self.retained = Some(Arc::new(
+            let columns = Arc::new(self.columns());
+            let captured = columns.clone();
+            let observation =
                 observations.observe(super::state_memory::StateReading::Captured, move |memory| {
-                    memory.include(&columns)
-                }),
-            ));
+                    memory.include_measured(captured.clone());
+                });
+            self.retained = Some(RetainedColumns {
+                columns,
+                _observation: Arc::new(observation),
+            });
         }
     }
 
-    fn measure_columns(&self, memory: &mut super::state_memory::StateMemoryMeasure) {
+    fn columns(&self) -> super::state_memory::StateColumns {
+        let mut columns = super::state_memory::StateColumns::default();
         let mut inputs = ahash::HashSet::default();
         let mut arguments = ahash::HashSet::default();
         for entry in &self.entries {
             if inputs.insert(Arc::as_ptr(entry.record.batch())) {
-                memory.include_input(entry.record.batch());
+                columns.include_input(entry.record.batch());
             }
             if arguments.insert(Arc::as_ptr(entry.arguments.batch())) {
-                memory.include_argument_batch(entry.arguments.batch());
+                columns.include_argument_batch(entry.arguments.batch());
             }
         }
+        columns
+    }
+
+    fn measure_columns(&self, memory: &mut super::state_memory::StateMemoryMeasure) {
+        let columns = match &self.retained {
+            Some(retained) => retained.columns.clone(),
+            None => Arc::new(self.columns()),
+        };
+        memory.include_measured(columns);
     }
 
     /// What the window counts against its `MAX STATE SIZE` with the rows of this copy, as its
