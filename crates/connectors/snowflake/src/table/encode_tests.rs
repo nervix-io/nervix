@@ -21,8 +21,8 @@ const MIB: u64 = 1024 * 1024;
 
 /// The insert of `count` whole numbers into the column "Id".
 fn insert(count: i64) -> StatementSource {
-    let ids = Int64Array::from_iter_values(0..count);
-    let handed = HandedRows::every(batch(&[("Id", StdArc::new(ids) as ArrayRef)]));
+    let ids: ArrayRef = StdArc::new(Int64Array::from_iter_values(0..count));
+    let handed = HandedRows::every(batch(&[("Id", ids)]));
     StatementSource::Insert {
         rows: OwnedRows::of(&handed.rows()),
         plan: Arc::new(plan(vec![column("Id", number(19, 0))])),
@@ -80,7 +80,7 @@ async fn a_request_keeps_the_memory_of_its_body_and_its_answers_and_gives_back_t
 }
 
 #[nervix_primitives::test]
-async fn both_lookups_fit_the_memory_that_is_kept_for_them() {
+async fn every_lookup_fits_the_memory_that_is_kept_for_it() {
     // The longest names there are, in the longest characters.
     let longest = "\u{1F600}".repeat(255);
     let table = TableReference {
@@ -94,6 +94,7 @@ async fn both_lookups_fit_the_memory_that_is_kept_for_them() {
         ..context().as_ref().clone()
     };
     for source in [
+        StatementSource::Autocommit,
         StatementSource::Facts(table.clone()),
         StatementSource::Description(table.clone()),
     ] {
@@ -106,7 +107,8 @@ async fn both_lookups_fit_the_memory_that_is_kept_for_them() {
                 .expect("the node has the memory");
             body_size(&statement, &context)
         });
-        assert!(size > 3_000, "{size}");
+        // The database and the schema stand in the context of every statement.
+        assert!(size > 2_000, "{size}");
         assert!(taken <= LOOKUP_BYTES, "{source:?} takes {taken} bytes");
     }
 }
@@ -143,8 +145,8 @@ async fn a_request_waits_for_memory_that_others_hold() {
 
 #[nervix_primitives::test]
 async fn a_value_the_table_does_not_take_ends_the_request() {
-    let ids = Int64Array::from(vec![1, 100]);
-    let handed = HandedRows::every(batch(&[("Id", StdArc::new(ids) as ArrayRef)]));
+    let ids: ArrayRef = StdArc::new(Int64Array::from(vec![1, 100]));
+    let handed = HandedRows::every(batch(&[("Id", ids)]));
     let source = StatementSource::Insert {
         rows: OwnedRows::of(&handed.rows()),
         plan: Arc::new(plan(vec![InsertColumn {

@@ -174,12 +174,12 @@ impl Division {
             .change_context(EncodeError::Memory)?;
         let typed = self.rows.beside(&self.plan);
         let mut divided = DividedRows::default();
-        // What is left for the rows of one insert once everything else has its memory. A node
-        // without any left has no room for a single row.
-        let room = match capacity.checked_sub(self.fixed_bytes()) {
-            Some(room) => room,
-            None => 0,
-        };
+        // What is left for the rows of one insert once everything else has its memory.
+        let room = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a node with too little memory for the rest of an insert has no room for a single row",
+            capacity.saturating_sub(self.fixed_bytes())
+        );
         let accepted = self.accepted(&typed, room, cancellation, &mut divided.refused)?;
         for run in accepted.runs {
             let run = &accepted.rows[run];

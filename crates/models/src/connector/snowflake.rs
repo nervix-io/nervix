@@ -176,7 +176,8 @@ const fn answer(
 ///
 /// A statement that ran and failed answers with Snowflake's own six-digit code and a SQLSTATE of five
 /// characters. The emitter looks the six-digit code up first, compared whole, and the SQLSTATE after
-/// it. A request the SQL API refused before it ran a statement is looked up by its HTTP status alone.
+/// it. A request the SQL API refused before it ran a statement is looked up in the same way, and
+/// where its answer names no declared code, by its HTTP status.
 ///
 /// Only an answer that can mean nothing but a value the table will not take refuses its rows: a null
 /// for a column that holds none (`100072`), a text longer than its column (`100078`), and the
@@ -382,8 +383,8 @@ const SNOWFLAKE_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredWait {
-            wait: "each lookup of the table's definition: connection, submission, status reads \
-                   and the answer",
+            wait: "each lookup that checks the table: connection, submission, status reads and \
+                   the answer",
             bound: WaitBound::Key {
                 key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Required,
@@ -421,7 +422,8 @@ impl EmitterDeclaration for SnowflakeTableEmitter {
         batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: SnowflakeTablePublishingMode::KINDS,
-        // One autocommit statement writes every row of a request or none of them.
+        // One statement writes every row of a request or none of them, and commits itself. The
+        // emitter writes only for a user whose statements do.
         lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TABLE",

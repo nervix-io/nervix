@@ -4435,6 +4435,8 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench relay_interaction --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench admitted_work --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench emitter_flush --features benchmarks -- --rows 1 --iterations 1 --trials 1 --warmup 0
+    cargo bench --profile dev --package nervix-server --bench emitter_flush --features benchmarks -- --rows 1 --iterations 1 --trials 1 --warmup 0 --emitter mapped-rows
+    cargo bench --profile dev --package nervix-server --bench emitter_flush --features benchmarks -- --rows 1 --iterations 1 --trials 1 --warmup 0 --emitter keyed-row-writes
     cargo bench --profile dev --package nervix-server --bench subscription_row_encoding --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench wasm_checkpoint --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
@@ -4486,7 +4488,7 @@ bench-inferencer-state-cluster: build-deps
 bench-wasm-state-cluster: build-deps
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "benches/wasm-state.feature") }} --concurrency 1 --retry 0 --suite-budget 15m
 
-# Measure retained full emitter flushes; every iteration checks the delivered-row count.
+# Measure retained full flushes of the emitter `--emitter` names; every iteration checks the delivered-row count.
 bench-emitter-flush *args: build-web-console
     cargo bench --package nervix-server --bench emitter_flush --features benchmarks -- {{ quote(args) }}
 

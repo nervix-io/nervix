@@ -1201,11 +1201,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   the name was created in double quotes. There is no conflict action and no loss action.
   A named `SNOWFLAKE CLIENT` requires `MAX REQUESTS`, a `MOUNT`, an HTTPS `endpoint`, `database`,
   `schema`, `warehouse`, `role`, a mounted `token_file` with a programmatic access token,
-  `connect_timeout_ms`, `status_interval_ms` and `EMITTER { timeout_ms = ... }`. Replace an expiring
-  token with a new resource version and `REBIND RESOURCE`. A lost answer is asked about again under
-  the same request ID, but a crash or a stop can still add a row twice, so map a key of your own
-  where that matters. See [Snowflake emission](../../../docs/src/emitters.md#snowflake) for column
-  types, grants and outcomes.
+  `connect_timeout_ms`, `status_interval_ms` and `EMITTER { timeout_ms = ... }`. The token's user
+  needs Snowflake's default `AUTOCOMMIT = TRUE`. Replace an expiring token with a new resource
+  version and `REBIND RESOURCE`. A lost answer is asked about again under the same request ID, but a
+  crash or a stop can still add a row twice, so map a key of your own where that matters. See
+  [Snowflake emission](../../../docs/src/emitters.md#snowflake) for column types, grants and
+  outcomes.
 - Write a supported emitter's optional `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` after the complete
   emitter clause and route construction, before `FLUSH`; it is required for CLIENT, ClickHouse,
   Postgres, MySQL, MongoDB, Elasticsearch and Snowflake emitters and limited to `1MiB` for SQS. A

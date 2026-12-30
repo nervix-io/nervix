@@ -48,12 +48,15 @@ impl Endpoint {
         Self { statements: origin }
     }
 
-    /// Submits the request `id`.
+    /// Submits the request `id`, and has Snowflake name its statement at once. Snowflake would
+    /// otherwise hold the answer back until the statement has ended, for up to 45 seconds, and
+    /// nothing could cancel a statement without a name in that time.
     pub(crate) fn submit(&self, id: Uuid, submission: Submission) -> Url {
         let mut address = self.statements.clone();
         {
             let mut query = address.query_pairs_mut();
             query.append_pair("requestId", &id.to_string());
+            query.append_pair("async", "true");
             if submission == Submission::Again {
                 query.append_pair("retry", "true");
             }
@@ -113,13 +116,12 @@ mod tests {
     fn every_operation_has_its_documented_address() {
         let endpoint = endpoint("https://example-test.snowflakecomputing.com");
         let statements = "https://example-test.snowflakecomputing.com/api/v2/statements";
-        assert_eq!(
-            endpoint.submit(ID, Submission::First).as_str(),
-            format!("{statements}?requestId=01923a4b-5c6d-7e8f-9012-3456789abcde")
-        );
+        let submitted =
+            format!("{statements}?requestId=01923a4b-5c6d-7e8f-9012-3456789abcde&async=true");
+        assert_eq!(endpoint.submit(ID, Submission::First).as_str(), submitted);
         assert_eq!(
             endpoint.submit(ID, Submission::Again).as_str(),
-            format!("{statements}?requestId=01923a4b-5c6d-7e8f-9012-3456789abcde&retry=true")
+            format!("{submitted}&retry=true")
         );
         let statement = format!("{statements}/e4ce975e-f7ff-4b5e-b15e-bf25f59371ae");
         assert_eq!(endpoint.status(&handle()).as_str(), statement);

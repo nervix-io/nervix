@@ -1,7 +1,7 @@
 //! Outside the layer order: tables as Snowflake shows them.
 //!
 //! - **Owns.** What `DESCRIBE TABLE` and the views of `INFORMATION_SCHEMA` say about a table, the
-//!   form in which they write a type, the answers to both lookups of a table, the insert a check of
+//!   form in which they write a type, the answers to the lookups of a check, the insert a check of
 //!   the table gives, and generated tables.
 //! - **Depends on.** The answers of the scripted account, the types of a table's columns, the
 //!   insert statement, and the choices a property makes.
@@ -12,7 +12,7 @@ use nervix_test_environment::snowflake::ScriptedReply;
 
 use crate::{
     statement::{ColumnFacts, ColumnType, InsertColumn, InsertPlan, TableFacts, TableReference},
-    test_account::{Cells, finished},
+    test_account::{Cells, cells, finished},
 };
 
 /// When the table was last changed, in nanoseconds of the Unix epoch.
@@ -43,6 +43,20 @@ pub(crate) const DESCRIPTION: [&str; 12] = [
     "policy name",
     "privacy domain",
 ];
+
+/// The columns `SHOW PARAMETERS` answers with, in its order.
+pub(crate) const PARAMETERS: [&str; 6] =
+    ["key", "value", "default", "level", "description", "type"];
+
+/// The row of `SHOW PARAMETERS` for the parameter `key`.
+pub(crate) fn parameter_row(key: &str, value: &str) -> Cells {
+    cells(&[key, value, "true", "", "what it does", "BOOLEAN"])
+}
+
+/// The answer to the question how `AUTOCOMMIT` is set.
+pub(crate) fn autocommit(value: &str) -> ScriptedReply {
+    finished(&PARAMETERS, &[parameter_row("AUTOCOMMIT", value)])
+}
 
 /// A column as both lookups show it.
 #[derive(Debug, Clone)]
@@ -246,8 +260,8 @@ impl ShownTable {
     }
 
     /// The answers to one check of the table.
-    pub(crate) fn lookups(&self) -> [ScriptedReply; 2] {
-        [self.facts(), self.description()]
+    pub(crate) fn lookups(&self) -> [ScriptedReply; 3] {
+        [autocommit("true"), self.facts(), self.description()]
     }
 
     /// The insert that fills every column of the table, which is called `table`, as a check of it

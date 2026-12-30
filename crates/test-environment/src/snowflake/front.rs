@@ -3,15 +3,17 @@
 //! - **Owns.** An in-process verified-TLS HTTP/1.1 server that passes each request to a running
 //!   [`SnowflakeService`] and its answer back, the record of what was asked, and what Fakesnow
 //!   leaves out of Snowflake's contract: the sign-in with an access token that can be revoked, the
-//!   element types of list columns in `DESCRIBE TABLE`, and an insert whose answer does not arrive
-//!   at once.
+//!   element types of list columns in `DESCRIBE TABLE`, the `AUTOCOMMIT` parameter of a session, an
+//!   insert whose answer does not arrive at once, and one that only a cancellation ends.
 //! - **Depends on.** `hyper`, `tokio-rustls`, `reqwest`, `serde_json`, and the scripted peer's
 //!   test certificates, captured requests and replies.
 //! - **Must not know.** Nervix product connectors, Docker containers or live Snowflake accounts.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fmt, io,
+    fmt,
+    future::pending,
+    io,
     net::{Ipv4Addr, SocketAddr},
 };
 
@@ -35,6 +37,7 @@ use reqwest::{Certificate, Client, redirect::Policy};
 use serde::Deserialize;
 use tokio_rustls::TlsAcceptor;
 use url::{Url, form_urlencoded};
+use uuid::Uuid;
 
 use super::{
     SnowflakeService,
@@ -49,6 +52,9 @@ const HOP_HEADERS: [header::HeaderName; 4] = [
     header::TRANSFER_ENCODING,
 ];
 
+/// The query parameter with which a client asks for an answer before its statement has ended.
+const ASYNC: &str = "async";
+
 /// What a request asks Snowflake to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnowflakeOperation {
@@ -57,6 +63,8 @@ pub enum SnowflakeOperation {
         keyword: String,
         request_id: Option<String>,
         retry: bool,
+        /// Whether the client asked for an answer before the statement has ended.
+        asynchronous: bool,
     },
     /// Reads the state of the statement `handle`, or one further part of its result.
     Read { handle: String },
@@ -81,11 +89,13 @@ impl SnowflakeOperation {
             (&Method::POST, []) => {
                 let mut request_id = None;
                 let mut retry = false;
+                let mut asynchronous = false;
                 let query = parts.uri.query().unwrap_or_default();
                 for (name, value) in form_urlencoded::parse(query.as_bytes()) {
                     match name.as_ref() {
                         "requestId" => request_id = Some(value.into_owned()),
                         "retry" => retry = value == "true",
+                        ASYNC => asynchronous = value == "true",
                         _ => {}
                     }
                 }
@@ -95,6 +105,7 @@ impl SnowflakeOperation {
                     keyword: keyword.to_ascii_uppercase(),
                     request_id,
                     retry,
+                    asynchronous,
                 }
             }
             (&Method::GET, [handle]) => Self::Read {
@@ -134,7 +145,8 @@ pub struct FrontRequest {
     pub received_at: Instant,
     /// `None` while the service works on the request or the front holds it.
     pub answer: Option<FrontAnswer>,
-    /// How many rows the service said an insert appended, whether or not its answer left.
+    /// How many rows the service said an insert appended, in its answer to this request or to a
+    /// later question about the insert, and whether or not that answer left.
     pub appended_rows: Option<u64>,
 }
 
@@ -149,15 +161,19 @@ pub enum InsertIntervention {
     /// The service carries the insert out behind an answer that it still runs. Every question about
     /// it gets the same answer until [`SnowflakeFront::finish_running_inserts`].
     KeepRunningUntilFinished,
+    /// The insert never reaches the service, and only its client's cancellation ends it. Until then
+    /// it is answered as one that still runs, and after that as cancelled. A client that asked for
+    /// no answer before the insert has ended gets none, as Snowflake would hold it back.
+    RunUntilCancelled,
     /// `reply` answers the insert, which never reaches the service.
     Reply(ScriptedReply),
 }
 
 /// A recording HTTPS front before a running [`SnowflakeService`].
 ///
-/// It refuses every access token it was not told to accept, shows the element types Fakesnow leaves
-/// out, and can keep an insert's answer from arriving at once. Every other answer is the service's
-/// own.
+/// It refuses every access token it was not told to accept, shows the element types and the
+/// `AUTOCOMMIT` parameter Fakesnow leaves out, and can keep an insert's answer from arriving at
+/// once. Every other answer is the service's own.
 pub struct SnowflakeFront {
     address: SocketAddr,
     ca_pem: Vec<u8>,
@@ -233,6 +249,13 @@ impl SnowflakeFront {
             .insert(table.into(), columns);
     }
 
+    /// Shows from now on whether a session commits each statement by itself, as after an
+    /// administrator set `AUTOCOMMIT` for the user. It does until this says otherwise. The service
+    /// commits every statement either way.
+    pub fn set_autocommit(&self, is_on: bool) {
+        self.desk.state.lock().autocommit = is_on;
+    }
+
     /// Applies `intervention` to the next insert no earlier intervention takes.
     pub fn intervene_in_insert(&self, intervention: InsertIntervention) {
         self.desk.state.lock().interventions.push_back(intervention);
@@ -256,9 +279,13 @@ impl SnowflakeFront {
     }
 
     /// Ends every insert the front still calls running, so that the service answers the next
-    /// question about it.
+    /// question about it. One that only a cancellation ends goes on.
     pub fn finish_running_inserts(&self) {
-        self.desk.state.lock().running.clear();
+        self.desk
+            .state
+            .lock()
+            .running
+            .retain(|_, running| matches!(running.until, RunningUntil::Cancelled));
     }
 
     /// Every request so far, in the order they arrived.
@@ -274,7 +301,29 @@ struct SubmittedStatement {
     statement: String,
 }
 
-/// An insert the service has started and the front still calls running.
+/// What the front has to know of a statement the service took, to deal with its result.
+enum TakenStatement {
+    /// An insert. The requests recorded at these positions submitted it.
+    Insert { submissions: Vec<usize> },
+    /// The description of the table that has this name in a statement.
+    Description { table: String },
+    /// The question whether a session commits each statement by itself.
+    Autocommit,
+}
+
+impl TakenStatement {
+    /// What the front has to know of `statement`, which is no insert, if anything.
+    fn of(statement: &str) -> Option<Self> {
+        if let Some(table) = described_table(statement) {
+            return Some(Self::Description {
+                table: table.to_owned(),
+            });
+        }
+        shows_autocommit(statement).then_some(Self::Autocommit)
+    }
+}
+
+/// An insert the front calls running.
 struct RunningInsert {
     until: RunningUntil,
     answer: Response<Bytes>,
@@ -286,6 +335,17 @@ enum RunningUntil {
     Read(usize),
     /// The test alone.
     Finished,
+    /// The client's cancellation alone. The service does not have such an insert.
+    Cancelled,
+}
+
+/// When the service answers a statement that is submitted to it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnswerTime {
+    /// As soon as it has the statement.
+    AtOnce,
+    /// Once the statement has ended.
+    AtItsEnd,
 }
 
 /// How the front leaves a request it has dealt with.
@@ -313,9 +373,16 @@ struct FrontState {
     tokens: BTreeSet<String>,
     /// The type of each list column, by table and column.
     list_columns: BTreeMap<String, BTreeMap<String, String>>,
+    /// Whether a session commits each statement by itself.
+    autocommit: bool,
     interventions: VecDeque<InsertIntervention>,
     inserts_unanswered: bool,
+    /// The statements the service took, by their handles.
+    statements: BTreeMap<String, TakenStatement>,
+    /// The inserts the front calls running, by their handles.
     running: BTreeMap<String, RunningInsert>,
+    /// The handles of the inserts a cancellation ended.
+    cancelled: BTreeSet<String>,
     requests: Vec<FrontRequest>,
 }
 
@@ -326,6 +393,19 @@ impl FrontState {
             return Some(InsertIntervention::Reply(ScriptedReply::Silence));
         }
         self.interventions.pop_front()
+    }
+
+    /// Keeps that the request recorded at `position` submitted the insert `handle`. A repeated
+    /// submission names the insert it repeats.
+    fn keep_insert(&mut self, handle: String, position: usize) {
+        if let Some(TakenStatement::Insert { submissions }) = self.statements.get_mut(&handle) {
+            submissions.push(position);
+            return;
+        }
+        let insert = TakenStatement::Insert {
+            submissions: vec![position],
+        };
+        self.statements.insert(handle, insert);
     }
 }
 
@@ -389,9 +469,12 @@ impl FrontDesk {
             state: Mutex::new(FrontState {
                 tokens: BTreeSet::from([service.synthetic_token().to_owned()]),
                 list_columns: BTreeMap::new(),
+                autocommit: true,
                 interventions: VecDeque::new(),
                 inserts_unanswered: false,
+                statements: BTreeMap::new(),
                 running: BTreeMap::new(),
+                cancelled: BTreeSet::new(),
                 requests: Vec::new(),
             }),
         })
@@ -414,7 +497,7 @@ impl FrontDesk {
         let ending = if !self.accepts(&parts.headers) {
             Ending::Answer(refused_sign_in())
         } else if operation.is_insert() {
-            self.insert(&parts, body, position).await
+            self.insert(&parts, body, &operation, position).await
         } else {
             let answer = self
                 .other(&parts, body, &operation, statement.as_deref())
@@ -458,17 +541,35 @@ impl FrontDesk {
         self.state.lock().tokens.contains(token)
     }
 
-    /// Deals with the insert recorded at `position` as the next intervention says.
-    async fn insert(&self, parts: &Parts, body: Bytes, position: usize) -> Ending {
+    /// Deals with the insert that `operation`, recorded at `position`, submits, as the next
+    /// intervention says.
+    async fn insert(
+        &self,
+        parts: &Parts,
+        body: Bytes,
+        operation: &SnowflakeOperation,
+        position: usize,
+    ) -> Ending {
         let intervention = self.state.lock().next_intervention();
         let until = match intervention {
             None => {
-                let answer = self.append(parts, body, position).await;
+                let answer = self.append(parts, self.target(parts), body, position).await;
                 return Ending::Answer(answer.map(Full::new));
             }
             Some(InsertIntervention::LoseAnswer) => {
-                let lost = self.append(parts, body, position).await;
+                // The service answers when the insert has ended, so the test knows its outcome.
+                let target = self.submission_target(parts, AnswerTime::AtItsEnd);
+                let lost = self.append(parts, target, body, position).await;
                 return Ending::Disconnect(Some(lost.status()));
+            }
+            Some(InsertIntervention::RunUntilCancelled) => {
+                let SnowflakeOperation::Submit {
+                    asynchronous: true, ..
+                } = operation
+                else {
+                    return pending().await;
+                };
+                return Ending::Answer(self.run_until_cancelled().map(Full::new));
             }
             Some(InsertIntervention::Reply(reply)) => {
                 return match reply.answer().await {
@@ -479,9 +580,8 @@ impl FrontDesk {
             Some(InsertIntervention::KeepRunning { reads }) => RunningUntil::Read(reads),
             Some(InsertIntervention::KeepRunningUntilFinished) => RunningUntil::Finished,
         };
-        let mut target = self.target(parts);
-        target.query_pairs_mut().append_pair("async", "true");
-        let answer = self.pass_on(parts, target, body).await;
+        let target = self.submission_target(parts, AnswerTime::AtOnce);
+        let answer = self.append(parts, target, body, position).await;
         if let Some(handle) = statement_handle(answer.body()) {
             let running = RunningInsert {
                 until,
@@ -492,13 +592,30 @@ impl FrontDesk {
         Ending::Answer(answer.map(Full::new))
     }
 
-    /// Lets the service carry an insert out, and keeps how many rows it says it appended.
-    async fn append(&self, parts: &Parts, body: Bytes, position: usize) -> Response<Bytes> {
-        let answer = self.pass_on(parts, self.target(parts), body).await;
-        let appended_rows = appended_rows(answer.body());
-        if let Some(recorded) = self.state.lock().requests.get_mut(position) {
-            recorded.appended_rows = appended_rows;
+    /// Lets the service take the insert that the request recorded at `position` submits.
+    async fn append(
+        &self,
+        parts: &Parts,
+        target: Url,
+        body: Bytes,
+        position: usize,
+    ) -> Response<Bytes> {
+        let answer = self.pass_on(parts, target, body).await;
+        if let Some(handle) = statement_handle(answer.body()) {
+            self.state.lock().keep_insert(handle, position);
         }
+        self.complete(answer)
+    }
+
+    /// Takes an insert that only its client's cancellation ends, and answers that it still runs.
+    fn run_until_cancelled(&self) -> Response<Bytes> {
+        let handle = Uuid::now_v7().to_string();
+        let answer = statement_state(StatusCode::ACCEPTED, &handle, &STILL_RUNNING);
+        let running = RunningInsert {
+            until: RunningUntil::Cancelled,
+            answer: answer.clone(),
+        };
+        self.state.lock().running.insert(handle, running);
         answer
     }
 
@@ -510,21 +627,30 @@ impl FrontDesk {
         operation: &SnowflakeOperation,
         statement: Option<&str>,
     ) -> Response<Bytes> {
-        if let SnowflakeOperation::Read { handle } = operation
-            && let Some(running) = self.still_running(handle)
-        {
-            return running;
+        let own = match operation {
+            SnowflakeOperation::Read { handle } => self.state_of(handle),
+            SnowflakeOperation::Cancel { handle } => self.cancel(handle),
+            SnowflakeOperation::Submit { .. } | SnowflakeOperation::Other => None,
+        };
+        if let Some(own) = own {
+            return own;
         }
         let answer = self.pass_on(parts, self.target(parts), body).await;
-        match statement.and_then(described_table) {
-            Some(table) => self.with_list_types(table, answer),
-            None => answer,
+        if let Some(taken) = statement.and_then(TakenStatement::of)
+            && let Some(handle) = statement_handle(answer.body())
+        {
+            self.state.lock().statements.insert(handle, taken);
         }
+        self.complete(answer)
     }
 
-    /// The answer that `handle` still runs, as long as the front has to give it.
-    fn still_running(&self, handle: &str) -> Option<Response<Bytes>> {
+    /// What the insert `handle` does, as long as the front has to say it.
+    fn state_of(&self, handle: &str) -> Option<Response<Bytes>> {
         let mut state = self.state.lock();
+        if state.cancelled.contains(handle) {
+            let status = StatusCode::UNPROCESSABLE_ENTITY;
+            return Some(statement_state(status, handle, &WAS_CANCELLED));
+        }
         let running = state.running.get_mut(handle)?;
         if let RunningUntil::Read(reads) = &mut running.until {
             let Some(left) = reads.checked_sub(1) else {
@@ -536,11 +662,84 @@ impl FrontDesk {
         Some(running.answer.clone())
     }
 
+    /// Ends the insert `handle` if it runs until that, and says so. The service answers for every
+    /// other statement.
+    fn cancel(&self, handle: &str) -> Option<Response<Bytes>> {
+        let mut state = self.state.lock();
+        if !matches!(state.running.get(handle)?.until, RunningUntil::Cancelled) {
+            return None;
+        }
+        state.running.remove(handle);
+        state.cancelled.insert(handle.to_owned());
+        Some(statement_state(StatusCode::OK, handle, &CANCELLATION_TAKEN))
+    }
+
+    /// The service's answer as its client gets it. The result of an insert is counted for the
+    /// requests that submitted it, and what Fakesnow leaves out of another result is added.
+    fn complete(&self, answer: Response<Bytes>) -> Response<Bytes> {
+        let Ok(mut result) = serde_json::from_slice::<serde_json::Value>(answer.body()) else {
+            return answer;
+        };
+        if result.get("resultSetMetaData").is_none() {
+            return answer;
+        }
+        let Some(handle) = statement_handle(answer.body()) else {
+            return answer;
+        };
+        let mut state = self.state.lock();
+        let FrontState {
+            list_columns,
+            autocommit,
+            statements,
+            requests,
+            ..
+        } = &mut *state;
+        match statements.get(&handle) {
+            Some(TakenStatement::Insert { submissions }) => {
+                let appended_rows = appended_rows(&result);
+                for position in submissions {
+                    if let Some(recorded) = requests.get_mut(*position) {
+                        recorded.appended_rows = appended_rows;
+                    }
+                }
+                return answer;
+            }
+            Some(TakenStatement::Description { table }) => {
+                let Some(columns) = list_columns.get(table) else {
+                    return answer;
+                };
+                show_list_types(&mut result, columns);
+            }
+            Some(TakenStatement::Autocommit) => show_autocommit(&mut result, *autocommit),
+            None => return answer,
+        }
+        answer.map(|_| Bytes::from(result.to_string()))
+    }
+
     /// Where the service takes a request made to the front.
     fn target(&self, parts: &Parts) -> Url {
         let mut target = self.service.clone();
         target.set_path(parts.uri.path());
         target.set_query(parts.uri.query());
+        target
+    }
+
+    /// Where the service takes a statement submitted to the front and answers it at `time`,
+    /// whatever its client asked for.
+    fn submission_target(&self, parts: &Parts, time: AnswerTime) -> Url {
+        let mut target = self.target(parts);
+        let asked = parts.uri.query().unwrap_or_default();
+        let mut query = target.query_pairs_mut();
+        query.clear();
+        for (name, value) in form_urlencoded::parse(asked.as_bytes()) {
+            if name != ASYNC {
+                query.append_pair(&name, &value);
+            }
+        }
+        if time == AnswerTime::AtOnce {
+            query.append_pair(ASYNC, "true");
+        }
+        drop(query);
         target
     }
 
@@ -566,42 +765,63 @@ impl FrontDesk {
         *passed.headers_mut() = headers;
         passed
     }
+}
 
-    /// The answer to a `DESCRIBE TABLE` of `table`, with the declared types of its list columns.
-    fn with_list_types(&self, table: &str, answer: Response<Bytes>) -> Response<Bytes> {
-        let Some(columns) = self.state.lock().list_columns.get(table).cloned() else {
-            return answer;
+/// Shows in the result of a `DESCRIBE TABLE` the types in `columns`, by the names of their columns.
+fn show_list_types(description: &mut serde_json::Value, columns: &BTreeMap<String, String>) {
+    let (Some(name), Some(data_type)) = (
+        result_column(description, "name"),
+        result_column(description, "type"),
+    ) else {
+        return;
+    };
+    let Some(rows) = description
+        .get_mut("data")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for row in rows {
+        let Some(cells) = row.as_array_mut() else {
+            continue;
         };
-        let Ok(mut description) = serde_json::from_slice::<serde_json::Value>(answer.body()) else {
-            return answer;
+        let Some(column) = cells.get(name).and_then(serde_json::Value::as_str) else {
+            continue;
         };
-        let (Some(name), Some(data_type)) = (
-            result_column(&description, "name"),
-            result_column(&description, "type"),
-        ) else {
-            return answer;
+        let Some(declared) = columns.get(column) else {
+            continue;
         };
-        let Some(rows) = description
-            .get_mut("data")
-            .and_then(serde_json::Value::as_array_mut)
-        else {
-            return answer;
-        };
-        for row in rows {
-            let Some(cells) = row.as_array_mut() else {
-                continue;
-            };
-            let Some(column) = cells.get(name).and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            let Some(declared) = columns.get(column) else {
-                continue;
-            };
-            if let Some(cell) = cells.get_mut(data_type) {
-                *cell = serde_json::Value::String(declared.clone());
-            }
+        if let Some(cell) = cells.get_mut(data_type) {
+            *cell = serde_json::Value::String(declared.clone());
         }
-        answer.map(|_| Bytes::from(description.to_string()))
+    }
+}
+
+/// Shows `AUTOCOMMIT` in the result of its `SHOW PARAMETERS`, as the one row Snowflake gives. The
+/// service does not know the parameter and gives none.
+fn show_autocommit(parameters: &mut serde_json::Value, is_on: bool) {
+    let mut row = Vec::new();
+    for name in result_columns(parameters) {
+        row.push(match name {
+            "key" => "AUTOCOMMIT",
+            "value" if is_on => "true",
+            "value" => "false",
+            "default" => "true",
+            // Where the value was set. The one every account starts with was set nowhere.
+            "level" if is_on => "",
+            "level" => "USER",
+            "description" => "Whether each statement of a session is committed by itself.",
+            "type" => "BOOLEAN",
+            _ => "",
+        });
+    }
+    let row = serde_json::json!([row]);
+    if let Some(data) = parameters.get_mut("data") {
+        *data = row;
+    }
+    if let Some(description) = parameters.get_mut("resultSetMetaData") {
+        description["numRows"] = 1.into();
+        description["partitionInfo"] = serde_json::json!([{ "rowCount": 1 }]);
     }
 }
 
@@ -625,20 +845,37 @@ fn described_table(statement: &str) -> Option<&str> {
     statement.get(DESCRIBE_TABLE.len()..).map(str::trim)
 }
 
-/// The position of the column `name` in the rows of `result`.
-fn result_column(result: &serde_json::Value, name: &str) -> Option<usize> {
-    result
-        .get("resultSetMetaData")?
-        .get("rowType")?
-        .as_array()?
-        .iter()
-        .position(|column| column.get("name").and_then(serde_json::Value::as_str) == Some(name))
+/// Whether `statement` shows the `AUTOCOMMIT` parameter.
+fn shows_autocommit(statement: &str) -> bool {
+    const SHOW_AUTOCOMMIT: [&str; 4] = ["SHOW", "PARAMETERS", "LIKE", "'AUTOCOMMIT'"];
+    let mut words = statement.split_whitespace();
+    SHOW_AUTOCOMMIT.iter().all(|expected| {
+        words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case(expected))
+    })
 }
 
-/// The number of rows an insert's answer says it appended, if it says one.
-fn appended_rows(answer: &[u8]) -> Option<u64> {
-    let answer: serde_json::Value = serde_json::from_slice(answer).ok()?;
-    let stated = answer.get("data")?.get(0)?.get(0)?.as_str()?;
+/// The names of the columns of `result`, in order.
+fn result_columns(result: &serde_json::Value) -> Vec<&str> {
+    let columns = result["resultSetMetaData"]["rowType"].as_array();
+    let mut names = Vec::new();
+    for column in columns.into_iter().flatten() {
+        names.push(column["name"].as_str().unwrap_or_default());
+    }
+    names
+}
+
+/// The position of the column `name` in the rows of `result`.
+fn result_column(result: &serde_json::Value, name: &str) -> Option<usize> {
+    result_columns(result)
+        .iter()
+        .position(|column| *column == name)
+}
+
+/// The number of rows the result of an insert says it appended, if it says one.
+fn appended_rows(result: &serde_json::Value) -> Option<u64> {
+    let stated = result.get("data")?.get(0)?.get(0)?.as_str()?;
     stated.parse().ok()
 }
 
@@ -647,6 +884,41 @@ fn statement_handle(answer: &[u8]) -> Option<String> {
     let answer: serde_json::Value = serde_json::from_slice(answer).ok()?;
     let handle = answer.get("statementHandle")?.as_str()?;
     Some(handle.to_owned())
+}
+
+/// What Snowflake says of a statement beside its handle.
+struct StatementState {
+    code: &'static str,
+    sql_state: &'static str,
+    message: &'static str,
+}
+
+const STILL_RUNNING: StatementState = StatementState {
+    code: "333334",
+    sql_state: "00000",
+    message: "Statement is still running.",
+};
+const CANCELLATION_TAKEN: StatementState = StatementState {
+    code: "000000",
+    sql_state: "00000",
+    message: "Statement canceled.",
+};
+const WAS_CANCELLED: StatementState = StatementState {
+    code: "000604",
+    sql_state: "57014",
+    message: "Statement was canceled.",
+};
+
+/// An answer about the statement `handle`, in the form of the service's own.
+fn statement_state(status: StatusCode, handle: &str, state: &StatementState) -> Response<Bytes> {
+    let body = serde_json::json!({
+        "code": state.code,
+        "sqlState": state.sql_state,
+        "message": state.message,
+        "statementHandle": handle,
+        "statementStatusUrl": format!("/api/v2/statements/{handle}"),
+    });
+    json_answer(status, &body)
 }
 
 fn json_answer(status: StatusCode, body: &serde_json::Value) -> Response<Bytes> {

@@ -3970,9 +3970,11 @@ another one to see its certificate refused. Beside that it does only what Fakesn
   can be replaced or revoked while a graph runs.
 - It shows the element types of a list column in the answer to `DESCRIBE TABLE`, as the scenario
   created the table. Without them the product has to refuse the table, which a scenario checks.
+- It shows the parameter `AUTOCOMMIT`, which Fakesnow does not know, as the scenario sets it. It
+  does not imitate what `FALSE` does to an insert.
 - It interferes with inserts: it loses the answer to one the service has carried out, calls one
-  running until the scenario finishes it, answers one with a refusal such as HTTP `429`, or leaves
-  inserts without an answer for a while.
+  running until the scenario finishes it or its client cancels it, answers one with a refusal such as
+  HTTP `429`, or leaves inserts without an answer for a while.
 
 The emitter's unit tests run it against the scripted peer instead, which can also break a
 connection, stay silent or stop in the middle of a body.

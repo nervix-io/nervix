@@ -32,7 +32,7 @@ use super::rows::{OwnedRows, RowCost};
 use crate::{
     held_bytes::HeldBytes,
     sql_api::{AnswerRoom, StatementContext, StatementRequest},
-    statement::{BoundStatement, InsertPlan, TableReference, facts_lookup},
+    statement::{BoundStatement, InsertPlan, TableReference, autocommit_lookup, facts_lookup},
 };
 
 /// The most memory a lookup's statement takes, whatever names it holds.
@@ -81,6 +81,8 @@ impl EncodeError {
 /// What a statement is written from, as the job that writes it holds it.
 #[derive(Debug)]
 pub(super) enum StatementSource {
+    /// The question whether a statement commits what it wrote.
+    Autocommit,
     /// The lookup of a table's facts.
     Facts(TableReference),
     /// The description of a table.
@@ -96,7 +98,7 @@ impl StatementSource {
     /// The memory the statement is known to take before its rows are read.
     fn least_charge(&self) -> u64 {
         match self {
-            Self::Facts(_) | Self::Description(_) => LOOKUP_BYTES,
+            Self::Autocommit | Self::Facts(_) | Self::Description(_) => LOOKUP_BYTES,
             Self::Insert { rows, plan } => {
                 let mut least = HeldBytes::default();
                 least.include(plan.frame_bytes());
@@ -116,6 +118,7 @@ impl StatementSource {
             .grow_by(self.least_charge())
             .change_context(EncodeError::Memory)?;
         let (rows, plan) = match self {
+            Self::Autocommit => return Ok(autocommit_lookup()),
             Self::Facts(table) => return Ok(facts_lookup(table)),
             Self::Description(table) => return Ok(table.description()),
             Self::Insert { rows, plan } => (rows, plan),

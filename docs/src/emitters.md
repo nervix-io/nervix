@@ -4538,7 +4538,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `100072`: record rejection<br>`100078`: record rejection<br>`22001`: record rejection<br>`22003`: record rejection<br>`22007`: record rejection<br>`22008`: record rejection<br>`22018`: record rejection<br>`413`: record rejection<br>`000606`: misconfigured<br>`002003`: misconfigured<br>`002043`: misconfigured<br>`090073`: misconfigured<br>`090105`: misconfigured<br>`090106`: misconfigured<br>`390186`: misconfigured<br>`390201`: misconfigured<br>`class 42`: misconfigured<br>`400`: misconfigured<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`405`: misconfigured<br>`415`: misconfigured<br>`class 57`: transient<br>`429`: transient<br>`500`: transient<br>`503`: transient<br>`504`: transient |
 | Buffers | one statement request while it is sent: the insert's SQL text, its bound values and the statement's context as one JSON document, at most BATCH MAX SIZE bytes: set by BATCH MAX SIZE; when full, holds back what fills it<br>response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>an answer of the SQL API, read as it arrives, including after decompression: at most 8388608 bytes; when full, fails the publish for the host to retry |
-| Network waits | room to run a statement within the client's MAX REQUESTS: unbounded<br>a new connection to the account: name resolution, TCP and TLS: `connect_timeout_ms`; required<br>an insert: connection, submission, the status reads of a statement that is still running, and the answer: `timeout_ms`; required<br>each lookup of the table's definition: connection, submission, status reads and the answer: `timeout_ms`; required<br>the next status read of a statement that is still running: client key `status_interval_ms`; one interval of it before each status read, within the timeout_ms of the statement it asks about<br>the cancellation of a statement that outlived timeout_ms, and the status reads that learn how it ended: `timeout_ms`; required |
+| Network waits | room to run a statement within the client's MAX REQUESTS: unbounded<br>a new connection to the account: name resolution, TCP and TLS: `connect_timeout_ms`; required<br>an insert: connection, submission, the status reads of a statement that is still running, and the answer: `timeout_ms`; required<br>each lookup that checks the table: connection, submission, status reads and the answer: `timeout_ms`; required<br>the next status read of a statement that is still running: client key `status_interval_ms`; one interval of it before each status read, within the timeout_ms of the statement it asks about<br>the cancellation of a statement that outlived timeout_ms, and the status reads that learn how it ended: `timeout_ms`; required |
 | Driver limits | One statement takes at most 200,000 elements of one list column, counted over all its rows. A batch with more is divided, and a row that alone holds more is refused. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
 | VALUES held at the top level | `BOOL`: BOOLEAN; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: NUMBER with scale 0; every value<br>`F32`: refused when the statement is created: Snowflake holds every float as a 64-bit one; convert the value to F64 or DECIMAL in VALUES<br>`F64`: FLOAT, including NaN and infinities; every value<br>`STRING`: VARCHAR; every value<br>`BYTES`: BINARY; every value<br>`DATETIME`: TIMESTAMP_LTZ, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no Snowflake column holds a DURATION losslessly<br>`DECIMAL`: NUMBER(P, S); types of up to 38 digits with a scale of up to 37, and of them the values that fit the destination column's precision and scale exactly. CREATE and ALTER refuse wider types. A value that does not fit refuses its row |
@@ -4599,6 +4599,12 @@ token](https://docs.snowflake.com/en/user-guide/programmatic-access-tokens). By 
 accepts the token of a service user only if a network policy covers that user, so let the policy
 admit the addresses your Nervix nodes connect from.
 
+Keep `AUTOCOMMIT` at its default, `TRUE`, for that user. [The SQL API needs
+it](https://docs.snowflake.com/en/developer-guide/sql-api/intro): with `FALSE`, Snowflake keeps the
+rows of an insert only once they are committed, and the emitter sends no `COMMIT`. If your account
+turns the setting off, turn it on for this user with
+`ALTER USER READINGS_SERVICE SET AUTOCOMMIT = TRUE;`.
+
 Save the token's secret alone in a file: one line of visible ASCII characters, at most 8 KiB, with
 or without a line break at its end. Upload the file as part of a resource. `token_file` must name a
 file in the resource the client itself mounts with `MOUNT`, so the token always comes from the
@@ -4613,10 +4619,9 @@ then on. Replace it before that:
 
 Nervix checks the new files before it switches, and goes on with the old ones if they cannot be
 used. The switch pauses the domain for a moment: the emitter first writes the rows it holds, still
-with the old token. If Snowflake already
-refuses that token while rows are waiting, the emitter cannot write them, and the rebind fails and
-changes nothing. In that case `STOP` the domain, rebind, and `START` it again. A source that waits
-for acknowledgements sends the unwritten rows once more.
+with the old token. If Snowflake already refuses that token while rows are waiting, the emitter
+cannot write them, and the rebind fails and changes nothing. In that case `STOP` the domain, rebind,
+and `START` it again. A source that waits for acknowledgements sends the unwritten rows once more.
 
 The client sends the token only to its own `endpoint` and follows no redirect. Inspection shows
 `token_file` as `********`, and no log, error or metric holds the token. A
@@ -4637,9 +4642,11 @@ A Snowflake client needs `MAX REQUESTS`, `MOUNT`, `CONFIG` and an `EMITTER` bloc
 - `connect_timeout_ms` bounds opening a connection: name resolution, TCP and TLS.
 - `timeout_ms` bounds one statement as a whole: opening a connection, sending the statement, waiting
   until it has ended and reading the answer.
-- `status_interval_ms` is the pause between two questions about a statement that is still running.
-  Snowflake holds its answer back for up to 45 seconds and then only names the running statement, so
-  the emitter has to ask how it is doing. These pauses count in `timeout_ms`.
+- `status_interval_ms` is the pause before each question whether a statement has ended. Nervix has
+  Snowflake name a statement at once and then asks for its outcome, because only a statement with a
+  name can be cancelled. Every insert and every lookup therefore takes at least one such pause. A
+  shorter interval lets an emitter write more inserts a second, and each question is one more small
+  request. These pauses count in `timeout_ms`.
 
 Waiting for a place, or for memory on the node, counts in neither deadline. A statement that still
 runs when `timeout_ms` ends is cancelled. Asking for a cancellation does not prove one, so the
@@ -4661,9 +4668,10 @@ column whose name has lower-case letters.
 
 #### Checking the Snowflake table
 
-The emitter reads the table's definition before its first insert, and again whenever an answer shows
-that the table or the setup has changed. It writes only if
+The emitter checks the table before its first insert, and again whenever an answer shows that the
+table or the setup has changed. It writes only if
 
+- `AUTOCOMMIT` is `TRUE` for the client's user;
 - the table is an ordinary table, and no view or external table;
 - each key of `VALUES` names a column that stores values and whose type takes the mapped one;
 - Snowflake can fill every column that `VALUES` leaves out: the column takes `NULL`, has a default
@@ -4672,7 +4680,7 @@ that the table or the setup has changed. It writes only if
 Otherwise it writes nothing and names the first fault on the `misconfigured:` line of
 `DESCRIBE EMITTER`, such as
 `table 'Measurements' cannot be used as configured: it has no column 'Value'`. The rows wait, and
-their sources are held back. Once the table is repaired, the emitter goes on by itself at its next
+their sources are held back. Once the fault is repaired, the emitter goes on by itself at its next
 retry.
 
 Snowflake hides a table from a role without any privilege on it, so a missing grant can read as
@@ -4683,9 +4691,10 @@ The table can change between the check and an insert. Each insert therefore carr
 compares the table with what the check found: when its definition last changed, and the name, type
 and size of every column the insert writes. If anything differs, the insert adds no row, and the
 emitter checks the table and tries again. So when a column has become narrower in the meantime, a
-value that no longer fits is refused and never rounded. One gap remains: Snowflake [does not
+value that no longer fits is refused and never rounded. Two gaps remain. Snowflake [does not
 promise](https://docs.snowflake.com/en/sql-reference/info-schema) that the condition sees a change
-that runs at the very moment of the insert.
+that runs at the very moment of the insert. And the condition says nothing about `AUTOCOMMIT`: if
+someone turns it off after the check, the emitter notices only when it checks the table again.
 
 #### Snowflake values
 
@@ -4755,13 +4764,22 @@ about this same insert before it writes anything else:
 It goes on until an answer settles the insert or until `GIVE UP AFTER` passes. Rows given up this
 way may be in the table. Only an answer that states how many rows were added confirms them, and that
 number must be the number of rows sent. `nervix_emitter_records_unanswered_total` counts the rows of
-attempts without a clear answer. An `ALTER`, a `REBIND RESOURCE` and a move to another node wait
-until the insert is settled, so none of them repeats a row.
+attempts without a clear answer.
+
+An `ALTER`, a `REBIND RESOURCE` and a move to another node wait until the insert is settled, so none
+of them repeats a row. They wait for at most 30 seconds by default (`ENTITY_GATE_DEADLINE` and
+`DOMAIN_DRAIN_TIMEOUT`). If the insert is still open then, they fail and change nothing, and you can
+try again.
+
+A refused question settles nothing. If the role loses its grant in the meantime, for example,
+Snowflake refuses the repeated request, but the first one may have stored the rows. The emitter
+shows the refusal and keeps asking about the same insert. For the same reason it never divides such
+an insert, not even when the repeated request is refused as too large.
 
 A record can still be stored twice when
 
-- the node crashes, or the domain is stopped, while an insert has no clear answer, and the source
-  sends the record again;
+- the node stops or crashes, or the domain is stopped, while an insert has no clear answer, and the
+  source sends the record again;
 - Snowflake no longer knows the request ID. It does not document how long it remembers one;
 - the repeated request arrives while Snowflake still runs the first one. It does not document what
   happens then;
@@ -4774,11 +4792,14 @@ Where a second copy matters, give each record a key of its own at the ingestor, 
 
 #### Snowflake answers and outcomes
 
+The emitter looks up Snowflake's own code first and the SQLSTATE beside it second. For a request that
+Snowflake refused without naming a statement, it looks up the HTTP status last.
+
 | What the emitter met | Outcome | What the emitter does |
 | --- | --- | --- |
-| A table that does not exist, that the role may not see, or that cannot take the mapped values | Misconfigured | Keeps its rows, names the fault on its [`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), and checks the table again from `BACKOFF`, increasing the delay up to its `RETRY POLICY`'s `MAX` |
+| A table that does not exist, that the role may not see, or that cannot take the mapped values, or `AUTOCOMMIT` turned off for the client's user | Misconfigured | Keeps its rows, names the fault on its [`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), and checks the table again from `BACKOFF`, increasing the delay up to its `RETRY POLICY`'s `MAX` |
 | An insert that a value makes fail: `100072` (a `NULL` for a column that takes none), `100078` (a text longer than its column), or SQLSTATE `22001`, `22003`, `22007`, `22008` or `22018` | Record rejection | Divides the insert as described above. A row refused alone gets a `refused` error of the `publish` operation, such as `SNOWFLAKE rejected record with 100072 (22000)` |
-| A request refused as too large, with HTTP status 413 | Record rejection | Divides the insert in the same way. A row refused alone gets a `destination_limit` error of the `publish` operation |
+| A request refused as too large, with HTTP status 413 | Record rejection | Divides the insert in the same way, unless an earlier answer to it was lost. A row refused alone gets a `destination_limit` error of the `publish` operation |
 | A refused sign-in or request, with HTTP status 400, 401, 403, 404, 405 or 415, such as for an expired or revoked token | Misconfigured | Keeps its rows, shows the refusal on its `misconfigured:` line, and tries again in the same way |
 | No active warehouse (`000606`), an object that does not exist or that the role may not use (`002003`, `002043` and every SQLSTATE of class `42`), a resource monitor that used up its quota (`090073`), no current database or schema (`090105`, `090106`), or a role or warehouse the user was not granted (`390186`, `390201`) | Misconfigured | The same |
 | A cancelled statement, a time limit of the account (every SQLSTATE of class `57`), or HTTP status 429, 500, 503 or 504 | Transient | Keeps its rows, shows the failure on its `transient error:` line, and tries again on its `RETRY POLICY`'s backoff. A `Retry-After` from Snowflake can extend the wait, up to `MAX` |

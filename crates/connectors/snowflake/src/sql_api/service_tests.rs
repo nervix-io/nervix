@@ -92,7 +92,7 @@ async fn submitted(
 }
 
 fn failure(news: error_stack::Result<StatementNews<Table>, RequestError>) -> Report<RequestError> {
-    let failure = news.err().expect("the exchange fails");
+    let failure = news.expect_err("the exchange fails");
     let shown = format!("{failure:?}\n{failure:#}");
     // Neither what a message of Snowflake may hold, nor the address of the request.
     for hidden in [
@@ -154,7 +154,7 @@ async fn a_result_is_read_with_all_of_its_parts() {
         addresses.push((request.method, request.path, request.query));
     }
     let of_statement = format!("/api/v2/statements/{HANDLE}");
-    let submitted = "requestId=00000000-0000-0000-0000-000000000007";
+    let submitted = "requestId=00000000-0000-0000-0000-000000000007&async=true";
     assert_eq!(
         addresses,
         [
@@ -230,9 +230,9 @@ async fn a_repeated_submission_says_so_and_changes_nothing_else() {
     let [first, again] = &account.requests()[..] else {
         panic!("two requests were made");
     };
-    let id = "requestId=00000000-0000-0000-0000-000000000007";
-    assert_eq!(first.query.as_deref(), Some(id));
-    assert_eq!(again.query, Some(format!("{id}&retry=true")));
+    let sent = "requestId=00000000-0000-0000-0000-000000000007&async=true";
+    assert_eq!(first.query.as_deref(), Some(sent));
+    assert_eq!(again.query, Some(format!("{sent}&retry=true")));
     assert_eq!(first.body, again.body);
 }
 

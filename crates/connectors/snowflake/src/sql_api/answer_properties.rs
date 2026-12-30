@@ -192,7 +192,7 @@ impl Said {
             _ => entropy.pick(documented),
         };
         let handle = match entropy.byte() % 24 {
-            1 => None,
+            1 | 7..=9 => None,
             2 => Some(OTHER.to_owned()),
             3 => Some(String::new()),
             4 => Some(format!("{ASKED}/")),
@@ -308,6 +308,7 @@ impl Said {
         }
     }
 
+    /// A failure names its statement. Without one there was none, and the request was refused.
     fn failure(&self, asks_status: bool) -> Result<Learned, AnswerError> {
         if self.handle.is_some() {
             self.statement(asks_status)?;
@@ -315,7 +316,12 @@ impl Said {
         if self.code.as_deref() == Some("000709") {
             return Ok(Learned::Unknown);
         }
-        Ok(Learned::Failed(self.codes()))
+        let codes = self.codes();
+        if self.handle.is_none() {
+            let status = self.status();
+            return Err(AnswerError::Refused { status, codes });
+        }
+        Ok(Learned::Failed(codes))
     }
 
     /// The statement the answer names, which must be the one that was asked about.
@@ -703,7 +709,8 @@ fn check_claims(question: Question<'_>, status: u16, body: &[u8], answer: &State
         }
         StatementAnswer::Failed(codes) => {
             assert!(is_failure);
-            assert!(!asks_status || handle.is_none_or(|handle| handle == ASKED));
+            let named = handle.expect("a statement that failed has a name");
+            assert!(!asks_status || named == ASKED);
             assert_ne!(code.as_deref(), Some("000709"));
             let sql_state: Option<String> = members.get("sqlState");
             assert_eq!(codes.code, kept(code.as_deref()));

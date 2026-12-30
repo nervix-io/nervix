@@ -171,6 +171,8 @@ pub(crate) enum Contradiction {
     Column,
     #[error("its result holds a value of another form than its column has")]
     Value,
+    #[error("its result does not say how the parameter it was asked for is set")]
+    Parameter,
 }
 
 /// Why an answer says nothing certain about a statement.
@@ -442,11 +444,11 @@ impl<'a> StatementAnswer<'a> {
                 }) => question.answered(Some(&handle)).map(Self::Running),
                 Ok(_) | Err(_) => Err(AnswerError::without_outcome(status, body)),
             },
-            StatusCode::UNPROCESSABLE_ENTITY => Self::failure(question, body),
+            StatusCode::UNPROCESSABLE_ENTITY => Self::failure(question, status, body),
             // The API ends a statement that outlasts its timeout, and documents this status for
             // the request that submitted it.
             StatusCode::REQUEST_TIMEOUT if matches!(question, Question::Submission) => {
-                Self::failure(question, body)
+                Self::failure(question, status, body)
             }
             // Nothing is at the address of the statement, where submitting it found the API.
             StatusCode::NOT_FOUND if matches!(question, Question::Status(_)) => Ok(Self::Unknown),
@@ -454,17 +456,26 @@ impl<'a> StatementAnswer<'a> {
         }
     }
 
-    /// The status alone says that the statement failed, unless the code says that Snowflake does
-    /// not have it. A failure that names another statement than the one asked about proves nothing
-    /// about this one.
-    fn failure(question: Question<'_>, body: &[u8]) -> error_stack::Result<Self, AnswerError> {
-        let status: StatusText<'_> = Object::read(body)?;
-        if status.handle.is_some() {
-            question.answered(status.handle.as_ref())?;
+    /// The API documents that the answer about a failed statement names it. One that names none
+    /// refuses the request before there was a statement, which says nothing about an earlier
+    /// request for the same one. A failure that names another statement than the one asked about
+    /// proves nothing about this one, and a code can say that Snowflake does not have it.
+    fn failure(
+        question: Question<'_>,
+        status: StatusCode,
+        body: &[u8],
+    ) -> error_stack::Result<Self, AnswerError> {
+        let text: StatusText<'_> = Object::read(body)?;
+        let names_statement = text.handle.is_some();
+        if names_statement {
+            question.answered(text.handle.as_ref())?;
         }
-        let codes = OutcomeCodes::of(&status);
+        let codes = OutcomeCodes::of(&text);
         if codes.code.as_deref() == Some(UNKNOWN_STATEMENT) {
             return Ok(Self::Unknown);
+        }
+        if !names_statement {
+            return Err(Report::new(AnswerError::Refused { status, codes }));
         }
         Ok(Self::Failed(codes))
     }

@@ -35,7 +35,8 @@ def token(name):
 
 
 class Statements(http.server.BaseHTTPRequestHandler):
-    """One connection to the stub. Every statement succeeds, and one request ID appends once."""
+    """One connection to the stub. Every statement succeeds, one request ID appends once, and a
+    statement that was submitted asynchronously still runs when its status is read for the first time."""
 
     protocol_version = "HTTP/1.1"
 
@@ -56,15 +57,21 @@ class Statements(http.server.BaseHTTPRequestHandler):
             self.server.requests.append((self.command, self.path, dict(self.headers.items()), body))
             if target.path == STATEMENTS:
                 handle = self.server.handles.setdefault(query["requestId"], str(uuid.uuid4()))
-                self.server.statements.setdefault(handle, json.loads(body)["statement"])
+                running = query.get("async") == "true"
+                if handle not in self.server.statements:
+                    self.server.statements[handle] = json.loads(body)["statement"]
+                    if running:
+                        self.server.running.add(handle)
             else:
                 handle = target.path.removeprefix(STATEMENTS + "/").removesuffix("/cancel")
+                running = self.command == "GET" and handle in self.server.running
+                self.server.running.discard(handle)
             statement = self.server.statements.get(handle)
         if statement is None:
             self.answer(404, {"code": "090105", "message": "The statement does not exist."})
         elif "Absent" in statement:
             self.answer(422, {"code": "002003", "message": "Table Absent does not exist."})
-        elif query.get("async") == "true":
+        elif running:
             self.answer(202, {"code": "333334", "message": "Asynchronous execution in progress.",
                               "statementHandle": handle})
         elif target.path.endswith("/cancel"):
@@ -72,7 +79,9 @@ class Statements(http.server.BaseHTTPRequestHandler):
         else:
             parts = self.server.result(statement)
             self.answer(200, {"code": "090001", "statementHandle": handle,
-                              "resultSetMetaData": {"partitionInfo": [{} for _ in parts]},
+                              "resultSetMetaData": {"numRows": sum(map(len, parts)),
+                                                    "rowType": self.server.columns(statement),
+                                                    "partitionInfo": [{} for _ in parts]},
                               "data": parts[int(query.get("partition", "0"))]})
 
     def answer(self, status, value):
@@ -100,11 +109,21 @@ class Service(http.server.ThreadingHTTPServer):
         self.requests = []
         self.handles = {}
         self.statements = {}
+        self.running = set()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @staticmethod
+    def columns(statement):
+        """The columns of the result of STATEMENT, where a check reads them."""
+        if statement.startswith("SHOW PARAMETERS"):
+            return [{"name": name} for name in ("key", "value", "default", "level", "description", "type")]
+        return []
+
+    @staticmethod
     def result(statement):
-        """The parts of the result of STATEMENT."""
+        """The parts of the result of STATEMENT. The service knows no parameter it is asked for."""
+        if statement.startswith("SHOW PARAMETERS"):
+            return [[]]
         if statement == "SELECT 1":
             return [[["1"]]]
         if statement.startswith("SELECT * FROM"):
@@ -187,12 +206,22 @@ def insert(table="Readings"):
             "bindings": {"1": {"type": "TEXT", "value": "a value"}, "2": {"type": "TEXT", "value": "another"}}}
 
 
+def value_of(answer):
+    _, headers, body = answer
+    return json.loads(gzip.decompress(body) if headers.get("Content-Encoding") == "gzip" else body)
+
+
+def handle_of(answer):
+    return value_of(answer)["statementHandle"]
+
+
 def rows_of(answer):
-    status, headers, body = answer
-    if headers.get("Content-Encoding") == "gzip":
-        body = gzip.decompress(body)
-    value = json.loads(body)
-    return status, value.get("data")
+    return answer[0], value_of(answer).get("data")
+
+
+# What rows_of says of a status read: the insert still runs, or it appended its two rows.
+RUNNING = (202, None)
+APPENDED = (200, [["2"]])
 
 
 class FrontTest(unittest.TestCase):
@@ -214,43 +243,70 @@ class FrontTest(unittest.TestCase):
     def submit(self, table="Readings", request=None, retry=False, connection=None):
         """Sends an insert as a node does, and returns its request ID and the answer."""
         request = request or str(uuid.uuid4())
-        path = f"{STATEMENTS}?requestId={request}" + ("&retry=true" if retry else "")
+        path = f"{STATEMENTS}?requestId={request}&async=true" + ("&retry=true" if retry else "")
         return request, (connection or self.connect()).ask("POST", path, insert(table))
+
+    def read(self, submitted, count):
+        """The status and the rows of COUNT status reads of the statement that an answer names."""
+        self.assertEqual(submitted[0], 202)
+        status = f"{STATEMENTS}/{handle_of(submitted)}"
+        return [rows_of(self.connect().ask("GET", status)) for _ in range(count)]
 
     def test_whole_answers_pass_through_and_leave_a_line_without_secrets(self):
         connection = self.connect()
         request, answer = self.submit(connection=connection)
-        self.assertEqual(rows_of(answer), (200, [["2"]]))
+        self.assertEqual(self.read(answer, 2), [RUNNING, APPENDED])
         self.assertEqual(connection.ask("POST", f"{STATEMENTS}?requestId=facts", {"statement": "SELECT 1"})[0], 200)
         self.assertEqual(connection.ask("GET", "/elsewhere")[0], 404)
-        written, facts, elsewhere = self.front.ledger(3)
-        self.assertLessEqual(written["received_ms"], written["ended_ms"])
-        for name, value in {"kind": "request", "source": "127.0.0.1", "operation": "submit", "keyword": "INSERT",
-                            "table": "Readings", "request_id": request, "retry": False, "token": "first",
-                            "broken": None, "status": 200, "service_failure": None, "appended_rows": 2,
-                            "ending": "sent"}.items():
-            self.assertEqual(written[name], value, name)
+        submitted, running, written, facts, elsewhere = self.front.ledger(5)
+        for line in (submitted, running, written):
+            self.assertLessEqual(line["received_ms"], line["ended_ms"])
+            for name, value in {"kind": "request", "source": "127.0.0.1", "table": "Readings", "retry": False,
+                                "handle": handle_of(answer), "token": "first", "broken": None, "slow": False,
+                                "service_failure": None, "ending": "sent"}.items():
+                self.assertEqual(line[name], value, name)
+        self.assertEqual([(line["operation"], line["keyword"], line["request_id"], line["status"], line["appended_rows"])
+                          for line in (submitted, running, written)],
+                         [("submit", "INSERT", request, 202, None), ("read", None, None, 202, None),
+                          ("read", None, None, 200, 2)])
         self.assertEqual((facts["keyword"], facts["table"], facts["appended_rows"]), ("SELECT", None, None))
         self.assertEqual((elsewhere["operation"], elsewhere["status"]), ("other", 404))
         method, path, headers, body = self.service.requests[0]
-        self.assertEqual((method, path, json.loads(body)), ("POST", f"{STATEMENTS}?requestId={request}", insert()))
+        self.assertEqual((method, path, json.loads(body)),
+                         ("POST", f"{STATEMENTS}?requestId={request}&async=true", insert()))
         self.assertEqual(headers["Authorization"], f"Bearer {token('first')}")
         self.assertEqual(headers["X-Snowflake-Authorization-Token-Type"], "PROGRAMMATIC_ACCESS_TOKEN")
         self.assertNotIn("X-Not-For-The-Service", headers)
         for secret in (token("first"), token("second"), "a value", "INSERT INTO"):
             self.assertNotIn(secret, "".join(self.front.lines))
 
+    def test_the_parameter_the_service_leaves_out_is_shown(self):
+        def shown(statement):
+            path = f"{STATEMENTS}?requestId={uuid.uuid4()}&async=true"
+            submitted = self.connect().ask("POST", path, {"statement": statement})
+            self.assertEqual(self.read(submitted, 1), [RUNNING])
+            return value_of(self.connect().ask("GET", f"{STATEMENTS}/{handle_of(submitted)}"))
+
+        answer = shown("SHOW PARAMETERS LIKE 'AUTOCOMMIT' IN SESSION")
+        self.assertEqual([row[:2] for row in answer["data"]], [["AUTOCOMMIT", "true"]])
+        description = answer["resultSetMetaData"]
+        self.assertEqual((len(answer["data"][0]), description["numRows"], description["partitionInfo"]),
+                         (len(description["rowType"]), 1, [{"rowCount": 1}]))
+        # Every other question gets the service's own answer.
+        self.assertEqual(shown("SHOW PARAMETERS LIKE 'TIMEZONE' IN SESSION")["data"], [])
+
     def test_breaks_come_in_order_for_each_table_and_keep_what_the_service_applied(self):
         (self.control / "break-answers").touch()
         lost = str(uuid.uuid4())
         with self.assertRaises((http.client.RemoteDisconnected, ConnectionError, ssl.SSLError)):
             self.submit(request=lost)
-        self.assertEqual(rows_of(self.submit(request=lost, retry=True)[1]), (200, [["2"]]))
-        cut = str(uuid.uuid4())
+        self.assertEqual(self.read(self.submit(request=lost, retry=True)[1], 1), [APPENDED])
+        cut, answer = self.submit()
         with self.assertRaises((http.client.IncompleteRead, ConnectionError, ssl.SSLError)):
-            self.submit(request=cut)
+            self.read(answer, 1)
+        self.assertEqual(self.read(answer, 1), [APPENDED])
         whole, answer = self.submit()
-        self.assertEqual(answer[0], 200)
+        self.assertEqual(self.read(answer, 2), [RUNNING, APPENDED])
         throttled, answer = self.submit()
         self.assertEqual((answer[0], answer[1]["Retry-After"]), (429, "1"))
         self.assertEqual(json.loads(answer[2])["code"], "390505")
@@ -258,21 +314,15 @@ class FrontTest(unittest.TestCase):
         self.assertEqual((answer[0], answer[1]["Content-Type"]), (503, "text/html"))
         # What is not the first submission of an insert into a table of the run is never broken.
         self.assertEqual(self.connect().ask("POST", f"{STATEMENTS}?requestId=facts", {"statement": "SELECT 1"})[0], 200)
-        self.assertEqual(self.submit(table="Elsewhere")[1][0], 200)
+        self.assertEqual(self.read(self.submit(table="Elsewhere")[1], 2), [RUNNING, APPENDED])
         another, answer = self.submit()
-        self.assertEqual(answer[0], 200)
-
+        self.assertEqual(self.read(answer, 2), [RUNNING, APPENDED])
         pending, answer = self.submit()
-        status = f"{STATEMENTS}/{json.loads(gzip.decompress(answer[2]))['statementHandle']}"
-        reads = [rows_of(self.connect().ask("GET", status)) for _ in range(4)]
-        self.assertEqual((answer[0], reads), (202, [(202, None)] * 3 + [(200, [["2"]])]))
-
+        self.assertEqual(self.read(answer, 5), [RUNNING] * 3 + [APPENDED] * 2)
         overdue, answer = self.submit()
-        status = f"{STATEMENTS}/{json.loads(gzip.decompress(answer[2]))['statementHandle']}"
-        reads = [rows_of(self.connect().ask("GET", status)) for _ in range(6)]
-        self.assertEqual((answer[0], reads), (202, [(202, None)] * 6))
-        self.assertEqual(self.connect().ask("POST", f"{status}/cancel")[0], 200)
-        self.assertEqual(rows_of(self.connect().ask("GET", status)), (200, [["2"]]))
+        self.assertEqual(self.read(answer, 6), [RUNNING] * 6)
+        self.assertEqual(self.connect().ask("POST", f"{STATEMENTS}/{handle_of(answer)}/cancel")[0], 200)
+        self.assertEqual(self.read(answer, 1), [APPENDED])
 
         # The other table goes through the breaks on its own.
         with self.assertRaises((http.client.RemoteDisconnected, ConnectionError, ssl.SSLError)):
@@ -283,15 +333,23 @@ class FrontTest(unittest.TestCase):
             self.assertNotIn(refused, applied)
         for carried_out in (another, pending, overdue):
             self.assertIn(carried_out, applied)
+        # An insert whose answers break has ended by then: nothing says any more that it runs.
+        self.assertEqual(self.service.running, set())
 
-        lines = self.front.ledger(24)
-        self.assertEqual([(line["broken"], line["ending"]) for line in lines if line["broken"]],
-                         [("lost", "lost"), ("cut", "cut"), ("throttled", "sent"), ("unavailable", "sent"),
-                          ("pending", "sent"), ("overdue", "sent"), ("lost", "lost")])
-        # A repeat, and every read of a statement, names the table of its insert.
-        self.assertEqual([(line["retry"], line["table"], line["request_id"]) for line in lines[:2]],
-                         [(False, "Readings", lost), (True, "Readings", lost)])
-        self.assertEqual({line["table"] for line in lines if line["operation"] in ("read", "cancel")}, {"Readings"})
+        lines = self.front.ledger(34)
+        self.assertEqual([(line["broken"], line["status"], line["ending"]) for line in lines if line["broken"]],
+                         [("lost", 202, "lost"), ("cut", 202, "sent"), ("throttled", 429, "sent"),
+                          ("unavailable", 503, "sent"), ("pending", 202, "sent"), ("overdue", 202, "sent"),
+                          ("lost", 202, "lost")])
+        # The statement of a lost answer is known to the ledger, and a repeat names the same one.
+        self.assertEqual([(line["retry"], line["table"], line["request_id"], line["handle"]) for line in lines[:2]],
+                         [(retry, "Readings", lost, self.service.handles[lost]) for retry in (False, True)])
+        # The answer that was cut stated the rows, and so did the one after it.
+        self.assertEqual([(line["operation"], line["broken"], line["ending"], line["appended_rows"]) for line in lines[3:6]],
+                         [("submit", "cut", "sent", None), ("read", None, "cut", 2), ("read", None, "sent", 2)])
+        # Every read and every cancellation names the table of its insert.
+        named = [line["table"] for line in lines if line["operation"] in ("read", "cancel")]
+        self.assertEqual((named.count("Readings"), named.count(None), len(named)), (20, 2, 22))
         self.assertEqual([line["appended_rows"] for line in lines if line["operation"] == "cancel"], [None])
 
     def test_a_revoked_token_and_an_unknown_one_reach_no_service(self):
@@ -304,27 +362,34 @@ class FrontTest(unittest.TestCase):
             line = self.front.ledger(1 if name else 2)[-1]
             self.assertEqual((line["token"], line["status"], line["appended_rows"]), (name, 401, None))
         self.assertEqual(self.service.requests, [])
-        self.assertEqual(self.submit(connection=self.connect(token("second")))[1][0], 200)
+        self.assertEqual(self.submit(connection=self.connect(token("second")))[1][0], 202)
 
-    def test_a_slow_answer_is_held_after_the_service_applied_the_insert(self):
-        (self.control / "slow-answers").touch()
-        began = time.monotonic()
+    def test_a_slow_insert_runs_for_two_seconds_after_the_service_applied_it(self):
+        (self.control / "slow-inserts").touch()
         self.assertEqual(self.connect().ask("POST", f"{STATEMENTS}?requestId=facts", {"statement": "SELECT 1"})[0], 200)
-        self.assertLess(time.monotonic() - began, 2)
-        waiting = threading.Thread(target=self.submit)
-        waiting.start()
-        held = self.front.ledger(2)[1]
-        self.assertEqual((held["kind"], held["table"], len(self.service.inserts())), ("held", "Readings", 1))
-        waiting.join(PATIENCE_SECONDS)
-        written = self.front.ledger(3)[2]
-        self.assertEqual((written["status"], written["broken"], written["appended_rows"]), (200, None, 2))
-        self.assertLessEqual(written["received_ms"], held["at_ms"])
-        self.assertGreaterEqual(written["ended_ms"] - held["at_ms"], 1900)
-        # A broken answer is not held as well.
+        request, answer = self.submit()
+        # The runner sees at once that a slow insert has begun.
+        facts, submitted = self.front.ledger(2)
+        self.assertEqual((facts["slow"], submitted["slow"], submitted["status"], submitted["broken"]), (False, True, 202, None))
+        self.assertEqual((self.service.inserts(), self.service.running), ([request], set()))
+        # A repeat is no new insert, and the one it repeats goes on running.
+        self.assertEqual(handle_of(self.submit(request=request, retry=True)[1]), handle_of(answer))
+        self.assertEqual(self.front.ledger(3)[2]["slow"], False)
+        reads = self.read(answer, 1)
+        while reads[-1] == RUNNING:
+            time.sleep(0.05)
+            reads += self.read(answer, 1)
+        self.assertGreater(len(reads), 1)
+        self.assertEqual(reads[-1], APPENDED)
+        written = self.front.ledger(3 + len(reads))[-1]
+        self.assertEqual((written["appended_rows"], written["slow"]), (2, False))
+        self.assertGreaterEqual(written["received_ms"] - submitted["received_ms"], 1900)
+        # An insert that is broken does not take long as well.
         (self.control / "break-answers").touch()
         with self.assertRaises((http.client.RemoteDisconnected, ConnectionError, ssl.SSLError)):
             self.submit(table="Archive")
-        self.assertEqual(self.front.ledger(4)[3]["broken"], "lost")
+        broken = self.front.ledger(4 + len(reads))[-1]
+        self.assertEqual((broken["broken"], broken["slow"]), ("lost", False))
 
     def test_a_service_that_gives_no_answer_is_named_in_the_ledger(self):
         self.service.shutdown()
@@ -340,7 +405,7 @@ class FrontTest(unittest.TestCase):
         with socket.create_connection(("127.0.0.1", self.front.port), timeout=PATIENCE_SECONDS) as plain:
             with self.assertRaises(ssl.SSLCertVerificationError):
                 ssl.create_default_context().wrap_socket(plain, server_hostname="snowflake")
-        self.assertEqual(self.submit()[1][0], 200)
+        self.assertEqual(self.submit()[1][0], 202)
 
 
 class TablesTest(unittest.TestCase):

@@ -2,7 +2,7 @@
 //! walk through the elements of a list.
 
 use arrow_array::{
-    ArrayRef, DurationNanosecondArray, Float32Array,
+    ArrayRef, DurationNanosecondArray, Float32Array, NullArray,
     builder::{FixedSizeListBuilder, Float64Builder, Int64Builder, ListBuilder},
     new_empty_array,
 };
@@ -456,6 +456,19 @@ fn a_fixed_array_is_walked_axis_by_axis() {
     );
     let part = triples.slice(1, 1);
     assert_eq!(walked(&part, &column), [row([0.0, 0.0, 9.0])]);
+}
+
+#[test]
+fn a_fixed_array_is_found_behind_more_elements_than_an_i32_counts() {
+    // Elements without a type take no memory, however many there are.
+    let width = 1 << 10;
+    let list = 1 << 21;
+    let elements = NullArray::new(width * (list + 1));
+    let element = StdArc::new(Field::new("item", DataType::Null, true));
+    let length = width.try_into().expect("the width is small");
+    let lists = FixedSizeListArray::new(element, length, StdArc::new(elements), None);
+    let level = ListLevel::of(&lists).expect("the array holds lists");
+    assert_eq!(level.elements_of(list), 1 << 31..(1 << 31) + width);
 }
 
 #[test]

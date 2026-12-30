@@ -4,6 +4,7 @@ use bytes::Bytes;
 use http::StatusCode;
 use nervix_connector::DeadlineElapsed;
 use nervix_execution::{DataKind, Executor, INLINE_JOB_BYTES};
+use nervix_primitives::time::Instant;
 use nervix_test_environment::snowflake::ScriptedReply;
 use uuid::Uuid;
 
@@ -40,6 +41,7 @@ struct Attempt {
     known: Option<StatementHandle>,
     /// The method and the end of the address of each request.
     requests: Vec<String>,
+    took: Duration,
 }
 
 fn submission() -> StatementQuestion {
@@ -52,8 +54,13 @@ fn submission() -> StatementQuestion {
 
 /// Runs a statement against an account that gives `replies`, with the time `timeout` for it.
 async fn attempt(replies: Vec<ScriptedReply>, timeout: &str) -> Attempt {
+    attempt_with(replies, "timeout_ms", timeout).await
+}
+
+/// Runs a statement against an account that gives `replies`, for a client whose `key` is `value`.
+async fn attempt_with(replies: Vec<ScriptedReply>, key: &str, value: &str) -> Attempt {
     let account = TestAccount::answering(replies).await;
-    let settings = account.settings().with("timeout_ms", timeout);
+    let settings = account.settings().with(key, value);
     let executor = Executor::default();
     let client = account.open(&settings, &executor);
     let charge = executor
@@ -62,6 +69,7 @@ async fn attempt(replies: Vec<ScriptedReply>, timeout: &str) -> Attempt {
         .expect("the node has the room");
     let mut room = AnswerRoom::new(charge);
     let mut known = None;
+    let started = Instant::now();
     let end = client
         .statements
         .run(submission(), &mut known, &mut room)
@@ -70,6 +78,7 @@ async fn attempt(replies: Vec<ScriptedReply>, timeout: &str) -> Attempt {
         end,
         known,
         requests: requests(&account),
+        took: started.elapsed(),
     }
 }
 
@@ -100,6 +109,21 @@ async fn a_statement_is_asked_about_until_it_has_ended() {
         attempt.requests,
         ["POST ", status.as_str(), status.as_str(), status.as_str()]
     );
+}
+
+#[nervix_primitives::test]
+async fn a_running_statement_is_asked_about_no_faster_than_its_client_says() {
+    let replies = vec![running(), running(), inserted(2)];
+    let attempt = attempt_with(replies, "status_interval_ms", "200").await;
+    assert!(
+        matches!(attempt.end, Ok(StatementEnd::Finished(Count(2)))),
+        "{:?}",
+        attempt.end
+    );
+    assert_eq!(attempt.requests.len(), 3);
+    // One pause lies before each question about the statement.
+    let pauses = Duration::from_millis(2 * 200);
+    assert!(attempt.took >= pauses, "{:?}", attempt.took);
 }
 
 #[nervix_primitives::test]

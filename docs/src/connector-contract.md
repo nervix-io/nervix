@@ -4518,7 +4518,9 @@ carry, by the constants one `VALUES` takes and the memory the node has for one r
 exactly one run unless it passes a limit alone. `WriteState` says what an attempt has shown about
 its write: that its rows are stored, that they are not, or neither. Only an answer about the insert
 settles a write, or the refusal of the only request that was ever sent for it. The refusal of a
-repeat leaves it open, because the first request may have stored the rows.
+repeat leaves it open, because the first request may have stored the rows. A failure whose answer
+names no statement is such a refusal, not the failure of an insert: Snowflake names every statement
+it has taken.
 
 ### Database emitters
 
@@ -4616,7 +4618,7 @@ rotated membership sequence.
 `snowflake-requests` runs the emitter's statements, text and bound values alike, in an independent
 interpreter and checks that every row is stored once and exactly or refused, within both limits.
 `snowflake-answers` and `snowflake-malformed-answers` check what each answer of the SQL API means,
-and `snowflake-error-outcomes` that each code reaches its declared outcome.
+and `snowflake-error-outcomes` that each code and status reaches its declared outcome.
 `snowflake-statement-names`, `snowflake-column-types` and `snowflake-malformed-column-types` hold
 the names a statement writes and the column types a table shows.
 `mongodb-write-answers` checks the rows a failed MongoDB write delivers, rejects and leaves unresolved.
@@ -5807,21 +5809,24 @@ scheduled, so a capped hint reads shorter there.
   with a new resource version. The connector sends the token only in the authorization header and
   only to the declared origin.
 
-  One statement runner serves table lookups and inserts. It submits a statement, asks for a running
-  one at the declared interval, reads every part of its result, and cancels one that outlasts
-  `timeout_ms`. Only the statement's own status shows how a cancelled one ended. An answer the SQL
-  API does not document settles nothing, but the statement it names is asked about next. All of this
-  happens under one request place. The emitter waits for the place first and for memory second, and
-  neither wait counts against a deadline. The memory for a request and for its answers is Emitting
-  memory. Rows that wait for this emitter can fill Data and the Data Completion Extra, so an answer
-  that needed room there could wait for itself.
+  One statement runner serves table lookups and inserts. It submits every statement as an
+  asynchronous one, asks for its outcome at the declared interval, reads every part of its result,
+  and cancels one that outlasts `timeout_ms`. Snowflake would hold the answer to a synchronous
+  submission back for up to 45 seconds, and until then nobody could cancel the statement, because
+  the answer is what names it. Only the statement's own status shows how a cancelled one ended. An
+  answer the SQL API does not document settles nothing, but the statement it names is asked about
+  next. All of this happens under one request place. The emitter waits for the place first and for
+  memory second, and neither wait counts against a deadline. The memory for a request and for its
+  answers is Emitting memory. Rows that wait for this emitter can fill Data and the Data Completion
+  Extra, so an answer that needed room there could wait for itself.
 
-  A table lookup reads the facts of the table and its columns from `INFORMATION_SCHEMA`, then the
-  whole column types with `DESCRIBE TABLE`. It creates and changes nothing. The checked definition
-  becomes the plan of every insert until an answer shows that the table may have changed. Each insert
-  compares the facts again in its own statement, so a table altered after the check takes no row. A
-  value that does not fit the remembered definition is refused only after the definition was read
-  again.
+  A check of the table first asks with `SHOW PARAMETERS` whether the user's statements commit
+  themselves, and stops there if they do not. It then reads the facts of the table and its columns
+  from `INFORMATION_SCHEMA`, and the whole column types with `DESCRIBE TABLE`. It creates and changes
+  nothing. The checked definition becomes the plan of every insert until an answer shows that the
+  table may have changed. Each insert compares the facts again in its own statement, so a table
+  altered after the check takes no row. A value that does not fit the remembered definition is
+  refused only after the definition was read again.
 
   Statements are built as syntax trees and printed by the SQL library. Every row value, and every
   name the guard compares, is a bound value and never part of the text. Such a tree takes several
@@ -6324,7 +6329,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
 | `MONGODB COLLECTION` | None. The emitter sends its first insert or upsert directly, allowing MongoDB to create a missing collection. A later `NamespaceNotFound` answer fails the write and is retried without a lookup. | Permission to insert, and to update under `ON CONFLICT`; server authorization determines whether the write may create a missing collection. |
 | `ELASTICSEARCH INDEX` | The emitter resolves one open concrete index and reads its mapping and effective settings. | `view_index_metadata` on the provisioned index. |
-| `SNOWFLAKE TABLE` | The emitter reads the facts of the table and its columns from `INFORMATION_SCHEMA` and the whole column types with `DESCRIBE TABLE`, before its first write and after an answer that shows the definition may have changed. Snowflake shows a role only the tables it has a privilege on, so a table without a grant is reported as missing. Each insert compares the facts again in its own statement. | `USAGE` on the database, schema and warehouse, and a privilege that shows the table's structure, such as `REFERENCES`. [Snowflake access control privileges](https://docs.snowflake.com/en/user-guide/security-access-control-privileges) |
+| `SNOWFLAKE TABLE` | The emitter reads the user's `AUTOCOMMIT` with `SHOW PARAMETERS`, the facts of the table and its columns from `INFORMATION_SCHEMA` and the whole column types with `DESCRIBE TABLE`, before its first write and after an answer that shows the definition may have changed. Snowflake shows a role only the tables it has a privilege on, so a table without a grant is reported as missing. Each insert compares the facts again in its own statement. | `USAGE` on the database, schema and warehouse, and a privilege that shows the table's structure, such as `REFERENCES`. [Snowflake access control privileges](https://docs.snowflake.com/en/user-guide/security-access-control-privileges) |
 | `CLICKHOUSE TABLE` | The emitter reads the mapped column types with `DESCRIBE TABLE` before its first write and after an answer that invalidates the cached definition. | `SHOW COLUMNS` on the table, which the emitter’s `INSERT` privilege implies. [ClickHouse SHOW privileges](https://clickhouse.com/docs/sql-reference/statements/grant#show) |
 | `MYSQL TABLE` | The emitter prepares its insert for one row, which the server answers as it would the insert without storing anything, and keeps that until an insert's answer says the setup is wrong. When the answer is a missing column, it reads the table's columns from `information_schema.COLUMNS` to name it. | The insert's own privileges: `INSERT` on the table or on its mapped columns, and `UPDATE` under `ON CONFLICT`. Naming a missing column reads only the columns the client may see. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
@@ -6486,10 +6491,10 @@ The BSON construction check separately declares its exact semantic record/config
 it does not classify network or server failures as validation outcomes. HTTP response parsing
 retains its UTF-8 and numeric parsing causes beneath the response-head failure.
 
-A Snowflake failure retains the service's code and SQLSTATE, or the HTTP status of a request that
-was refused before a statement ran. The message in such an answer can repeat a value of a row, so
-it is neither kept nor read. An answer that names its statement but does not say how it ended leaves
-the statement's handle in the report, where the runner finds it for the next attempt.
+A Snowflake failure retains the service's code and SQLSTATE and, for a request that was refused
+before a statement ran, the HTTP status. The message in such an answer can repeat a value of a row,
+so it is neither kept nor read. An answer that names its statement but does not say how it ended
+leaves the statement's handle in the report, where the runner finds it for the next attempt.
 
 A MySQL mapped column that the emitter cannot bind fails the whole publish with its exact column
 and Arrow type retained beneath the publish context. It is not a per-record rejection. A mapping

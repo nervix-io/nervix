@@ -122,7 +122,7 @@ impl StatementFailure {
 pub(super) enum Refusal<'a> {
     /// The statement was taken and failed.
     Statement(&'a OutcomeCodes),
-    /// The request was refused with this HTTP status, so its statement was not taken.
+    /// The request got this HTTP status and nothing about its statement.
     Request {
         status: StatusCode,
         codes: Option<&'a OutcomeCodes>,
@@ -155,18 +155,38 @@ impl<'a> Refusal<'a> {
         None
     }
 
-    /// What the refusal is for the host, by the answers the entity declares. An answer it does not
-    /// declare is transient, so its rows are never lost to a guess.
-    pub(super) fn outcome(self) -> ConnectorOutcome {
-        let declared = match self {
-            Self::Statement(codes) => Self::declared_for(codes),
-            Self::Request { status, .. } => SNOWFLAKE_ERROR_CODES
-                .outcome_of(ExternalResponseCode::Number(u32::from(status.as_u16()))),
-        };
-        match declared {
-            Some(outcome) => outcome,
-            None => ConnectorOutcome::Transient,
+    fn codes(self) -> Option<&'a OutcomeCodes> {
+        match self {
+            Self::Statement(codes) => Some(codes),
+            Self::Request { codes, .. } => codes,
         }
+    }
+
+    /// The HTTP status of a refused request. That of a failed statement says no more than that it
+    /// failed.
+    fn status(self) -> Option<StatusCode> {
+        match self {
+            Self::Statement(_) => None,
+            Self::Request { status, .. } => Some(status),
+        }
+    }
+
+    /// What the refusal is for the host, by the answers the entity declares. Snowflake's codes say
+    /// more than the HTTP status of a refused request, so they decide first. An answer the entity
+    /// does not declare is transient, so its rows are never lost to a guess.
+    pub(super) fn outcome(self) -> ConnectorOutcome {
+        if let Some(codes) = self.codes()
+            && let Some(outcome) = Self::declared_for(codes)
+        {
+            return outcome;
+        }
+        if let Some(status) = self.status() {
+            let answer = ExternalResponseCode::Number(u32::from(status.as_u16()));
+            if let Some(outcome) = SNOWFLAKE_ERROR_CODES.outcome_of(answer) {
+                return outcome;
+            }
+        }
+        ConnectorOutcome::Transient
     }
 
     /// Snowflake's own code says more than the SQLSTATE beside it, so it decides where it is
@@ -186,27 +206,17 @@ impl<'a> Refusal<'a> {
 
     /// The code the refusal is published with, in the form the entity declares.
     pub(super) fn external_code(self) -> Option<ExternalErrorCode> {
-        let codes = match self {
-            Self::Statement(codes) => Some(codes),
-            Self::Request { codes, .. } => codes,
-        };
-        if let Some(codes) = codes
+        if let Some(codes) = self.codes()
             && codes.code.is_some()
         {
             return ExternalErrorCode::new(codes.to_string());
         }
-        match self {
-            Self::Statement(_) => None,
-            Self::Request { status, .. } => ExternalErrorCode::new(status.as_str()),
-        }
+        ExternalErrorCode::new(self.status()?.as_str())
     }
 
     /// Whether the request was refused because of its size alone.
     pub(super) fn is_too_large(self) -> bool {
-        match self {
-            Self::Statement(_) => false,
-            Self::Request { status, .. } => status == StatusCode::PAYLOAD_TOO_LARGE,
-        }
+        self.status() == Some(StatusCode::PAYLOAD_TOO_LARGE)
     }
 }
 

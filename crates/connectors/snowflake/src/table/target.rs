@@ -2,15 +2,19 @@
 //! be stored in it unchanged.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The two read-only lookups of a table, what is kept of their answers, the rules a
-//!   table and its columns must meet, and how a lookup that failed or ruled the table out reads.
+//! - **Owns.** The three read-only lookups that check a table, what is kept of their answers, the
+//!   rules a table, its columns and the client's user must meet, and how a lookup that failed or
+//!   ruled the table out reads.
 //! - **Depends on.** The statements and answers of the SQL API, Arrow's schema of the mapped
 //!   values, and the contract's verification outcomes.
 //! - **Must not know.** The rows of a write, when a table is checked, or what the host does while it
 //!   cannot be used.
 //!
-//! `INFORMATION_SCHEMA` is read first, because the guard of every insert compares it, and
-//! `DESCRIBE TABLE` after it, because it alone shows a column's whole type. A definition that
+//! The parameter `AUTOCOMMIT` is asked for first. The SQL API requires it to be on for every
+//! statement, and no part of a table matters while it is off.
+//!
+//! `INFORMATION_SCHEMA` is read before `DESCRIBE TABLE`, because the guard of every insert compares
+//! it, and `DESCRIBE TABLE` after it, because it alone shows a column's whole type. A definition that
 //! changes between the two makes the guard fail, so nothing is written on a mixed view of a table.
 
 #![cfg_attr(
@@ -44,8 +48,8 @@ use crate::{
         StatementResult, Submission, Text,
     },
     statement::{
-        ColumnFacts, ColumnType, FACT_COLUMNS, FactRow, InsertColumn, InsertPlan, TableFacts,
-        TableReference,
+        AUTOCOMMIT, ColumnFacts, ColumnType, FACT_COLUMNS, FactRow, InsertColumn, InsertPlan,
+        TableFacts, TableReference,
     },
 };
 
@@ -59,6 +63,8 @@ const STORED_COLUMN: &str = "COLUMN";
 /// it says of the table's definition.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(super) enum TargetError {
+    #[error("AUTOCOMMIT is FALSE for the client's user, and the SQL API needs it to be TRUE")]
+    AutocommitOff,
     #[error("it is no BASE TABLE, the kind of table rows are inserted into")]
     Kind,
     #[error("it has no column '{column}'")]
@@ -85,10 +91,11 @@ pub(super) enum TargetError {
 }
 
 impl TargetError {
-    /// Whether the table rules itself out, so that it takes the operator to change that.
+    /// Whether the table or the user is ruled out, so that it takes the operator to change that.
     fn is_mismatch(&self) -> bool {
         match self {
-            Self::Kind
+            Self::AutocommitOff
+            | Self::Kind
             | Self::MissingColumn { .. }
             | Self::ComputedColumn { .. }
             | Self::UnusableType { .. }
@@ -97,6 +104,67 @@ impl TargetError {
             | Self::Name => true,
             Self::Changing | Self::Memory => false,
         }
+    }
+}
+
+/// The place of the column `name` in every row of a result. A lookup's result has a dozen columns at
+/// most, and this looks for a few of them once.
+fn place(columns: &[Cow<'_, str>], name: &str) -> error_stack::Result<usize, AnswerError> {
+    match columns.iter().position(|column| column == name) {
+        Some(place) => Ok(place),
+        None => Err(contradictory(Contradiction::Column)),
+    }
+}
+
+/// The text at `place` of a row, where the row has one there.
+fn text<'a>(cells: &'a [Option<Text<'_>>], place: usize) -> Option<&'a str> {
+    let Text(text) = cells.get(place)?.as_ref()?;
+    Some(text.as_ref())
+}
+
+/// How the parameter `AUTOCOMMIT` is set for the statements of the client.
+#[derive(Debug)]
+struct Autocommit {
+    is_on: bool,
+}
+
+impl Autocommit {
+    /// What one row of `SHOW PARAMETERS` says about the parameter, unless it is about another one.
+    fn of(key: Option<&str>, value: Option<&str>) -> Option<Self> {
+        if key? != AUTOCOMMIT {
+            return None;
+        }
+        let value = value?;
+        let is_on = value.eq_ignore_ascii_case("true");
+        let is_off = value.eq_ignore_ascii_case("false");
+        (is_on || is_off).then_some(Self { is_on })
+    }
+}
+
+impl StatementOutput for Autocommit {
+    fn read(result: &StatementResult<'_>) -> error_stack::Result<Self, AnswerError> {
+        let key = place(result.columns(), "key")?;
+        let value = place(result.columns(), "value")?;
+        // The name that was searched for is that of one parameter.
+        if result.parts() != [1] {
+            return Err(contradictory(Contradiction::Parameter));
+        }
+        let mut setting = None;
+        result.first_rows().read(|cells| {
+            setting = Self::of(text(cells, key), text(cells, value));
+        })?;
+        match setting {
+            Some(setting) => Ok(setting),
+            None => Err(contradictory(Contradiction::Parameter)),
+        }
+    }
+
+    fn read_part(&mut self, _rows: ResultRows<'_>) -> error_stack::Result<(), AnswerError> {
+        Err(contradictory(Contradiction::Parameter))
+    }
+
+    fn held_bytes(&self) -> u64 {
+        0
     }
 }
 
@@ -175,20 +243,12 @@ struct DescribedPlaces {
 impl DescribedPlaces {
     fn of(columns: &[Cow<'_, str>]) -> error_stack::Result<Self, AnswerError> {
         Ok(Self {
-            name: Self::place(columns, "name")?,
-            data_type: Self::place(columns, "type")?,
-            kind: Self::place(columns, "kind")?,
-            nullable: Self::place(columns, "null?")?,
-            default: Self::place(columns, "default")?,
+            name: place(columns, "name")?,
+            data_type: place(columns, "type")?,
+            kind: place(columns, "kind")?,
+            nullable: place(columns, "null?")?,
+            default: place(columns, "default")?,
         })
-    }
-
-    /// Snowflake describes a table in a dozen columns, and this looks for five of them once.
-    fn place(columns: &[Cow<'_, str>], name: &str) -> error_stack::Result<usize, AnswerError> {
-        match columns.iter().position(|column| column == name) {
-            Some(place) => Ok(place),
-            None => Err(contradictory(Contradiction::Column)),
-        }
     }
 }
 
@@ -213,21 +273,17 @@ impl TableDescription {
     }
 
     fn column(places: &DescribedPlaces, cells: &[Option<Text<'_>>]) -> Option<DescribedColumn> {
-        let cell = |place: usize| match cells.get(place)? {
-            Some(Text(text)) => Some(text.as_ref()),
-            None => None,
-        };
-        let is_nullable = match cell(places.nullable)? {
+        let is_nullable = match text(cells, places.nullable)? {
             "Y" => true,
             "N" => false,
             _ => return None,
         };
         Some(DescribedColumn {
-            name: cell(places.name)?.to_owned(),
-            data_type: cell(places.data_type)?.to_owned(),
-            is_stored: cell(places.kind)? == STORED_COLUMN,
+            name: text(cells, places.name)?.to_owned(),
+            data_type: text(cells, places.data_type)?.to_owned(),
+            is_stored: text(cells, places.kind)? == STORED_COLUMN,
             is_nullable,
-            has_default: cell(places.default).is_some(),
+            has_default: text(cells, places.default).is_some(),
         })
     }
 }
@@ -373,7 +429,7 @@ impl TargetCheck {
     }
 }
 
-/// One lookup of a table, which draws all of its memory from one allowance.
+/// One check of a table, which draws all of its memory from one allowance.
 pub(super) struct TargetLookup<'a> {
     pub(super) client: &'a SnowflakeClient,
     pub(super) table: &'a TableReference,
@@ -392,6 +448,13 @@ impl TargetLookup<'_> {
         &self,
         mapped: &SchemaRef,
     ) -> error_stack::Result<InsertPlan, EntityVerificationError> {
+        let is_committed = {
+            let autocommit = self.ask::<Autocommit>(StatementSource::Autocommit).await?;
+            autocommit.output.is_on
+        };
+        if !is_committed {
+            return Err(self.unusable(Report::new(TargetError::AutocommitOff)));
+        }
         let facts = StatementSource::Facts(self.table.clone());
         let facts = self.ask::<TableColumns>(facts).await?;
         if facts.output.0.is_empty() {
@@ -425,19 +488,23 @@ impl TargetLookup<'_> {
             .await;
         // The answers keep their memory until the check has read them.
         drop((facts.room, description.room));
-        let unusable = match checked {
-            Ok(Ok(plan)) => return Ok(plan),
-            Ok(Err(unusable)) => unusable,
-            Err(failure) => failure.change_context(TargetError::Memory),
-        };
-        let verified = match unusable.current_context().is_mismatch() {
+        match checked {
+            Ok(Ok(plan)) => Ok(plan),
+            Ok(Err(unusable)) => Err(self.unusable(unusable)),
+            Err(failure) => Err(self.unusable(failure.change_context(TargetError::Memory))),
+        }
+    }
+
+    /// How a check reads that found the table unusable, or that could not be made.
+    fn unusable(&self, error: Report<TargetError>) -> Report<EntityVerificationError> {
+        let verified = match error.current_context().is_mismatch() {
             true => EntityVerificationError::Incompatible {
                 kind: TABLE,
                 name: self.table.table.clone(),
             },
             false => unavailable(self.table),
         };
-        Err(unusable.change_context(verified))
+        error.change_context(verified)
     }
 
     /// Runs the statement of `source` and reads its whole result.

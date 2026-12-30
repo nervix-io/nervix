@@ -575,6 +575,48 @@ async fn giving_a_batch_up_takes_its_write_and_moves_the_others_whole() {
     drop(given_up_rows);
 }
 
+/// Whoever empties the buffer takes the rows of a write without an answer with it, so the emitter
+/// keeps neither the write nor the columns it was made from, and the next rows go out on their own.
+#[nervix_primitives::test]
+async fn a_buffer_that_is_emptied_keeps_no_write_without_an_answer() {
+    let mut fixture = Fixture::new(
+        WritePlanning::default(),
+        [
+            PublishAnswer::Writes(vec![WriteAnswer::Unanswered]),
+            PublishAnswer::ConfirmAll,
+        ],
+        drawing_projection(),
+    );
+    let _taken_rows = fixture.arrive(&[1, 2]);
+    let failed = fixture
+        .publish()
+        .await
+        .expect_err("nobody answered for the write");
+    assert!(emitter_publish_error_is_retryable(&failed));
+
+    let taken = fixture.buffer.drain_pending();
+
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].resolved_rows(), [false, false]);
+    drop(taken);
+    assert!(fixture.buffer.publication_mut().row_writes.is_empty());
+    assert_eq!(held_by_emitters(&fixture.context), 0);
+    let completions = fixture.arrive(&[3]);
+    fixture.publish().await.expect("the new row is confirmed");
+    assert_eq!(
+        fixture.selections(),
+        vec![
+            vec![vec![selected(0, &[0, 1])]],
+            vec![vec![selected(0, &[0])]],
+        ]
+    );
+    let keys = fixture.keys();
+    assert_ne!(keys[0], keys[1]);
+    for completion in completions {
+        assert_eq!(completion.wait().await, AckOutcome::Ack);
+    }
+}
+
 /// The columns a mapping computed exist nowhere but in the writes that carry their rows, so they
 /// count in the node's line for emitters until the last of those writes is settled. A column the
 /// mapping passes through is the buffered batch's own and counts once.

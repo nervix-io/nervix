@@ -100,7 +100,7 @@ Bolero obligation, and none of those discharges a suite.
 | `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client, the posts of the [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [iceberg-commit-drop](#iceberg-commit-drop), [snowflake-appends](#snowflake-appends) and [hostname-handover](#hostname-handover) scenarios and the [kept-connections](#kept-connections) scenario's connections and posts, which run inside the pinned Python image and write their ledgers to their logs |
 | `prometheus-answers.py` | The [stopped-poll](#stopped-poll) scenario's Prometheus server, which runs inside the pinned Python image, gives each answer to one poll and writes its ledger to its log |
 | `iceberg-catalog.py` | The [iceberg-commit-drop](#iceberg-commit-drop) scenario's Iceberg REST catalog client, which runs inside the pinned Python image: the catalog's readiness, the namespace and table the run provisions, and what the table's current snapshot holds |
-| `snowflake-front.py`, `snowflake-tables.py` | The [snowflake-appends](#snowflake-appends) scenario's HTTPS front, which checks access tokens, breaks or delays the answers to inserts on the run's word and writes its ledger to its log, and the client that creates that scenario's tables and reads their rows. Both run inside the pinned Python image |
+| `snowflake-front.py`, `snowflake-tables.py` | The [snowflake-appends](#snowflake-appends) scenario's HTTPS front, which checks access tokens, breaks the answers about inserts or slows inserts down on the run's word and writes its ledger to its log, and the client that creates that scenario's tables and reads their rows. Both run inside the pinned Python image |
 | `endpoint-statements.sh` | What the [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [snowflake-appends](#snowflake-appends), [kept-connections](#kept-connections) and [kept-records](#kept-records) scenarios share: a client's ledger and its end, one statement at a time with its record, when the domain began to stop, the restarts of an ingestor in the node logs and the output at rest |
 | `endpoint-answers.jq` | What an HTTP endpoint's answer says about the request of a post, as the [stopped-requests](#stopped-requests) and [snowflake-appends](#snowflake-appends) scenarios read it |
 | `kept-connections-frames.jq` | What became of every connection, frame and post of the [kept-connections](#kept-connections) scenario's client |
@@ -1432,7 +1432,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `stopped-confirmations` | 3 | None; four `STOP`s of a domain whose emitter delivers on one node while the Kafka source that waits for the outcome runs on another, with 180 ms on the link the acknowledgements return over | 1 s, and a burst of twelve records before each round | 180, 1,200 s |
 | `stopped-retry` | 3 | None; four `STOP`s of a domain whose HTTP emitter retries behind a 503 destination on one node while the acknowledged Kafka source runs on another, with 280 ms from the leader to the emitter's node while the destination recovers during teardown | 1 s, and a burst of one record before each round | 180, 1,200 s |
 | `iceberg-commit-drop` | 1 or 3 | A [storage stall](#storage-stalls) of the Iceberg emitter's node, during which the catalog applies the commit of every record and `DROP EMITTER` follows | 1 s, and eight HTTP posts at once, each sent once and waiting for the table | 300, 1,200 s |
-| `snowflake-appends` | 1 or 3 | Lost, cut, refused and late answers to the inserts of two Snowflake emitters, while the run moves and alters them, gives their client another access token, makes three `STOP`s and, on three nodes, stops and starts their node in order | 1 s, and HTTP posts from sixteen senders, each sent once and waiting for both tables | 1,000, 1,200 s |
+| `snowflake-appends` | 1 or 3 | Lost, cut, refused and late answers about the inserts of two Snowflake emitters, and slow inserts, while the run moves and alters them, gives their client another access token, makes three `STOP`s and, on three nodes, stops and starts their node in order | 1 s, and HTTP posts from sixteen senders, each sent once and waiting for both tables | 1,000, 1,200 s |
 | `full-staging` | 1 or 3 | An orderly stop and start of the node that owns a materialized relay, whose saved copies need more room than the node's snapshot staging area has | 1 s, and three steps of rows and lookups of 32 branches, the lookups from a source without acknowledgements | 180, 1,800 s |
 | `paused-subscriber` | 3 | A ten-second pause of the node a client subscribes through, while the relay it follows runs on another node | 1 s, and `subscribed-load` at 200 ms | 180, 1,200 s |
 | `state-defaults` | 3 | None; two junctions whose materialized-state defaults fill a `U8` and an `F32` field and leave a null, while no record of that state arrives | 1 s, and one burst load per source | 1,000, 1,200 s |
@@ -8159,10 +8159,10 @@ just chaos run snowflake-appends --image nervix:al2023 --nodes 1
 ```
 
 This scenario qualifies the [Snowflake table emitter](./emitters.md#snowflake) of the packaged
-image. Its Snowflake loses, cuts, refuses and delays answers, while the run moves, alters, stops and
-restarts the emitters. Every sender waits until its record is in both tables. It may notice a longer
-wait, and a refusal while the domain is stopped. It must notice nothing else, and each table must
-hold its record once.
+image. Its Snowflake loses, cuts, refuses and delays answers and takes its time over inserts, while
+the run moves, alters, stops and restarts the emitters. Every sender waits until its record is in
+both tables. It may notice a longer wait, and a refusal while the domain is stopped. It must notice
+nothing else, and each table must hold its record once.
 
 **The graph.** `fixtures/snowflake-appends.plexus` runs in its own domain, `chaos_appends`. An
 `HTTP ENDPOINT` ingestor in `MODE ACK` answers each post once its record's graph acknowledgement
@@ -8176,8 +8176,10 @@ tables `Readings` and `Archive`. They share one `SNOWFLAKE CLIENT`, which starts
 out every statement. `snowflake-front.py` stands before it, as the HTTPS address the nodes connect
 to, with a certificate of the run's own CA. It accepts the run's two access tokens and writes a line
 about each request to its log. It passes requests and answers on unchanged, unless the run asks it
-for broken or late ones. Nervix creates no external entity, so `snowflake-tables.py` creates the
-database, its schema and both tables before the graph is installed.
+for broken answers or slow inserts. It adds one row itself: Fakesnow does not know the parameter
+`AUTOCOMMIT`, so the front says that it has the value every account starts with, `true`. Nervix
+creates no external entity, so `snowflake-tables.py` creates the database, its schema and both
+tables before the graph is installed.
 
 **Placement.** On three nodes, `RELOCATE` places both emitters on `node-3` and the relay on
 `node-2`, and the posts reach `node-1` and `node-2`. On one node everything runs on `node-1`.
@@ -8187,18 +8189,20 @@ worker posts one record, waits up to ten minutes for the answer, pauses for 50 m
 one. No record is posted twice, so each answer is the endpoint's verdict on its record, and a second
 row of a record is one that Nervix wrote again.
 
-**The broken answers.** While the run asks for them, the front breaks the answers to new inserts in
-this order, for each table on its own. It leaves the answer after the second and after the fourth
-break whole, and begins again after the last one:
+**The broken answers.** An emitter gets two answers about an insert. The one to its submission names
+the statement, and the one to a later status read states how many rows it appended. While the run
+asks for it, the front breaks the answers about new inserts in this order, for each table on its
+own. It leaves the insert after the second and the one after the fourth break alone, and begins
+again after the last one:
 
 | Break | What the emitter sees | What became of the insert |
 | --- | --- | --- |
-| `lost` | The connection ends without an answer | It was applied |
-| `cut` | The connection ends halfway through the answer | It was applied |
-| `throttled` | 429 with `Retry-After: 1` | It never reached the service |
-| `unavailable` | A proxy's 503 with a page of HTML | It never reached the service |
-| `pending` | 202, then three status reads that say the insert still runs | It was applied |
-| `overdue` | 202, then status reads that say so until the emitter cancels the insert, after its `timeout_ms` of five seconds | It was applied long before the cancellation |
+| `lost` | The connection ends without an answer to the submission | It was applied |
+| `cut` | The connection ends halfway through the answer that states the rows | It was applied |
+| `throttled` | 429 with `Retry-After: 1` to the submission | It never reached the service |
+| `unavailable` | A proxy's 503 with a page of HTML to the submission | It never reached the service |
+| `pending` | Three status reads that say the insert still runs | It was applied |
+| `overdue` | Status reads that say so until the emitter cancels the insert, after its `timeout_ms` of five seconds | It was applied long before the cancellation |
 
 **The sequence.**
 
@@ -8216,24 +8220,26 @@ break whole, and begins again after the last one:
    statement has answered, the front refuses the first token with 401.
 5. The front gives every answer whole again. The emitters get 90 seconds to learn how each broken
    insert ended. A second steady window of 20 seconds is measured, with two request places.
-6. From now on the front holds the answer to every insert for two seconds. Three times the run makes
-   a `STOP` while such an answer is held, then a `START`, and waits up to 60 seconds until every
-   node the client posts to completes requests again.
+6. From now on every insert takes two seconds, as in a busy warehouse: the front says for that long
+   that it still runs. Three times the run makes a `STOP` while such an insert runs that began at
+   most half a second before, then a `START`, and waits up to 60 seconds until every node the client
+   posts to completes requests again.
 7. On three nodes the run places both emitters on `node-3` again and stops that node in order, while
-   an answer to one of its inserts is held. Another node has to append to both tables within 180
-   seconds. The node starts again, and the cluster settles within 180 seconds.
+   one of its inserts runs. Another node has to append to both tables within 180 seconds. The node
+   starts again, and the cluster settles within 180 seconds.
 8. The posts end and a last `STOP` follows, so nothing writes any more when the tables are read.
 
 The run deliberately loses no answer during a stop. A stop does not wait for a retry, so an emitter
 whose insert loses its answer at that moment cannot learn what became of it. Its sender hears that
 the record failed, whether the table holds it or not; see [Lost Snowflake
-answers](./emitters.md#lost-snowflake-answers). The answers are only slow then, so each stop meets
-an insert on the wire and has to wait for it.
+answers](./emitters.md#lost-snowflake-answers). The inserts are only slow then, so each stop meets
+one on the wire and has to wait for it.
 
 A run judges nothing unless it exercised what it is for. Every break happened to both tables. Every
 change met an insert with a broken answer. Every `STOP` met an insert on the wire, and the stopped
-node met one of its own. Requests waited at every one of these steps, and the run's own service
-never failed. A run that misses any of them fails as an injection failure.
+node met one of its own. An insert is on the wire from its submission until its emitter has read how
+many rows it appended. Requests waited at every one of these steps, and the run's own service never
+failed. A run that misses any of them fails as an injection failure.
 
 **The verdict.** `verify-snowflake-appends.jq` judges the answer to every post, the rows of both
 tables, the front's ledger of requests, every planned step and the search for access tokens:
@@ -8248,16 +8254,17 @@ tables, the front's ledger of requests, every planned step and the search for ac
 | `refused-outside-stop` | A post was refused although no `STOP` explains it |
 | `missing-rows`, `duplicate-rows`, `changed-rows` | A table does not hold the record of a completed post, holds a record more than once, or holds it with other values |
 | `unexpected-rows` | A table holds a record whose post was refused, or one that was never posted |
-| `unsettled-writes` | An emitter never learned how an insert with a broken answer ended |
+| `unsettled-writes` | An emitter never learned how one of its inserts ended |
 | `request-id-reused` | A request ID was sent with other content, or a second time without `retry=true` |
 | `revoked-token-used` | A request came with a token the front no longer accepted |
 | `unexpected-statements` | A request was none of the reads and inserts the emitter is documented to send |
 | `leaked-tokens` | The log of a node, an answer of the CLI or a metric shows an access token |
 
 **What it measures.** No verdict judges these numbers. `snowflake-appends-measures.jq` writes them
-to `measures.json`. For each steady window they are the completed posts and the inserts, how long a
-post took, how often and how long the emitters waited for a request place, and what each node held
-in memory. For each planned step they are how long it took and the longest wait of a post it met.
+to `measures.json`. For each steady window they are the completed posts and the inserts, how long
+each of them took, how often and how long the emitters waited for a request place, and what each
+node held in memory. For each planned step they are how long it took and the longest wait of a post
+it met.
 
 **The access tokens.** The run makes its CA, the front's key and both tokens in its own
 `tls/snowflake/`, and removes that directory when it ends. The tokens are random, and nothing but
@@ -10085,7 +10092,10 @@ A few soak entries need explanation:
   with an access token and append checked batches to an existing
   table](https://app.clickup.com/t/1k5v1m79dcg), on one node and on three, so an emitter that loses,
   repeats or misreports a record while Snowflake's answers break and its graph changes cannot return
-  unnoticed. They join soak shards 8 and 11 with 12 and 15 minutes. TIMES
+  unnoticed. They join soak shards 8 and 11 with 12 and 15 minutes. On a developer worker shared with
+  other builds, a run on three nodes against a release image of the emitter took just under twelve
+  minutes, about six of them the verifier self-check, which a suite runs once for every entry. The
+  first runs on the CI worker measure them again.
 - **`full-staging-1` and `full-staging-3`.** The chaos reproduction of [Primitives: Decide whether
   the snapshot staging quota, interconnect request subquotas, a peer's incoming queue and the client
   producer budget wait or refuse when full](https://app.clickup.com/t/86bd5y0r2), on one node and on

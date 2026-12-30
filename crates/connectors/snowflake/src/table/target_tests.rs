@@ -1,12 +1,15 @@
 //! Outside the layer order: which tables take the mapped values, what a check asks Snowflake, and
 //! how a table that cannot be used reads.
 
+use std::collections::BTreeSet;
+
 use arrow_schema::{DataType, Field, TimeUnit};
 use http::StatusCode;
 use nervix_models::ExternalErrorCode;
 use nervix_primitives::sync::StdArc;
 use nervix_test_environment::snowflake::ScriptedReply;
 use serde_json::Value as Json;
+use uuid::Uuid;
 
 use super::*;
 use crate::{
@@ -14,7 +17,10 @@ use crate::{
     table::test_table::{list, mapped, measurements, number},
     test_account::{Cells, TestAccount, cells, failed, finished, refused, result},
     test_allocations::allocated,
-    test_catalog::{DESCRIPTION, FACTS, LAST_DDL, ShownColumn, ShownTable},
+    test_catalog::{
+        DESCRIPTION, FACTS, LAST_DDL, PARAMETERS, ShownColumn, ShownTable, autocommit,
+        parameter_row,
+    },
 };
 
 /// What `O` reads of an answer with these rows.
@@ -168,94 +174,103 @@ fn every_kind_of_value_finds_its_column() {
     );
 }
 
+/// A table that cannot take the values mapped to it.
+struct Mismatch {
+    table: ShownTable,
+    values: Vec<(&'static str, DataType)>,
+    error: TargetError,
+    /// The beginning of what is said about it.
+    text: &'static str,
+}
+
 #[test]
 fn a_table_that_cannot_take_the_values_says_why() {
     let column = |name: &str| name.to_owned();
     let replaced = |place: usize, shown: ShownColumn| changed(|table| table.columns[place] = shown);
-    let cases: [(ShownTable, Vec<(&str, DataType)>, TargetError, &str); 9] = [
-        (
-            changed(|table| table.table_type = "VIEW".to_owned()),
-            values(),
-            TargetError::Kind,
-            "it is no BASE TABLE, the kind of table rows are inserted into",
-        ),
-        (
-            readings(),
-            vec![("Device", DataType::Int64), ("value", DataType::Int64)],
-            TargetError::MissingColumn {
+    let cases = [
+        Mismatch {
+            table: changed(|table| table.table_type = "VIEW".to_owned()),
+            values: values(),
+            error: TargetError::Kind,
+            text: "it is no BASE TABLE, the kind of table rows are inserted into",
+        },
+        Mismatch {
+            table: readings(),
+            values: vec![("Device", DataType::Int64), ("value", DataType::Int64)],
+            error: TargetError::MissingColumn {
                 column: column("value"),
             },
-            "it has no column 'value'",
-        ),
-        (
-            changed(|table| table.columns[1].kind = "VIRTUAL".to_owned()),
-            values(),
-            TargetError::ComputedColumn {
+            text: "it has no column 'value'",
+        },
+        Mismatch {
+            table: changed(|table| table.columns[1].kind = "VIRTUAL".to_owned()),
+            values: values(),
+            error: TargetError::ComputedColumn {
                 column: column("Value"),
             },
-            "its column 'Value' is computed and takes no value",
-        ),
-        (
-            replaced(1, ShownColumn::typed("Value", "VARIANT", "VARIANT")),
-            values(),
-            TargetError::UnusableType {
+            text: "its column 'Value' is computed and takes no value",
+        },
+        Mismatch {
+            table: replaced(1, ShownColumn::typed("Value", "VARIANT", "VARIANT")),
+            values: values(),
+            error: TargetError::UnusableType {
                 column: column("Value"),
             },
-            "the type of its column 'Value' is not supported: no value can be written exactly to \
-             a column of this type",
-        ),
-        (
-            readings(),
-            vec![("Device", DataType::Int64), ("Value", DataType::Utf8)],
-            TargetError::OtherType {
+            text: "the type of its column 'Value' is not supported: no value can be written \
+                   exactly to a column of this type",
+        },
+        Mismatch {
+            table: readings(),
+            values: vec![("Device", DataType::Int64), ("Value", DataType::Utf8)],
+            error: TargetError::OtherType {
                 column: column("Value"),
                 column_type: number(5, 2),
             },
-            "its column 'Value' is NUMBER(5, 2), which does not take the type mapped to it",
-        ),
-        (
-            readings(),
+            text: "its column 'Value' is NUMBER(5, 2), which does not take the type mapped to it",
+        },
+        Mismatch {
+            table: readings(),
             // A whole number would get a fraction it does not have.
-            vec![("Device", DataType::Int64), ("Value", DataType::Int64)],
-            TargetError::OtherType {
+            values: vec![("Device", DataType::Int64), ("Value", DataType::Int64)],
+            error: TargetError::OtherType {
                 column: column("Value"),
                 column_type: number(5, 2),
             },
-            "its column 'Value' is NUMBER(5, 2), which does not take the type mapped to it",
-        ),
-        (
-            replaced(1, ShownColumn::typed("Value", "ARRAY(FLOAT)", "ARRAY")),
-            vec![("Device", DataType::Int64), ("Value", DataType::Float64)],
-            TargetError::OtherType {
+            text: "its column 'Value' is NUMBER(5, 2), which does not take the type mapped to it",
+        },
+        Mismatch {
+            table: replaced(1, ShownColumn::typed("Value", "ARRAY(FLOAT)", "ARRAY")),
+            values: vec![("Device", DataType::Int64), ("Value", DataType::Float64)],
+            error: TargetError::OtherType {
                 column: column("Value"),
                 column_type: ColumnType::Array {
                     element: Box::new(ColumnType::Double),
                     required: false,
                 },
             },
-            "its column 'Value' is Array(FLOAT), which does not take the type mapped to it",
-        ),
-        (
-            readings(),
-            vec![("Value", DataType::Decimal128(5, 2))],
-            TargetError::UnmappedColumn {
+            text: "its column 'Value' is Array(FLOAT), which does not take the type mapped to it",
+        },
+        Mismatch {
+            table: readings(),
+            values: vec![("Value", DataType::Decimal128(5, 2))],
+            error: TargetError::UnmappedColumn {
                 column: column("Device"),
             },
-            "its column 'Device' needs a value, and VALUES gives it none",
-        ),
-        (
-            changed(|table| table.columns.push(ShownColumn::number("a\"\"b", 1, 0))),
-            vec![("Device", DataType::Int64), ("a\"\"b", DataType::Int8)],
-            TargetError::Name,
-            "one of its names cannot be written in a statement: ",
-        ),
+            text: "its column 'Device' needs a value, and VALUES gives it none",
+        },
+        Mismatch {
+            table: changed(|table| table.columns.push(ShownColumn::number("a\"\"b", 1, 0))),
+            values: vec![("Device", DataType::Int64), ("a\"\"b", DataType::Int8)],
+            error: TargetError::Name,
+            text: "one of its names cannot be written in a statement: ",
+        },
     ];
-    for (table, values, expected, text) in cases {
-        let refused = check(&table, &values).expect_err(text);
-        assert_eq!(*refused.current_context(), expected);
-        assert!(expected.is_mismatch(), "{text}");
+    for case in cases {
+        let refused = check(&case.table, &case.values).expect_err(case.text);
+        assert_eq!(*refused.current_context(), case.error);
+        assert!(case.error.is_mismatch(), "{}", case.text);
         let said = format!("{refused:#}");
-        assert!(said.starts_with(text), "{said}");
+        assert!(said.starts_with(case.text), "{said}");
     }
 }
 
@@ -432,49 +447,97 @@ fn code(report: &Report<EntityVerificationError>) -> Option<&str> {
 }
 
 #[nervix_primitives::test]
-async fn a_table_is_looked_up_in_two_read_only_statements() {
+async fn a_table_is_checked_by_three_read_only_statements() {
     let account = TestAccount::answering(readings().lookups().to_vec()).await;
     let plan = look_up(&account)
         .await
         .expect("the table takes every value");
     assert_eq!(plan, check(&readings(), &values()).expect("the same table"));
 
-    let requests = account.requests();
     let mut statements = Vec::new();
-    let mut ids = Vec::new();
-    for request in &requests {
+    let mut ids = BTreeSet::new();
+    for request in account.requests() {
         assert_eq!(
             (request.method.as_str(), request.path.as_str()),
             ("POST", "/api/v2/statements")
         );
         let query = request.query.as_deref().expect("a request has an ID");
         // No lookup is the repetition of another one.
-        ids.push(
-            query
-                .strip_prefix("requestId=")
-                .expect("nothing but the ID")
-                .to_owned(),
-        );
+        let id = query.strip_prefix("requestId=").expect("the ID is first");
+        let id = id
+            .strip_suffix("&async=true")
+            .expect("the statement is to be named at once");
+        ids.insert(id.parse::<Uuid>().expect("nothing else is asked"));
         let body: Json = serde_json::from_slice(&request.body).expect("the body is JSON");
         statements.push(body["statement"].as_str().expect("a text").to_owned());
     }
-    assert_eq!(statements.len(), 2);
-    assert_ne!(ids[0], ids[1]);
-    assert!(statements[0].starts_with("SELECT "), "{}", statements[0]);
-    assert!(
-        statements[0].contains("INFORMATION_SCHEMA"),
-        "{}",
-        statements[0]
-    );
+    let [parameter, facts, description] = statements.as_slice() else {
+        panic!("three statements check a table: {statements:?}");
+    };
+    assert_eq!(ids.len(), 3);
+    assert_eq!(parameter, "SHOW PARAMETERS LIKE 'AUTOCOMMIT' IN SESSION");
+    assert!(facts.starts_with("SELECT "), "{facts}");
+    assert!(facts.contains("INFORMATION_SCHEMA"), "{facts}");
     assert_eq!(
-        statements[1],
+        description,
         r#"DESCRIBE TABLE "LAB"."PUBLIC"."Measurements""#
     );
 }
 
 #[nervix_primitives::test]
+async fn a_user_whose_statements_do_not_commit_themselves_cannot_write() {
+    for value in ["false", "FALSE"] {
+        // No table is asked for before the user can write to one.
+        let report = unusable(vec![autocommit(value)]).await;
+        assert_eq!(
+            EntityVerificationError::description(&report).as_deref(),
+            Some(
+                "table 'Measurements' cannot be used as configured: AUTOCOMMIT is FALSE for the \
+                 client's user, and the SQL API needs it to be TRUE"
+            )
+        );
+        assert_eq!(
+            report.current_context().outcome(),
+            ConnectorOutcome::Misconfiguration
+        );
+        assert_eq!(code(&report), None);
+    }
+    for value in ["true", "TRUE"] {
+        let set = answered::<Autocommit>(&PARAMETERS, &[parameter_row("AUTOCOMMIT", value)]);
+        assert!(set.expect("the parameter is there").is_on);
+    }
+}
+
+#[test]
+fn only_the_one_row_of_the_parameter_says_how_it_is_set() {
+    let set = |value: &str| parameter_row("AUTOCOMMIT", value);
+    let mut without_value = set("true");
+    without_value[1] = None;
+    for rows in [
+        vec![],
+        vec![set("true"), set("true")],
+        vec![parameter_row("ABORT_DETACHED_QUERY", "true")],
+        vec![set("1")],
+        vec![set("")],
+        vec![without_value],
+    ] {
+        let unclear = answered::<Autocommit>(&PARAMETERS, &rows).expect_err("nothing is said");
+        assert_eq!(
+            *unclear.current_context(),
+            AnswerError::Contradictory(Contradiction::Parameter),
+            "{rows:?}"
+        );
+    }
+    let nameless = answered::<Autocommit>(&["key", "default"], &[cells(&["AUTOCOMMIT", "true"])]);
+    assert_eq!(
+        *nameless.expect_err("no value is shown").current_context(),
+        AnswerError::Contradictory(Contradiction::Column)
+    );
+}
+
+#[nervix_primitives::test]
 async fn a_table_that_does_not_show_is_missing() {
-    let missing = unusable(vec![finished(&FACTS, &[])]).await;
+    let missing = unusable(vec![autocommit("true"), finished(&FACTS, &[])]).await;
     assert_eq!(
         EntityVerificationError::description(&missing).as_deref(),
         Some("table 'Measurements' does not exist")
@@ -502,12 +565,22 @@ async fn a_lookup_that_is_refused_names_the_code_and_what_to_change() {
              status 403 Forbidden, no code",
         ),
         (
-            vec![failed("000606", "57P03")],
+            vec![refused(StatusCode::UNPROCESSABLE_ENTITY, Some("390201"))],
+            "390201",
+            "the request failed: the answer gives no outcome: the request was refused: HTTP \
+             status 422 Unprocessable Entity, 390201",
+        ),
+        (
+            vec![autocommit("true"), failed("000606", "57P03")],
             "000606 (57P03)",
             "the statement failed: 000606 (57P03)",
         ),
         (
-            vec![readings().facts(), failed("002003", "42S02")],
+            vec![
+                autocommit("true"),
+                readings().facts(),
+                failed("002003", "42S02"),
+            ],
             "002003 (42S02)",
             "the statement failed: 002003 (42S02)",
         ),
@@ -550,8 +623,10 @@ async fn a_lookup_without_a_clear_answer_rules_nothing_out() {
             Some("000603 (XX000)"),
             "the statement failed: ",
         ),
+        (vec![finished(&PARAMETERS, &[])], None, contradicts),
         (
             vec![
+                autocommit("true"),
                 readings().facts(),
                 refused(StatusCode::TOO_MANY_REQUESTS, None),
             ],
@@ -563,10 +638,19 @@ async fn a_lookup_without_a_clear_answer_rules_nothing_out() {
             None,
             "the request failed: ",
         ),
-        (vec![finished(&FACTS[..7], &seven_facts)], None, contradicts),
-        (vec![finished(&FACTS, &late)], None, contradicts),
+        (
+            vec![autocommit("true"), finished(&FACTS[..7], &seven_facts)],
+            None,
+            contradicts,
+        ),
+        (
+            vec![autocommit("true"), finished(&FACTS, &late)],
+            None,
+            contradicts,
+        ),
         (
             vec![
+                autocommit("true"),
                 readings().facts(),
                 finished(
                     &["name", "type", "kind"],
@@ -577,7 +661,11 @@ async fn a_lookup_without_a_clear_answer_rules_nothing_out() {
             contradicts,
         ),
         (
-            vec![readings().facts(), finished(&DESCRIPTION, &maybe)],
+            vec![
+                autocommit("true"),
+                readings().facts(),
+                finished(&DESCRIPTION, &maybe),
+            ],
             None,
             contradicts,
         ),

@@ -207,6 +207,16 @@ fn the_lookups_name_the_table_exactly() {
 }
 
 #[test]
+fn autocommit_is_asked_for_by_its_name_and_for_the_session() {
+    let lookup = autocommit_lookup();
+    assert_eq!(
+        text(&lookup),
+        "SHOW PARAMETERS LIKE 'AUTOCOMMIT' IN SESSION"
+    );
+    assert!(lookup.bindings().is_empty());
+}
+
+#[test]
 fn a_row_of_facts_is_read_by_the_order_the_lookup_asks_in() {
     let row = [
         Some("BASE TABLE"),

@@ -2,10 +2,11 @@
 # the records of the posts ($rows), what the front's ledger says about the inserts ($writes), the
 # record of every planned step ($steps) and how many log lines show an access token ($tokens). Nothing
 # is wrong with any record, and every answer that breaks belongs to an insert its emitter can ask
-# about or send again. So a request the endpoint let in has one right answer, completed, and both
-# tables hold its record once. A refusal is right only while the domain stops, is stopped or starts.
-# Every statement has to succeed, a STOP has to say that every message in motion finished, and the
-# node that was stopped has to end on its own with status zero.
+# about or send again. So a request the endpoint let in has one right answer, completed, both tables
+# hold its record once, and at the end the emitters know how each of their inserts ended. A refusal is
+# right only while the domain stops, is stopped or starts. Every statement has to succeed, a STOP has
+# to say that every message in motion finished, and the node that was stopped has to end on its own
+# with status zero.
 def listed($name; $sequences):
     if ($sequences | length) > 0
     then {name: $name, count: ($sequences | length), sequences: ($sequences | sort)[:20]}
