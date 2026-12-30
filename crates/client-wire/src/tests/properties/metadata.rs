@@ -255,6 +255,9 @@ impl WireValues<'_> {
         if self.arbitrary.entropy().flag() {
             command.sync_report = Some(Box::new(self.arbitrary.sync_report()));
         }
+        if self.arbitrary.entropy().flag() {
+            command.domain_memory = Some(Box::new(self.arbitrary.domain_memory()));
+        }
     }
 }
 

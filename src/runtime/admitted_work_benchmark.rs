@@ -737,7 +737,9 @@ impl JaqDecodingBenchmark {
             );
             let mut messages = 0_usize;
             loop {
-                let event = decoding.next(&self.node, &mut collector).await;
+                let event = decoding
+                    .next(&self.node, self.node.executor(), &mut collector)
+                    .await;
                 match event {
                     Ok(super::DecodeEvent::Run { messages: run, .. }) => {
                         messages = messages

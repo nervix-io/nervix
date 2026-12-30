@@ -563,7 +563,7 @@ pub(super) async fn flush_generator_groups(
         executor,
     } = context;
     // Resolved once for the whole flush, never per batch.
-    let held = GeneratorHeldOutput::of(runtime.executor());
+    let held = GeneratorHeldOutput::of(executor);
     for (_key, messages) in std::mem::take(pending_groups) {
         let mut batch = match RelayRecordBatch::from_messages(output_schema.clone(), messages) {
             Ok(batch) => batch,
@@ -631,14 +631,14 @@ impl Runtime {
         domain: &DomainName,
         generator: &GeneratorName,
         routes: &[(GeneratorTaskRouteSpec, RuntimeFlushPolicy)],
-        task_events: &RuntimeEvents,
+        executor: &Executor,
         branch_states: &mut HashMap<Option<BranchKey>, GeneratorBranchTaskState>,
     ) {
         self.flush_generator_route_buffers_except(
             domain,
             generator,
             routes,
-            task_events,
+            executor,
             branch_states,
             None,
         )
@@ -650,7 +650,7 @@ impl Runtime {
         domain: &DomainName,
         generator: &GeneratorName,
         routes: &[(GeneratorTaskRouteSpec, RuntimeFlushPolicy)],
-        task_events: &RuntimeEvents,
+        executor: &Executor,
         branch_states: &mut HashMap<Option<BranchKey>, GeneratorBranchTaskState>,
         skip_branches: Option<&HashSet<Option<BranchKey>>>,
     ) {
@@ -684,8 +684,8 @@ impl Runtime {
                     output_relay: &route.relay,
                     output_schema: &route.output_schema,
                     output_services: &route.output_services,
-                    task_events,
-                    executor: self.executor(),
+                    task_events: &self.inner.events,
+                    executor,
                 },
                 &mut pending_groups,
             )
@@ -701,7 +701,7 @@ impl Runtime {
         domain: &DomainName,
         generator: &GeneratorName,
         routes: &[(GeneratorTaskRouteSpec, RuntimeFlushPolicy)],
-        task_events: &RuntimeEvents,
+        executor: &Executor,
         branch_states: &mut HashMap<Option<BranchKey>, GeneratorBranchTaskState>,
     ) {
         for (branch_key, state) in &mut *branch_states {
@@ -726,8 +726,8 @@ impl Runtime {
                         output_relay: &route.relay,
                         output_schema: &route.output_schema,
                         output_services: &route.output_services,
-                        task_events,
-                        executor: self.executor(),
+                        task_events: &self.inner.events,
+                        executor,
                     },
                     &mut pending_group,
                 )
@@ -813,9 +813,12 @@ impl Runtime {
             domain,
             NodeUnitRef::new(NodeRef::new(ModelKind::Generator, &name), unit),
         );
-        // The generator's admissions and its deliveries to other nodes reserve through its unit's
-        // executor, bound to the unit's quiesce scope.
+        // The generator's admissions, and its deliveries to other nodes as a route's flush is due,
+        // reserve through its unit's executor, bound to the unit's quiesce scope.
         let task_executor = self.unit_executor(&quiesce_counters);
+        // Its programs, and its deliveries as something else forces a flush, count for the unit too
+        // and are admitted as the node's own work is.
+        let outside_quiesce = task_executor.outside_quiesce();
         let mut shutdown_rx = shutdown_tx.subscribe();
         let stop = CancellationToken::new();
         let task_stop = stop.clone();
@@ -847,7 +850,7 @@ impl Runtime {
                 return;
             };
             let mut routing = DomainRoutingCache::new(shared_routing);
-            let held_output = GeneratorHeldOutput::of(runtime.executor());
+            let held_output = GeneratorHeldOutput::of(&task_executor);
             let mut source_generation = MaterializedGenerationReadCache::default();
             let mut activity = DomainActivityGuard::new(generator_activity);
             let mut quiesce_activity = Some(NodeQuiesceWorkGuard::begin(quiesce_counters.clone()));
@@ -889,7 +892,7 @@ impl Runtime {
                             &task_domain,
                             &task_generator,
                             &routes,
-                            &task_events,
+                            &outside_quiesce,
                             &mut branch_states,
                         )
                         .await;
@@ -914,7 +917,7 @@ impl Runtime {
                             &task_domain,
                             &task_generator,
                             &routes,
-                            &task_events,
+                            &outside_quiesce,
                             &mut branch_states,
                         )
                         .await;
@@ -943,7 +946,7 @@ impl Runtime {
                             &task_domain,
                             &task_generator,
                             &routes,
-                            &task_events,
+                            &outside_quiesce,
                             &mut branch_states,
                         )
                         .await;
@@ -980,7 +983,7 @@ impl Runtime {
                         &task_domain,
                         &task_generator,
                         &routes,
-                        &task_events,
+                        &outside_quiesce,
                         &mut branch_states,
                     )
                     .await;
@@ -1166,7 +1169,7 @@ impl Runtime {
                                 &task_domain,
                                 &task_generator,
                                 &routes,
-                                &task_events,
+                                &outside_quiesce,
                                 &mut branch_states,
                                 Some(&active_branch_keys),
                             )
@@ -1252,7 +1255,7 @@ impl Runtime {
                                         }
                                     };
                                     match execute_generator_program_on_context(
-                                        runtime.executor(),
+                                        &outside_quiesce,
                                         &route.program,
                                         &input,
                                         execution_now,
@@ -1369,6 +1372,7 @@ impl Runtime {
                                             runtime
                                                 .handle_structured_message_error(
                                                     MessageErrorHandling {
+                                                        executor: &task_executor,
                                                         routing: Some(routing.load()),
                                                         domain: &task_domain,
                                                         node_kind: ModelKind::Generator,
@@ -1552,7 +1556,7 @@ impl Runtime {
                     &task_domain,
                     &task_generator,
                     &routes,
-                    &task_events,
+                    &outside_quiesce,
                     &mut branch_states,
                 )
                 .await;
@@ -2179,7 +2183,7 @@ mod tests {
                 &domain,
                 &generator,
                 &routes,
-                &runtime.inner.events,
+                runtime.executor(),
                 &mut branch_states,
                 Some(&active_branch_keys),
             )

@@ -234,7 +234,7 @@ pub(super) struct ReplicatedMaterializedRelayState {
     publications: StdArc<MaterializedPublications>,
     held_state: Option<nervix_execution::HeldLine>,
     arrow: Option<crate::runtime_schema::HeldArrowPool>,
-    observations: Option<super::state_memory::StateMemoryObservations>,
+    observations: Option<super::state_memory::UnitStateObservations>,
     _observe: Option<super::state_memory::ObserveStateMemory>,
     /// Advances whenever a branch appears in or leaves this state. A capture records it, so a
     /// snapshot sealed before an eviction cannot resurrect the branch that eviction dropped.
@@ -453,17 +453,20 @@ impl ReplicatedMaterializedRelayState {
     }
 
     fn account(mut self, runtime: &super::Runtime) -> Self {
-        let measures = runtime.state_memory_observations();
         let read = StdArc::downgrade(&self.publications);
-        self._observe = Some(
-            measures.observe(Some(self.placement.entity()), move |memory| {
+        let unit = self.placement.unit_ref();
+        let memory = runtime.unit_memory(&unit);
+        self.held_state = Some(memory.line(nervix_models::HeldMemoryHolder::State));
+        self.arrow = Some(crate::runtime_schema::HeldArrowPool::new(memory));
+        let measures = runtime.unit_state_observations(unit);
+        self._observe = Some(measures.observe(
+            super::state_memory::StateReading::Kept,
+            move |memory| {
                 if let Some(publications) = read.upgrade() {
                     publications.measure_memory(memory);
                 }
-            }),
-        );
-        self.held_state = Some(super::state_memory::line(runtime.executor()));
-        self.arrow = Some(crate::runtime_schema::HeldArrowPool::of(runtime.executor()));
+            },
+        ));
         self.observations = Some(measures);
         self
     }

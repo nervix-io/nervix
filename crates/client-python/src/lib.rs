@@ -38,6 +38,7 @@ mod batch;
 mod clock;
 mod cluster_status;
 mod command_reports;
+mod domain_memory;
 mod endpoint;
 mod entity_labels;
 mod enums;
@@ -72,6 +73,7 @@ fn nervix_client(module: &Bound<'_, PyModule>) -> PyResult<()> {
     command_reports::register(module)?;
     state_change::register(module)?;
     memory_warnings::register(module)?;
+    domain_memory::register(module)?;
     cluster_status::register(module)?;
     sync_report::register(module)?;
     clock::register(module)?;

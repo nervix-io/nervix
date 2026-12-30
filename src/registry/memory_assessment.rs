@@ -10,7 +10,8 @@
 //!   assessment is stored, shown or worded.
 //!
 //! Only a unit's owner counts. A replica of a relay with materialized state keeps its rows in memory
-//! too, and an assessment leaves that copy out.
+//! too, and an assessment leaves that copy out. What is planned for a schedule names the servers that
+//! keep one, so that whoever measures it knows whom to ask.
 
 #![cfg_attr(
     nervix_lint,
@@ -26,7 +27,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
     AssessedNode, ClusterNodeName, CommittedNodeRecord, CrowdedParametrizer, DomainName,
-    MemoryAssessment, NodeMemoryPlan, NodePlacement, NodeRef, NodeUnitRef, PlannedMemory,
+    MemoryAssessment, Model, NodeMemoryPlan, NodePlacement, NodeRef, NodeUnitRef, PlannedMemory,
     PlannedServerRoom, PlannedUnitRun, PlannedUnits, ScheduledDomain, Unit, UnitsOnServer,
 };
 
@@ -49,8 +50,9 @@ pub(crate) struct PlannedChange<'a> {
     pub records: &'a BTreeMap<ClusterNodeName, CommittedNodeRecord>,
 }
 
-/// The plan of every node of `scheduled` that holds anything, with the servers that run its units.
-/// `live_nodes` are the servers that run the nodes every server runs.
+/// The plan of every node of `scheduled` that holds anything, with the servers that run its units,
+/// and the servers that keep a replica in memory. `live_nodes` are the servers that run the nodes
+/// every server runs.
 pub(crate) fn placed_memory(
     scheduled: &ScheduledDomain,
     live_nodes: &[ClusterNodeName],
@@ -68,30 +70,55 @@ pub(crate) fn placed_memory(
     Ok(PlacedMemory {
         plans,
         crowded: memory.crowded().cloned().collect(),
+        replicas: replicas_in_memory(scheduled),
     })
 }
 
+/// The relays with materialized state that each server keeps a replica of. The replicas of other
+/// kinds of state are files.
+fn replicas_in_memory(scheduled: &ScheduledDomain) -> BTreeMap<ClusterNodeName, BTreeSet<NodeRef>> {
+    let mut replicas = BTreeMap::<_, BTreeSet<_>>::new();
+    for placed in scheduled.nodes() {
+        let Model::Relay(relay) = placed.node.config.as_ref() else {
+            continue;
+        };
+        if relay.materialized_state.is_none() {
+            continue;
+        }
+        for unit in placed.placement.units.values() {
+            for server in &unit.assigned_nodes {
+                // The owner's rows are the ones that are planned for.
+                if unit.execution_node() != Some(server) {
+                    let kept = replicas.entry(server.clone()).or_default();
+                    kept.insert(placed.identity());
+                }
+            }
+        }
+    }
+    replicas
+}
+
 /// What a schedule is planned to hold on its servers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PlacedMemory {
     /// In order of the nodes' identities.
     pub plans: Vec<NodeMemoryPlan>,
     pub crowded: Vec<CrowdedParametrizer>,
+    /// The nodes whose rows each server keeps in memory as a replica, which no plan counts.
+    pub replicas: BTreeMap<ClusterNodeName, BTreeSet<NodeRef>>,
 }
 
 impl PlacedMemory {
-    /// Every server that runs a unit of a planned node.
-    pub(crate) fn servers(&self) -> BTreeSet<&ClusterNodeName> {
-        self.plans.iter().flat_map(servers_of).collect()
-    }
-
-    /// What is planned for all units that run on `server`.
-    pub(crate) fn planned_on(&self, server: &ClusterNodeName) -> PlannedMemory {
-        let mut planned = PlannedMemory::NOTHING;
-        for plan in &self.plans {
-            planned = planned.plus(plan.planned_on(server));
+    /// Every server that holds something for the schedule once its units run, which is one that runs
+    /// a unit of a planned node or keeps a replica in memory, with the nodes it keeps a replica of.
+    pub(crate) fn expected_servers(&self) -> BTreeMap<ClusterNodeName, BTreeSet<NodeRef>> {
+        let mut servers = self.replicas.clone();
+        for server in self.plans.iter().flat_map(NodeMemoryPlan::servers) {
+            if !servers.contains_key(server) {
+                servers.insert(server.clone(), BTreeSet::new());
+            }
         }
-        planned
+        servers
     }
 }
 
@@ -329,7 +356,7 @@ impl ActiveGraph {
         }
         let mut servers = rooms.clone();
         for AssessedNode { plan, elsewhere: _ } in &nodes {
-            for server in servers_of(plan) {
+            for server in plan.servers() {
                 servers
                     .entry(server.clone())
                     .or_insert_with(|| PlannedServerRoom::NotRead {
@@ -396,18 +423,6 @@ impl ActiveGraph {
             crowded,
         })
     }
-}
-
-/// The servers that run a unit of `plan`. One that runs units of several runs comes more than once.
-fn servers_of(plan: &NodeMemoryPlan) -> impl Iterator<Item = &ClusterNodeName> {
-    let runs = match plan.units() {
-        PlannedUnits::Scheduled { runs } => runs.as_slice(),
-        PlannedUnits::AwaitingPartitions {
-            units: _,
-            branches: _,
-        } => &[],
-    };
-    runs.iter().flat_map(|run| run.servers.keys())
 }
 
 #[cfg(test)]

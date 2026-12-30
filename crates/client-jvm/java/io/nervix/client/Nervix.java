@@ -281,6 +281,42 @@ public final class Nervix {
         public int code() { return code; }
         static MemoryRoomBound of(int code) { return decode(values(), code); }
     }
+    /** A class of physical memory: the RAM of a server, or the memory a GPU has of its own. */
+    public enum PhysicalMemoryClass implements Coded {
+        HOST(1), GPU(2);
+        private final int code;
+        PhysicalMemoryClass(int code) { this.code = code; }
+        public int code() { return code; }
+        static PhysicalMemoryClass of(int code) { return decode(values(), code); }
+    }
+    /** What a limit of a graph node applies to. */
+    public enum LimitedResource implements Coded {
+        /** The state of a window, which MAX STATE SIZE limits. */
+        WINDOW_STATE(1),
+        /** The state an inferencer carries from message to message, which its STATE SCHEMA sizes. */
+        CARRIED_STATE(2),
+        /** The linear memory of a WASM guest, which MAX MEMORY limits. */
+        GUEST_MEMORY(3),
+        /** The tables of a WASM guest, which MAX TABLE ELEMENTS limits. */
+        GUEST_TABLES(4);
+        private final int code;
+        LimitedResource(int code) { this.code = code; }
+        public int code() { return code; }
+        static LimitedResource of(int code) { return decode(values(), code); }
+    }
+    /** Why nobody counted the branches of some partitions. */
+    public enum UncountedReason implements Coded {
+        /** No server runs them. */
+        WITHOUT_SERVER(1),
+        /** The server that runs them gave no answer. */
+        UNANSWERED(2),
+        /** The server that is to run them has yet to install them. */
+        NOT_INSTALLED(3);
+        private final int code;
+        UncountedReason(int code) { this.code = code; }
+        public int code() { return code; }
+        static UncountedReason of(int code) { return decode(values(), code); }
+    }
     /** A typed refusal to read graph state; an empty page has no refusal. */
     public enum InspectionRejection implements Coded {
         UNKNOWN_ENTITY(1), NOT_MATERIALIZED(2), INVALID_SELECTION(3), INVALID_LIMIT(4), STALE_CONTINUATION(5), OWNER_UNAVAILABLE(6), NOT_READY(7), DEADLINE(8), REPLY_TOO_LARGE(9), UNKNOWN_TABLE(10), UNKNOWN_COLUMN(11), INVALID_CONDITION(12);
@@ -1016,6 +1052,250 @@ public final class Nervix {
         }
     }
     /**
+     * The memory of a domain's graph on every server, beside what is planned for it.
+     *
+     * @param totals what the domain holds on all of its servers together in each class of memory,
+     *     RAM first
+     * @param servers every server that runs a part of the graph or holds something for it, in name
+     *     order
+     * @param graphNodes every graph node with a plan, in the order the graph is planned, and then
+     *     every other one a server holds something for
+     * @param branches the live branches of each parametrizer, in name order
+     * @param crowded the parametrizers whose input has more partitions than MAX BRANCHES, in name
+     *     order
+     */
+    public record DomainMemory(List<MemoryTotal> totals, List<ServerMemory> servers, List<GraphNodeMemory> graphNodes, List<LiveBranches> branches, List<CrowdedParametrizer> crowded) {
+        DomainMemory(Object[] fields) {
+            this(
+                MemoryTotal.all((long[]) fields[0]),
+                Arrays.stream((Object[]) fields[1]).map(server -> new ServerMemory((Object[]) server)).toList(),
+                Arrays.stream((Object[]) fields[2]).map(node -> new GraphNodeMemory((Object[]) node)).toList(),
+                Arrays.stream((Object[]) fields[3]).map(branches -> new LiveBranches((Object[]) branches)).toList(),
+                Arrays.stream((Object[]) fields[4]).map(crowded -> new CrowdedParametrizer((Object[]) crowded)).toList()
+            );
+        }
+    }
+    /**
+     * What is held in one class of physical memory.
+     *
+     * @param memoryClass the class
+     * @param held the bytes held in it
+     */
+    public record MemoryTotal(PhysicalMemoryClass memoryClass, MeasuredMemory held) {
+        private static List<MemoryTotal> all(long[] numbers) {
+            var totals = new ArrayList<MemoryTotal>(numbers.length / 3);
+            for (int at = 0; at < numbers.length; at += 3) {
+                totals.add(new MemoryTotal(PhysicalMemoryClass.of(Math.toIntExact(numbers[at])), MeasuredMemory.of(numbers, at + 1)));
+            }
+            return List.copyOf(totals);
+        }
+    }
+    /**
+     * Bytes the servers measured. They retain unsigned bits.
+     *
+     * @param bytes the bytes that were measured
+     * @param atLeast whether something the figure stands for was not measured, so that more can be held
+     */
+    public record MeasuredMemory(long bytes, boolean atLeast) {
+        private static MeasuredMemory of(long[] numbers, int index) {
+            return new MeasuredMemory(numbers[index], numbers[index + 1] != 0);
+        }
+    }
+    /**
+     * A server that runs a part of the graph or holds something for it. It has either a reading or
+     * the reason why there is none.
+     *
+     * @param server the server's name
+     * @param reading what the server answered, or null when it gave no answer
+     * @param unavailable why it gave no answer, or null when it did
+     */
+    public record ServerMemory(String server, ServerReading reading, String unavailable) {
+        ServerMemory(Object[] fields) {
+            this((String) fields[0], fields[1] == null ? null : new ServerReading((Object[]) fields[1]), (String) fields[2]);
+        }
+    }
+    /**
+     * What a server measured of its own memory and of the domain's. The bytes retain unsigned bits.
+     *
+     * @param heldBytes what the server holds for all of its domains together
+     * @param dataLimitBytes the limit on what its graphs hold
+     * @param room the room it had for more
+     * @param memories what this domain holds in each memory of the server, its RAM first
+     */
+    public record ServerReading(long heldBytes, long dataLimitBytes, MemoryRoom room, List<HeldInMemory> memories) {
+        ServerReading(Object[] fields) {
+            this(
+                ((long[]) fields[0])[0], ((long[]) fields[0])[1], new MemoryRoom((Object[]) fields[1]),
+                Arrays.stream((Object[]) fields[2]).map(held -> new HeldInMemory((Object[]) held)).toList()
+            );
+        }
+    }
+    /**
+     * What the domain holds in one physical memory of a server.
+     *
+     * @param memory the memory
+     * @param held the bytes held in it, every allocation once, however many graph nodes share it
+     */
+    public record HeldInMemory(PhysicalMemory memory, MeasuredMemory held) {
+        HeldInMemory(Object[] fields) {
+            this(new PhysicalMemory((Object[]) fields[0]), MeasuredMemory.of((long[]) fields[1], 0));
+        }
+    }
+    /**
+     * One physical memory of a server: its RAM, or the memory of one of its GPUs.
+     *
+     * @param memoryClass its class
+     * @param gpu the identifier of the GPU, or null for the RAM of the server
+     * @param gpuInstance the number of the instance when the GPU is divided into instances with
+     *     memory of their own, or null otherwise
+     */
+    public record PhysicalMemory(PhysicalMemoryClass memoryClass, String gpu, Long gpuInstance) {
+        PhysicalMemory(Object[] fields) {
+            this(PhysicalMemoryClass.of(Math.toIntExact(((long[]) fields[0])[0])), (String) fields[1], (Long) fields[2]);
+        }
+    }
+    /**
+     * A graph node over all of its servers.
+     *
+     * @param entityKind the graph node's kind as Plexus names it, such as RELAY
+     * @param entity the graph node's name
+     * @param plan what is planned for it, or null when nothing is and a server still holds something
+     *     for it
+     * @param totals what it holds on its servers together in each class of memory, RAM first; two
+     *     graph nodes that share a message both count it, and the domain counts it once
+     * @param servers every server that runs a part of it or holds something for it, in name order
+     */
+    public record GraphNodeMemory(String entityKind, String entity, GraphNodePlan plan, List<MemoryTotal> totals, List<GraphNodeOnServer> servers) {
+        GraphNodeMemory(Object[] fields) {
+            this(
+                (String) fields[0], (String) fields[1],
+                fields[2] == null ? null : new GraphNodePlan((Object[]) fields[2]),
+                MemoryTotal.all((long[]) fields[3]),
+                Arrays.stream((Object[]) fields[4]).map(onServer -> new GraphNodeOnServer((Object[]) onServer)).toList()
+            );
+        }
+    }
+    /**
+     * What is planned for a graph node. The request retains unsigned bits.
+     *
+     * @param requestBytes the MEMORY REQUEST of each copy it runs, or null when it declares none
+     * @param planned what is planned for all copies it can run
+     * @param basis what that figure stands on
+     * @param maximum the most all of those copies can hold by the limits the graph declares
+     */
+    public record GraphNodePlan(Long requestBytes, PlannedMemory planned, PlanBasis basis, PlannedMemory maximum) {
+        GraphNodePlan(Object[] fields) {
+            this((Long) fields[0], (long[]) fields[1]);
+        }
+        private GraphNodePlan(Long requestBytes, long[] numbers) {
+            this(requestBytes, PlannedMemory.of(numbers, 0), PlanBasis.of(Math.toIntExact(numbers[2])), PlannedMemory.of(numbers, 3));
+        }
+    }
+    /**
+     * A graph node on one server.
+     *
+     * @param server the server's name
+     * @param planned what is planned for the part of the graph node the server runs, or null when it
+     *     is to run none, and keeps a replica or only still holds something
+     * @param holdings what the graph node holds in each memory of the server, its RAM first, or null
+     *     when the server gave no answer; an empty list is a measured nothing
+     */
+    public record GraphNodeOnServer(String server, PlannedMemory planned, List<GraphNodeHoldings> holdings) {
+        GraphNodeOnServer(Object[] fields) {
+            this(
+                (String) fields[0],
+                fields[1] == null ? null : PlannedMemory.of((long[]) fields[1], 0),
+                fields[2] == null ? null : Arrays.stream((Object[]) fields[2]).map(holdings -> new GraphNodeHoldings((Object[]) holdings)).toList()
+            );
+        }
+    }
+    /**
+     * What a graph node holds in one physical memory of a server. The bytes retain unsigned bits.
+     *
+     * @param memory the memory
+     * @param held everything the graph node holds there, its own memory and what it shares
+     * @param ownBytes the memory only this graph node holds
+     * @param sharedBytes the messages it holds by reference, which the domain counts once
+     * @param limits its limits beside what is used of them
+     * @param buffers the buffers of its connector
+     */
+    public record GraphNodeHoldings(PhysicalMemory memory, MeasuredMemory held, long ownBytes, long sharedBytes, List<LimitedUse> limits, List<ConnectorBuffer> buffers) {
+        GraphNodeHoldings(Object[] fields) {
+            this(new PhysicalMemory((Object[]) fields[0]), (long[]) fields[1], (long[]) fields[2], (Object[]) fields[3]);
+        }
+        private GraphNodeHoldings(PhysicalMemory memory, long[] numbers, long[] limits, Object[] buffers) {
+            this(
+                memory, MeasuredMemory.of(numbers, 0), numbers[2], numbers[3], LimitedUse.all(limits),
+                Arrays.stream(buffers).map(buffer -> new ConnectorBuffer((Object[]) buffer)).toList()
+            );
+        }
+    }
+    /**
+     * A limit of a graph node beside what the copies that run now use of it. The numbers retain
+     * unsigned bits.
+     *
+     * @param resource what is limited
+     * @param limitBytes the most one copy may use
+     * @param copies the copies that run now, one for each branch or one for the whole graph node
+     * @param usedBytes what all of these copies use together
+     * @param fullestBytes what the fullest of them uses
+     */
+    public record LimitedUse(LimitedResource resource, long limitBytes, long copies, long usedBytes, long fullestBytes) {
+        private static List<LimitedUse> all(long[] numbers) {
+            var limits = new ArrayList<LimitedUse>(numbers.length / 5);
+            for (int at = 0; at < numbers.length; at += 5) {
+                limits.add(new LimitedUse(LimitedResource.of(Math.toIntExact(numbers[at])), numbers[at + 1], numbers[at + 2], numbers[at + 3], numbers[at + 4]));
+            }
+            return List.copyOf(limits);
+        }
+    }
+    /**
+     * A buffer between an external system and an ingestor or emitter. It has either its bytes, which
+     * retain unsigned bits, or what bounds it.
+     *
+     * @param connector the connector, such as PULSAR
+     * @param entity what the graph node reads or writes there, such as TOPIC
+     * @param buffer the buffer's name, such as receive_queue
+     * @param heldBytes the bytes in the buffer, or null when nobody measures it
+     * @param boundedBy what bounds a buffer nobody measures, in words, or null for a measured one
+     */
+    public record ConnectorBuffer(String connector, String entity, String buffer, Long heldBytes, String boundedBy) {
+        ConnectorBuffer(Object[] fields) {
+            this((String) fields[0], (String) fields[1], (String) fields[2], (Long) fields[3], (String) fields[4]);
+        }
+    }
+    /**
+     * The branches that live under a parametrizer beside the most it allows. The branches retain
+     * unsigned bits.
+     *
+     * @param parametrizer the parametrizer's name
+     * @param maxBranches its MAX BRANCHES
+     * @param counted the branches that were counted, or null while the domain is stopped and runs none
+     * @param uncounted the partitions whose branches nobody counted; with any of them, more branches
+     *     can live than were counted
+     */
+    public record LiveBranches(String parametrizer, long maxBranches, Long counted, List<UncountedPartitions> uncounted) {
+        LiveBranches(Object[] fields) {
+            this(
+                (String) fields[0], ((long[]) fields[1])[0], (Long) fields[2],
+                Arrays.stream((Object[]) fields[3]).map(partitions -> new UncountedPartitions((Object[]) partitions)).toList()
+            );
+        }
+    }
+    /**
+     * Partitions whose branches nobody counted, for one reason. Their number retains unsigned bits.
+     *
+     * @param reason why nobody counted them
+     * @param partitions how many they are
+     * @param server the server they are on, or null when they have none
+     * @param detail why that server gave no answer, in words, or null for every other reason
+     */
+    public record UncountedPartitions(UncountedReason reason, long partitions, String server, String detail) {
+        UncountedPartitions(Object[] fields) {
+            this(UncountedReason.of(Math.toIntExact(((long[]) fields[0])[0])), ((long[]) fields[0])[1], (String) fields[1], (String) fields[2]);
+        }
+    }
+    /**
      * What a cluster status says of the node that answered it and the cluster schedule. A revision
      * retains unsigned bits.
      *
@@ -1491,6 +1771,13 @@ public final class Nervix {
          */
         public MemoryWarnings memoryWarnings() {
             return read(p -> { Object[] fields = Native.outcomeMemoryWarnings(p); return fields == null ? null : new MemoryWarnings(fields); });
+        }
+        /**
+         * What a domain's graph holds in memory on every server beside what is planned for it, which
+         * DESCRIBE DOMAIN reports, or null for another command and without a report.
+         */
+        public DomainMemory domainMemory() {
+            return read(p -> { Object[] fields = Native.outcomeDomainMemory(p); return fields == null ? null : new DomainMemory(fields); });
         }
         /** What a cluster status says of the node that answered it, or null for another command. */
         public ClusterStatus clusterStatus() {

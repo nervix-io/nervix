@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
@@ -342,9 +342,12 @@ const STATUS_INTERVAL: WaitBound = WaitBound::ClientKey {
 /// What the connector of a SNOWFLAKE TABLE holds and how long it waits.
 const SNOWFLAKE_BOUNDS: DeclaredBounds = DeclaredBounds {
     // BATCH is required, so every statement request is divided at the emitter's MAX SIZE: a
-    // candidate above it is halved, and a record that alone exceeds it is rejected.
+    // candidate above it is halved, and a record that alone exceeds it is rejected. The memory of
+    // a request and of its answers is reserved through the emitter's executor, which counts it.
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("statement_request"),
+            counting: BufferCounting::WithHolder,
             holds: "one statement request while it is sent: the insert's SQL text, its bound \
                     values and the statement's context as one JSON document, at most BATCH MAX \
                     SIZE bytes",
@@ -355,6 +358,8 @@ const SNOWFLAKE_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
+            name: BufferName::new("statement_answer"),
+            counting: BufferCounting::WithHolder,
             holds: "an answer of the SQL API, read as it arrives, including after decompression",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Bytes(SNOWFLAKE_ANSWER_BYTES),

@@ -51,6 +51,7 @@ pub mod backup;
 mod capability_publication;
 mod client_endpoints;
 mod client_producer_rows;
+mod domain_memory;
 pub mod domain_stop;
 pub mod domain_sync;
 pub mod entity_drop;
@@ -111,6 +112,7 @@ pub use connection::{
     RelayQuestion, RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun,
     relay_channel_watermark_bytes,
 };
+pub use domain_memory::{DescribeDomainMemoryRequest, DescribeDomainMemoryResponse};
 pub use entropy::TransportEntropy;
 pub use handoff_releases::{
     HandoffRelease, HandoffReleaseCount, HandoffReleasesAnswer, HandoffReleasesRequest,

@@ -24,8 +24,8 @@ use std::ffi::CStr;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{HeldBytes, HeldGrowth, HeldLine};
-use nervix_models::InferencerWorkingMemory;
+use nervix_execution::{HeldBytes, HeldGrowth, HeldLine, HeldMemory};
+use nervix_models::{HeldMemoryHolder, InferencerWorkingMemory};
 use nervix_primitives::sync::StdArc;
 use nervix_recovery::Reported as _;
 use ort::{
@@ -219,10 +219,11 @@ impl LoadMeasure {
     }
 
     /// Ends the measure on the same thread once the load has `session`, and counts what the load
-    /// left allocated, in the units' figures and on the node's `sessions` line, for as long as the
-    /// returned count lives.
-    pub(super) fn end(self, session: &Session, sessions: &HeldLine) -> SessionMemory {
+    /// left allocated, in the units' figures and on the `sessions` line of `held`, for as long as
+    /// the returned count lives.
+    pub(super) fn end(self, session: &Session, held: &HeldMemory) -> SessionMemory {
         let loaded = self.count.kept();
+        let sessions = held.line(HeldMemoryHolder::Sessions);
         let at_load = match self.working_memory {
             InferencerWorkingMemory::Released => None,
             InferencerWorkingMemory::Retained => match PoolTaken::read(session) {
@@ -239,6 +240,7 @@ impl LoadMeasure {
                 at_load,
                 grown: sessions.hold_growing(),
                 count: StdArc::clone(&count),
+                state: held.line(HeldMemoryHolder::State),
             })
         });
         SessionMemory {
@@ -283,9 +285,10 @@ impl SessionMemory {
 /// to what it has taken: reads that branches running at once make in any order leave the count at
 /// the latest, and what the runs use at the moment of a read does not change it. The state tensors
 /// the session's runs return to the branches that carry state live in the pool too: they count
-/// here, once, and in the state line of the node's held memory alone. Such a tensor can outlive the
-/// session, as a checkpoint's can, and ONNX Runtime keeps the pool for as long as one does, so each
-/// holds the pool's count.
+/// here, once, and in the state line of the node's held memory alone. That line counts them for
+/// whom the session counts, so an inferencer that shows the session it runs beside its own memory
+/// shows them once. Such a tensor can outlive the session, as a checkpoint's can, and ONNX Runtime
+/// keeps the pool for as long as one does, so each holds the pool's count.
 pub(super) struct SessionPool {
     /// What the pool had taken when the load ended, which the load's count holds already.
     at_load: u64,
@@ -293,9 +296,17 @@ pub(super) struct SessionPool {
     grown: HeldGrowth,
     /// What the units whose branches run the session read.
     count: StdArc<InferencerSessionCount>,
+    /// Where the state tensors that live in the pool show as state.
+    state: HeldLine,
 }
 
 impl SessionPool {
+    /// Shows `bytes` of a state tensor that lives in the pool as state, for as long as the returned
+    /// count lives. The pool's own count holds its memory in the node's total.
+    pub(super) fn hold_state(&self, bytes: u64) -> HeldBytes {
+        self.state.hold_shared(bytes)
+    }
+
     /// How far the count of a session may lag what its pool took, for each branch that runs it.
     /// Reading the pool's figures takes microseconds, which a branch's small jobs share this way:
     /// one that takes less leaves the read to a later job. ONNX Runtime grows a pool by a mebibyte

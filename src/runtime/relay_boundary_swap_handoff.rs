@@ -1125,11 +1125,12 @@ async fn deliver_front_batch(
         return FrontDeliveryStep::Continue;
     };
 
+    let executor = services.executor_for_relay(dispatcher.executor());
     let delivery = services
         .remote_ack_timing
         .keep_alive_while_pending(
             keepalive,
-            services.deliver_deferred_to_owner(domain, relay, unit, batch, dispatcher.executor()),
+            services.deliver_deferred_to_owner(domain, relay, unit, batch, &executor),
         )
         .await;
     match delivery {

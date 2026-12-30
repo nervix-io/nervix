@@ -20,6 +20,8 @@ pub(in crate::runtime) struct TestWindow {
     pub(in crate::runtime) compiled: CompiledWindowAggregateProgram,
     pub(in crate::runtime) input_schema: Arc<CompiledSchema>,
     pub(in crate::runtime) output_schema: Arc<CompiledSchema>,
+    /// The branch that every admitted row carries. None for an unparametrized window.
+    pub(in crate::runtime) key: Option<BranchKey>,
     pub(in crate::runtime) state: WindowProcessorState,
 }
 
@@ -94,6 +96,7 @@ impl TestWindow {
             compiled,
             input_schema,
             output_schema,
+            key: None,
             state,
         }
     }
@@ -146,7 +149,7 @@ impl TestWindow {
             let record = RuntimeRow::new(carrier.clone(), row, metadata)
                 .expect("every test row is inside its batch");
             let message = RelayMessage {
-                key: None,
+                key: self.key.clone(),
                 record,
                 acks,
             };

@@ -330,6 +330,12 @@ impl RetainedContent for RowRequestBody {
     fn prepared_bytes(&self) -> usize {
         self.body.len()
     }
+
+    fn copied_bytes(&self) -> usize {
+        // A row request emitter counts each body it is handed in the request buffer its entity
+        // declares, until it has sent the body.
+        0
+    }
 }
 
 impl PreparedContent for RowRequestBody {
@@ -1175,9 +1181,16 @@ mod tests {
         let write = prepared.next_write();
         assert_eq!(
             held(&memory),
-            (7, 7),
-            "a payload out for writing is still held"
+            (14, 14),
+            "a payload out for writing is still held, and so is the copy the attempt sends"
         );
+        drop(write);
+        assert_eq!(
+            held(&memory),
+            (7, 7),
+            "an attempt given up gives back its copy, and the payload waits for the next one"
+        );
+        let write = prepared.next_write();
         let mut outcome = PerRecordOutcome::with_capacity(1);
         outcome.deliver(EmitterRecordId::new(0));
         let answers = prepared

@@ -46,6 +46,11 @@ impl RetainedContent for ClientPayload {
     fn prepared_bytes(&self) -> usize {
         self.payload.body.len()
     }
+
+    fn copied_bytes(&self) -> usize {
+        // The consumer reads the retained body itself.
+        0
+    }
 }
 
 impl PreparedContent for ClientPayload {

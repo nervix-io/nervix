@@ -30,6 +30,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), the FIPS image's model library policy, operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
 | How much more memory a node can take now and which limit leaves the least, in `DESCRIBE CLUSTER`, `SHOW NODES` and the `nervix_physical_memory_*` metrics | `Sizing A Node` → `How Much Room A Server Has` |
 | What each graph node can hold by its declared limits, `MEMORY REQUEST`, how a server is chosen by it, the warnings of a `COMMIT` that does not fit, and the `memory plan:` of `DESCRIBE TRANSACTION` and `DESCRIBE DOMAIN` | `Planning Memory For A Graph` |
+| What a graph and each of its nodes hold now, beside the request and the limit, what is shared, which connector buffers nobody measures and why a figure reads `at least`, in the `memory now:` of `DESCRIBE DOMAIN` and in Prometheus | `Planning Memory For A Graph` → `Read What A Graph Holds`, then `Metrics And Observability` → `Measured Memory Of A Graph` |
 | Which memories a server has, how two equal GPUs are told apart, GPU partitions and GPUs that use the server's RAM | `Node Settings` → `Physical Memory` |
 | Executor CPU semaphore permits, memory ceilings, runtime threads and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |
@@ -998,6 +999,8 @@ Choose checks relevant to the configured graph:
   `DESCRIBE DOMAIN` inspect placement coverage, hop classes, effective policies, exact unit
   groups, their hosts, and domain-wide scope, and for a node rule its selector, the nodes it
   matches, each unit's satisfaction and the units violating or waiting for it.
+- `DESCRIBE DOMAIN;` also shows what is planned for each graph node under `memory plan:`, and under
+  `memory now:` what it holds on every server, whichever node answers.
 - `DESCRIBE RELOCATION ...;` shows the unit, quiesce level, gated relays, corridor coverage, and
   unsatisfied preferences a `RELOCATE` with the same clauses would execute, without moving
   anything.

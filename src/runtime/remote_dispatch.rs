@@ -31,9 +31,7 @@ use nervix_interconnect::{
 
 use super::{
     relay_batch_delivery::{BatchDelivery, DeliveryEnd},
-    relay_boundary::{
-        RelayDeliveryChannel, SubscriptionChannels, UnusedRelayPosition, payload_branch,
-    },
+    relay_boundary::{RelayDeliveryChannel, SubscribedNodes, UnusedRelayPosition, payload_branch},
     relay_delivery_charge::{DeliveryCourse, OutboundQuestion, PreparationStep},
     relay_held_messages::RelayHeldMessages,
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
@@ -1538,8 +1536,8 @@ impl RemoteDispatcher {
         StdArc::clone(&self.cluster.subscription_interest_index())
     }
 
-    /// Hands `batch`, which answers nothing and keeps no branch alive, to every node that
-    /// `channels` lead to for its sessions.
+    /// Hands `batch`, which answers nothing and keeps no branch alive, to every node that the
+    /// channels of `nodes` lead to for its sessions.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1552,13 +1550,14 @@ impl RemoteDispatcher {
     )]
     pub(super) async fn dispatch_subscription_fanout(
         &self,
-        channels: &SubscriptionChannels,
-        domain: &DomainName,
-        relay: &RelayName,
+        nodes: &SubscribedNodes<'_>,
         unit: Unit,
         batch: &RelayRecordBatch,
         excluded_nodes: &BTreeSet<ClusterNodeName>,
     ) {
+        let domain = nodes.domain;
+        let relay = nodes.relay;
+        let channels = &nodes.channels;
         let local_node_id = self.local_node_id();
         // One encode for the whole fanout. Every interested node carries this same allocation,
         // and the first one serializes it inside its own outbound slot: the slot is what orders
@@ -1583,7 +1582,7 @@ impl RemoteDispatcher {
             let deadline = self.delivery_deadline(timing);
             let course = DeliveryCourse {
                 node: node_id,
-                channel: RelayDeliveryChannel::new(&outbound_slot, None, self.executor()),
+                channel: RelayDeliveryChannel::new(&outbound_slot, None, nodes.executor),
                 deadline,
                 timing,
                 parts_memory: None,
@@ -2324,9 +2323,11 @@ impl Runtime {
     /// The grant the body arrived under charged room to decode it. Once it is decoded, the body's
     /// charge keeps the body and the decoded columns, which the runtime holds until it has taken
     /// the batch in, and returns the decode room they did not need, so a delivery waiting for its
-    /// relay's buffer holds no more memory in the node's total than its data.
+    /// relay's buffer holds no more memory in the node's total than its data. The decoding runs
+    /// through `executor`, which counts for the relay the delivery reached.
     async fn decode_remote_rows(
         &self,
+        executor: &Executor,
         schema: &CompiledSchema,
         remote: &mut RelayPayload,
     ) -> error_stack::Result<DecodedRemoteRows, RemoteRelayDecodeError> {
@@ -2344,7 +2345,7 @@ impl Runtime {
             None => self.executor().limits().relay_decoded_bytes.as_u64(),
         };
         let batch = schema
-            .decode_arrow_body(self.executor(), &mut remote.batch_ipc, decoded_limit)
+            .decode_arrow_body(executor, &mut remote.batch_ipc, decoded_limit)
             .await
             .change_context(RemoteRelayDecodeError::Body)?;
         remote
@@ -2463,6 +2464,11 @@ impl Runtime {
         else {
             return Ok(());
         };
+        // The delivery reached its relay: its body, the rows it decodes into and the watches of
+        // those rows count for the relay from here on. Until now they counted for the node alone.
+        let executor = services.executor_for_relay(self.executor());
+        remote.batch_ipc = remote.batch_ipc.counted_for(&executor);
+        let ack_watches = ack_watches.map(|watches| watches.counted_for(&executor));
         let dispatcher = self.inner.remote_dispatcher.load_full();
         if let Some(dispatcher) = &dispatcher
             && ack_watches.is_some()
@@ -2476,7 +2482,7 @@ impl Runtime {
         }
         let row_decode = trace_relay_admission_step(
             "relay row decode",
-            self.decode_remote_rows(&schema, &mut remote),
+            self.decode_remote_rows(&executor, &schema, &mut remote),
         )
         .await;
         let decoded = match row_decode {
@@ -2629,7 +2635,7 @@ impl Runtime {
                     &remote.relay,
                     &services,
                     &batch,
-                    self.executor(),
+                    &executor,
                     OwnerEntry::Accepted,
                 ),
             )
@@ -2680,7 +2686,12 @@ impl Runtime {
             );
             return Err(error);
         }
-        let decoded = match self.decode_remote_rows(&schema, &mut remote).await {
+        let executor = services.executor_for_relay(self.executor());
+        remote.batch_ipc = remote.batch_ipc.counted_for(&executor);
+        let decoded = match self
+            .decode_remote_rows(&executor, &schema, &mut remote)
+            .await
+        {
             Ok(decoded) => decoded,
             Err(report) => {
                 return Err(report.change_context(RuntimeError::decode_remote_relay(

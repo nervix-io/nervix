@@ -146,13 +146,13 @@ pub(crate) fn decode_warnings(
 }
 
 /// One entry of a collection that is sent in the order of its keys.
-struct Entry<K, V> {
-    key: K,
-    value: V,
+pub(crate) struct Entry<K, V> {
+    pub(crate) key: K,
+    pub(crate) value: V,
 }
 
 /// The map `entries` make up, unless one of them repeats a key or comes before an earlier one.
-fn ordered_map<K: Ord, V>(
+pub(crate) fn ordered_map<K: Ord, V>(
     field: &'static str,
     entries: Vec<Entry<K, V>>,
 ) -> Result<BTreeMap<K, V>, Report<WireDecodeError>> {
@@ -184,7 +184,7 @@ fn encode_node<'fbb>(
     node: &AssessedNode,
     encoder: &mut Encoder<'fbb>,
 ) -> Result<WIPOffset<wire::AssessedNode<'fbb>>, Report<WireEncodeError>> {
-    let plan = encode_plan(encoder, &node.plan)?;
+    let plan = encode_plan(&node.plan, encoder)?;
     encoder.entries("AssessedNode.elsewhere", node.elsewhere.len())?;
     let mut elsewhere = Vec::with_capacity(node.elsewhere.len());
     for (server, other) in &node.elsewhere {
@@ -227,9 +227,9 @@ fn decode_node(
     })
 }
 
-fn encode_plan<'fbb>(
-    encoder: &mut Encoder<'fbb>,
+pub(crate) fn encode_plan<'fbb>(
     plan: &NodeMemoryPlan,
+    encoder: &mut Encoder<'fbb>,
 ) -> Result<WIPOffset<wire::NodeMemoryPlan<'fbb>>, Report<WireEncodeError>> {
     let node = encode_node_ref(encoder, plan.node())?;
     let copies = plan.copies();
@@ -262,7 +262,7 @@ fn encode_plan<'fbb>(
     ))
 }
 
-fn decode_plan(
+pub(crate) fn decode_plan(
     decoder: Decoder<'_>,
     plan: wire::NodeMemoryPlan<'_>,
 ) -> Result<NodeMemoryPlan, Report<WireDecodeError>> {
@@ -1042,7 +1042,7 @@ fn decode_missing(
     })
 }
 
-fn encode_crowded<'fbb>(
+pub(crate) fn encode_crowded<'fbb>(
     crowded: &CrowdedParametrizer,
     encoder: &mut Encoder<'fbb>,
 ) -> Result<WIPOffset<wire::CrowdedParametrizer<'fbb>>, Report<WireEncodeError>> {
@@ -1060,7 +1060,7 @@ fn encode_crowded<'fbb>(
     ))
 }
 
-fn decode_crowded(
+pub(crate) fn decode_crowded(
     decoder: Decoder<'_>,
     crowded: wire::CrowdedParametrizer<'_>,
 ) -> Result<CrowdedParametrizer, Report<WireDecodeError>> {

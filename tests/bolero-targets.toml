@@ -2396,6 +2396,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/interconnect/src/__fuzz__/domain_memory__tests__bolero_domain_memory_messages_round_trip/corpus"
+domain_version = 2
+features = []
+id = "domain-memory-wire"
+invariant = "A node's question what another node holds for a domain, and every answer, survive the production typed-request payload encoder and decoder unchanged: the asked node's memory reading, whether it holds anything for the domain, each physical memory with its full-width figure and whether that is complete, and each graph node with its own and shared bytes, every limit beside its use and every connector buffer measured or bounded."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-interconnect"
+random_iterations = 128
+source = "crates/interconnect/src/domain_memory.rs"
+test = "domain_memory::tests::bolero_domain_memory_messages_round_trip"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/handoff_releases__tests__bolero_handoff_releases_messages_round_trip/corpus"
 domain_version = 1
 features = []
@@ -2997,10 +3012,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 68
+domain_version = 69
 features = []
 id = "client-replies"
-invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop, state change and sync reports of every kind, the memory warnings of a command and of a restored domain, the memory plan of an inspected transaction, the loaded, refused and under-replicated stateful units of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, replica revision, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, including typed producer row results with original indices, result counts, offsets and messages, and credit with its typed refusal. Password and access changes preserve typed missing-user, password-profile, unchanged, self-target, and last-enabled dispositions."
+invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop, state change and sync reports of every kind, the memory warnings of a command and of a restored domain, the memory plan of an inspected transaction, the memory of a described domain, the loaded, refused and under-replicated stateful units of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, replica revision, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, including typed producer row results with original indices, result counts, offsets and messages, and credit with its typed refusal. Password and access changes preserve typed missing-user, password-profile, unchanged, self-target, and last-enabled dispositions."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-client-wire"
@@ -8471,6 +8486,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/client-wire/src/domain_memory/__fuzz__/domain_memory__tests__bolero_domain_memory_reports_keep_every_part/corpus"
+domain_version = 2
+features = []
+id = "client-wire-domain-memory"
+invariant = "The report on a domain's memory in a command outcome keeps every plan, crowded parametrizer and parametrizer with its live branches or the reasons nobody counted them, and every server's reading, physical memories, graph nodes, limits and connector buffers, or why the server gave no answer. Every figure and line that follows from a report can be worked out."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-client-wire"
+random_iterations = 256
+source = "crates/client-wire/src/domain_memory/tests.rs"
+test = "domain_memory::tests::bolero_domain_memory_reports_keep_every_part"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/client-wire/src/domain_memory/__fuzz__/domain_memory__tests__bolero_damaged_domain_memory_frames_are_refused_or_keep_a_canonical_report/corpus"
+domain_version = 1
+features = []
+id = "client-wire-domain-memory-malformed"
+invariant = "A damaged reply frame with the report on a domain's memory, and arbitrary bytes, are refused with a typed error or decode. A report that decodes is one the encoder writes and reads back as itself, and every figure and line that follows from it can be worked out."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-client-wire"
+random_iterations = 256
+source = "crates/client-wire/src/domain_memory/tests.rs"
+test = "domain_memory::tests::bolero_damaged_domain_memory_frames_are_refused_or_keep_a_canonical_report"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/client-host/src/tests/__fuzz__/tests__state_change__bolero_state_change_views_preserve_complete_reports/corpus"
 domain_version = 3
 features = []
@@ -8516,6 +8561,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/client-host/src/tests/__fuzz__/tests__domain_memory__bolero_domain_memory_views_show_the_whole_report/corpus"
+domain_version = 2
+features = []
+id = "client-host-domain-memory"
+invariant = "The domain memory report read from the host views alone equals the original: what each server holds for each graph node, limit and buffer, every total, plan and branch count, and each server without an answer, after the outcome it came from is gone."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-client-host"
+random_iterations = 256
+source = "crates/client-host/src/tests/domain_memory.rs"
+test = "tests::domain_memory::bolero_domain_memory_views_show_the_whole_report"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/client-host/src/tests/__fuzz__/tests__memory_warnings__bolero_memory_warning_views_show_every_warning/corpus"
 domain_version = 2
 features = []
@@ -8557,6 +8617,51 @@ package = "nervix-client-jvm"
 random_iterations = 128
 source = "crates/client-jvm/src/tests/memory_warnings.rs"
 test = "tests::memory_warnings::bolero_memory_warnings_reach_java_complete"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/client-ffi/src/tests/__fuzz__/tests__domain_memory__bolero_domain_memory_reaches_c_complete/corpus"
+domain_version = 2
+features = []
+id = "client-ffi-domain-memory"
+invariant = "Every fact of a domain memory report reads back through the C calls alone as its exact text, header value and full-width figure: every total, server, graph node, plan, limit, buffer and branch count. A read past the end of any list reports that there is nothing, and the report outlives its outcome."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-client-ffi"
+random_iterations = 128
+source = "crates/client-ffi/src/tests/domain_memory.rs"
+test = "tests::domain_memory::bolero_domain_memory_reaches_c_complete"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/client-python/src/__fuzz__/tests__domain_memory__bolero_domain_memory_reaches_python_complete/corpus"
+domain_version = 2
+features = []
+id = "client-python-domain-memory"
+invariant = "Every fact of a domain memory report reads back from the Python classes as its exact text, enumeration value and full-width figure: every total, server, graph node, plan, limit, buffer and branch count, with None for each absent value, after the outcome it came from is gone."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-client-python"
+random_iterations = 128
+source = "crates/client-python/src/domain_memory_tests.rs"
+test = "tests::domain_memory::bolero_domain_memory_reaches_python_complete"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 30
+corpus = "crates/client-jvm/src/tests/__fuzz__/tests__domain_memory__bolero_domain_memory_reaches_java_complete/corpus"
+domain_version = 2
+features = ["jvm-tests"]
+id = "client-jvm-domain-memory"
+invariant = "Every fact of a domain memory report reads back from the Java records the JNI arrays decode into as its exact text, enumeration value and full-width figure: every total, server, graph node, plan, limit, buffer and branch count, with null for each absent value, after their outcome closes."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-client-jvm"
+random_iterations = 128
+source = "crates/client-jvm/src/tests/domain_memory.rs"
+test = "tests::domain_memory::bolero_domain_memory_reaches_java_complete"
 test_target = "lib"
 
 [[target]]

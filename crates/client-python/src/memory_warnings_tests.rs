@@ -34,6 +34,7 @@ fn outcome(warnings: MemoryWarnings) -> host::Outcome {
         stop_report: None,
         state_change: None,
         memory_warnings: Some(Box::new(warnings)),
+        domain_memory: None,
         cluster_status: None,
         sync_report: None,
         user_inspection: None,

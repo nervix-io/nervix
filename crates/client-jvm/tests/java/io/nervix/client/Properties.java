@@ -213,6 +213,92 @@ public final class Properties {
     private static String planned(Nervix.PlannedMemory planned) {
         return Long.toUnsignedString(planned.bytes()) + ' ' + planned.atLeast();
     }
+    /** Every fact of an outcome's domain memory report, read through the public records, in document order. */
+    public static String domainMemory(Nervix.Outcome outcome) {
+        Nervix.DomainMemory memory;
+        try (outcome) {
+            memory = outcome.domainMemory();
+        }
+        if (memory == null) return "no report\n";
+        var text = new StringBuilder();
+        totals(text, "total", memory.totals());
+        for (var server : memory.servers()) {
+            fact(text, "server", server.server());
+            require((server.reading() == null) != (server.unavailable() == null), "a server either answers or does not");
+            if (server.reading() == null) {
+                fact(text, "unavailable", server.unavailable());
+                continue;
+            }
+            var reading = server.reading();
+            var room = reading.room();
+            fact(text, "reading", Long.toUnsignedString(reading.heldBytes()), Long.toUnsignedString(reading.dataLimitBytes()));
+            fact(text, "room", Long.toUnsignedString(room.bytes()), room.bound().code(), room.complete(), room.controlGroup());
+            for (var held : reading.memories()) fact(text, "memory", place(held.memory()), measured(held.held()));
+        }
+        for (var node : memory.graphNodes()) graphNode(text, node);
+        for (var branches : memory.branches()) {
+            fact(text, "branches", branches.parametrizer(), Long.toUnsignedString(branches.maxBranches()), unsignedOrNone(branches.counted()));
+            for (var uncounted : branches.uncounted()) {
+                fact(text, "uncounted", uncounted.reason().code(), Long.toUnsignedString(uncounted.partitions()), uncounted.server(), uncounted.detail());
+            }
+        }
+        for (var crowded : memory.crowded()) {
+            fact(text, "crowded", crowded.parametrizer(), crowded.partitions(), Long.toUnsignedString(crowded.maxBranches()));
+        }
+        return text.toString();
+    }
+    private static void graphNode(StringBuilder text, Nervix.GraphNodeMemory node) {
+        fact(text, "graph node", node.entityKind(), node.entity());
+        var plan = node.plan();
+        if (plan == null) {
+            fact(text, "no plan");
+        } else {
+            fact(text, "plan", unsignedOrNone(plan.requestBytes()), planned(plan.planned()), plan.basis().code(), planned(plan.maximum()));
+        }
+        totals(text, "graph node total", node.totals());
+        for (var onServer : node.servers()) {
+            fact(text, "on", onServer.server(), onServer.planned() == null ? null : planned(onServer.planned()));
+            if (onServer.holdings() == null) {
+                fact(text, "holdings", (Object) null);
+                continue;
+            }
+            fact(text, "holdings", onServer.holdings().size());
+            for (var holdings : onServer.holdings()) {
+                fact(text, "holds", place(holdings.memory()), measured(holdings.held()), Long.toUnsignedString(holdings.ownBytes()), Long.toUnsignedString(holdings.sharedBytes()));
+                for (var limited : holdings.limits()) {
+                    fact(text, "limit", limited.resource().code(), Long.toUnsignedString(limited.limitBytes()), Long.toUnsignedString(limited.copies()), Long.toUnsignedString(limited.usedBytes()), Long.toUnsignedString(limited.fullestBytes()));
+                }
+                for (var buffer : holdings.buffers()) {
+                    require((buffer.heldBytes() == null) != (buffer.boundedBy() == null), "a buffer is either measured or not");
+                    fact(text, "buffer", buffer.connector(), buffer.entity(), buffer.buffer());
+                    if (buffer.heldBytes() == null) {
+                        fact(text, "buffer bounded by", buffer.boundedBy());
+                    } else {
+                        fact(text, "buffer holds", Long.toUnsignedString(buffer.heldBytes()));
+                    }
+                }
+            }
+        }
+    }
+    private static void totals(StringBuilder text, String about, List<Nervix.MemoryTotal> totals) {
+        for (var total : totals) fact(text, about, total.memoryClass().code(), measured(total.held()));
+    }
+    /** One line that names what it is about, with every absent value as "none". */
+    private static void fact(StringBuilder text, String about, Object... values) {
+        text.append(about);
+        for (var value : values) text.append(' ').append(value == null ? "none" : value);
+        text.append('\n');
+    }
+    private static String place(Nervix.PhysicalMemory memory) {
+        var gpu = memory.gpu() == null ? "none" : memory.gpu();
+        return memory.memoryClass().code() + " " + gpu + ' ' + unsignedOrNone(memory.gpuInstance());
+    }
+    private static String measured(Nervix.MeasuredMemory held) {
+        return Long.toUnsignedString(held.bytes()) + ' ' + held.atLeast();
+    }
+    private static String unsignedOrNone(Long value) {
+        return value == null ? "none" : Long.toUnsignedString(value);
+    }
     /** A cluster status of a node that runs no graph and of one that does, read after their outcomes closed. */
     public static void clusterStatus(Nervix.Outcome refusing, Nervix.Outcome running) {
         Nervix.ClusterStatus status;

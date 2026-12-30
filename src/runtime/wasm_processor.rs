@@ -318,7 +318,7 @@ pub(super) struct WasmLiveInstance {
 impl WasmLiveInstance {
     /// Counts this branch's guest in `unit_guests`, its execution unit's figures, for as long as
     /// the guest lives.
-    fn counted_in(mut self, unit_guests: StdArc<SharedGuestTally>) -> Self {
+    pub(super) fn counted_in(mut self, unit_guests: StdArc<SharedGuestTally>) -> Self {
         self.guest.join_tally(StdArc::clone(unit_guests.value()));
         self._unit_guests = Some(unit_guests);
         self
@@ -486,6 +486,7 @@ async fn fail_messages_without_instance<C: error_stack::Context>(
         branch
             .runtime
             .handle_structured_message_error(MessageErrorHandling {
+                executor: &branch.executor,
                 routing: branch.routing_snapshot.as_deref(),
                 domain: &branch.domain,
                 node_kind,

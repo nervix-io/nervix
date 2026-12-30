@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -171,6 +171,8 @@ const AUTH_WITH_NO_SERVER_PASSWORD: ExternalOutcomeDeclaration = ExternalOutcome
 /// What the connector of a REDIS PUBSUB ingestor holds and how long it waits.
 const REDIS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
+        name: BufferName::new("reply_decoder"),
+        counting: BufferCounting::Unknown,
         holds: "the message the reply decoder is reading, counted in bytes as Redis sends it with \
                 its channel, pattern and framing, plus one 8 KiB read; nothing is read while the \
                 host asks for no batch, and a longer message is discarded as it arrives",
@@ -226,6 +228,8 @@ const _: () = assert!(
 /// What the connector of a REDIS PUBSUB emitter holds and how long it waits.
 const REDIS_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
+        name: BufferName::new("connection_pool"),
+        counting: BufferCounting::Unknown,
         holds: "connections the command pool holds",
         bound: BufferBound::Bounded {
             capacity: BufferCapacity::Setting("POOL SIZE MAX"),
