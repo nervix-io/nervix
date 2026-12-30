@@ -1623,7 +1623,7 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 
 | Capability | Declaration |
 | --- | --- |
-| Additional declared constraints | database, role, schema and warehouse each name one object exactly as Snowflake stores it, upper and lower case included<br>a Snowflake name of 1 through 255 characters, without a control character, two double quotes in a row or a backslash before a double quote<br>Written for one use: exactly one of EMITTER. |
+| Additional declared constraints | database, role, schema and warehouse each name one object exactly as Snowflake stores it, upper and lower case included<br>a Snowflake name of 1 through 255 characters, without a control character, two double quotes in a row or a backslash before a double quote<br>Written for one use, with exactly one of these blocks: EMITTER. |
 
 ### S3 client
 
@@ -1751,4 +1751,4 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 
 | Capability | Declaration |
 | --- | --- |
-| Additional declared constraints | Written for one use: exactly one of EMITTER. |
+| Additional declared constraints | Written for one use, with exactly one of these blocks: EMITTER. |

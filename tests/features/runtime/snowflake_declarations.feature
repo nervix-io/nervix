@@ -96,7 +96,7 @@ Feature: Snowflake declarations
       """
     And the last command output contains
       """
-      timeout_ms = 30000
+      timeout_ms = '30000'
       """
 
     Examples:
