@@ -6,7 +6,7 @@ HTTPS address the nodes connect to, the access tokens the run accepts, and answe
 the way back. It runs inside the pinned Python image with the standard library only, passes every
 other request and answer on unchanged, and carries out no statement itself.
 
-The runner steers it with two files of the control directory, read again for every request:
+The runner steers it with three files of the control directory, read again for every request:
 
 accepted-tokens  The names of the access tokens the front accepts now, one per line. The tokens
                  themselves are files of the token directory. A request signed in with any other
@@ -14,6 +14,9 @@ accepted-tokens  The names of the access tokens the front accepts now, one per l
 break-answers    While it exists, the front breaks the answers of most inserts, in the order of
                  BREAKS, counted for each table on its own. Only the first submission of an insert is
                  ever broken, never one that says it repeats an earlier one.
+slow-answers     While it exists, the answer of every insert that is not broken arrives late, as from a
+                 busy warehouse. The service has applied the insert by then, and the front holds its
+                 answer for SLOW_ANSWER_SECONDS.
 
 A break is one of these:
 
@@ -29,8 +32,9 @@ overdue      The service applies the insert, but every status read says that it 
              the insert had ended before, and the status read after it tells the truth.
 
 Every request leaves one line of NDJSON on standard output once it has ended, so the runner reads the
-ledger from the container's log. A line names the token by its file and never holds a token, a
-statement or a value.
+ledger from the container's log. A slow answer leaves a line of its own when the front begins to hold
+it, which tells the runner that an insert is on the wire. A line names the token by its file and never
+holds a token, a statement or a value.
 """
 
 from __future__ import annotations
@@ -57,6 +61,8 @@ STATEMENTS_PATH = "/api/v2/statements"
 BREAKS = ("lost", "cut", None, "throttled", "unavailable", None, "pending", "overdue")
 # How many status reads a pending insert answers with "still running".
 PENDING_READS = 3
+# How long the front holds a slow answer.
+SLOW_ANSWER_SECONDS = 2
 # How long the front waits for the service, which holds an unfinished statement for 45 seconds.
 SERVICE_TIMEOUT_SECONDS = 60
 # How long a connection may stay idle between two requests.
@@ -195,6 +201,12 @@ class Front:
             self.broken[operation.table] = position + 1
         return BREAKS[position % len(BREAKS)]
 
+    def hold_back(self, operation: Operation) -> None:
+        """Holds the answer of an insert while the runner asks for slow ones."""
+        if operation.table is not None and (self.control / "slow-answers").exists():
+            self.write({"kind": "held", "table": operation.table, "at_ms": wall_ms()})
+            time.sleep(SLOW_ANSWER_SECONDS)
+
     def pass_on(self, method: str, path: str, headers: dict[str, str], body: bytes) -> Answer:
         """The service's answer to a request."""
         host, port = self.service
@@ -308,7 +320,10 @@ class Request(http.server.BaseHTTPRequestHandler):
         if broken == "unavailable":
             return Answer(503, "text/html", None, None, UNAVAILABLE_PAGE)
         if broken not in ("pending", "overdue"):
-            return self.pass_on(self.path, body)
+            answer = self.pass_on(self.path, body)
+            if broken is None:
+                self.front.hold_back(operation)
+            return answer
         # The service carries the insert out by itself and answers at once that it still runs.
         answer = self.pass_on(self.path + "&async=true", body)
         self.front.keep_unfinished(operation.table, answer, PENDING_READS if broken == "pending" else None)

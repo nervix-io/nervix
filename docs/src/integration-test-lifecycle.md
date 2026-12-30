@@ -3918,8 +3918,9 @@ listening on container port `8443` mapped to a dynamic loopback port (`https://l
 The proxy presents the test certificate authority's leaf certificate for `localhost` and
 `*.nervix.test`, disables request and response buffering (`proxy_buffering off` and
 `proxy_request_buffering off`), and forwards requests without rewriting or stripping bodies or
-parameters. Unrelated suites never start the fixture, and `scripts/chaos/tool-images.sh` pins the
-same image digests for downstream Snowflake chaos scenarios.
+parameters. Unrelated suites never start the fixture. `scripts/chaos/tool-images.sh` pins the same
+Fakesnow image for the [snowflake-appends](./cluster-chaos.md#snowflake-appends) chaos scenario,
+which puts an HTTPS front of its own before it.
 
 Because Fakesnow logs nothing on startup and returns HTTP `404` on `/health`, startup readiness is
 verified through the TLS front by sending an authenticated HTTPS `POST /api/v2/statements` running

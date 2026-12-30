@@ -6524,6 +6524,13 @@ test-chaos-stopped-retry:
 test-chaos-iceberg-commit-drop:
     exec bash scripts/chaos/tests/iceberg-commit-drop-self-test.sh
 
+# Run the snowflake-appends option checks, its record generator, the certificates and tokens it makes,
+# its reading of the ledgers and of its planned steps, what counts as exercised, its verdict, and its
+# HTTPS front and tables client against a stub service, without the other external harness checks or
+# Docker.
+test-chaos-snowflake-appends:
+    exec bash scripts/chaos/tests/snowflake-appends-self-test.sh
+
 # Run the paused-subscriber option checks, its record generator, its client and transcript, the proof
 # that gossip gave the frozen node up and its strict verdict without the other external harness
 # checks.

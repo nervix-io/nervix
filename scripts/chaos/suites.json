@@ -419,6 +419,20 @@
           "run": ["iceberg-commit-drop", "--nodes", "3"]
         },
         {
+          "id": "snowflake-appends-1",
+          "shard": 8,
+          "budget_minutes": 12,
+          "note": "appends rows to two Snowflake tables through broken answers, changes of the emitters and stops; budget estimated before the first CI measurement",
+          "run": ["snowflake-appends", "--nodes", "1"]
+        },
+        {
+          "id": "snowflake-appends-3",
+          "shard": 11,
+          "budget_minutes": 15,
+          "note": "appends rows to two Snowflake tables through broken answers, moves and changes of the emitters, stops and the orderly restart of their node; budget estimated before the first CI measurement",
+          "run": ["snowflake-appends", "--nodes", "3"]
+        },
+        {
           "id": "moved-timers",
           "shard": 5,
           "budget_minutes": 12,

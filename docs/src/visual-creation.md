@@ -281,7 +281,7 @@ dependencies; the targets fall into these groups:
 | --- | --- | --- |
 | Fixed variants | Nothing | Domain pace, placement policy |
 | Domain catalogs | The domain | Schemas, each wire-schema format, parametrizers, relays, codecs, VHOSTs, signaling protocols, resources, placement members |
-| Entity references | The domain | One target for each of the 15 ingestor connector and entity pairs and each of the 21 emitter pairs, the Iceberg catalog, decoding codecs, encoding codecs |
+| Entity references | The domain | One target for each of the 15 ingestor connector and entity pairs and each of the 24 emitter pairs, the Iceberg catalog, decoding codecs, encoding codecs |
 | Record fields | The domain, then a relay, codec, parametrizer or schema | Relay fields, codec output fields, branch key fields, schema fields |
 | Compatible relays | The domain, and the parametrization or the relays already chosen where the question needs them | Ingestor relays with one parametrization or none, a processor's further inputs, output and state relays, an emitter's further inputs, state and error relays, a generator's materialized relay |
 | Versions | The domain, then a resource | Completed versions and `LATEST` |
