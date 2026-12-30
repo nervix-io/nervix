@@ -89,12 +89,12 @@ impl Arbitrary<'_> {
         };
         if self.domain == Domain::Plexus
             && let Some(policy) = &mut batch
-            && let (EmitterBatchLegality::Required {
+            && let EmitterBatchLegality::Required {
                 maximum: Some(maximum),
             }
             | EmitterBatchLegality::Optional {
                 maximum: Some(maximum),
-            }) = legality
+            } = legality
             && policy.max_size.bytes() > maximum.bytes()
         {
             policy.max_size = maximum;
