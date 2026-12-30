@@ -397,8 +397,7 @@ impl Runtime {
         owner.expiry.follow_schedule(&peers.asked);
         owner.attach_held_memory(
             &self
-                .executor()
-                .held_memory()
+                .unit_memory(&placement.unit_ref())
                 .line(nervix_models::HeldMemoryHolder::Branches),
         );
         let restored = self
@@ -502,7 +501,12 @@ impl Runtime {
         self.enforce_installed_partition_limit(&mut owner, None)?;
         self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));
         for key in owner.active_branches() {
-            self.observe_owned_branch_created(&subject.domain, &subject.parametrizer, key);
+            self.observe_owned_branch_created(
+                &subject.domain,
+                &subject.parametrizer,
+                subject.unit,
+                key,
+            );
         }
         Ok(owner)
     }

@@ -303,6 +303,13 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 		}
 		lines = append(lines, warned...)
 	}
+	if memory := outcome.DomainMemory(nil); memory != nil {
+		held, err := domainMemoryLines(memory)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, held...)
+	}
 	if status := outcome.ClusterStatus(nil); status != nil {
 		answered, err := clusterStatusLines(status)
 		if err != nil {
@@ -1032,10 +1039,14 @@ func memoryWarningLines(warnings *session.MemoryWarnings) ([]string, error) {
 		if !warnings.Crowded(crowded, index) {
 			return nil, errors.New("a crowded parametrizer is missing")
 		}
-		lines = append(lines, fmt.Sprintf("MEMORY_CROWDED parametrizer=%s partitions=%d max_branches=%d",
-			crowded.Parametrizer(), crowded.Partitions(), crowded.MaxBranches()))
+		lines = append(lines, crowdedParametrizerLine(crowded))
 	}
 	return lines, nil
+}
+
+func crowdedParametrizerLine(crowded *session.CrowdedParametrizer) string {
+	return fmt.Sprintf("MEMORY_CROWDED parametrizer=%s partitions=%d max_branches=%d",
+		crowded.Parametrizer(), crowded.Partitions(), crowded.MaxBranches())
 }
 
 // uploadLines renders one frame of a resource upload stream.

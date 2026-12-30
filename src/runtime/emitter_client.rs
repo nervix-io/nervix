@@ -49,6 +49,11 @@ impl PreparedContent for ClientPayload {
         self.payload.body.len()
     }
 
+    fn copied_bytes(&self) -> usize {
+        // The consumer reads the retained body itself.
+        0
+    }
+
     fn written(&self, _index: usize, _occurred_at: Timestamp) -> Self::Written {
         self.payload.clone()
     }

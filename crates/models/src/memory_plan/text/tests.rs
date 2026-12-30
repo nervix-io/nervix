@@ -96,6 +96,7 @@ fn run(
     PlannedUnitRun {
         range,
         branches: of_parametrizer,
+        partitions: BTreeMap::new(),
         servers: placed,
     }
 }
@@ -191,6 +192,75 @@ fn a_plan_without_partitions_shows_its_total_and_what_is_pending() {
             "for each branch of by_tenant, output to incoming: 1MiB",
             "its partitions are not known yet: 3000 branches of by_tenant in all, what each one \
              is planned to hold is pending",
+        ]
+    );
+}
+
+/// Two instances of an emitter that share three partitions of `by_tenant` out between them, gather
+/// each partition on its own and keep error records for each branch.
+#[test]
+fn an_instance_says_which_partitions_it_gathers_input_from() {
+    let served = |index, partitions, branches| PlannedUnitRun {
+        partitions: BTreeMap::from([(parametrizer(), partitions)]),
+        ..run(
+            PlannedUnitRange::Instances {
+                first: index,
+                last: index,
+            },
+            branches,
+            &[("node-1", nonzero!(1u64))],
+        )
+    };
+    let collected = PlannedHolding {
+        kind: PlannedHoldingKind::CollectedInput {
+            relay: relay("incoming"),
+        },
+        per: HeldPer::Partition {
+            parametrizer: parametrizer(),
+        },
+        limit: HoldingLimit::Bytes(MIB),
+    };
+    let failed = PlannedHolding {
+        kind: PlannedHoldingKind::ErrorOutput {
+            relay: relay("failed"),
+            buffers: nonzero!(1u64),
+        },
+        per: per_branch(),
+        limit: HoldingLimit::Bytes(MIB),
+    };
+    let sender = |holdings, runs| {
+        text(NodeMemoryPlanParts {
+            node: node(ModelKind::Emitter, "publish"),
+            request: None,
+            copies: once(),
+            holdings,
+            units: PlannedUnits::Scheduled { runs },
+        })
+    };
+    let plain = sender(
+        vec![collected.clone()],
+        vec![served(0, 2, None), served(1, 1, None)],
+    );
+    assert_eq!(
+        plain.figure,
+        "emitter publish: planned 3MiB, the most it can hold"
+    );
+    assert_eq!(
+        plain.details,
+        [
+            "for each partition of by_tenant, input collected from incoming: 1MiB",
+            "instance 0: 2 partitions of by_tenant, planned 2MiB, on node-1",
+            "instance 1: 1 partition of by_tenant, planned 1MiB, on node-1",
+        ]
+    );
+    let with_errors = sender(vec![collected, failed], vec![served(0, 2, Some(5))]);
+    assert_eq!(
+        with_errors.details,
+        [
+            "for each partition of by_tenant, input collected from incoming: 1MiB",
+            "for each branch of by_tenant, error records for failed: 1MiB",
+            "instance 0: 5 branches of by_tenant and 2 partitions of by_tenant, planned 7MiB, on \
+             node-1",
         ]
     );
 }

@@ -205,6 +205,12 @@ fn an_emitter_instance_serves_the_shares_of_the_partitions_dealt_to_it() {
                         "{declared} branches, {partitions} partitions, instance {instance} of \
                          {instances}"
                     );
+                    let dealt = layout.units_served_by(instance, instances).len();
+                    assert_eq!(
+                        shares.partitions_of_instance(instance, instances),
+                        u64::try_from(dealt).assured("a layout has fewer partitions than 2^64"),
+                        "{partitions} partitions, instance {instance} of {instances}"
+                    );
                     together += served;
                 }
                 assert_eq!(together, shares.effective_total().get());
@@ -219,11 +225,18 @@ fn an_emitter_instance_serves_the_shares_of_the_partitions_dealt_to_it() {
 fn an_instance_no_partition_is_dealt_to_serves_no_branch() {
     let layout = ResolvedParametrizerPartitions::Direct(count(5));
     let shares = BranchShares::new(total(7), layout);
-    assert_eq!(shares.of_instance(0, total(2)), 4);
-    assert_eq!(shares.of_instance(1, total(2)), 3);
-    assert_eq!(shares.of_instance(4, total(6)), 1);
-    assert_eq!(shares.of_instance(5, total(6)), 0);
-    assert_eq!(shares.of_instance(6, total(6)), 0);
+    let served = |instance, instances| {
+        let instances = total(instances);
+        (
+            shares.partitions_of_instance(instance, instances),
+            shares.of_instance(instance, instances),
+        )
+    };
+    assert_eq!(served(0, 2), (3, 4));
+    assert_eq!(served(1, 2), (2, 3));
+    assert_eq!(served(4, 6), (1, 1));
+    assert_eq!(served(5, 6), (0, 0));
+    assert_eq!(served(6, 6), (0, 0));
 }
 
 #[test]

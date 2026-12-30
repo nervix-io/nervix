@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
@@ -192,6 +192,8 @@ pub const POSTGRES_STORE_ENCODINGS: StoreEncodings = {
 /// What the connector of a POSTGRES TABLE holds and how long it waits.
 const POSTGRES_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
+        name: BufferName::new("connection_pool"),
+        counting: BufferCounting::Unknown,
         holds: "connections the pool holds",
         bound: BufferBound::Bounded {
             capacity: BufferCapacity::Setting("POOL SIZE MAX"),

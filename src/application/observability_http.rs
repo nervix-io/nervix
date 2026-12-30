@@ -5,7 +5,7 @@
 //! - **Owns.** The observability HTTP listener, the three probe paths it answers, and when a node is
 //!   ready.
 //! - **Depends on.** The handles it reads a node's start, its Raft leader, its metrics, its memory
-//!   and the memory planned for it from.
+//!   with what each graph holds of it, and the memory planned for it from.
 //! - **Must not know.** Session commands, transactions or cluster coordination.
 
 #![cfg_attr(
@@ -33,7 +33,10 @@ use super::{
     node_initialization::NodeInitialization, node_memory::NodeMemoryReader,
     public_listener::PublicListener, runtime_admission::RuntimeAdmission,
 };
-use crate::metrics::PhysicalMemorySeries;
+use crate::{
+    metrics::{MeasuredMemorySeries, PhysicalMemorySeries},
+    runtime::SampledDomains,
+};
 
 const OBSERVABILITY_LIVEZ_PATH: &str = "/livez";
 
@@ -52,20 +55,26 @@ pub(in crate::application) struct ObservedNode {
 }
 
 impl ObservedNode {
-    /// What a scrape shows: the series this node keeps, its memory as it is read for the scrape,
-    /// and the memory planned for the units it runs.
+    /// What a scrape shows: the series this node keeps, its memory and what each graph holds of it
+    /// as one reading for the scrape finds them, and the memory planned for the units it runs.
     async fn exposition(&self) -> String {
         let node = self.node_memory.node();
         let plans = ServerMemoryPlans::read(&self.consensus, node).await;
-        let reading = self.node_memory.read().await;
+        let sample = self.node_memory.sample(SampledDomains::All).await;
         let physical = PhysicalMemorySeries {
             node,
             physical_memory: self.node_memory.physical_memory(),
-            reading: &reading,
+            reading: &sample.reading,
+        };
+        let measured = MeasuredMemorySeries {
+            node,
+            held: &sample.reading.held,
+            states: &sample.states,
+            domains: &sample.domains,
         };
         self.runtime
             .metrics()
-            .prometheus_text_with_memory(&physical, &plans.series())
+            .prometheus_text_with_memory(&physical, &measured, &plans.series())
     }
 
     async fn readiness(&self) -> Readiness {

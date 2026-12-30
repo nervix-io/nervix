@@ -443,6 +443,11 @@ impl Runtime {
     ) -> Option<JoinHandle<()>> {
         let store = self.inner.state_store.as_ref()?.clone();
         self.start_changed_branch_offers(state.placement());
+        let unit = NodeUnitRef::new(state.placement().entity().node, state.placement().unit);
+        let counters = self.unit_quiesce_counters(&state.placement().domain, unit);
+        // What a save reserves counts for the branch's unit, whose executor every branch of the
+        // unit shares. A hold of the unit admits a save no differently.
+        let executor = self.unit_executor(&counters);
         let mut cadence = SnapshotCadence::new(self.state_snapshot_interval(), Instant::now());
         let runtime = self.clone();
         let mut shutdown_rx = shutdown_tx.subscribe();
@@ -472,8 +477,7 @@ impl Runtime {
                 let unsaved = state.holds_unsaved_publication();
                 let published = state.published_revision();
                 if unsaved && state.persists_promptly() && prompt_save_failed != Some(published) {
-                    let executor = &runtime.inner.executor;
-                    if !runtime.persist_branch_state(&state, &store, executor, &reporter).await {
+                    if !runtime.persist_branch_state(&state, &store, &executor, &reporter).await {
                         prompt_save_failed = Some(published);
                     }
                     continue;
@@ -503,8 +507,9 @@ impl Runtime {
                                     "failed to publish branch state during shutdown"
                                 );
                             }
-                            let saved =
-                                runtime.persist_stopped_branch_state(&state, &store, &reporter).await;
+                            let saved = runtime
+                                .persist_stopped_branch_state(&state, &store, &executor, &reporter)
+                                .await;
                             // Only a last write that holds everything the branch changed answers
                             // a sync. After any other the sync looks the unit up again. The rows of
                             // an event that was cut off can have left without what it changed.
@@ -519,8 +524,9 @@ impl Runtime {
                         }
                     }
                     _ = runtime_stopping.cancelled() => {
-                        let _saved =
-                            runtime.persist_stopped_branch_state(&state, &store, &reporter).await;
+                        let _saved = runtime
+                            .persist_stopped_branch_state(&state, &store, &executor, &reporter)
+                            .await;
                         break;
                     }
                     () = &mut changed => {}
@@ -547,12 +553,11 @@ impl Runtime {
                         sleep_until(save_at.unwrap_or(now))
                     ), if save_at.is_some() => {
                         cadence.saved(Instant::now());
-                        let executor = &runtime.inner.executor;
                         let _saved =
-                            runtime.persist_branch_state(&state, &store, executor, &reporter).await;
+                            runtime.persist_branch_state(&state, &store, &executor, &reporter).await;
                     }
                     due = asked.asked(), if !is_ending() => {
-                        let executor = saves.executor(&runtime.inner.executor);
+                        let executor = saves.executor(&executor);
                         let ended = runtime
                             .save_branch_for_sync(
                                 &state,
@@ -650,17 +655,18 @@ impl Runtime {
             .await
     }
 
-    /// Write what a branch that has stopped published last, and offer the checkpoint to its
-    /// replicas. Answers whether that publication is saved.
+    /// Write what a branch that has stopped published last, encoding it through `executor`, and
+    /// offer the checkpoint to its replicas. Answers whether that publication is saved.
     pub(super) async fn persist_stopped_branch_state<R: SnapshotFailureReporter>(
         &self,
         state: &PublishedBranchState,
         store: &Arc<RuntimeStateStore>,
+        executor: &nervix_execution::Executor,
         reporter: &R,
     ) -> bool {
         self.wait_for_slow_last_write(state.placement()).await;
         let persisted = self
-            .write_published_branch_state(state, store, &self.inner.executor)
+            .write_published_branch_state(state, store, executor)
             .await;
         match persisted {
             Ok(Some(lsm)) => {
@@ -739,7 +745,7 @@ impl Runtime {
         let mut cadence = SnapshotCadence::new(self.state_snapshot_interval(), Instant::now());
         let mut parameters = self.cluster_parameter_installs();
         let runtime = self.clone();
-        let executor = self.inner.executor.clone();
+        let executor = self.executor_for_unit(&state.read().placement().unit_ref());
         let domain = state.read().placement().domain.clone();
         let saves = UnitSaves::default();
         let asked_executor = saves.executor(&executor);

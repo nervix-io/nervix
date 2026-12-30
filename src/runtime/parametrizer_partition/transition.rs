@@ -945,6 +945,7 @@ impl Runtime {
                 BranchDecisionKind::Create => self.observe_owned_branch_created(
                     &owner.subject.domain,
                     &owner.subject.parametrizer,
+                    owner.subject.unit,
                     &changed_key,
                 ),
                 BranchDecisionKind::Remove => self.observe_owned_branch_removed(

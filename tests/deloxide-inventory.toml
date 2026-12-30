@@ -8348,6 +8348,16 @@ scenario = "An inferencer descriptor with a foreign branch field is refused by p
 selections = ["deloxide-stress-restore"]
 
 [[owner]]
+gap = "A guest's limiter takes the tracked lock of its unit's figures once when the guest starts, once for each growth Wasmtime asks for and once when the guest ends, and an observer takes it once to copy them. No other lock is taken under it and nothing awaits under it. These workloads start, reset, hand over and end guests; none of them forces an observer's read into the moment a guest of the same unit grows."
+path = "crates/nervix-wasm/src/lib.rs"
+workloads = [
+  "scenario.processor-partitions-wasm",
+  "stress.processor-partitions-wasm",
+  "scenario.wasm-large-handoff",
+  "stress.wasm-large-handoff",
+]
+
+[[owner]]
 gap = "The new per-template client/server cache mutex serializes one bounded config clone and provider replacement. Public outward TLS policy scenarios and the production-owner Shuttle check cover policy/capture behavior in ordinary and modeled modes. Diagnostic campaigns are deliberately unrun under the live Task Execution Template's temporary Deloxide CI/local cost policy; no tracked-lock execution evidence is claimed."
 path = "crates/tls/src/lib.rs"
 workloads = []

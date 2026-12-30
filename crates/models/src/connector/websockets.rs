@@ -52,8 +52,8 @@ pub const WEBSOCKETS_CONTROL_FRAME_BUDGET: Duration = Duration::from_secs(1);
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     entity_union::connector_ingestors,
 };
@@ -121,6 +121,8 @@ pub struct WebsocketsConnectionIngestor {
 const WEBSOCKETS_CONNECTION_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("signaling_frames"),
+            counting: BufferCounting::Unknown,
             holds: "accepted signaling frames retained for ingestor reads",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(
@@ -131,6 +133,8 @@ const WEBSOCKETS_CONNECTION_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("handoff_frame"),
+            counting: BufferCounting::Unknown,
             holds: "one accepted frame waiting for handoff room",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("max_message_size bytes (default 67108864)"),
@@ -138,6 +142,8 @@ const WEBSOCKETS_CONNECTION_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("read_ahead"),
+            counting: BufferCounting::Unknown,
             holds: "one data frame read while the host holds the ingestor's loop, which keeps the \
                     connection answering pings",
             bound: BufferBound::Bounded {
@@ -146,6 +152,8 @@ const WEBSOCKETS_CONNECTION_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("message_assembly"),
+            counting: BufferCounting::Unknown,
             holds: "the incoming message assembled by the transport, beside the frame being read, \
                     which is copied once out of the read buffer",
             bound: BufferBound::Bounded {
@@ -157,6 +165,8 @@ const WEBSOCKETS_CONNECTION_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("write_buffer"),
+            counting: BufferCounting::Unknown,
             holds: "outgoing frames the transport has not written yet: signaling messages, pings, \
                     pong replies and the Close",
             bound: BufferBound::Bounded {
@@ -213,6 +223,8 @@ const WEBSOCKETS_CONNECTION_BOUNDS: DeclaredBounds = DeclaredBounds {
 const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: BufferName::new("request_head"),
+            counting: BufferCounting::SharedListener,
             holds: "the upgrade request head",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::NodeSetting("public-listener-http1-max-header-bytes"),
@@ -220,6 +232,8 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("header_lines"),
+            counting: BufferCounting::SharedListener,
             holds: "the header lines of the upgrade request head",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::NodeSetting("public-listener-http1-max-headers"),
@@ -227,6 +241,8 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("frame_payload"),
+            counting: BufferCounting::WithHolder,
             holds: "an incoming frame payload, per session",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::ClusterParameter(
@@ -236,6 +252,8 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("message_assembly"),
+            counting: BufferCounting::WithHolder,
             holds: "an incoming message assembled from frames, per session",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::ClusterParameter(
@@ -245,6 +263,8 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("received_data"),
+            counting: BufferCounting::WithHolder,
             holds: "incoming endpoint WebSocket data, including frame and assembly buffers, \
                     across all connections on the node",
             bound: BufferBound::Bounded {
@@ -253,6 +273,8 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("write_buffer"),
+            counting: BufferCounting::Unknown,
             holds: "outgoing frames collected before a write, per session",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::NodeSetting(
@@ -262,6 +284,8 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("unresolved_frames"),
+            counting: BufferCounting::NoData,
             holds: "unresolved data frames under MODE ACK, per node and ingestor",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("MODE ACK MAX"),
@@ -269,6 +293,8 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("pause_buffer"),
+            counting: BufferCounting::WithHolder,
             holds: "data frames and their metadata retained during a pause, per node and ingestor",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("ON QUIESCE BUFFER MAX SIZE"),
@@ -276,6 +302,8 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("waiting_frame"),
+            counting: BufferCounting::WithHolder,
             holds: "a data frame under MODE ACK waiting for its paused or restarting ingestor",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
@@ -286,6 +314,8 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("waiting_frame"),
+            counting: BufferCounting::WithHolder,
             holds: "a data frame under MODE NO ACK waiting for its restarting ingestor",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
@@ -296,6 +326,8 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("next_message"),
+            counting: BufferCounting::WithHolder,
             holds: "a message read as the previous frame enters the graph",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {

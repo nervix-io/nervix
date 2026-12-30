@@ -312,11 +312,12 @@ impl EndpointWebsocketConnection {
             }
         };
         let io = TokioIo::new(upgraded);
+        let counting = self.route.intake_executor();
         let mut websocket = EndpointWebsocket::new(
             io,
             config,
             maximum_receive_bytes,
-            runtime.executor().clone(),
+            counting.unwrap_or_else(|| runtime.executor().clone()),
             self.answers.clone(),
         );
         let mut websocket = WebsocketSessionSocket::new(&mut websocket);
@@ -755,9 +756,10 @@ async fn dispatch_http_request(
         if let Some(refusal) = route.refusal() {
             return Ok(endpoint_dispatch_response(refusal));
         }
+        let counting = route.intake_executor();
         let body = match super::listener_input::collect(
             request.body_mut(),
-            runtime.executor(),
+            counting.as_ref().unwrap_or(runtime.executor()),
             &accounting,
             &answers,
         )

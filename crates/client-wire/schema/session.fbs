@@ -2375,12 +2375,19 @@ table NoDeclaredLimit {
 }
 union HoldingLimit { DeclaredLimit, NoDeclaredLimit }
 
+/// A unit holds it once, whatever it serves.
+table HeldPerUnit {}
+/// A unit holds it for each branch of the parametrizer it serves.
+table HeldPerBranch { parametrizer: string (required); }
+/// A unit holds it for each partition of the parametrizer it reads, whatever branches it has.
+table HeldPerPartition { parametrizer: string (required); }
+/// How often one unit of a graph node holds something.
+union HeldPer { HeldPerUnit, HeldPerBranch, HeldPerPartition }
+
 /// One thing a graph node holds in memory between the batches it works on.
 table PlannedHolding {
   kind: PlannedHoldingKind (required);
-  /// The parametrizer for each of whose branches a unit holds this. Absent when a unit holds it
-  /// once, whatever it serves.
-  for_each_branch_of: string;
+  per: HeldPer (required);
   /// The most one piece takes.
   limit: HoldingLimit (required);
 }
@@ -2404,6 +2411,12 @@ table ServedBranches {
   branches: ulong;
 }
 
+/// How many partitions of one parametrizer a unit reads.
+table ReadPartitions {
+  parametrizer: string (required);
+  partitions: ulong;
+}
+
 /// How many units of a range one server runs.
 table UnitsOnServer {
   server: string (required);
@@ -2413,11 +2426,15 @@ table UnitsOnServer {
   added: ulong;
 }
 
-/// Consecutive units that serve the same number of branches, so each of them is planned alike.
+/// Consecutive units that serve the same number of branches and read the same number of partitions,
+/// so each of them is planned alike.
 table PlannedUnitRun {
   range: PlannedUnitRange (required);
   /// In strictly ascending parametrizer order.
   branches: [ServedBranches] (required);
+  /// Of each parametrizer the node holds something for each partition of, in strictly ascending
+  /// parametrizer order.
+  partitions: [ReadPartitions] (required);
   /// The servers that run these units, in strictly ascending server order. Several of them run the
   /// same unit when it is one that every server runs. Units no server runs are missing here.
   servers: [UnitsOnServer] (required);
@@ -2433,8 +2450,8 @@ table ScheduledUnits {
 table UnitsAwaitingPartitions {
   /// How many units the node runs as, when its statement fixes that. Non-zero.
   units: ulong = null;
-  /// The MAX BRANCHES of each parametrizer the node works with, in strictly ascending parametrizer
-  /// order.
+  /// The MAX BRANCHES of each parametrizer whose branches the node's plan counts, in strictly
+  /// ascending parametrizer order.
   branches: [ServedBranches] (required);
 }
 union PlannedUnits { ScheduledUnits, UnitsAwaitingPartitions }
@@ -2531,6 +2548,213 @@ table MemoryWarnings {
   awaiting: [AwaitingMemory] (required);
   /// The parametrizers whose input has more partitions than MAX BRANCHES.
   crowded: [CrowdedParametrizer] (required);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The memory of a domain
+// ---------------------------------------------------------------------------------------------
+//
+// What DESCRIBE DOMAIN reports: what is planned for the domain's graph, beside what each of its
+// servers measured when the node that answered asked it. A measurement never stands in for a plan,
+// and a plan never for a measurement. Only what a server measured travels, so every reader works
+// the other figures out alike:
+//
+// * What a graph node holds in one physical memory of a server is its own bytes and its shared
+//   bytes together. It is `at_least` that much while a buffer of its connector is not measured.
+// * What it holds in a class of memory, on one server or on several, is the sum of those. Limits of
+//   one resource become one: their bytes and copies add up, and the fullest copy is the fullest of
+//   them all. So do buffers of one name: their bytes add up, and the buffer is not measured as soon
+//   as one of them is not.
+// * What the domain holds in one physical memory of a server is its entry in `memories`, never the
+//   sum of its graph nodes. Memory that several of them keep counts for each of them, and once for
+//   the domain.
+// * What the domain holds in a class of memory on the whole cluster is the sum of `memories` over
+//   the servers that answered. It is `at_least` that much when one of those figures is, or when a
+//   server gave no answer.
+// * A server that answered and that a plan names holds nothing for the graph node when it lists
+//   nothing for it.
+//
+// All the bytes and copies that one report counts add up to less than 2^64, so a reader can add any
+// of them.
+
+/// Bytes that were measured.
+struct MeasuredMemory {
+  /// The bytes that were measured.
+  known_bytes: ulong;
+  /// Something the figure stands for was not measured, so there are known_bytes or more.
+  at_least: bool;
+}
+
+/// The RAM of a server, which a GPU without memory of its own uses too.
+table ServerRam {}
+/// The memory of a GPU that is not divided into partitions.
+table WholeGpuMemory {
+  /// The permanent identifier the driver gives the GPU: `GPU-` and a UUID.
+  gpu: string (required);
+}
+/// The memory the hardware gives one GPU instance of a divided GPU.
+table GpuInstanceMemory {
+  /// The permanent identifier the driver gives the GPU: `GPU-` and a UUID.
+  gpu: string (required);
+  /// The number the driver gives the GPU instance.
+  instance: uint;
+}
+/// One physical memory of a server. In a list, the RAM comes first, then the whole GPUs in order of
+/// their identifiers, then the GPU instances in order of their GPUs' identifiers and their numbers.
+union PhysicalMemory { ServerRam, WholeGpuMemory, GpuInstanceMemory }
+
+/// What a domain holds in one physical memory of a server. Every allocation counts once, however
+/// many graph nodes keep it.
+table PhysicalHoldings {
+  memory: PhysicalMemory (required);
+  measured: MeasuredMemory (required);
+}
+
+/// A part of what a graph node holds that has a limit of its own in each running copy.
+enum LimitedResource : ubyte {
+  /// The rows a window retains and what it keeps to aggregate them, by its MAX STATE SIZE.
+  WindowState,
+  /// The tensors an inferencer carries from message to message, by the shapes it declares.
+  CarriedState,
+  /// The linear memory of a WASM guest, by its MAX MEMORY.
+  GuestMemory,
+  /// The tables of a WASM guest, by its MAX TABLE ELEMENTS.
+  GuestTables
+}
+
+/// How the running copies of a graph node on one server use a resource that each has a limit for.
+/// The copies take what the graph node itself counts against the limit. A window also sets room
+/// aside there, so it can take more than it holds.
+table LimitedUse {
+  /// Required.
+  resource: LimitedResource = null;
+  /// The most one running copy may take of it.
+  limit_bytes: ulong;
+  /// How many copies run.
+  copies: ulong;
+  /// What all of them take.
+  used_bytes: ulong;
+  /// What the fullest of them takes, which is the figure to hold against the limit.
+  fullest_bytes: ulong;
+}
+
+/// The bytes in the buffer are counted. A buffer that holds nothing counts zero.
+table MeasuredBuffer { bytes: ulong; }
+/// Nobody counts the bytes in the buffer.
+table UnmeasuredBuffer {
+  /// What the connector declares about how much the buffer takes. It is no measurement, and often
+  /// not even a number of bytes. Display text only.
+  bounded_by: string (required);
+}
+union BufferMeasurement { MeasuredBuffer, UnmeasuredBuffer }
+
+/// A buffer the connector of an ingestor or emitter keeps between its external system and the
+/// graph.
+table ConnectorBuffer {
+  /// The connector, such as `PULSAR`.
+  connector: string (required);
+  /// The connector's entity, such as `TOPIC`.
+  entity: string (required);
+  /// The name the entity gives the buffer, such as `receive_queue`.
+  buffer: string (required);
+  measurement: BufferMeasurement (required);
+}
+
+/// What a graph node holds in one physical memory of a server, all of its units there together.
+table GraphNodeHoldings {
+  node: NodeRef (required);
+  memory: PhysicalMemory (required);
+  /// What nothing else holds: its running parts, its private state, the buffers of its connector
+  /// that are measured, and the room its work has reserved.
+  own_bytes: ulong;
+  /// What it keeps by reference, such as the batches it has yet to pass on and the rows its state
+  /// retains. Every graph node that keeps the same memory counts all of it, the last one included.
+  shared_bytes: ulong;
+  /// Each resource with a limit of its own, once, in the order LimitedResource declares them.
+  limited: [LimitedUse] (required);
+  /// The buffers of its connector that have a size of their own to show or to miss, in the order
+  /// the entity declares them.
+  buffers: [ConnectorBuffer] (required);
+}
+
+/// The server answered.
+table DomainHoldings {
+  /// What the server read of its memory, for every domain together.
+  node: NodeMemoryReading (required);
+  /// Each physical memory of the server that the domain uses, once, in the order of
+  /// PhysicalMemory.
+  memories: [PhysicalHoldings] (required);
+  /// Every graph node that runs a unit on the server or still holds something there, once for each
+  /// physical memory, in strictly ascending order of its kind's text, such as `window_processor`,
+  /// then of its name, then of the memory.
+  nodes: [GraphNodeHoldings] (required);
+}
+/// The server gave no answer, although it runs a part of the graph or may hold something for it.
+/// What it answered before is not kept.
+table DomainHoldingsUnavailable {
+  /// Why, as the node that answered describes it. Display text only.
+  reason: string (required);
+  /// The graph nodes whose rows it keeps in memory as a replica. No plan names a server for that, so
+  /// what each of them holds there is missing beside what their planned servers hold. In strictly
+  /// ascending order of the kind's text, then of the name.
+  replicas: [NodeRef] (required);
+}
+union ServerDomainMemory { DomainHoldings, DomainHoldingsUnavailable }
+table DomainMemoryOnServer {
+  server: string (required);
+  memory: ServerDomainMemory (required);
+}
+
+/// No server runs the partition.
+table PartitionWithoutServer {}
+/// The server that runs the partition gave no answer.
+table PartitionUnanswered {
+  server: string (required);
+  /// Why, as the node that answered describes it. Display text only.
+  reason: string (required);
+}
+/// The server that runs the partition has yet to install it as the committed schedule has it.
+table PartitionNotInstalled { server: string (required); }
+/// Why nobody counted the branches of a partition. In a list, the partitions without a server come
+/// first, then those of the servers that gave no answer, then those that are not installed, each in
+/// order of the servers' names and then of the reasons.
+union UncountedReason { PartitionWithoutServer, PartitionUnanswered, PartitionNotInstalled }
+/// Partitions whose branches nobody counted, for one reason.
+table UncountedPartitions {
+  because: UncountedReason (required);
+  /// Non-zero.
+  partitions: ulong;
+}
+/// No branch runs while the domain is stopped.
+table NoBranchRuns {}
+table CountedBranches {
+  /// The branches of every partition whose owner counted them.
+  counted: ulong;
+  /// Why nobody counted the others, each reason once, in the order of UncountedReason. Empty when
+  /// every branch was counted.
+  uncounted: [UncountedPartitions] (required);
+}
+union LiveBranchCount { NoBranchRuns, CountedBranches }
+/// The branches that live under one parametrizer, beside the most it declares.
+table LiveBranches {
+  parametrizer: string (required);
+  /// The MAX BRANCHES the parametrizer declares. Non-zero.
+  max_branches: ulong;
+  count: LiveBranchCount (required);
+}
+
+/// The memory of a domain's graph: what is planned for it and what it holds.
+table DomainMemory {
+  /// The plan of every graph node that something is planned for, each node once, in the order the
+  /// graph is planned.
+  plans: [NodeMemoryPlan] (required);
+  /// The parametrizers whose input has more partitions than MAX BRANCHES.
+  crowded: [CrowdedParametrizer] (required);
+  /// Every parametrizer of the domain, in strictly ascending order.
+  branches: [LiveBranches] (required);
+  /// Every server that runs a part of the graph or holds something for it, in strictly ascending
+  /// order.
+  servers: [DomainMemoryOnServer] (required);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3079,6 +3303,9 @@ table CommandOutcome {
   /// a server or is not known yet. The command succeeded all the same, and the message renders it
   /// too.
   memory_warnings: MemoryWarnings;
+  /// Present when the command was DESCRIBE DOMAIN: what is planned for the domain's graph and what
+  /// every server holds for it. Absent when the graph cannot be planned, which the message says.
+  domain_memory: DomainMemory;
 }
 
 table TransactionAttached {

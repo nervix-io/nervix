@@ -58,9 +58,8 @@ impl MemoryWarnings {
                 self.owner
                     .crowded()
                     .iter()
-                    .map(|crowded| CrowdedParametrizer {
-                        crowded: crowded.clone(),
-                    }),
+                    .cloned()
+                    .map(CrowdedParametrizer::new),
             )
         })
     }
@@ -78,21 +77,15 @@ impl ServerShortfall {
     }
 
     fn room(&self) -> Result<MemoryRoom, Error> {
-        crate::errors::guarded_value(None, || MemoryRoom {
-            room: self.shortfall.room().clone(),
-        })
+        crate::errors::guarded_value(None, || MemoryRoom::new(self.shortfall.room().clone()))
     }
 
     fn planned(&self) -> Result<PlannedMemory, Error> {
-        crate::errors::guarded_value(None, || PlannedMemory {
-            planned: self.shortfall.planned(),
-        })
+        crate::errors::guarded_value(None, || PlannedMemory::new(self.shortfall.planned()))
     }
 
     fn short_by(&self) -> Result<PlannedMemory, Error> {
-        crate::errors::guarded_value(None, || PlannedMemory {
-            planned: self.shortfall.short_by(),
-        })
+        crate::errors::guarded_value(None, || PlannedMemory::new(self.shortfall.short_by()))
     }
 
     fn nodes(&self) -> Result<RArray, Error> {
@@ -110,11 +103,15 @@ impl ServerShortfall {
 
 #[derive(DataTypeFunctions, TypedData)]
 #[magnus(class = "Nervix::Client::MemoryRoom", free_immediately)]
-struct MemoryRoom {
+pub(crate) struct MemoryRoom {
     room: host::MemoryRoom,
 }
 
 impl MemoryRoom {
+    pub(crate) fn new(room: host::MemoryRoom) -> Self {
+        Self { room }
+    }
+
     fn bytes(&self) -> Result<u64, Error> {
         crate::errors::guarded_value(None, || self.room.bytes())
     }
@@ -152,9 +149,7 @@ impl NodeShortfall {
     }
 
     fn planned(&self) -> Result<PlannedMemory, Error> {
-        crate::errors::guarded_value(None, || PlannedMemory {
-            planned: self.node.planned(),
-        })
+        crate::errors::guarded_value(None, || PlannedMemory::new(self.node.planned()))
     }
 
     fn basis(&self) -> Result<i32, Error> {
@@ -182,9 +177,7 @@ impl AwaitingMemory {
     }
 
     fn planned(&self) -> Result<PlannedMemory, Error> {
-        crate::errors::guarded_value(None, || PlannedMemory {
-            planned: self.awaiting.planned(),
-        })
+        crate::errors::guarded_value(None, || PlannedMemory::new(self.awaiting.planned()))
     }
 
     fn basis(&self) -> Result<i32, Error> {
@@ -194,11 +187,15 @@ impl AwaitingMemory {
 
 #[derive(DataTypeFunctions, TypedData)]
 #[magnus(class = "Nervix::Client::CrowdedParametrizer", free_immediately)]
-struct CrowdedParametrizer {
+pub(crate) struct CrowdedParametrizer {
     crowded: host::CrowdedParametrizer,
 }
 
 impl CrowdedParametrizer {
+    pub(crate) fn new(crowded: host::CrowdedParametrizer) -> Self {
+        Self { crowded }
+    }
+
     fn parametrizer(&self) -> Result<&str, Error> {
         crate::errors::guarded_value(None, || self.crowded.parametrizer())
     }
@@ -214,11 +211,15 @@ impl CrowdedParametrizer {
 
 #[derive(DataTypeFunctions, TypedData)]
 #[magnus(class = "Nervix::Client::PlannedMemory", free_immediately)]
-struct PlannedMemory {
+pub(crate) struct PlannedMemory {
     planned: host::PlannedMemory,
 }
 
 impl PlannedMemory {
+    pub(crate) fn new(planned: host::PlannedMemory) -> Self {
+        Self { planned }
+    }
+
     fn bytes(&self) -> Result<u64, Error> {
         crate::errors::guarded_value(None, || self.planned.bytes())
     }

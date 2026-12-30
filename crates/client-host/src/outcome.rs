@@ -192,6 +192,16 @@ impl Outcome {
             .map(crate::MemoryWarnings::new)
     }
 
+    /// What a `DESCRIBE DOMAIN` found the graph to hold on every server, beside what is planned for
+    /// it, retained independently of this outcome. `None` for every other command, and when the plan
+    /// of the graph could not be calculated, which the message says.
+    pub fn domain_memory(&self) -> Option<crate::DomainMemory> {
+        self.outcome
+            .domain_memory
+            .as_deref()
+            .map(crate::DomainMemory::new)
+    }
+
     /// What a cluster status says of the node that answered it, retained independently of this
     /// outcome. `None` for every other command.
     pub fn cluster_status(&self) -> Option<crate::ClusterStatus> {

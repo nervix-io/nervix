@@ -364,20 +364,21 @@ struct PendingStateView {
 }
 
 impl PendingStateMemory {
-    fn new(runtime: &Runtime, node: DomainNodeRef) -> Self {
+    fn new(runtime: &Runtime, unit: DomainNodeUnitRef) -> Self {
         let view = StdArc::new(ArcSwapOption::<PendingStateView>::empty());
         let read = view.clone();
-        let observation = runtime
-            .inner
-            .state_memory
-            .observe(Some(node), move |memory| {
+        let private = runtime.state_line(&unit).hold(0);
+        let observation = runtime.unit_state_observations(unit).observe(
+            super::state_memory::StateReading::Waiting,
+            move |memory| {
                 if let Some(view) = read.load_full() {
                     view.rows.measure_memory(memory);
                 }
-            });
+            },
+        );
         Self {
             view,
-            private: super::state_memory::line(runtime.executor()).hold(0),
+            private,
             _observation: observation,
         }
     }
@@ -443,13 +444,14 @@ impl BranchCommands {
                 ModelKind::Reorderer | ModelKind::Correlator
             )
             .then(|| {
+                let node = DomainNodeRef::node_in(
+                    context.domain.clone(),
+                    branch.owner.node.kind,
+                    identity.processor.clone(),
+                );
                 PendingStateMemory::new(
                     &context.runtime_handle,
-                    DomainNodeRef::node_in(
-                        context.domain.clone(),
-                        branch.owner.node.kind,
-                        identity.processor.clone(),
-                    ),
+                    DomainNodeUnitRef::new(node, branch.owner.unit),
                 )
             }),
         }

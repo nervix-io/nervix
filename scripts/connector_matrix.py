@@ -124,7 +124,9 @@ def mirror(surface, side, row, notes):
 
 def bounds_rows(bounds):
     """The rows that state what an entity's connector holds and how long it waits."""
-    buffers = "\n".join(f"{buffer['holds']}: {buffer['bound']}" for buffer in bounds["buffers"])
+    buffers = "\n".join(
+        f"`{buffer['name']}` ({buffer['counting']}): {buffer['holds']}: {buffer['bound']}"
+        for buffer in bounds["buffers"])
     waits = "\n".join(f"{wait['wait']}: {wait['bound']}" for wait in bounds["waits"])
     checks = "\n".join(f"`STALLED PEER {key}`" for key in bounds["deadline_keys"])
     return [

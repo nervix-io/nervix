@@ -132,7 +132,10 @@ async fn codec_request(runtime: &Runtime, binding: &EndpointIngestBinding) -> Ac
     let mut runs = Vec::new();
     loop {
         nervix_primitives::task::consume_budget().await;
-        match decoding.next(runtime, &mut collector).await {
+        match decoding
+            .next(runtime, intake.context.handles.executor(), &mut collector)
+            .await
+        {
             Ok(DecodeEvent::Run { messages, .. }) => runs.push(IngestRun {
                 metadata,
                 acks: root.attached(),

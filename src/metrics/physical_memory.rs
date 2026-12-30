@@ -36,7 +36,7 @@ const NANOS_PER_SECOND: f64 = 1e9;
     nervix_lint,
     nervix::constant(fixed, reason = "Prometheus writes a state that holds as one")
 )]
-const HOLDS: f64 = 1.0;
+pub(super) const HOLDS: f64 = 1.0;
 
 /// What bounds the room in a physical memory, as the `bound` label names it. A control group's path
 /// is no label: the inspection names the group.
@@ -78,10 +78,10 @@ impl From<&MemoryFigure> for Bound {
     }
 }
 
-/// Whether every figure of a bound was read.
+/// Whether something has a measured figure: every figure of a bound, or the bytes in a buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr)]
 #[strum(serialize_all = "snake_case")]
-enum MeasurementState {
+pub(super) enum MeasurementState {
     Measured,
     Unknown,
 }
@@ -317,7 +317,7 @@ pub(super) fn gauges(
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::{collections::BTreeMap, num::NonZeroU64};
 
     use nervix_models::{
         ClusterNodeIncarnation, ControlGroup, ControlGroupHierarchy, ControlGroupMemory, GpuUuid,
@@ -325,7 +325,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::metrics::{PlannedMemorySeries, RuntimeMetrics};
+    use crate::metrics::{MeasuredMemorySeries, PlannedMemorySeries, RuntimeMetrics};
 
     const GIB: u64 = 1 << 30;
 
@@ -361,12 +361,19 @@ mod tests {
         }
     }
 
-    /// A server that runs no part of a graph.
-    fn unplanned(node: &ClusterNodeName) -> PlannedMemorySeries<'_> {
-        PlannedMemorySeries {
-            node,
+    /// The text of one scrape of a server that runs no part of a graph.
+    fn text_of(metrics: &RuntimeMetrics, physical: &PhysicalMemorySeries<'_>) -> String {
+        let measured = MeasuredMemorySeries {
+            node: physical.node,
+            held: &physical.reading.held,
+            states: &BTreeMap::new(),
+            domains: &BTreeMap::new(),
+        };
+        let planned = PlannedMemorySeries {
+            node: physical.node,
             domains: Vec::new(),
-        }
+        };
+        metrics.prometheus_text_with_memory(physical, &measured, &planned)
     }
 
     /// Every series of a physical memory in one scrape's text, comments left out.
@@ -381,8 +388,8 @@ mod tests {
             physical_memory,
             reading,
         };
-        let text = metrics.prometheus_text_with_memory(&physical, &unplanned(&node));
-        text.lines()
+        text_of(metrics, &physical)
+            .lines()
             .filter(|line| line.starts_with("nervix_physical_memory_"))
             .map(str::to_string)
             .collect()
@@ -529,8 +536,7 @@ mod tests {
             physical_memory: &[host(Some(bytes(64)))],
             reading: &reading(Measured::Value(Vec::new())),
         };
-        let text =
-            RuntimeMetrics::default().prometheus_text_with_memory(&physical, &unplanned(&node));
+        let text = text_of(&RuntimeMetrics::default(), &physical);
         let mut families = Vec::new();
         for line in text.lines() {
             if let Some(family) = line.strip_prefix("# TYPE ") {

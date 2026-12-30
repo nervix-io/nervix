@@ -66,6 +66,7 @@ impl AcknowledgementKeepalive for WasmCallbackHolds {
 #[derive(Clone, Copy)]
 struct WasmCallbackReporting<'a> {
     runtime: &'a Runtime,
+    executor: &'a Executor,
     domain: &'a DomainName,
     node_kind: ModelKind,
     processor: &'a ModelName,
@@ -85,6 +86,7 @@ impl<'a> WasmCallbackReporting<'a> {
     ) -> Self {
         Self {
             runtime: &branch.runtime,
+            executor: &branch.executor,
             domain: &branch.domain,
             node_kind,
             processor,
@@ -118,6 +120,7 @@ impl<'a> WasmCallbackReporting<'a> {
             );
             self.runtime
                 .handle_structured_message_error(MessageErrorHandling {
+                    executor: self.executor,
                     routing: self.routing,
                     domain: self.domain,
                     node_kind: self.node_kind,
