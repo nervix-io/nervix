@@ -442,18 +442,20 @@ itself, which leaves nothing changed:
 | Refused `InvalidStatement` | The start does not name exactly one `RESTORE` statement. |
 | Refused `SizeMismatch` | The chunks add up to more, or fewer, bytes than the start declares. |
 | Refused `DigestMismatch` | The archive's bytes do not have the digest the start declares. |
-| Refused `QuotaExceeded` | The archive is larger than the leader's whole staging quota, or the leader's staging area cannot hold it now. |
+| Refused `QuotaExceeded` | The archive is larger than the leader's whole staging area, or that area had no room for it before the retry validity of the execution reference ended. |
 | Refused `StagingFailed` | The leader could not write the archive to its staging area. |
 | A redirect outcome | The node is not the leader. |
 | An outcome at once | A restore under the reference already finished, which answers with its recorded outcome, or still applies on this node, which answers `OutcomeUnknown` with the `StillApplying` cause. |
 | The restore's outcome | The archive arrived, and the restore was refused, failed at a step, or completed. |
 
-A refusal is not recorded: sending the stream again stages the archive again. The leader stages
-the archive only as fast as the client sends it and refuses, rather than queues, an archive its
-staging area cannot hold now. The call is not bounded by the request timeout, because an archive
-may take far longer to send than a command takes to run; the Rust client bounds each frame by it
-instead, and then the wait for the reply once the last frame was sent. A call that ends before the
-last frame arrived changes nothing and releases what the leader staged for it. Once the whole
+A refusal is not recorded: sending the stream again stages the archive again. While the leader's
+staging area has no room for the archive, the leader reads no chunk and the stream waits; after that
+it stages the archive as fast as the client sends it. The call is not bounded by the request
+timeout, because an archive may take far longer to send than a command takes to run; the Rust client
+bounds each frame by it instead, and then the wait for the reply once the last frame was sent. When
+such a bound ends a call that waits for room, the client sends the stream again and waits again. A
+call that ends before the last frame arrived changes nothing and releases what the leader staged for
+it. Once the whole
 archive arrived, the restore goes on without the call.
 [Backup And Restore](backup-and-restore.md#restoring) describes restores.
 

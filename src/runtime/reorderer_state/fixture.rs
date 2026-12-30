@@ -20,7 +20,8 @@ use super::*;
 use crate::{
     runtime::{
         HeldRowsJournal, OptionalTestField, ReorderKeyPart, ReordererOrdering, ReordererRowOrder,
-        named, record_metadata::RecordMetadataColumns, test_key_plan, test_optional_schema,
+        SnapshotStagingLimits, named, record_metadata::RecordMetadataColumns,
+        snapshot_staging::written_in_order, test_key_plan, test_optional_schema,
     },
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue},
 };
@@ -384,31 +385,28 @@ pub(super) fn executor_with(section_bytes: u64, record_bytes: u64) -> Executor {
     .assured("narrow snapshot limits fit the default execution budgets")
 }
 
-/// A staging area in a directory of its own, which ends with the returned guard.
+/// A staging area in a directory of its own, which ends with the returned guard. It has room for
+/// every copy a test makes.
 pub(super) fn staging(executor: &Executor) -> (tempfile::TempDir, SnapshotStaging) {
+    staging_within(executor, SnapshotStagingLimits::default())
+}
+
+/// A staging area of `limits` in a directory of its own, which ends with the returned guard.
+pub(super) fn staging_within(
+    executor: &Executor,
+    limits: SnapshotStagingLimits,
+) -> (tempfile::TempDir, SnapshotStaging) {
     let directory = tempfile::tempdir().assured("the staging directory opens");
-    let staging = SnapshotStaging::new(
-        directory.path().to_path_buf(),
-        executor.clone(),
-        crate::runtime::snapshot_staging::SnapshotStagingLimits::default(),
-    );
+    let staging = SnapshotStaging::new(directory.path().to_path_buf(), executor.clone(), limits);
     (directory, staging)
 }
 
-impl ReordererCopy {
+impl ReordererCopy<'_> {
     /// The bytes the store takes.
-    ///
-    /// Non-security BLAKE3: checks that a sealed test copy reads back as the bytes it recorded.
-    pub(super) fn into_bytes(self) -> Vec<u8> {
+    pub(super) async fn into_bytes(self, executor: &Executor) -> Vec<u8> {
         match self {
             Self::Resident { payload, .. } => payload,
-            Self::Sealed(artifact) => {
-                let payload = std::fs::read(artifact.path()).assured("the sealed copy reads");
-                let length: u64 = payload.len().arch_into();
-                assert_eq!(artifact.length(), length);
-                assert_eq!(artifact.digest(), *blake3::hash(&payload).as_bytes());
-                payload
-            }
+            Self::LaidOut(copy) => written_in_order(&copy, executor).await,
         }
     }
 }

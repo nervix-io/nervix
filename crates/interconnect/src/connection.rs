@@ -150,8 +150,8 @@ pub(crate) use relay_watermarks::RelayChannelWatermarks;
 pub fn relay_channel_watermark_bytes() -> u64 {
     RelayChannelWatermarks::watermark_charge()
 }
-pub use stream::IncomingByteStream;
 pub(crate) use stream::OutboundByteStreamRequest;
+pub use stream::{IncomingByteStream, ReceivedChunk};
 use stream_slots::{StreamSlotQuotas, configure_client_builder, configure_server_builder};
 
 #[cfg_attr(

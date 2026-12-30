@@ -1,8 +1,9 @@
-//! Admitted streaming artifact encoding into quota-owned staging files.
+//! Bounded encoding into a staged output, and reads of a staged artifact at exact positions.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Bounded writes, cancellation, actual length and digest, and the encoding job.
-//! - **Depends on.** Staging quota and the executor's caller-owned memory reservation.
+//! - **Owns.** The bound, the cancellation, the checksum and the actual length of what one encoder
+//!   writes, and the admitted reads of one section or one transfer chunk of a complete artifact.
+//! - **Depends on.** The staged file and the executor's memory reservations.
 //! - **Must not know.** Checkpoint shapes, graph placement, or restore authority.
 
 #![cfg_attr(
@@ -13,136 +14,155 @@
     )
 )]
 
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, Executor, Reservation};
+use meticulous::OptionExt as _;
+use nervix_execution::{Cancellation, Executor};
 use nervix_primitives::sync::Arc;
 
-use super::{SnapshotStagingError, StagedArtifact, StagedSnapshotWriter};
+use super::{SnapshotStagingError, StagedArtifact};
 use crate::node_files::{NodeFile, NodeFileOperation as Op, NodeFileReader};
 
-impl StagedSnapshotWriter {
-    /// The buffer a caller accounts for in the reservation it hands to the encoding job.
-    /// The job uses the same resolved size when it allocates the buffer.
-    pub(crate) fn encoding_buffer_bytes(executor: &Executor) -> u64 {
-        executor.limits().bulk_chunk_bytes.as_u64()
-    }
+/// What one encoder wrote and returned.
+pub(crate) struct Encoded<T> {
+    pub(super) length: u64,
+    pub(super) result: T,
+}
 
-    /// Encode directly into a fresh staging file. The declared length bounds disk consumption;
-    /// the finished artifact carries the actual length. The supplied reservation and anything
-    /// the encoder retains stay owned by the job until encoding and synchronization finish.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the caller encodes through a quota-owned cancellable writer inside the \
-                      admitted storage job while retaining its memory reservation"
-        )
-    )]
-    pub(crate) async fn encode_artifact(
-        self,
-        charge: Reservation,
-        encode: impl FnOnce(&mut dyn Write, &Cancellation) -> Result<(), Report<SnapshotStagingError>>
-        + Send
-        + 'static,
-    ) -> Result<StagedArtifact, Report<SnapshotStagingError>> {
-        self.encode_artifact_with_result(charge, encode)
-            .await
-            .map(|(artifact, ())| artifact)
-    }
+/// The one stretch of an encoder's bytes that its output keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KeptStretch {
+    /// How many bytes come before the first one that is kept.
+    pub(super) before: u64,
+    /// The most bytes that are kept from there on.
+    pub(super) room: u64,
+}
 
-    /// Encode a section while returning small metadata observed during the same source read.
-    /// The metadata is published only after the staged bytes have been synchronized.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the caller supplies a cancellable encoder and a retained \
-                                   reservation to the admitted storage job")
-    )]
-    pub(crate) async fn encode_artifact_with_result<T: Send + 'static>(
-        mut self,
-        charge: Reservation,
-        encode: impl FnOnce(&mut dyn Write, &Cancellation) -> Result<T, Report<SnapshotStagingError>>
-        + Send
-        + 'static,
-    ) -> Result<(StagedArtifact, T), Report<SnapshotStagingError>> {
-        if self.written != 0 {
-            return Err(Report::new(SnapshotStagingError::LengthMismatch {
-                actual: self.written,
-                declared: 0,
-            }));
+impl KeptStretch {
+    /// The bytes of `unit`, which follows everything this was asked about before, that are kept.
+    fn of<'u>(&mut self, unit: &'u [u8]) -> &'u [u8] {
+        let length: u64 = unit.len().arch_into();
+        let skipped = self.before.min(length);
+        self.before = self
+            .before
+            .checked_sub(skipped)
+            .verified("no more bytes are skipped than come before the kept ones");
+        let reached = length
+            .checked_sub(skipped)
+            .verified("no more bytes are skipped than the unit holds");
+        let kept = self.room.min(reached);
+        self.room = self
+            .room
+            .checked_sub(kept)
+            .verified("no more bytes are kept than there is room for");
+        let start: usize = skipped.arch_into();
+        let kept: usize = kept.arch_into();
+        &unit[start..][..kept]
+    }
+}
+
+/// Every writer call is split into bounded units even when the codec presents a large string.
+pub(super) struct EncodingWriter<'a> {
+    unit: usize,
+    output: &'a mut dyn Write,
+    /// The part of the bytes `output` takes, or all of them.
+    kept: Option<KeptStretch>,
+    /// Non-security BLAKE3: measures controlled staged artifact bytes, not their authenticity.
+    hasher: Option<&'a mut blake3::Hasher>,
+    cancellation: &'a Cancellation,
+    maximum: u64,
+    written: u64,
+}
+
+impl<'a> EncodingWriter<'a> {
+    /// A writer of at most `maximum` bytes into `output`, one unit of `unit` bytes at a time, which
+    /// `hasher` checksums as `output` takes them.
+    ///
+    /// Non-security BLAKE3: takes the checksum of the artifact these bytes are part of.
+    pub(super) fn new(
+        output: &'a mut dyn Write,
+        unit: usize,
+        hasher: Option<&'a mut blake3::Hasher>,
+        maximum: u64,
+        cancellation: &'a Cancellation,
+    ) -> Self {
+        Self {
+            unit,
+            output,
+            kept: None,
+            hasher,
+            cancellation,
+            maximum,
+            written: 0,
         }
-        let mut file = self
-            .file
-            .take()
-            .assured("a fresh staging writer owns its file");
-        let mut hasher = self
-            .hasher
-            .take()
-            .assured("a fresh staging writer owns its hasher");
-        let executor = self.executor.clone();
-        let artifact_executor = executor.clone();
-        let maximum = self.declared;
-        let chunk_bytes = usize::try_from(Self::encoding_buffer_bytes(&executor))
-            .assured("the validated bulk chunk fits the node address width");
-        let mut quota = self._reservation;
-        let files = self.files.clone();
-        executor
-            .run_blocking(charge, move |_charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(SnapshotStagingError::Cancelled)?;
-                let (length, result) = {
-                    let mut buffered = BufWriter::with_capacity(
-                        chunk_bytes,
-                        files.writer(NodeFile::StagedArtifact, file.as_file_mut()),
-                    );
-                    let mut writer = EncodingWriter {
-                        file: &mut buffered,
-                        hasher: &mut hasher,
-                        cancellation,
-                        maximum,
-                        written: 0,
-                        chunk_bytes,
-                    };
-                    let result = encode(&mut writer, cancellation)?;
-                    writer
-                        .flush()
-                        .map_err(Report::new)
-                        .change_context(SnapshotStagingError::Encode)?;
-                    (writer.written, result)
-                };
-                cancellation
-                    .check()
-                    .change_context(SnapshotStagingError::Cancelled)?;
-                files
-                    .attempt(NodeFile::StagedArtifact, Op::Sync, || {
-                        file.as_file().sync_all()
-                    })
-                    .map_err(Report::new)
-                    .change_context(SnapshotStagingError::Encode)?;
-                let blocks = usize::try_from(length.div_ceil(super::STAGING_PERMIT_BYTES).max(1))
-                    .verified("an artifact cannot exceed its previously admitted disk quota");
-                let excess = quota
-                    .num_permits()
-                    .checked_sub(blocks)
-                    .verified("encoding cannot exceed the admitted maximum length");
-                drop(quota.split(excess));
-                Ok::<_, Report<SnapshotStagingError>>((
-                    StagedArtifact {
-                        file,
-                        length,
-                        digest: *hasher.finalize().as_bytes(),
-                        executor: artifact_executor,
-                        files,
-                        _reservation: quota,
-                    },
-                    result,
-                ))
-            })
-            .await
-            .change_context(SnapshotStagingError::Execution)?
+    }
+
+    /// Hands the output only the bytes `kept` names, and counts the others.
+    pub(super) fn keeping(mut self, kept: Option<KeptStretch>) -> Self {
+        self.kept = kept;
+        self
+    }
+
+    /// Runs `encode` and flushes what it wrote.
+    pub(super) fn run<T>(
+        mut self,
+        encode: impl FnOnce(&mut dyn Write, &Cancellation) -> Result<T, Report<SnapshotStagingError>>,
+    ) -> Result<Encoded<T>, Report<SnapshotStagingError>> {
+        let cancellation = self.cancellation;
+        cancellation
+            .check()
+            .change_context(SnapshotStagingError::Cancelled)?;
+        let result = encode(&mut self, cancellation)?;
+        self.flush()
+            .map_err(Report::new)
+            .change_context(SnapshotStagingError::Encode)?;
+        cancellation
+            .check()
+            .change_context(SnapshotStagingError::Cancelled)?;
+        Ok(Encoded {
+            length: self.written,
+            result,
+        })
+    }
+}
+
+impl Write for EncodingWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let length = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        let written = self
+            .written
+            .checked_add(length)
+            .ok_or_else(|| io::Error::other("artifact length exceeds address space"))?;
+        if written > self.maximum {
+            return Err(io::Error::other(
+                "encoded artifact exceeds its admitted disk quota",
+            ));
+        }
+        for unit in bytes.chunks(self.unit) {
+            self.cancellation.check().map_err(io::Error::other)?;
+            let unit = match &mut self.kept {
+                Some(kept) => kept.of(unit),
+                None => unit,
+            };
+            self.output.write_all(unit)?;
+            if let Some(hasher) = &mut self.hasher {
+                hasher.update(unit);
+            }
+        }
+        self.written = written;
+        Ok(bytes.len())
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the retained admitted file writer flushes its fixed-size \
+                                   buffer in its blocking call after cancellation is checked")
+    )]
+    fn flush(&mut self) -> io::Result<()> {
+        self.cancellation.check().map_err(io::Error::other)?;
+        self.output.flush()
     }
 }
 
@@ -209,7 +229,7 @@ impl StagedArtifact {
         let file = self
             .files
             .attempt(NodeFile::StagedArtifact, Op::Open, || {
-                std::fs::File::open(self.file.path())
+                std::fs::File::open(self.path())
             })
             .map_err(Report::new)
             .change_context(SnapshotStagingError::Read)?;
@@ -270,59 +290,19 @@ impl StagedArtifact {
     }
 }
 
-/// Every writer call is split into bounded units even when the codec presents a large string.
-struct EncodingWriter<'a> {
-    chunk_bytes: usize,
-    file: &'a mut dyn Write,
-    /// Non-security BLAKE3: measures controlled staged artifact bytes, not their authenticity.
-    hasher: &'a mut blake3::Hasher,
-    cancellation: &'a Cancellation,
-    maximum: u64,
-    written: u64,
-}
-
-impl Write for EncodingWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let length = u64::try_from(bytes.len()).map_err(io::Error::other)?;
-        let written = self
-            .written
-            .checked_add(length)
-            .ok_or_else(|| io::Error::other("artifact length exceeds address space"))?;
-        if written > self.maximum {
-            return Err(io::Error::other(
-                "encoded artifact exceeds its admitted disk quota",
-            ));
-        }
-        for chunk in bytes.chunks(self.chunk_bytes) {
-            self.cancellation.check().map_err(io::Error::other)?;
-            self.file.write_all(chunk)?;
-            self.hasher.update(chunk);
-        }
-        self.written = written;
-        Ok(bytes.len())
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the retained admitted file writer flushes its fixed-size \
-                                   buffer in its blocking call after cancellation is checked")
-    )]
-    fn flush(&mut self) -> io::Result<()> {
-        self.cancellation.check().map_err(io::Error::other)?;
-        self.file.flush()
-    }
-}
-
 #[cfg(test)]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use nervix_execution::{ChargedBytes, ExecutionConfig, Executor, MemoryClass};
+    use meticulous::ResultExt as _;
+    use nervix_execution::{ChargedBytes, ExecutionConfig, Executor, MemoryClass, Reservation};
 
     use super::*;
-    use crate::runtime::snapshot_staging::{SnapshotStaging, SnapshotStagingLimits};
+    use crate::runtime::snapshot_staging::{
+        SnapshotStaging, SnapshotStagingLimits, StagedSnapshotWriter,
+    };
 
     impl StagedSnapshotWriter {
         pub(crate) fn encoding_test_executor(bulk_chunk_bytes: ubyte::ByteUnit) -> Executor {
@@ -343,7 +323,7 @@ mod tests {
                 SnapshotStagingLimits::default(),
             );
             let writer = staging
-                .try_stage(64)
+                .stage(64)
                 .await
                 .assured("the staging file opens while the encoding charge is held");
             let observer = executor.clone();
@@ -560,7 +540,7 @@ mod tests {
             },
         );
         let writer = staging
-            .try_stage(10)
+            .stage(10)
             .await
             .assured("the first artifact owns the disk quota");
         let charge = executor
@@ -583,9 +563,12 @@ mod tests {
         ));
         assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
         let mut writer = staging
-            .try_stage(10)
+            .reserve_now(10)
+            .assured("ten bytes are a possible size")
+            .assured("the failed artifact returned its disk quota")
+            .open()
             .await
-            .assured("the failed artifact returned its disk quota");
+            .assured("the staging file opens");
         let charge = executor
             .reserve(MemoryClass::Bulk, 1)
             .await
@@ -625,7 +608,7 @@ mod tests {
             },
         );
         let writer = staging
-            .try_stage(10)
+            .stage(10)
             .await
             .assured("one artifact owns the disk quota");
         let charge = executor
@@ -658,15 +641,13 @@ mod tests {
             executor.snapshot().bulk_memory.reserved_bytes,
             2 * 1024 * 1024
         );
-        let failure = staging
-            .try_stage(10)
-            .await
-            .err()
-            .assured("the paused job retains the disk quota");
-        assert!(matches!(
-            failure.current_context(),
-            SnapshotStagingError::Full { .. }
-        ));
+        assert!(
+            staging
+                .reserve_now(10)
+                .assured("ten bytes are a possible size")
+                .is_none(),
+            "the paused job retains the disk quota"
+        );
         release
             .send(())
             .assured("the admitted job holds the release receiver");

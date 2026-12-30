@@ -1002,6 +1002,7 @@ tags = [
   "@deadlock_diagnostics",
   "@endpoint_pause_websocket",
   "@restore_installation",
+  "@staging_room",
   "@password_credentials",
   "@password_rotation",
   "@client_ingestor_alter_drain",
@@ -1628,7 +1629,7 @@ selections = ["deloxide", "deloxide-order", "deloxide-stress"]
 test = "runtime::state_store::backup::tests::deloxide_restore_storage"
 
 [[workload]]
-coverage = "Materialized relay publications, eviction, rebinding and routing-epoch installation under tracked locks."
+coverage = "Materialized relay publications, eviction, rebinding and routing-epoch installation under tracked locks, and saves that take the staging room of a copy another relay keeps."
 id = "owner.materialized-publications"
 invariant = "One fresh diagnostic process runs the materialized publication lifetime regressions with its detector installed first, and records no finding."
 invocation = "owner-tests"
@@ -2360,6 +2361,36 @@ id = "scenario.restore-staging-quota"
 invariant = "Restore quota failures reclaim storage across restart and preserve an active retry on one and three nodes."
 invocation = "scenarios"
 scenario = "Restore quota failures reclaim storage across restart and preserve an active retry on <cluster_size> nodes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "The staging area's ledger as an archive takes over the files its state was captured into, a restore that converts state in the one block beside its archive, and the store's uploads that take each piece."
+examples = 2
+feature = "tests/features/cluster/staging_room.feature"
+id = "scenario.staging-room-larger-backup"
+invariant = "A backup larger than half of a node's staging area completes, and its restore through the same area preserves every record on one and three nodes."
+invocation = "scenarios"
+scenario = "A backup larger than half of the staging area completes and is restored through the same area"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "A backup's promise and a restore's archive waiting in the staging area's queue until the download of a kept archive wakes both."
+examples = 2
+feature = "tests/features/cluster/staging_room.feature"
+id = "scenario.staging-room-wait"
+invariant = "A backup and a restore that find an area full of an undownloaded archive wait, and both complete once a client took it, on one and three nodes."
+invocation = "scenarios"
+scenario = "A backup and a restore wait while an archive nobody downloaded fills the staging area"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "A relay's last save straight into the state store while the staging area has no room, and the copy a restarted node reads back."
+examples = 2
+feature = "tests/features/cluster/staging_room.feature"
+id = "scenario.staging-room-last-save"
+invariant = "Rows a relay accepted while its node's staging area is full survive an orderly restart on one and three nodes."
+invocation = "scenarios"
+scenario = "Rows accepted while an archive fills the staging area survive an orderly restart"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -3463,6 +3494,36 @@ id = "stress.restore-staging-quota"
 invariant = "Restore quota failures reclaim storage across restart and preserve an active retry on one and three nodes."
 invocation = "stress-restore-scenarios"
 scenario = "Restore quota failures reclaim storage across restart and preserve an active retry on <cluster_size> nodes"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: the staging area's ledger as an archive takes over the files its state was captured into, a restore that converts state in the one block beside its archive, and the store's uploads that take each piece."
+examples = 2
+feature = "tests/features/cluster/staging_room.feature"
+id = "stress.staging-room-larger-backup"
+invariant = "A backup larger than half of a node's staging area completes, and its restore through the same area preserves every record on one and three nodes."
+invocation = "stress-restore-scenarios"
+scenario = "A backup larger than half of the staging area completes and is restored through the same area"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: a backup's promise and a restore's archive waiting in the staging area's queue until the download of a kept archive wakes both."
+examples = 2
+feature = "tests/features/cluster/staging_room.feature"
+id = "stress.staging-room-wait"
+invariant = "A backup and a restore that find an area full of an undownloaded archive wait, and both complete once a client took it, on one and three nodes."
+invocation = "stress-restore-scenarios"
+scenario = "A backup and a restore wait while an archive nobody downloaded fills the staging area"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: a relay's last save straight into the state store while the staging area has no room, and the copy a restarted node reads back."
+examples = 2
+feature = "tests/features/cluster/staging_room.feature"
+id = "stress.staging-room-last-save"
+invariant = "Rows a relay accepted while its node's staging area is full survive an orderly restart on one and three nodes."
+invocation = "stress-restore-scenarios"
+scenario = "Rows accepted while an archive fills the staging area survive an orderly restart"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -5090,6 +5151,42 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The tracked registry lock is taken for one lookup, take, return or removal, always under the store's installation barrier except when the end of a coordinator's run ends an upload, and nothing else is taken under it. An upload that ends while one of its steps writes is not forced by these workloads; the owner test an_upload_that_ends_while_a_step_writes_is_not_put_back drives that order."
+path = "src/runtime/state_store/restored_uploads.rs"
+workloads = [
+  "owner.restore-storage",
+  "scenario.restore-staging-quota",
+  "stress.restore-staging-quota",
+  "scenario.restore-generation",
+  "stress.restore-generation",
+  "scenario.materialized-cut",
+  "stress.materialized-cut",
+  "scenario.staging-room-larger-backup",
+  "stress.staging-room-larger-backup",
+  "scenario.staging-room-wait",
+  "stress.staging-room-wait",
+]
+
+[[owner]]
+gap = "The tracked lock of the staging area is taken for one change of its ledger, and that of a kept copy for one clone or take of its handle; no path holds both. A wait withdrawn as it is granted, copies given up from two sides at once and a promise called in beside new borrowers are not forced by these workloads; the Shuttle checks of nervix-staging-room cover them. The one-shot channels that wake a granted request are async primitives outside the detector."
+path = "crates/staging-room/src/room.rs"
+workloads = [
+  "owner.materialized-publications",
+  "scenario.materialized-cut",
+  "stress.materialized-cut",
+  "scenario.materialized-bulk-generations",
+  "stress.materialized-bulk-generations",
+  "scenario.backup-holder-download",
+  "stress.backup-holder-download",
+  "scenario.staging-room-larger-backup",
+  "stress.staging-room-larger-backup",
+  "scenario.staging-room-wait",
+  "stress.staging-room-wait",
+  "scenario.staging-room-last-save",
+  "stress.staging-room-last-save",
+]
+
+[[owner]]
 path = "src/application/restore/archives.rs"
 workloads = [
   "scenario.restore-publication-coordinator",
@@ -5859,6 +5956,41 @@ workloads = [
   "stress.materialized-restart-retention",
   "scenario.backup-parked-wait-slow-reads",
   "stress.backup-parked-wait-slow-reads",
+]
+
+[[owner]]
+path = "src/runtime/materialized_state/offers.rs"
+workloads = [
+  "scenario.runtime-settings-materialized-capacity",
+  "stress.runtime-settings-materialized-capacity",
+  "scenario.inherited-topology-restore",
+  "stress.inherited-topology-restore",
+
+  "scenario.relay-partition-state-failover",
+  "stress.relay-partition-state-failover",
+  "scenario.restore-publication-coordinator",
+  "stress.restore-publication-coordinator",
+  "owner.materialized-publications",
+  "owner.materialized-snapshot-precondition",
+  "owner.materialized-snapshot-precondition-cache",
+  "scenario.materialized-cut",
+  "scenario.materialized-read-reuse",
+  "scenario.materialized-bulk-generations",
+  "scenario.materialized-retention-activation",
+  "scenario.materialized-restart-retention",
+  "stress.materialized-cut",
+  "stress.materialized-read-reuse",
+  "stress.materialized-bulk-generations",
+  "stress.materialized-retention-activation",
+  "stress.materialized-restart-retention",
+  "scenario.backup-parked-wait-slow-reads",
+  "stress.backup-parked-wait-slow-reads",
+  "scenario.staging-room-larger-backup",
+  "stress.staging-room-larger-backup",
+  "scenario.staging-room-wait",
+  "stress.staging-room-wait",
+  "scenario.staging-room-last-save",
+  "stress.staging-room-last-save",
 ]
 
 [[owner]]

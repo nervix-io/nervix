@@ -2679,7 +2679,7 @@ hold it, or a `RestoreUploadFailed` that refuses the stream itself and leaves no
 | `InvalidStatement` | The start does not name exactly one `RESTORE` statement. |
 | `SizeMismatch` | The chunks add up to more or fewer bytes than the start declared. |
 | `DigestMismatch` | The archive's bytes do not have the digest the start declared. |
-| `QuotaExceeded` | The archive is larger than the leader's whole staging quota, or the leader's staging area cannot hold it now. |
+| `QuotaExceeded` | The archive is larger than the leader's whole staging area, or that area had no room for it before the retry validity of the start's execution reference ended. |
 | `StagingFailed` | The leader could not write the archive to its staging area. |
 
 A command outcome that names another execution reference is a protocol violation, even when the
@@ -2708,8 +2708,12 @@ other answer is a `CommandOutcome` under the start's execution reference:
   `Recovered`, and reads no chunk.
 - A leader that holds the archive of the restore while it applies answers `OutcomeUnknown` with the
   `StillApplying` cause, and reads no chunk.
-- Otherwise the leader stages the whole archive, verifies it, and plans the restore. A restore it
-  refuses there is answered `RequestFailed` and is not admitted. A restore it admits, or finds
+- Otherwise the leader waits until its [staging
+  area](./backup-and-restore-architecture.md#how-a-restore-takes-room) has room for the archive, and
+  reads no chunk meanwhile. A leader that had to wait looks the restore up once more, since another
+  stream may have carried it further. It then stages the whole archive, verifies it, and plans the
+  restore. A restore it refuses there is answered `RequestFailed` and is not admitted. A restore it
+  admits, or finds
   admitted without its archive, runs to its outcome, which carries the typed `RestoreReport`: the
   mode, the archive's size and digest, the capture time, what the users step did, each restored
   domain with its counts, required lifecycle status and required archived start generation and,
@@ -2746,8 +2750,11 @@ the decoder never invents a default generation.
 
 The call is not bounded by the request deadline, because an archive can take far longer to send
 than a command takes to run; the Rust client bounds each frame by it, and then the wait for the
-reply once the last frame was sent. Once the leader has received the whole archive, the restore is
-no longer tied to the call: a client that goes away does not stop it, and repeating the stream
+reply once the last frame was sent. A leader without staging room takes no frame, so a wait for room
+that outlasts this bound ends the call. The client then sends the stream again under the same
+reference, as after any cut call, and the leader begins to wait anew. Once the leader has received
+the whole archive, the restore is no longer tied to the call: a client that goes away does not stop
+it, and repeating the stream
 under the same reference returns its outcome. A call that ends before the whole archive arrived
 changes nothing and releases what the leader staged for it.
 

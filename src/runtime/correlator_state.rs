@@ -386,7 +386,7 @@ impl ReplicatedCorrelatorState {
     )]
     pub(super) async fn store_newest(
         &self,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> RuntimeStateResult<CheckpointRevision> {
@@ -412,7 +412,7 @@ impl ReplicatedCorrelatorState {
     pub(super) async fn store_after(
         &self,
         after_lsm: Option<u64>,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> Result<Option<CheckpointRevision>, Report<RuntimePersistenceError>> {
@@ -424,7 +424,7 @@ impl ReplicatedCorrelatorState {
             return Ok(Some(revision));
         }
         let section = executor.limits().snapshot_section_bytes.as_u64();
-        let artifact = match &published.value {
+        match &published.value {
             None => {
                 let payload = frame::empty_copy(revision.lsm, executor)
                     .change_context(RuntimePersistenceError::CorrelatorSnapshot)?;
@@ -436,7 +436,15 @@ impl ReplicatedCorrelatorState {
                     let payload = copy.bytes.clone();
                     return self.store_whole(revision, payload, store, executor).await;
                 }
-                frame::stage_sealed(&copy.bytes, executor, staging).await
+                RuntimeStateStore::save_laid_out(
+                    store,
+                    staging,
+                    &self.placement,
+                    revision,
+                    &frame::SealedCorrelatorCopy(&copy.bytes),
+                    executor,
+                )
+                .await?;
             }
             Some(PublishedCorrelatorRecords::Live(records)) => {
                 let copy = self
@@ -460,13 +468,21 @@ impl ReplicatedCorrelatorState {
                         .await
                         .change_context(RuntimePersistenceError::StorageAdmission)?;
                 }
-                copy.stage(executor, staging).await
+                let planned = copy
+                    .plan(executor)
+                    .await
+                    .change_context(RuntimePersistenceError::CorrelatorSnapshot)?;
+                RuntimeStateStore::save_laid_out(
+                    store,
+                    staging,
+                    &self.placement,
+                    revision,
+                    &planned,
+                    executor,
+                )
+                .await?;
             }
         }
-        .change_context(RuntimePersistenceError::CorrelatorSnapshot)?;
-        store
-            .publish_checkpoint_artifact(&self.placement, revision, Arc::new(artifact))
-            .await?;
         Ok(Some(revision))
     }
 
@@ -501,7 +517,7 @@ impl BranchSnapshotCodec for CorrelatorSnapshotCodec {
     async fn persist_after(
         state: &ReplicatedCorrelatorState,
         after_lsm: u64,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> RuntimeStateResult<Option<u64>> {

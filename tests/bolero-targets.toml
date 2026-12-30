@@ -2517,12 +2517,12 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 30
 corpus = "src/runtime/state_store/__fuzz__/runtime__state_store__maintenance__staged_usage_properties__bolero_a_kept_staging_measurement_equals_a_fresh_one_after_any_history/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "restore-staging-kept-measurement"
-invariant = "After any history of staging, staging that fails its digest or is cut short, retries, sweeps, publication and reopening over two domains and three generations, the measurement of unpublished restore staging a store kept equals the one a fresh read of every staged entry gives."
+invariant = "After any history of staging, staging that fails its digest or is cut short, retries, uploads whose steps alternate or that end early, reclamation, publication and reopening over two domains and three generations, the measurement of unpublished restore staging a store kept equals the one a fresh read of every staged entry gives, each domain has the upload in progress the history left it, everything the uploads completed publishes, and a sweep that retains nothing leaves no key."
 manifest = "Cargo.toml"
-max_input_bytes = 96
+max_input_bytes = 128
 package = "nervix-server"
 random_iterations = 96
 source = "src/runtime/state_store/staged_usage_properties_tests.rs"
@@ -3837,7 +3837,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 179
+domain_version = 180
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including each domain's Models with their parametrizer partition epochs and the record of each of its units with its Raft owner revision, completed transaction drop publications and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field. The complete credential publication and original password-change evidence survive recovery. Each node's physical memory claim survives the same recovery."
@@ -3852,7 +3852,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 179
+domain_version = 180
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged. Credential publications carry their applied revision and optional change reference. The state decoder also validates the current node memory claim."
@@ -3867,7 +3867,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 180
+domain_version = 181
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for. A proposal records its actor credential revision, target and prepared replacement credential. Node publication keeps the complete physical memory claim."
@@ -3882,7 +3882,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 158
+domain_version = 159
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record. Malformed records use the current credential-replacement log shape. Node publication uses the current physical memory shape."
@@ -4717,6 +4717,21 @@ package = "nervix-relay-channel"
 random_iterations = 128
 source = "crates/relay-channel/src/tests/reference.rs"
 test = "tests::reference::bolero_channel_matches_reference_and_restores_the_rest_of_the_sequence"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/staging-room/src/ledger/__fuzz__/ledger__tests__bolero_staging_room_never_stands_still_and_never_gives_more_than_it_has/corpus"
+domain_version = 1
+features = []
+id = "staging-room-decisions"
+invariant = "Whatever was asked, held, promised, called in, lent, kept and given back, a staging area never gives or promises more than it has, gives a claim the room it keeps free at once, and once everything that can end by itself has ended every request was given its room and the area is empty."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-staging-room"
+random_iterations = 256
+source = "crates/staging-room/src/ledger/tests.rs"
+test = "ledger::tests::bolero_staging_room_never_stands_still_and_never_gives_more_than_it_has"
 test_target = "lib"
 
 [[target]]
@@ -6762,7 +6777,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/cli/__fuzz__/application__cli__properties__bolero_node_settings_survive_their_command_line/corpus"
-domain_version = 65
+domain_version = 66
 features = []
 id = "node-settings-command-line"
 invariant = "Current node settings, complete positive listener bounds and optional capability requests of every group, including the node-wide connector blocking limit and the data-path, password and control permits, render as server options and read back without losing omission. Raft timings are ordered in whole milliseconds and explicit watermarks are paired and ordered. The derived blocking capability provides every semaphore permit, one consensus place and two ordinary I/O places beside the connector count. Generated node tags and human-readable duration and byte quantities read back as the same values."
@@ -7947,7 +7962,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/__fuzz__/node_records__tests__bolero_node_records_preserve_every_committed_value/corpus"
-domain_version = 62
+domain_version = 63
 features = []
 id = "node-records"
 invariant = "Every bounded current committed node record, its incarnation-bound capacity claim with unknown host measurements, the server's RAM, the measured database volume and complete transport, DNS, database, consensus, engine, connector host, membership, CPU permit, runtime, shutdown, receive and listener bounds, every detected and undetected property outcome including each GPU's identifier and whether its memory is its own, divided into partitions or the server's RAM, and tags at their key, value and count bounds, preserves every value through the production canonical storage codec, as do its announcement requests and every publication outcome."

@@ -16,8 +16,10 @@ node_fault_since_ns=""
 node_fault_started_ms=""
 node_fault_expected_events=()
 node_fault_restarted_ids=()
-# The latest graceful stop's duration and the controller process waiting for the latest pause.
+# The latest graceful stop's duration, the status its node ended with, and the controller process
+# waiting for the latest pause.
 node_fault_stop_ms=""
+node_fault_stop_exit_code=""
 node_fault_pause_pid=""
 
 node_fault_fail() {
@@ -192,11 +194,13 @@ node_fault_kill_restart() {
 }
 
 # Stops HOST with Pumba and a 720-second grace after the BEFORE hook and requires a completed
-# shutdown. When REPLACEMENTS_LIVE says every other node was a live replacement, the stopped node
-# must also have moved every unit to another node through the leader; a unit it did not move stays
-# saved on it and stops until it restarts, a cluster disruption, so it is a finding. A caller that
+# shutdown: a node that ended any other way is a finding, and the run goes on to show what that
+# cost. When REPLACEMENTS_LIVE says every other node was a live replacement, the stopped node must
+# also have moved every unit to another node through the leader; a unit it did not move stays saved
+# on it and stops until it restarts, a cluster disruption, so it is a finding too. A caller that
 # judges itself how the node's moves ended passes ended as EVIDENCE: the node must then have gone
-# through its whole shutdown, but may report that its moves were disrupted.
+# through its whole shutdown, but may report that its moves were disrupted. The status the process
+# ended with is left in node_fault_stop_exit_code.
 node_fault_stop_inject() {
     local case_dir="$1"
     local host="$2"
@@ -228,12 +232,22 @@ node_fault_stop_inject() {
     run_bounded 20 docker logs --since "${node_fault_since}" "${container_id}" \
         >"${case_dir}/shutdown.log" 2>&1
     trim_file "${case_dir}/shutdown.log" 2097152
+    local stop_status=0
     "${script_dir}/verify-restart-evidence.sh" "${evidence}" "${run_id}" "${project_name}" \
         "${host}" "${image_id}" "${case_dir}/selected.json" "${case_dir}/stopped.json" \
-        "${case_dir}/shutdown.log"
+        "${case_dir}/shutdown.log" 2>"${case_dir}/stop-verdict.txt" || stop_status=$?
+    if ((stop_status != 0 && stop_status != 3)); then
+        node_fault_fail injection "the stop of ${host} did not take effect: $(head -n 1 "${case_dir}/stop-verdict.txt")"
+        return 1
+    fi
+    node_fault_stop_exit_code="$(jq -r '.[0].State.ExitCode' "${case_dir}/stopped.json")"
     grep -E 'shutdown (admission|save|move|terminal-teardown) phase finished' \
         "${case_dir}/shutdown.log" >"${case_dir}/phase-outcomes.txt" || true
     failure_category=product
+    if ((stop_status == 3)); then
+        recovery_finding "${case_dir}" \
+            "the stop did not end in order: $(head -n 1 "${case_dir}/stop-verdict.txt")"
+    fi
     if [[ "${replacements_live}" == true ]] && ! "${script_dir}/verify-drain-evidence.sh" "${host}" \
         "${case_dir}/shutdown.log" 2>"${case_dir}/drain-verdict.txt"; then
         recovery_finding "${case_dir}" \
@@ -403,8 +417,9 @@ node_fault_stop() {
     node_fault_hold "${seconds}"
     node_fault_stop_restart "${case_dir}" "${host}"
     wait_for "${host} listeners restored" 120 probe_node "${host}"
+    # The status the node ended with has its own verdict above; the recording must agree with it.
     node_fault_expected_events=(--target "$(owned_service_container "${host}")"
-        --expect kill:15 --expect die:0 --expect start)
+        --expect kill:15 --expect "die:${node_fault_stop_exit_code}" --expect start)
 }
 
 # Pauses HOST with Pumba for SECONDS, between 16 and 99 so the pause outlasts the deployed 15-second

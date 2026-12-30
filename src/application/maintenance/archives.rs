@@ -1,5 +1,6 @@
-//! Archive retention: releasing the backup and restore archives, captured backup sections and
-//! restored-state uploads this node keeps, once nothing can take them any more.
+//! Archive retention: releasing the backup and restore archives this node keeps, its shares of
+//! backup cuts and the staging room it promised backups once nothing can take them any more, and
+//! ending the restored-state uploads whose coordinator's run ended.
 //!
 //! Layer: control plane.
 //! - **Owns.** The archive retention loop, the instants it sleeps until and the coordinator runs
@@ -16,8 +17,6 @@
     )
 )]
 
-use std::time::Duration;
-
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use meticulous::ResultExt as _;
 use nervix_models::Timestamp;
@@ -27,7 +26,10 @@ use nervix_primitives::{
 };
 
 use crate::{
-    application::{domain_clock::current_timestamp, session_service::SessionServiceImpl},
+    application::{
+        domain_clock::{current_timestamp, time_until},
+        session_service::SessionServiceImpl,
+    },
     metrics::MaintenanceLoop,
 };
 
@@ -94,28 +96,22 @@ async fn until_retention_ends(due: Option<Timestamp>) {
     let Some(due) = due else {
         return std::future::pending().await;
     };
-    let remaining = due
-        .as_datetime()
-        .signed_duration_since(current_timestamp().as_datetime())
-        .to_std()
-        .unwrap_or(Duration::ZERO);
     nervix_primitives::declare_timer!(
         deadline,
         "Releases a retained backup or restore archive at the instant its retry validity ends",
-        sleep_until(Instant::now() + remaining)
+        sleep_until(Instant::now() + time_until(due))
     )
     .await;
 }
 
-/// Sleeps until the earliest captured section or restored upload expires, or forever without one.
+/// Sleeps until the earliest capture or promise of room expires, or forever without one.
 async fn until_stage_expires(expiry: Option<Instant>) {
     let Some(expiry) = expiry else {
         return std::future::pending().await;
     };
     nervix_primitives::declare_timer!(
         deadline,
-        "Releases a captured backup section or restored upload at the instant its retry validity \
-         ends",
+        "Releases a backup's capture or its promised room at the instant its retry validity ends",
         sleep_until(expiry)
     )
     .await;

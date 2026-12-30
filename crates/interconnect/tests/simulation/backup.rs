@@ -13,9 +13,10 @@ use nervix_execution::ChargedBytes;
 use nervix_interconnect::{
     StreamHandlerError, StreamingResponse,
     backup::{
-        CaptureDomainStateRequest, CaptureInventoryRequest, CapturedSectionInventory,
-        CapturedStateSectionKind, FetchCapturedSection, InstallRestoredStateAction,
-        InstallRestoredStateRequest, RestoreStateInventory,
+        CaptureDomainStateRequest, CaptureInventoryRequest, CapturePurpose,
+        CapturedSectionInventory, CapturedStateSectionKind, DomainStateCapture,
+        FetchCapturedSection, InstallRestoredStateAction, InstallRestoredStateRequest,
+        RestoreStateInventory,
     },
 };
 use nervix_models::{
@@ -469,7 +470,7 @@ fn exercise_backup_inventory_faults(run: ScenarioRun) -> Result<(), SimulationEr
                             async move {
                                 *staged.lock() = (0..SECTION_COUNT).collect();
                                 *captures.lock() += 1;
-                                Ok(())
+                                Ok(DomainStateCapture::Staged)
                             }
                         })
                         .assured("capture handler registers");
@@ -545,6 +546,7 @@ fn exercise_backup_inventory_faults(run: ScenarioRun) -> Result<(), SimulationEr
                                 domain: domain(),
                                 revision: 1,
                                 quiesced: true,
+                                purpose: CapturePurpose::Stage,
                             },
                         )
                         .await
@@ -619,7 +621,7 @@ fn exercise_backup_section(run: ScenarioRun, sections: SectionSet) -> Result<(),
                             let staged = capture_stage.clone();
                             async move {
                                 *staged.lock() = (0..SECTION_COUNT).collect();
-                                Ok(())
+                                Ok(DomainStateCapture::Staged)
                             }
                         })
                         .assured("capture handler registers");
@@ -751,6 +753,7 @@ fn exercise_backup_section(run: ScenarioRun, sections: SectionSet) -> Result<(),
                                 domain: domain(),
                                 revision: 1,
                                 quiesced: true,
+                                purpose: CapturePurpose::Stage,
                             },
                         )
                         .await;
@@ -781,6 +784,7 @@ fn exercise_backup_section(run: ScenarioRun, sections: SectionSet) -> Result<(),
                                 domain: domain(),
                                 revision: 1,
                                 quiesced: true,
+                                purpose: CapturePurpose::Stage,
                             },
                         )
                         .await

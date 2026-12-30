@@ -2,7 +2,7 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** One publication of what a reorderer branch holds, encoding it into a stored copy in
-//!   memory or in bounded pieces, opening a copy again, and its persistence.
+//!   memory or part by part, opening a copy again, and its persistence.
 //! - **Depends on.** The shared replicated branch-state owner, the journal of held rows, sealed
 //!   Arrow containers, typed key columns and the bounded executor.
 //! - **Must not know.** When a route releases its rows, acknowledgements, Plexus text or placement
@@ -32,6 +32,7 @@ mod portions;
 )]
 mod properties;
 mod restore;
+mod sealed;
 #[cfg(test)]
 #[cfg_attr(
     nervix_lint,
@@ -47,14 +48,13 @@ use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_models::{CheckpointRevision, ParseAsType, RelayName, Timestamp};
 use nervix_primitives::sync::{Arc, StdArc};
 
-use self::{frame::FramedSections, portions::HeldPortion};
+use self::{frame::FramedSections, portions::HeldPortion, sealed::PlannedCopy};
 use super::{
     HeldReordererBatch, HeldRowsSnapshot, PersistedRuntimeStateEntry, RuntimePersistenceError,
     RuntimeStateOperationError, RuntimeStatePlacement, RuntimeStateResult, RuntimeStateStore,
-    materialized_snapshot::SealedContainerPieces,
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
-    snapshot_staging::{SnapshotStaging, StagedArtifact, StagedPieces},
+    snapshot_staging::SnapshotStaging,
 };
 use crate::{registry::ProcessorKeyPlan, runtime_schema::CompiledSchema};
 
@@ -251,29 +251,28 @@ impl ReordererGeneration {
     }
 }
 
-/// A stored copy of one generation, ready to be written.
-enum ReordererCopy {
+/// The stored copy of one generation, ready to be written.
+enum ReordererCopy<'g> {
     /// A copy small enough to encode in memory, written as one value, with the charge that covers
     /// it until it is written.
     Resident {
         payload: Vec<u8>,
         charge: Reservation,
     },
-    /// A copy sealed in bounded pieces on quota-owned disk, published in segments.
-    Sealed(StagedArtifact),
+    /// A copy too large for that, laid out before any of it is encoded.
+    LaidOut(PlannedCopy<'g>),
 }
 
-impl ReordererCopy {
-    /// Encode what `generation` holds at `revision`.
+impl<'g> ReordererCopy<'g> {
+    /// The copy of what `generation` holds at `revision`.
     ///
-    /// Rows that fit one snapshot section are encoded in memory. More are sealed one portion at a
-    /// time on quota-owned disk, so the staging quota bounds what a branch can hold and still copy,
-    /// never a memory class.
+    /// Rows that fit one snapshot section are encoded in memory. More are laid out, to be encoded
+    /// one portion at a time as they are written, so the node's disks bound what a branch can hold
+    /// and still copy, never a memory class.
     async fn of(
-        generation: Option<&ReordererGeneration>,
+        generation: Option<&'g ReordererGeneration>,
         revision: u64,
         executor: &Executor,
-        staging: &SnapshotStaging,
     ) -> SnapshotResult<Self> {
         let Some(generation) = generation else {
             return Self::empty(revision, executor).await;
@@ -288,8 +287,8 @@ impl ReordererCopy {
             let portion = portions.into_iter().next().unwrap_or_default();
             return Self::resident(generation, revision, portion, executor).await;
         }
-        let artifact = Self::sealed(generation, revision, portions, executor, staging).await?;
-        Ok(Self::Sealed(artifact))
+        let planned = PlannedCopy::of(generation, revision, portions, executor).await?;
+        Ok(Self::LaidOut(planned))
     }
 
     /// The copy of a branch that has ended, or handed over what it held, without rows of its own.
@@ -316,6 +315,7 @@ impl ReordererCopy {
         executor: &Executor,
     ) -> SnapshotResult<Self> {
         let share = portion.resident_share(executor);
+        let row_count = portion.row_count();
         let laid_out = portion.lay_out(generation, revision, executor).await?;
         let laid_out = &laid_out;
         executor
@@ -337,7 +337,7 @@ impl ReordererCopy {
                 let sections = FramedSections::of(
                     generation,
                     revision,
-                    laid_out.row_count,
+                    row_count,
                     rows.len().arch_into(),
                     order.len().arch_into(),
                     &bulk,
@@ -384,78 +384,6 @@ impl ReordererCopy {
             "a copy holds exactly the sections its header counted"
         );
         Ok(Self::Resident { payload, charge })
-    }
-
-    /// Seal every portion of `generation` in bounded pieces on quota-owned disk, as the same copy
-    /// [`Self::resident`] encodes in memory.
-    ///
-    /// Each portion's columns are charged to the state-read class while its groups are sealed, and
-    /// each sealed group's bulk charge ends once the group is staged, so no step holds the whole
-    /// copy.
-    async fn sealed(
-        generation: &ReordererGeneration,
-        revision: u64,
-        portions: Vec<HeldPortion>,
-        executor: &Executor,
-        staging: &SnapshotStaging,
-    ) -> SnapshotResult<StagedArtifact> {
-        let mut rows = SealedContainerPieces::new(staging, revision, generation.incarnation);
-        let mut order = SealedContainerPieces::new(staging, revision, generation.incarnation);
-        let mut row_count = 0_u64;
-        for portion in portions {
-            nervix_primitives::task::consume_budget().await;
-            let laid_out = portion.lay_out(generation, revision, executor).await?;
-            row_count = row_count
-                .checked_add(laid_out.row_count)
-                .assured("rows a node holds in memory are fewer than 2^64");
-            rows.append_generation(executor, &laid_out.rows)
-                .await
-                .change_context(ReordererSnapshotError::Encode {
-                    section: ReordererSnapshotSection::Rows,
-                })?;
-            order
-                .append_generation(executor, &laid_out.order)
-                .await
-                .change_context(ReordererSnapshotError::Encode {
-                    section: ReordererSnapshotSection::Order,
-                })?;
-        }
-        let rows = rows
-            .finish(executor)
-            .await
-            .change_context(ReordererSnapshotError::Encode {
-                section: ReordererSnapshotSection::Rows,
-            })?;
-        let order =
-            order
-                .finish(executor)
-                .await
-                .change_context(ReordererSnapshotError::Encode {
-                    section: ReordererSnapshotSection::Order,
-                })?;
-        let sections = FramedSections::of(
-            generation,
-            revision,
-            row_count,
-            rows.length(),
-            order.length(),
-            executor,
-        )?;
-        let leading = executor
-            .charge_owned(MemoryClass::Bulk, sections.leading().to_vec())
-            .await
-            .change_context(ReordererSnapshotError::Admission)?;
-        let mut pieces = StagedPieces::new(staging.clone());
-        pieces
-            .stage(leading)
-            .await
-            .change_context(ReordererSnapshotError::Execution)?;
-        pieces.extend(rows);
-        pieces.extend(order);
-        pieces
-            .concatenate(executor)
-            .await
-            .change_context(ReordererSnapshotError::Execution)
     }
 }
 
@@ -525,7 +453,7 @@ impl ReplicatedReordererState {
     )]
     pub(super) async fn store_newest(
         &self,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> RuntimeStateResult<CheckpointRevision> {
@@ -545,15 +473,18 @@ impl ReplicatedReordererState {
 
     /// Write `published`, one generation of this state, as `revision`, and return whether the store
     /// took it. A store that holds a later revision keeps that one.
+    ///
+    /// A copy too large for memory goes through a file while the staging area has room for one, and
+    /// straight into the store otherwise, so no save waits for that room.
     async fn write(
         &self,
         published: &Generation<Option<ReordererGeneration>>,
         revision: CheckpointRevision,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> RuntimeStateResult<bool> {
-        let copy = ReordererCopy::of(published.value.as_ref(), revision.lsm, executor, staging)
+        let copy = ReordererCopy::of(published.value.as_ref(), revision.lsm, executor)
             .await
             .change_context(RuntimeStateOperationError::Persistence)?;
         match copy {
@@ -568,11 +499,17 @@ impl ReplicatedReordererState {
                     .await
                     .change_context(RuntimeStateOperationError::Persistence)
             }
-            ReordererCopy::Sealed(artifact) => {
-                store
-                    .publish_checkpoint_artifact(&self.placement, revision, Arc::new(artifact))
-                    .await
-                    .change_context(RuntimeStateOperationError::Persistence)?;
+            ReordererCopy::LaidOut(copy) => {
+                RuntimeStateStore::save_laid_out(
+                    store,
+                    staging,
+                    &self.placement,
+                    revision,
+                    &copy,
+                    executor,
+                )
+                .await
+                .change_context(RuntimeStateOperationError::Persistence)?;
                 Ok(true)
             }
         }
@@ -604,7 +541,7 @@ impl BranchSnapshotCodec for ReordererSnapshotCodec {
     async fn persist_after(
         state: &ReplicatedReordererState,
         after_lsm: u64,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> RuntimeStateResult<Option<u64>> {

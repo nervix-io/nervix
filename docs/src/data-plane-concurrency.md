@@ -661,7 +661,7 @@ writer.
 | Runtime-state assignment | Each state placement publishes one packed atomic binding containing its generation and capability. Replication roles are a separate immutable published snapshot. A running ingestor unit commits its domain offsets through a published originator, which a rebinding of the offsets replaces under their assignment barrier while the unit keeps running on its node. | A per-message operation admits itself, compares the exact binding it was granted, and proceeds only while that generation still grants the required capability. It never takes the assignment barrier. A commit loads the unit's published originator once. Only a commit that a rebinding refused takes the barrier, to load what that rebinding left the unit with: a unit that keeps running holds the successor, under which the commit proceeds, and a unit the schedule stopped still holds its own superseded originator and stays refused. |
 | Ingestor quiesce decision | Each ingestor publishes the declared and pending modes, active causes, ingestor support, and derived intake decision as one value. Concurrent lifecycle changes derive their replacement from the current publication. | Polling and per-message intake make one load to decide whether to dispatch, suspend, skip, buffer, drop, or reject. An ingestor host retains its last observed publication across dispatch awaits; its change wait registers before comparing that publication with the current one, so an engagement or release in the gap wakes it. A loop counts the read it begins before it looks at the decision, which tells whoever suspends the ingestor [when it has stopped admitting](#when-an-ingestor-has-stopped-admitting). The retained-payload lock is reached only after the published decision selects buffering. |
 | Backup state snapshot | Branch lifecycle publications, Kafka offset commits and WASM saves register on a per-domain atomic generation before changing their published state. After the domain is paused and drained, the owner waits until no publisher is registered and closes that generation in the same read-modify-write, which acquires what each former publisher released as it left. New publishers go on entering until then, because the ones the owner waits for can need their worker threads. A guest's save and a parametrizer partition that lets a moved key go are the exceptions: they first read a count of the cuts that have asked, and while there is one they await the announcement that it ended. The owner then serializes Kafka positions and branch lifecycle into the runtime state store and opens one database snapshot for those records and the domain's other checkpoints. After that it retains each guest save the store does not hold yet from memory, and opens a second snapshot for the stored ones. The closing RMW is in the release sequence that a publisher entering the next generation acquires. | A publisher that entered before the cut completes into the captured view; a publisher that enters after it waits for the next generation. An older periodic storage write cannot replace a newer forced publication. The backup reads the database snapshots off the record path and stages owned section bytes. A live backup does not close the generation and reports its weaker cut explicitly. It reads the guests after the offsets too, and an input's offset moves only after its guest has saved, so no archived save is older than an offset from the same owner. The server's Shuttle and Loom checks drive this production fence. |
-| Restore state publication | The control plane stages checkpoints under a replicated authority, then admits one fixed-size storage job, validates a complete generation namespace and durably publishes its active pointer. It holds the consensus applied-state read guard through authority validation, synchronous storage mutation and runtime-handle clearing. The state store reuses its existing latest-snapshot installation mutex for staging, pointer publication and bounded cleanup. Checkpoint jobs retain their selected namespace and validate it under that barrier; entity replacement and purge also select the active namespace while holding the barrier. | A newer applied generation and the release of the start gate require the state-machine write guard. Every node therefore replaces a whole state set before `START` is available, and stale coordinators cannot mutate a running restored domain. The store retains authority and inventory for exact retry and monotonic rejection. Database readers select pointer, header and chunk values from one snapshot, which retains its complete set across bounded deletion of obsolete namespaces and unreferenced active chunk sets. Publication runs on stopped-domain lifecycle paths. The admitted maintenance loop also follows running checkpoint replacement and purge under the installation barrier; record delivery adds no lock. |
+| Restore state publication | The control plane stages checkpoints under a replicated authority, writing each chunk as it arrives into the invisible namespace of its generation, then admits one fixed-size storage job, validates a complete generation namespace and durably publishes its active pointer. It holds the consensus applied-state read guard through authority validation, synchronous storage mutation and runtime-handle clearing, and takes it again for each chunk. The state store reuses its existing latest-snapshot installation mutex for every staged chunk, pointer publication and bounded cleanup. A domain has at most one checkpoint in progress. The step that writes takes it out of its registry and puts it back, so the registry's own lock is never held across a write. Checkpoint jobs retain their selected namespace and validate it under that barrier; entity replacement and purge also select the active namespace while holding the barrier. | A newer applied generation and the release of the start gate require the state-machine write guard. Every node therefore replaces a whole state set before `START` is available, and stale coordinators cannot mutate a running restored domain. The store retains authority and inventory for exact retry and monotonic rejection. Database readers select pointer, header and chunk values from one snapshot, which retains its complete set across bounded deletion of obsolete namespaces and unreferenced active chunk sets. Publication runs on stopped-domain lifecycle paths. The admitted maintenance loop also follows running checkpoint replacement and purge under the installation barrier; record delivery adds no lock. |
 | Metric series handles | Each relay, node, ingestor, emitter, or branch resolves its label set, internal series, and Prometheus child when its owning task or branch is created. | Recording uses the retained series directly. Counters update atomically; a histogram records through its already-resolved per-series accumulator without a registry lookup, key construction, or map guard. A node input folds a whole batch's delivery latencies in one kernel pass over the batch's high-watermark column before recording, so each latency series locks its accumulator and reads the wall clock once per batch rather than once per row, and its Prometheus child takes the batch in one flush. Whether a series was ever observed is an atomic flag set under that lock and read without it. Registration and removal stay on lifecycle paths. |
 | Connector interaction handles | `EmitterInteractionMetrics` resolves the exact emitter unit's attempt, outcome, payload and lifecycle children at installation. `IngestorInteractionMetrics` retains its unit's read, settlement, lifecycle and intake handles by value. Endpoint bindings retain the same unit's request children. The decode-rejection policy takes its counter separately by value. | A scope guard observes one emitter publish or due commit outcome and duration, including cancellation. Ingestor observations and per-request outcomes use their retained children directly. Only lifecycle and observation code access the registry. Inspection clones handles and releases registry guards before rendering. Emitter history stays in the process. Ingestor retirement withdraws the selected unit's intake series while siblings keep theirs. Recording adds no coordination protocol or tracked lock. |
 | Connector-declared events | Installation registers only declared enum identities, including zero-valued children. Connector construction retains the resolved counter. Emitter history shares its existing target registry; ingestor event history has an independent exact-unit registry so retiring read metrics cannot erase events. | Recording invokes one retained atomic increment, with no registry, clock, rate update, allocation or wait. Inspection clones handles before releasing registry guards, then samples cumulative totals into the existing rate owner. Sampling claims each new delta once with a relaxed atomic maximum; it orders no delivery or lifecycle decision. There is no new synchronization protocol or tracked lock, so Deloxide does not apply. |
@@ -772,17 +772,19 @@ replica revision races and publication before activation. Paused generators rele
 admitted-work guard after flushing and reacquire it before producing more output.
 
 Native restore conversion retains the immutable verified-description owner and its preparation
-reservation while an admitted storage job streams the current checkpoint encoding into a
-quota-owned file. The job owns the disk permit until its file closes or becomes a completed
-artifact, including cancellation. Entry serialization and writes of the configured bulk chunk size check cancellation
-between bounded units. Each bounded artifact read also retains its file and quota in the storage
-job until it exits. Local and remote installation retain their exact file source and use
-the existing authority and installation barriers; conversion adds no lock to record paths.
+reservation while an admitted storage job streams the current checkpoint encoding into a staged
+file, within the room the restore was promised before it read its archive. A checkpoint larger than
+that room comes [in pieces](./backup-and-restore-architecture.md#checkpoints-in-pieces). The job
+owns the file's room until the file closes or becomes a completed artifact, including cancellation.
+Entry serialization and writes of the configured bulk chunk size check cancellation between bounded
+units. Each bounded artifact read also retains its file and room in the storage job until it exits.
+Local and remote installation write the converted bytes chunk by chunk into the target's state store
+under the existing authority and installation barriers; conversion adds no lock to record paths.
 
 Stored branch capture also retains one immutable database selection, opens only the scheduled
-checkpoint, and streams it in cancellable bulk chunks into a quota-owned file. Its admitted
-read-only mapping and size index remain owned through each bounded conversion job; cancellation
-does not release their memory or disk permits before that job exits. Keyspace and window codecs
+checkpoint, and streams it in cancellable bulk chunks into a staged file. Its admitted read-only
+mapping and size index remain owned through each bounded conversion job; cancellation does not
+release their memory or staging room before that job exits. Keyspace and window codecs
 convert only the selected archive group. This adds no lock or publication protocol. Existing
 capture and restore lifecycle locks remain tracked by Deloxide: the stored-branch scenario runs
 in active and order selections and in the restore stress selection. Deloxide does not observe
@@ -2751,9 +2753,9 @@ dirty branch's publication no sooner than `--runtime-state-publication-interval`
 default) after the previous request, persists a publication it has not saved at the snapshot
 cadence, and persists its last publication when the branch stops, even when its task is already
 gone. A [save on request](#saves-on-request) publishes and persists at once. A clean branch whose
-publication is saved holds no timer. A window codec, a reorderer codec and a correlator codec keep
-their resident or quota-owned segmented write; the deduplicator keeps its resident key checkpoint.
-Neither a snapshot nor a replica takes the live branch state from its task.
+publication is saved holds no timer. A window codec, a reorderer codec and a correlator codec write
+a copy of one section from memory and a larger one section by section; the deduplicator keeps its
+resident key checkpoint. Neither a snapshot nor a replica takes the live branch state from its task.
 
 A stateful inferencer publishes the native tensor generation of each admitted batch that
 advanced its state, before the batch's outputs leave the branch. The publication retains the
@@ -2829,8 +2831,9 @@ batch at once writes and sends nothing.
 
 The snapshot task encodes the publication as two sealed containers, the rows and beside them their
 order, behind a header and the route table. Rows that fit one snapshot section are encoded in
-memory. More are sealed in bounded portions on quota-owned disk and published in segments, as a
-window's are. A replica and a handoff read the copy from the owner's state store alone, never from
+memory. More are sealed in bounded portions, into one staged file or straight into the chunks of the
+state store while the staging area has no room, and published in segments, as a window's are. A
+replica and a handoff read the copy from the owner's state store alone, never from
 an encoding in memory, so a copy larger than a memory class still reaches them. A restored branch
 opens both containers, builds its typed order keys from the second and frees it, and keeps the rows
 in the columns of the first. A domain can start again at an earlier time than the copy was taken at.
@@ -2915,10 +2918,11 @@ The publication shares the retained input and aggregate-argument Arrow columns t
 The snapshot task seals those views as bounded Arrow sections on the bulk executor, while a
 separate bounded typed section carries each group of histogram delayed removals. Encoding never
 materializes a scalar-field copy of the retained payload. A window whose rows exceed one snapshot
-section is sealed group by group into quota-owned pieces and published as a segmented checkpoint
-under the state store's installation barrier, as a materialized relay's periodic checkpoint is;
-the snapshot task holds no lock while it seals, and the barrier is held only by the storage job
-that writes the segments and the header. Restore opens the sections on the bulk executor and
+section is sealed group by group, into one staged file or straight into the chunks of the state
+store while the staging area has no room, and published as a segmented checkpoint under the state
+store's installation barrier, as a materialized relay's periodic checkpoint is; the snapshot task
+holds no lock while it seals, and only storage jobs hold the barrier. Restore opens the sections on
+the bulk executor and
 reuses their columns to rebuild exact accumulators and sketch panes.
 
 Evicting a branch resets its retained window rows and aggregate structures before the
@@ -4254,11 +4258,21 @@ instances. Each selection retains its own evidence alongside the other diagnosti
 `target/deloxide/test-deloxide`; these instrumented executions supply correctness evidence, while
 the ordinary native benchmark supplies the row-publication cost measurements.
 
-Sealing retains bounded identity and Arrow pieces on quota-owned staging disk and concatenates
-through one 64 KiB read buffer. Row projection and its IPC result share one bulk admission and
-one CPU job; projected columns never wait for a second grant while holding the first. Typed
-identity conversion is charged before it allocates. The sealed cache holds the immutable file and descriptor, so its
-memory does not grow with container size.
+Sealing lays the container of one captured generation out before it encodes any of it: how the rows
+fall into groups, and the most bytes the whole container can take. It then encodes the header and
+one section after another in the order they are stored. While the node's [staging
+area](./backup-and-restore-architecture.md#staging-room) has that much room now, they go into one
+file, whose room is taken at once. Without room nothing waits, since a stop, a planned move and a
+reader on another node wait for the result. A save then encodes the container straight into the
+chunks of the state store, after one run that only counts, because chunks are filed under the
+container's digest. A description for another node takes the same counting run, and the transfer
+encodes the container into its stream. Every run over one captured generation makes the same bytes.
+Row projection and its IPC result share one bulk admission and one CPU job; projected columns never
+wait for a second grant while holding the first. Typed identity conversion is charged before it
+allocates. The relay keeps the generation it saved or described last for the next node that needs
+it: in its file, which it gives up as soon as somebody needs that room, or, when there was no room
+for a file, as the captured rows, which it lets go of as soon as it saves newer ones. A kept file
+takes no memory that grows with the container's size.
 
 Every step of encoding or opening a sealed container charges what that step builds, by one rule
 both the pool and a page's set-aside memory use, and a debug build asserts the rule where the step
@@ -4290,10 +4304,12 @@ unit waits to see a revision stored, as after it gave rows away. Such a save mov
 offers nothing to the replicas ([Confirming a forget](#confirming-a-forget)). A queued writer whose
 namespace was replaced is inert, and a pinned reader continues through the same database snapshot.
 Replica installation rejects a lower revision
-before clearing its current entries. An incoming materialized snapshot releases its response stream
-at EOF, before local verification or Arrow decoding. Those local operations retain their own staging
-and memory admission; they do not keep Snapshot request or connection-stream permits while waiting
-for executor work.
+before clearing its current entries. An incoming materialized snapshot takes the staging room of its
+described length before it opens the transfer, and gives that room back before it waits for more
+when a longer generation replaced the described one. It releases its response stream at EOF, before
+local verification or Arrow decoding. Those local operations retain their own staging and memory
+admission; they do not keep Snapshot request or connection-stream permits while waiting for executor
+work.
 
 Metadata and Arrow decoding retain encoded input charged to the bulk pool. Additional scratch
 admission cannot wait behind those inputs: it refuses without queueing and releases the input,
@@ -4336,10 +4352,13 @@ lifecycle and storage locks, while the assignment atomics remain outside its det
 Capture holds the assignment barrier only to select a conservative revision and immutable partition
 topology; encoding retains that topology and reads shared offset slots after the barrier returns.
 A commit included ahead of the captured revision is offered again by the following revision.
-The native encoder writes into quota-owned staging disk with the configured bulk-chunk I/O grant and separately
-admitted serializer scratch. Bulk transfer carries bounded chunks rather than a whole resident
-checkpoint. At EOF the receiver releases its Snapshot stream, verifies the staged file, and admits
-native decoding separately. It builds a replacement table directly from archived entries, checks
+The native encoder writes into a staged file with the configured bulk-chunk I/O grant and separately
+admitted serializer scratch. An owner whose staging area has no room for that file now encodes the
+checkpoint in memory instead, under one charge of its bound and scratch, so no answer waits for
+room. Bulk transfer carries bounded chunks. The receiver learns the checkpoint's length at the head
+of the stream. Without staging room for it, it gives the stream back, waits for the room and asks
+again. At EOF it releases its Snapshot stream, verifies the staged file, and admits native decoding
+separately. It builds a replacement table directly from archived entries, checks
 cancellation between entries, and publishes only under the replica's existing assignment token.
 A failed conversion changes no installed offsets; rebinding rejects a delayed installer. No new
 concurrent map, per-record lock, or atomic ordering is introduced by this transfer path.
@@ -7264,6 +7283,35 @@ checks above cover.
 delivery, reclamation and restoration fail their ordinary tests. Miri checks the same
 ordinary tests for invalid memory access and leaks.
 
+### Staging room
+
+`nervix-staging-room` decides who gets the disk room of a node's staging area. [Staging
+Room](./backup-and-restore-architecture.md#staging-room) describes who takes room, for how long, and
+in which order it is given. Saves, state copies, backups and restores take room; no record, batch or
+acknowledgement path does.
+
+One lock holds everything the area knows: what files hold, what operations were promised, and who
+waits. Each call changes it in one synchronous step, and the same step settles who is given room
+now. No guard crosses an await. The step releases the lock before it wakes the requests it granted,
+and before it drops a copy that has to make way, because dropping a copy removes its file and gives
+its room back through the same lock.
+
+Every request that waits has a one-shot channel of its own, registered in the step that made the
+request, so no grant falls between the two. A caller that stops waiting withdraws its request, and
+if it was granted meanwhile, the next one gets the room. A copy that is kept only while nobody needs
+its room is dropped by the call that makes that necessary. Dropping one copy can make another one
+necessary to drop; the call that already drops copies takes that one too, so the drops never nest.
+
+The registered Shuttle checks drive the public owner through a withdrawn wait that races its grant,
+a copy that begins to be kept while somebody waits for its room, two copies given up from two sides,
+promises whose room was lent, and a promise called in beside new borrowers. Every request gets its
+room in every explored schedule. The [Kani proofs](./kani-proofs.md), `just test-kani staging-room`,
+cover the arithmetic at every size, and the registered `staging-room-decisions` property compares
+whole histories with an independent account and requires that no request still waits once everything
+that can end by itself has ended. The lock orders every access, so the crate makes no
+memory-ordering claim and has no Loom model. Deloxide tracks the lock of the area and the one of
+each kept copy, which no path holds together; the one-shot channels are outside its detection.
+
 ## Failed Authentication Pacing
 
 The control plane's authentication owner keeps one access-ordered `ExpiryMap` of failed names
@@ -8365,7 +8413,7 @@ recovers the same execution reference when leadership moves; the raw subscriptio
 its own row stream. Large-generation and staging archive captures use a two-minute command budget
 so positive capture waits accommodate concurrent diagnostic workloads.
 The three-node copy restore cordons its coordinator before planning, so every guest save uses the
-remote chunk transfer and the receiver's quota-owned completed file.
+remote chunk transfer straight into the receiver's state store.
 Those restore scenarios also run in the ordinary public suite. The memory-pressure scenarios take
 the node's pause lock as the pause collects every registered quiesce control and as each starting
 ingestor reads the pause, on one and three nodes. The client consumer scenarios take the Rust
@@ -8801,6 +8849,7 @@ A family of names means each member runs independently through the recipe.
 | A node's wait for another node's part of a revision (`src/application/runtime_reconciliation.rs` and `src/application/runtime_reconciliation/shuttle_tests.rs`) | `shuttle_a_recovery_racing_a_healthy_nodes_wait_is_followed_by_exactly_one_more_attempt` races the report of a node whose next try of a failed revision succeeds against the other node's wait, alone and beside an election that hides the live nodes for a while: whichever input shows the recovery last ends the wait, and exactly one more attempt begins, which applies the revision. `shuttle_the_failing_nodes_departure_racing_a_healthy_nodes_wait_ends_it` lets the failing node leave the live nodes instead, with the same end. `shuttle_an_election_or_another_failure_alone_begins_no_attempt` races an election and one more failure against the wait: once both landed, the node is at rest again and began no attempt. The changes set out as the first attempt meets the failure and, in a second case, as a pass of the wait read the live nodes, so that a change also lands after the pass read what it changes and before the wait blocks. No timer stands behind the wait, so a lost wake is a deadlock the model reports. The checks drive the production supervisor, revision barriers and progress state, with model leadership and availability in place of consensus and gossip. The production leadership watch reads OpenRaft's own channel, which no model replaces; a consensus owner test holds a new subscription to what follows it. |
 | Authority delivery attachments (`src/application/domain_clock/attachments/tests.rs`) | `shuttle_attachment_replacement_and_stop_wake_the_exact_delivery_lifetime` checks that replacement and stop cancel the selected lifetime. `shuttle_an_attachment_survives_a_preceding_availability_snapshot` and `shuttle_a_duplicate_attachment_survives_a_preceding_availability_snapshot` require an attachment accepted during observation to survive the earlier availability read. These checks drive the production attachment owner; network delivery remains outside their scope. |
 | Waiter registration and cancellation (`crates/primitives/src/tests/shuttle_races.rs`) | `shuttle_reaches_a_notify_waiters_published_between_a_read_and_the_registration` and `shuttle_reaches_a_send_between_a_read_and_the_subscription` require a waiter that reads before it registers to deadlock in some schedule, which shows the scheduler reaches a publication between the read and the registration; `shuttle_registering_before_reading_never_misses_a_notify_waiters` and `shuttle_subscribing_before_reading_never_misses_a_send` require the correct order never to lose one. `shuttle_reaches_a_broadcast_between_a_read_and_the_subscription` and `shuttle_subscribing_before_reading_never_misses_a_broadcast` hold the `broadcast` channel to the same pair, and `shuttle_reaches_a_wake_between_a_read_and_the_waker_registration` and `shuttle_registering_the_waker_before_reading_never_misses_a_wake` an atomic waker. `shuttle_a_notify_one_between_a_read_and_the_registration_is_kept_as_the_permit` shows a single notification's permit makes the other order correct for `notify_one`, and `shuttle_a_waiter_cancelled_as_it_is_notified_passes_the_notification_on` requires the surviving waiter to complete however a cancellation and a notification interleave. |
+| Staging room (`crates/staging-room/src/room.rs`, `room/shuttle_checks.rs`) | `shuttle_a_withdrawn_wait_racing_its_grant_leaves_the_room_to_the_next` races the withdrawal of a wait against the file whose end grants it: the next request in line gets the room either way, and the area ends empty. `shuttle_a_copy_kept_while_someone_waits_gives_its_room_to_them` keeps a copy while a request for its room arrives, whichever comes first, and requires the request to be granted although the copy's owner lives on. `shuttle_copies_given_up_from_two_sides_are_all_dropped` lets two requests give up one kept copy each at the same time and requires both copies dropped and both requests granted, whoever drops them. `shuttle_promises_are_held_once_their_borrower_ends_and_a_new_one_once_they_end` lends the room of two promises to one file: both operations hold their room once it ends, and a third promise of the whole area is made once they end. `shuttle_a_claim_called_in_beside_borrowers_holds_its_room_without_waiting` calls a promise in while files go on borrowing: from then on the operation holds its room at once, twice in a row, and the waiting borrower gets it after it was lent again. |
 | Execution budgets and blocking jobs (`crates/execution/src/tests.rs` and `crates/execution/src/cpu_semaphore_checks.rs`) | `shuttle_saturated_class_keeps_live_reservations_within_each_class_capacity` keeps live reservations within each class capacity, including optional state-read retention while Data is full; `shuttle_a_release_racing_a_waiting_request_always_serves_it` serves a request waiting for room in the node's total whenever a release or a hold's end that makes room races its wait; `shuttle_a_withdrawn_request_racing_its_grant_gives_back_everything` leaves nothing reserved and nothing waiting when a request is given up as it is granted; `shuttle_an_engagement_racing_a_waiting_request_serves_the_work_it_holds` serves work a quiesce engagement lets into the Quiesce Extra whenever the engagement races its wait; `shuttle_occupied_connector_leaves_ordinary_blocking_and_consensus_execution_untouched` keeps a held connector call from holding back an ordinary blocking call or the consensus lane; `shuttle_a_job_that_finds_every_permit_held_waits_until_one_frees` holds every job that finds its semaphore's permits held, however many already wait, until one frees; `shuttle_a_waiting_job_takes_the_freed_permit_ahead_of_a_later_job` grants the freed permit to the job that waited for it before a job that asks after it; `shuttle_a_withdrawn_waiting_job_gives_its_place_and_charge_to_the_job_after_it` returns a withdrawn waiter's charge, holding no permit, and hands its place to the job waiting after it; `shuttle_a_running_job_observes_cancellation_and_keeps_its_charge_and_permit_until_exit` balances a running job's charge and permit across cancellation; `shuttle_a_withdrawn_carrying_job_racing_its_permit_runs_or_hands_its_state_back` requires a carrying job whose caller withdraws it as a permit frees either to run, taking its state with it, or to hand its state back, never both and never neither; `shuttle_an_owner_sees_its_job_begin_and_end_waiting_for_a_permit` checks the owner's wait count; `shuttle_every_held_permit_of_one_semaphore_leaves_the_others_running` keeps each semaphore's permits independent; `shuttle_a_growing_job_that_ran_short_waits_for_its_charge_holding_nothing` grants a charge queued behind a growing job the room the job gave back before it waits for its larger charge; `shuttle_connector_admission_is_fifo_and_withdraws_a_cancelled_waiter` checks arrival order and withdrawal from the node-wide connector semaphore; `shuttle_consensus_storage_preserves_admission_order_and_returns_every_permit` checks ordered consensus admissions and permit return; `shuttle_submission_racing_worker_exit_never_strands_an_admitted_job` explores the consensus lane's submit/drain boundary. |
 | Force-flush obligations (`src/runtime/force_flush.rs`) | `shuttle_two_participant_generation_waits_for_every_obligation` prevents completion before all participants live at publication complete and redelivers a dropped, unhandled completion; `shuttle_stale_completions_never_clear_a_newer_generation` prevents an old completion from clearing new work; `shuttle_published_generation_wakes_a_waiting_participant` catches a lost publication wakeup; `shuttle_participant_lifecycle_balances_obligations_through_close` balances `pending()` across subscribe, request, participant drop, and close. |
 | What a running node held (`src/runtime/domain_drain/rehearsal.rs` and `src/runtime/domain_drain/rehearsal/shuttle_tests.rs`) | `shuttle_the_wait_ends_with_the_last_of_what_the_node_held_while_it_keeps_newer_work` releases a record, a relay's batch and an emitter's message around the wait's registrations and readings while a newer record and batch stay: the wait ends once all three left and never before. `shuttle_the_wait_outlasts_every_planned_move_and_what_it_paused` lets two planned moves go of their units at any moment, one of which had paused a record: the wait outlasts both and the record. `shuttle_a_failed_publish_holds_the_wait_up_from_the_flush_to_the_end_of_the_retry` has the flush the wait asks an emitter for find its destination down, and lets the destination come back at any moment after that: the wait ends once the retry is over and never before, and asks each unit for one flush. |

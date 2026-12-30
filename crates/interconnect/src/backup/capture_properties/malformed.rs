@@ -99,10 +99,36 @@ fn bolero_backup_capture_messages_refuse_damage_or_round_trip() {
                 let executor = Executor::default();
                 let MalformedCase { capture, damage } = case;
                 let class = CaptureDomainStateRequest::CLASS;
-                damage.check(&executor, class, capture.capture()).await;
+                for purpose in [CapturePurpose::Stage, CapturePurpose::Measure] {
+                    nervix_primitives::task::consume_budget().await;
+                    let mut request = capture.capture();
+                    request.purpose = purpose;
+                    damage.check(&executor, class, request).await;
+                }
+                for captured in capture.captures() {
+                    nervix_primitives::task::consume_budget().await;
+                    let answer = Ok::<_, RemoteOperationFailure>(captured);
+                    damage.check(&executor, class, answer).await;
+                }
                 damage
-                    .check(&executor, class, Ok::<(), RemoteOperationFailure>(()))
+                    .check(
+                        &executor,
+                        ReserveCaptureRoom::CLASS,
+                        capture.reservation(capture.length),
+                    )
                     .await;
+                for answer in capture.reservations() {
+                    nervix_primitives::task::consume_budget().await;
+                    damage
+                        .check(&executor, ReserveCaptureRoom::CLASS, answer)
+                        .await;
+                }
+                for release in capture.releases() {
+                    nervix_primitives::task::consume_budget().await;
+                    damage
+                        .check(&executor, ReleaseCapturedSections::CLASS, release)
+                        .await;
+                }
                 for step in DRAIN_STEPS {
                     nervix_primitives::task::consume_budget().await;
                     damage
@@ -140,9 +166,8 @@ fn bolero_backup_capture_messages_refuse_damage_or_round_trip() {
                 }
                 for failure in capture.failures() {
                     nervix_primitives::task::consume_budget().await;
-                    damage
-                        .check(&executor, class, Err::<(), _>(failure.clone()))
-                        .await;
+                    let answer = Err::<DomainStateCapture, _>(failure.clone());
+                    damage.check(&executor, class, answer).await;
                     damage
                         .check(
                             &executor,
