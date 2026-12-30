@@ -27,8 +27,8 @@ use nervix_models::{
     PrometheusIngestorEntity, PropertyType, PulsarEmitterEntity, PulsarIngestorEntity,
     PulsarSubscriptionName, PulsarTopicName, RabbitMqEmitterEntity, RabbitMqExchangeName,
     RabbitMqIngestorEntity, RabbitMqQueueName, RedisChannelName, RedisEmitterEntity,
-    RedisIngestorEntity, RuntimeCapability, SentryEmitterEntity, SqsEmitterEntity,
-    SqsIngestorEntity, SqsQueueName, SyslogEmitterEntity, SyslogIngestorEntity,
+    RedisIngestorEntity, RuntimeCapability, SentryEmitterEntity, SnowflakeEmitterEntity,
+    SqsEmitterEntity, SqsIngestorEntity, SqsQueueName, SyslogEmitterEntity, SyslogIngestorEntity,
     WebsocketsIngestorEntity, ZeroMqEmitterEntity, ZeroMqIngestorEntity, defined_names,
 };
 use strum::IntoEnumIterator as _;
@@ -373,6 +373,9 @@ fn emitter_surface(kind: EmitterEntityKind) -> EmitterSurface {
             "mongodb_collection",
             conflict,
         ),
+        EmitterEntityKind::Snowflake(SnowflakeEmitterEntity::Table) => {
+            located(ConnectorKind::Snowflake, "TABLE", "snowflake_table", &[])
+        }
         EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::Index) => located(
             ConnectorKind::Elasticsearch,
             "INDEX",
@@ -712,12 +715,20 @@ fn every_client_declares_its_pooling_and_its_current_key_schema() {
         option_shapes(websockets.options),
         [("WITH SIGNALING PROTOCOL", false)]
     );
-    let elasticsearch = ClientDeclaration::of(ConnectorKind::Elasticsearch)
-        .assured("an Elasticsearch emitter uses a configured client");
-    assert_eq!(
-        option_shapes(elasticsearch.options),
-        [("MAX REQUESTS", true)]
-    );
+    for (connector, required) in [
+        (ConnectorKind::Http, false),
+        (ConnectorKind::ClickHouse, false),
+        (ConnectorKind::Elasticsearch, true),
+        (ConnectorKind::Snowflake, true),
+    ] {
+        let client = ClientDeclaration::of(connector).assured("the connector declares its client");
+        assert!(client.supports_request_limit(), "{connector}");
+        assert_eq!(
+            option_shapes(client.options),
+            [("MAX REQUESTS", required)],
+            "{connector}"
+        );
+    }
 }
 
 #[test]

@@ -80,13 +80,14 @@ pub struct EmitterRecordPosition {
     pub row_index: usize,
 }
 
-/// The identity of one record or prepared request in a write, which the connector answers for.
+/// The identity of one record, prepared request or row write the host hands over in one call, which
+/// the connector answers for.
 ///
 /// One record is one external payload: one source record, or with the emitter's `BATCH` clause
 /// every member of one batch. The host assigns the identity and keeps which source rows the record
 /// carries, so a connector answers for the record and never learns its members or their
-/// acknowledgements. A prepared HTTP or row request is handed over under an identity the same way.
-/// Identities order the way the host hands records over.
+/// acknowledgements. A prepared HTTP or row request and a planned row write are handed over under an
+/// identity the same way. Identities order the way the host hands records over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EmitterRecordId(usize);
 
@@ -952,8 +953,9 @@ pub struct MappedEmitterCarrier<'a> {
 ///
 /// A write never spans source relays or branches, so every row it carries may travel in one
 /// request. Each carrier keeps its own mapped columns, execution time and acknowledgements. A row
-/// emitter is handed every run of carriers; a row request emitter is handed one carrier per preparation,
-/// because the host checks and retains what it prepared batch by batch.
+/// emitter is handed every run of carriers, and a row write emitter plans its writes from one; a row
+/// request emitter is handed one carrier per preparation, because the host checks and retains what
+/// it prepared batch by batch.
 pub struct MappedEmitterRows<'a> {
     pub target_columns: &'a [String],
     pub carriers: Vec<MappedEmitterCarrier<'a>>,

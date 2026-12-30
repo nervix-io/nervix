@@ -97,10 +97,12 @@ Bolero obligation, and none of those discharges a suite.
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
 | `continuous-load.sh`, `observe-nodes.sh`, `observe-clock.sh` | The paced producer, the listener observer and the domain-clock observer, each running inside a container |
 | `connector-metrics.sh`, `connector_metrics.py` | The held input boundary and maintained-parser evidence checks for fresh connector counters and progress after an owner crash |
-| `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client, the posts of the [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [iceberg-commit-drop](#iceberg-commit-drop) and [hostname-handover](#hostname-handover) scenarios and the [kept-connections](#kept-connections) scenario's connections and posts, which run inside the pinned Python image and write their ledgers to their logs |
+| `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client, the posts of the [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [iceberg-commit-drop](#iceberg-commit-drop), [snowflake-appends](#snowflake-appends) and [hostname-handover](#hostname-handover) scenarios and the [kept-connections](#kept-connections) scenario's connections and posts, which run inside the pinned Python image and write their ledgers to their logs |
 | `prometheus-answers.py` | The [stopped-poll](#stopped-poll) scenario's Prometheus server, which runs inside the pinned Python image, gives each answer to one poll and writes its ledger to its log |
 | `iceberg-catalog.py` | The [iceberg-commit-drop](#iceberg-commit-drop) scenario's Iceberg REST catalog client, which runs inside the pinned Python image: the catalog's readiness, the namespace and table the run provisions, and what the table's current snapshot holds |
-| `endpoint-statements.sh` | What the [paused-endpoint](#paused-endpoint), [kept-connections](#kept-connections) and [kept-records](#kept-records) scenarios share: the client's ledger and its end, one statement at a time with its record, the restarts of an ingestor in the node logs and the output at rest |
+| `snowflake-front.py`, `snowflake-tables.py` | The [snowflake-appends](#snowflake-appends) scenario's HTTPS front, which checks access tokens, breaks the answers about inserts or slows inserts down on the run's word and writes its ledger to its log, and the client that creates that scenario's tables and reads their rows. Both run inside the pinned Python image |
+| `endpoint-statements.sh` | What the [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [snowflake-appends](#snowflake-appends), [kept-connections](#kept-connections) and [kept-records](#kept-records) scenarios share: a client's ledger and its end, one statement at a time with its record, when the domain began to stop, the restarts of an ingestor in the node logs and the output at rest |
+| `endpoint-answers.jq` | What an HTTP endpoint's answer says about the request of a post, as the [stopped-requests](#stopped-requests) and [snowflake-appends](#snowflake-appends) scenarios read it |
 | `kept-connections-frames.jq` | What became of every connection, frame and post of the [kept-connections](#kept-connections) scenario's client |
 | `pause-limits.sh`, `pause-limits.jq` | How the alterations of the [kept-connections](#kept-connections) and [kept-records](#kept-records) scenarios outlast the limit of the pause they begin: the limit each one runs under, and when it paused an ingestor on each node, when its copy stopped and the next one started, and whether the limit ended the pause between the two, from the nodes' logs |
 | `mqtt-load.sh`, `kept-records-pauses.jq`, `altered-instances-scenario.sh`, `verify-altered-instances.jq` | The [kept-records](#kept-records) and [altered-instances](#altered-instances) scenarios' load, which runs inside the pinned Mosquitto image and publishes one record after another, the records each pause that ended without a copy of the ingestor had kept, and the strict delivery verdict across repeated `ALTER ... INSTANCES` changes |
@@ -116,6 +118,7 @@ Bolero obligation, and none of those discharges a suite.
 | `suite.sh`, `suites.json`, `suite-report.jq` | The suites: catalog, shard budgets, runs, verdict records, summaries and suite cleanup |
 | `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml`, `compose.iceberg-commit-drop.yaml`, `compose.hourly-scan.yaml`, `compose.claimant-loss.yaml`, `compose.restarted-replica.yaml`, `compose.stopped-owner.yaml`, `compose.full-staging.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, which also gives a lifetimes run its [full node](#a-full-node), the two [database-failure](#database-failure) overlays, the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination, the overlay of [replaced-owner](#replaced-owner), [returned-replica](#returned-replica), [missed-move](#missed-move) and [lost-list-owner](#lost-list-owner), which spaces the branch expiration scans of every node an hour apart, the overlay of [moved-branch](#moved-branch) runs with `--fault claimant-loss`, whose partitions tell their replicas of new branches at most once every ten minutes, the [restarted-replica](#restarted-replica) overlay, which has every node log what the replicas of its states answer to its offers, the [stopped-owner](#stopped-owner) overlay, which gives every stopping node 30 seconds to move its units and keeps the schedule revisions it publishes out of its log, and the [full-staging](#full-staging) overlay, which gives each node a small snapshot staging area |
 | `compose.kept-records.yaml` | The overlay that starts the [kept-records](#kept-records) scenario's MQTT broker, its load and its observer |
+| `compose.snowflake-appends.yaml` | The overlay that starts the [snowflake-appends](#snowflake-appends) scenario's Snowflake service, the HTTPS front before it, the client of its tables and its posts |
 | `compose.capability-roll.yaml` | The [capability-roll](#capability-roll) overlay, which limits the memory of every node's container |
 | `compose.acknowledgements.yaml`, `compose.small-node.yaml`, `compose.crowded-sender.yaml` | The overlays that make nodes small: node-2 for [acknowledgements](#acknowledgements), node-3 for [crowded-relays](#crowded-relays) and [many-rows](#many-rows), and node-2 and node-3 for [crowded-sender](#crowded-sender) |
 | `compose.crowded-links.yaml` | The [crowded-links](#crowded-links) overlay, which gives node-3 little memory for what other nodes send to its relays and starts the scenario's client |
@@ -195,7 +198,7 @@ digest:
 | Apache Kafka | 3.9.1 | Multi-architecture index digest | The broker, and topic and consumer-group administration |
 | kcat | 1.7.1 | Its single linux/amd64 manifest, the only one published | The continuous loads, the baseline producer and the topic readers |
 | Alpine | 3.22.6 | Multi-architecture index digest | Listener, readiness and metrics probes, the listener observer, link probes and Docker event markers |
-| Python | 3.13.18 on Alpine 3.24 | Multi-architecture index digest | The clients of the [endpoints](#endpoints), [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [iceberg-commit-drop](#iceberg-commit-drop), [hostname-handover](#hostname-handover) and [kept-connections](#kept-connections) scenarios, the [stopped-poll](#stopped-poll) scenario's Prometheus server, the three-node [leader crash](#crash-scenarios)'s TLS probe and the iceberg-commit-drop scenario's catalog client, which use only the standard library |
+| Python | 3.13.18 on Alpine 3.24 | Multi-architecture index digest | The clients of the [endpoints](#endpoints), [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [iceberg-commit-drop](#iceberg-commit-drop), [snowflake-appends](#snowflake-appends), [hostname-handover](#hostname-handover) and [kept-connections](#kept-connections) scenarios, the [stopped-poll](#stopped-poll) scenario's Prometheus server, the three-node [leader crash](#crash-scenarios)'s TLS probe, the iceberg-commit-drop scenario's catalog client, and the HTTPS front and the client of the tables of the snowflake-appends scenario. All of them use only the standard library |
 | PostgreSQL | 17.11 on Alpine 3.24 | Multi-architecture index digest | The [lifetimes](#lifetimes) scenario's database for its table emitters, with its data on a tmpfs |
 | CoreDNS | 1.14.1 | Multi-architecture index digest | The [name server](#network-and-addresses) of a [moved-branch](#moved-branch) run that crashes all three nodes |
 | Eclipse Mosquitto | 2.0.23 | Multi-architecture index digest | The [kept-records](#kept-records) scenario's MQTT broker, the client that publishes its load and the observer that writes down what the broker took |
@@ -204,6 +207,7 @@ digest:
 | RustFS | 1.1.0 | Multi-architecture index digest | The [iceberg-commit-drop](#iceberg-commit-drop) scenario's S3 object store, which holds its Iceberg table's files |
 | AWS CLI | 2.17.65 | Multi-architecture index digest | The creation of that object store's bucket |
 | Apache Iceberg REST catalog fixture | 1.10.1 | Multi-architecture index digest | The same scenario's Iceberg REST catalog |
+| Fakesnow | 0.15.0 | Multi-architecture index digest | The [snowflake-appends](#snowflake-appends) scenario's Snowflake SQL API service, which keeps its tables in memory |
 | Ubuntu | 24.04 | Multi-architecture index digest | The privileged helper of the [storage stall](#storage-stalls), whose `mkfs.ext4`, `mount`, `fsfreeze` and `umount` prepare, freeze, thaw and release a node's staging filesystem |
 
 Preflight makes each tool image the scenario uses local. It does so before it resolves the Nervix
@@ -471,6 +475,10 @@ question, who asked it and the answer, is captured with the logs of the other se
 | `catalog` | Iceberg REST catalog fixture | The same scenario's Iceberg REST catalog, which writes the table's metadata to the object store |
 | `iceberg-catalog-client` | Python | Disposable catalog requests: readiness, the table the run provisions and its current snapshot |
 | `iceberg-commit-drop-load` | Python | The same scenario's posts, each record posted once |
+| `snowflake-engine` | Fakesnow | The [snowflake-appends](#snowflake-appends) scenario's Snowflake SQL API service, which keeps its tables |
+| `snowflake` | Python | The HTTPS front before that service, which the nodes connect to |
+| `snowflake-tables` | Python | Disposable requests to the service and its front: readiness, the tables the run creates and the rows they hold |
+| `snowflake-appends-load` | Python | The same scenario's posts, each record posted once |
 | `relay-subscriber` | Nervix | The [paused-subscriber](#paused-subscriber) scenario's client, which follows one relay through the node the run freezes |
 
 The shared `admin` and `probe` containers start with the broker and end in the run's labeled
@@ -644,7 +652,7 @@ with the symptoms their verdicts name.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `rate-limit-skip`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `correlator-takeover`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `returning-branch`, `moved-branch`, `full-staging`, `replaced-owner`, `returned-replica`, `missed-move`, `missed-inherited-move`, `missed-rows`, `lost-list-owner`, `surviving-copy`, `missing-copy`, `equal-copies`, `replaced-replica`, `replaced-state`, `relocated-chain`, `relay-holds`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `stale-claim`, `long-catalog`, `traded-keys`, `new-keys`, `late-switch`, `failed-swap`, `grown-topic`, `twice-grown-topic`, `grown-timers`, `restarted-partition`, `reset-moving-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `stopped-retry`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `wasm-change-before-failover`, `crowded-relays`, `many-rows`, `crowded-links` and `crowded-sender` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `rate-limit-skip`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `correlator-takeover`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `returning-branch`, `moved-branch`, `full-staging`, `replaced-owner`, `returned-replica`, `missed-move`, `missed-inherited-move`, `missed-rows`, `lost-list-owner`, `surviving-copy`, `missing-copy`, `equal-copies`, `replaced-replica`, `replaced-state`, `relocated-chain`, `relay-holds`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `stale-claim`, `long-catalog`, `traded-keys`, `new-keys`, `late-switch`, `failed-swap`, `grown-topic`, `twice-grown-topic`, `grown-timers`, `restarted-partition`, `reset-moving-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `stopped-retry`, `iceberg-commit-drop`, `snowflake-appends`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `wasm-change-before-failover`, `crowded-relays`, `many-rows`, `crowded-links` and `crowded-sender` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 `hostname-handover`, `restarted-replica`, `blocked-replica`, `stopped-owner`, `moved-timers`,
 `stopped-timers`, `unplaced-reader`, `prometheus-exposition`, `moved-relay-order` and
@@ -742,6 +750,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-grown-timers` | The option rules of [grown-timers](#grown-timers), its record generator, and its verdict (`verify-grown-timers.jq`) on an exact ledger, moving customers whose repeated order passed the deduplicator (`forgotten-orders`), customers whose timer total row was lost (`forgotten-rows`), orders delivered from the wrong partition (`misplaced-records`), stalled orders (`records-stalled`), an unfinished partition change (`change-not-ended`), and duplicate or unexpected records |
 | `just test-chaos-reset-moving-keys` | The option rules of [reset-moving-keys](#reset-moving-keys), its records and the customers a change moves, what it waits for, how it holds its readings until the reset begins, which resets and changes it takes for done, how its rounds correct the time of the reset, which rounds without a reset follow, and its verdict on customers who kept old state, lost new state, or began again once |
 | `just test-chaos-iceberg-commit-drop` | The option rules of [iceberg-commit-drop](#iceberg-commit-drop), its record generator, where it places the emitter, its summaries of the endpoint's answers and of the drop's answer, when a run caught the commit, and its verdict on posts that were all answered 200 and on refused, unanswered, unrecorded and unexpected posts, missing and repeated records, a refused drop and a drop that discarded records. Also its catalog client against a stub catalog, and the argument rules of the storage stall, without Docker |
+| `just test-chaos-snowflake-appends` | The option rules of [snowflake-appends](#snowflake-appends), its record generator, the certificates and access tokens it makes, how it records a planned step, what it reads from the ledgers of its front and its client, when a run exercised what it is for, what it measures, its search for access tokens, its comparison of the tables, and its verdict on clean evidence and on each of its symptoms. Also its HTTPS front and the client of its tables against a stub service |
 | `just test-chaos-full-staging` | The option rules of [full-staging](#full-staging), its record generator, the placement it waits for, its reader of the relay's rows, which refuses an answer it cannot judge, the rows and answers it expects from accepted records, and its verdict on exact ledgers, lost rows, unanswered lookups, a stale row and a stale, repeated or unexpected answer |
 | `just test-chaos-backup-moving-keys` | The option rules of [backup-moving-keys](#backup-moving-keys), its record generator, the orders it expects from the domain and from a copy that reads the last two rounds itself, the placement and the archive the run relies on, when the change counts as ended, and its verdict on exact ledgers and on a copy that forgot a customer's order, its row, or both |
 | `just test-chaos-paused-subscriber` | The option rules of [paused-subscriber](#paused-subscriber), its record generator, its client against a stand-in CLI, how the client's transcript splits into rows and gaps, the freezes that count as exercised, and its verdict on exact ledgers, rows the client never received, a row delivered twice, records the graph itself lost and a subscription that ended |
@@ -1427,6 +1436,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `stopped-confirmations` | 3 | None; four `STOP`s of a domain whose emitter delivers on one node while the Kafka source that waits for the outcome runs on another, with 180 ms on the link the acknowledgements return over | 1 s, and a burst of twelve records before each round | 180, 1,200 s |
 | `stopped-retry` | 3 | None; four `STOP`s of a domain whose HTTP emitter retries behind a 503 destination on one node while the acknowledged Kafka source runs on another, with 280 ms from the leader to the emitter's node while the destination recovers during teardown | 1 s, and a burst of one record before each round | 180, 1,200 s |
 | `iceberg-commit-drop` | 1 or 3 | A [storage stall](#storage-stalls) of the Iceberg emitter's node, during which the catalog applies the commit of every record and `DROP EMITTER` follows | 1 s, and eight HTTP posts at once, each sent once and waiting for the table | 300, 1,200 s |
+| `snowflake-appends` | 1 or 3 | Lost, cut, refused and late answers about the inserts of two Snowflake emitters, and slow inserts, while the run moves and alters them, gives their client another access token, makes three `STOP`s and, on three nodes, stops and starts their node in order | 1 s, and HTTP posts from sixteen senders, each sent once and waiting for both tables | 1,000, 1,200 s |
 | `full-staging` | 1 or 3 | An orderly stop and start of the node that owns a materialized relay, whose saved copies need more room than the node's snapshot staging area has | 1 s, and three steps of rows and lookups of 32 branches, the lookups from a source without acknowledgements | 180, 1,800 s |
 | `paused-subscriber` | 3 | A ten-second pause of the node a client subscribes through, while the relay it follows runs on another node | 1 s, and `subscribed-load` at 200 ms | 180, 1,200 s |
 | `state-defaults` | 3 | None; two junctions whose materialized-state defaults fill a `U8` and an `F32` field and leave a null, while no record of that state arrives | 1 s, and one burst load per source | 1,000, 1,200 s |
@@ -8235,6 +8245,154 @@ checks the option rules, the record generator, where the emitter is placed, the 
 the drop's answer, when a run caught the commit, the verdict, the catalog client against a stub
 catalog and the storage stall's argument rules, without Docker.
 
+### Snowflake Appends
+
+```bash
+just chaos run snowflake-appends --image nervix:al2023
+just chaos run snowflake-appends --image nervix:al2023 --nodes 1
+```
+
+This scenario qualifies the [Snowflake table emitter](./emitters.md#snowflake) of the packaged
+image. Its Snowflake loses, cuts, refuses and delays answers and takes its time over inserts, while
+the run moves, alters, stops and restarts the emitters. Every sender waits until its record is in
+both tables. It may notice a longer wait, and a refusal while the domain is stopped. It must notice
+nothing else, and each table must hold its record once.
+
+**The graph.** `fixtures/snowflake-appends.plexus` runs in its own domain, `chaos_appends`. An
+`HTTP ENDPOINT` ingestor in `MODE ACK` answers each post once its record's graph acknowledgement
+completes: 200 once both tables hold the record. Its `ON QUIESCE BUFFER` mode answers the requests
+that arrive during a pause after the pause, so their senders see only a longer wait. Its relay is
+parametrized by branch. Two attached emitters read the relay and append the same records to the
+tables `Readings` and `Archive`. They share one `SNOWFLAKE CLIENT`, which starts with
+`MAX REQUESTS 1`, so their inserts take turns.
+
+**The destination.** The destination runs beside the cluster. Fakesnow keeps the tables and carries
+out every statement. `snowflake-front.py` stands before it, as the HTTPS address the nodes connect
+to, with a certificate of the run's own CA. It accepts the run's two access tokens and writes a line
+about each request to its log. It passes requests and answers on unchanged, unless the run asks it
+for broken answers or slow inserts. It adds one row itself: Fakesnow does not know the parameter
+`AUTOCOMMIT`, so the front says that it has the value every account starts with, `true`. Nervix
+creates no external entity, so `snowflake-tables.py` creates the database, its schema and both
+tables before the graph is installed.
+
+**Placement.** On three nodes, `RELOCATE` places both emitters on `node-3` and the relay on
+`node-2`, and the posts reach `node-1` and `node-2`. On one node everything runs on `node-1`.
+
+**The limits.** Before it installs the graph, the run raises `ENTITY_GATE_DEADLINE` and
+`DOMAIN_DRAIN_TIMEOUT` to 120 seconds. A move or another change waits until the records in motion
+are in both tables. Up to sixteen records are in motion, and each `overdue` insert holds the only
+request place for five seconds, so this can take longer than the 30 seconds that both limits have by
+default. A change that reaches its limit fails and changes nothing, and the run would report that as
+`statement-refused`. A `STOP` waits without a limit.
+
+**The client.** `endpoint-client.py posts` runs in the pinned Python image, with sixteen workers. A
+worker posts one record, waits up to ten minutes for the answer, pauses for 50 ms and posts the next
+one. No record is posted twice, so each answer is the endpoint's verdict on its record, and a second
+row of a record is one that Nervix wrote again.
+
+**The broken answers.** An emitter gets two answers about an insert. The one to its submission names
+the statement, and the one to a later status read states how many rows it appended. While the run
+asks for it, the front breaks the answers about new inserts in this order, for each table on its
+own. It leaves the insert after the second and the one after the fourth break alone, and begins
+again after the last one:
+
+| Break | What the emitter sees | What became of the insert |
+| --- | --- | --- |
+| `lost` | The connection ends without an answer to the submission | It was applied |
+| `cut` | The connection ends halfway through the answer that states the rows | It was applied |
+| `throttled` | 429 with `Retry-After: 1` to the submission | It never reached the service |
+| `unavailable` | A proxy's 503 with a page of HTML to the submission | It never reached the service |
+| `pending` | Three status reads that say the insert still runs | It was applied |
+| `overdue` | Status reads that say so until the emitter cancels the insert, after its `timeout_ms` of five seconds | It was applied long before the cancellation |
+
+**The sequence.**
+
+1. The service and its front start within 120 seconds each, and the tables are created. The graph is
+   installed and `START` follows. Within 60 seconds `DESCRIBE EMITTER` reports both emitters `OK` on
+   the intended node.
+2. The client starts. Within 60 seconds every node it posts to completes a request. A steady window
+   of 20 seconds is measured, with one request place.
+3. The front begins to break answers. Within 180 seconds each break has to happen to both tables.
+4. The run makes its planned changes, each while an `overdue` insert is open that began at most two
+   seconds before. On three nodes both emitters move to `node-1` and back to `node-3`, and the node
+   they moved to has to append to both tables within 180 seconds. `ALTER SNOWFLAKE TABLE EMITTER`
+   then gives one emitter smaller batches, `ALTER SNOWFLAKE CLIENT` gives the client a second
+   request place, and `REBIND RESOURCE` gives it new files with the second access token. Once that
+   statement has answered, the front refuses the first token with 401.
+5. The front gives every answer whole again. The emitters get 90 seconds to learn how each broken
+   insert ended. A second steady window of 20 seconds is measured, with two request places.
+6. From now on every insert takes two seconds, as in a busy warehouse: the front says for that long
+   that it still runs. Three times the run makes a `STOP` while such an insert runs that began at
+   most half a second before, then a `START`, and waits up to 60 seconds until every node the client
+   posts to completes requests again.
+7. On three nodes the run places both emitters on `node-3` again and stops that node in order, while
+   one of its inserts runs. Another node has to append to both tables within 180 seconds. The node
+   starts again, and the cluster settles within 180 seconds.
+8. The posts end and a last `STOP` follows, so nothing writes any more when the tables are read.
+
+The run deliberately loses no answer during a stop. A stop does not wait for a retry, so an emitter
+whose insert loses its answer at that moment cannot learn what became of it. Its sender hears that
+the record failed, whether the table holds it or not; see [Lost Snowflake
+answers](./emitters.md#lost-snowflake-answers). The inserts are only slow then, so each stop meets
+one on the wire and has to wait for it.
+
+A run judges nothing unless it exercised what it is for. Every break happened to both tables. Every
+change met an insert with a broken answer. Every `STOP` met an insert on the wire, and the stopped
+node met one of its own. An insert is on the wire from its submission until its emitter has read how
+many rows it appended. Requests waited at every one of these steps, and the run's own service never
+failed. A run that misses any of them fails as an injection failure.
+
+**The verdict.** `verify-snowflake-appends.jq` judges the answer to every post, the rows of both
+tables, the front's ledger of requests, every planned step and the search for access tokens:
+
+| Symptom | When |
+| --- | --- |
+| `statement-refused` | A planned change, a `STOP` or a `START` failed |
+| `stop-reported-cut` | A `STOP` did not say that every message in motion finished |
+| `node-stop-failed` | The node that was stopped in order ended with another status than 0 |
+| `failed-answers`, `unknown-answers` | A post was answered that its record failed, or that nobody knows what became of it |
+| `unanswered-requests`, `unexpected-answers` | A post ended without an answer, or with any other status or outcome |
+| `refused-outside-stop` | A post was refused although no `STOP` explains it: it was refused before a `STOP` was requested, or it began after its node had completed a post sent since the `START` |
+| `missing-rows`, `duplicate-rows`, `changed-rows` | A table does not hold the record of a completed post, holds a record more than once, or holds it with other values |
+| `unexpected-rows` | A table holds a record whose post was refused, or one that was never posted |
+| `unsettled-writes` | An emitter never learned how one of its inserts ended |
+| `request-id-reused` | A request ID was sent with other content, or a second time without `retry=true` |
+| `revoked-token-used` | A request came with a token the front no longer accepted |
+| `unexpected-statements` | A request was none of the reads and inserts the emitter is documented to send |
+| `leaked-tokens` | The log of a node, an answer of the CLI or a metric shows an access token |
+
+**What it measures.** No verdict judges these numbers. `snowflake-appends-measures.jq` writes them
+to `measures.json`. For each steady window they are the completed posts and the inserts, how long
+each of them took, how often and how long the emitters waited for a request place, and what each
+node held in memory. For each planned step they are how long it took and the longest wait of a post
+it met.
+
+**The access tokens.** The run makes its CA, the front's key and both tokens in its own
+`tls/snowflake/`, and removes that directory when it ends. The tokens are random, and nothing but
+this run's front accepts them. `tokens.ndjson` keeps how many lines of each searched source show
+one, not the lines themselves.
+
+**Evidence.** `snowflake-appends/` keeps the following:
+
+- the start of the destination, the raised limits, the graph's installation, and the descriptions of
+  the emitters and the client
+- the front's ledger of requests in `front.ndjson` and its summary in `writes.json`
+- the client's ledger of posts in `posts.ndjson` and its summary in `answers.json`
+- every planned step in `steps.ndjson`, with the answers of the CLI in `statements/` and the node's
+  stop and start in `restart/`
+- the rows of each table in `rows-Readings.ndjson` and `rows-Archive.ndjson`, and their comparison
+  with the posts in `rows.json`
+- the steady windows in `windows.ndjson`, the nodes' metrics at their borders in `samples/`, and
+  `measures.json`
+- the result of the search for tokens in `tokens.ndjson`
+- `exercise.json` and `verdict.json`
+
+`results/snowflake-appends-progress.json` summarizes them. `just test-chaos-snowflake-appends`
+checks the option rules, the record generator, the certificates and tokens, the reading of both
+ledgers and of the planned steps, when a run exercised what it is for, the measurements, the search
+for tokens, the comparison of the tables and the verdict. It also runs the front and the client of
+the tables against a stub service. None of this needs Docker.
+
 ### Full Staging
 
 ```bash
@@ -9489,12 +9647,12 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `missed-move/`, `missed-inherited-move/`, `missed-rows/`, `lost-list-owner/`, `surviving-copy/`, `missing-copy/`, `equal-copies/`, `replaced-replica/`, `restarted-replica/`, `blocked-replica/`, `stopped-owner/`, `replaced-state/`, `resumed-owner/`, `lost-relay-owner/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `stale-claim/`, `long-catalog/`, `traded-keys/`, `new-keys/`, `grown-topic/`, `twice-grown-topic/`, `grown-timers/`, `restarted-partition/`, `reset-moving-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `stopped-retry/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `altered-instances/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `wasm-change-before-failover/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `crowded-sender/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `missed-move/`, `missed-inherited-move/`, `missed-rows/`, `lost-list-owner/`, `surviving-copy/`, `missing-copy/`, `equal-copies/`, `replaced-replica/`, `restarted-replica/`, `blocked-replica/`, `stopped-owner/`, `replaced-state/`, `resumed-owner/`, `lost-relay-owner/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `stale-claim/`, `long-catalog/`, `traded-keys/`, `new-keys/`, `grown-topic/`, `twice-grown-topic/`, `grown-timers/`, `restarted-partition/`, `reset-moving-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `stopped-retry/`, `iceberg-commit-drop/`, `snowflake-appends/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `altered-instances/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `wasm-change-before-failover/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `crowded-sender/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `hostname-handover/` | A [hostname-handover](#hostname-handover) run's plan, routes, posts, answers, installed revisions and verdict |
 | `drained-expiry/` | A [drained-expiry](#drained-expiry) run's placement, outage, plan of the steps, readings, counters, observer transcripts and verdicts |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
-| `tls/` | The run's certificates. The private keys are removed when the run ends |
+| `tls/` | The run's certificates. The private keys are removed when the run ends, and with them the access tokens of a [snowflake-appends](#snowflake-appends) run |
 | `storage/` | The nodes' own filesystems of an [iceberg-commit-drop](#iceberg-commit-drop) or [slow-replica](#slow-replica) run, which cleanup unmounts and removes |
 
 The manifest's `artifact_limits` record the bounds that keep a run directory small:
@@ -9723,10 +9881,10 @@ shards:
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20; `equal-copies` 10; `moved-timers` 12; `kept-records-clean` (`--kept-records-session clean`) 12; `altered-instances` 10 |
 | 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each; `paused-subscriber` 12; `state-defaults` 8; `stopped-rate-limit` 10; `stopped-poll-1` 10 |
 | 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12; `stopped-poll-3` 12; `stopped-confirmations` 12; `stale-claim` 15; `missed-inherited-move` 15 |
-| 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `stopped-intake-3` 12; `hostname-handover` 12; `moved-partition` 12; `long-catalog` 10 |
+| 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `stopped-intake-3` 12; `hostname-handover` 12; `moved-partition` 12; `long-catalog` 10; `snowflake-appends-1` 12 |
 | 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25; `crowded-relays` 12; `many-rows` 12; `lost-relay-owner` 12; `prometheus-exposition` 10; `missed-move` 15 |
 | 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11; `traded-keys` 12; `stopped-requests-3` 12; `crowded-links` 12; `surviving-copy` 10; `blocked-replica` 12 |
-| 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19; `iceberg-commit-drop-3` 8; `replaced-owner` 15; `slow-replica` 12 |
+| 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19; `iceberg-commit-drop-3` 8; `replaced-owner` 15; `slow-replica` 12; `snowflake-appends-3` 15 |
 | 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21; `database-failure-consensus-volume` (`--fault consensus-volume`) 20; `relay-holds` 20; `resumed-owner` 12; `stopped-timers` 12; `unplaced-reader` 10 |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15; `replaced-state` 12; `crowded-sender` 15 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `moved-rows` 12; `credential-renewal` 8; `missing-copy` 10; `moved-branch-claimant-loss` (`--fault claimant-loss`) 15; `restarted-replica` 12; `rate-limit-skip` 10; `rate-limit-pause` 10; `full-staging-3` 12 |
@@ -10037,6 +10195,14 @@ A few soak entries need explanation:
   took about two minutes without the verifier self-check, which a suite runs once for every entry.
   The budget leaves room for a slower CI worker, and the first runs on the CI worker measure them
   again.
+- **`snowflake-appends-1` and `snowflake-appends-3`.** The qualification of [Snowflake 02: Connect
+  with an access token and append checked batches to an existing
+  table](https://app.clickup.com/t/1k5v1m79dcg), on one node and on three, so an emitter that loses,
+  repeats or misreports a record while Snowflake's answers break and its graph changes cannot return
+  unnoticed. They join soak shards 8 and 11 with 12 and 15 minutes. On a developer worker, runs
+  against a release image of the emitter took three to four minutes on one node and about seven on
+  three, without the verifier self-check, which a suite runs once for every entry. The first runs on
+  the CI worker measure them again.
 - **`full-staging-1` and `full-staging-3`.** The chaos reproduction of [Primitives: Decide whether
   the snapshot staging quota, interconnect request subquotas, a peer's incoming queue and the client
   producer budget wait or refuse when full](https://app.clickup.com/t/86bd5y0r2), on one node and on
@@ -10523,6 +10689,10 @@ Its limits:
   [iceberg-commit-drop](#iceberg-commit-drop) verdict counts the records the table's current
   snapshot reports. It finds a missing or repeated record by that count alone, so a loss and a
   repeat in one table would hide each other.
+- **Snowflake.** The [snowflake-appends](#snowflake-appends) scenario writes to a local service that
+  stands in for Snowflake. That service knows no roles, grants, warehouses or network policies, and
+  its speed says nothing about Snowflake's. The run also never loses an answer while the domain or a
+  node stops, so a passing run establishes nothing about that moment.
 - **State publication.** The stateful and repartition runs take the answer of a `SYNC` for the
   moment their state is safe. Regular snapshots continue between that answer and the fault, so
   these runs would not notice a `SYNC` that answered too early.

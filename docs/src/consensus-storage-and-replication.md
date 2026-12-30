@@ -730,9 +730,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_bf5ac50cfbf8a878_logs`,
-`raft_bf5ac50cfbf8a878_meta`, `raft_bf5ac50cfbf8a878_state` and
-`raft_bf5ac50cfbf8a878_snapshots`, named by the stored-shape marker `bf5ac50cfbf8a878` ([Keyspace
+owns exactly four current keyspaces: `raft_020dff24ef757d12_logs`,
+`raft_020dff24ef757d12_meta`, `raft_020dff24ef757d12_state` and
+`raft_020dff24ef757d12_snapshots`, named by the stored-shape marker `020dff24ef757d12` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -749,7 +749,9 @@ a `DESCRIBE WASM PROCESSOR` that names only its processor, and the separate JSON
 and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec encoding and each codec's duration rules with their rounding words, a Pulsar
 subscription's required type, an owned Pulsar subscription's required start position, a Kafka
 consumer group's required start position, the serialized Sentry platform field, an ingestor's
-`TIMESTAMP AT metadata.<field>` source, the separate `NATS STREAM` ingestor and emitter entities, an SQS QUEUE emitter's `SEND` request shape, the receive
+`TIMESTAMP AT metadata.<field>` source, the separate `NATS STREAM` ingestor and emitter entities,
+the `SNOWFLAKE CLIENT` with its required `MAX REQUESTS` and the `SNOWFLAKE TABLE EMITTER`,
+an SQS QUEUE emitter's `SEND` request shape, the receive
 count an SQS QUEUE ingestor's `ACK PARALLEL MAX` declares, the session and quality of service an
 MQTT TOPIC ingestor writes beside its delivery mode, the quality of service an MQTT TOPIC emitter
 writes beside its publishing mode, its retained-publication flag and MQTT 5 property mappings, a
@@ -781,7 +783,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 130. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 131. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function

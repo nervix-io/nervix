@@ -2,11 +2,11 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The resolved configuration entries of a client and the resource mounts they read
-//!   files from, template rendering of configuration values, lookup of required, optional and
-//!   boolean keys, the TLS files a client names with the certificates and private keys they hold,
-//!   what an operator is shown for a TLS file the node cannot use, and the parsed retry policy with
-//!   its doubling delay.
+//! - **Owns.** The resolved configuration entries of a client, the resource mounts they read files
+//!   from and which files lie in them, template rendering of configuration values, lookup of
+//!   required, optional and boolean keys, the TLS files a client names with the certificates and
+//!   private keys they hold, what an operator is shown for a TLS file the node cannot use, and the
+//!   parsed retry policy with its doubling delay.
 //! - **Depends on.** The vocabulary's configuration entries, the template engine, the filesystem and
 //!   the shared reader of PEM texts.
 //! - **Must not know.** How a resource mount is resolved, how retry backoff is scheduled, or any
@@ -20,7 +20,12 @@
     )
 )]
 
-use std::{collections::BTreeMap, fs, io, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use error_stack::{Report, ResultExt as _};
 use nervix_connector_declarations::{
@@ -46,6 +51,12 @@ pub enum OfflineClientConfigError {
     Configuration,
     #[error("client config key '{key}' holds no certificate")]
     NoCertificate { key: String },
+    /// The cause beneath says what is wrong with the file, and nothing repeats what it holds.
+    #[error(
+        "client config key '{key}' names a file that does not hold one access token: a single \
+         line of visible ASCII characters, in at most {limit} bytes"
+    )]
+    NoAccessToken { key: String, limit: usize },
     #[error(
         "client config parameter '{key}' sizes the connection pool; declare POOL SIZE MIN ... MAX \
          ... on the client"
@@ -387,8 +398,9 @@ pub struct ResolvedClientConfig {
 /// The resource mounts a resolved client configuration reads its files from.
 ///
 /// The host resolves every mount into a directory under one temporary root and renders the
-/// resolved paths into the configuration entries. This value only keeps that root alive: while it
-/// is held, the rendered paths stay readable, and dropping it removes the root.
+/// resolved paths into the configuration entries. This value keeps that root alive: while it is
+/// held, the rendered paths stay readable, and dropping it removes the root. It also tells a file of
+/// a mounted resource from any other file of the node.
 #[derive(Debug)]
 pub struct ClientResourceMounts {
     _root: TempDir,
@@ -406,7 +418,7 @@ impl ClientResourceMounts {
 
     /// Confirm that the rendered path names a file within a declared mount. Check the resolved
     /// path as well so a link or a parent component cannot name a file outside the resource.
-    pub fn contains_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
+    pub fn contains_file(&self, path: &Path) -> std::io::Result<bool> {
         for mount in self.aliases.values() {
             if !path.starts_with(mount) {
                 continue;
@@ -767,6 +779,62 @@ pub(crate) mod tests {
             interrupted().change_context(ClientConfigError::InvalidDeadline { key: "timeout_ms" });
         assert_eq!(ClientConfigError::unusable_tls_file(&another_key), None);
         assert_eq!(ClientConfigError::unusable_tls_file(&interrupted()), None);
+    }
+
+    /// A file belongs to a mount by where it really lies: beneath the mount, and never outside it
+    /// through a parent directory or a link.
+    #[test]
+    fn a_mount_contains_only_the_files_that_lie_beneath_it() {
+        let root = tempfile::tempdir().assured("a temporary directory can be created");
+        let identity = root.path().join("writer_identity");
+        let certificates = root.path().join("certificates");
+        let namesake = root.path().join("writer_identity_2");
+        let write = |file: PathBuf| {
+            let directory = file.parent().assured("every file lies in a directory");
+            std::fs::create_dir_all(directory).assured("the fixture creates its directories");
+            std::fs::write(&file, b"held").assured("the fixture writes its files");
+            file
+        };
+        let within = [
+            write(identity.join("pat")),
+            write(identity.join("tokens/pat")),
+            write(certificates.join("ca.pem")),
+            identity.join("tokens/../pat"),
+        ];
+        let elsewhere = [
+            write(namesake.join("pat")),
+            write(root.path().join("pat")),
+            identity.clone(),
+            identity.join("../pat"),
+            identity.join("../certificates/ca.pem"),
+            PathBuf::from("writer_identity/pat"),
+            PathBuf::new(),
+        ];
+        let missing = identity.join("another");
+        let mounts = ClientResourceMounts::new(
+            root,
+            BTreeMap::from([
+                ("writer_identity".to_owned(), identity.clone()),
+                ("certificates".to_owned(), certificates),
+            ]),
+        );
+        let contains = |path: &Path| mounts.contains_file(path).map_err(|error| error.kind());
+
+        for file in &within {
+            assert_eq!(contains(file), Ok(true), "{}", file.display());
+        }
+        for path in &elsewhere {
+            assert_eq!(contains(path), Ok(false), "{}", path.display());
+        }
+        assert_eq!(contains(&missing), Err(io::ErrorKind::NotFound));
+
+        #[cfg(unix)]
+        {
+            let link = identity.join("linked");
+            std::os::unix::fs::symlink(&elsewhere[0], &link)
+                .assured("the fixture links to a file outside its mount");
+            assert_eq!(contains(&link), Ok(false));
+        }
     }
 
     /// A required key a client leaves out names the client's connector by the kind's display, the

@@ -259,6 +259,7 @@ mod emitter_publishing;
 mod emitter_record_writes;
 mod emitter_remote_consumers;
 mod emitter_retry;
+mod emitter_row_writes;
 mod emitter_store_values;
 mod emitter_supervision;
 mod emitter_swap;
@@ -591,6 +592,7 @@ use emitter_retry::{
     EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, EmitterRetryWait,
     emitter_retry_wait,
 };
+use emitter_row_writes::{MappedRowWriteEmitter, RowRefusalViolation, RowWriteStore};
 use emitter_supervision::{
     EmitterRetryKind, EmitterRetryStatus, EmitterStartError, EmitterTaskCommand,
     ScheduledEmitterTask, clear_emitter_stop_signal,
@@ -602,6 +604,7 @@ use emitter_task::{
 use emitter_task_programs::EmitterTaskPrograms;
 use emitter_values::{
     MappedRequestEmitter, MappedRowEmitter, MappedValuesProjection, MappedValuesProjectionInit,
+    ProjectedValueRows,
 };
 pub(crate) use endpoint::{
     EndpointDispatchOutcome, EndpointPayload, HttpEndpointRequestMetadata, ResolvedEndpointRoute,

@@ -32,7 +32,7 @@ use nervix_models::{EmitterBatchPolicy, MessageErrorOperation, Timestamp};
 use nervix_primitives::{stream, time::uuid_v7};
 
 use super::{
-    internal_batch_payloads::{PreparedContent, PreparedPayload},
+    internal_batch_payloads::{PreparedContent, PreparedPayload, RetainedContent},
     *,
 };
 
@@ -42,9 +42,7 @@ pub(super) struct ClientPayload {
     pub(super) payload: ClientEmitterPayload,
 }
 
-impl PreparedContent for ClientPayload {
-    type Written = ClientEmitterPayload;
-
+impl RetainedContent for ClientPayload {
     fn prepared_bytes(&self) -> usize {
         self.payload.body.len()
     }
@@ -53,6 +51,10 @@ impl PreparedContent for ClientPayload {
         // The consumer reads the retained body itself.
         0
     }
+}
+
+impl PreparedContent for ClientPayload {
+    type Written = ClientEmitterPayload;
 
     fn written(&self, _index: usize, _occurred_at: Timestamp) -> Self::Written {
         self.payload.clone()

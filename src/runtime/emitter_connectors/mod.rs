@@ -47,6 +47,7 @@ mod redis;
 #[cfg(feature = "testing")]
 mod scripted_topic;
 mod sentry;
+mod snowflake;
 mod sqs;
 mod syslog;
 mod zeromq;
@@ -85,6 +86,7 @@ impl EmitterConnectorStarter {
             EmitterConnectorPlan::Postgres(PostgresEmitterPlan::Table(plan)) => plan,
             EmitterConnectorPlan::MySql(MySqlEmitterPlan::Table(plan)) => plan,
             EmitterConnectorPlan::MongoDb(MongoDbEmitterPlan::Collection(plan)) => plan,
+            EmitterConnectorPlan::Snowflake(SnowflakeEmitterPlan::Table(plan)) => plan,
             EmitterConnectorPlan::Iceberg(IcebergEmitterPlan::Table(plan)) => plan.as_ref(),
             EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(plan)) => plan,
         }

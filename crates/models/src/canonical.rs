@@ -46,28 +46,28 @@ use crate::{
     CreateClientElasticsearch, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
     CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
     CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
-    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
-    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator,
-    CreateDeduplicator, CreateEmitter, CreateEndpoint, CreateGenerator, CreateInferencer,
-    CreateIngestor, CreateJunction, CreateLookup, CreateParametrizer, CreatePlacement,
-    CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateSignalingProtocol,
-    CreateUdf, CreateVhost, CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema,
-    DescribeBackup, DescribeTransaction, DomainPace, DomainStartPoint, EmitterBatchPolicy,
-    EmitterBody, EmitterEntity, EmitterEnvelope, EmitterPublishing, EmitterRetryPolicy,
-    EmitterValueMapping, EnvelopeClause, ExistingUserPolicy, Expression, FieldReference,
-    FieldScope, Float64Literal, FlushPolicy, InferencerInputSource, InferencerStateDeclaration,
-    InferencerStateInitial, InferencerTensorDeclaration, InferencerTensorDimension,
-    InferencerTensorMapping, InferencerTensorSchema, IngestTimestampSource, IngestorInput,
-    Inheritance, InputCollectPolicy, InspectionFormat, Invocation, JsonType, Literal,
-    MaterializedStateDependency, MaterializedStatePolicy, MembershipOperator, Model, ModelName,
-    MongoDbConflictAction, MySqlConflictAction, NamePosition, NodeParametrization,
-    ParametrizerName, ParametrizerPartitions, ParseAsType, PostgresConflictAction,
-    ProcessorInputWhere, ProcessorInputs, ProcessorOutputs, ProtobufConfigKey, RangeOperator,
-    RelayName, RelayParametrization, Restore, RestoreLifecycle, RestoreMode, RestoreScope,
-    RestoreState, RetryPolicy, RouteConstruction, RouteParametrization, SchemaField,
-    SignalingProtocolName, SignalingStep, SignalingWaitStep, SignalingWireFormat, Statement,
-    SubscriptionLiteral, TransactionInspectionTarget, UnaryOperator, WindowBound, WindowStateLimit,
-    WireSchemaField,
+    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry,
+    CreateClientSnowflake, CreateClientSqs, CreateClientSyslog, CreateClientWebsockets,
+    CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator, CreateEmitter,
+    CreateEndpoint, CreateGenerator, CreateInferencer, CreateIngestor, CreateJunction,
+    CreateLookup, CreateParametrizer, CreatePlacement, CreateReingestor, CreateRelay,
+    CreateReorderer, CreateSchema, CreateSignalingProtocol, CreateUdf, CreateVhost,
+    CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, DescribeBackup,
+    DescribeTransaction, DomainPace, DomainStartPoint, EmitterBatchPolicy, EmitterBody,
+    EmitterEntity, EmitterEnvelope, EmitterPublishing, EmitterRetryPolicy, EmitterValueMapping,
+    EnvelopeClause, ExistingUserPolicy, Expression, FieldReference, FieldScope, Float64Literal,
+    FlushPolicy, InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
+    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorMapping,
+    InferencerTensorSchema, IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy,
+    InspectionFormat, Invocation, JsonType, Literal, MaterializedStateDependency,
+    MaterializedStatePolicy, MembershipOperator, Model, ModelName, MongoDbConflictAction,
+    MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerName,
+    ParametrizerPartitions, ParseAsType, PostgresConflictAction, ProcessorInputWhere,
+    ProcessorInputs, ProcessorOutputs, ProtobufConfigKey, RangeOperator, RelayName,
+    RelayParametrization, Restore, RestoreLifecycle, RestoreMode, RestoreScope, RestoreState,
+    RetryPolicy, RouteConstruction, RouteParametrization, SchemaField, SignalingProtocolName,
+    SignalingStep, SignalingWaitStep, SignalingWireFormat, Statement, SubscriptionLiteral,
+    TransactionInspectionTarget, UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
 };
 
 /// The Plexus release canonical rendering writes.
@@ -1500,6 +1500,7 @@ impl<Version: Display> Model<Version> {
             Self::ClientPostgres(client) => client.to_canonical_plexus(),
             Self::ClientMySql(client) => client.to_canonical_plexus(),
             Self::ClientMongoDb(client) => client.to_canonical_plexus(),
+            Self::ClientSnowflake(client) => client.to_canonical_plexus(),
             Self::ClientS3(client) => client.to_canonical_plexus(),
             Self::ClientGcs(client) => client.to_canonical_plexus(),
             Self::ClientAzureBlob(client) => client.to_canonical_plexus(),
@@ -1859,7 +1860,8 @@ impl AlterClient {
 
 /// Capacity clauses after a connector-headed client name, before its mount and configuration.
 ///
-/// A pool-capable client always declares both bounds in the order its grammar accepts.
+/// A pool-capable client always declares both bounds in the order its grammar accepts, and a client
+/// that must limit its requests always states the limit.
 macro_rules! client_capacity_clauses {
     ($client:expr, unpooled) => {
         Vec::new()
@@ -1934,6 +1936,7 @@ impl_standard_client_canonical! {
     CreateClientIcebergRest => unpooled;
     CreateClientSyslog => unpooled;
     CreateClientClickHouse => request_limit;
+    CreateClientSnowflake => required_request_limit;
     CreateClientElasticsearch => required_request_limit;
     CreateClientRedis => pooled;
     CreateClientPostgres => pooled;

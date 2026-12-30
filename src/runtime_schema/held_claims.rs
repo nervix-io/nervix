@@ -151,6 +151,10 @@ impl ArrowBackings {
         self.0.values().fold(0, with_capacity_of)
     }
 
+    pub(crate) fn bytes_outside(&self, other: &Self) -> u64 {
+        self.outside(other).fold(0, with_capacity_of)
+    }
+
     /// Count only new buffers. A projection of input already carries the input's claim.
     pub(crate) fn claim_outside(&self, shared: &Self, pool: &HeldArrowPool) {
         for buffer in self.outside(shared) {

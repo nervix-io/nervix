@@ -400,7 +400,8 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
         | EmitterEntity::Elasticsearch(_)
         | EmitterEntity::Postgres(_)
         | EmitterEntity::MySql(_)
-        | EmitterEntity::MongoDb(_) => {}
+        | EmitterEntity::MongoDb(_)
+        | EmitterEntity::Snowflake(_) => {}
     }
 
     validate_emitter_value_keys(domain, identifier, emitter)?;
@@ -642,21 +643,11 @@ fn validate_emitter_value_keys(
     }
     let mut keys = HashSet::default();
     for mapping in mappings.values {
-        if let EmitterEntity::MongoDb(nervix_models::MongoDbEmitter::Collection(mongodb)) =
-            emitter.connector.as_ref()
-            && !mongodb.admits_value_key(&mapping.column)
-        {
-            return Err(invalid(ConnectorDeclarationIssue::MongoDbFieldName {
+        if let Err(reason) = emitter.connector.check_value_key(&mapping.column) {
+            return Err(invalid(ConnectorDeclarationIssue::ValueKey {
+                entity: emitter.connector.kind(),
                 key: mapping.column.clone(),
-            }));
-        }
-        if matches!(emitter.connector.as_ref(), EmitterEntity::Elasticsearch(_))
-            && (mapping.column.is_empty()
-                || mapping.column == nervix_models::ELASTICSEARCH_DOCUMENT_ID
-                || mapping.column.contains('\0'))
-        {
-            return Err(invalid(ConnectorDeclarationIssue::ElasticsearchFieldName {
-                key: mapping.column.clone(),
+                reason,
             }));
         }
         if !keys.insert(&mapping.column) {
@@ -815,6 +806,28 @@ pub(in crate::registry) fn validate_direct_value_mappings(
                     decimal,
                     maximum_digits,
                     nested,
+                },
+                nervix_models::StoreTypeRefusal::DecimalScale {
+                    decimal,
+                    maximum_scale,
+                    nested,
+                } => ConnectorDeclarationIssue::StoreDecimalScale {
+                    section: mapping.section,
+                    key: mapping.mapping.column.clone(),
+                    entity: emitter.connector.kind(),
+                    decimal,
+                    maximum_scale,
+                    nested,
+                },
+                nervix_models::StoreTypeRefusal::ListLevels {
+                    levels,
+                    maximum_levels,
+                } => ConnectorDeclarationIssue::StoreListLevels {
+                    section: mapping.section,
+                    key: mapping.mapping.column.clone(),
+                    entity: emitter.connector.kind(),
+                    levels,
+                    maximum_levels,
                 },
             };
             return Err(invalid(issue));

@@ -1038,6 +1038,7 @@ The two wait counters preserve fractional seconds.
 | `nervix_emitter_records_failed_total` | None | Previously unresolved source rows whose message-error handling completed after a terminal publish failure, after the emitter gave them up, or after a broken transfer that had written them under `ON LOST IN FLIGHT FAIL`. Delivered, rejected and connector-staged rows are excluded. |
 | `nervix_emitter_records_lost_in_flight_total` | `action="resend\|assume_delivered\|fail"` | Source rows a transfer that broke had at least partly written, counted once per occurrence under the [`ON LOST IN FLIGHT`](./emitters.md#lost-in-flight) action the host settled them with. A row `RESEND` keeps counts again each time a later transfer that wrote it breaks. |
 | `nervix_emitter_records_retried_total` | None | Unresolved source rows selected by each retried host publish attempt, after transport acquisition. Drain retries count too. A staged commit alone presents no source rows again. |
+| `nervix_emitter_records_unanswered_total` | None | Source rows of [row writes](./emitter-batching.md#row-writes-that-are-repeated-whole) whose attempt ended without an answer, counted once per attempt that ended so. Only an emitter whose store recognizes a repeated write has such writes; every other emitter keeps the family at zero. The rows are neither confirmed nor failed, and the count is no count of duplicates. A write the emitter reports as never made is not counted here. |
 | `nervix_emitter_retries_total` | `cause="publish\|connect\|commit"` | Successfully scheduled retry deferrals and inline retry waits, classified by the typed operation being retried. |
 | `nervix_emitter_retry_wait_seconds_total` | None | Sum of the delays actually scheduled for those retries, rather than elapsed time or a suggested backoff. |
 | `nervix_emitter_give_ups_total` | None | Units of work the host stopped retrying because the emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) passed since their first failed attempt: each buffered batch whose remaining rows failed as `unavailable`, and each staged commit whose rows the emitter dropped. A unit given up together with another because they share a retained payload counts once of its own. |
@@ -1085,8 +1086,8 @@ the emitting unit.
 | `nervix_emitter_messages_per_payload` | Histogram of source records per prepared payload. It uses the published messages-per-batch buckets above. |
 | `nervix_emitter_payload_splits_total` | Candidate halvings caused by an encoded-size limit, excluding count and metadata boundaries. |
 | `nervix_emitter_work_messages` | Current source rows by `state="buffered"`, `prepared`, `in_flight` or `staged`. |
-| `nervix_emitter_prepared_payloads` | Logical payloads whose bytes and membership the host retains for an answer. |
-| `nervix_emitter_prepared_bytes` | Bytes of the prepared content the host currently retains. |
+| `nervix_emitter_prepared_payloads` | Logical payloads whose membership the host retains for an answer, with their bytes or, for a row write, with its mapped columns. |
+| `nervix_emitter_prepared_bytes` | Bytes of the prepared content the host currently retains. A row write keeps no encoded bytes and adds nothing here; the columns its `VALUES` computed count in `nervix_held_memory_by_holder_bytes{holder="emitters"}`. |
 
 For codec emitters, encoded bytes mean the codec's completed record or container before connector
 preparation. Keys, headers and transport framing are excluded, as they are from `MAX SIZE`.

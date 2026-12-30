@@ -86,6 +86,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("mysql_table", "'nx_table'"),
     ("nats_publish_subject", "'nx.subject'"),
     ("postgres_table", "'nx_table'"),
+    ("snowflake_table", "'nx_table'"),
     ("kafka_consumer_group", "'nx-group'"),
     ("kafka_topic", "'nx.topic'"),
     ("message_count", "100"),

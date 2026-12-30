@@ -319,6 +319,17 @@ single_client_emitter_plan! {
     }
 }
 
+single_client_emitter_plan! {
+    /// A Snowflake emitter: the table it appends to, the mapping of each column, the limits of one
+    /// statement, and how many requests its client takes at once.
+    SnowflakeTableEmitterPlan {
+        max_requests: std::num::NonZeroU32,
+        table: nervix_models::SnowflakeTableName,
+        mapping: MappedValuesPlan,
+        batch: EmitterBatchPolicy,
+    }
+}
+
 /// How often and at what staged size an Iceberg emitter commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IcebergCommitPlan {

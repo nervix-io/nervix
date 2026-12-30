@@ -298,6 +298,7 @@ impl DomainState {
                 | Model::ClientPostgres(_)
                 | Model::ClientMySql(_)
                 | Model::ClientMongoDb(_)
+                | Model::ClientSnowflake(_)
                 | Model::ClientS3(_)
                 | Model::ClientGcs(_)
                 | Model::ClientAzureBlob(_)

@@ -104,7 +104,9 @@ A figure covers what a graph node keeps from one batch to the next. Four things 
 - The rows that take a buffer past its size. A buffer flushes once it reaches its size, with the whole
   batch that filled it.
 - Batches that wait because the relay they go to is full, and rows on their way to another server.
-- Payloads an emitter has sent, until the destination answers.
+- Payloads an emitter has sent, until the destination answers. An emitter that asks about an
+  unanswered write again, as [Snowflake's](emitters.md#lost-snowflake-answers) does, also keeps what
+  its `VALUES` computed for that write.
 
 **What stays a moment longer:**
 

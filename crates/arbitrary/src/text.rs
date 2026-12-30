@@ -47,7 +47,7 @@ const DELIMITER_NAMES: [&str; 12] = [
 /// Every keyword Plexus reads, statement and expression keywords alike, spelled as a name spells it:
 /// in lower case. `nervix-plexus` checks this list against the one lexer's keyword set, so a keyword
 /// the language adds is generated as a name as soon as it exists.
-pub const KEYWORDS: [&str; 605] = [
+pub const KEYWORDS: [&str; 609] = [
     "disable",
     "enable",
     "severity_text",
@@ -279,6 +279,7 @@ pub const KEYWORDS: [&str; 605] = [
     "postgres",
     "mysql",
     "mongodb",
+    "snowflake",
     "s3",
     "gcs",
     "azure_blob",
@@ -633,10 +634,12 @@ pub const KEYWORDS: [&str; 605] = [
     "pool_test_before_acquire",
     "proxy",
     "region",
+    "role",
     "sas_token",
     "secret_access_key",
     "service_path",
     "session_token",
+    "status_interval_ms",
     "tcp_keepalive_ms",
     "tenant_id",
     "timeout_ms",
@@ -647,6 +650,7 @@ pub const KEYWORDS: [&str; 605] = [
     "tls_hostname_verification_enabled",
     "tls_key_file",
     "token",
+    "token_file",
     "uri",
     "username",
     "warehouse",
