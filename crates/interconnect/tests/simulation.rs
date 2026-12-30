@@ -239,7 +239,7 @@ fn bounded_cpu_job_runs_on_the_simulated_scheduler() {
                             (CpuSemaphore::Control, Charge::from(MemoryClass::Management)),
                             (CpuSemaphore::DataPath, Charge::from(MemoryClass::Commands)),
                             (CpuSemaphore::DataPath, Charge::from(DataKind::Transfer)),
-                            (CpuSemaphore::DataPath, Charge::from(MemoryClass::Bulk)),
+                            (CpuSemaphore::DataPath, Charge::from(MemoryClass::Commands)),
                             (
                                 CpuSemaphore::Password,
                                 Charge::from(MemoryClass::Credentials),
@@ -270,7 +270,7 @@ fn bounded_cpu_job_runs_on_the_simulated_scheduler() {
                         for budget in [
                             snapshot.management_memory,
                             snapshot.commands_memory,
-                            snapshot.bulk_memory,
+                            snapshot.commands_memory,
                             snapshot.credentials_memory,
                         ] {
                             assert_eq!(budget.reserved_bytes, 0);

@@ -422,6 +422,7 @@ impl Giver<'_> {
             ScheduleDelta::EntitySwap {
                 entities,
                 reassignments: _,
+                replica_changes: _,
                 dynamic_updates: _,
             } => {
                 for ingestor in ingestors {

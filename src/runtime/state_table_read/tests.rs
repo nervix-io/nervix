@@ -872,19 +872,19 @@ async fn a_page_ends_where_its_memory_does_and_the_rest_follows() {
     let table = node.section(ProcessorStateSection::Rows);
     let executor = executor();
     let room = page_memory::slots::<u8>(3 * WIDTH).assured("three rows have a length");
-    let free = executor.memory(MemoryClass::Bulk).available_bytes();
+    let free = executor.memory(MemoryClass::Commands).available_bytes();
     let taken = free
         .checked_sub(room)
         .assured("the bulk class holds more than three rows");
     let _held = executor
-        .try_reserve(MemoryClass::Bulk, taken)
+        .try_reserve(MemoryClass::Commands, taken)
         .assured("the class is idle");
 
     for initial in [1, room] {
         let read = node.read(&table, &layout(&columns()));
         let pages = read_to_end(read, async |read| {
             let mut page = executor
-                .within_allowance(MemoryClass::Bulk, initial, |share| {
+                .within_allowance(MemoryClass::Commands, initial, |share| {
                     let state = &state;
                     let node = &node;
                     async move { state.page(node, &share, read).await }

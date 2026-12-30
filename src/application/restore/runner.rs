@@ -25,7 +25,7 @@ use std::{collections::BTreeSet, future::Future};
 
 use nervix_models::{RestoreStep, RestoreStepOutcome, RestoreStepReport};
 
-use crate::application::command_result::CommandResult;
+use crate::application::command_result::{CommandDisposition, CommandResult};
 
 /// Why a step of a restore did not apply.
 pub(in crate::application) enum StepFailure {
@@ -39,6 +39,11 @@ pub(in crate::application) enum StepFailure {
     MissingRoom { room: u64 },
     /// The step failed definitively, for this reason. The steps before it stay applied.
     Failed(String),
+    /// The step was refused with a typed command disposition. The steps before it stay applied.
+    Rejected {
+        disposition: Box<CommandDisposition>,
+        reason: String,
+    },
 }
 
 /// Where a restore's steps take effect.
@@ -59,6 +64,12 @@ pub(in crate::application) enum RestoreRunEnd {
     MissingRoom { room: u64 },
     /// A step failed definitively, for this reason.
     Failed { step: RestoreStep, reason: String },
+    /// A step was refused with a typed command disposition.
+    Rejected {
+        step: RestoreStep,
+        disposition: CommandDisposition,
+        reason: String,
+    },
 }
 
 /// What became of every step, and how the run ended.
@@ -123,6 +134,21 @@ pub(in crate::application) async fn run_restore_steps<S: RestoreSteps>(
                 return RestoreRun {
                     steps: reports,
                     end: RestoreRunEnd::Failed { step, reason },
+                };
+            }
+            Err(StepFailure::Rejected {
+                disposition,
+                reason,
+            }) => {
+                report.outcome = RestoreStepOutcome::Failed;
+                let step = report.step.clone();
+                return RestoreRun {
+                    steps: reports,
+                    end: RestoreRunEnd::Rejected {
+                        step,
+                        disposition: *disposition,
+                        reason,
+                    },
                 };
             }
         }

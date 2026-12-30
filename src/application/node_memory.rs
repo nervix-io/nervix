@@ -1,12 +1,13 @@
-//! Every live node's memory, as `DESCRIBE CLUSTER` and `SHOW NODES` show it, and this node's own,
-//! as its metrics endpoint exposes it.
+//! Every live node's memory, as `DESCRIBE CLUSTER` and `SHOW NODES` show it, what a domain holds of
+//! it, as `DESCRIBE DOMAIN` shows it, and this node's own, as its metrics endpoint exposes it.
 //!
 //! Layer: control plane.
-//! - **Owns.** Taking this node's reading of its memory when a command, another node or a scrape
-//!   asks for it, asking the other live nodes for theirs, showing a reading for the run that took
-//!   it and no other, and the lines a command prints for a node's memory.
+//! - **Owns.** Taking this node's reading of its memory, and of what its domains hold of it, when a
+//!   command, another node or a scrape asks for it, asking the other live nodes for theirs, showing
+//!   a reading for the run that took it and no other, and the lines a command prints for a node's
+//!   memory.
 //! - **Depends on.** The server's memory figures, this node's runtime and executor, the
-//!   interconnect's typed request and the vocabulary's memory reading.
+//!   interconnect's typed requests and the vocabulary's memory reading and holdings.
 //! - **Must not know.** How a node counts what its graphs hold, which file or call a figure comes
 //!   from, or what a placement does with the room.
 
@@ -18,24 +19,42 @@
     )
 )]
 
-use std::{collections::BTreeMap, num::NonZeroU64};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+};
 
 use meticulous::OptionExt as _;
 use nervix_execution::MemoryClass;
-use nervix_interconnect::{DescribeNodeMemoryRequest, DescribeNodeMemoryResponse, Transport};
+use nervix_interconnect::{
+    DescribeDomainMemoryRequest, DescribeDomainMemoryResponse, DescribeNodeMemoryRequest,
+    DescribeNodeMemoryResponse, Transport,
+};
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeName, ControlGroupMemory, Detected, GpuDevice, GpuInventory,
-    GpuMemory, GpuPartition, GpuPartitions, GpuUuid, InspectedNodeMemory, Measured,
-    NodeMemoryReading, PhysicalMemory, PhysicalMemoryId,
+    ClusterNodeIdentity, ClusterNodeName, ControlGroupMemory, Detected, DomainHoldings, DomainName,
+    DomainNodeRef, DomainUnitHoldings, GpuDevice, GpuInventory, GpuMemory, GpuPartition,
+    GpuPartitions, GpuUuid, InspectedNodeMemory, Measured, MeasuredSum, NodeMemoryReading, NodeRef,
+    PhysicalMemory, PhysicalMemoryId, ResidentStateMemory, ServerDomainMemory,
 };
 use nervix_primitives::sync::Arc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::domain_clock::current_timestamp;
 use crate::{
     capacity::{HostMemory, HostMemorySource},
-    runtime::Runtime,
+    runtime::{HeldMemorySample, Runtime, SampledDomains},
 };
+
+/// Why a server that owes an answer is not asked, or has none to show any more.
+pub(in crate::application) const NOT_LIVE: &str = "the node is not live";
+
+/// Why a run that is live now has no answer.
+pub(in crate::application) const JOINED_LATER: &str =
+    "the node joined after the live nodes were asked";
+
+/// Why what a server answered is not shown.
+pub(in crate::application) const DOES_NOT_ADD_UP: &str =
+    "its figures are too large to add to those of the other servers";
 
 /// Takes this node's readings of its memory, and asks the other nodes for theirs.
 #[derive(Clone)]
@@ -50,6 +69,16 @@ struct NodeMemoryReaderInner {
     physical_memory: Vec<PhysicalMemory>,
     host_memory: HostMemorySource,
     runtime: Runtime,
+}
+
+/// One reading of this node's memory, with what its graphs hold of it part by part.
+pub(in crate::application) struct NodeMemorySample {
+    pub(in crate::application) reading: NodeMemoryReading,
+    /// What each domain that was asked about holds, unit by unit. One that runs nothing on the node
+    /// and holds nothing there is left out.
+    pub(in crate::application) domains: BTreeMap<DomainName, DomainUnitHoldings>,
+    /// What the units of each graph node keep as state, in every domain.
+    pub(in crate::application) states: BTreeMap<DomainNodeRef, ResidentStateMemory>,
 }
 
 impl NodeMemoryReader {
@@ -80,30 +109,74 @@ impl NodeMemoryReader {
     /// Reads this node's memory now. A figure that nothing gives is missing from the reading with
     /// its reason, so a node always has a reading of its own.
     pub(in crate::application) async fn read(&self) -> NodeMemoryReading {
+        self.sample(SampledDomains::None).await.reading
+    }
+
+    /// Reads this node's memory now, and what each of the `sampled` domains holds of it. All of it
+    /// comes from one reading of what the graphs hold, so its parts belong together.
+    pub(in crate::application) async fn sample(
+        &self,
+        sampled: SampledDomains<'_>,
+    ) -> NodeMemorySample {
         let observed_at = current_timestamp();
         let host = self.read_host_memory().await;
         let data_limit = self.inner.runtime.executor().data_limits().data;
-        NodeMemoryReading {
-            incarnation: self.inner.run.incarnation(),
-            observed_at,
-            held: self.inner.runtime.held_memory_report(),
-            data_limit_bytes: NonZeroU64::new(data_limit.as_u64())
-                .assured("startup refuses a Data setting of zero bytes"),
-            available_ram_bytes: host.ram.available_bytes,
-            control_groups: host.control_groups,
+        let HeldMemorySample {
+            node: held,
+            domains,
+            states,
+        } = self.inner.runtime.sample_held_memory(sampled);
+        NodeMemorySample {
+            reading: NodeMemoryReading {
+                incarnation: self.inner.run.incarnation(),
+                observed_at,
+                held,
+                data_limit_bytes: NonZeroU64::new(data_limit.as_u64())
+                    .assured("startup refuses a Data setting of zero bytes"),
+                available_ram_bytes: host.ram.available_bytes,
+                control_groups: host.control_groups,
+            },
+            domains,
+            states,
         }
     }
 
     /// The reading another node asked this one for.
     pub(in crate::application) async fn answer(&self) -> DescribeNodeMemoryResponse {
         let reading = self.read().await;
+        self.hold_answer_if_told().await;
+        DescribeNodeMemoryResponse { reading }
+    }
+
+    /// What another node asked this one that `domain` holds here.
+    pub(in crate::application) async fn answer_about(
+        &self,
+        domain: &DomainName,
+    ) -> DescribeDomainMemoryResponse {
+        let answer = self.read_domain(domain).await;
+        self.hold_answer_if_told().await;
+        answer
+    }
+
+    async fn read_domain(&self, domain: &DomainName) -> DescribeDomainMemoryResponse {
+        let sample = self.sample(SampledDomains::One(domain)).await;
+        DescribeDomainMemoryResponse {
+            reading: sample.reading,
+            holdings: sample
+                .domains
+                .get(domain)
+                .map(DomainUnitHoldings::by_graph_node),
+        }
+    }
+
+    /// Keeps an answer back while a test holds it. No other build waits here.
+    async fn hold_answer_if_told(&self) {
         #[cfg(feature = "testing")]
         self.inner
             .runtime
             .fault_injection()
             .pause_node_memory_answer_if_armed(self.node())
             .await;
-        DescribeNodeMemoryResponse { reading }
     }
 
     /// The server's figures come out of files, so they are read on a blocking thread. A node whose
@@ -162,6 +235,51 @@ impl NodeMemoryReader {
             by_node: answers.into_iter().collect(),
         }
     }
+
+    /// Asks each of `nodes` what `domain` holds there, all at once, as [`Self::ask`] asks for their
+    /// memory.
+    pub(in crate::application) async fn ask_about(
+        &self,
+        domain: &DomainName,
+        nodes: impl IntoIterator<Item = ClusterNodeName>,
+        interconnect: &Transport,
+    ) -> DomainMemoryAnswers {
+        let answers = futures_util::future::join_all(nodes.into_iter().map(|node| async move {
+            if &node == self.node() {
+                return (node, Ok(self.read_domain(domain).await));
+            }
+            let request = DescribeDomainMemoryRequest {
+                domain: domain.clone(),
+            };
+            let answer = interconnect.request(&node, request).await;
+            (node, answer)
+        }))
+        .await;
+        let mut memory = BTreeMap::new();
+        let mut holdings = BTreeMap::new();
+        for (node, answer) in answers {
+            let answer = match answer {
+                Ok(DescribeDomainMemoryResponse {
+                    reading,
+                    holdings: of_domain,
+                }) => {
+                    if let Some(of_domain) = of_domain {
+                        holdings.insert(node.clone(), of_domain);
+                    }
+                    NodeMemoryAnswer::Reading(reading)
+                }
+                // The reply's reporting boundary: the whole chain of contexts, on one line.
+                Err(error) => NodeMemoryAnswer::Failed {
+                    reason: format!("{error:#}"),
+                },
+            };
+            memory.insert(node, answer);
+        }
+        DomainMemoryAnswers {
+            memory: NodeMemoryAnswers { by_node: memory },
+            holdings,
+        }
+    }
 }
 
 /// What the nodes answered. A request names a node and no run of it, so an answer shows nothing
@@ -196,10 +314,75 @@ impl NodeMemoryAnswers {
                     InspectedNodeMemory::Unavailable { reason }
                 }
                 None => InspectedNodeMemory::Unavailable {
-                    reason: "the node joined after the live nodes were asked".to_string(),
+                    reason: JOINED_LATER.to_string(),
                 },
             };
             shown.insert(run.node_id().clone(), memory);
+        }
+        shown
+    }
+}
+
+/// What the nodes answered about one domain.
+pub(in crate::application) struct DomainMemoryAnswers {
+    memory: NodeMemoryAnswers,
+    /// What the domain holds on each node that runs a unit of it or holds something for it.
+    holdings: BTreeMap<ClusterNodeName, DomainHoldings>,
+}
+
+impl DomainMemoryAnswers {
+    /// What the domain holds on each run in `live`, by the rules of
+    /// [`NodeMemoryAnswers::of_live_runs`]. `expected` has every node that is to hold something for
+    /// the domain, with the graph nodes it keeps a replica of. One of those is shown even when it
+    /// has nothing of the domain, as where the units of a stopped domain are to run, and it is named
+    /// when it is not live. Any other node with nothing of the domain is left out.
+    pub(in crate::application) fn of_live_runs(
+        mut self,
+        live: impl IntoIterator<Item = ClusterNodeIdentity>,
+        mut expected: BTreeMap<ClusterNodeName, BTreeSet<NodeRef>>,
+    ) -> BTreeMap<ClusterNodeName, ServerDomainMemory> {
+        let mut shown = BTreeMap::new();
+        // A reader adds up what the servers hold, so what is shown has to add up.
+        let mut sum = MeasuredSum::default();
+        for (node, memory) in self.memory.of_live_runs(live) {
+            // A node that keeps no replica and is expected all the same has an empty set.
+            let replicas = expected.remove(&node);
+            let reason = match memory {
+                InspectedNodeMemory::Reported(reading) => {
+                    let holdings = match self.holdings.remove(&node) {
+                        Some(holdings) => holdings,
+                        None if replicas.is_some() => DomainHoldings::nothing(),
+                        None => continue,
+                    };
+                    if sum.admits(&holdings) {
+                        let memory = ServerDomainMemory::Reported {
+                            node: reading,
+                            holdings,
+                        };
+                        shown.insert(node, memory);
+                        continue;
+                    }
+                    warn!(
+                        node = node.as_str(),
+                        "what the nodes report of a domain's memory does not fit 64 bits, so this \
+                         node's part is left out"
+                    );
+                    DOES_NOT_ADD_UP.to_string()
+                }
+                InspectedNodeMemory::Unavailable { reason } => reason,
+            };
+            let memory = ServerDomainMemory::Unavailable {
+                reason,
+                replicas: replicas.unwrap_or_default(),
+            };
+            shown.insert(node, memory);
+        }
+        for (node, replicas) in expected {
+            let memory = ServerDomainMemory::Unavailable {
+                reason: NOT_LIVE.to_string(),
+                replicas,
+            };
+            shown.insert(node, memory);
         }
         shown
     }
@@ -417,8 +600,8 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::{
         ClusterNodeIncarnation, ControlGroup, ControlGroupHierarchy, GpuDevices, GpuPartitionUuid,
-        HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, MemoryFigure, PropertyText, Timestamp,
-        UndetectedReason, UnmeasuredReason,
+        HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, MeasuredMemory, MemoryFigure,
+        ModelKind, ModelName, PropertyText, Timestamp, UndetectedReason, UnmeasuredReason,
     };
 
     use super::*;
@@ -856,6 +1039,134 @@ mod tests {
                 ),
             ]
             .map(|(node, memory)| (run(node, 5).node_id().clone(), memory))
+        );
+    }
+
+    #[test]
+    fn a_domain_is_shown_where_it_holds_something_or_is_planned() {
+        let node = |name: &str| run(name, 5).node_id().clone();
+        let mut held = DomainHoldings::nothing();
+        held.memories[0].measured = MeasuredMemory::Exactly(8 << 20);
+        let read = |names: [&str; 4]| {
+            names
+                .into_iter()
+                .map(|name| (node(name), NodeMemoryAnswer::Reading(reading(5))))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let mut memory = read(["node-1", "node-2", "node-3", "node-4"]);
+        memory.insert(
+            node("node-5"),
+            NodeMemoryAnswer::Failed {
+                reason: "the connection to the node ended".to_string(),
+            },
+        );
+        let answers = DomainMemoryAnswers {
+            memory: NodeMemoryAnswers { by_node: memory },
+            holdings: BTreeMap::from([
+                (node("node-1"), held.clone()),
+                (node("node-4"), held.clone()),
+            ]),
+        };
+        let totals = NodeRef::new(
+            ModelKind::Relay,
+            ModelName::parse("totals").expect("a valid name"),
+        );
+        // node-2 is to run a part of the graph and holds nothing yet, node-3 has nothing to do with
+        // it, node-4 restarted after it answered, node-5 never did, and node-6 left before anybody
+        // was asked. node-1 and node-5 keep a replica.
+        let shown = answers.of_live_runs(
+            [
+                run("node-1", 5),
+                run("node-2", 5),
+                run("node-3", 5),
+                run("node-4", 6),
+                run("node-5", 5),
+            ],
+            BTreeMap::from([
+                (node("node-1"), BTreeSet::from([totals.clone()])),
+                (node("node-2"), BTreeSet::new()),
+                (node("node-5"), BTreeSet::from([totals.clone()])),
+                (node("node-6"), BTreeSet::from([totals.clone()])),
+            ]),
+        );
+        let reported = |holdings| ServerDomainMemory::Reported {
+            node: reading(5),
+            holdings,
+        };
+        let unavailable = |reason: &str, replicas| ServerDomainMemory::Unavailable {
+            reason: reason.to_string(),
+            replicas,
+        };
+        assert_eq!(
+            shown,
+            BTreeMap::from([
+                (node("node-1"), reported(held)),
+                (node("node-2"), reported(DomainHoldings::nothing())),
+                (
+                    node("node-4"),
+                    unavailable(
+                        "incarnation 5 of the node took the reading, and the node that answered \
+                         knows incarnation 6 as the current one",
+                        BTreeSet::new()
+                    )
+                ),
+                (
+                    node("node-5"),
+                    unavailable(
+                        "the connection to the node ended",
+                        BTreeSet::from([totals.clone()])
+                    )
+                ),
+                (
+                    node("node-6"),
+                    unavailable("the node is not live", BTreeSet::from([totals]))
+                ),
+            ])
+        );
+    }
+
+    /// No server has as much memory, so one of them reported nonsense, and nobody can say which.
+    #[test]
+    fn what_does_not_add_up_with_the_other_servers_is_left_out() {
+        let node = |name: &str| run(name, 5).node_id().clone();
+        let holding = |bytes: u64| {
+            let mut held = DomainHoldings::nothing();
+            held.memories[0].measured = MeasuredMemory::Exactly(bytes);
+            held
+        };
+        let names = ["node-1", "node-2", "node-3"];
+        let answers = DomainMemoryAnswers {
+            memory: NodeMemoryAnswers {
+                by_node: names
+                    .into_iter()
+                    .map(|name| (node(name), NodeMemoryAnswer::Reading(reading(5))))
+                    .collect(),
+            },
+            holdings: BTreeMap::from([
+                (node("node-1"), holding(8 << 20)),
+                (node("node-2"), holding(u64::MAX)),
+                (node("node-3"), holding(24 << 20)),
+            ]),
+        };
+        let shown = answers.of_live_runs(names.map(|name| run(name, 5)), BTreeMap::new());
+        let reported = |bytes| ServerDomainMemory::Reported {
+            node: reading(5),
+            holdings: holding(bytes),
+        };
+        assert_eq!(
+            shown,
+            BTreeMap::from([
+                (node("node-1"), reported(8 << 20)),
+                (
+                    node("node-2"),
+                    ServerDomainMemory::Unavailable {
+                        reason: "its figures are too large to add to those of the other servers"
+                            .to_string(),
+                        replicas: BTreeSet::new(),
+                    }
+                ),
+                (node("node-3"), reported(24 << 20)),
+            ])
         );
     }
 

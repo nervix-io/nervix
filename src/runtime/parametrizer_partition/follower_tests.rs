@@ -114,6 +114,7 @@ pub(in crate::runtime) fn followed_relay() -> NodeSchedule {
     NodeSchedule::new(
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("tenant_events"),
             schema: named("event"),
             buffer: nonzero!(2usize),
@@ -436,10 +437,11 @@ impl OwnerAndFollower {
             key,
             last_ingestion,
             incarnation,
+            wasm,
             claimed_in,
         } in checkpoint.entries
         {
-            owner.restore_entry(ordered(&key), last_ingestion, incarnation, claimed_in);
+            owner.restore_entry(ordered(&key), last_ingestion, incarnation, wasm, claimed_in);
         }
         owner.registry.set_version(checkpoint.version);
         owner.table.version = checkpoint.version;
@@ -467,7 +469,14 @@ impl OwnerAndFollower {
 
     /// The branches the follower knows of.
     pub(super) fn followed(&self) -> BTreeMap<&'static str, u64> {
-        incarnations(self.follower.service().view.load().decided())
+        incarnations(
+            self.follower
+                .service()
+                .view
+                .load()
+                .decided()
+                .map(|(key, entry)| (key, entry.clone())),
+        )
     }
 
     pub(in crate::runtime) async fn assert_follower_knows_what_was_decided(&self) {

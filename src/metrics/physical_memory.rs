@@ -36,7 +36,7 @@ const NANOS_PER_SECOND: f64 = 1e9;
     nervix_lint,
     nervix::constant(fixed, reason = "Prometheus writes a state that holds as one")
 )]
-const HOLDS: f64 = 1.0;
+pub(super) const HOLDS: f64 = 1.0;
 
 /// What bounds the room in a physical memory, as the `bound` label names it. A control group's path
 /// is no label: the inspection names the group.
@@ -78,18 +78,18 @@ impl From<&MemoryFigure> for Bound {
     }
 }
 
-/// Whether every figure of a bound was read.
+/// Whether something has a measured figure: every figure of a bound, or the bytes in a buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr)]
 #[strum(serialize_all = "snake_case")]
-enum MeasurementState {
+pub(super) enum MeasurementState {
     Measured,
     Unknown,
 }
 
-/// Whether the room takes every bound into account.
+/// Whether a figure takes everything into account that it is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr)]
 #[strum(serialize_all = "snake_case")]
-enum Coverage {
+pub(super) enum Coverage {
     Complete,
     Partial,
 }
@@ -301,7 +301,12 @@ impl MemoryLabels<'_> {
 }
 
 /// A family of `scrape`.
-fn gauges(scrape: &Registry, name: &'static str, help: &'static str, labels: &[&str]) -> GaugeVec {
+pub(super) fn gauges(
+    scrape: &Registry,
+    name: &'static str,
+    help: &'static str,
+    labels: &[&str],
+) -> GaugeVec {
     let gauges = GaugeVec::new(Opts::new(name, help), labels)
         .assured("fixed metric and label names are valid");
     scrape
@@ -312,7 +317,7 @@ fn gauges(scrape: &Registry, name: &'static str, help: &'static str, labels: &[&
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::{collections::BTreeMap, num::NonZeroU64};
 
     use nervix_models::{
         ClusterNodeIncarnation, ControlGroup, ControlGroupHierarchy, ControlGroupMemory, GpuUuid,
@@ -320,7 +325,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::metrics::RuntimeMetrics;
+    use crate::metrics::{MeasuredMemorySeries, PlannedMemorySeries, RuntimeMetrics};
 
     const GIB: u64 = 1 << 30;
 
@@ -356,6 +361,21 @@ mod tests {
         }
     }
 
+    /// The text of one scrape of a server that runs no part of a graph.
+    fn text_of(metrics: &RuntimeMetrics, physical: &PhysicalMemorySeries<'_>) -> String {
+        let measured = MeasuredMemorySeries {
+            node: physical.node,
+            held: &physical.reading.held,
+            states: &BTreeMap::new(),
+            domains: &BTreeMap::new(),
+        };
+        let planned = PlannedMemorySeries {
+            node: physical.node,
+            domains: Vec::new(),
+        };
+        metrics.prometheus_text_with_memory(physical, &measured, &planned)
+    }
+
     /// Every series of a physical memory in one scrape's text, comments left out.
     fn scrape(
         metrics: &RuntimeMetrics,
@@ -363,12 +383,13 @@ mod tests {
         reading: &NodeMemoryReading,
     ) -> Vec<String> {
         let node = ClusterNodeName::parse("node-1").expect("a valid node name");
-        let text = metrics.prometheus_text_with_memory(&PhysicalMemorySeries {
+        let physical = PhysicalMemorySeries {
             node: &node,
             physical_memory,
             reading,
-        });
-        text.lines()
+        };
+        text_of(metrics, &physical)
+            .lines()
             .filter(|line| line.starts_with("nervix_physical_memory_"))
             .map(str::to_string)
             .collect()
@@ -510,11 +531,12 @@ mod tests {
     #[test]
     fn a_scrape_names_each_family_once_and_in_order() {
         let node = ClusterNodeName::parse("node-1").expect("a valid node name");
-        let text = RuntimeMetrics::default().prometheus_text_with_memory(&PhysicalMemorySeries {
+        let physical = PhysicalMemorySeries {
             node: &node,
             physical_memory: &[host(Some(bytes(64)))],
             reading: &reading(Measured::Value(Vec::new())),
-        });
+        };
+        let text = text_of(&RuntimeMetrics::default(), &physical);
         let mut families = Vec::new();
         for line in text.lines() {
             if let Some(family) = line.strip_prefix("# TYPE ") {

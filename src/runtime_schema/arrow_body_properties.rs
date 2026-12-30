@@ -283,7 +283,7 @@ fn bolero_arrow_bodies_restore_every_column_value_and_null() {
                 "no charge in the node's total outlives its body"
             );
             assert_eq!(
-                snapshot.bulk_memory.reserved_bytes, 0,
+                snapshot.data.total_bytes, 0,
                 "no section charge outlives it"
             );
         });
@@ -334,7 +334,7 @@ fn bolero_damaged_arrow_bodies_are_refused_typed_or_decode_canonically() {
                 "no charge in the node's total outlives its body"
             );
             assert_eq!(
-                snapshot.bulk_memory.reserved_bytes, 0,
+                snapshot.data.total_bytes, 0,
                 "no section charge outlives it"
             );
         });

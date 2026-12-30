@@ -22,7 +22,7 @@ Feature: MySQL emission
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE MYSQL CLIENT mysql_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
+      CREATE MYSQL CLIENT mysql_client POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER to_mysql FROM readings TO mysql_client TABLE 'native_values_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "tenant" = input.tenant, "id" = input.id,
@@ -101,8 +101,8 @@ Feature: MySQL emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-mysql-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-mysql-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'mysql_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -116,7 +116,7 @@ Feature: MySQL emission
         CREATE MYSQL CLIENT mysql_client
         POOL SIZE MIN 2 MAX 8
         CONFIG {
-          'addr' = '{{mysql_addr}}'
+          addr = '{{mysql_addr}}'
         };
         CREATE MYSQL TABLE EMITTER to_mysql FROM notifications TO mysql_client TABLE 'nervix.Notifications_mysql_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mysql_user_id" = input.user_id, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = CASE WHEN NOW() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -176,8 +176,8 @@ Feature: MySQL emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-mysql-conflict-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-mysql-conflict-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'mysql_conflict_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -190,7 +190,7 @@ Feature: MySQL emission
         CREATE MYSQL CLIENT mysql_client
         POOL SIZE MIN 2 MAX 8
         CONFIG {
-          'addr' = '{{mysql_addr}}'
+          addr = '{{mysql_addr}}'
         };
         CREATE MYSQL TABLE EMITTER to_mysql FROM notifications TO mysql_client TABLE 'notifications_mysql_conflict_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mysql_user_id" = input.user_id, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = LOWER(input.action) } ON CONFLICT <conflict_action> BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -263,8 +263,8 @@ Feature: MySQL emission
       TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-mysql-batch-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-mysql-batch-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'mysql_batch_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -274,7 +274,7 @@ Feature: MySQL emission
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE MYSQL CLIENT mysql_client POOL SIZE MIN 2 MAX 8 CONFIG {
-        'addr' = '{{mysql_addr}}'
+        addr = '{{mysql_addr}}'
       };
       CREATE MYSQL TABLE EMITTER to_mysql
       FROM notifications
@@ -346,7 +346,7 @@ Feature: MySQL emission
       CREATE MYSQL CLIENT mysql_shared
         POOL SIZE MIN 1 MAX 1
         CONFIG {
-          'addr' = '{{mysql_addr}}'
+          addr = '{{mysql_addr}}'
         };
       CREATE MYSQL TABLE EMITTER to_mysql FROM notifications
         TO mysql_shared TABLE 'poison_mysql_{{test_id}}'

@@ -488,6 +488,7 @@ impl GeneratedGraph {
         self.writes(&node, into, DataHop::Route);
         self.models.push(Model::Generator(CreateGenerator {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             materialized_relay: named(source),
             parametrized_by: NodeParametrization::unparametrized(),

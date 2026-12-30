@@ -3,25 +3,28 @@
 //! Layer: vocabulary.
 //!
 //! - **Owns.** The declaration of every buffer a connector holds between its transport and the
-//!   host, with its capacity and what happens when it is full; of every network wait, with what
-//!   ends it; of the limits a driver imposes that no Nervix key changes; and the one meaning of
-//!   each client deadline key.
+//!   host, with its name, its capacity, what happens when it is full and whether the node knows how
+//!   many bytes it holds; of every network wait, with what ends it; of the limits a driver imposes
+//!   that no Nervix key changes; and the one meaning of each client deadline key.
 //! - **Depends on.** Durations.
 //! - **Must not know.** Any one connector, the driver that holds a buffer, or how a host or a
 //!   connector applies a bound.
 //!
-//! The capability matrix renders these declarations. Each deadline key an entity's waits name is
-//! also a runtime capability, so the capability inventory names a scenario in which a peer that
-//! stops answering during a wait that key bounds surfaces as the entity's transient status within
-//! that bound. A node setting a bound names belongs to the node, which declares it; the server's
-//! settings tests hold every such name to a setting the node actually reads.
+//! The capability matrix renders these declarations. A node's memory report names a buffer the node
+//! cannot measure by its declaration, so an unknown size never looks like an empty buffer, and an
+//! entity that declares a buffer decides in the same place how the report treats it. Each deadline
+//! key an entity's waits name is also a runtime capability, so the capability inventory names a
+//! scenario in which a peer that stops answering during a wait that key bounds surfaces as the
+//! entity's transient status within that bound. A node setting a bound names belongs to the node,
+//! which declares it; the server's settings tests hold every such name to a setting the node
+//! actually reads.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, fmt, time::Duration};
 
 use strum::AsRefStr;
 
@@ -60,6 +63,16 @@ impl DeclaredBounds {
         keys
     }
 
+    /// The buffers whose bytes the entity's connector counts by themselves, each once. It takes a
+    /// line from its host for each of them and for no other.
+    pub fn measured_buffers(&self) -> BTreeSet<BufferName> {
+        let measured = self
+            .buffers
+            .iter()
+            .filter(|buffer| buffer.counting == BufferCounting::Measured);
+        measured.map(|buffer| buffer.name).collect()
+    }
+
     /// The node settings the entity's buffers and waits name, each once.
     pub fn node_settings(&self) -> BTreeSet<&'static str> {
         let mut settings = BTreeSet::new();
@@ -85,6 +98,8 @@ impl DeclaredBounds {
 /// `http2_stream_window_bytes` of one response, within `http2_connection_window_bytes` for its
 /// connection. Over HTTP/1.1 the socket's own buffers hold the sender back.
 pub(crate) const HTTP2_RESPONSE_WINDOW: DeclaredBuffer = DeclaredBuffer {
+    name: BufferName::new("response_window"),
+    counting: BufferCounting::Unknown,
     holds: "response data HTTP/2 flow control admits before the client reads it: \
             http2_stream_window_bytes of each response, within http2_connection_window_bytes of \
             its connection",
@@ -97,10 +112,72 @@ pub(crate) const HTTP2_RESPONSE_WINDOW: DeclaredBuffer = DeclaredBuffer {
 /// One buffer a connector holds between its transport and the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeclaredBuffer {
+    /// The buffer's name. Declarations of one entity share a name, and then the counting too, only
+    /// where they state the bounds of one buffer under different settings.
+    pub name: BufferName,
+    /// Whether a node knows how many bytes the buffer holds, and where it counts them.
+    pub counting: BufferCounting,
     /// What the buffer holds, as the matrix names it.
     pub holds: &'static str,
     /// How much it holds, and what happens to more.
     pub bound: BufferBound,
+}
+
+/// The short name one entity gives a buffer: the word a memory report and a metric label use for
+/// it, and the word its connector asks the host by for the line that counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BufferName(&'static str);
+
+impl BufferName {
+    pub const fn new(name: &'static str) -> Self {
+        Self(name)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl fmt::Display for BufferName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+/// Whether a node knows how many bytes of a graph's data one buffer holds, and where it counts
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum BufferCounting {
+    /// The connector counts the buffer's bytes by themselves, so a report shows its size and shows
+    /// an empty buffer as nothing.
+    Measured,
+    /// The host counts the bytes among everything the ingestor or emitter holds, so a report
+    /// includes them there and shows no size for the buffer alone.
+    WithHolder,
+    /// Nothing tells the node how many bytes the buffer holds, as with a queue a driver keeps to
+    /// itself. A report names the buffer and its capacity instead, and calls every figure the
+    /// buffer belongs in a part of the whole.
+    Unknown,
+    /// The buffer belongs to a listener that every domain of the node shares, so it is no single
+    /// domain's memory.
+    SharedListener,
+    /// The buffer keeps no graph data in memory: connections, positions, receipts and commands, or
+    /// records on disk.
+    NoData,
+}
+
+impl BufferCounting {
+    /// What a memory report does with the buffer, as the matrix states it.
+    pub const fn meaning(self) -> &'static str {
+        match self {
+            Self::Measured => "measured by itself",
+            Self::WithHolder => "counted with the rest its ingestor or emitter holds",
+            Self::Unknown => "not measured",
+            Self::SharedListener => "the node's shared listener, counted for no domain",
+            Self::NoData => "holds no data in memory",
+        }
+    }
 }
 
 /// How much one buffer holds.
@@ -113,6 +190,16 @@ pub enum BufferBound {
     },
     /// Nothing bounds the buffer yet: it grows with whatever the peer sends.
     Unbounded,
+}
+
+impl BufferBound {
+    /// How much the buffer holds, in words.
+    pub fn capacity_in_words(&self) -> String {
+        match self {
+            Self::Bounded { capacity, .. } => capacity.to_string(),
+            Self::Unbounded => "unbounded".to_owned(),
+        }
+    }
 }
 
 /// What sets the capacity of a bounded buffer.
@@ -128,6 +215,8 @@ pub enum BufferCapacity {
     /// command-line flag without the leading dashes. An operator chooses it when the node starts,
     /// and no statement or client key changes it.
     NodeSetting(&'static str),
+    /// The byte limit committed by the cluster for every node.
+    ClusterParameter(crate::ClusterParameterKey),
     /// The driver's own default, which no Nervix key sets, as the matrix states it.
     Driver(&'static str),
 }
@@ -137,7 +226,28 @@ impl BufferCapacity {
     pub fn node_setting(&self) -> Option<&'static str> {
         match self {
             Self::NodeSetting(setting) => Some(*setting),
-            Self::Items { .. } | Self::Bytes(_) | Self::Setting(_) | Self::Driver(_) => None,
+            Self::Items { .. }
+            | Self::Bytes(_)
+            | Self::Setting(_)
+            | Self::ClusterParameter(_)
+            | Self::Driver(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for BufferCapacity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Items { count, unit } => write!(formatter, "at most {count} {unit}"),
+            Self::Bytes(bytes) => write!(formatter, "at most {bytes} bytes"),
+            Self::Setting(setting) => write!(formatter, "set by {setting}"),
+            Self::NodeSetting(setting) => write!(formatter, "set by node setting `--{setting}`"),
+            Self::ClusterParameter(parameter) => write!(
+                formatter,
+                "set by cluster parameter `{}`",
+                parameter.keyword()
+            ),
+            Self::Driver(default) => write!(formatter, "driver default, {default}"),
         }
     }
 }
@@ -366,8 +476,10 @@ mod tests {
 
     #[test]
     fn waits_another_bound_ends_name_no_deadline_key() {
-        let unkeyed = DeclaredBounds {
+        const UNKEYED: DeclaredBounds = DeclaredBounds {
             buffers: &[DeclaredBuffer {
+                name: BufferName::new("read_ahead"),
+                counting: BufferCounting::Unknown,
                 holds: "messages read ahead",
                 bound: BufferBound::Unbounded,
             }],
@@ -394,14 +506,16 @@ mod tests {
             ],
             driver_limits: &["one request at a time"],
         };
-        assert_eq!(unkeyed.deadline_keys(), Vec::new());
+        assert_eq!(UNKEYED.deadline_keys(), Vec::new());
     }
 
     #[test]
     fn each_node_setting_a_buffer_or_a_wait_names_is_listed_once() {
-        let listener = DeclaredBounds {
+        const LISTENER: DeclaredBounds = DeclaredBounds {
             buffers: &[
                 DeclaredBuffer {
+                    name: BufferName::new("request_body"),
+                    counting: BufferCounting::WithHolder,
                     holds: "a request body",
                     bound: BufferBound::Bounded {
                         capacity: BufferCapacity::NodeSetting(
@@ -411,6 +525,8 @@ mod tests {
                     },
                 },
                 DeclaredBuffer {
+                    name: BufferName::new("unresolved_requests"),
+                    counting: BufferCounting::NoData,
                     holds: "unresolved requests",
                     bound: BufferBound::Bounded {
                         capacity: BufferCapacity::Setting("MODE ACK MAX"),
@@ -418,6 +534,8 @@ mod tests {
                     },
                 },
                 DeclaredBuffer {
+                    name: BufferName::new("read_ahead"),
+                    counting: BufferCounting::Unknown,
                     holds: "frames read ahead",
                     bound: BufferBound::Unbounded,
                 },
@@ -452,16 +570,16 @@ mod tests {
             driver_limits: &[],
         };
         assert_eq!(
-            listener.node_settings(),
+            LISTENER.node_settings(),
             BTreeSet::from([
                 "endpoint-http-max-request-body-bytes",
                 "endpoint-http-request-body-timeout",
                 "public-listener-http1-request-head-timeout"
             ])
         );
-        assert_eq!(listener.deadline_keys(), Vec::new());
+        assert_eq!(LISTENER.deadline_keys(), Vec::new());
         assert!(
-            RuntimeCapability::of_bounds(listener).is_empty(),
+            RuntimeCapability::of_bounds(LISTENER).is_empty(),
             "a node setting is no client deadline key, so it adds no stalled-peer check"
         );
         assert_eq!(KEYED.node_settings(), BTreeSet::new());

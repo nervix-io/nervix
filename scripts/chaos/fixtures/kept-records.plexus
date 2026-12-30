@@ -34,8 +34,8 @@ CREATE RELAY chaos_kept_records_relay SCHEMA chaos_kept_records_record PARAMETRI
 
 CREATE MQTT CLIENT chaos_kept_records_mqtt
   CONFIG {
-    'addr' = 'mqtt://mqtt:1883',
-    'client_id' = 'chaos-kept-records'
+    addr = 'mqtt://mqtt:1883',
+    client_id = 'chaos-kept-records'
   };
 
 CREATE KAFKA CLIENT chaos_kept_records_kafka

@@ -277,6 +277,8 @@ impl LeadershipObserved {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEndReason {
     ServerShuttingDown,
+    /// The account's credential was superseded. Any further use requires a fresh sign-in.
+    AuthenticationRevoked,
     /// The session needs the cluster leader, which is not the serving node.
     LeaderRedirect(LeaderRedirect),
     /// The client broke the protocol.
@@ -301,6 +303,13 @@ impl SessionEnding {
             SessionEndReason::ServerShuttingDown => EncodedUnion::new(
                 wire::SessionEndReason::ServerShuttingDown,
                 wire::ServerShuttingDown::create(encoder.fbb(), &wire::ServerShuttingDownArgs {}),
+            ),
+            SessionEndReason::AuthenticationRevoked => EncodedUnion::new(
+                wire::SessionEndReason::AuthenticationRevoked,
+                wire::AuthenticationRevoked::create(
+                    encoder.fbb(),
+                    &wire::AuthenticationRevokedArgs {},
+                ),
             ),
             SessionEndReason::LeaderRedirect(redirect) => {
                 let redirect = redirect.encode(&mut encoder)?;
@@ -349,6 +358,9 @@ impl SessionEnding {
         match ending.reason_type() {
             wire::SessionEndReason::ServerShuttingDown => Ok(Self {
                 reason: SessionEndReason::ServerShuttingDown,
+            }),
+            wire::SessionEndReason::AuthenticationRevoked => Ok(Self {
+                reason: SessionEndReason::AuthenticationRevoked,
             }),
             undeclared => Err(decoder.unknown_union("SessionEnding.reason", undeclared.0)),
         }

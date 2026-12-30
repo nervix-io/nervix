@@ -1,0 +1,72 @@
+BEGIN;
+
+CREATE SCHEMA staging_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+CREATE SCHEMA staging_key (
+  branch_name STRING
+);
+
+CREATE WIRE JSON SCHEMA staging_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+CREATE WIRE JSON CODEC staging_json
+  FROM WIRE SCHEMA staging_wire
+  TO SCHEMA staging_record;
+
+CREATE PARAMETRIZER by_staging_key SCHEMA staging_key TTL 1h PARTITIONS 8 MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY staging_rows SCHEMA staging_record PARAMETRIZED BY by_staging_key CAPACITY 16 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY staging_lookups SCHEMA staging_record PARAMETRIZED BY by_staging_key CAPACITY 16;
+CREATE RELAY staging_answers SCHEMA staging_record PARAMETRIZED BY by_staging_key CAPACITY 16;
+
+CREATE KAFKA CLIENT staging_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT staging_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR staging_rows_in
+  FROM staging_source TOPIC 'chaos_staging_rows' OFFSET BY CONSUMER GROUP 'chaos_staging_rows' START AT EARLIEST MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING staging_json
+  TO staging_rows
+    INHERIT ALL
+    PARAMETRIZED BY by_staging_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+CREATE KAFKA TOPIC INGESTOR staging_lookups_in
+  FROM staging_source TOPIC 'chaos_staging_lookups' OFFSET BY CONSUMER GROUP 'chaos_staging_lookups' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING staging_json
+  TO staging_lookups
+    INHERIT ALL
+    PARAMETRIZED BY by_staging_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE JUNCTION staging_answer
+  FROM staging_lookups
+  ATTACHED
+  PARAMETRIZED BY by_staging_key
+  USING MATERIALIZED STATE staging_rows REQUIRED WAIT
+  TO staging_answers
+    INHERIT ALL
+    SET content = relay_state.staging_rows.event_id
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER staging_answers_out
+  FROM staging_answers
+  ATTACHED
+  TO staging_destination TOPIC 'chaos_staging_answers'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING staging_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

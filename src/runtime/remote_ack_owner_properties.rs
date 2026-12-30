@@ -347,10 +347,16 @@ impl CorrelationCase {
                 assert_eq!(self.owners.progress_ack(id, sequence, parked), expected);
             }
             9 => self.resolve(id, AckOutcome::Ack),
-            10 => self.resolve(
-                id,
-                AckOutcome::NoAck(format!("receiver refusal {parameter}")),
-            ),
+            10 => {
+                if mask & 1 != 0 {
+                    self.resolve(id, AckOutcome::Stopped);
+                } else {
+                    self.resolve(
+                        id,
+                        AckOutcome::NoAck(format!("receiver refusal {parameter}")),
+                    );
+                }
+            }
             11 => {
                 self.model.finish(id, None);
                 self.owners.clear_ack(id);

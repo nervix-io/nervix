@@ -83,7 +83,7 @@ impl StateMachineData {
             .flat_map(|(_, schedule)| schedule.nodes.values())
             .map(|node| node.config.labels());
         let domains = self.domains.values().map(|record| &record.labels);
-        let users = self.users.values().map(|record| &record.labels);
+        let users = self.users.values().map(|user| &user.record.labels);
         let resources = self.resources.catalog.values().map(|record| &record.labels);
         models.chain(domains).chain(users).chain(resources)
     }
@@ -118,7 +118,7 @@ impl StateMachineData {
                 self.domains.get_mut(name).map(|record| &mut record.labels)
             }
             AdministrativeLabelTarget::User(name) => {
-                self.users.get_mut(name).map(|record| &mut record.labels)
+                self.users.get_mut(name).map(|user| &mut user.record.labels)
             }
         }
     }
@@ -284,7 +284,7 @@ fn inspect_labels(
             .catalog
             .get(resource)
             .map(|record| &record.labels),
-        EntityLabelOwner::User { name } => state.users.get(name).map(|record| &record.labels),
+        EntityLabelOwner::User { name } => state.users.get(name).map(|user| &user.record.labels),
     }
     .ok_or_else(|| {
         Report::new(EntityLabelReadError::UnknownEntity {

@@ -151,6 +151,7 @@ pub(crate) fn graph(name: &str, sites: &[Site]) -> ScheduledDomain {
         };
         let ingestor = scheduled_model(Model::Ingestor(CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: named(&intake),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                 .with_flush_policy(FlushPolicy::Immediate)

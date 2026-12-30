@@ -1,7 +1,11 @@
 //! Preparing Export requests from mapped rows, sending prepared requests unchanged over both OTLP
 //! transports, and reading their answers within the Export response bound.
 
-use std::{collections::VecDeque, num::NonZeroUsize};
+use std::{
+    cell::Cell,
+    collections::{BTreeSet, VecDeque},
+    num::NonZeroUsize,
+};
 
 use async_trait::async_trait;
 use nervix_connector::{
@@ -9,8 +13,9 @@ use nervix_connector::{
     RowRequestDivision, RowRequestOutcomeParts, RowRequestWriteEnd,
 };
 use nervix_models::{
-    ConnectorOutcome, ExternalErrorCode, FailedErrorClass, FieldPath, MessageErrorOperation,
-    OTEL_EXPORT_RESPONSE_BYTES, RejectedErrorClass,
+    ConnectorOutcome, EmitterEntityCapabilities, ExternalErrorCode, FailedErrorClass, FieldPath,
+    MessageErrorOperation, OTEL_EXPORT_REQUEST, OTEL_EXPORT_RESPONSE, OTEL_EXPORT_RESPONSE_BYTES,
+    RejectedErrorClass,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess;
 use reqwest::StatusCode;
@@ -327,7 +332,7 @@ async fn a_yielding_export_preparation_counts_the_request_until_handover() {
     .await;
     let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
     let memory = host.executor().held_memory().clone();
-    connector.buffer_memory = host.held_buffer_line();
+    connector.buffer_memory = ExportMemory::of(&host);
     let batch = mapped_logs(&vec![Some("one log record"); 1024]);
     nervix_primitives::task::spawn(async move {
         let mut observed = false;
@@ -1226,7 +1231,7 @@ async fn an_http_export_response_of_exactly_the_bound_is_read_whole_compressed_o
         .await;
         let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
         let memory = host.executor().held_memory().clone();
-        connector.buffer_memory = host.held_buffer_line();
+        connector.buffer_memory = ExportMemory::of(&host);
         let batch = mapped_logs(&[Some("answered at the bound")]);
         let preparation = prepare_all(&mut connector, &batch).await;
         let request_bytes = u64::try_from(preparation.requests[0].body.capacity())
@@ -1263,6 +1268,52 @@ async fn an_http_export_response_of_exactly_the_bound_is_read_whole_compressed_o
         assert_eq!(memory.report().total_bytes, 0);
         assert_eq!(*written.lock(), [WrittenAnswer::Whole]);
     }
+}
+
+/// A memory report shows an export's request and its answer as two buffers, because the emitter
+/// counts each of them in the line its entity declares for it, and takes no other line.
+#[nervix_primitives::test]
+async fn an_export_counts_its_request_and_its_answer_in_the_buffers_its_entity_declares() {
+    let (endpoint, _written) = scripted_http_receiver(vec![ScriptedHttpBody::Exact {
+        bytes: logs_export_response_of_the_bound(),
+        encoding: None,
+    }])
+    .await;
+    let mut connector = logs_emitter(
+        &endpoint,
+        "http/protobuf",
+        None,
+        batch_limits(1, 1024 * 1024),
+    )
+    .await;
+    let host = nervix_connector_fake::FakeEmitterHost::on(Default::default());
+    connector.buffer_memory = ExportMemory::of(&host.host());
+    let counted: BTreeSet<_> = host.observations().counted_buffers.into_keys().collect();
+    let entity = EmitterEntityCapabilities::of(EmitterEntityKind::Otel(OtelEmitterEntity::Logs));
+    assert_eq!(counted, entity.bounds.measured_buffers());
+
+    let batch = mapped_logs(&[Some("answered at the bound")]);
+    let preparation = prepare_all(&mut connector, &batch).await;
+    let request_bytes = u64::try_from(preparation.requests[0].body.capacity())
+        .assured("a request allocation fits u64");
+    let held = |buffer| host.observations().counted_buffers[&buffer];
+    let largest_request = Cell::new(0);
+    let observed = publish_observing_held_memory(&mut connector, handed_over(&preparation), || {
+        largest_request.set(largest_request.get().max(held(OTEL_EXPORT_REQUEST)));
+        held(OTEL_EXPORT_RESPONSE)
+    })
+    .await;
+
+    let outcome = undivided(observed.outcome);
+    assert_eq!(outcome.delivered, [EmitterRecordId::new(0)]);
+    assert_eq!(largest_request.get(), request_bytes);
+    assert!(
+        observed.held_totals.iter().any(|answer| *answer > 0),
+        "the answer counts while the emitter reads it: {:?}",
+        observed.held_totals
+    );
+    assert_eq!(held(OTEL_EXPORT_REQUEST), 0);
+    assert_eq!(held(OTEL_EXPORT_RESPONSE), 0);
 }
 
 /// An answer past the bound followed an export the collector may have accepted. Whether its body
@@ -1307,7 +1358,7 @@ async fn an_http_export_response_past_the_bound_fails_its_export_without_a_resen
         .await;
         let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
         let memory = host.executor().held_memory().clone();
-        connector.buffer_memory = host.held_buffer_line();
+        connector.buffer_memory = ExportMemory::of(&host);
         let batch = mapped_logs(&[Some("accepted with an oversized answer"), Some("next")]);
         let preparation = prepare_all(&mut connector, &batch).await;
         let request_bytes = preparation
@@ -1392,7 +1443,7 @@ async fn an_http_export_response_that_cannot_be_read_leaves_its_export_for_a_ret
     .await;
     let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
     let memory = host.executor().held_memory().clone();
-    connector.buffer_memory = host.held_buffer_line();
+    connector.buffer_memory = ExportMemory::of(&host);
     let batch = mapped_logs(&[Some("answered with an unreadable body")]);
     let preparation = prepare_all(&mut connector, &batch).await;
 
@@ -1533,7 +1584,7 @@ async fn a_request_of_several_records_refused_over_http_is_divided_one_record_at
     .await;
     let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
     let executor = host.executor();
-    connector.buffer_memory = host.held_buffer_line();
+    connector.buffer_memory = ExportMemory::of(&host);
     let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
     let preparation = prepare_all(&mut connector, &batch).await;
     assert_eq!(preparation.requests.len(), 2);

@@ -107,6 +107,25 @@ fn visit(arbitrary: &mut Arbitrary<'_>) -> HolderVisit {
     }
 }
 
+fn confirmed_tables(arbitrary: &mut Arbitrary<'_>) -> Option<ConfirmedBranchTables> {
+    if !arbitrary.entropy().flag() {
+        return None;
+    }
+    let mut task = [0; 16];
+    for byte in &mut task {
+        *byte = arbitrary.entropy().byte();
+    }
+    let partitions = if arbitrary.entropy().flag() {
+        ConfirmedPartitions::Own
+    } else {
+        ConfirmedPartitions::EachInChange
+    };
+    Some(ConfirmedBranchTables {
+        task: UnitTaskId::new(task),
+        partitions,
+    })
+}
+
 fn scope(arbitrary: &mut Arbitrary<'_>) -> StateChangeScope {
     let after = position(arbitrary);
     if arbitrary.entropy().flag() {
@@ -121,6 +140,7 @@ fn scope(arbitrary: &mut Arbitrary<'_>) -> StateChangeScope {
         after,
         through,
         visits,
+        confirmed: confirmed_tables(arbitrary),
     }
 }
 
@@ -196,6 +216,7 @@ impl RunMessages {
             answers.push(answered(StateChangeRunAnswer::Ended(StateChangeRunEnd {
                 counts: arbitrary.state_change_counts(),
                 failed: arbitrary.failed_branch_changes(),
+                confirmed: confirmed_tables(arbitrary),
                 ending,
             })));
         }
@@ -343,6 +364,10 @@ fn the_largest_run_end_fits_one_exchange_frame() {
                             rows_in_flight: u64::MAX,
                         },
                         failed: failed.clone(),
+                        confirmed: Some(ConfirmedBranchTables {
+                            task: UnitTaskId::new([u8::MAX; 16]),
+                            partitions: ConfirmedPartitions::EachInChange,
+                        }),
                         ending: StateChangeRunEnding::Visited {
                             visit: HolderVisit {
                                 holder: Unit::partition(u32::MAX),

@@ -73,6 +73,9 @@ impl DrainOwners {
         let mut counts = Vec::new();
         for control in &self.ingestors {
             counts.push(control.reads_underway().observe());
+            if purpose == EntityGatePurpose::DepartingIngestorUnits {
+                counts.push(control.subscriptions_underway().observe());
+            }
         }
         for counters in &self.counters {
             counts.push(counters.drain_count(purpose).observe());

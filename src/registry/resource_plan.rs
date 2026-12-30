@@ -444,6 +444,7 @@ mod tests {
             relay("generated", "payload"),
             Model::Generator(CreateGenerator {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("refresh"),
                 materialized_relay: named("latest"),
                 parametrized_by: NodeParametrization::unparametrized(),

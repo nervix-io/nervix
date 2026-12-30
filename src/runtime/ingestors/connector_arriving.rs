@@ -159,7 +159,7 @@ impl RuntimeIngestorHost {
         let mut entered = false;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let next = decoding.next(&self.runtime, &mut self.collector);
+            let next = decoding.next(self.handles.executor(), &mut self.collector);
             let event = match until_stopped(&mut self.delivery_stop, next).await {
                 Some(Ok(event)) => event,
                 Some(Err(refusal)) => {

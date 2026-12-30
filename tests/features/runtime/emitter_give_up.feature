@@ -38,7 +38,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM events
         TO api METHOD 'POST' PATH '/events'
@@ -137,7 +137,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM events
         TO api METHOD 'POST' PATH '/events'
@@ -202,7 +202,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM events
         TO api METHOD 'POST' PATH '/events'
@@ -280,9 +280,9 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{otlp_receiver.collector}}',
-        'protocol' = '<protocol>',
-        'timeout_ms' = 5000
+        endpoint = '{{otlp_receiver.collector}}',
+        protocol = '<protocol>',
+        timeout_ms = 5000
       };
       CREATE OTEL LOGS EMITTER repaired_logs FROM events
         TO otel_main

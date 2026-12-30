@@ -21,11 +21,11 @@
 use error_stack::{Report, ResultExt as _};
 use nervix_primitives::sync::CancellationToken;
 
-use super::{
-    materialized_read::MaterializedGenerationReadCache,
-    processor_branch_task::until_branch_table_change,
-    relay_boundary::until_branch_partition_change, *,
-};
+mod parts;
+
+use parts::GeneratorParts;
+
+use super::{materialized_read::MaterializedGenerationReadCache, *};
 
 /// Every way a generator fails to start on this node, or its task fails to prepare or run one
 /// route for its branch. A failure to start reports its step beneath
@@ -364,36 +364,59 @@ impl GeneratorSourceGates {
     }
 }
 
-#[derive(Default)]
-pub(super) struct GeneratorBranchTaskState {
+/// A generator's part of one branch, or of unparametrized work.
+pub(in crate::runtime) struct GeneratorBranchTaskState {
     /// The branch's count of what it has in motion here, which also says whether the branch still
     /// takes new output. None for the one scope of a source without branches.
     work: Option<BranchWork>,
     pub(super) routes: Vec<GeneratorRouteBranchTaskState>,
-}
-
-/// What a generator may add to one branch at one occurrence of its cadence.
-enum GeneratorOccurrence {
-    /// The branch lives, or the source has no branches. What the occurrence makes stays counted in
-    /// the branch by this hold.
-    Begun(Option<BranchHold>),
-    /// The branch takes nothing new any more.
-    Refused,
+    /// The branch's newest materialized row, held from the read of one occurrence until the
+    /// occurrence evaluates the branch.
+    source: Option<RuntimeRow>,
 }
 
 impl GeneratorBranchTaskState {
-    fn of_routes(work: Option<BranchWork>, routes: usize) -> Self {
+    /// An empty part with one buffer for each of the generator's `routes`.
+    pub(in crate::runtime) fn new(work: Option<BranchWork>, routes: usize) -> Self {
         Self {
             work,
             routes: (0..routes)
                 .map(|_| GeneratorRouteBranchTaskState::default())
                 .collect(),
+            source: None,
         }
+    }
+
+    /// Keep `row` as the branch's source for this occurrence unless a newer one is already held.
+    fn offer_source(&mut self, row: RuntimeRow) {
+        if let Some(held) = &self.source
+            && !row.metadata().is_newer_than(held.metadata())
+        {
+            return;
+        }
+        self.source = Some(row);
+    }
+
+    fn route(&mut self, index: usize) -> &mut GeneratorRouteBranchTaskState {
+        self.routes
+            .get_mut(index)
+            .verified("every generator part has one buffer for every compiled route")
+    }
+
+    /// Whether the part still buffers output or holds a source row.
+    fn holds_rows(&self) -> bool {
+        self.source.is_some() || self.routes.iter().any(|route| !route.pending.is_empty())
     }
 
     /// Whether the partition ends the branch, so the generator adds nothing to it any more.
     fn is_ending(&self) -> bool {
         self.work.as_ref().is_some_and(|work| !work.is_living())
+    }
+
+    /// Whether the branch is already removed on this node, so what its routes buffered goes with
+    /// it instead of being sent.
+    fn is_removed(&self) -> bool {
+        self.work.as_ref().is_some_and(BranchWork::is_removed)
     }
 
     /// Begin what one occurrence makes for the branch.
@@ -408,8 +431,17 @@ impl GeneratorBranchTaskState {
     }
 }
 
+/// What a generator may add to one branch at one occurrence of its cadence.
+enum GeneratorOccurrence {
+    /// The branch lives, or the source has no branches. What the occurrence makes stays counted in
+    /// the branch by this hold.
+    Begun(Option<BranchHold>),
+    /// The branch takes nothing new any more.
+    Refused,
+}
+
 #[derive(Default)]
-pub(super) struct GeneratorRouteBranchTaskState {
+pub(in crate::runtime) struct GeneratorRouteBranchTaskState {
     pub(super) flush_timer: BranchBufferTimer,
     pub(super) pending: Vec<RelayMessage>,
     pending_bytes: u64,
@@ -548,9 +580,10 @@ pub(super) struct GeneratorFlushContext<'a> {
     pub(super) executor: &'a Executor,
 }
 
-pub(super) async fn flush_generator_groups(
+/// Sends the rows one route buffered for one branch, or for unparametrized work.
+pub(super) async fn flush_generator_rows(
     context: GeneratorFlushContext<'_>,
-    pending_groups: &mut Vec<(Option<BranchKey>, Vec<RelayMessage>)>,
+    messages: Vec<RelayMessage>,
 ) {
     let GeneratorFlushContext {
         runtime,
@@ -562,55 +595,52 @@ pub(super) async fn flush_generator_groups(
         task_events,
         executor,
     } = context;
-    // Resolved once for the whole flush, never per batch.
-    let held = GeneratorHeldOutput::of(runtime.executor());
-    for (_key, messages) in std::mem::take(pending_groups) {
-        let mut batch = match RelayRecordBatch::from_messages(output_schema.clone(), messages) {
-            Ok(batch) => batch,
-            Err(error) => {
-                task_events.report_error(format!(
-                    "failed to build generator batch for '{}' in domain '{}': {}",
-                    generator.as_str(),
-                    domain.as_str(),
-                    error
-                ));
-                continue;
-            }
-        };
-        // The flushed batch stays the generator's output until a relay takes it.
-        batch.claim_once(&held.pool);
-        let _output = held.line.hold_shared(batch.held_bytes());
-        let admitted = match runtime
-            .ingest_stream_boundary_message(
-                domain,
-                output_relay,
-                output_services,
-                &batch,
-                executor,
-                OwnerEntry::Produced,
-            )
-            .await
-        {
-            Ok(()) => batch.acks.len(),
-            Err(unadmitted) => {
-                task_events.report_error(format!(
-                    "failed to flush generator '{}' into relay '{}' in domain '{}': {:#}",
-                    generator.as_str(),
-                    output_relay.as_str(),
-                    domain.as_str(),
-                    unadmitted.cause,
-                ));
-                // A remote owner can take a prefix before the remaining rows fail admission.
-                batch
-                    .acks
-                    .len()
-                    .checked_sub(unadmitted.rows.acks.len())
-                    .assured("a relay refusal returns a suffix of the submitted batch")
-            }
-        };
-        for ack in &batch.acks[..admitted] {
-            ack.ack_success();
+    let held = GeneratorHeldOutput::of(executor);
+    let mut batch = match RelayRecordBatch::from_messages(output_schema.clone(), messages) {
+        Ok(batch) => batch,
+        Err(error) => {
+            task_events.report_error(format!(
+                "failed to build generator batch for '{}' in domain '{}': {}",
+                generator.as_str(),
+                domain.as_str(),
+                error
+            ));
+            return;
         }
+    };
+    // The flushed batch stays the generator's output until a relay takes it.
+    batch.claim_once(&held.pool);
+    let _output = held.line.hold_shared(batch.held_bytes());
+    let admitted = match runtime
+        .ingest_stream_boundary_message(
+            domain,
+            output_relay,
+            output_services,
+            &batch,
+            executor,
+            OwnerEntry::Produced,
+        )
+        .await
+    {
+        Ok(()) => batch.acks.len(),
+        Err(unadmitted) => {
+            task_events.report_error(format!(
+                "failed to flush generator '{}' into relay '{}' in domain '{}': {:#}",
+                generator.as_str(),
+                output_relay.as_str(),
+                domain.as_str(),
+                unadmitted.cause,
+            ));
+            // A remote owner can take a prefix before the remaining rows fail admission.
+            batch
+                .acks
+                .len()
+                .checked_sub(unadmitted.rows.acks.len())
+                .assured("a relay refusal returns a suffix of the submitted batch")
+        }
+    };
+    for ack in &batch.acks[..admitted] {
+        ack.ack_success();
     }
 }
 
@@ -626,57 +656,27 @@ impl Runtime {
             .clone()
     }
 
-    async fn flush_generator_route_buffers(
+    async fn flush_generator_branch_route_buffers(
         &self,
         domain: &DomainName,
         generator: &GeneratorName,
         routes: &[(GeneratorTaskRouteSpec, RuntimeFlushPolicy)],
-        task_events: &RuntimeEvents,
-        branch_states: &mut HashMap<Option<BranchKey>, GeneratorBranchTaskState>,
+        executor: &Executor,
+        parts: &GeneratorParts,
+        branch: &parts::GeneratorBranch,
     ) {
-        self.flush_generator_route_buffers_except(
-            domain,
-            generator,
-            routes,
-            task_events,
-            branch_states,
-            None,
-        )
-        .await;
-    }
-
-    async fn flush_generator_route_buffers_except(
-        &self,
-        domain: &DomainName,
-        generator: &GeneratorName,
-        routes: &[(GeneratorTaskRouteSpec, RuntimeFlushPolicy)],
-        task_events: &RuntimeEvents,
-        branch_states: &mut HashMap<Option<BranchKey>, GeneratorBranchTaskState>,
-        skip_branches: Option<&HashSet<Option<BranchKey>>>,
-    ) {
+        let removed = branch
+            .with_state(parts, |state| state.is_removed())
+            .unwrap_or(false);
         for (route_index, (route, _)) in routes.iter().enumerate() {
             nervix_primitives::task::consume_budget().await;
-            let mut pending_groups = Vec::new();
-            for (branch_key, state) in &mut *branch_states {
-                if let Some(skipped) = skip_branches
-                    && skipped.contains(branch_key)
-                {
-                    continue;
-                }
-                let removed = state.work.as_ref().is_some_and(BranchWork::is_removed);
-                let pending = state
-                    .routes
-                    .get_mut(route_index)
-                    .verified("every generator branch has one buffer for every compiled route")
-                    .take_pending();
-                if !pending.is_empty() && !removed {
-                    pending_groups.push((branch_key.clone(), pending));
-                }
-            }
-            if pending_groups.is_empty() {
+            let pending = branch
+                .with_state(parts, |state| state.route(route_index).take_pending())
+                .unwrap_or_default();
+            if pending.is_empty() || removed {
                 continue;
             }
-            flush_generator_groups(
+            flush_generator_rows(
                 GeneratorFlushContext {
                     runtime: self,
                     domain,
@@ -684,59 +684,58 @@ impl Runtime {
                     output_relay: &route.relay,
                     output_schema: &route.output_schema,
                     output_services: &route.output_services,
-                    task_events,
-                    executor: self.executor(),
+                    task_events: &self.inner.events,
+                    executor,
                 },
-                &mut pending_groups,
+                pending,
+            )
+            .await;
+        }
+    }
+
+    async fn flush_generator_route_buffers(
+        &self,
+        domain: &DomainName,
+        generator: &GeneratorName,
+        routes: &[(GeneratorTaskRouteSpec, RuntimeFlushPolicy)],
+        executor: &Executor,
+        parts: &GeneratorParts,
+    ) {
+        let branches = parts.branches();
+        for branch in branches.iter() {
+            self.flush_generator_branch_route_buffers(
+                domain, generator, routes, executor, parts, &branch,
             )
             .await;
         }
     }
 
     /// Delivers at once what the routes buffered for every branch its partition is ending, so that
-    /// no flush deadline holds the end of the branch back, and forgets the branch. What a branch
-    /// that is already removed left here goes with it.
+    /// no flush deadline holds the end of the branch back, and ends its part. What a branch that
+    /// is already removed left here goes with it.
     async fn release_ending_generator_branches(
         &self,
         domain: &DomainName,
         generator: &GeneratorName,
         routes: &[(GeneratorTaskRouteSpec, RuntimeFlushPolicy)],
-        task_events: &RuntimeEvents,
-        branch_states: &mut HashMap<Option<BranchKey>, GeneratorBranchTaskState>,
+        executor: &Executor,
+        parts: &GeneratorParts,
     ) {
-        for (branch_key, state) in &mut *branch_states {
+        let branches = parts.branches();
+        for branch in branches.iter() {
             nervix_primitives::task::consume_budget().await;
-            if !state.is_ending() {
+            let ending = branch
+                .with_state(parts, |state| state.is_ending())
+                .unwrap_or(false);
+            if !ending {
                 continue;
             }
-            let removed = state.work.as_ref().is_some_and(BranchWork::is_removed);
-            for ((route, _), mut route_state) in
-                routes.iter().zip(std::mem::take(&mut state.routes))
-            {
-                let pending = route_state.take_pending();
-                if pending.is_empty() || removed {
-                    continue;
-                }
-                let mut pending_group = vec![(branch_key.clone(), pending)];
-                flush_generator_groups(
-                    GeneratorFlushContext {
-                        runtime: self,
-                        domain,
-                        generator,
-                        output_relay: &route.relay,
-                        output_schema: &route.output_schema,
-                        output_services: &route.output_services,
-                        task_events,
-                        executor: self.executor(),
-                    },
-                    &mut pending_group,
-                )
-                .await;
-            }
+            self.flush_generator_branch_route_buffers(
+                domain, generator, routes, executor, parts, &branch,
+            )
+            .await;
+            parts.end_ending(&branch);
         }
-        // A released branch has no route buffers left. One that began to end meanwhile keeps its
-        // own until the next turn delivers them.
-        branch_states.retain(|_, state| !state.routes.is_empty());
     }
 
     /// Starts the task of one generator unit. It ends when its domain stops or when the returned
@@ -813,9 +812,12 @@ impl Runtime {
             domain,
             NodeUnitRef::new(NodeRef::new(ModelKind::Generator, &name), unit),
         );
-        // The generator's admissions and its deliveries to other nodes reserve through its unit's
-        // executor, bound to the unit's quiesce scope.
+        // The generator's admissions, and its deliveries to other nodes as a route's flush is due,
+        // reserve through its unit's executor, bound to the unit's quiesce scope.
         let task_executor = self.unit_executor(&quiesce_counters);
+        // Its programs, and its deliveries as something else forces a flush, count for the unit too
+        // and are admitted as the node's own work is.
+        let outside_quiesce = task_executor.outside_quiesce();
         let mut shutdown_rx = shutdown_tx.subscribe();
         let stop = CancellationToken::new();
         let task_stop = stop.clone();
@@ -847,39 +849,25 @@ impl Runtime {
                 return;
             };
             let mut routing = DomainRoutingCache::new(shared_routing);
-            let held_output = GeneratorHeldOutput::of(runtime.executor());
+            let held_output = GeneratorHeldOutput::of(&task_executor);
             let mut source_generation = MaterializedGenerationReadCache::default();
             let mut activity = DomainActivityGuard::new(generator_activity);
             let mut quiesce_activity = Some(NodeQuiesceWorkGuard::begin(quiesce_counters.clone()));
             let mut cadence = cadence;
             let cadence_cancellation = CancellationToken::new();
             let mut pending_occurrence = None::<DomainCadenceOccurrence>;
-            #[cfg_attr(
-                nervix_lint,
-                expect(
-                    nervix::branch_inversion,
-                    reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-                )
-            )]
-            let mut branch_states =
-                HashMap::<Option<BranchKey>, GeneratorBranchTaskState>::default();
-            let mut branch_changes =
-                source_parametrization
-                    .parametrizer()
-                    .and_then(|parametrizer| {
-                        runtime.branch_partition_changes(&task_domain, parametrizer, unit)
-                    });
-            let follow_drains = || {
-                source_parametrization
-                    .parametrizer()
-                    .and_then(|parametrizer| {
-                        runtime.branch_partition_drains(&task_domain, parametrizer, unit)
-                    })
-            };
-            let mut branch_drains = follow_drains();
+            let mut parts = GeneratorParts::new(
+                &runtime,
+                &task_domain,
+                &task_generator,
+                unit,
+                source_parametrization.parametrizer(),
+                routes.len(),
+            );
 
             loop {
                 nervix_primitives::task::consume_budget().await;
+                parts.follow().await;
                 if *local_intake_rx.borrow_and_update() == LocalIntake::Closed {
                     source_generation.clear();
                     // A terminating node admits no new work. The generator releases what its
@@ -889,8 +877,8 @@ impl Runtime {
                             &task_domain,
                             &task_generator,
                             &routes,
-                            &task_events,
-                            &mut branch_states,
+                            &outside_quiesce,
+                            &parts,
                         )
                         .await;
                     quiesce_activity.take();
@@ -914,8 +902,8 @@ impl Runtime {
                             &task_domain,
                             &task_generator,
                             &routes,
-                            &task_events,
-                            &mut branch_states,
+                            &outside_quiesce,
+                            &parts,
                         )
                         .await;
                     quiesce_activity.take();
@@ -943,8 +931,8 @@ impl Runtime {
                             &task_domain,
                             &task_generator,
                             &routes,
-                            &task_events,
-                            &mut branch_states,
+                            &outside_quiesce,
+                            &parts,
                         )
                         .await;
                     quiesce_activity.take();
@@ -980,8 +968,8 @@ impl Runtime {
                         &task_domain,
                         &task_generator,
                         &routes,
-                        &task_events,
-                        &mut branch_states,
+                        &outside_quiesce,
+                        &parts,
                     )
                     .await;
 
@@ -1046,84 +1034,11 @@ impl Runtime {
                         }
                     };
 
-                    // Records arrive with the branch they were materialized in, so
-                    // the generator groups by that typed identity instead of rediscovering it
-                    // from the columns.
-                    #[cfg_attr(
-                        nervix_lint,
-                        expect(
-                            nervix::branch_inversion,
-                            reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-                        )
-                    )]
-                    let mut source_state_by_branch =
-                        HashMap::<Option<BranchKey>, Vec<RuntimeRow>>::default();
+                    // Records arrive with the branch they were materialized in, so each goes to
+                    // that branch's part by its typed identity. An uncached snapshot's admission
+                    // stays with `state` through evaluation and dispatch.
                     if !state_load_failed {
-                        #[cfg_attr(
-                            nervix_lint,
-                            expect(
-                                nervix::branch_inversion,
-                                reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-                            )
-                        )]
-                        let mut latest_state = HashMap::<Option<BranchKey>, RuntimeRow>::default();
-                        // Keep an uncached snapshot's admission through evaluation and dispatch,
-                        // after its rows have been grouped into branch-local inputs.
-                        for record in state.by_ref() {
-                            let replace = latest_state.get(&record.branch).is_none_or(|existing| {
-                                record.row.metadata().is_newer_than(existing.metadata())
-                            });
-                            if replace {
-                                latest_state.insert(record.branch, record.row);
-                            }
-                        }
-                        for (branch_key, row) in latest_state {
-                            let branch_key = if source_parametrization.is_unparametrized() {
-                                None
-                            } else {
-                                branch_key
-                            };
-                            source_state_by_branch
-                                .entry(branch_key)
-                                .or_default()
-                                .push(row);
-                        }
-                        if let Some(parametrizer) = source_parametrization.parametrizer() {
-                            // The source map remains stable while each missing owner's view is
-                            // refreshed. A second list of branch keys would duplicate lifetime
-                            // bookkeeping outside the partition owner.
-                            for key in source_state_by_branch.keys().filter_map(Option::as_ref) {
-                                if runtime
-                                    .entrypoint_branch_incarnation(&task_domain, parametrizer, key)
-                                    .is_ok_and(|incarnation| incarnation.is_some())
-                                {
-                                    continue;
-                                }
-                                if let Err(error) = runtime
-                                    .refresh_branch_partition_view(&task_domain, parametrizer, key)
-                                    .await
-                                {
-                                    runtime.events().report_error(format!(
-                                        "generator branch table refresh in domain '{}' will \
-                                         retry: {error:#}",
-                                        task_domain.as_str(),
-                                    ));
-                                }
-                            }
-                            source_state_by_branch.retain(|branch_key, _| {
-                                let Some(key) = branch_key.as_ref() else {
-                                    return false;
-                                };
-                                !matches!(
-                                    runtime.entrypoint_branch_incarnation(
-                                        &task_domain,
-                                        parametrizer,
-                                        key,
-                                    ),
-                                    Ok(None)
-                                )
-                            });
-                        }
+                        parts.offer_sources(&mut state, &task_events).await;
                     }
 
                     if !state_load_failed {
@@ -1131,6 +1046,7 @@ impl Runtime {
                             || runtime.local_intake_is_closed()
                             || domain_clock.holds_intake()
                         {
+                            parts.withdraw_sources().await;
                             continue;
                         }
                         let execution_now = match domain_clock.snapshot() {
@@ -1146,268 +1062,230 @@ impl Runtime {
                                 break;
                             }
                         };
-                        #[cfg_attr(
-                            nervix_lint,
-                            expect(
-                                nervix::branch_inversion,
-                                reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-                            )
-                        )]
-                        let active_branch_keys = source_state_by_branch
-                            .keys()
-                            .cloned()
-                            .collect::<HashSet<_>>();
-                        // Flush buffered rows of branches that are no longer in this unit's
-                        // partition (or that began to drain since the last turn) before removing
-                        // their state, so neither a moving key nor a draining branch loses rows
-                        // waiting for their route flush deadline.
-                        runtime
-                            .flush_generator_route_buffers_except(
-                                &task_domain,
-                                &task_generator,
-                                &routes,
-                                &task_events,
-                                &mut branch_states,
-                                Some(&active_branch_keys),
-                            )
-                            .await;
-                        branch_states
-                            .retain(|branch_key, _| active_branch_keys.contains(branch_key));
-                        for (branch_key, records) in source_state_by_branch {
+                        let branches = parts.branches();
+                        for branch in branches.iter() {
                             nervix_primitives::task::consume_budget().await;
-                            let branch_state = match branch_states.entry(branch_key.clone()) {
-                                std::collections::hash_map::Entry::Occupied(state) => {
-                                    state.into_mut()
-                                }
-                                std::collections::hash_map::Entry::Vacant(place) => {
-                                    let work = match (
-                                        source_parametrization.parametrizer(),
-                                        branch_key.as_ref(),
-                                    ) {
-                                        (Some(parametrizer), Some(key)) => {
-                                            let Some(work) = runtime.living_branch_work(
-                                                &task_domain,
-                                                parametrizer,
-                                                key,
-                                            ) else {
-                                                continue;
-                                            };
-                                            Some(work)
-                                        }
-                                        _ => None,
-                                    };
-                                    place.insert(GeneratorBranchTaskState::of_routes(
-                                        work,
-                                        routes.len(),
-                                    ))
-                                }
+                            let sampled = branch.with_state(&parts, |state| state.source.take());
+                            let Some(source_record) = sampled.flatten() else {
+                                // Flush buffered rows of branches that are no longer in this
+                                // unit's partition before ending their part, so a key moving to
+                                // another partition does not lose rows waiting for their route
+                                // flush deadline.
+                                runtime
+                                    .flush_generator_branch_route_buffers(
+                                        &task_domain,
+                                        &task_generator,
+                                        &routes,
+                                        &outside_quiesce,
+                                        &parts,
+                                        &branch,
+                                    )
+                                    .await;
+                                parts.end_moved(&branch);
+                                continue;
                             };
                             // The branch counts what this occurrence makes from before the
                             // programs run until the output has been delivered.
-                            let GeneratorOccurrence::Begun(in_motion) =
-                                branch_state.begin_occurrence()
+                            let Some(GeneratorOccurrence::Begun(in_motion)) =
+                                branch.with_state(&parts, |state| state.begin_occurrence())
                             else {
                                 continue;
                             };
+                            let branch_key = branch.key.clone();
+                            let source_metadata = source_record.metadata().clone();
+                            // Projection, not reconstruction: the row already shares its
+                            // carrier columns and this narrows them to the one row.
+                            let source_batch = Arc::new(source_record.one_row_batch());
+                            let context = match context_projection
+                                .project(source_batch.as_ref(), &branch_key)
+                            {
+                                Ok(context) => context,
+                                Err(error) => {
+                                    task_events.report_error(format!(
+                                        "failed to prepare generator '{}' context in domain '{}' \
+                                         ({}): {error:#}",
+                                        task_generator.as_str(),
+                                        task_domain.as_str(),
+                                        BranchScope::from(&branch_key),
+                                    ));
+                                    continue;
+                                }
+                            };
+                            let mut materialized_state_snapshot = None;
 
-                            for source_record in records {
+                            for (route_index, (route, flush_policy)) in routes.iter().enumerate() {
                                 nervix_primitives::task::consume_budget().await;
-                                let source_metadata = source_record.metadata().clone();
-                                // Projection, not reconstruction: the row already shares its
-                                // carrier columns and this narrows them to the one row.
-                                let source_batch = Arc::new(source_record.one_row_batch());
-                                let context = match context_projection
-                                    .project(source_batch.as_ref(), &branch_key)
-                                {
-                                    Ok(context) => context,
+                                let input = match route.project_input(&context, &branch_key) {
+                                    Ok(input) => input,
                                     Err(error) => {
                                         task_events.report_error(format!(
-                                            "failed to prepare generator '{}' context in domain \
-                                             '{}' ({}): {error:#}",
+                                            "failed to prepare generator '{}' route '{}' input in \
+                                             domain '{}' ({}): {error:#}",
                                             task_generator.as_str(),
+                                            route.relay.as_str(),
                                             task_domain.as_str(),
                                             BranchScope::from(&branch_key),
                                         ));
                                         continue;
                                     }
                                 };
-                                let mut materialized_state_snapshot = None;
-
-                                for (route_index, (route, flush_policy)) in
-                                    routes.iter().enumerate()
+                                match execute_generator_program_on_context(
+                                    &outside_quiesce,
+                                    &route.program,
+                                    &input,
+                                    execution_now,
+                                )
+                                .await
                                 {
-                                    nervix_primitives::task::consume_budget().await;
-                                    let input = match route.project_input(&context, &branch_key) {
-                                        Ok(input) => input,
-                                        Err(error) => {
-                                            task_events.report_error(format!(
-                                                "failed to prepare generator '{}' route '{}' \
-                                                 input in domain '{}' ({}): {error:#}",
-                                                task_generator.as_str(),
-                                                route.relay.as_str(),
-                                                task_domain.as_str(),
-                                                BranchScope::from(&branch_key),
-                                            ));
-                                            continue;
+                                    Ok(GeneratorProgramOutcome::Filtered) => {}
+                                    Ok(GeneratorProgramOutcome::Output(record)) => {
+                                        let (mut acks, _completion) =
+                                            AckSet::tracked_root(ack_tracker.clone());
+                                        if let Some(in_motion) = &in_motion {
+                                            acks.hold(in_motion.clone());
                                         }
-                                    };
-                                    match execute_generator_program_on_context(
-                                        runtime.executor(),
-                                        &route.program,
-                                        &input,
-                                        execution_now,
-                                    )
-                                    .await
-                                    {
-                                        Ok(GeneratorProgramOutcome::Filtered) => {}
-                                        Ok(GeneratorProgramOutcome::Output(record)) => {
-                                            let (mut acks, _completion) =
-                                                AckSet::tracked_root(ack_tracker.clone());
-                                            if let Some(in_motion) = &in_motion {
-                                                acks.hold(in_motion.clone());
+                                        let failure_acks = acks.clone();
+                                        let flush_snapshot = match domain_clock.snapshot() {
+                                            Ok(snapshot) => snapshot,
+                                            Err(error) => {
+                                                let reason = format!(
+                                                    "generator '{}' in domain '{}' could not read \
+                                                     the clock while buffering route '{}': {error}",
+                                                    task_generator.as_str(),
+                                                    task_domain.as_str(),
+                                                    route.relay.as_str(),
+                                                );
+                                                task_events.report_error(reason.clone());
+                                                acks.no_ack(reason);
+                                                continue;
                                             }
-                                            let failure_acks = acks.clone();
-                                            let route_state = &mut branch_state.routes[route_index];
-                                            let flush_snapshot = match domain_clock.snapshot() {
-                                                Ok(snapshot) => snapshot,
+                                        };
+                                        let message = RelayMessage {
+                                            key: branch_key.clone(),
+                                            record,
+                                            acks,
+                                        };
+                                        let enqueued = branch
+                                            .with_state(&parts, |state| {
+                                                let buffer = state.route(route_index);
+                                                let enqueued = buffer.enqueue(
+                                                    message,
+                                                    *flush_policy,
+                                                    &domain_clock,
+                                                    &flush_snapshot,
+                                                    &held_output,
+                                                );
+                                                enqueued
+                                                    .map(|full| full.then(|| buffer.take_pending()))
+                                            })
+                                            .verified(
+                                                "this task took the branch's source from the same \
+                                                 part and alone ends it",
+                                            );
+                                        let full = match enqueued {
+                                            Ok(full) => full,
+                                            Err(error) => {
+                                                let reason = format!(
+                                                    "generator '{}' in domain '{}' could not \
+                                                     start route '{}' flush deadline: {error}",
+                                                    task_generator.as_str(),
+                                                    task_domain.as_str(),
+                                                    route.relay.as_str(),
+                                                );
+                                                task_events.report_error(reason.clone());
+                                                failure_acks.no_ack(reason);
+                                                continue;
+                                            }
+                                        };
+                                        if let Some(pending) = full {
+                                            flush_generator_rows(
+                                                GeneratorFlushContext {
+                                                    runtime: &runtime,
+                                                    domain: &task_domain,
+                                                    generator: &task_generator,
+                                                    output_relay: &route.relay,
+                                                    output_schema: &route.output_schema,
+                                                    output_services: &route.output_services,
+                                                    task_events: &task_events,
+                                                    executor: &task_executor,
+                                                },
+                                                pending,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    Ok(GeneratorProgramOutcome::MessageError {
+                                        error,
+                                        partial_output,
+                                    }) => {
+                                        if materialized_state_snapshot.is_none() {
+                                            materialized_state_snapshot = match context_projection
+                                                .materialized_state_snapshot(source_batch.as_ref())
+                                            {
+                                                Ok(snapshot) => Some(snapshot),
                                                 Err(error) => {
-                                                    let reason = format!(
-                                                        "generator '{}' in domain '{}' could not \
-                                                         read the clock while buffering route \
-                                                         '{}': {error}",
+                                                    task_events.report_error(format!(
+                                                        "failed to capture generator '{}' \
+                                                         materialized state in domain '{}' ({}): \
+                                                         {error:#}",
                                                         task_generator.as_str(),
                                                         task_domain.as_str(),
-                                                        route.relay.as_str(),
-                                                    );
-                                                    task_events.report_error(reason.clone());
-                                                    acks.no_ack(reason);
+                                                        BranchScope::from(&branch_key),
+                                                    ));
                                                     continue;
                                                 }
                                             };
-                                            let should_flush = match route_state.enqueue(
-                                                RelayMessage {
+                                        }
+                                        let materialized_state = materialized_state_snapshot
+                                            .as_ref()
+                                            .verified(
+                                                "the branch above takes the snapshot and \
+                                                 continues when it cannot",
+                                            )
+                                            .clone();
+                                        let (mut acks, _completion) =
+                                            AckSet::tracked_root(ack_tracker.clone());
+                                        if let Some(in_motion) = &in_motion {
+                                            acks.hold(in_motion.clone());
+                                        }
+                                        runtime
+                                            .handle_structured_message_error(MessageErrorHandling {
+                                                executor: &task_executor,
+                                                routing: Some(routing.load()),
+                                                domain: &task_domain,
+                                                node_kind: ModelKind::Generator,
+                                                node: &ModelName::from(&task_generator),
+                                                arms: Some(ErrorArmsSite::Route(route_index)),
+                                                message: RelayMessage {
                                                     key: branch_key.clone(),
-                                                    record,
+                                                    record: RuntimeRow::new(
+                                                        source_batch.clone(),
+                                                        0,
+                                                        source_metadata.clone(),
+                                                    )
+                                                    .verified(
+                                                        "the generator decodes one source row per \
+                                                         tick before reaching here",
+                                                    ),
                                                     acks,
                                                 },
-                                                *flush_policy,
-                                                &domain_clock,
-                                                &flush_snapshot,
-                                                &held_output,
-                                            ) {
-                                                Ok(should_flush) => should_flush,
-                                                Err(error) => {
-                                                    let reason = format!(
-                                                        "generator '{}' in domain '{}' could not \
-                                                         start route '{}' flush deadline: {error}",
-                                                        task_generator.as_str(),
-                                                        task_domain.as_str(),
-                                                        route.relay.as_str(),
-                                                    );
-                                                    task_events.report_error(reason.clone());
-                                                    failure_acks.no_ack(reason);
-                                                    continue;
-                                                }
-                                            };
-                                            if should_flush {
-                                                let mut pending_group = vec![(
-                                                    branch_key.clone(),
-                                                    route_state.take_pending(),
-                                                )];
-                                                flush_generator_groups(
-                                                    GeneratorFlushContext {
-                                                        runtime: &runtime,
-                                                        domain: &task_domain,
-                                                        generator: &task_generator,
-                                                        output_relay: &route.relay,
-                                                        output_schema: &route.output_schema,
-                                                        output_services: &route.output_services,
-                                                        task_events: &task_events,
-                                                        executor: &task_executor,
-                                                    },
-                                                    &mut pending_group,
-                                                )
-                                                .await;
-                                            }
-                                        }
-                                        Ok(GeneratorProgramOutcome::MessageError {
-                                            error,
-                                            partial_output,
-                                        }) => {
-                                            if materialized_state_snapshot.is_none() {
-                                                materialized_state_snapshot =
-                                                    match context_projection
-                                                        .materialized_state_snapshot(
-                                                            source_batch.as_ref(),
-                                                        ) {
-                                                        Ok(snapshot) => Some(snapshot),
-                                                        Err(error) => {
-                                                            task_events.report_error(format!(
-                                                                "failed to capture generator '{}' \
-                                                                 materialized state in domain \
-                                                                 '{}' ({}): {error:#}",
-                                                                task_generator.as_str(),
-                                                                task_domain.as_str(),
-                                                                BranchScope::from(&branch_key),
-                                                            ));
-                                                            continue;
-                                                        }
-                                                    };
-                                            }
-                                            let materialized_state = materialized_state_snapshot
-                                                .as_ref()
-                                                .verified(
-                                                    "the branch above takes the snapshot and \
-                                                     continues when it cannot",
-                                                )
-                                                .clone();
-                                            let (mut acks, _completion) =
-                                                AckSet::tracked_root(ack_tracker.clone());
-                                            if let Some(in_motion) = &in_motion {
-                                                acks.hold(in_motion.clone());
-                                            }
-                                            runtime
-                                                .handle_structured_message_error(
-                                                    MessageErrorHandling {
-                                                        routing: Some(routing.load()),
-                                                        domain: &task_domain,
-                                                        node_kind: ModelKind::Generator,
-                                                        node: &ModelName::from(&task_generator),
-                                                        arms: Some(ErrorArmsSite::Route(
-                                                            route_index,
-                                                        )),
-                                                        message: RelayMessage {
-                                                            key: branch_key.clone(),
-                                                            record: RuntimeRow::new(
-                                                                source_batch.clone(),
-                                                                0,
-                                                                source_metadata.clone(),
-                                                            )
-                                                            .verified(
-                                                                "the generator decodes one source \
-                                                                 row per tick before reaching here",
-                                                            ),
-                                                            acks,
-                                                        },
-                                                        error,
-                                                        partial_output,
-                                                        materialized_state,
-                                                        ingest_metadata: None,
-                                                        execution_now,
-                                                    },
-                                                )
-                                                .await;
-                                        }
-                                        Err(error) => {
-                                            task_events.report_error(format!(
-                                                "failed to execute generator '{}' route '{}' in \
-                                                 domain '{}' ({}): {error:#}",
-                                                task_generator.as_str(),
-                                                route.relay.as_str(),
-                                                task_domain.as_str(),
-                                                BranchScope::from(&branch_key),
-                                            ));
-                                        }
+                                                error,
+                                                partial_output,
+                                                materialized_state,
+                                                ingest_metadata: None,
+                                                execution_now,
+                                            })
+                                            .await;
+                                    }
+                                    Err(error) => {
+                                        task_events.report_error(format!(
+                                            "failed to execute generator '{}' route '{}' in \
+                                             domain '{}' ({}): {error:#}",
+                                            task_generator.as_str(),
+                                            route.relay.as_str(),
+                                            task_domain.as_str(),
+                                            BranchScope::from(&branch_key),
+                                        ));
                                     }
                                 }
                             }
@@ -1428,15 +1306,19 @@ impl Runtime {
                         break;
                     }
                 };
-                for (branch_key, branch_state) in &mut branch_states {
+                let branches = parts.branches();
+                for branch in branches.iter() {
                     nervix_primitives::task::consume_budget().await;
-                    for ((route, _), route_state) in routes.iter().zip(&mut branch_state.routes) {
-                        let due = match route_state
-                            .flush_timer
-                            .is_due(&domain_clock, &flush_snapshot)
-                        {
-                            Ok(due) => due,
-                            Err(error) => {
+                    for (route_index, (route, _)) in routes.iter().enumerate() {
+                        let due = branch.with_state(&parts, |state| {
+                            let buffer = state.route(route_index);
+                            let due = buffer.flush_timer.is_due(&domain_clock, &flush_snapshot);
+                            due.map(|due| due.then(|| buffer.take_pending()))
+                        });
+                        let pending = match due {
+                            Some(Ok(Some(pending))) => pending,
+                            Some(Ok(None)) | None => continue,
+                            Some(Err(error)) => {
                                 task_events.report_error(format!(
                                     "generator '{}' in domain '{}' could not inspect route '{}' \
                                      flush deadline: {error:#}",
@@ -1444,16 +1326,11 @@ impl Runtime {
                                     task_domain.as_str(),
                                     route.relay.as_str(),
                                 ));
-                                false
+                                continue;
                             }
                         };
-                        if !due {
-                            continue;
-                        }
-                        let pending = route_state.take_pending();
                         if !pending.is_empty() {
-                            let mut pending_group = vec![(branch_key.clone(), pending)];
-                            flush_generator_groups(
+                            flush_generator_rows(
                                 GeneratorFlushContext {
                                     runtime: &runtime,
                                     domain: &task_domain,
@@ -1464,12 +1341,13 @@ impl Runtime {
                                     task_events: &task_events,
                                     executor: &task_executor,
                                 },
-                                &mut pending_group,
+                                pending,
                             )
                             .await;
                         }
                         flushed_any_branch = true;
                     }
+                    parts.end_moved(&branch);
                 }
                 did_scheduled_work |= flushed_any_branch;
 
@@ -1477,11 +1355,15 @@ impl Runtime {
                     continue;
                 }
 
-                let route_buffer_flush_deadlines = branch_states
-                    .values()
-                    .flat_map(|state| &state.routes)
-                    .filter_map(|route| route.flush_timer.deadline())
-                    .collect::<Vec<_>>();
+                let mut route_buffer_flush_deadlines = Vec::new();
+                for branch in branches.iter() {
+                    nervix_primitives::task::consume_budget().await;
+                    branch.with_state(&parts, |state| {
+                        for route in &state.routes {
+                            route_buffer_flush_deadlines.extend(route.flush_timer.deadline());
+                        }
+                    });
+                }
                 let has_route_buffer_flush_deadlines = !route_buffer_flush_deadlines.is_empty();
                 let logical_occurrence_wake = cadence.next(&cadence_cancellation);
                 let route_buffer_flush_wait =
@@ -1532,19 +1414,7 @@ impl Runtime {
                         }
                     }
                     _ = source_gate.wait_closed() => {}
-                    // The turn that follows delivers what an ending branch's routes buffered.
-                    () = until_branch_table_change(&mut branch_drains) => {}
-                    () = until_branch_partition_change(
-                        &runtime,
-                        &task_domain,
-                        source_parametrization.parametrizer(),
-                        unit,
-                        &mut branch_changes,
-                    ) => {
-                        // The partition can have another owner now, whose drains are followed
-                        // before that turn looks at every branch again.
-                        branch_drains = follow_drains();
-                    }
+                    () = parts.changed() => {}
                 }
             }
             runtime
@@ -1552,8 +1422,8 @@ impl Runtime {
                     &task_domain,
                     &task_generator,
                     &routes,
-                    &task_events,
-                    &mut branch_states,
+                    &outside_quiesce,
+                    &parts,
                 )
                 .await;
         });
@@ -1667,8 +1537,7 @@ mod tests {
                 acks: refused,
             },
         ];
-        let mut groups = vec![(None, messages)];
-        flush_generator_groups(flush_context(), &mut groups).await;
+        flush_generator_rows(flush_context(), messages).await;
 
         let budget = Duration::from_secs(5);
         let delivered = nervix_primitives::time::timeout(budget, consumer.recv())
@@ -1714,15 +1583,12 @@ mod tests {
             .expect("the relay owner should stop");
 
         let (unadmitted, completion) = AckSet::tracked_root(tracker);
-        let mut groups = vec![(
-            None,
-            vec![RelayMessage {
-                key: None,
-                record: test_runtime_row([("value".to_string(), RuntimeValue::I64(3))]),
-                acks: unadmitted,
-            }],
-        )];
-        flush_generator_groups(flush_context(), &mut groups).await;
+        let messages = vec![RelayMessage {
+            key: None,
+            record: test_runtime_row([("value".to_string(), RuntimeValue::I64(3))]),
+            acks: unadmitted,
+        }];
+        flush_generator_rows(flush_context(), messages).await;
         assert_eq!(
             nervix_primitives::time::timeout(budget, completion.wait())
                 .await
@@ -2121,83 +1987,137 @@ mod tests {
         let alpha = string_branch_key("tenant", "alpha");
         let beta = string_branch_key("tenant", "beta");
 
-        let mut alpha_route = GeneratorRouteBranchTaskState::default();
-        for value in [10_i64, 20_i64] {
-            let (acks, _completion) = AckSet::tracked_root(tracker.clone());
-            let should_flush = alpha_route
-                .enqueue(
-                    RelayMessage {
-                        key: alpha.clone(),
-                        record: test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
-                        acks,
-                    },
-                    routes[0].1,
-                    &clock,
-                    &snapshot,
-                    &held,
-                )
-                .assured("enqueueing a buffered row succeeds");
-            assert!(!should_flush);
+        let parametrizer = named::<ParametrizerName>("by_tenant");
+        let alpha_key = alpha.clone().assured("tenant branch key");
+        let beta_key = beta.clone().assured("tenant branch key");
+        let partition = runtime.install_test_branch_partition(
+            &domain,
+            &parametrizer,
+            Unit::partition(0),
+            named("node-1"),
+            [(alpha_key.clone(), 1), (beta_key.clone(), 2)],
+        );
+        let mut parts = GeneratorParts::new(
+            &runtime,
+            &domain,
+            &generator,
+            Unit::partition(0),
+            Some(&parametrizer),
+            routes.len(),
+        );
+        parts.follow().await;
+        for branch in parts.branches().iter() {
+            if branch.key == alpha {
+                branch
+                    .with_state(&parts, |state| {
+                        for value in [10_i64, 20_i64] {
+                            let (acks, _completion) = AckSet::tracked_root(tracker.clone());
+                            let should_flush = state
+                                .route(0)
+                                .enqueue(
+                                    RelayMessage {
+                                        key: alpha.clone(),
+                                        record: test_runtime_row([(
+                                            "value".to_string(),
+                                            RuntimeValue::I64(value),
+                                        )]),
+                                        acks,
+                                    },
+                                    routes[0].1,
+                                    &clock,
+                                    &snapshot,
+                                    &held,
+                                )
+                                .assured("enqueueing a buffered row succeeds");
+                            assert!(!should_flush);
+                        }
+                    })
+                    .assured("alpha has a generator part");
+            } else if branch.key == beta {
+                branch
+                    .with_state(&parts, |state| {
+                        let (beta_acks, _beta_completion) = AckSet::tracked_root(tracker.clone());
+                        let should_flush = state
+                            .route(0)
+                            .enqueue(
+                                RelayMessage {
+                                    key: beta.clone(),
+                                    record: test_runtime_row([(
+                                        "value".to_string(),
+                                        RuntimeValue::I64(30),
+                                    )]),
+                                    acks: beta_acks,
+                                },
+                                routes[0].1,
+                                &clock,
+                                &snapshot,
+                                &held,
+                            )
+                            .assured("enqueueing a buffered row succeeds");
+                        assert!(!should_flush);
+                        state.offer_source(test_runtime_row([(
+                            "value".to_string(),
+                            RuntimeValue::I64(30),
+                        )]));
+                    })
+                    .assured("beta has a generator part");
+            }
         }
-        let mut beta_route = GeneratorRouteBranchTaskState::default();
-        let (beta_acks, _beta_completion) = AckSet::tracked_root(tracker);
-        let should_flush = beta_route
-            .enqueue(
-                RelayMessage {
-                    key: beta.clone(),
-                    record: test_runtime_row([("value".to_string(), RuntimeValue::I64(30))]),
-                    acks: beta_acks,
-                },
-                routes[0].1,
-                &clock,
-                &snapshot,
-                &held,
-            )
-            .assured("enqueueing a buffered row succeeds");
-        assert!(!should_flush);
-
-        let mut branch_states = HashMap::default();
-        branch_states.insert(
-            alpha.clone(),
-            GeneratorBranchTaskState {
-                work: None,
-                routes: vec![alpha_route],
-            },
+        // Another partition takes alpha over, sharing its BranchWork count before this partition
+        // removes it: follow() keeps alpha's part without a decision until its buffered rows flush.
+        let destination = runtime.install_test_branch_partition_without_table(
+            &domain,
+            &parametrizer,
+            Unit::partition(1),
+            named("node-1"),
         );
-        branch_states.insert(
-            beta.clone(),
-            GeneratorBranchTaskState {
-                work: None,
-                routes: vec![beta_route],
-            },
+        destination.replace_with_former(1, &partition, [(alpha_key.clone(), 1)]);
+        partition.publish(
+            2,
+            [(
+                alpha_key.clone(),
+                1,
+                nervix_interconnect::BranchDecisionKind::Remove,
+            )],
         );
-        let mut active_branch_keys = HashSet::default();
-        active_branch_keys.insert(beta.clone());
+        let _keep_destination = destination;
+        parts.follow().await;
 
-        runtime
-            .flush_generator_route_buffers_except(
-                &domain,
-                &generator,
-                &routes,
-                &runtime.inner.events,
-                &mut branch_states,
-                Some(&active_branch_keys),
-            )
-            .await;
-        branch_states.retain(|branch_key, _| active_branch_keys.contains(branch_key));
+        let branches = parts.branches();
+        for branch in branches.iter() {
+            let sampled = branch.with_state(&parts, |state| state.source.take());
+            if sampled.flatten().is_none() {
+                runtime
+                    .flush_generator_branch_route_buffers(
+                        &domain,
+                        &generator,
+                        &routes,
+                        runtime.executor(),
+                        &parts,
+                        &branch,
+                    )
+                    .await;
+                parts.end_moved(&branch);
+            }
+        }
+        parts.follow().await;
 
+        let remaining = parts.branches();
+        let mut remaining_keys = Vec::new();
+        let mut beta_pending = None;
+        for branch in remaining.iter() {
+            remaining_keys.push(branch.key.clone());
+            if branch.key == beta {
+                beta_pending = branch.with_state(&parts, |state| state.route(0).pending.len());
+            }
+        }
         assert!(
-            !branch_states.contains_key(&alpha),
+            !remaining_keys.contains(&alpha),
             "the departed branch is removed after flushing"
         );
         assert_eq!(
-            branch_states
-                .get(&beta)
-                .expect("the active branch stays")
-                .routes[0]
-                .pending
-                .len(),
-            1,
+            beta_pending,
+            Some(1),
             "the still-active branch keeps its buffered row until its own flush deadline"
         );
 

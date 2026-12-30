@@ -31,10 +31,10 @@ Feature: HTTP REQUEST emitter lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT first_api CONFIG {
-        'endpoint' = '{{http_receiver.first}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.first}}', timeout_ms = 60000
       };
       CREATE HTTP CLIENT second_api CONFIG {
-        'endpoint' = '{{http_receiver.second}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.second}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -122,10 +122,10 @@ Feature: HTTP REQUEST emitter lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT first_api CONFIG {
-        'endpoint' = '{{http_receiver.first}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.first}}', timeout_ms = 60000
       };
       CREATE HTTP CLIENT second_api CONFIG {
-        'endpoint' = '{{http_receiver.second}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.second}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -220,7 +220,7 @@ Feature: HTTP REQUEST emitter lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api_client CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -460,10 +460,10 @@ Feature: HTTP REQUEST emitter lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT first_api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP CLIENT second_api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO first_api METHOD 'POST' PATH '/first'
@@ -523,7 +523,7 @@ Feature: HTTP REQUEST emitter lifecycle
       BEGIN;
       DROP CLIENT second_api;
       CREATE HTTP CLIENT second_api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 6000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 6000
       };
       """
     When client "owner" executes these Plexus commands
@@ -578,7 +578,7 @@ Feature: HTTP REQUEST emitter lifecycle
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api_client CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 3000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 3000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -643,7 +643,7 @@ Feature: HTTP REQUEST emitter lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api_client CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -706,10 +706,10 @@ Feature: HTTP REQUEST emitter lifecycle
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT first_api CONFIG {
-        'endpoint' = '{{http_receiver.first}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.first}}', timeout_ms = 60000
       };
       CREATE HTTP CLIENT second_api CONFIG {
-        'endpoint' = '{{http_receiver.second}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.second}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED

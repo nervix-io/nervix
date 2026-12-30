@@ -15,20 +15,27 @@
 
 use std::ops::Range;
 
+use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{ChargedBytes, Executor};
-use nervix_models::{RemoteRuntimeRecordMetadata, Timestamp};
+use nervix_models::{RemoteBranchKey, RemoteRuntimeRecordMetadata, Timestamp};
 use nervix_primitives::sync::{Arc, StdArc};
 
 use super::{
     BranchKey, LinearHistogramDelayedRemovalSnapshot, MaterializedGeneration,
-    MaterializedGenerationRecord, Runtime, StagedArtifact, WindowAccumulatorSnapshot,
-    WindowProcessorStateSnapshot,
+    MaterializedGenerationRecord, WindowAccumulatorSnapshot, WindowProcessorStateSnapshot,
+    materialized_snapshot::materialized_identity_section,
     published_generation::Generation,
-    snapshot_staging::SnapshotStaging,
-    window_state::{WindowCheckpointPieces, WindowCopy, WindowPublishedSnapshot},
+    snapshot_staging::{StagedDestination, StagedSnapshotWriter},
+    window_state::{
+        WindowCopy, WindowPublishedSnapshot,
+        assembly::{
+            WindowCheckpointArguments, WindowCheckpointHead, WindowCheckpointRows,
+            most_bytes_beside_rows, most_late_bytes,
+        },
+    },
 };
 use crate::runtime_schema::{RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow};
 
@@ -263,16 +270,9 @@ impl LiveWindowState {
         Self {
             revision,
             incarnation,
-            input: MaterializedGeneration::new(
-                revision,
-                0,
-                incarnation,
-                input_schema,
-                input_records,
-            ),
+            input: MaterializedGeneration::new(revision, incarnation, input_schema, input_records),
             arguments: MaterializedGeneration::new(
                 revision,
-                0,
                 incarnation,
                 argument_schema,
                 argument_records,
@@ -415,49 +415,24 @@ pub(crate) struct ArchivedRows {
     pub(crate) batch: RuntimeRecordBatch,
 }
 
-/// A group whose input rows were sealed and whose argument columns are still to come.
-#[derive(Debug)]
-#[must_use = "a group's argument columns complete it"]
-pub(crate) struct PendingArguments {
-    /// The position of the group's first row among the window's retained rows.
-    first_row: usize,
-    rows: usize,
-}
-
-/// A window checkpoint being rebuilt from archived groups, oldest row first.
-///
-/// Each group's input rows and then its argument columns are sealed into quota-owned pieces as
-/// soon as they are admitted, keeping their archived Arrow sections whenever the rows' identities
-/// fit one identity record, so the window never exists whole in memory however much it retains.
-pub(crate) struct WindowCheckpointBuilder {
+/// An archived window as its native checkpoint records it, ready to be rebuilt group by group.
+#[derive(Debug, Clone)]
+pub(crate) struct WindowConversion {
     window: ArchivedWindow,
-    /// How many of the window's rows the admitted input rows and argument columns covered.
-    admitted_input: usize,
-    admitted_arguments: usize,
-    pieces: WindowCheckpointPieces,
+    accumulators: Vec<WindowAccumulatorSnapshot>,
 }
 
-impl Runtime {
-    /// A builder for the native checkpoint of the archived window `window`, staged under this
-    /// node's staging quota.
-    pub(crate) fn restored_window_checkpoint(
-        &self,
-        window: ArchivedWindow,
-    ) -> WindowCheckpointBuilder {
-        WindowCheckpointBuilder::new(&self.inner.snapshot_staging, window)
-    }
-}
-
-impl WindowCheckpointBuilder {
-    pub(in crate::runtime) fn new(staging: &SnapshotStaging, window: ArchivedWindow) -> Self {
-        let pieces =
-            WindowCheckpointPieces::new(staging, window.revision, Some(window.incarnation));
-        Self {
-            window,
-            admitted_input: 0,
-            admitted_arguments: 0,
-            pieces,
+impl ArchivedWindow {
+    /// Checks what the window's aggregate structures keep against this node's address space.
+    pub(crate) fn conversion(self) -> error_stack::Result<WindowConversion, WindowArchiveError> {
+        let mut accumulators = Vec::with_capacity(self.accumulators.len());
+        for accumulator in &self.accumulators {
+            accumulators.push(accumulator.snapshot()?);
         }
+        Ok(WindowConversion {
+            window: self,
+            accumulators,
+        })
     }
 
     /// The watermarks the descriptor lists for the rows from `first_row`, `rows` of them, each as
@@ -470,9 +445,9 @@ impl WindowCheckpointBuilder {
         let end = first_row
             .checked_add(rows)
             .assured("an admitted row count is shorter than the address space");
-        let Some(watermarks) = self.window.rows.get(first_row..end) else {
+        let Some(watermarks) = self.rows.get(first_row..end) else {
             return Err(Report::new(WindowArchiveError::RowCount {
-                expected: self.window.rows.len(),
+                expected: self.rows.len(),
                 found: end,
             }));
         };
@@ -483,145 +458,245 @@ impl WindowCheckpointBuilder {
         Ok(metadata)
     }
 
-    /// Admits one group's input rows and seals them before this returns, charging through
-    /// `executor`. The group's argument columns, which must hold the same rows, complete it.
-    ///
-    /// A failure leaves the checkpoint as it was.
-    pub(crate) async fn admit_input(
-        &mut self,
-        executor: &Executor,
-        input: ArchivedRows,
-    ) -> error_stack::Result<PendingArguments, WindowArchiveError> {
-        if self.admitted_arguments != self.admitted_input {
-            return Err(Report::new(WindowArchiveError::GroupRows));
-        }
-        let first_row = self.admitted_input;
-        let rows = input.batch.batch().num_rows();
+    /// The rows of `batch`, an archived group whose first row is the window's `first_row`, each
+    /// under the metadata the descriptor lists for it, with the identity `branch`.
+    fn records_of(
+        &self,
+        first_row: usize,
+        batch: RuntimeRecordBatch,
+        branch: Option<&BranchKey>,
+    ) -> error_stack::Result<Vec<MaterializedGenerationRecord>, WindowArchiveError> {
+        let rows = batch.batch().num_rows();
         let metadata = self.row_metadata(first_row, rows)?;
-        let Some(first) = self.window.first_sequence else {
-            return Err(Report::new(WindowArchiveError::Sequence));
-        };
-        let first_offset =
-            u64::try_from(first_row).map_err(|_| Report::new(WindowArchiveError::Sequence))?;
-        let Some(first_sequence) = first.checked_add(first_offset) else {
-            return Err(Report::new(WindowArchiveError::Sequence));
-        };
-        let rows_u64 =
-            u64::try_from(rows).map_err(|_| Report::new(WindowArchiveError::Sequence))?;
-        if let Some(last_offset) = rows_u64.checked_sub(1)
-            && first_sequence.checked_add(last_offset).is_none()
-        {
-            return Err(Report::new(WindowArchiveError::Sequence));
-        }
-        let schema = input.batch.schema();
-        let batch = Arc::new(input.batch);
+        let batch = Arc::new(batch);
         let mut records = Vec::with_capacity(rows);
         for (row, metadata) in metadata.into_iter().enumerate() {
             let record = RuntimeRow::new(Arc::clone(&batch), row, metadata)
                 .change_context(WindowArchiveError::GroupRows)?;
             records.push(MaterializedGenerationRecord {
                 _identity: None,
-                branch: self.window.branch.clone(),
+                branch: branch.cloned(),
                 row: record,
                 standing: Default::default(),
             });
         }
-        let generation = self.pieces.nested_generation(schema, records);
-        self.pieces
-            .append_encoded_input(executor, first_sequence, &generation, input.bytes)
-            .await
-            .change_context(WindowArchiveError::Checkpoint)?;
-        self.admitted_input = first_row
-            .checked_add(rows)
-            .assured("an admitted row count is shorter than the address space");
-        Ok(PendingArguments { first_row, rows })
+        Ok(records)
     }
 
-    /// Admits the argument columns of the group whose input rows `pending` names, which must hold
-    /// the same number of rows, and seals them before this returns.
-    ///
-    /// Like [`Self::admit_input`], it charges through `executor`, and a failure leaves the
-    /// checkpoint as it was.
+    /// The sequence of the window's row `first_row`, the first of `rows`, none of which may pass the
+    /// last sequence there is.
+    fn sequence_of(
+        &self,
+        first_row: usize,
+        rows: usize,
+    ) -> error_stack::Result<u64, WindowArchiveError> {
+        let overflow = || Report::new(WindowArchiveError::Sequence);
+        let first = self.first_sequence.ok_or_else(overflow)?;
+        let offset = u64::try_from(first_row).map_err(|_| overflow())?;
+        let sequence = first.checked_add(offset).ok_or_else(overflow)?;
+        let rows = u64::try_from(rows).map_err(|_| overflow())?;
+        if let Some(last_offset) = rows.checked_sub(1)
+            && sequence.checked_add(last_offset).is_none()
+        {
+            return Err(overflow());
+        }
+        Ok(sequence)
+    }
+}
+
+impl WindowAccumulatorState {
+    fn snapshot(&self) -> error_stack::Result<WindowAccumulatorSnapshot, WindowArchiveError> {
+        let delayed_removals = match self {
+            Self::Retained => return Ok(WindowAccumulatorSnapshot::Retained),
+            Self::LinearHistogram { delayed_removals } => delayed_removals,
+        };
+        let mut removals = Vec::with_capacity(delayed_removals.len());
+        for removal in delayed_removals {
+            let bucket = usize::try_from(removal.bucket)
+                .map_err(|_| Report::new(WindowArchiveError::Bucket))?;
+            removals.push(LinearHistogramDelayedRemovalSnapshot {
+                expires_at: removal.expires_at,
+                bucket,
+            });
+        }
+        Ok(WindowAccumulatorSnapshot::LinearHistogram {
+            delayed_removals: removals,
+        })
+    }
+}
+
+impl WindowConversion {
+    /// The most bytes of a restored window's checkpoint that are written after what follows them.
+    pub(crate) fn most_late_bytes(executor: &Executor) -> u64 {
+        most_late_bytes(executor)
+    }
+
+    /// About how many bytes the native checkpoint takes beside the archived column sections, which
+    /// it keeps: its headers, its typed sections, and what identifies each row. Every input row
+    /// repeats the window's branch key there, while the archive holds it once.
+    pub(crate) fn bytes_beside_columns(
+        &self,
+        executor: &Executor,
+    ) -> error_stack::Result<u64, WindowArchiveError> {
+        let unencodable = || Report::new(WindowArchiveError::Checkpoint);
+        let mut bytes = most_bytes_beside_rows(&self.accumulators, executor)
+            .change_context(WindowArchiveError::Checkpoint)?;
+        let Some(first) = self.window.rows.first() else {
+            return Ok(bytes);
+        };
+        let rows: u64 = self.window.rows.len().arch_into();
+        // An input row names the branch, and the row of its argument columns names none.
+        let named = BranchKey::to_remote_key(&self.window.branch);
+        for branch in [named, RemoteBranchKey::Unparametrized] {
+            let identity = materialized_identity_section(vec![(branch, first.clone())])
+                .change_context(WindowArchiveError::Checkpoint)?;
+            let identity: u64 = identity.len().arch_into();
+            let identities = identity.checked_mul(rows).ok_or_else(unencodable)?;
+            bytes = bytes.checked_add(identities).ok_or_else(unencodable)?;
+        }
+        Ok(bytes)
+    }
+
+    /// Starts the window's native checkpoint in `output`, which its branch task restores and
+    /// re-admits, charging through `executor`.
+    pub(crate) fn checkpoint<'w, D: StagedDestination>(
+        &'w self,
+        executor: &Executor,
+        output: &'w mut StagedSnapshotWriter<D>,
+    ) -> error_stack::Result<WindowCheckpointBuilder<'w, D>, WindowArchiveError> {
+        let head = WindowCheckpointHead {
+            revision: self.window.revision,
+            incarnation: Some(self.window.incarnation),
+            next_sequence: self.window.next_sequence,
+            accumulators: &self.accumulators,
+            copy: self.window.copy,
+        };
+        let rows = WindowCheckpointRows::start(head, output, executor)
+            .change_context(WindowArchiveError::Checkpoint)?;
+        Ok(WindowCheckpointBuilder {
+            window: &self.window,
+            admitted: 0,
+            groups: Vec::new(),
+            rows,
+        })
+    }
+}
+
+/// A window checkpoint being rebuilt from archived groups, while it takes every group's input rows,
+/// oldest first.
+///
+/// Each group is written as soon as it is admitted, keeping its archived Arrow section whenever the
+/// rows' identities fit one identity record, so the window never exists whole in memory however
+/// much it retains. A failure leaves the output half written: an attempt that starts over takes it
+/// back first.
+pub(crate) struct WindowCheckpointBuilder<'w, D> {
+    window: &'w ArchivedWindow,
+    /// How many of the window's rows the admitted groups hold.
+    admitted: usize,
+    /// How many rows each admitted group holds, in order.
+    groups: Vec<usize>,
+    rows: WindowCheckpointRows<'w, D>,
+}
+
+/// A window checkpoint whose input rows are complete, while it takes the argument columns of every
+/// group in the same order.
+pub(crate) struct WindowArgumentsBuilder<'w, D> {
+    window: &'w ArchivedWindow,
+    /// How many of the window's rows have their argument columns.
+    admitted: usize,
+    /// The row counts of the groups whose argument columns are still to come, the next one first.
+    groups: std::vec::IntoIter<usize>,
+    arguments: WindowCheckpointArguments<'w, D>,
+}
+
+impl<'w, D: StagedDestination> WindowCheckpointBuilder<'w, D> {
+    /// Admits the next group's input rows and writes them before this returns, charging through
+    /// `executor`.
+    pub(crate) async fn admit_input(
+        &mut self,
+        executor: &Executor,
+        input: ArchivedRows,
+    ) -> error_stack::Result<(), WindowArchiveError> {
+        let first_row = self.admitted;
+        let schema = input.batch.schema();
+        let records =
+            self.window
+                .records_of(first_row, input.batch, self.window.branch.as_ref())?;
+        let rows = records.len();
+        let first_sequence = self.window.sequence_of(first_row, rows)?;
+        let generation = self.rows.generation(schema, records);
+        self.rows
+            .append_encoded(executor, first_sequence, &generation, input.bytes)
+            .await
+            .change_context(WindowArchiveError::Checkpoint)?;
+        self.admitted = first_row
+            .checked_add(rows)
+            .assured("an admitted row count is shorter than the address space");
+        self.groups.push(rows);
+        Ok(())
+    }
+
+    /// Closes the input rows, which must be every row the window's descriptor lists.
+    pub(crate) async fn arguments(
+        self,
+        executor: &Executor,
+    ) -> error_stack::Result<WindowArgumentsBuilder<'w, D>, WindowArchiveError> {
+        if self.admitted != self.window.rows.len() {
+            return Err(Report::new(WindowArchiveError::RowCount {
+                expected: self.window.rows.len(),
+                found: self.admitted,
+            }));
+        }
+        let arguments = self
+            .rows
+            .arguments(executor)
+            .await
+            .change_context(WindowArchiveError::Checkpoint)?;
+        Ok(WindowArgumentsBuilder {
+            window: self.window,
+            admitted: 0,
+            groups: self.groups.into_iter(),
+            arguments,
+        })
+    }
+}
+
+impl<D: StagedDestination> WindowArgumentsBuilder<'_, D> {
+    /// Admits the argument columns of the next group, which must hold as many rows as the group's
+    /// input, and writes them before this returns, charging through `executor`.
     pub(crate) async fn admit_arguments(
         &mut self,
         executor: &Executor,
-        pending: &PendingArguments,
         arguments: ArchivedRows,
     ) -> error_stack::Result<(), WindowArchiveError> {
-        if arguments.batch.batch().num_rows() != pending.rows
-            || pending.first_row != self.admitted_arguments
-        {
+        let rows = arguments.batch.batch().num_rows();
+        if self.groups.next() != Some(rows) {
             return Err(Report::new(WindowArchiveError::GroupRows));
         }
-        let metadata = self.row_metadata(pending.first_row, pending.rows)?;
+        let first_row = self.admitted;
         let schema = arguments.batch.schema();
-        let batch = Arc::new(arguments.batch);
-        let mut records = Vec::with_capacity(pending.rows);
-        for (row, metadata) in metadata.into_iter().enumerate() {
-            let record = RuntimeRow::new(Arc::clone(&batch), row, metadata)
-                .change_context(WindowArchiveError::GroupRows)?;
-            records.push(MaterializedGenerationRecord {
-                _identity: None,
-                branch: None,
-                row: record,
-                standing: Default::default(),
-            });
-        }
-        let generation = self.pieces.nested_generation(schema, records);
-        self.pieces
-            .append_encoded_arguments(executor, &generation, arguments.bytes)
+        let records = self.window.records_of(first_row, arguments.batch, None)?;
+        let generation = self.arguments.generation(schema, records);
+        self.arguments
+            .append_encoded(executor, &generation, arguments.bytes)
             .await
             .change_context(WindowArchiveError::Checkpoint)?;
-        self.admitted_arguments = pending
-            .first_row
-            .checked_add(pending.rows)
+        self.admitted = first_row
+            .checked_add(rows)
             .assured("an admitted row count is shorter than the address space");
         Ok(())
     }
 
-    /// The native checkpoint the window's branch task restores and re-admits, in one quota-owned
-    /// artifact, charging through `executor`.
+    /// Completes the checkpoint, once every group has its argument columns.
     pub(crate) async fn finish(
-        self,
+        mut self,
         executor: &Executor,
-    ) -> error_stack::Result<StagedArtifact, WindowArchiveError> {
-        if self.admitted_arguments != self.admitted_input {
+    ) -> error_stack::Result<(), WindowArchiveError> {
+        if self.groups.next().is_some() {
             return Err(Report::new(WindowArchiveError::GroupRows));
         }
-        if self.admitted_input != self.window.rows.len() {
-            return Err(Report::new(WindowArchiveError::RowCount {
-                expected: self.window.rows.len(),
-                found: self.admitted_input,
-            }));
-        }
-        let mut accumulators = Vec::with_capacity(self.window.accumulators.len());
-        for accumulator in self.window.accumulators {
-            let snapshot = match accumulator {
-                WindowAccumulatorState::Retained => WindowAccumulatorSnapshot::Retained,
-                WindowAccumulatorState::LinearHistogram { delayed_removals } => {
-                    let mut removals = Vec::with_capacity(delayed_removals.len());
-                    for removal in delayed_removals {
-                        let bucket = usize::try_from(removal.bucket)
-                            .map_err(|_| Report::new(WindowArchiveError::Bucket))?;
-                        removals.push(LinearHistogramDelayedRemovalSnapshot {
-                            expires_at: removal.expires_at,
-                            bucket,
-                        });
-                    }
-                    WindowAccumulatorSnapshot::LinearHistogram {
-                        delayed_removals: removals,
-                    }
-                }
-            };
-            accumulators.push(snapshot);
-        }
-        self.pieces
-            .finish(
-                executor,
-                self.window.next_sequence,
-                &accumulators,
-                self.window.copy,
-            )
+        self.arguments
+            .finish(executor)
             .await
             .change_context(WindowArchiveError::Checkpoint)
     }
@@ -651,7 +726,7 @@ mod tests {
         runtime::{
             OptionalTestField, TestWindow, WindowArgumentColumns, WindowProcessorState,
             batch_value,
-            snapshot_staging::{SnapshotStagingError, SnapshotStagingLimits},
+            snapshot_staging::{SnapshotStaging, SnapshotStagingLimits},
             window_checkpoint_cases::WindowCheckpointCase,
             window_state::WindowPublishedSnapshot,
         },
@@ -684,6 +759,10 @@ mod tests {
     /// The mean merges each admission run's result in floating point, so its last digits depend
     /// on how rows were grouped into runs, which archive groups change.
     const MERGED_OUTPUT: &str = "mean_latency";
+
+    /// More than any window of these tests takes as a checkpoint, and far less than the area the
+    /// native checkpoint keeps its own part of.
+    const CHECKPOINT_ROOM: u64 = 64 * 1024 * 1024;
 
     /// The archive group limit that seals every row as a group of its own.
     const ROW_GROUP_LIMIT: u64 = 64;
@@ -945,13 +1024,13 @@ mod tests {
         let resident_native =
             CapturedWindowState::new(revision, opened.incarnation(), resident_native);
         let mut native_writer = staging
-            .try_stage(u64::try_from(native.len()).assured("native length fits"))
+            .stage(u64::try_from(native.len()).assured("native length fits"))
             .await
             .assured("the native checkpoint has disk quota");
         native_writer
             .write_chunk(
                 executor
-                    .charge_owned(nervix_execution::MemoryClass::Bulk, native)
+                    .charge_owned(nervix_execution::DataKind::Quiesce, native)
                     .await
                     .assured("bounded native fixture bytes are admitted"),
             )
@@ -1013,21 +1092,27 @@ mod tests {
         // value, sequence, watermark and typed accumulator with the original live publication.
         let opened = from_stored;
         let groups = stored_groups;
-        let mut builder = WindowCheckpointBuilder::new(
-            &staging,
-            ArchivedWindow {
-                revision: opened.revision(),
-                incarnation: opened.incarnation(),
-                branch: branch.clone(),
-                first_sequence: opened.first_sequence(),
-                next_sequence: opened.next_sequence(),
-                rows: opened.row_watermarks(),
-                accumulators: opened
-                    .accumulators()
-                    .assured("a bounded window's buckets fit 64 bits"),
-                copy: opened.copy(),
-            },
-        );
+        let conversion = ArchivedWindow {
+            revision: opened.revision(),
+            incarnation: opened.incarnation(),
+            branch: branch.clone(),
+            first_sequence: opened.first_sequence(),
+            next_sequence: opened.next_sequence(),
+            rows: opened.row_watermarks(),
+            accumulators: opened
+                .accumulators()
+                .assured("a bounded window's buckets fit 64 bits"),
+            copy: opened.copy(),
+        }
+        .conversion()
+        .assured("a bounded window's buckets fit the address space");
+        let mut file = staging
+            .stage(CHECKPOINT_ROOM)
+            .await
+            .assured("the staging area has room for the checkpoint beside the native one");
+        let mut builder = conversion
+            .checkpoint(executor, &mut file)
+            .assured("the checkpoint starts");
         for group in &groups {
             let input_rows = archived_rows(
                 executor,
@@ -1038,6 +1123,16 @@ mod tests {
                     .assured("a bounded input group encodes"),
             )
             .await;
+            builder
+                .admit_input(executor, input_rows)
+                .await
+                .assured("a group of the archived input rows is admitted");
+        }
+        let mut builder = builder
+            .arguments(executor)
+            .await
+            .assured("the groups hold every row of the window");
+        for group in &groups {
             let argument_rows = archived_rows(
                 executor,
                 &arguments,
@@ -1047,19 +1142,19 @@ mod tests {
                     .assured("a bounded argument group encodes"),
             )
             .await;
-            let pending = builder
-                .admit_input(executor, input_rows)
-                .await
-                .assured("a group of the archived input rows is admitted");
             builder
-                .admit_arguments(executor, &pending, argument_rows)
+                .admit_arguments(executor, argument_rows)
                 .await
                 .assured("the group's row-aligned argument columns are admitted");
         }
-        let artifact = builder
+        builder
             .finish(executor)
             .await
-            .assured("the rebuilt window seals as a native checkpoint");
+            .assured("the rebuilt window completes its native checkpoint");
+        let artifact = file
+            .finish_written(executor)
+            .await
+            .assured("the native checkpoint seals");
         let checkpoint = std::fs::read(artifact.path()).assured("the sealed checkpoint reads");
         assert_eq!(
             artifact.digest(),
@@ -1286,7 +1381,7 @@ mod tests {
                     assert_mean_close(&from_archive, &from_native);
                     assert_mean_close(&from_archive, &before);
                 });
-                assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+                assert_eq!(executor.data_memory().total_bytes, 0);
             });
     }
 
@@ -1501,27 +1596,43 @@ mod tests {
             executor.clone(),
             SnapshotStagingLimits::default(),
         );
-        let builder = |window| WindowCheckpointBuilder::new(&staging, window);
         let input_rows = window.input_rows(&executor, 0..2).await;
         let one_argument_row = window.argument_rows(&executor, 0..1).await;
+        let conversion = window
+            .archived()
+            .conversion()
+            .assured("the window's buckets fit the address space");
 
-        let mut misaligned = builder(window.archived());
-        let pending = misaligned
+        let mut output = staging.count();
+        let mut misaligned = conversion
+            .checkpoint(&executor, &mut output)
+            .assured("the checkpoint starts");
+        misaligned
             .admit_input(&executor, same_rows(&input_rows))
             .await
             .assured("the group's input rows are admitted");
+        let mut misaligned = misaligned
+            .arguments(&executor)
+            .await
+            .assured("the group holds every row of the window");
         let error = misaligned
-            .admit_arguments(&executor, &pending, one_argument_row)
+            .admit_arguments(&executor, one_argument_row)
             .await
             .expect_err("a group's input rows and arguments are row-aligned");
         assert_eq!(error.current_context(), &WindowArchiveError::GroupRows);
 
-        let mut incomplete = builder(window.archived());
-        let _pending = incomplete
+        let mut output = staging.count();
+        let mut incomplete = conversion
+            .checkpoint(&executor, &mut output)
+            .assured("the checkpoint starts");
+        incomplete
             .admit_input(&executor, same_rows(&input_rows))
             .await
             .assured("the group's input rows are admitted");
         let error = incomplete
+            .arguments(&executor)
+            .await
+            .assured("the group holds every row of the window")
             .finish(&executor)
             .await
             .expect_err("a group's argument columns complete it");
@@ -1529,7 +1640,13 @@ mod tests {
 
         let mut short = window.archived();
         short.rows.truncate(1);
-        let error = builder(short)
+        let short = short
+            .conversion()
+            .assured("the window's buckets fit the address space");
+        let mut output = staging.count();
+        let error = short
+            .checkpoint(&executor, &mut output)
+            .assured("the checkpoint starts")
             .admit_input(&executor, same_rows(&input_rows))
             .await
             .expect_err("groups hold no more rows than the descriptor lists");
@@ -1541,10 +1658,15 @@ mod tests {
             }
         );
 
-        let error = builder(window.archived())
-            .finish(&executor)
-            .await
-            .expect_err("every row the descriptor lists arrives in some group");
+        let mut output = staging.count();
+        let empty = conversion
+            .checkpoint(&executor, &mut output)
+            .assured("the checkpoint starts")
+            .arguments(&executor)
+            .await;
+        let Err(error) = empty else {
+            panic!("every row the descriptor lists arrives in some group");
+        };
         assert_eq!(
             error.current_context(),
             &WindowArchiveError::RowCount {
@@ -1555,107 +1677,141 @@ mod tests {
 
         let mut overflowing = window.archived();
         overflowing.first_sequence = Some(u64::MAX);
-        let error = builder(overflowing)
+        let overflowing = overflowing
+            .conversion()
+            .assured("the window's buckets fit the address space");
+        let mut output = staging.count();
+        let error = overflowing
+            .checkpoint(&executor, &mut output)
+            .assured("the checkpoint starts")
             .admit_input(&executor, input_rows)
             .await
             .expect_err("row sequences never pass u64::MAX");
         assert_eq!(error.current_context(), &WindowArchiveError::Sequence);
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     }
 
-    /// A section refused while it was half staged leaves the checkpoint as it was and releases
-    /// the pieces the refused attempt staged. The same section admitted again then seals the
-    /// checkpoint an unrefused conversion seals, byte for byte.
+    /// Converts `window`, whose rows are one archived group, into `output`.
+    async fn convert_one_group<D: StagedDestination>(
+        window: &WindowConversion,
+        executor: &Executor,
+        output: &mut StagedSnapshotWriter<D>,
+        input_rows: &ArchivedRows,
+        argument_rows: &ArchivedRows,
+    ) {
+        let mut rows = window
+            .checkpoint(executor, output)
+            .assured("the checkpoint starts");
+        rows.admit_input(executor, same_rows(input_rows))
+            .await
+            .assured("the input rows are admitted");
+        let mut arguments = rows
+            .arguments(executor)
+            .await
+            .assured("the group holds every row of the window");
+        arguments
+            .admit_arguments(executor, same_rows(argument_rows))
+            .await
+            .assured("the argument columns are admitted");
+        arguments
+            .finish(executor)
+            .await
+            .assured("the checkpoint completes");
+    }
+
+    /// A conversion that ran short of memory starts over in the same file and leaves the checkpoint
+    /// one that ran once leaves, byte for byte. Counting the conversion first tells exactly how
+    /// long that file becomes.
     #[nervix_primitives::test]
-    async fn a_refused_section_is_admitted_again_into_the_same_checkpoint() {
-        const MEBIBYTE: u64 = 1024 * 1024;
+    async fn a_conversion_that_starts_over_writes_the_same_checkpoint() {
         let executor = Executor::default();
         let window = OpenedWindow::of_two_rows().await;
         let input_rows = window.input_rows(&executor, 0..2).await;
         let argument_rows = window.argument_rows(&executor, 0..2).await;
-
-        let unrefused_directory = tempfile::tempdir().assured("the staging directory opens");
-        let unrefused_staging = SnapshotStaging::new(
-            unrefused_directory.path().to_path_buf(),
-            executor.clone(),
-            SnapshotStagingLimits::default(),
-        );
-        let mut unrefused = WindowCheckpointBuilder::new(&unrefused_staging, window.archived());
-        let pending = unrefused
-            .admit_input(&executor, same_rows(&input_rows))
-            .await
-            .assured("the input rows are admitted");
-        unrefused
-            .admit_arguments(&executor, &pending, same_rows(&argument_rows))
-            .await
-            .assured("the argument columns are admitted");
-        let expected = unrefused
-            .finish(&executor)
-            .await
-            .assured("the unrefused checkpoint seals");
-        let expected = std::fs::read(expected.path()).assured("the sealed checkpoint reads");
-
-        // The quota is granted in whole mebibytes, one for every staged piece. With two of them
-        // free, a group's identity record and its frame stage, and the frame of its columns is
-        // refused.
+        let conversion = window
+            .archived()
+            .conversion()
+            .assured("the window's buckets fit the address space");
         let directory = tempfile::tempdir().assured("the staging directory opens");
         let staging = SnapshotStaging::new(
             directory.path().to_path_buf(),
             executor.clone(),
-            SnapshotStagingLimits {
-                staging_bytes: 16 * MEBIBYTE,
-            },
+            SnapshotStagingLimits::default(),
         );
-        let mut refused = WindowCheckpointBuilder::new(&staging, window.archived());
-        let held = staging
-            .try_stage(14 * MEBIBYTE)
-            .await
-            .assured("another transfer holds most of the quota");
-        let failure = refused
-            .admit_input(&executor, same_rows(&input_rows))
-            .await
-            .expect_err("the quota has no room for the group's columns");
-        let mut full = false;
-        for frame in failure.frames() {
-            let staging = frame.downcast_ref::<SnapshotStagingError>();
-            if let Some(SnapshotStagingError::Full { .. }) = staging {
-                full = true;
-            }
-        }
-        assert!(
-            full,
-            "the refusal names the full staging quota: {failure:?}"
-        );
-        let released = staging
-            .try_stage(2 * MEBIBYTE)
-            .await
-            .assured("the refused attempt released the pieces it staged");
-        drop(released);
-        drop(held);
 
-        let pending = refused
+        let mut counted = staging.count();
+        convert_one_group(
+            &conversion,
+            &executor,
+            &mut counted,
+            &input_rows,
+            &argument_rows,
+        )
+        .await;
+        let length = counted
+            .finish_written(&executor)
+            .await
+            .assured("a count completes");
+
+        let mut once = staging
+            .stage(length)
+            .await
+            .assured("an empty staging area has room for the checkpoint");
+        convert_one_group(
+            &conversion,
+            &executor,
+            &mut once,
+            &input_rows,
+            &argument_rows,
+        )
+        .await;
+        let once = once
+            .finish_artifact()
+            .await
+            .assured("the counted length is the checkpoint's length");
+        let expected = std::fs::read(once.path()).assured("the sealed checkpoint reads");
+
+        let mut short = staging
+            .stage(length)
+            .await
+            .assured("the staging area has room for a second checkpoint");
+        let mut abandoned = conversion
+            .checkpoint(&executor, &mut short)
+            .assured("the checkpoint starts");
+        abandoned
             .admit_input(&executor, same_rows(&input_rows))
             .await
-            .assured("the same input rows are admitted again");
-        refused
-            .admit_arguments(&executor, &pending, same_rows(&argument_rows))
+            .assured("the attempt writes its input rows before it runs short");
+        drop(abandoned);
+        drop(short);
+        let mut repeated = staging
+            .stage(length)
             .await
-            .assured("the argument columns are admitted");
-        let sealed = refused
-            .finish(&executor)
+            .assured("the abandoned file gave its room back");
+        convert_one_group(
+            &conversion,
+            &executor,
+            &mut repeated,
+            &input_rows,
+            &argument_rows,
+        )
+        .await;
+        let repeated = repeated
+            .finish_artifact()
             .await
-            .assured("the checkpoint seals after its refusal");
+            .assured("the repeated checkpoint has the counted length");
         assert_eq!(
-            std::fs::read(sealed.path()).assured("the sealed checkpoint reads"),
+            std::fs::read(repeated.path()).assured("the sealed checkpoint reads"),
             expected,
-            "a refused and repeated section seals the unrefused checkpoint"
+            "a conversion that starts over writes the checkpoint of one that ran once"
         );
+        assert_eq!(repeated.digest(), once.digest());
         drop(input_rows);
         drop(argument_rows);
         assert_eq!(
-            executor.snapshot().bulk_memory.reserved_bytes,
+            executor.data_memory().total_bytes,
             0,
-            "the refused attempt and the repeated one returned their bulk charges"
+            "both attempts returned their bulk charges"
         );
     }
 }

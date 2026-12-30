@@ -45,8 +45,8 @@ use super::{
         test_fixtures::{TestService, build_test_service, named},
         transaction::TransactionCommitError,
     },
-    PlannedMoveCommit, mark_complete_ownership_transitions, ownership_fingerprints,
-    planned_handoff_dependencies, planned_ownership_moves,
+    PlannedMoveCommit, departing_ingestor_units, mark_complete_ownership_transitions,
+    ownership_fingerprints, planned_handoff_dependencies, planned_ownership_moves,
 };
 use crate::{registry::PublicationRehearsal, runtime::OwnershipHandoffError};
 
@@ -509,4 +509,51 @@ async fn a_destination_refuses_to_activate_a_move_prepared_for_an_earlier_run_of
     drop(service);
     drop(registry);
     std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
+}
+
+#[test]
+fn departing_ingestor_units_identifies_removed_and_relocated_instances_only() {
+    let instance_ref = |domain: &ScheduledDomain, index: u64| {
+        let entity = domain
+            .nodes()
+            .next()
+            .verified("the fixture schedules its ingestor")
+            .identity();
+        let unit = Unit::try_instance(index).assured("small instance index fits");
+        NodeUnitRef::new(entity, unit)
+    };
+
+    // 2 -> 1 on one node: instance 0 survives, instance 1 departs.
+    let current = instanced_ingestor_domain(&[&["node-1"], &["node-1"]]);
+    let planned = instanced_ingestor_domain(&[&["node-1"]]);
+    assert_eq!(
+        departing_ingestor_units(Some(&current), Some(&planned)),
+        vec![instance_ref(&current, 1)]
+    );
+
+    // 3 -> 2 on three nodes: instances 0 and 1 survive, instance 2 departs.
+    let current = instanced_ingestor_domain(&[&["node-1"], &["node-2"], &["node-3"]]);
+    let planned = instanced_ingestor_domain(&[&["node-1"], &["node-2"]]);
+    assert_eq!(
+        departing_ingestor_units(Some(&current), Some(&planned)),
+        vec![instance_ref(&current, 2)]
+    );
+
+    // 1 -> 2 on one node: instance 0 survives, nothing departs.
+    let current = instanced_ingestor_domain(&[&["node-1"]]);
+    let planned = instanced_ingestor_domain(&[&["node-1"], &["node-1"]]);
+    assert!(departing_ingestor_units(Some(&current), Some(&planned)).is_empty());
+
+    // 2 -> 1 where surviving instance 0 also moves off node-1 to node-2: both depart.
+    let current = instanced_ingestor_domain(&[&["node-1"], &["node-2"]]);
+    let planned = instanced_ingestor_domain(&[&["node-2"]]);
+    assert_eq!(
+        departing_ingestor_units(Some(&current), Some(&planned)),
+        vec![instance_ref(&current, 0), instance_ref(&current, 1)]
+    );
+
+    // Real node-to-node move without changing INSTANCES: handled by OwnershipHandoff, not here.
+    let current = instanced_ingestor_domain(&[&["node-1"]]);
+    let planned = instanced_ingestor_domain(&[&["node-2"]]);
+    assert!(departing_ingestor_units(Some(&current), Some(&planned)).is_empty());
 }

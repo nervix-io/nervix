@@ -2,7 +2,8 @@
 //!
 //! Layer: decisions.
 //! - **Owns.** Which units run next and over which branch keys each of them runs; what a unit is
-//!   told of the keys that other units held before; and which units are done with the statement.
+//!   told of the keys that other units held before and of the branch tables it had confirmed in an
+//!   earlier step; and which units are done with the statement.
 //! - **Depends on.** The units the statement selected, and the partition counts that place a branch
 //!   key by its fingerprint.
 //! - **Must not know.** How a unit is reached, how it changes a branch, what it counts, or why a
@@ -28,10 +29,12 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap},
+    collections::{BTreeMap, BinaryHeap},
 };
 
-use nervix_interconnect::state_change::{HolderVisit, StateChangeScope, VisitedKey};
+use nervix_interconnect::state_change::{
+    ConfirmedBranchTables, HolderVisit, StateChangeScope, VisitedKey,
+};
 use nervix_models::{BranchKeyPosition, ResolvedParametrizerPartitions, Unit};
 
 use super::target::{MovingKeys, TargetUnits};
@@ -49,7 +52,8 @@ pub(super) struct ChangeRounds {
     /// The statement is done with the keys up to here.
     position: Reach,
     /// The units the current partition count places keys in, until each is done with its last keys.
-    homes: BTreeSet<Unit>,
+    /// Each with the branch tables that the statement had confirmed there last.
+    homes: BTreeMap<Unit, Option<ConfirmedBranchTables>>,
     /// The units that may hold keys outside their partition.
     holders: BTreeMap<Unit, Holder>,
     /// The partition count that tells a key's own unit from its fingerprint. Nothing when only a
@@ -104,7 +108,7 @@ impl ChangeRounds {
         }
         Self {
             position: Reach::Start,
-            homes: units.homes.iter().copied().collect(),
+            homes: units.homes.iter().map(|unit| (*unit, None)).collect(),
             holders,
             placed_by,
             most_visits,
@@ -141,13 +145,15 @@ impl ChangeRounds {
                 Some(position) => Reach::Key(position.clone()),
                 None => Reach::End,
             };
-            for (unit, visits) in self.take_visits(through.as_ref()) {
+            let mut visits = self.take_visits(through.as_ref());
+            for (unit, confirmed) in &self.homes {
                 runs.push(UnitRun {
-                    unit,
+                    unit: *unit,
                     scope: StateChangeScope::Placed {
                         after: after.clone(),
                         through: through.clone(),
-                        visits,
+                        visits: visits.remove(unit).unwrap_or_default(),
+                        confirmed: *confirmed,
                     },
                 });
             }
@@ -178,6 +184,14 @@ impl ChangeRounds {
         holder.visit = Some(visit);
     }
 
+    /// `unit` had the branch tables `confirmed` confirmed for the statement, so its later runs need
+    /// not ask their owners again.
+    pub(super) fn confirmed(&mut self, unit: Unit, confirmed: ConfirmedBranchTables) {
+        if let Some(home) = self.homes.get_mut(&unit) {
+            *home = Some(confirmed);
+        }
+    }
+
     /// `unit` did all it had to do in the last step.
     pub(super) fn finished(&mut self, unit: Unit) {
         if self.visiting {
@@ -199,7 +213,7 @@ impl ChangeRounds {
             Some(holder) => holder.reached == Reach::End,
             None => true,
         };
-        holds_none && !self.homes.contains(&unit)
+        holds_none && !self.homes.contains_key(&unit)
     }
 
     fn holds_no_more(&mut self, unit: Unit) {
@@ -259,7 +273,7 @@ impl ChangeRounds {
         through: Option<&BranchKeyPosition>,
     ) -> BTreeMap<Unit, Vec<HolderVisit>> {
         let mut told = BTreeMap::new();
-        for unit in &self.homes {
+        for unit in self.homes.keys() {
             told.insert(*unit, Vec::new());
         }
         for holder in self.holders.values_mut() {

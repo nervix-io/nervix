@@ -12,7 +12,7 @@ Feature: NATS declarations
       """
     When these Plexus commands fail
       """
-      CREATE NATS CLIENT unsized CONFIG { 'addr' = 'nats://127.0.0.1:1' };
+      CREATE NATS CLIENT unsized CONFIG { addr = 'nats://127.0.0.1:1' };
       """
     Then the last command error contains
       """
@@ -33,7 +33,7 @@ Feature: NATS declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT without_limit CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT without_limit CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 };
       """
     When these Plexus commands fail
       """
@@ -49,8 +49,8 @@ Feature: NATS declarations
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE NATS CLIENT with_limit CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 }
-        INGESTOR { 'max_pull_bytes' = 256 };
+      CREATE NATS CLIENT with_limit CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 }
+        INGESTOR { max_pull_bytes = 256 };
       """
     When these Plexus commands fail
       """
@@ -78,7 +78,7 @@ Feature: NATS declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 };
       """
     When these Plexus commands fail
       """
@@ -105,7 +105,7 @@ Feature: NATS declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 };
       """
     When these Plexus commands fail
       """
@@ -135,7 +135,7 @@ Feature: NATS declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 };
       """
     When these Plexus commands are executed on the leader node
       """
@@ -173,9 +173,9 @@ Feature: NATS declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT without_limit CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT without_limit CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 };
       CREATE NATS CLIENT with_limit CONFIG {
-        'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576, 'timeout_ms' = 2000
+        addr = 'nats://127.0.0.1:1', max_message_size = 1048576, timeout_ms = 2000
       };
       """
     When these Plexus commands fail
@@ -222,7 +222,7 @@ Feature: NATS declarations
       """
     When these Plexus commands fail
       """
-      ALTER NATS CLIENT without_limit SET CONFIG { 'timeout_ms' = 2000 };
+      ALTER NATS CLIENT without_limit SET CONFIG { timeout_ms = 2000 };
       """
     Then the last command error contains
       """
@@ -263,9 +263,9 @@ Feature: NATS declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT without_limit CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT without_limit CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 };
       CREATE NATS CLIENT with_limit CONFIG {
-        'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576, 'timeout_ms' = 2000
+        addr = 'nats://127.0.0.1:1', max_message_size = 1048576, timeout_ms = 2000
       };
       """
     When these Plexus commands fail
@@ -312,7 +312,7 @@ Feature: NATS declarations
       """
     When these Plexus commands fail
       """
-      ALTER NATS CLIENT without_limit SET CONFIG { 'timeout_ms' = 2000 };
+      ALTER NATS CLIENT without_limit SET CONFIG { timeout_ms = 2000 };
       """
     Then the last command error contains
       """
@@ -353,11 +353,11 @@ Feature: NATS declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT without_limit CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 }
-        INGESTOR { 'max_pull_bytes' = 65536 };
+      CREATE NATS CLIENT without_limit CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 }
+        INGESTOR { max_pull_bytes = 65536 };
       CREATE NATS CLIENT with_limit CONFIG {
-        'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576, 'timeout_ms' = 2000
-      } INGESTOR { 'max_pull_bytes' = 65536 };
+        addr = 'nats://127.0.0.1:1', max_message_size = 1048576, timeout_ms = 2000
+      } INGESTOR { max_pull_bytes = 65536 };
       """
     When these Plexus commands are executed on the leader node
       """
@@ -382,12 +382,12 @@ Feature: NATS declarations
       """
     When these Plexus commands are executed on the leader node
       """
-      ALTER NATS CLIENT without_limit SET CONFIG { 'timeout_ms' = 3000 };
+      ALTER NATS CLIENT without_limit SET CONFIG { timeout_ms = 3000 };
       SHOW CREATE CLIENT without_limit;
       """
     Then the last command output contains
       """
-      'timeout_ms' = '3000'
+      timeout_ms = '3000'
       """
     When these Plexus commands are executed on the leader node
       """
@@ -423,7 +423,7 @@ Feature: NATS declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576
+        addr = 'nats://127.0.0.1:1', max_message_size = 1048576
       };
       """
     When these Plexus commands are executed on the leader node
@@ -473,7 +473,7 @@ Feature: NATS declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 };
       """
     When these Plexus commands fail
       """
@@ -505,7 +505,7 @@ Feature: NATS declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 };
       """
     When these Plexus commands fail
       """
@@ -535,7 +535,7 @@ Feature: NATS declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 };
       """
     When these Plexus commands fail
       """
@@ -567,7 +567,7 @@ Feature: NATS declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 };
       """
     When these Plexus commands fail
       """
@@ -600,7 +600,7 @@ Feature: NATS declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 };
       """
     When these Plexus commands fail
       """
@@ -629,7 +629,7 @@ Feature: NATS declarations
     When these Plexus commands fail
       """
       CREATE NATS CLIENT refused_client CONFIG {
-        'max_message_size' = 1048576,
+        max_message_size = 1048576,
         <config>
       };
       """
@@ -639,17 +639,17 @@ Feature: NATS declarations
       """
 
     Examples:
-      | cluster_size | config                                                             | error                                                                                     |
-      | 1            | 'timeout_ms' = '1000'                                              | missing required client config key 'addr'                                                 |
-      | 3            | 'timeout_ms' = '1000'                                              | missing required client config key 'addr'                                                 |
-      | 1            | 'addr' = 'nats://127.0.0.1:4222', 'adrr' = 'nats://127.0.0.1:4222' | unknown client config key 'adrr'                                                          |
-      | 3            | 'addr' = 'nats://127.0.0.1:4222', 'adrr' = 'nats://127.0.0.1:4222' | unknown client config key 'adrr'                                                          |
-      | 1            | 'addr' = 'http://127.0.0.1:4222'                                   | invalid client config key 'addr'                                                          |
-      | 3            | 'addr' = 'http://127.0.0.1:4222'                                   | invalid client config key 'addr'                                                          |
-      | 1            | 'addr' = 'nats://127.0.0.1:4222', 'timeout_ms' = '0'               | invalid client config key 'timeout_ms': expected positive, schedulable whole milliseconds |
-      | 3            | 'addr' = 'nats://127.0.0.1:4222', 'timeout_ms' = '0'               | invalid client config key 'timeout_ms': expected positive, schedulable whole milliseconds |
-      | 1            | 'addr' = 'tls://127.0.0.1:4222', 'tls_cert_file' = 'client.pem'    | client config key 'tls_cert_file' requires 'tls_key_file'                                 |
-      | 3            | 'addr' = 'tls://127.0.0.1:4222', 'tls_cert_file' = 'client.pem'    | client config key 'tls_cert_file' requires 'tls_key_file'                                 |
+      | cluster_size | config                                                           | error                                                                                     |
+      | 1            | timeout_ms = '1000'                                              | missing required client config key 'addr'                                                 |
+      | 3            | timeout_ms = '1000'                                              | missing required client config key 'addr'                                                 |
+      | 1            | addr = 'nats://127.0.0.1:4222', 'adrr' = 'nats://127.0.0.1:4222' | unknown client config key 'adrr'                                                          |
+      | 3            | addr = 'nats://127.0.0.1:4222', 'adrr' = 'nats://127.0.0.1:4222' | unknown client config key 'adrr'                                                          |
+      | 1            | addr = 'http://127.0.0.1:4222'                                   | invalid client config key 'addr'                                                          |
+      | 3            | addr = 'http://127.0.0.1:4222'                                   | invalid client config key 'addr'                                                          |
+      | 1            | addr = 'nats://127.0.0.1:4222', timeout_ms = '0'                 | invalid client config key 'timeout_ms': expected positive, schedulable whole milliseconds |
+      | 3            | addr = 'nats://127.0.0.1:4222', timeout_ms = '0'                 | invalid client config key 'timeout_ms': expected positive, schedulable whole milliseconds |
+      | 1            | addr = 'tls://127.0.0.1:4222', tls_cert_file = 'client.pem'      | client config key 'tls_cert_file' requires 'tls_key_file'                                 |
+      | 3            | addr = 'tls://127.0.0.1:4222', tls_cert_file = 'client.pem'      | client config key 'tls_cert_file' requires 'tls_key_file'                                 |
 
   Scenario Outline: NATS client inspection redacts the credentials an address carries
     Given a <cluster_size> node nervix cluster is started
@@ -660,13 +660,13 @@ Feature: NATS declarations
     When these Plexus commands are executed on the leader node
       """
       CREATE NATS CLIENT checked CONFIG {
-        'addr' = 'nats://reader:private-nats-password@127.0.0.1:4222', 'max_message_size' = 1048576
+        addr = 'nats://reader:private-nats-password@127.0.0.1:4222', max_message_size = 1048576
       };
       SHOW CREATE CLIENT checked;
       """
     Then the last command output contains
       """
-      'addr' = '********'
+      addr = '********'
       """
     And the last command output does not contain
       """

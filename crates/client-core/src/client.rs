@@ -168,8 +168,8 @@ impl ExecutionHandle {
 
     /// The same execution, calling `observe` with the operation its command waits with whenever the
     /// server reports that it waits, the first time as soon as the wait begins. Such a wait has no
-    /// time limit of its own: `CANCEL '<id>'` calls the operation off and `ENFORCE '<id>'` forces
-    /// it through, from this client or any other.
+    /// time limit of its own: `CANCEL '<id>'` calls the operation off, and `ENFORCE '<id>'` forces
+    /// one through whose kind can be enforced, from this client or any other.
     ///
     /// The callback runs on the session reader and must return promptly. A report is repeated, so
     /// the callback may be called more than once for one wait.
@@ -548,7 +548,13 @@ impl Client {
                         last_error.unwrap_or_else(|| Report::new(ClientError::RetryDeadline))
                     );
                 }
-                Ok(Err(report)) => last_error = Some(report),
+                Ok(Err(report)) => {
+                    if matches!(report.current_context(), ClientError::StartSession(status) if status.code() == tonic::Code::Unauthenticated)
+                    {
+                        return Err(report);
+                    }
+                    last_error = Some(report);
+                }
                 Ok(Ok(exchange)) => {
                     servers.connected(&candidate);
                     return Ok(Self::assemble(exchange, events, connector, domain, servers));
@@ -747,10 +753,11 @@ impl Client {
     /// recover its outcome under that identity; a session-local request may be refused after an
     /// earlier attempt succeeded.
     ///
-    /// The server keeps no outcome of a statement that changes state rows. When its session is
-    /// lost, a `DELETE ... STATE` is sent again and removes the rows that match then. An `UPDATE
-    /// ... STATE` that may have reached the server is not, because a second run would compute its
-    /// values from the ones the first one wrote: the call fails with
+    /// The server keeps no outcome of a `SYNC`. When its session is lost, it is sent again, which is
+    /// always safe. The server keeps none of a statement that changes state rows either. When its
+    /// session is lost, a `DELETE ... STATE` is sent again and removes the rows that match then. An
+    /// `UPDATE ... STATE` that may have reached the server is not, because a second run would
+    /// compute its values from the ones the first one wrote: the call fails with
     /// [`ClientError::UncertainCommand`]. An answer that leaves its outcome unknown is returned as
     /// it is.
     ///
@@ -772,12 +779,12 @@ impl Client {
     /// [`CancellationStage::BeforeAdmission`](nervix_client_wire::CancellationStage), and had no
     /// effect. One it had admitted keeps running, so the call fails with
     /// [`ClientError::UncertainCommand`] above the cancellation; a command that finished first
-    /// returns its outcome, and so does a `DELETE ... STATE` or `UPDATE ... STATE` that had begun,
-    /// which the cancellation ends. Every other wait of the call stops at once: a call cancelled
-    /// between attempts, or while it opens a session or follows a redirect, sends nothing more and
-    /// fails with [`ClientError::CallCancelled`], beneath `UncertainCommand` for a command it may
-    /// already have sent. A statement the client serves itself or streams on a call of its own
-    /// stops where it waits, as when its caller drops the future: an upload fails with
+    /// returns its outcome, and so does a `SYNC`, a `DELETE ... STATE` or an `UPDATE ... STATE`
+    /// that had begun, which the cancellation ends. Every other wait of the call stops at once: a
+    /// call cancelled between attempts, or while it opens a session or follows a redirect, sends
+    /// nothing more and fails with [`ClientError::CallCancelled`], beneath `UncertainCommand` for a
+    /// command it may already have sent. A statement the client serves itself or streams on a call
+    /// of its own stops where it waits, as when its caller drops the future: an upload fails with
     /// [`ClientError::UncertainUpload`] and a restore with `UncertainCommand` above
     /// `CallCancelled`. The archive download of a `BACKUP` that completed is not stopped.
     pub fn execute_prepared_with_cancellation(
@@ -1793,7 +1800,8 @@ impl Client {
                                 request: kind,
                             }))
                         }
-                        failure @ (ClientError::ExecutionReferenceMismatch { .. }
+                        failure @ (ClientError::AuthenticationRevoked
+                        | ClientError::ExecutionReferenceMismatch { .. }
                         | ClientError::ReplyKindMismatch { .. }) => Err(Report::new(failure)
                             .change_context(ClientError::RequestInterrupted { request: kind })),
                         failure => Err(Report::new(failure)),
@@ -1870,14 +1878,18 @@ impl Client {
     /// knows no server to open another on.
     pub async fn next_subscription(&self) -> error_stack::Result<SubscriptionEvent, ClientError> {
         self.unless_poisoned(async {
+            let authentication = &self.inner.connector.authentication;
+            let mut revoked = std::pin::pin!(authentication.revoked());
             loop {
                 nervix_primitives::task::consume_budget().await;
+                authentication.check()?;
                 let mut desired_changed =
                     match self.inner.events.emitters.desired.next_event_or_changes() {
                         DesiredSubscriptionEvent::Event(event) => return Ok(event),
                         DesiredSubscriptionEvent::Waiting(changes) => changes,
                     };
                 let result = nervix_primitives::select! {
+                    () = revoked.as_mut() => return Err(Report::new(ClientError::AuthenticationRevoked)),
                     result = self.inner.events.emitters.subscriptions.next() => result,
                     changed = desired_changed.changed() => {
                         changed.assured(
@@ -1886,6 +1898,7 @@ impl Client {
                         continue;
                     }
                 };
+                authentication.check()?;
                 match result {
                     Ok(event) => {
                         let generation = self.inner.exchange.lock().await.generation.clone();
@@ -1931,6 +1944,8 @@ impl Client {
                             return Err(report.change_context(ClientError::SessionClosed));
                         }
                         nervix_primitives::select! {
+                            biased;
+                            () = revoked.as_mut() => return Err(Report::new(ClientError::AuthenticationRevoked)),
                             () = self.inner.events.emitters.subscriptions.resumed() => {}
                             changed = desired_changed.changed() => {
                                 changed.assured(
@@ -1957,9 +1972,15 @@ impl Client {
     pub async fn next_server_event(&self) -> error_stack::Result<ServerEvent, ClientError> {
         self.unless_poisoned(async {
             let notices = &self.inner.events.emitters.notices;
+            let mut revoked = std::pin::pin!(self.inner.connector.authentication.revoked());
             loop {
                 nervix_primitives::task::consume_budget().await;
-                match notices.next().await {
+                let next = nervix_primitives::select! {
+                    biased;
+                    () = revoked.as_mut() => return Err(Report::new(ClientError::AuthenticationRevoked)),
+                    next = notices.next() => next,
+                };
+                match next {
                     Ok(event) => return Ok(event),
                     Err(report) if *report.current_context() == EventQueueError::Overflow => {
                         return Err(report.change_context(ClientError::EventOverflow {
@@ -1968,10 +1989,15 @@ impl Client {
                     }
                     Err(_) => {}
                 }
+                self.inner.connector.authentication.check()?;
                 if !self.can_reconnect().await {
                     return Err(Report::new(ClientError::SessionClosed));
                 }
-                notices.resumed().await;
+                nervix_primitives::select! {
+                    biased;
+                    () = revoked.as_mut() => return Err(Report::new(ClientError::AuthenticationRevoked)),
+                    () = notices.resumed() => {}
+                }
             }
         })
         .await
@@ -1979,7 +2005,8 @@ impl Client {
 
     /// Whether the client knows a server to open a new session on.
     async fn can_reconnect(&self) -> bool {
-        self.inner.servers.lock().await.can_reconnect()
+        self.inner.connector.authentication.check().is_ok()
+            && self.inner.servers.lock().await.can_reconnect()
     }
 
     /// Attaches the session to the clock of `domain`, which it follows until it detaches, even
@@ -2040,8 +2067,11 @@ impl Client {
     ) -> error_stack::Result<DomainClockEvent, ClientError> {
         self.unless_poisoned(async {
             let clocks = &self.inner.events.emitters.clocks;
+            let authentication = &self.inner.connector.authentication;
+            let mut revoked = std::pin::pin!(authentication.revoked());
             loop {
                 nervix_primitives::task::consume_budget().await;
+                authentication.check()?;
                 let mut changed = clocks.watch();
                 match clocks.read_step() {
                     ClockReadStep::Report(event) => return Ok(event),
@@ -2063,10 +2093,11 @@ impl Client {
                     }
                     ClockReadStep::Wait => {}
                 }
-                changed
-                    .changed()
-                    .await
-                    .assured("the client holds the sender of its own clock notifications");
+                nervix_primitives::select! {
+                    biased;
+                    () = revoked.as_mut() => return Err(Report::new(ClientError::AuthenticationRevoked)),
+                    changed = changed.changed() => changed.assured("the client holds the sender of its own clock notifications"),
+                }
             }
         })
         .await
@@ -2140,10 +2171,18 @@ impl Client {
     /// so a caller that reads late gets the current list rather than every list in between.
     pub async fn next_domain_list(&self) -> error_stack::Result<Vec<DomainInfo>, ClientError> {
         self.unless_poisoned(async {
+            let authentication = &self.inner.connector.authentication;
+            authentication.check()?;
             let mut observed = self.inner.events.domains.lock().await;
+            let mut revoked = std::pin::pin!(authentication.revoked());
             loop {
                 nervix_primitives::task::consume_budget().await;
-                if observed.changed().await.is_err() {
+                let changed = nervix_primitives::select! {
+                    biased;
+                    () = revoked.as_mut() => return Err(Report::new(ClientError::AuthenticationRevoked)),
+                    changed = observed.changed() => changed,
+                };
+                if changed.is_err() {
                     return Err(Report::new(ClientError::SessionClosed));
                 }
                 let latest = Option::clone(&observed.borrow_and_update());
@@ -2297,6 +2336,7 @@ impl Client {
         server: &Url,
         guard: &ReconnectGuard,
     ) -> error_stack::Result<(), ClientError> {
+        self.inner.connector.authentication.check()?;
         let channel = self.inner.connector.connect(server).await?;
         let exchange = Exchange::open(
             channel,
@@ -2428,6 +2468,7 @@ impl Client {
     ) -> error_stack::Result<SessionRecovery, ClientError> {
         let poison = &self.inner.events.emitters.poison;
         poison.check()?;
+        self.inner.connector.authentication.check()?;
         let recovered = 'recovery: {
             let guard = self.reconnect_guard().await;
             poison.check()?;
@@ -2469,7 +2510,10 @@ impl Client {
                     match attempt {
                         Ok(Ok(())) => break 'recovery SessionRecovery::Ready,
                         Ok(Err(report)) => {
-                            if matches!(report.current_context(), ClientError::Fatal { .. }) {
+                            if matches!(
+                                report.current_context(),
+                                ClientError::Fatal { .. } | ClientError::AuthenticationRevoked
+                            ) {
                                 return Err(report);
                             }
                             last_error = Some(report);
@@ -2491,6 +2535,7 @@ impl Client {
                 nervix_primitives::select! {
                     biased;
                     fatal = poison.poisoned() => return Err(fatal),
+                    () = self.inner.connector.authentication.revoked() => return Err(Report::new(ClientError::AuthenticationRevoked)),
                     () = nervix_primitives::declare_timer!(retry, "Reconnect loop over every known server", setting = "retry-backoff, retry-max-backoff" => sleep(delay.min(remaining))) => {}
                 }
                 let doubled = nervix_primitives::expect_lint!(

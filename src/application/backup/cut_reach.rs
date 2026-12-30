@@ -174,6 +174,7 @@ mod tests {
         NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: named(raw),
                 schema: named("payment"),
                 buffer: nonzero!(16usize),
@@ -189,6 +190,7 @@ mod tests {
         NodeSchedule::new(
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
+                memory_request: None,
                 name: named(raw),
                 output_routes: ProcessorOutputs::new(Vec::new()),
                 input: IngestorInput::Transport(TransportIngestorInput {

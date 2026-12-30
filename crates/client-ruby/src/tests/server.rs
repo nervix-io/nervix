@@ -25,7 +25,8 @@ use nervix_client_core::{
     },
 };
 use nervix_models::{
-    ClientProcessingFailure, ClientRowOutcome, ClientRowResult, ParseAsType, SchemaField,
+    ClientProcessingFailure, ClientRowOutcome, ClientRowResult, CredentialRevision, ParseAsType,
+    SchemaField,
 };
 use nervix_primitives::{
     net::TcpListener,
@@ -173,6 +174,10 @@ impl StreamingService<VerifiedFrame<ClientFrame>> for PeerService {
             nervix_client_core::wire::grpc::limits::write(
                 response.metadata_mut(),
                 SessionLimits::DEFAULT,
+            );
+            nervix_client_core::wire::grpc::authentication::write(
+                response.metadata_mut(),
+                CredentialRevision::at_revision(1),
             );
             Ok(response)
         })

@@ -12,8 +12,8 @@ Feature: RabbitMQ queue declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT broker CONFIG {'addr' = 'amqp://127.0.0.1:1'}
-        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ CLIENT broker CONFIG {addr = 'amqp://127.0.0.1:1'}
+        INGESTOR { max_message_size = 1048576 };
       """
     When these Plexus statements are executed on the leader node
       """
@@ -58,7 +58,7 @@ Feature: RabbitMQ queue declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT broker CONFIG {'addr' = 'amqp://127.0.0.1:1'};
+      CREATE RABBITMQ CLIENT broker CONFIG {addr = 'amqp://127.0.0.1:1'};
       """
     When these Plexus statements are executed on the leader node
       """
@@ -151,19 +151,19 @@ Feature: RabbitMQ queue declarations
       """
     When these Plexus statements fail with "invalid client config key 'addr'"
       """
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = 'amqp:/%2f' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = 'amqp:/%2f' };
       """
     And these Plexus statements fail with "invalid client config key 'addr'"
       """
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = 'amqp://127.0.0.1:0/%2f' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = 'amqp://127.0.0.1:0/%2f' };
       """
     And these Plexus statements fail with "invalid client config key 'addr'"
       """
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = 'http://127.0.0.1:5672/%2f' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = 'http://127.0.0.1:5672/%2f' };
       """
     And these Plexus statements fail with "invalid client config key 'addr'"
       """
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = 'amqp://127.0.0.1:5672/%2f?heartbeat=soon' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = 'amqp://127.0.0.1:5672/%2f?heartbeat=soon' };
       """
 
     Examples:
@@ -180,21 +180,21 @@ Feature: RabbitMQ queue declarations
     When these Plexus statements fail with "client config key 'tls_cert_file' requires 'tls_key_file'"
       """
       CREATE RABBITMQ CLIENT broker CONFIG {
-        'addr' = 'amqps://127.0.0.1:5671/%2f',
-        'tls_cert_file' = 'client.pem'
+        addr = 'amqps://127.0.0.1:5671/%2f',
+        tls_cert_file = 'client.pem'
       };
       """
     And these Plexus statements fail with "client config key 'tls_key_file' requires 'tls_cert_file'"
       """
       CREATE RABBITMQ CLIENT broker CONFIG {
-        'addr' = 'amqps://127.0.0.1:5671/%2f',
-        'tls_key_file' = 'client-key.pem'
+        addr = 'amqps://127.0.0.1:5671/%2f',
+        tls_key_file = 'client-key.pem'
       };
       """
     And these Plexus statements fail with "unknown client config key 'tls_verify'"
       """
       CREATE RABBITMQ CLIENT broker CONFIG {
-        'addr' = 'amqps://127.0.0.1:5671/%2f',
+        addr = 'amqps://127.0.0.1:5671/%2f',
         'tls_verify' = 'false'
       };
       """
@@ -219,20 +219,20 @@ Feature: RabbitMQ queue declarations
     When these Plexus statements fail with "<diagnostic>"
       """
       CREATE RABBITMQ CLIENT broker MOUNT dev_tls VERSION 1 CONFIG {
-        'addr' = 'amqp://127.0.0.1:5672/%2f', <files>
+        addr = 'amqp://127.0.0.1:5672/%2f', <files>
       };
       """
 
     Examples:
-      | cluster_size | files                                                                           | diagnostic                                                     |
-      | 1            | 'tls_ca_file' = '{{dev_tls}}/ca.crt'                                            | client config key 'tls_ca_file' requires 'addr' to use amqps   |
-      | 3            | 'tls_ca_file' = '{{dev_tls}}/ca.crt'                                            | client config key 'tls_ca_file' requires 'addr' to use amqps   |
-      | 1            | 'tls_cert_file' = '{{dev_tls}}/tls.crt', 'tls_key_file' = '{{dev_tls}}/tls.key' | client config key 'tls_cert_file' requires 'addr' to use amqps |
-      | 3            | 'tls_cert_file' = '{{dev_tls}}/tls.crt', 'tls_key_file' = '{{dev_tls}}/tls.key' | client config key 'tls_cert_file' requires 'addr' to use amqps |
-      | 1            | 'tls_cert_file' = '{{dev_tls}}/tls.crt'                                         | client config key 'tls_cert_file' requires 'tls_key_file'      |
-      | 3            | 'tls_cert_file' = '{{dev_tls}}/tls.crt'                                         | client config key 'tls_cert_file' requires 'tls_key_file'      |
-      | 1            | 'tls_key_file' = '{{dev_tls}}/tls.key'                                          | client config key 'tls_key_file' requires 'tls_cert_file'      |
-      | 3            | 'tls_key_file' = '{{dev_tls}}/tls.key'                                          | client config key 'tls_key_file' requires 'tls_cert_file'      |
+      | cluster_size | files                                                                       | diagnostic                                                     |
+      | 1            | tls_ca_file = '{{dev_tls}}/ca.crt'                                          | client config key 'tls_ca_file' requires 'addr' to use amqps   |
+      | 3            | tls_ca_file = '{{dev_tls}}/ca.crt'                                          | client config key 'tls_ca_file' requires 'addr' to use amqps   |
+      | 1            | tls_cert_file = '{{dev_tls}}/tls.crt', tls_key_file = '{{dev_tls}}/tls.key' | client config key 'tls_cert_file' requires 'addr' to use amqps |
+      | 3            | tls_cert_file = '{{dev_tls}}/tls.crt', tls_key_file = '{{dev_tls}}/tls.key' | client config key 'tls_cert_file' requires 'addr' to use amqps |
+      | 1            | tls_cert_file = '{{dev_tls}}/tls.crt'                                       | client config key 'tls_cert_file' requires 'tls_key_file'      |
+      | 3            | tls_cert_file = '{{dev_tls}}/tls.crt'                                       | client config key 'tls_cert_file' requires 'tls_key_file'      |
+      | 1            | tls_key_file = '{{dev_tls}}/tls.key'                                        | client config key 'tls_key_file' requires 'tls_cert_file'      |
+      | 3            | tls_key_file = '{{dev_tls}}/tls.key'                                        | client config key 'tls_key_file' requires 'tls_cert_file'      |
 
   Scenario Outline: A RabbitMQ client accepts TLS files with an amqps address before commit
     Given a <cluster_size> node nervix cluster is started
@@ -249,7 +249,7 @@ Feature: RabbitMQ queue declarations
     When these Plexus statements are executed on the leader node
       """
       CREATE RABBITMQ CLIENT broker MOUNT dev_tls VERSION 1 CONFIG {
-        'addr' = 'amqps://127.0.0.1:5671/%2f', <files>
+        addr = 'amqps://127.0.0.1:5671/%2f', <files>
       };
       SHOW CREATE CLIENT broker;
       """
@@ -259,8 +259,8 @@ Feature: RabbitMQ queue declarations
       """
 
     Examples:
-      | cluster_size | files                                                                           |
-      | 1            | 'tls_ca_file' = '{{dev_tls}}/ca.crt'                                            |
-      | 3            | 'tls_ca_file' = '{{dev_tls}}/ca.crt'                                            |
-      | 1            | 'tls_cert_file' = '{{dev_tls}}/tls.crt', 'tls_key_file' = '{{dev_tls}}/tls.key' |
-      | 3            | 'tls_cert_file' = '{{dev_tls}}/tls.crt', 'tls_key_file' = '{{dev_tls}}/tls.key' |
+      | cluster_size | files                                                                       |
+      | 1            | tls_ca_file = '{{dev_tls}}/ca.crt'                                          |
+      | 3            | tls_ca_file = '{{dev_tls}}/ca.crt'                                          |
+      | 1            | tls_cert_file = '{{dev_tls}}/tls.crt', tls_key_file = '{{dev_tls}}/tls.key' |
+      | 3            | tls_cert_file = '{{dev_tls}}/tls.crt', tls_key_file = '{{dev_tls}}/tls.key' |

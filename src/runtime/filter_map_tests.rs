@@ -951,6 +951,7 @@ async fn emitter_invocations_run_after_set_for_selected_rows_and_append_headers(
     ]);
     let emitter = CreateEmitter {
         labels: Default::default(),
+        memory_request: None,
         instances: nervix_models::EmitterInstances::ONE,
         name: named("kafka_notifications"),
         from: ProcessorInputs::single(named("notifications")),

@@ -28,7 +28,7 @@ impl WindowBranch<'_> {
             return Err(Report::new(ProcessorStatePageError::Columns));
         }
         let mut arguments = ahash::HashMap::default();
-        let mut charge = WindowStateCharge::new(plan);
+        let mut charge = WindowStateCharge::new(WindowChargeRule::of(plan));
         for entry in &snapshot.entries {
             cancellation
                 .check()

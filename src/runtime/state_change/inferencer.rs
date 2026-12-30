@@ -435,11 +435,11 @@ impl InferencerStateChange<'_> {
         page: &mut ChangePage,
         missed: &mut Vec<FoundBranch>,
     ) -> Result<(), PageCut> {
+        let executor = self.unit.executor();
         while !selected.is_empty() {
             nervix_primitives::task::consume_budget().await;
-            let executor = self.unit.runtime.executor();
             let computed =
-                compute_first_inferencer_updates(update, executor, self.plan, page, &selected);
+                compute_first_inferencer_updates(update, &executor, self.plan, page, &selected);
             let generations = match self.unit.until(computed, self.stop).await? {
                 Ok(generations) => generations,
                 Err(ExecutorClosed) => return Err(self.unit.cut(self.stop).await),

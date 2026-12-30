@@ -354,7 +354,7 @@ impl SessionServiceImpl {
                 inferencer::prepare(executor, class, schedule, domain, processor).await
             }
             ModelKind::Deduplicator | ModelKind::WindowProcessor => {
-                let charge = executor.charge_nothing(nervix_execution::MemoryClass::Bulk);
+                let charge = executor.charge_nothing(nervix_execution::MemoryClass::Commands);
                 let domain = domain.clone();
                 let processor = processor.clone();
                 executor

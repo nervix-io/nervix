@@ -138,7 +138,7 @@ tracking = "https://app.clickup.com/t/86bd96097"
 against = "Security policy section 2.7 approves the PBKDF service with \"Derived keys shall only be used in storage applications\", section 4.1 says the module authenticates nobody, and FIPS 140-3 Implementation Guidance D.N Additional Comment 2 approves PBKDF2 password hashing only for a module authenticating its own operators under a security policy that names that use."
 basis = "NIST SP 800-63B-4 section 3.1.1.2 has a verifier salt and hash passwords with \"an approved password hashing scheme published in the latest revision of [SP800-132]\", which is PBKDF2, and section 2 requires the cryptography of a federal agency's verifier to be validated to FIPS 140; Additional Comment 2 states that \"SP 800-63B approves the use of PBKDF2 as a compliant mechanism for password hashing and safe storage\". Every Nervix password calculation stays within the conditions the module's PBKDF2 service indicator approves."
 id = "password-verifier"
-statement = "The module's PBKDF service, called with an approved PRF, a salt of at least 128 bits from the module's DRBG, a password of 14 to 128 bytes and at least 1,000 iterations, covers hashing and checking the passwords of an embedding application's users, as an SP 800-63B-4 verifier does."
+statement = "The module's PBKDF service, called with an approved PRF, a salt of at least 128 bits from the module's DRBG, a password of 14 to 128 bytes and at least 1,000 iterations, covers hashing and checking the passwords of an embedding application's users, as an SP 800-63B-4 verifier does. The same assumption covers fresh replacement credentials and comparison with the admitted credential on replay."
 status = "assumed"
 tracking = "https://app.clickup.com/t/86bd96097"
 

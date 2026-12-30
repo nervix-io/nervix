@@ -186,6 +186,7 @@ impl MovingPartition {
             &subject.domain,
             &[],
             &Self::targets(),
+            nervix_interconnect::EntityGatePurpose::OwnershipHandoff,
         );
         assert!(
             drained.is_drained(),
@@ -217,6 +218,7 @@ impl MovingPartition {
                 ordered(&key),
                 entry.last_ingestion,
                 entry.incarnation,
+                entry.wasm,
                 entry.claimed_in,
             );
         }
@@ -426,6 +428,7 @@ impl SwitchingPartition {
                 ordered(&entry.key),
                 entry.last_ingestion,
                 entry.incarnation,
+                entry.wasm,
                 entry.claimed_in,
             );
         }

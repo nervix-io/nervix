@@ -26,7 +26,7 @@ use nervix_connector::{
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::{Executor, HeldLine};
-use nervix_models::{ConnectorEvent, HeldMemoryHolder};
+use nervix_models::{BufferName, ConnectorEvent, HeldMemoryHolder};
 use nervix_primitives::sync::{CancellationToken, DropGuard, blocking::OnceLock};
 
 use super::super::*;
@@ -102,6 +102,7 @@ impl Runtime {
     ) -> IngestorConnectorHost {
         let instance_end = CancellationToken::new();
         let handle = IngestorHost::new(RuntimeIngestorConnectorServices {
+            executor: self.executor_for_unit(&ingestor.runtime_key()),
             runtime: self.clone(),
             domain: ingestor.domain.clone(),
             ingestor: ingestor.name.clone(),
@@ -118,6 +119,8 @@ impl Runtime {
 /// The node's services as one ingestor unit's connector reaches them.
 struct RuntimeIngestorConnectorServices {
     runtime: Runtime,
+    /// The node's executor, through which what the connector reserves counts for its unit.
+    executor: Executor,
     domain: DomainName,
     ingestor: IngestorName,
     unit: Unit,
@@ -131,6 +134,18 @@ struct RuntimeIngestorConnectorServices {
 }
 
 impl RuntimeIngestorConnectorServices {
+    /// The unit whose connector these services serve.
+    fn registry_key(&self) -> DomainNodeUnitRef {
+        DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                self.domain.clone(),
+                ModelKind::Ingestor,
+                self.ingestor.clone(),
+            ),
+            self.unit,
+        )
+    }
+
     /// The status this unit publishes for its `DESCRIBE INGESTOR`, which its loop publishes its
     /// own failures through as well.
     fn status(&self) -> Arc<IngestorStatus> {
@@ -141,14 +156,7 @@ impl RuntimeIngestorConnectorServices {
             nervix::lifecycle_call,
             "the first status a connector publishes resolves its unit's status once; every later \
              publication reuses the retained one",
-            self.runtime.ingestor_status(&DomainNodeUnitRef::new(
-                DomainNodeRef::node_in(
-                    self.domain.clone(),
-                    ModelKind::Ingestor,
-                    self.ingestor.clone(),
-                ),
-                self.unit,
-            ))
+            self.runtime.ingestor_status(&self.registry_key())
         );
         self.status.set(resolved.clone()).discarded(
             "two publications racing to be first resolved the same registry entry, so the status \
@@ -220,16 +228,12 @@ impl IngestorHostServices for RuntimeIngestorConnectorServices {
     }
 
     fn executor(&self) -> Executor {
-        self.runtime.executor().clone()
+        self.executor.clone()
     }
 
-    fn held_buffer_line(&self) -> Option<HeldLine> {
-        Some(
-            self.runtime
-                .executor()
-                .held_memory()
-                .line(HeldMemoryHolder::Ingest),
-        )
+    fn held_buffer_line(&self, buffer: BufferName) -> Option<HeldLine> {
+        let counted = self.runtime.buffer_memory(&self.registry_key(), buffer);
+        Some(counted.line(HeldMemoryHolder::Ingest))
     }
 
     fn dns(&self) -> Option<DnsResolver> {

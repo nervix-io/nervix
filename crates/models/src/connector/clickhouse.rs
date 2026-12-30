@@ -18,7 +18,10 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    bounds::{DeclaredBounds, DeclaredWait, OmittedDeadline, WaitBound},
+    bounds::{
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
+    },
     configured_client::configured_client,
     entity_union::connector_emitters,
 };
@@ -243,7 +246,19 @@ pub const CLICKHOUSE_REQUEST_ENTITY_TOO_LARGE: &str = "413 Request Entity Too La
 
 /// What the connector of a CLICKHOUSE TABLE holds and how long it waits.
 const CLICKHOUSE_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[],
+    buffers: &[DeclaredBuffer {
+        name: BufferName::new("encoded_rows"),
+        counting: BufferCounting::Unknown,
+        holds: "the rows of one write, encoded whole in the insert's format before the first \
+                insert that carries them is sent",
+        bound: BufferBound::Bounded {
+            capacity: BufferCapacity::Setting(
+                "MAX BATCH SIZE of the emitter's FLUSH, which counts the rows before they are \
+                 encoded; FLUSH IMMEDIATE sends a write of any size",
+            ),
+            overflow: BufferOverflow::Backpressure,
+        },
+    }],
     waits: &[
         DeclaredWait {
             wait: "room to run a request when the client sets MAX REQUESTS",

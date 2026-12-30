@@ -718,6 +718,142 @@ async fn a_visibility_change_the_service_fails_fails_the_rejection() {
 }
 
 #[nervix_primitives::test]
+async fn returning_makes_every_message_visible_again_at_once() {
+    let fixture = Fixture::start().await;
+    let listener = loopback().await;
+    let mut ingestor = ingestor_of(&fixture.ingestor_host(), &listener).await;
+    let service = scripted_service(listener, vec![all_succeeded(3)]);
+
+    ingestor
+        .return_positions(&positions(1..=3))
+        .await
+        .expect("the service made every returned message visible");
+
+    let requests = service.await.expect("the stand-in does not panic");
+    let [change] = requests.as_slice() else {
+        panic!("three returned messages take one batch visibility change: {requests:?}");
+    };
+    assert!(
+        change
+            .to_ascii_lowercase()
+            .contains("x-amz-target: amazonsqs.changemessagevisibilitybatch"),
+        "{change}"
+    );
+    assert!(names_every_receipt_handle(change, 1..=3), "{change}");
+    assert_eq!(
+        change.matches(r#""VisibilityTimeout":0"#).count(),
+        3,
+        "every returned entry makes its message visible at once: {change}"
+    );
+}
+
+#[nervix_primitives::test]
+async fn returning_more_than_ten_messages_sends_one_request_per_ten() {
+    let fixture = Fixture::start().await;
+    let listener = loopback().await;
+    let mut ingestor = ingestor_of(&fixture.ingestor_host(), &listener).await;
+    let service = scripted_service(listener, vec![all_succeeded(10), all_succeeded(2)]);
+
+    ingestor
+        .return_positions(&positions(1..=12))
+        .await
+        .expect("the service made every returned message visible");
+
+    let requests = service.await.expect("the stand-in does not panic");
+    let [first, second] = requests.as_slice() else {
+        panic!("twelve returned messages take two batch visibility changes: {requests:?}");
+    };
+    assert!(names_every_receipt_handle(first, 1..=10), "{first}");
+    assert_eq!(
+        first.matches(r#""VisibilityTimeout":0"#).count(),
+        10,
+        "{first}"
+    );
+    assert!(names_every_receipt_handle(second, 11..=12), "{second}");
+    assert_eq!(
+        second.matches(r#""VisibilityTimeout":0"#).count(),
+        2,
+        "{second}"
+    );
+    assert!(!second.contains(r#""receipt-1""#), "{second}");
+}
+
+#[nervix_primitives::test]
+async fn a_returned_message_no_longer_invisible_needs_nothing_more() {
+    let fixture = Fixture::start().await;
+    let listener = loopback().await;
+    let mut ingestor = ingestor_of(&fixture.ingestor_host(), &listener).await;
+    let service = scripted_service(listener, vec![first_failed(2, "MessageNotInflight", true)]);
+
+    ingestor
+        .return_positions(&positions(1..=2))
+        .await
+        .expect("a returned message that is visible already needs no visibility change");
+
+    service.await.expect("the stand-in does not panic");
+}
+
+#[nervix_primitives::test]
+async fn a_visibility_change_the_service_fails_fails_the_return() {
+    let fixture = Fixture::start().await;
+    let listener = loopback().await;
+    let mut ingestor = ingestor_of(&fixture.ingestor_host(), &listener).await;
+    let service = scripted_service(listener, vec![first_failed(2, "InternalError", false)]);
+
+    let Err(report) = ingestor.return_positions(&positions(1..=2)).await else {
+        panic!("a visibility change the service failed fails the return");
+    };
+
+    assert_eq!(
+        report.current_context(),
+        &IngestorError::Return {
+            connector: SQS.keyword()
+        }
+    );
+    assert_eq!(
+        report.downcast_ref::<SqsQueueIngestorError>(),
+        Some(&SqsQueueIngestorError::VisibilityFailed {
+            failed: NonZeroUsize::MIN,
+            requested: 2,
+            code: "InternalError".to_string(),
+        })
+    );
+    service.await.expect("the stand-in does not panic");
+}
+
+#[nervix_primitives::test]
+async fn a_return_that_cannot_reach_the_service_fails_the_return() {
+    let fixture = Fixture::start().await;
+    let endpoint = RefusedEndpoint::reserve();
+    let port = endpoint.port();
+    let mut ingestor = open_ingestor(
+        &client_config(&format!("http://127.0.0.1:{port}")),
+        &fixture.ingestor_host(),
+    )
+    .await;
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+
+    let Err(report) = ingestor.return_positions(&positions(1..=2)).await else {
+        panic!("a refused connection returns nothing");
+    };
+
+    assert_eq!(
+        report.current_context(),
+        &IngestorError::Return {
+            connector: SQS.keyword()
+        }
+    );
+    assert!(
+        matches!(
+            report.downcast_ref::<SqsQueueIngestorError>(),
+            Some(SqsQueueIngestorError::ChangeVisibility)
+        ),
+        "{report:?}"
+    );
+}
+
+#[nervix_primitives::test]
 async fn settling_no_messages_sends_no_request() {
     let fixture = Fixture::start().await;
     let endpoint = RefusedEndpoint::reserve();
@@ -737,4 +873,8 @@ async fn settling_no_messages_sends_no_request() {
         .reject(&[])
         .await
         .expect("rejecting no messages changes no visibility");
+    ingestor
+        .return_positions(&[])
+        .await
+        .expect("returning no messages changes no visibility");
 }

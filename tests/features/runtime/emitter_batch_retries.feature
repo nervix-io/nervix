@@ -259,8 +259,8 @@ Feature: Emitter batch payloads through acknowledgements and retries
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE MONGODB CLIENT mongodb_client POOL SIZE MIN 2 MAX 8 CONFIG {
-        'addr' = '{{mongodb_addr}}',
-        'database' = 'nervix'
+        addr = '{{mongodb_addr}}',
+        database = 'nervix'
       };
       CREATE MONGODB COLLECTION EMITTER to_mongodb FROM notifications
         TO mongodb_client COLLECTION 'retried_mongodb_{{test_id}}'

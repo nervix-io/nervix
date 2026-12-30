@@ -1,0 +1,94 @@
+BEGIN;
+
+CREATE SCHEMA replaced_reading (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  value I64
+);
+CREATE SCHEMA replaced_key (
+  branch_name STRING
+);
+CREATE SCHEMA replaced_total (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  samples I64,
+  total I64,
+  readings VEC<STRING>
+);
+
+CREATE WIRE JSON SCHEMA replaced_reading_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  value INTEGER
+);
+CREATE WIRE JSON SCHEMA replaced_total_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  samples INTEGER,
+  total INTEGER,
+  readings ARRAY
+);
+CREATE WIRE JSON CODEC replaced_reading_json
+  FROM WIRE SCHEMA replaced_reading_wire
+  TO SCHEMA replaced_reading;
+CREATE WIRE JSON CODEC replaced_total_json
+  FROM WIRE SCHEMA replaced_total_wire
+  TO SCHEMA replaced_total;
+
+CREATE PARAMETRIZER by_replaced_key SCHEMA replaced_key TTL 1h MAX BRANCHES 2 EVICT LRU;
+CREATE RELAY replaced_input SCHEMA replaced_reading PARAMETRIZED BY by_replaced_key CAPACITY 16;
+CREATE RELAY replaced_totals SCHEMA replaced_total PARAMETRIZED BY by_replaced_key CAPACITY 16;
+
+CREATE KAFKA CLIENT replaced_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  }
+  INGESTOR {
+    'session.timeout.ms' = '6000',
+    'heartbeat.interval.ms' = '500'
+  };
+CREATE KAFKA CLIENT replaced_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR reading_reader
+  FROM replaced_source TOPIC 'chaos_replaced_input' OFFSET BY CONSUMER GROUP 'chaos_replaced_readings' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING replaced_reading_json
+  TO replaced_input
+    INHERIT ALL
+    PARAMETRIZED BY by_replaced_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE WINDOW PROCESSOR replaced_window
+  FROM replaced_input
+  ATTACHED
+  WIDTH 3 MESSAGES
+  STEP 3 MESSAGES
+  PARAMETRIZED BY by_replaced_key
+  TO replaced_totals
+    SET event_id = last(input.event_id),
+        branch_name = last(input.branch_name),
+        sequence = last(input.sequence),
+        content = first(input.event_id),
+        samples = count(input.value),
+        total = sum(input.value),
+        readings = collect_vec(input.event_id);
+
+CREATE KAFKA TOPIC EMITTER totals_out
+  FROM replaced_totals
+  ATTACHED
+  TO replaced_destination TOPIC 'chaos_replaced_totals'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING replaced_total_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

@@ -56,11 +56,11 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{otlp_receiver.collector}}',
-        'protocol' = '<protocol>',
-        'headers' = 'authorization=Bearer%20token%2Cpart%3D1%25%2B+{{test_id}}',
-        'compression' = 'gzip',
-        'timeout_ms' = 5000
+        endpoint = '{{otlp_receiver.collector}}',
+        protocol = '<protocol>',
+        headers = 'authorization=Bearer%20token%2Cpart%3D1%25%2B+{{test_id}}',
+        compression = 'gzip',
+        timeout_ms = 5000
       };
       CREATE OTEL LOGS EMITTER retried_logs FROM events
         TO otel_main
@@ -168,9 +168,9 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{otlp_receiver.collector}}',
-        'protocol' = '<protocol>',
-        'timeout_ms' = 5000
+        endpoint = '{{otlp_receiver.collector}}',
+        protocol = '<protocol>',
+        timeout_ms = 5000
       };
       CREATE OTEL LOGS EMITTER otlp_logs FROM events
         TO otel_main MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
@@ -247,9 +247,9 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{otlp_receiver.collector}}',
-        'protocol' = '<protocol>',
-        'timeout_ms' = 5000
+        endpoint = '{{otlp_receiver.collector}}',
+        protocol = '<protocol>',
+        timeout_ms = 5000
       };
       CREATE OTEL <signal> EMITTER refused FROM events
         TO otel_main
@@ -338,9 +338,9 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{otlp_receiver.collector}}',
-        'protocol' = '<protocol>',
-        'timeout_ms' = 5000
+        endpoint = '{{otlp_receiver.collector}}',
+        protocol = '<protocol>',
+        timeout_ms = 5000
       };
       CREATE OTEL <signal> EMITTER isolated FROM events
         TO otel_main
@@ -430,9 +430,9 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{otlp_receiver.collector}}',
-        'protocol' = '<protocol>',
-        'timeout_ms' = 5000
+        endpoint = '{{otlp_receiver.collector}}',
+        protocol = '<protocol>',
+        timeout_ms = 5000
       };
       CREATE OTEL LOGS EMITTER authenticated_logs FROM events
         TO otel_main
@@ -501,9 +501,9 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{otlp_receiver.collector}}',
-        'protocol' = 'http/protobuf',
-        'timeout_ms' = 5000
+        endpoint = '{{otlp_receiver.collector}}',
+        protocol = 'http/protobuf',
+        timeout_ms = 5000
       };
       CREATE OTEL LOGS EMITTER bounded_logs FROM events
         TO otel_main
@@ -579,9 +579,9 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{otlp_receiver.collector}}',
-        'protocol' = 'http/protobuf',
-        'timeout_ms' = 5000
+        endpoint = '{{otlp_receiver.collector}}',
+        protocol = 'http/protobuf',
+        timeout_ms = 5000
       };
       CREATE OTEL LOGS EMITTER large_logs FROM events
         TO otel_main
@@ -637,9 +637,9 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{otlp_receiver.collector}}',
-        'protocol' = '<protocol>',
-        'timeout_ms' = 5000
+        endpoint = '{{otlp_receiver.collector}}',
+        protocol = '<protocol>',
+        timeout_ms = 5000
       };
       CREATE OTEL <signal> EMITTER retried_signal FROM events
         TO otel_main
@@ -712,9 +712,9 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{otlp_receiver.collector}}',
-        'protocol' = '<protocol>',
-        'timeout_ms' = 1000
+        endpoint = '{{otlp_receiver.collector}}',
+        protocol = '<protocol>',
+        timeout_ms = 1000
       };
       CREATE OTEL LOGS EMITTER timed_out_logs FROM events
         TO otel_main
@@ -771,9 +771,9 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{http_receiver.collector}}',
-        'protocol' = 'http/protobuf',
-        'timeout_ms' = 5000
+        endpoint = '{{http_receiver.collector}}',
+        protocol = 'http/protobuf',
+        timeout_ms = 5000
       };
       CREATE OTEL LOGS EMITTER hinted_logs FROM events
         TO otel_main
@@ -826,9 +826,9 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '{{otlp_receiver.collector}}',
-        'protocol' = 'grpc',
-        'timeout_ms' = 5000
+        endpoint = '{{otlp_receiver.collector}}',
+        protocol = 'grpc',
+        timeout_ms = 5000
       };
       CREATE OTEL LOGS EMITTER hinted_logs FROM events
         TO otel_main

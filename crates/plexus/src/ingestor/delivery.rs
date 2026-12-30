@@ -474,11 +474,35 @@ fn rate_limit_clause_for<'src>(
                 _,
             >(|_| (), parser.clone()))
         });
+    // A client producer has no per-row payload measure, so completion offers `PER` directly rather
+    // than `OF`, while an explicit `OF <measure>` is still parsed so `OF payload.rows` and
+    // `OF payload.bytes` are refused with their batch-level reason and non-batch measures still work.
+    let of_keyword =
+        if entity == IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer) {
+            select! { Token::Word(Word::KnownWord { iden: Identifier::Of, .. }) => () }.boxed()
+        } else {
+            kw(Identifier::Of).boxed()
+        };
     kw_phrase2(Identifier::Rate, Identifier::Limit)
         .ignore_then(rate_quantity("rate_limit_count"))
         .then(
-            kw(Identifier::Of)
+            of_keyword
                 .ignore_then(embedded_expression("rate_limit_measure"))
+                .try_map(move |measure, span| {
+                    let mut refusal = None;
+                    measure.visit_fields(&mut |field| {
+                        if refusal.is_none() && field.scope == nervix_models::FieldScope::Payload {
+                            refusal = nervix_models::rate_limit_batch_measure_refusal(
+                                entity,
+                                field.field.as_str(),
+                            );
+                        }
+                    });
+                    if let Some(reason) = refusal {
+                        return Err(Rich::custom(span, reason.to_owned()));
+                    }
+                    Ok(measure)
+                })
                 .or_not(),
         )
         .then_ignore(kw(Identifier::Per))

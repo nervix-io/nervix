@@ -362,7 +362,7 @@ impl CompiledStateTableFilter {
     ) -> error_stack::Result<JudgedChunk, StateTableFilterError> {
         let chunk = self.chunk(partition, columns, row_count)?;
         let charge = executor
-            .reserve(MemoryClass::Bulk, chunk.bytes())
+            .reserve(MemoryClass::Commands, chunk.bytes())
             .await
             .change_context(StateTableFilterError::Admission)?;
         let judged = chunk.judge(executor, charge, now).await?;
@@ -410,7 +410,7 @@ pub(in crate::runtime) struct FilterChunk<'a> {
 }
 
 impl FilterChunk<'_> {
-    /// The bulk memory the condition is evaluated within.
+    /// The memory the condition is evaluated within.
     pub(in crate::runtime) fn bytes(&self) -> u64 {
         self.batch.payload_bytes().unwrap_or(0).max(1)
     }

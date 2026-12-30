@@ -127,6 +127,8 @@ Feature: Decimal window aggregates and list functions
       """
       key={"tenant":"acme"} | "total":801.00 | "wide_total":600000000000000000000000000000000.900000 | "average":267.000000 | "wide_average":200000000000000000000000000000000.3000 | "avg_units":4.0000 | "lowest":100.00 | "highest":400.00 | "first_price":400.00 | "last_price":100.00 | "cheapest_id":"p4" | "priciest_id":"p2" | "prices_vec":[400.00,301.00,100.00] | "prices_arr":[400.00,301.00,100.00]
       """
+    # The aggregates can arrive before the window publishes the rows that its state read sees.
+    And within "30s" client "app" sees window "payment_window" hold 4 rows
     When client "app" submits this Plexus command request
       """
       SHOW WINDOW PROCESSOR payment_window STATE rows WHERE branch.tenant = 'beta' FORMAT JSON;

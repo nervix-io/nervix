@@ -95,7 +95,7 @@ grep -Fq 'NERVIX_NODE_MEMORY_LIMIT: 1GiB' "${chaos_dir}/compose.small-node.yaml"
 cat >"${tmp_dir}/metrics.txt" <<'EOF'
 # TYPE nervix_execution_memory_capacity_bytes gauge
 nervix_execution_memory_capacity_bytes{class="relay"} 67108864
-nervix_execution_memory_capacity_bytes{class="bulk"} 268435456
+nervix_execution_memory_capacity_bytes{class="commands"} 268435456
 nervix_execution_memory_reserved_bytes{class="relay"} 50331648
 nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="memory"} 7
 nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="memory"} 40

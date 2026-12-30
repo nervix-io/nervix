@@ -27,7 +27,7 @@ use arrow_array::{
     cast::AsArray as _,
     types::{TimestampNanosecondType, UInt64Type},
 };
-use nervix_execution::{CooperativeUnits, HeldLine};
+use nervix_execution::{CooperativeUnits, HeldLine, MemoryClass};
 
 use super::{
     frame::{CopiedBranch, CopiedRoute, CopyFrame},

@@ -24,8 +24,8 @@ Feature: ZeroMQ emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingress-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingress-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -37,9 +37,9 @@ Feature: ZeroMQ emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
         CREATE ZEROMQ PUSH EMITTER zeromq_notifications FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
@@ -123,9 +123,9 @@ Feature: ZeroMQ emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
         CREATE ZEROMQ PUSH EMITTER zeromq_notifications
         FROM notifications
@@ -182,10 +182,10 @@ Feature: ZeroMQ emission
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'connect_timeout_ms' = '1000',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        connect_timeout_ms = '1000',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 2s
@@ -234,11 +234,11 @@ Feature: ZeroMQ emission
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '16',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 1s MAX 2s
@@ -278,11 +278,11 @@ Feature: ZeroMQ emission
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = 'ipc:///nonexistent-{{test_id}}/push.sock',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = 'ipc:///nonexistent-{{test_id}}/push.sock',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '16',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 2s
@@ -326,9 +326,9 @@ Feature: ZeroMQ emission
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '1024'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '1024'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 2s
@@ -381,9 +381,9 @@ Feature: ZeroMQ emission
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '1024'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '1024'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 2s
@@ -434,11 +434,11 @@ Feature: ZeroMQ emission
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '1',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '1',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 1s MAX 2s
@@ -482,11 +482,11 @@ Feature: ZeroMQ emission
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '1',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '1',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 1s MAX 2s
@@ -536,9 +536,9 @@ Feature: ZeroMQ emission
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 1s MAX 2s
@@ -588,11 +588,11 @@ Feature: ZeroMQ emission
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '2000',
-        'max_connections' = '2',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '2000',
+        max_connections = '2',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 1s MAX 2s

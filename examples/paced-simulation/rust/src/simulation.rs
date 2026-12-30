@@ -324,6 +324,8 @@ pub(crate) fn outcome_of(outcome: &ProducerOutcome, row: u32) -> (OutcomeKind, &
                     (OutcomeKind::ProcessingFailed, failure.into())
                 }
                 ClientRowResult::Interrupted => (OutcomeKind::OutcomeUnknown, "interrupted"),
+                ClientRowResult::Throttled { .. } => (OutcomeKind::ProcessingFailed, "throttled"),
+                ClientRowResult::NotTaken => (OutcomeKind::NotAdmitted, "not_taken"),
             }
         }
         ProducerOutcome::OutcomeUnknown { cause, .. } => {

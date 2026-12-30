@@ -70,7 +70,7 @@ Feature: Attributing a quiesced backup cut's timeout
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api_client CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED

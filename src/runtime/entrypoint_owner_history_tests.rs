@@ -128,6 +128,7 @@ impl OwnedEntrypoint {
                 }),
                 Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named(ingestor.as_str()),
                     output_routes: with_inherit_all(ProcessorOutputs::single(named(
                         "notifications",

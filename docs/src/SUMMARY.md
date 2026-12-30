@@ -56,6 +56,7 @@
   - [Placement Policies](./placement.md)
   - [Sizing A Node](./sizing.md)
   - [Capacity Planning For Parametrized Graphs](./capacity-planning.md)
+  - [Planning Memory For A Graph](./memory-planning.md)
   - [Metrics And Observability](./metrics-and-observability.md)
   - [User-Defined Functions](./udfs.md)
     - [Roto Language Reference](./roto-language-reference.md)

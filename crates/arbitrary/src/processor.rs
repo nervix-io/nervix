@@ -50,6 +50,7 @@ impl Arbitrary<'_> {
         CreateJunction {
             error_arms: self.error_arms(),
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
@@ -98,6 +99,7 @@ impl Arbitrary<'_> {
         CreateDeduplicator {
             error_arms: self.error_arms(),
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
@@ -119,6 +121,7 @@ impl Arbitrary<'_> {
         CreateReingestor {
             error_arms: self.error_arms(),
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
@@ -137,6 +140,7 @@ impl Arbitrary<'_> {
         CreateCorrelator {
             error_arms: self.error_arms(),
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name: self.name(),
             left: self.processor_inputs(true),
             right: self.processor_inputs(true),
@@ -184,6 +188,7 @@ impl Arbitrary<'_> {
         CreateReorderer {
             error_arms: self.error_arms(),
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
@@ -206,6 +211,7 @@ impl Arbitrary<'_> {
         CreateWindowProcessor {
             error_arms: self.error_arms(),
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
@@ -401,6 +407,7 @@ impl Arbitrary<'_> {
         CreateWasmProcessor {
             error_arms: self.error_arms(),
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
@@ -431,6 +438,7 @@ impl Arbitrary<'_> {
     pub fn create_generator(&mut self) -> CreateGenerator {
         CreateGenerator {
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name: self.name(),
             materialized_relay: self.name(),
             parametrized_by: self.node_parametrization(),

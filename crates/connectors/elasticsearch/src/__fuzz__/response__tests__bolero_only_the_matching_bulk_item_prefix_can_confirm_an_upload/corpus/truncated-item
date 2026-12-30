@@ -1,0 +1,1 @@
+{"errors":false,"items":[{"create":{"_index":"readings","_id":"one","status":201,"result":"created","_shards":{"total":1,"successful":1,"failed":0}}},{"create":

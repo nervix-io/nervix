@@ -89,6 +89,7 @@ impl Arbitrary<'_> {
         let envelope = self.emitter_envelope_of(kind);
         CreateEmitter {
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name: self.name(),
             from: self.processor_inputs(true),
             instances: self.emitter_instances_of(kind),
@@ -366,48 +367,7 @@ impl Arbitrary<'_> {
                     client: self.name(),
                 }))
             }
-            EmitterEntityKind::Otel(OtelEmitterEntity::Logs) => {
-                let fields = defined_names(ConnectorKind::Otel)
-                    .values_for(kind)
-                    .assured("OTEL LOGS declares its closed VALUES")
-                    .shapes[0]
-                    .fields;
-                EmitterEntity::from(OtelLogsEmitter {
-                    mode: self.otel_logs_publication(),
-                    client: self.name(),
-                    mappings: self.otel_mappings(fields, false),
-                })
-            }
-            EmitterEntityKind::Otel(OtelEmitterEntity::Traces) => {
-                let fields = defined_names(ConnectorKind::Otel)
-                    .values_for(kind)
-                    .assured("OTEL TRACES declares its closed VALUES")
-                    .shapes[0]
-                    .fields;
-                EmitterEntity::from(OtelTracesEmitter {
-                    mode: self.otel_traces_publication(),
-                    client: self.name(),
-                    mappings: self.otel_mappings(fields, false),
-                })
-            }
-            EmitterEntityKind::Otel(OtelEmitterEntity::Metrics) => {
-                let metric = self.otel_metric();
-                let shapes = defined_names(ConnectorKind::Otel)
-                    .values_for(kind)
-                    .assured("OTEL METRICS declares its closed VALUES")
-                    .shapes;
-                let fields = match metric.kind {
-                    OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => shapes[0].fields,
-                    OtelMetricKind::Histogram { .. } => shapes[1].fields,
-                };
-                let mappings = self.otel_mappings(fields, metric.kind.is_delta());
-                EmitterEntity::from(OtelMetricsEmitter {
-                    mode: self.otel_metrics_publication(),
-                    client: self.name(),
-                    metric,
-                    mappings,
-                })
-            }
+            EmitterEntityKind::Otel(entity) => self.otel_emitter(entity),
             EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table) => {
                 EmitterEntity::ClickHouse(ClickHouseEmitter::Table(ClickHouseTableEmitter {
                     mode: self.clickhouse_table_publication(),
@@ -452,6 +412,36 @@ impl Arbitrary<'_> {
                     values,
                     conflict_action,
                 }))
+            }
+            EmitterEntityKind::Snowflake(SnowflakeEmitterEntity::Table) => {
+                EmitterEntity::Snowflake(SnowflakeEmitter::Table(SnowflakeTableEmitter {
+                    mode: self.snowflake_table_publication(),
+                    client: self.name(),
+                    table: self.snowflake_table_name(),
+                    values: self.value_mappings(1),
+                }))
+            }
+            EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::Index) => {
+                let mut retry_policy = self.emitter_retry_policy();
+                retry_policy.lost_in_flight = Some(self.entropy.pick([
+                    LostInFlightAction::Resend,
+                    LostInFlightAction::AssumeDelivered,
+                    LostInFlightAction::Fail,
+                ]));
+                let index = self.entropy.pick(["readings", "iot-sensors_01", "série"]);
+                EmitterEntity::Elasticsearch(ElasticsearchEmitter::Index(
+                    ElasticsearchIndexEmitter {
+                        client: self.name(),
+                        index: ElasticsearchIndexName::try_from(index)
+                            .verified("the generator supplies a concrete Elasticsearch index name"),
+                        document_id: self
+                            .entropy
+                            .flag()
+                            .then(|| ElasticsearchDocumentId::new(self.expression())),
+                        mode: ElasticsearchIndexPublishingMode::Ack { retry_policy },
+                        values: self.value_mappings(1),
+                    },
+                ))
             }
             EmitterEntityKind::Client(ClientEmitterEntity::Consumer) => {
                 EmitterEntity::Client(ClientEmitter::Consumer(ClientConsumerEmitter {
@@ -563,6 +553,55 @@ impl Arbitrary<'_> {
             });
         }
         mappings
+    }
+
+    /// An OTEL emitter of the requested entity, with a mapping of the closed names it declares.
+    fn otel_emitter(&mut self, entity: OtelEmitterEntity) -> EmitterEntity {
+        let kind = EmitterEntityKind::Otel(entity);
+        match entity {
+            OtelEmitterEntity::Logs => {
+                let fields = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL LOGS declares its closed VALUES")
+                    .shapes[0]
+                    .fields;
+                EmitterEntity::from(OtelLogsEmitter {
+                    mode: self.otel_logs_publication(),
+                    client: self.name(),
+                    mappings: self.otel_mappings(fields, false),
+                })
+            }
+            OtelEmitterEntity::Traces => {
+                let fields = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL TRACES declares its closed VALUES")
+                    .shapes[0]
+                    .fields;
+                EmitterEntity::from(OtelTracesEmitter {
+                    mode: self.otel_traces_publication(),
+                    client: self.name(),
+                    mappings: self.otel_mappings(fields, false),
+                })
+            }
+            OtelEmitterEntity::Metrics => {
+                let metric = self.otel_metric();
+                let shapes = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL METRICS declares its closed VALUES")
+                    .shapes;
+                let fields = match metric.kind {
+                    OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => shapes[0].fields,
+                    OtelMetricKind::Histogram { .. } => shapes[1].fields,
+                };
+                let mappings = self.otel_mappings(fields, metric.kind.is_delta());
+                EmitterEntity::from(OtelMetricsEmitter {
+                    mode: self.otel_metrics_publication(),
+                    client: self.name(),
+                    metric,
+                    mappings,
+                })
+            }
+        }
     }
 
     /// The mappings every OTEL signal shares, with an optional instrumentation scope.
@@ -812,5 +851,6 @@ publication_generators! {
     postgres_table_publication(arbitrary) -> PostgresTablePublishingMode for PostgresTableEmitter = [PostgresTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     mysql_table_publication(arbitrary) -> MySqlTablePublishingMode for MySqlTableEmitter = [MySqlTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     mongodb_collection_publication(arbitrary) -> MongoDbCollectionPublishingMode for MongoDbCollectionEmitter = [MongoDbCollectionPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    snowflake_table_publication(arbitrary) -> SnowflakeTablePublishingMode for SnowflakeTableEmitter = [SnowflakeTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     iceberg_table_publication(arbitrary) -> IcebergTablePublishingMode for IcebergTableEmitter = [IcebergTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
 }

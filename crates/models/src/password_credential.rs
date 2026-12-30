@@ -2,7 +2,7 @@
 //!
 //! Layer: vocabulary.
 //! - **Owns.** The current password profile, the passwords it admits and the validated stored
-//!   derivation cost.
+//!   derivation cost and the identity of an installed credential.
 //! - **Depends on.** Setting validation, fixed byte arrays and serialization.
 //! - **Must not know.** Cryptographic operations, authentication, executors or storage engines.
 
@@ -223,3 +223,66 @@ impl fmt::Debug for PasswordCredential {
 
 #[cfg(test)]
 mod tests;
+/// The applied Raft revision that installed an account's current credential.
+/// A fresh credential and each restore replacement take the revision of their own write.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct CredentialRevision(u64);
+
+impl CredentialRevision {
+    pub const fn at_revision(revision: u64) -> Self {
+        Self(revision)
+    }
+
+    pub const fn revision(self) -> u64 {
+        self.0
+    }
+
+    /// The verified credential can open a call. A continuing call must prove the credential that
+    /// opened its session, while a fresh sign-in can use any current credential.
+    pub fn matches(self, expected: Option<Self>) -> bool {
+        match expected {
+            Some(expected) => self == expected,
+            None => true,
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::CredentialRevision;
+
+    #[kani::proof]
+    fn a_continuing_call_requires_the_exact_credential_revision() {
+        let verified: u64 = kani::any();
+        let expected: Option<u64> = kani::any();
+        let credential = CredentialRevision::at_revision(verified);
+        let accepted = credential.matches(expected.map(CredentialRevision::at_revision));
+        assert_eq!(
+            accepted,
+            match expected {
+                Some(value) => u128::from(value) == u128::from(verified),
+                None => true,
+            }
+        );
+        kani::cover!(expected.is_none() && accepted, "fresh sign-in");
+        kani::cover!(
+            expected == Some(u64::MAX) && accepted,
+            "same revision at full width"
+        );
+        kani::cover!(
+            expected == Some(0) && verified == u64::MAX && !accepted,
+            "an earlier revision cannot continue"
+        );
+    }
+}

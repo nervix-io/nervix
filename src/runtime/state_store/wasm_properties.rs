@@ -125,44 +125,39 @@ fn bolero_stored_wasm_checkpoints_preserve_bytes_and_typed_placement() {
                     }
                 }
             }
-            let alpha = BranchKeyFingerprint::new([1; 32]);
-            let beta = BranchKeyFingerprint::new([2; 32]);
             let mut generations = WasmStateGenerations::first();
-            let initial = generations.of_branch(None);
-            let selected = generations.begin_branch(alpha);
+            let initial = generations.default_generation();
+            let selected = generations.begin_branch();
+            let beyond = WasmStateGeneration::try_from(u64::from(selected) + 1)
+                .assured("a generation after a bounded one is a generation");
             let identity = ScheduledStateIdentity {
                 inferencer_model: None,
                 schema_fingerprint: schema,
-                wasm_state_generations: Some(generations),
+                wasm_state_generations: Some(generations.clone()),
             };
-            for (branch, expected) in [
-                (None, initial),
-                (Some(&alpha), selected),
-                (Some(&beta), initial),
-            ] {
-                let state = RuntimeState::WasmProcessor {
+            assert_eq!(
+                identity.state_of(RuntimeStateKind::WasmProcessor),
+                Some(RuntimeState::WasmProcessor {
                     schema,
-                    generation: expected,
-                };
-                assert_eq!(
-                    identity.state_of(RuntimeStateKind::WasmProcessor, branch),
-                    Some(state)
-                );
-                assert!(identity.names(state, branch));
+                    generation: initial,
+                })
+            );
+            for generation in [initial, selected] {
+                assert!(identity.names(RuntimeState::WasmProcessor { schema, generation }));
             }
-            assert!(!identity.names(
-                RuntimeState::WasmProcessor {
-                    schema,
-                    generation: initial
-                },
-                Some(&alpha)
-            ));
+            assert!(!identity.names(RuntimeState::WasmProcessor {
+                schema,
+                generation: beyond,
+            }));
+            assert_eq!(generations.of_branch(None), initial);
+            assert_eq!(generations.of_branch(Some(selected)), selected);
+            assert_eq!(generations.of_branch(Some(beyond)), initial);
             let absent = ScheduledStateIdentity {
                 inferencer_model: None,
                 schema_fingerprint: schema,
                 wasm_state_generations: None,
             };
-            assert_eq!(absent.state_of(RuntimeStateKind::WasmProcessor, None), None);
+            assert_eq!(absent.state_of(RuntimeStateKind::WasmProcessor), None);
         });
 }
 

@@ -3,11 +3,12 @@
 //! Layer: data plane.
 //! - **Owns.** The originator a running unit holds, its replacement by a rebind of the offsets that
 //!   keeps the unit running, what becomes of a commit such a rebind overtakes, and the end of a
-//!   commit's wait for its replicas once the schedule took the unit from its node.
+//!   commit's wait for its replicas once the schedule took the unit from its node, dropped the unit
+//!   or its domain, or ended its domain by an enforced stop.
 //! - **Depends on.** The offset state's originators and quorum wait, the assignment they are
-//!   granted under, and publication and cancellation primitives.
-//! - **Must not know.** Which unit runs where, how a node learns that it lost one, why its offsets
-//!   are rebound, brokers, graph scheduling, Plexus or transfer framing.
+//!   granted under, and publication and watch primitives.
+//! - **Must not know.** Which unit runs where, how a node learns that it lost or dropped one, why
+//!   its offsets are rebound, brokers, graph scheduling, Plexus or transfer framing.
 
 #![cfg_attr(
     nervix_lint,
@@ -15,15 +16,37 @@
 )]
 
 use error_stack::Report;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::DomainOffsetPosition;
 use nervix_primitives::{
     publication::ArcSwap,
-    sync::{CancellationToken, StdArc},
+    sync::{StdArc, watch},
 };
 
 use super::{
     KafkaOffsetStateOriginator, RuntimeStatePlacement, StateAuthorityError, StateReplicationError,
 };
+
+/// Why a running unit's commits stop waiting for their replicas to confirm a position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum OffsetReplicaWaitEnd {
+    /// The schedule took the unit from this node, so its replicas follow another owner or none.
+    Superseded,
+    /// The ingestor or its domain was dropped, so nobody reads on from its position.
+    Dropped,
+    /// An enforced stop reached its deadline while this node still owns the unit.
+    StopEnforced,
+}
+
+impl OffsetReplicaWaitEnd {
+    fn into_error(self, placement: RuntimeStatePlacement) -> StateReplicationError {
+        match self {
+            Self::Superseded => StateReplicationError::Superseded { placement },
+            Self::Dropped => StateReplicationError::Dropped { placement },
+            Self::StopEnforced => StateReplicationError::StopEnforced { placement },
+        }
+    }
+}
 
 /// The originator one running ingestor unit commits its domain offsets through.
 ///
@@ -37,9 +60,10 @@ pub(in crate::runtime) struct UnitOffsetOriginator {
     placement: RuntimeStatePlacement,
     /// Replaced only by a rebind of the offsets, for as long as the unit runs.
     originator: ArcSwap<KafkaOffsetStateOriginator>,
-    /// Given once the unit stops because the schedule took it from this node. It stays given, so a
-    /// commit the unit makes as it closes finds it too.
-    lost: CancellationToken,
+    /// Published once the unit stops for a cause whose replica confirmations will never come or are
+    /// no longer waited for. It stays published, so a commit the unit makes as it closes finds it
+    /// too.
+    wait_end: watch::Sender<Option<OffsetReplicaWaitEnd>>,
 }
 
 /// A position a running unit committed.
@@ -55,7 +79,7 @@ impl UnitOffsetOriginator {
         Self {
             placement: originator.placement().clone(),
             originator: ArcSwap::from_pointee(originator),
-            lost: CancellationToken::new(),
+            wait_end: watch::Sender::new(None),
         }
     }
 
@@ -74,12 +98,18 @@ impl UnitOffsetOriginator {
     }
 
     /// Ends the wait of every commit of the unit for its replicas, of the one under way and of each
-    /// later one: the schedule took the unit from this node, so they confirm nothing more to it.
+    /// later one, recording `reason` when no earlier reason already ended those waits.
     ///
     /// The unit is told to stop before this. The source takes a commit that ends here for one that
     /// failed, and a source that went on would deliver the record again.
-    pub(in crate::runtime) fn end_waits_for_replicas(&self) {
-        self.lost.cancel();
+    pub(in crate::runtime) fn end_waits_for_replicas(&self, reason: OffsetReplicaWaitEnd) {
+        self.wait_end.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(reason);
+            true
+        });
     }
 
     /// Waits until as many replicas as the offsets' assignment requires hold what the unit
@@ -92,19 +122,20 @@ impl UnitOffsetOriginator {
         committed: &CommittedUnitOffset,
     ) -> error_stack::Result<(), StateReplicationError> {
         let offsets = committed.originator.read();
-        nervix_primitives::select! {
+        let mut wait_end = self.wait_end.subscribe();
+        let reason = nervix_primitives::select! {
             biased;
             () = offsets.wait_for_replica_quorum(committed.lsm) => return Ok(()),
-            () = self.lost.cancelled() => {}
-        }
+            ended = wait_end.wait_for(Option::is_some) => (*ended
+                .assured("the originator keeps its wait-end watch for as long as the wait runs"))
+                .assured("wait_for completes only once a wait-end reason is published"),
+        };
         // The wait for the replicas can give up its turn before it looks at them. What they hold by
         // now decides the commit all the same.
         if offsets.has_replica_quorum(committed.lsm) {
             return Ok(());
         }
-        Err(Report::new(StateReplicationError::Superseded {
-            placement: self.placement.clone(),
-        }))
+        Err(Report::new(reason.into_error(self.placement.clone())))
     }
 
     /// Record `position` under the originator the unit holds, or under its successor when a rebind
@@ -156,7 +187,6 @@ mod tests {
     use std::{pin::pin, time::Duration};
 
     use futures_util::{FutureExt as _, poll};
-    use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{ClusterNodeName, DomainName, ModelKind, ModelName};
     use nervix_primitives::sync::Arc;
 
@@ -352,7 +382,7 @@ mod tests {
             "a unit its node keeps waits for its replica"
         );
 
-        unit.end_waits_for_replicas();
+        unit.end_waits_for_replicas(OffsetReplicaWaitEnd::Superseded);
         let unconfirmed = nervix_primitives::time::timeout(Duration::from_secs(2), waiting)
             .await
             .assured("the wait ends without the replica")
@@ -383,12 +413,83 @@ mod tests {
         state
             .replication()
             .record(&confirming_node(), committed.lsm);
-        unit.end_waits_for_replicas();
+        unit.end_waits_for_replicas(OffsetReplicaWaitEnd::Superseded);
         let ended = unit
             .wait_for_replicas(&committed)
             .now_or_never()
             .assured("the replica holds the position");
         assert!(ended.is_ok());
+    }
+
+    fn matches_reason(error: &StateReplicationError, reason: OffsetReplicaWaitEnd) -> bool {
+        match reason {
+            OffsetReplicaWaitEnd::Superseded => {
+                matches!(error, StateReplicationError::Superseded { .. })
+            }
+            OffsetReplicaWaitEnd::Dropped => {
+                matches!(error, StateReplicationError::Dropped { .. })
+            }
+            OffsetReplicaWaitEnd::StopEnforced => {
+                matches!(error, StateReplicationError::StopEnforced { .. })
+            }
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_drop_or_enforced_stop_ends_unconfirmed_waits_with_its_own_reason_and_keeps_confirmed_positions()
+     {
+        for reason in [
+            OffsetReplicaWaitEnd::Dropped,
+            OffsetReplicaWaitEnd::StopEnforced,
+        ] {
+            let (state, unit) = running_unit_under(confirmed_by(&confirming_node()));
+            let committed = unit
+                .apply_committed_offset(&next_offset(4))
+                .assured("the unit commits under the binding it started with");
+            let mut waiting = pin!(unit.wait_for_replicas(&committed));
+            assert!(
+                poll!(waiting.as_mut()).is_pending(),
+                "an owned unit waits for its replica before {reason:?}"
+            );
+
+            unit.end_waits_for_replicas(reason);
+            // A second mark with another reason never overwrites the first cause.
+            unit.end_waits_for_replicas(OffsetReplicaWaitEnd::Superseded);
+            let unconfirmed = nervix_primitives::time::timeout(Duration::from_secs(2), waiting)
+                .await
+                .assured("the wait ends without the replica")
+                .err()
+                .assured("nobody confirmed the position");
+            assert!(
+                matches_reason(unconfirmed.current_context(), reason),
+                "expected {reason:?}, got {:?}",
+                unconfirmed.current_context()
+            );
+
+            // A later commit during close ends immediately with the same reason unless confirmed.
+            let late_unconfirmed = unit
+                .apply_committed_offset(&next_offset(5))
+                .assured("the node still originates the offsets until the unit ended");
+            let late_err = unit
+                .wait_for_replicas(&late_unconfirmed)
+                .now_or_never()
+                .assured("a later wait ends at once")
+                .err()
+                .assured("nobody confirmed the later position");
+            assert!(matches_reason(late_err.current_context(), reason));
+
+            let late_confirmed = unit
+                .apply_committed_offset(&next_offset(6))
+                .assured("the node still originates the offsets until the unit ended");
+            state
+                .replication()
+                .record(&confirming_node(), late_confirmed.lsm);
+            let confirmed = unit
+                .wait_for_replicas(&late_confirmed)
+                .now_or_never()
+                .assured("a position the replica holds finishes at once");
+            assert!(confirmed.is_ok());
+        }
     }
 
     #[cfg(feature = "shuttle")]
@@ -491,13 +592,14 @@ mod tests {
             holding == replicas.len()
         }
 
-        /// A unit's commits wait for its one replica while the node stops the unit, because another
-        /// node took it over. The replica still reports the first position, which it was offered
-        /// before. It follows the new owner by then and reports nothing about the second.
+        /// A unit's commits wait for its one replica while the node stops the unit for `reason`.
+        /// The replica still reports the first position, which it was offered before, and reports
+        /// nothing about the second.
         ///
         /// Both commits end, although no replica ever answers the second. A commit ends confirmed
-        /// whenever the replica held its position before the wait, and never without that replica.
-        fn a_stop_meets_the_commits_that_wait_for_their_replica() {
+        /// whenever the replica held its position before the wait, never without that replica, and
+        /// every unconfirmed ending carries `reason`'s typed error.
+        fn a_stop_meets_the_commits_that_wait_for_their_replica(reason: OffsetReplicaWaitEnd) {
             shuttle::future::block_on(async {
                 let (state, unit) = running_unit_under(confirmed_by(&confirming_node()));
                 let committing = nervix_primitives::task::spawn({
@@ -510,7 +612,18 @@ mod tests {
                                 .apply_committed_offset(&next_offset(offset))
                                 .assured("the node originates the offsets until the unit ended");
                             let held_before = is_held(&state, committed.lsm);
-                            let confirmed = unit.wait_for_replicas(&committed).await.is_ok();
+                            let outcome = unit.wait_for_replicas(&committed).await;
+                            let confirmed = match &outcome {
+                                Ok(()) => true,
+                                Err(report) => {
+                                    assert!(
+                                        matches_reason(report.current_context(), reason),
+                                        "expected {reason:?}, got {:?}",
+                                        report.current_context()
+                                    );
+                                    false
+                                }
+                            };
                             assert!(
                                 confirmed || !held_before,
                                 "the confirmation of {offset} was dropped"
@@ -523,7 +636,7 @@ mod tests {
                     }
                 });
                 let stopping = nervix_primitives::task::spawn(async move {
-                    unit.end_waits_for_replicas();
+                    unit.end_waits_for_replicas(reason);
                 });
                 state.replication().record(&confirming_node(), 1);
                 stopping.await.assured(MODEL_TASK_JOINS);
@@ -535,7 +648,26 @@ mod tests {
         /// never passes for the confirmation of a replica and never drops one that arrived.
         #[test]
         fn shuttle_a_stop_ends_every_wait_of_a_unit_another_node_took_over() {
-            check_interleavings(a_stop_meets_the_commits_that_wait_for_their_replica);
+            check_interleavings(|| {
+                a_stop_meets_the_commits_that_wait_for_their_replica(
+                    OffsetReplicaWaitEnd::Superseded,
+                );
+            });
+        }
+
+        /// Dropping a unit or ending its domain by an enforced stop ends every replica wait with
+        /// its own typed reason, never losing a registration race, never passing an unconfirmed
+        /// position for confirmed, and never dropping a confirmation that already arrived.
+        #[test]
+        fn shuttle_a_drop_or_enforced_stop_ends_every_wait_of_a_unit() {
+            for reason in [
+                OffsetReplicaWaitEnd::Dropped,
+                OffsetReplicaWaitEnd::StopEnforced,
+            ] {
+                check_interleavings(move || {
+                    a_stop_meets_the_commits_that_wait_for_their_replica(reason);
+                });
+            }
         }
     }
 }

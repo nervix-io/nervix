@@ -676,7 +676,7 @@ Feature: The rows a reorderer holds survive the loss of its server
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT stuck_api CONFIG {
-        'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.stuck}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER called FROM calls
         ATTACHED

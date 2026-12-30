@@ -20,8 +20,8 @@ use strum::AsRefStr;
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
@@ -61,6 +61,7 @@ impl OtelMappings {
             attributes: &self.attributes,
             resource: &self.resource,
             labels: &[],
+            document_id: None,
         }
     }
 }
@@ -250,12 +251,19 @@ const METRIC: OptionDeclaration = OptionDeclaration {
 )]
 pub const OTEL_EXPORT_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// The buffer that holds one Export request while it is sent.
+pub const OTEL_EXPORT_REQUEST: BufferName = BufferName::new("export_request");
+/// The buffer that holds the answer of an OTLP/HTTP Export.
+pub const OTEL_EXPORT_RESPONSE: BufferName = BufferName::new("export_response");
+
 /// What the connector of a OTEL holds and how long it waits.
 const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
     // BATCH is required, so every Export request is divided at the emitter's MAX SIZE: a
     // candidate above it is halved, and a record that alone exceeds it is rejected.
     buffers: &[
         DeclaredBuffer {
+            name: OTEL_EXPORT_REQUEST,
+            counting: BufferCounting::Measured,
             holds: "one Export request while it is sent: its converted records and their protobuf \
                     encoding, at most BATCH MAX SIZE encoded bytes",
             bound: BufferBound::Bounded {
@@ -265,6 +273,8 @@ const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
+            name: OTEL_EXPORT_RESPONSE,
+            counting: BufferCounting::Measured,
             holds: "an OTLP/HTTP Export response, read as it arrives, including after \
                     decompression",
             bound: BufferBound::Bounded {
@@ -273,6 +283,8 @@ const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("grpc_response"),
+            counting: BufferCounting::Unknown,
             holds: "a decoded OTLP/gRPC Export response, including after decompression",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Bytes(OTEL_EXPORT_RESPONSE_BYTES),

@@ -25,68 +25,68 @@ Feature: Emitter batching configuration
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
 
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576 };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { addr = 'pulsar://127.0.0.1:6650', max_message_size = 1048576 };
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = 'amqp://guest:guest@127.0.0.1:5672/%2f'
+        addr = 'amqp://guest:guest@127.0.0.1:5672/%2f'
       };
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = 'redis://127.0.0.1:6379/'
+        addr = 'redis://127.0.0.1:6379/'
       };
       CREATE MQTT CLIENT mqtt_main CONFIG {
-        'addr' = 'mqtt://127.0.0.1:1883',
-        'client_id' = 'emitter-batching-{{test_id}}'
+        addr = 'mqtt://127.0.0.1:1883',
+        client_id = 'emitter-batching-{{test_id}}'
       };
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:4222', max_message_size = 1048576 };
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = 'tcp://127.0.0.1:63002',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:63002',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:9324',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = 'http://127.0.0.1:9324',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = 'http://public@127.0.0.1:8000/1',
-        'timeout_ms' = 5000
+        dsn = 'http://public@127.0.0.1:8000/1',
+        timeout_ms = 5000
       };
       CREATE SYSLOG CLIENT syslog_main CONFIG {
-        'protocol' = 'udp',
-        'addr' = '127.0.0.1:5514'
+        protocol = 'udp',
+        addr = '127.0.0.1:5514'
       };
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:4317',
-        'protocol' = 'grpc',
-        'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:4317',
+        protocol = 'grpc',
+        timeout_ms = 5000
       };
       CREATE CLICKHOUSE CLIENT clickhouse_main CONFIG {
-        'addr' = 'http://127.0.0.1:8123',
-        'user' = 'default',
-        'password' = 'nervix',
-        'timeout_ms' = '5000'
+        addr = 'http://127.0.0.1:8123',
+        user = 'default',
+        password = 'nervix',
+        timeout_ms = '5000'
       };
       CREATE POSTGRES CLIENT postgres_main POOL SIZE MIN 2 MAX 8 CONFIG {
-        'addr' = 'postgresql://postgres:nervix@127.0.0.1:5432/postgres?sslmode=disable'
+        addr = 'postgresql://postgres:nervix@127.0.0.1:5432/postgres?sslmode=disable'
       };
       CREATE MYSQL CLIENT mysql_main POOL SIZE MIN 2 MAX 8 CONFIG {
-        'addr' = 'mysql://nervix:nervix@127.0.0.1:3306/nervix'
+        addr = 'mysql://nervix:nervix@127.0.0.1:3306/nervix'
       };
       CREATE MONGODB CLIENT mongodb_main POOL SIZE MIN 2 MAX 8 CONFIG {
-        'addr' = 'mongodb://127.0.0.1:27017',
-        'database' = 'nervix'
+        addr = 'mongodb://127.0.0.1:27017',
+        database = 'nervix'
       };
       CREATE S3 CLIENT object_store CONFIG {
-        'endpoint' = 'http://127.0.0.1:9000',
-        'region' = 'us-east-1',
-        'access_key_id' = 'test',
-        'secret_access_key' = 'test',
-        'path_style_access' = true
+        endpoint = 'http://127.0.0.1:9000',
+        region = 'us-east-1',
+        access_key_id = 'test',
+        secret_access_key = 'test',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = 'http://127.0.0.1:8181',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = 'http://127.0.0.1:8181',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
 
       CREATE KAFKA TOPIC EMITTER kafka_single FROM outgoing
@@ -283,9 +283,9 @@ Feature: Emitter batching configuration
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms
@@ -373,13 +373,13 @@ Feature: Emitter batching configuration
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:4317',
-        'protocol' = 'grpc',
-        'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:4317',
+        protocol = 'grpc',
+        timeout_ms = 5000
       };
       CREATE MONGODB CLIENT mongodb_main POOL SIZE MIN 1 MAX 2 CONFIG {
-        'addr' = 'mongodb://127.0.0.1:27017',
-        'database' = 'nervix'
+        addr = 'mongodb://127.0.0.1:27017',
+        database = 'nervix'
       };
       CREATE MONGODB COLLECTION EMITTER row_emitter FROM outgoing
         TO mongodb_main COLLECTION 'batching_rows'
@@ -439,15 +439,15 @@ Feature: Emitter batching configuration
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:9324',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = 'http://127.0.0.1:9324',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
-      CREATE SENTRY CLIENT sentry_main CONFIG { 'dsn' = 'http://public@127.0.0.1:8000/1', 'timeout_ms' = 5000 };
+      CREATE SENTRY CLIENT sentry_main CONFIG { dsn = 'http://public@127.0.0.1:8000/1', timeout_ms = 5000 };
       CREATE MONGODB CLIENT mongodb_main POOL SIZE MIN 1 MAX 2 CONFIG {
-        'addr' = 'mongodb://127.0.0.1:27017',
-        'database' = 'nervix'
+        addr = 'mongodb://127.0.0.1:27017',
+        database = 'nervix'
       };
       """
     When these Plexus commands fail with "<diagnostic>"

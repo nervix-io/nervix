@@ -15,8 +15,8 @@ use nervix_connector::{
     IngestorHostServices, OutwardTlsPolicy, SessionRetirement, UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
-use nervix_execution::{Executor, HeldLine};
-use nervix_models::{ConnectorEvent, DeclaredEvents, HeldMemoryHolder};
+use nervix_execution::{Executor, HeldLine, HeldMemory};
+use nervix_models::{BufferName, ConnectorEvent, DeclaredEvents, HeldMemoryHolder};
 use nervix_primitives::sync::{
     Arc, CancellationToken, StdArc,
     atomic::{AtomicU64, Ordering},
@@ -36,6 +36,8 @@ pub struct IngestorHostObservations {
     pub reported_errors: Vec<String>,
     /// How often the connector recorded each event its entity declares.
     pub events: BTreeMap<ConnectorEvent, u64>,
+    /// What the connector counts now in each buffer it took a line for, in bytes.
+    pub counted_buffers: BTreeMap<BufferName, u64>,
 }
 
 /// A test host for one ingestor connector instance.
@@ -57,6 +59,8 @@ pub struct FakeIngestorHost {
     events: BTreeMap<ConnectorEvent, Arc<AtomicU64>>,
     instance_end: CancellationToken,
     observations: Arc<Mutex<IngestorHostObservations>>,
+    /// Where each buffer the connector took a line for counts, within the executor's memory.
+    buffers: Arc<Mutex<BTreeMap<BufferName, HeldMemory>>>,
 }
 
 impl Default for FakeIngestorHost {
@@ -73,6 +77,7 @@ impl Default for FakeIngestorHost {
             events: BTreeMap::new(),
             instance_end: CancellationToken::new(),
             observations: Arc::new(Mutex::new(IngestorHostObservations::default())),
+            buffers: Arc::default(),
         }
     }
 }
@@ -174,6 +179,14 @@ impl FakeIngestorHost {
             .iter()
             .map(|(event, counter)| (*event, counter.load(Ordering::Relaxed)))
             .collect();
+        for (buffer, memory) in &*self.buffers.lock() {
+            let counted = memory
+                .account()
+                .verified("the host opened an account for every buffer it keeps here");
+            observations
+                .counted_buffers
+                .insert(*buffer, counted.own_bytes);
+        }
         observations
     }
 }
@@ -247,10 +260,20 @@ impl IngestorHostServices for FakeIngestorHost {
             .clone()
     }
 
-    fn held_buffer_line(&self) -> Option<HeldLine> {
-        self.executor
-            .as_ref()
-            .map(|executor| executor.held_memory().line(HeldMemoryHolder::Ingest))
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "one fake ingestor host's buffer accounts",
+            bound = "one synchronous lookup or insertion; no guard crosses await",
+            reason = "the harness counts each buffer by itself before its test inspects it"
+        )
+    )]
+    fn held_buffer_line(&self, buffer: BufferName) -> Option<HeldLine> {
+        let node = self.executor.as_ref()?.held_memory();
+        let mut buffers = self.buffers.lock();
+        let counted = buffers.entry(buffer).or_insert_with(|| node.open_account());
+        Some(counted.line(HeldMemoryHolder::Ingest))
     }
 
     fn dns(&self) -> Option<DnsResolver> {

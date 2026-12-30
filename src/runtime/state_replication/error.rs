@@ -78,6 +78,10 @@ pub(crate) enum StateReplicationError {
     ReplaceKafkaOffsets { placement: RuntimeStatePlacement },
     #[error("this node no longer holds the lifetime or ownership of {placement}")]
     Superseded { placement: RuntimeStatePlacement },
+    #[error("the unit of {placement} was dropped")]
+    Dropped { placement: RuntimeStatePlacement },
+    #[error("an enforced stop ended the wait for replicas of {placement}")]
+    StopEnforced { placement: RuntimeStatePlacement },
 }
 
 impl StateReplicationError {
@@ -159,13 +163,27 @@ mod tests {
         );
         assert_eq!(
             StateReplicationError::CommitKafkaOffset {
-                placement,
+                placement: placement.clone(),
                 topic: "events".to_owned(),
                 partition: 0,
                 next_offset: 14,
             }
             .to_string(),
             expected
+        );
+        assert_eq!(
+            StateReplicationError::Dropped {
+                placement: placement.clone(),
+            }
+            .to_string(),
+            format!("the unit of {placement} was dropped")
+        );
+        assert_eq!(
+            StateReplicationError::StopEnforced {
+                placement: placement.clone(),
+            }
+            .to_string(),
+            format!("an enforced stop ended the wait for replicas of {placement}")
         );
     }
 
@@ -224,7 +242,17 @@ mod tests {
             request()
         )));
         assert!(!StateReplicationError::declines_later_offers(&Report::new(
-            StateReplicationError::Superseded { placement }
+            StateReplicationError::Superseded {
+                placement: placement.clone(),
+            }
+        )));
+        assert!(!StateReplicationError::declines_later_offers(&Report::new(
+            StateReplicationError::Dropped {
+                placement: placement.clone(),
+            }
+        )));
+        assert!(!StateReplicationError::declines_later_offers(&Report::new(
+            StateReplicationError::StopEnforced { placement }
         )));
     }
 }

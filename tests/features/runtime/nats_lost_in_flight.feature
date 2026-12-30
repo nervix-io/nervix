@@ -31,8 +31,8 @@ Feature: A Core NATS publisher chooses what to do when its connection breaks dur
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
         FLUSH IMMEDIATE;
       CREATE NATS CLIENT nats_out CONFIG {
-        'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1048576,
-        'timeout_ms' = '60000'
+        addr = '{{nats_controlled_addr}}', max_message_size = 1048576,
+        timeout_ms = '60000'
       };
       """
     And NATS subject "nats_loss_out_{{test_id}}" is observed

@@ -193,6 +193,7 @@ fn notification_schedule(domain: &DomainName, relay: Option<bool>) -> ScheduledD
         )));
         nodes.push(scheduled_model(nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named("notifications"),
             schema,
             buffer: nonzero!(2usize),

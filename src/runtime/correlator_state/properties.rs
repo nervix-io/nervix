@@ -20,9 +20,12 @@ use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::CheckpointLineage;
 
 use super::{
-    cases::{Branch, Correlator, Waiting, assert_nothing_reserved, generated_executor, staging_in},
+    cases::{
+        Branch, Correlator, Waiting, assert_copy_room_returned, generated_executor, staging_in,
+    },
     *,
 };
+use crate::runtime::snapshot_staging::LaidOutCheckpoint as _;
 
 /// A branch of a generated correlator that published the records its arrivals left waiting.
 struct PublishedBranch {
@@ -224,13 +227,29 @@ fn bolero_saved_copies_restore_every_waiting_record() {
                             .await
                             .assured("the records were just saved whole");
                         let directory = tempfile::tempdir().assured("the staging directory opens");
-                        let staged = whole
-                            .stage(
-                                &published.executor,
-                                &staging_in(&directory, &published.executor),
-                            )
+                        let staging = staging_in(&directory, &published.executor);
+                        let planned = whole
+                            .plan(&published.executor)
                             .await
-                            .assured("a generated copy fits the staging quota");
+                            .assured("a generated copy lays out");
+                        let mut writer = staging
+                            .reserve(planned.bound())
+                            .await
+                            .assured("a generated copy fits the staging quota")
+                            .open()
+                            .await
+                            .assured("the staging file opens");
+                        crate::runtime::snapshot_staging::LaidOutCheckpoint::write_into(
+                            &planned,
+                            &mut writer,
+                            &published.executor,
+                        )
+                        .await
+                        .assured("the planned copy writes");
+                        let staged = writer
+                            .finish_written(&published.executor)
+                            .await
+                            .assured("the staged copy finishes");
                         let staged = std::fs::read(staged.path()).assured("the staged copy reads");
                         assert_eq!(staged, copy.payload, "a copy has one form");
                     }
@@ -256,7 +275,7 @@ fn bolero_saved_copies_restore_every_waiting_record() {
 
                 let executor = published.executor.clone();
                 drop((restored, saved, published));
-                assert_nothing_reserved(&executor);
+                assert_copy_room_returned(&executor, 0);
                 assert_eq!(executor.held_memory().report().total_bytes, 0);
             });
         });
@@ -278,13 +297,14 @@ fn bolero_malformed_saved_copies_are_refused_whole() {
                 let mut framed = copy.payload[..8].to_vec();
                 framed.extend_from_slice(bytes);
                 let damaged = damaged(&mut arbitrary, copy.payload);
+                let data_before = published.executor.data_memory().total_bytes;
                 published
                     .assert_refused_or_canonical(damaged, copy.lsm)
                     .await;
                 published
                     .assert_refused_or_canonical(framed, copy.lsm)
                     .await;
-                assert_nothing_reserved(&published.executor);
+                assert_copy_room_returned(&published.executor, data_before);
             });
         });
 }

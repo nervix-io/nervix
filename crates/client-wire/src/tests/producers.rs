@@ -147,6 +147,7 @@ fn a_row_part_with_duplicate_indices_decodes_as_a_typed_wire_error() {
             row: 0,
             result: Some(wire::SubmissionRowResult::Interrupted),
             message: Some(message),
+            retry_after_nanos: None,
         },
     );
     let incomplete = builder.create_vector(&[entry, entry]);
@@ -171,6 +172,146 @@ fn a_row_part_with_duplicate_indices_decodes_as_a_typed_wire_error() {
             ..
         }
     ));
+}
+
+#[test]
+fn throttled_and_not_taken_row_results_round_trip_and_refuse_invalid_combinations() {
+    let row_count = NonZeroU32::new(6).assured("six rows");
+    let rows = ClientSubmissionRows {
+        row_count,
+        incomplete: vec![
+            ClientRowOutcome {
+                row: 1,
+                result: ClientRowResult::Throttled {
+                    retry_after: nervix_models::DurationValue::from_nanoseconds(0),
+                },
+            },
+            ClientRowOutcome {
+                row: 2,
+                result: ClientRowResult::Throttled {
+                    retry_after: nervix_models::DurationValue::from_nanoseconds(250_000_000),
+                },
+            },
+            ClientRowOutcome {
+                row: 4,
+                result: ClientRowResult::NotTaken,
+            },
+            ClientRowOutcome {
+                row: 5,
+                result: ClientRowResult::NotTaken,
+            },
+        ],
+    };
+    let parts = SubmissionRowsParts::new(rows.clone(), limits())
+        .assured("throttled and not-taken rows split cleanly")
+        .collect::<Vec<_>>();
+    let mut assembly: Option<SubmissionRowsAssembly> = None;
+    for part in parts {
+        let ReplyDelivery::Frame(frame) = reply(ReplyBody::SubmissionRowsPart(Box::new(part)))
+            .encode(&limits())
+            .assured("part encodes")
+        else {
+            panic!("row part fits one frame");
+        };
+        let verified = frame.verify(&limits()).assured("frame verifies");
+        let ServerMessage::Reply(Reply {
+            body: ReplyBody::SubmissionRowsPart(decoded),
+            ..
+        }) = ServerMessage::decode(&verified).assured("frame decodes")
+        else {
+            panic!("expected SubmissionRowsPart");
+        };
+        match &mut assembly {
+            None => {
+                assembly = Some(
+                    SubmissionRowsAssembly::start(*decoded, row_count)
+                        .assured("first part starts assembly"),
+                );
+            }
+            Some(assembly) => assembly.append(*decoded).assured("next part appends"),
+        }
+    }
+    assert_eq!(
+        assembly.and_then(SubmissionRowsAssembly::finish),
+        Some(rows)
+    );
+
+    // Malformed: Throttled without retry_after_nanos, with negative retry_after_nanos, or with a
+    // non-empty message; NotTaken with a message or with retry_after_nanos; Rejected with
+    // retry_after_nanos.
+    for (result, msg, retry_after_nanos, expected_field) in [
+        (
+            wire::SubmissionRowResult::Throttled,
+            "",
+            None,
+            "SubmissionRowOutcome.retry_after_nanos",
+        ),
+        (
+            wire::SubmissionRowResult::Throttled,
+            "",
+            Some(-1),
+            "SubmissionRowOutcome.retry_after_nanos",
+        ),
+        (
+            wire::SubmissionRowResult::Throttled,
+            "unexpected",
+            Some(10),
+            "SubmissionRowOutcome.message",
+        ),
+        (
+            wire::SubmissionRowResult::NotTaken,
+            "unexpected",
+            None,
+            "SubmissionRowOutcome.message",
+        ),
+        (
+            wire::SubmissionRowResult::NotTaken,
+            "",
+            Some(10),
+            "SubmissionRowOutcome.retry_after_nanos",
+        ),
+        (
+            wire::SubmissionRowResult::Rejected,
+            "bad",
+            Some(10),
+            "SubmissionRowOutcome.retry_after_nanos",
+        ),
+    ] {
+        let mut builder = FlatBufferBuilder::new();
+        let message = builder.create_string(msg);
+        let entry = wire::SubmissionRowOutcome::create(
+            &mut builder,
+            &wire::SubmissionRowOutcomeArgs {
+                row: 0,
+                result: Some(result),
+                message: Some(message),
+                retry_after_nanos,
+            },
+        );
+        let incomplete = builder.create_vector(&[entry]);
+        let part = wire::SubmissionRowsPart::create(
+            &mut builder,
+            &wire::SubmissionRowsPartArgs {
+                row_count: 1,
+                total_results: 1,
+                offset: 0,
+                incomplete: Some(incomplete),
+            },
+        );
+        let frame = raw_server(finish_reply(
+            builder,
+            wire::ReplyBody::SubmissionRowsPart,
+            part.as_union_value(),
+        ));
+        assert!(
+            matches!(
+                decode_error(ServerMessage::decode(&frame)),
+                WireDecodeError::InvalidValue { field, .. } if field == expected_field
+            ),
+            "expected InvalidValue on {expected_field} for ({result:?}, {msg:?}, \
+             {retry_after_nanos:?})"
+        );
+    }
 }
 
 fn opened(window: AckWindow) -> ProducerOpened {

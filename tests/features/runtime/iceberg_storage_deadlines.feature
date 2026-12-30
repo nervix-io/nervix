@@ -26,16 +26,16 @@ Feature: Iceberg storage deadlines and retry ownership
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{iceberg_objects}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true,
-        'timeout_ms' = 1000
+        endpoint = '{{iceberg_objects}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true,
+        timeout_ms = 1000
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_output FROM notifications
         TO s3_main TABLE 'storage_timeout_{{test_id}}' NAMESPACE '{{domain}}'

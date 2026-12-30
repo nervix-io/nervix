@@ -355,7 +355,19 @@ fn every_request_of_both_directions_is_bounded_by_timeout_ms() {
             overflow: BufferOverflow::Backpressure,
         }
     );
-    assert!(emit.bounds.buffers.is_empty());
+    let [request] = emit.bounds.buffers else {
+        panic!("an SQS queue emitter holds the request it sends");
+    };
+    assert_eq!(
+        request.bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Items {
+                count: 10,
+                unit: "records, within 1 MiB before the SDK serializes them",
+            },
+            overflow: BufferOverflow::Backpressure,
+        }
+    );
     assert_eq!(
         ingest.bounds.deadline_keys(),
         vec![ClientConfigKey::TIMEOUT]

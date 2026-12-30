@@ -236,6 +236,56 @@ fn bolero_clickhouse_table_emitter_plan() {
 }
 
 #[test]
+fn bolero_snowflake_table_emitter_plan() {
+    // The lowered mapping is the host's: the connector is told only the type of every column.
+    let emitter: nervix_models::EmitterName = named("archive_readings");
+    let mapping = MappedValuesPlan::decide(
+        &emitter,
+        &crate::emitter_start_plan::EmitterPlanLabel::new(nervix_models::ConnectorKind::Snowflake),
+        &[EmitterValueMapping {
+            column: "Id".to_string(),
+            expression: expression("input.id"),
+        }],
+        None,
+    )
+    .expect("one mapped column lowers");
+    let mapped: arrow_schema::SchemaRef =
+        arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "Id",
+            arrow_schema::DataType::Int64,
+            true,
+        )])
+        .into();
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let entries = generator.config_entries();
+            let table = generator.snowflake_table_name();
+            let batch = generator.batch_policy();
+            let opened = SnowflakeTableEmitterPlan {
+                max_requests: std::num::NonZeroU32::MIN,
+                client: EmitterClientSpec {
+                    name: named("readings_writer"),
+                    config: ResolvedClientConfig {
+                        entries: entries.clone(),
+                        mounts: None,
+                    },
+                },
+                table: table.clone(),
+                mapping: mapping.clone(),
+                batch,
+            }
+            .connector_config(mapped.clone());
+            assert_eq!(opened.config, entries);
+            assert_eq!(opened.table, table);
+            assert_eq!(opened.mapped, mapped);
+            assert_eq!(opened.batch, batch);
+        });
+}
+
+#[test]
 fn bolero_iceberg_commit_plan() {
     bolero::check!()
         .with_iterations(CASES)

@@ -139,6 +139,7 @@ fn download_of_session(session: LeaderWatch) -> ArchiveDownload {
         base_url: Some(CONSOLE.to_string()),
         leader: session.follow(),
         auth_token: "token".to_string(),
+        credential_revision: None,
         file_name: "tenant.nvxb".to_string(),
         pacing: ConsolePacing::default(),
     }

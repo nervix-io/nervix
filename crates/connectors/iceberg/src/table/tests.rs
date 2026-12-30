@@ -1117,42 +1117,39 @@ fn load_groups_take_the_leading_staged_batches_the_class_holds_together() {
         IcebergLoadGroup::leading(&batches, 2_100),
         IcebergLoadGroup {
             batches: 4,
-            charge: IcebergLoadCharge::Staged { bytes: 2_100 },
+            charge: IcebergLoadCharge { bytes: 2_100 },
         }
     );
     assert_eq!(
         IcebergLoadGroup::leading(&batches, 1_000),
         IcebergLoadGroup {
             batches: 2,
-            charge: IcebergLoadCharge::Staged { bytes: 900 },
+            charge: IcebergLoadCharge { bytes: 900 },
         }
     );
     assert_eq!(
         IcebergLoadGroup::leading(&batches[2..], 1_000),
         IcebergLoadGroup {
             batches: 1,
-            charge: IcebergLoadCharge::Staged { bytes: 300 },
+            charge: IcebergLoadCharge { bytes: 300 },
         }
     );
-    // A first batch larger than the whole class is a group of its own, charged the whole class.
+    // A first batch larger than the whole class is a group of its own with its exact size.
     let oversized = IcebergLoadGroup::leading(&batches[3..], 800);
     assert_eq!(
         oversized,
         IcebergLoadGroup {
             batches: 1,
-            charge: IcebergLoadCharge::WholeClass {
-                batch_bytes: 900,
-                capacity: 800,
-            },
+            charge: IcebergLoadCharge { bytes: 900 },
         }
     );
-    assert_eq!(oversized.charge.reserved_bytes(), 800);
+    assert_eq!(oversized.charge.bytes, 900);
     // A batch larger than the whole class after a smaller one is left for a group of its own.
     assert_eq!(
         IcebergLoadGroup::leading(&batches[2..], 800),
         IcebergLoadGroup {
             batches: 1,
-            charge: IcebergLoadCharge::Staged { bytes: 300 },
+            charge: IcebergLoadCharge { bytes: 300 },
         }
     );
 }
@@ -1675,7 +1672,7 @@ async fn staged_batches_are_appended_and_loaded_in_ordinary_blocking_calls_under
             bytes: range,
             batches: 1,
         }],
-        IcebergLoadCharge::Staged { bytes: written },
+        IcebergLoadCharge { bytes: written },
     )
     .await
     .assured("the blocking job reads the staged batch back");
@@ -1683,10 +1680,10 @@ async fn staged_batches_are_appended_and_loaded_in_ordinary_blocking_calls_under
     assert!(written > 0);
     assert_eq!(batches, vec![batch]);
     assert_eq!(charge.bytes(), written);
-    assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, written);
+    assert_eq!(executor.data_memory().total_bytes, written);
     drop(charge);
     let snapshot = executor.snapshot();
     assert_eq!(executor.ordinary_blocking().submitted, 2);
     assert_eq!(executor.ordinary_blocking().completed, 2);
-    assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+    assert_eq!(snapshot.data.total_bytes, 0);
 }

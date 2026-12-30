@@ -23,6 +23,9 @@ pub(super) fn check(bytes: &[u8]) -> BTreeSet<wire::ServerBody> {
     let limits = SessionLimits::DEFAULT;
     let mut covered = BTreeSet::new();
     let announced = SessionOpened {
+        credential_revision: nervix_models::CredentialRevision::at_revision(
+            values.arbitrary.entropy().any_u64(),
+        ),
         limits: SessionLimits::from(&values.arbitrary.entropy().session_bounds()),
         pacing: values.session_pacing(),
     };
@@ -43,6 +46,11 @@ pub(super) fn check(bytes: &[u8]) -> BTreeSet<wire::ServerBody> {
     #[cfg(feature = "grpc")]
     {
         let mut metadata = tonic::metadata::MetadataMap::new();
+        crate::grpc::authentication::write(&mut metadata, announced.credential_revision);
+        assert_eq!(
+            crate::grpc::authentication::read(&metadata).assured("an announced revision decodes"),
+            Some(announced.credential_revision)
+        );
         crate::grpc::limits::write(&mut metadata, announced.limits);
         assert_eq!(
             crate::grpc::limits::read(&metadata).assured("the complete current metadata decodes"),
@@ -233,6 +241,7 @@ pub(super) fn check(bytes: &[u8]) -> BTreeSet<wire::ServerBody> {
     }
     for reason in [
         SessionEndReason::ServerShuttingDown,
+        SessionEndReason::AuthenticationRevoked,
         SessionEndReason::LeaderRedirect(values.redirect()),
         SessionEndReason::ProtocolViolated {
             message: values.arbitrary.string(),

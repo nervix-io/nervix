@@ -81,6 +81,7 @@ pub(in crate::runtime) async fn restore_branch_lru_snapshot(
                 domain,
                 lifetime.key.clone(),
                 lifetime.incarnation,
+                BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await
@@ -148,11 +149,11 @@ pub(super) fn checkpoint_branch_lru_snapshot<V: ListedBranch>(
                   explicit lifetime boundary"
     )
 )]
-pub(in crate::runtime) fn persist_branch_lru_snapshot<V: ListedBranch>(
+pub(in crate::runtime) fn persist_branch_lru_snapshot(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
-    instances: &BranchRegistry<Option<BranchKey>, V>,
+    instances: &impl BranchLifecycle,
     last_persisted_lsm: &mut u64,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let lsm = instances.version();
@@ -177,12 +178,12 @@ pub(in crate::runtime) fn persist_branch_lru_snapshot<V: ListedBranch>(
         reason = "an outgoing processor keeps the lifecycle for rollback and for its successor"
     )
 )]
-pub(in crate::runtime) fn handoff_branch_lru_snapshot<V: ListedBranch>(
+pub(in crate::runtime) fn handoff_branch_lru_snapshot(
     runtime: &Runtime,
     template: &BranchTemplate,
     previous: RuntimeStatePlacement,
     replacement: RuntimeStatePlacement,
-    live_branches: Option<&BranchRegistry<Option<BranchKey>, V>>,
+    live_branches: Option<&impl BranchLifecycle>,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let Some(instances) = live_branches else {
         return runtime
@@ -205,9 +206,9 @@ pub(in crate::runtime) fn handoff_branch_lru_snapshot<V: ListedBranch>(
 /// of them and goes on without any branch. So whatever changes something that the lifecycle says
 /// also gives it its next revision: a branch that comes, goes or is active does, and so does a
 /// partition transition that begins or ends, because the lifecycle names it.
-pub(in crate::runtime) fn branch_lru_snapshot<V: ListedBranch>(
+pub(in crate::runtime) fn branch_lru_snapshot(
     template: &BranchTemplate,
-    instances: &BranchRegistry<Option<BranchKey>, V>,
+    instances: &impl BranchLifecycle,
 ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchLruSnapshotError> {
     let transition = template.stored_transition(instances);
     let payload = encode_branch_lru_snapshot(&instances.snapshot_entries(), transition)?;
@@ -228,11 +229,11 @@ pub(in crate::runtime) fn branch_lru_snapshot<V: ListedBranch>(
                   one branch lifetime begins"
     )
 )]
-pub(in crate::runtime) fn publish_branch_lru_snapshot<V: ListedBranch>(
+pub(in crate::runtime) fn publish_branch_lru_snapshot(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
-    instances: &BranchRegistry<Option<BranchKey>, V>,
+    instances: &impl BranchLifecycle,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let placement = branch_lru_placement(runtime, domain, template)
         .change_context(BranchLruSnapshotError::Unplaced)?;

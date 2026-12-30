@@ -220,6 +220,11 @@ partition shares: 1 in partitions 0-3
 effective max branches: 4 (the transport's 4 partitions exceed max branches 2; each holds one branch)
 ```
 
+The change that brings this about, such as an `ALTER PARAMETRIZER` that lowers the maximum, gets a
+[warning](memory-planning.md#how-many-branches-one-unit-serves) in its reply. A count that exceeds the
+maximum only once it is observed is written to the log of the leader that observed it, and
+`DESCRIBE DOMAIN` shows it for as long as it holds.
+
 `ALTER PARAMETRIZER ... SET MAX BRANCHES` raises the maximum, so the partitions share it again.
 Until the count is first observed, `DESCRIBE PARAMETRIZER` reports the shares as awaiting topology.
 
@@ -348,6 +353,19 @@ Kafka offsets addressable until a fresh observation is committed.
 
 Every try to publish a topology pauses the readers it changes, on every node, until the new layout
 is committed or the try has failed. After a failed try the readers continue on the previous layout.
+
+A committed partition-count change can also fail while one server applies its local entity swap
+(for example, when an emitter times out draining before its swap) and then be rolled back and
+retried on that server. While a server's local swap can still fail, newly built partition owners
+rest (`not_ready`), leave any previous transition's published holdings untouched, and start no
+maintenance or branch claims, and replacement processor units and materialized relay state tasks do
+not start until every fallible step of the swap has succeeded. As a result:
+
+- No moving branch is claimed from another server and forgotten before the claimant server's swap
+  commits, so a rollback and retry keeps every moving branch's lifetime and state intact.
+- If a second topic growth fails on a server before an earlier growth's transition has retired,
+  rolling back leaves the earlier transition's published holdings intact so lookups and records for
+  new branches go on immediately instead of waiting for the failed growth to be applied again.
 Another try is worth its pause only if it can end differently, so the leader keeps no retry timer.
 How a try failed decides what starts the next one:
 

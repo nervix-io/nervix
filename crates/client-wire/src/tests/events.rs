@@ -224,6 +224,7 @@ fn subscription_reports_round_trip() {
 fn every_session_ending_round_trips() {
     for reason in [
         SessionEndReason::ServerShuttingDown,
+        SessionEndReason::AuthenticationRevoked,
         SessionEndReason::LeaderRedirect(LeaderRedirect {
             leader: Some(leader()),
         }),

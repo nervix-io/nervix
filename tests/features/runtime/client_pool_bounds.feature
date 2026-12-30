@@ -15,23 +15,23 @@ Feature: Database client connection pool bounds
       CREATE POSTGRES CLIENT postgres_main
         POOL SIZE MIN 2 MAX 8
         CONFIG {
-          'addr' = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable'
+          addr = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable'
         };
       CREATE MYSQL CLIENT mysql_main
         POOL SIZE MIN 0 MAX 4
         CONFIG {
-          'addr' = 'mysql://nervix:nervix@127.0.0.1:3306/nervix'
+          addr = 'mysql://nervix:nervix@127.0.0.1:3306/nervix'
         };
       CREATE MONGODB CLIENT mongodb_main
         POOL SIZE MIN 3 MAX 3
         CONFIG {
-          'addr' = 'mongodb://root:nervix@127.0.0.1:27017/nervix?authSource=admin',
-          'database' = 'nervix'
+          addr = 'mongodb://root:nervix@127.0.0.1:27017/nervix?authSource=admin',
+          database = 'nervix'
         };
       CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = 'redis://127.0.0.1:6379/'
+          addr = 'redis://127.0.0.1:6379/'
         };
       """
     And the cluster is restarted
@@ -44,7 +44,7 @@ Feature: Database client connection pool bounds
       CREATE POSTGRES CLIENT postgres_main
         POOL SIZE MIN 2 MAX 8
         CONFIG {
-          'addr' = '********'
+          addr = '********'
         };
       """
     When these Plexus commands are executed on the leader node
@@ -56,7 +56,7 @@ Feature: Database client connection pool bounds
       CREATE MYSQL CLIENT mysql_main
         POOL SIZE MIN 0 MAX 4
         CONFIG {
-          'addr' = '********'
+          addr = '********'
         };
       """
     When these Plexus commands are executed on the leader node
@@ -68,8 +68,8 @@ Feature: Database client connection pool bounds
       CREATE MONGODB CLIENT mongodb_main
         POOL SIZE MIN 3 MAX 3
         CONFIG {
-          'addr' = '********',
-          'database' = 'nervix'
+          addr = '********',
+          database = 'nervix'
         };
       """
     When these Plexus commands are executed on the leader node
@@ -81,7 +81,7 @@ Feature: Database client connection pool bounds
       CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = 'redis://127.0.0.1:6379/'
+          addr = 'redis://127.0.0.1:6379/'
         };
       """
 
@@ -99,57 +99,57 @@ Feature: Database client connection pool bounds
     When these Plexus commands fail with "expected POOL SIZE"
       """
       CREATE POSTGRES CLIENT no_bounds
-        CONFIG { 'addr' = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable' };
+        CONFIG { addr = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable' };
       """
     And these Plexus commands fail with "expected MAX"
       """
       CREATE MYSQL CLIENT minimum_only POOL SIZE MIN 2
-        CONFIG { 'addr' = 'mysql://nervix:nervix@127.0.0.1:3306/nervix' };
+        CONFIG { addr = 'mysql://nervix:nervix@127.0.0.1:3306/nervix' };
       """
     And these Plexus commands fail with "expected MIN"
       """
       CREATE MONGODB CLIENT reversed POOL SIZE MAX 8 MIN 2
-        CONFIG { 'addr' = 'mongodb://root:nervix@127.0.0.1:27017/nervix', 'database' = 'nervix' };
+        CONFIG { addr = 'mongodb://root:nervix@127.0.0.1:27017/nervix', database = 'nervix' };
       """
     And these Plexus commands fail with "expected POOL SIZE"
       """
       CREATE MYSQL CLIENT bare_bounds MIN 2 MAX 8
-        CONFIG { 'addr' = 'mysql://nervix:nervix@127.0.0.1:3306/nervix' };
+        CONFIG { addr = 'mysql://nervix:nervix@127.0.0.1:3306/nervix' };
       """
     And these Plexus commands fail with "expected MAX, found MIN"
       """
       CREATE REDIS CLIENT repeated_minimum POOL SIZE MIN 1 MIN 2 MAX 4
-        CONFIG { 'addr' = 'redis://127.0.0.1:6379/' };
+        CONFIG { addr = 'redis://127.0.0.1:6379/' };
       """
     And these Plexus commands fail with "expected MOUNT | CONFIG, found POOL"
       """
       CREATE REDIS CLIENT repeated_clause POOL SIZE MIN 1 MAX 4 POOL SIZE MIN 2 MAX 8
-        CONFIG { 'addr' = 'redis://127.0.0.1:6379/' };
+        CONFIG { addr = 'redis://127.0.0.1:6379/' };
       """
     And these Plexus commands fail with "expected POOL SIZE, found MOUNT"
       """
       CREATE REDIS CLIENT mount_first MOUNT dev_tls VERSION 1 POOL SIZE MIN 1 MAX 4
-        CONFIG { 'addr' = 'rediss://127.0.0.1:6380/' };
+        CONFIG { addr = 'rediss://127.0.0.1:6380/' };
       """
     And these Plexus commands fail with "maximum pool size must be greater than zero"
       """
       CREATE REDIS CLIENT zero_maximum POOL SIZE MIN 0 MAX 0
-        CONFIG { 'addr' = 'redis://127.0.0.1:6379/' };
+        CONFIG { addr = 'redis://127.0.0.1:6379/' };
       """
     And these Plexus commands fail with "minimum pool size 9 must not exceed maximum pool size 8"
       """
       CREATE POSTGRES CLIENT inverted POOL SIZE MIN 9 MAX 8
-        CONFIG { 'addr' = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable' };
+        CONFIG { addr = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable' };
       """
     And these Plexus commands fail with "invalid integer '4294967296'; expected 0 through 4294967295"
       """
       CREATE MYSQL CLIENT above_range POOL SIZE MIN 2 MAX 4294967296
-        CONFIG { 'addr' = 'mysql://nervix:nervix@127.0.0.1:3306/nervix' };
+        CONFIG { addr = 'mysql://nervix:nervix@127.0.0.1:3306/nervix' };
       """
     And these Plexus commands fail with "invalid integer '1.5'"
       """
       CREATE MONGODB CLIENT fractional POOL SIZE MIN 1.5 MAX 8
-        CONFIG { 'addr' = 'mongodb://root:nervix@127.0.0.1:27017/nervix', 'database' = 'nervix' };
+        CONFIG { addr = 'mongodb://root:nervix@127.0.0.1:27017/nervix', database = 'nervix' };
       """
     And these Plexus commands fail with "expected MOUNT | CONFIG, found POOL"
       """
@@ -159,7 +159,7 @@ Feature: Database client connection pool bounds
     And these Plexus commands are executed
       """
       CREATE POSTGRES CLIENT widest_bounds POOL SIZE MIN 4294967295 MAX 4294967295
-        CONFIG { 'addr' = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable' };
+        CONFIG { addr = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable' };
       """
     And these Plexus commands are executed
       """
@@ -170,7 +170,7 @@ Feature: Database client connection pool bounds
       CREATE POSTGRES CLIENT widest_bounds
         POOL SIZE MIN 4294967295 MAX 4294967295
         CONFIG {
-          'addr' = '********'
+          addr = '********'
         };
       """
 
@@ -199,7 +199,7 @@ Feature: Database client connection pool bounds
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING decode_notification
         TO second_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MONGODB CLIENT shared_mongo POOL SIZE MIN 1 MAX 1
-        CONFIG { 'addr' = '{{mongodb_pool_addr}}', 'database' = 'nervix' };
+        CONFIG { addr = '{{mongodb_pool_addr}}', database = 'nervix' };
       CREATE MONGODB COLLECTION EMITTER first_writer FROM first_input
         TO shared_mongo COLLECTION 'pool_writes_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         VALUES { "user_id" = input.user_id, "writer" = 'first' }

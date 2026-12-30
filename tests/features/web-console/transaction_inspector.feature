@@ -53,6 +53,46 @@ Feature: Web console transaction inspector
     And selector ".terminal" contains "quiesce level: DYNAMIC" exactly 3 times
     And selector ".transaction-indicator" eventually disappears
 
+  # One relay takes the server's whole room of 1 GiB, which fits. A second one needs 1 MiB more.
+  @memory_planning
+  Scenario: The inspector shows the memory a change is planned to hold and marks the server that lacks the room
+    Given every node starts with execution-data-memory-bytes = 1GiB
+    And the server of node "node-1" has 64GiB of RAM with 40GiB available
+    And a 1 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA planned_event ( value I64 );
+      """
+    And the web console is opened on the leader node
+    Then selector ".topbar-status .pill.ok" contains "CONNECTED"
+    When selector ".prompt-row input" is filled with "BEGIN;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".transaction-indicator" contains "Inspect"
+    When selector ".prompt-row input" is filled with "CREATE RELAY planned_orders SCHEMA planned_event UNPARAMETRIZED MEMORY REQUEST 1GiB;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".terminal" contains "CREATE RELAY planned_orders"
+    When selector ".transaction-indicator" is pressed with "Enter"
+    Then selector ".transaction-inspector .inspector-summary" contains "1 accepted"
+    And selector ".transaction-inspector .inspector-memory" contains "Memory plan"
+    And selector ".transaction-inspector .inspector-memory-server[data-server='node-1']" contains "server node-1: planned 1GiB, room 1GiB limited by data"
+    And selector ".transaction-inspector .inspector-memory-server.short" does not exist
+    When selector ".prompt-row input" is filled with "CREATE RELAY planned_refunds SCHEMA planned_event UNPARAMETRIZED MEMORY REQUEST 1MiB;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".transaction-inspector .inspector-summary" contains "2 accepted"
+    And selector ".transaction-inspector .inspector-memory-server.short" contains "server node-1: planned 1025MiB, room 1GiB limited by data, short by 1MiB"
+    And selector ".transaction-inspector .inspector-memory-node[data-name='planned_refunds']" contains "relay planned_refunds: planned 1MiB, by MEMORY REQUEST 1MiB"
+    And selector ".transaction-inspector .inspector-memory-node[data-name='planned_refunds']" does not contain "on node-1"
+    When selector ".transaction-inspector .inspector-memory-node[data-name='planned_refunds'] summary" is clicked
+    Then selector ".transaction-inspector .inspector-memory-node[data-name='planned_refunds']" contains "its one unit: planned 1MiB, on node-1"
+    When selector ".transaction-inspector .step-select" is pressed with "Enter"
+    Then selector ".transaction-inspector .inspector-memory" contains "Memory plan up to execution step 1–2"
+    When selector ".prompt-row input" is filled with "COMMIT;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".terminal" contains "warning: the memory planned for this change does not fit"
+    And selector ".transaction-inspector .inspector-summary" contains "COMMITTED"
+
   Scenario: A stale browser preview is refused before effects and refresh supplies a usable basis
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"

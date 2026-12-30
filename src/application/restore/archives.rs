@@ -3,12 +3,12 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** Staging the archive one restore stream carries under the staging quota, checking it
-//!   is exactly the archive its start declared, and retaining a verified archive under the
+//! - **Owns.** Staging the archive one restore stream carries in the room its restore was given,
+//!   checking it is exactly the archive its start declared, and retaining a verified archive under the
 //!   restore's execution reference, for its owner, until the restore finishes or the reference's
 //!   retry validity ends: its staged file for all that time, and what its verification read of it
 //!   while no run of the restore has taken that.
-//! - **Depends on.** A staging area that reserves quota before it writes a byte, and the archive
+//! - **Depends on.** The staging room its restore holds before a byte is read, and the archive
 //!   identity the vocabulary names.
 //! - **Must not know.** What an archive holds, how a restore applies it, or which transport carried
 //!   its bytes.
@@ -45,16 +45,15 @@ use crate::application::backup::retained::RetainedArtifact;
 #[error("the archive could not be staged")]
 pub(in crate::application) struct StagingFailure;
 
-/// Where the archive of a restore stream is staged.
-pub(in crate::application) trait RestoreStaging: Send + Sync {
+/// The staging room one restore was given for its archive.
+pub(in crate::application) trait RestoreStaging: Send {
     type Writer: RestoreStagingWriter;
 
-    /// Reserves staging quota for exactly `length` bytes and opens the file they land in. Refuses
-    /// rather than waits when the quota cannot hold them now.
-    fn stage(
-        &self,
+    /// Opens the file the archive's `length` bytes land in, within this room.
+    fn open(
+        self,
         length: u64,
-    ) -> impl Future<Output = Result<Self::Writer, Report<StagingRefusal>>> + Send;
+    ) -> impl Future<Output = Result<Self::Writer, Report<StagingFailure>>> + Send;
 }
 
 /// A staged archive being written, which holds its quota until it is dropped or finished.
@@ -100,10 +99,11 @@ pub(in crate::application) enum StagingRefusal {
     )]
     TooLarge { declared: u64, limit: u64 },
     #[error(
-        "the leader's staging area cannot hold another {declared} bytes now; send the restore \
-         again once running backups and transfers finish"
+        "the leader's staging area had no room for the archive's {declared} bytes before the \
+         retry validity of the restore's execution reference ended; send the restore again as a \
+         new one once running backups and transfers finish"
     )]
-    StagingFull { declared: u64 },
+    NoRoomInTime { declared: u64 },
     #[error("the leader could not stage the archive")]
     StagingFailed,
 }
@@ -126,10 +126,10 @@ pub(in crate::application) enum StagingOutcome<A, E> {
     Transport(E),
 }
 
-/// Stages the archive `parts` carry into `staging`. The archive must be exactly `declared`: every
-/// byte of it, nothing after it, and the declared digest over all of it.
+/// Stages the archive `parts` carry in `room`. The archive must be exactly `declared`: every byte of
+/// it, nothing after it, and the declared digest over all of it.
 pub(in crate::application) async fn stage_restore_archive<S, P, E>(
-    staging: &S,
+    room: S,
     declared: RestoreArchive,
     mut parts: P,
 ) -> StagingOutcome<<S::Writer as RestoreStagingWriter>::Artifact, E>
@@ -138,13 +138,13 @@ where
     P: Stream<Item = Result<RestoreStreamPart, E>> + Unpin,
 {
     let total = declared.total_bytes.get();
-    let mut writer = match staging
-        .stage(total)
+    let mut writer = match room
+        .open(total)
         .await
-        .inspect_err(|error| Err::<(), _>(error).reported("admit restore archive staging"))
+        .inspect_err(|error| Err::<(), _>(error).reported("open restore archive staging"))
     {
         Ok(writer) => writer,
-        Err(refusal) => return StagingOutcome::Refused(refusal.current_context().clone()),
+        Err(_) => return StagingOutcome::Refused(StagingRefusal::StagingFailed),
     };
     let mut received = 0_u64;
     while let Some(part) = parts.next().await {
@@ -412,7 +412,7 @@ pub(super) mod test_staging {
         blocking::Mutex,
     };
 
-    use super::{RestoreStaging, RestoreStagingWriter, StagingFailure, StagingRefusal};
+    use super::{RestoreStaging, RestoreStagingWriter, StagingFailure};
     use crate::application::backup::retained::RetainedArtifact;
 
     /// Staging quota: how many reservations were made, and how often each one was released.
@@ -446,18 +446,15 @@ pub(super) mod test_staging {
         }
     }
 
-    /// A staging area that holds archives in memory, or refuses every archive with `refusal`.
+    /// A staging area that holds archives in memory, unless it cannot open a file.
     pub(in crate::application) struct MemoryStaging {
         pub(in crate::application) quota: StdArc<Quota>,
-        pub(in crate::application) refusal: Option<StagingRefusal>,
+        pub(in crate::application) opens: bool,
     }
 
     impl MemoryStaging {
         pub(in crate::application) fn new(quota: StdArc<Quota>) -> Self {
-            Self {
-                quota,
-                refusal: None,
-            }
+            Self { quota, opens: true }
         }
     }
 
@@ -482,12 +479,12 @@ pub(super) mod test_staging {
         }
     }
 
-    impl RestoreStaging for MemoryStaging {
+    impl RestoreStaging for &MemoryStaging {
         type Writer = MemoryWriter;
 
-        async fn stage(&self, _length: u64) -> Result<MemoryWriter, Report<StagingRefusal>> {
-            if let Some(refusal) = &self.refusal {
-                return Err(Report::new(refusal.clone()));
+        async fn open(self, _length: u64) -> Result<MemoryWriter, Report<StagingFailure>> {
+            if !self.opens {
+                return Err(Report::new(StagingFailure));
             }
             let id = self.quota.reserved.fetch_add(1, Ordering::SeqCst);
             Ok(MemoryWriter {
@@ -663,14 +660,14 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_staging_area_that_cannot_hold_the_archive_refuses_it_before_reading() {
+    async fn an_archive_whose_file_cannot_be_opened_is_refused() {
         let quota = StdArc::new(Quota::default());
         let staging = MemoryStaging {
             quota: quota.clone(),
-            refusal: Some(StagingRefusal::StagingFull { declared: 33 }),
+            opens: false,
         };
         let refused = refusal(stage(&staging, declared(ARCHIVE), chunks(ARCHIVE)).await);
-        assert_eq!(refused, StagingRefusal::StagingFull { declared: 33 });
+        assert_eq!(refused, StagingRefusal::StagingFailed);
         assert_eq!(quota.reserved.load(Ordering::SeqCst), 0);
     }
 

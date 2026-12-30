@@ -185,6 +185,8 @@ pub enum ClientError {
     BuildAuthenticationMetadata(#[source] InvalidMetadataValue),
     #[error("session exchange closed")]
     SessionClosed,
+    #[error("authentication has ended. Sign in again.")]
+    AuthenticationRevoked,
     /// A panic in the client's own code poisoned the session: a defect in the Nervix client, never
     /// an outcome of a call. Every later call on the session fails with it. Stop the process.
     #[error(
@@ -211,8 +213,9 @@ pub enum ClientError {
     },
     /// The command may have been admitted under `reference`, and its outcome did not arrive. The
     /// failure that left it unknown is beneath; running the same execution handle again recovers
-    /// the outcome. The server keeps no outcome of a `DELETE ... STATE` or `UPDATE ... STATE`, so
-    /// running its handle again changes the rows that match then.
+    /// the outcome. The server keeps no outcome of a `SYNC`, so running its handle again syncs once
+    /// more, and none of a `DELETE ... STATE` or `UPDATE ... STATE`, so running its handle again
+    /// changes the rows that match then.
     #[error("command outcome for execution '{reference}' is uncertain")]
     UncertainCommand {
         reference: CommandExecutionReference,

@@ -2973,3 +2973,6 @@ async fn the_paced_loop_drives_every_resume_and_poll_with_the_handle_its_host_gi
     assert_eq!(reasons, ["failed to read from fake ingestor"]);
     assert_eq!(shown.as_deref(), Some("failed to read from fake ingestor"));
 }
+
+#[path = "individual_settlement_tests.rs"]
+mod individual_settlement_tests;

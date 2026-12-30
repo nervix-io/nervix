@@ -169,6 +169,11 @@ impl IngestorBatchAcknowledgementServices for RuntimeBatchAcknowledgement {
                     self._confirming = Some(settled.completion);
                     return IngestorAcknowledgementOutcome::Failed { reason };
                 }
+                AckWaitOutcome::Resolved(AckOutcome::Stopped) => {
+                    // A committed domain stop ended downstream work before this node applied the
+                    // stop; leave the batch unconfirmed so the ingestor closes cleanly.
+                    return IngestorAcknowledgementOutcome::Shutdown;
+                }
                 AckWaitOutcome::TimedOut { silence } => {
                     // The silent root stays unresolved. The ingestor rejects the batch, and the
                     // drain waits for that as well.

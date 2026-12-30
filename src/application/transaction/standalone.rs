@@ -35,8 +35,9 @@ use super::{
         model_mutation::command_error,
         session_service::SessionServiceImpl,
     },
-    PreparedTransactionAdmission, TransactionCommitError, is_queueable_transaction_statement,
-    transaction_commit_error_message, transaction_commit_result, transaction_statement_label,
+    PreparedTransactionAdmission, TransactionCommitError, applied_memory_warnings,
+    is_queueable_transaction_statement, transaction_commit_error_message,
+    transaction_commit_result, transaction_statement_label,
 };
 
 fn standalone_transaction_result(transaction: &ReplicatedTransaction) -> CommandResult {
@@ -72,6 +73,7 @@ fn standalone_transaction_result(transaction: &ReplicatedTransaction) -> Command
         transaction_admission: step.result.admission.clone(),
         ..CommandResult::new(disposition, step.result.message.clone())
     }
+    .with_memory_warnings(applied_memory_warnings(transaction))
 }
 
 /// The command one coordinator applies, which every step of its preparation and commit admission

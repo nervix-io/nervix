@@ -4,8 +4,9 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** The start of one run of a change on a unit's owner, the drain question through which
 //!   the statement's coordinator waits for the run's end, the request that stops a run or lets its
-//!   end go, what a run ended with, and what a unit that held keys outside their partition tells
-//!   the units these keys move to.
+//!   end go, what a run ended with, what a unit that held keys outside their partition tells the
+//!   units these keys move to, and for which of a unit's tasks the owners of the branch tables
+//!   confirmed them.
 //! - **Depends on.** The vocabulary that names a change, a unit, a branch and a coordination
 //!   identity, the order of a holding unit's starts, and the typed request contract.
 //! - **Must not know.** How a node finds, judges or changes rows, how it keeps the end of a run, or
@@ -98,6 +99,9 @@ pub enum StateChangeScope {
         /// [`VISITED_KEYS_MAX`] keys and [`VISITED_BYTES_MAX`] bytes in all, unless more units
         /// held one key, and none outside a partition transition.
         visits: Vec<HolderVisit>,
+        /// The branch tables that an earlier run of the statement had confirmed in the unit.
+        /// Nothing before its first run there ended.
+        confirmed: Option<ConfirmedBranchTables>,
     },
     /// The keys the unit holds outside the partition the current count places them in, behind
     /// `after` in key order. The run ends once it visited one page of them.
@@ -111,6 +115,48 @@ impl StateChangeScope {
             Self::Placed { after, .. } | Self::Misplaced { after } => after.as_ref(),
         }
     }
+
+    /// The branch tables the run can go by without asking their owners, if any.
+    pub const fn confirmed(&self) -> Option<ConfirmedBranchTables> {
+        match self {
+            Self::Placed { confirmed, .. } => *confirmed,
+            Self::Misplaced { .. } => None,
+        }
+    }
+}
+
+/// Names one task that runs a unit, among all tasks of all nodes.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnitTaskId([u8; 16]);
+
+impl UnitTaskId {
+    /// `id` is a UUID that the unit's node issued as the task began.
+    pub const fn new(id: [u8; 16]) -> Self {
+        Self(id)
+    }
+}
+
+/// The branch tables that their owners confirmed for a statement once it had reached a unit.
+///
+/// The unit's node lists the unit's branches by the tables it follows. While it was out of reach of
+/// an owner it can have missed a branch, and nothing there tells. So a statement has the owners
+/// confirm the tables before it goes by them. Its runs hand on what was confirmed, so it asks once
+/// for each unit rather than once for each run.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfirmedBranchTables {
+    /// The task that ran the unit then. Under another one the owners are asked again: it can run on
+    /// another node, or have begun after this node missed more.
+    pub task: UnitTaskId,
+    pub partitions: ConfirmedPartitions,
+}
+
+/// Of which partitions the owners confirmed their tables.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ConfirmedPartitions {
+    /// Of the unit's own partition, which names every branch of the unit.
+    Own,
+    /// Of every partition between which a change of the partition count moves branches.
+    EachInChange,
 }
 
 /// What a unit did with one page of the keys it held outside their partition.
@@ -206,6 +252,9 @@ pub enum StateChangeRunAnswer {
 pub struct StateChangeRunEnd {
     pub counts: StateChangeCounts,
     pub failed: FailedBranchChanges,
+    /// The branch tables the statement's next run in the unit can go by without asking their
+    /// owners. Nothing when the run needed none, or ended before they were confirmed.
+    pub confirmed: Option<ConfirmedBranchTables>,
     pub ending: StateChangeRunEnding,
 }
 

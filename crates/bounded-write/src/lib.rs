@@ -1,10 +1,11 @@
-//! An output buffer that refuses every write that would take it past a byte limit.
+//! Writers that hold an encoder to a byte limit or only count what it writes.
 //!
 //! Layer: primitives.
 //!
 //! - **Owns.** The bounded buffer, the rule that a write either lands whole within the limit or
-//!   is refused, and the classification of an encoding as complete or as having reached the limit.
-//! - **Depends on.** The standard library and `thiserror`.
+//!   is refused, the classification of an encoding as complete or as having reached the limit, and
+//!   the writer that measures an encoding without keeping any of it.
+//! - **Depends on.** The standard library, `arch-into` and `thiserror`.
 //! - **Must not know.** What is being encoded, which format writes it, or what a caller does with
 //!   an encoding that reached its limit.
 //!
@@ -14,6 +15,10 @@
 //! serializer turns the failure into an error of its own, [`BoundedWriter::write_with`] decides the
 //! outcome from the buffer rather than from that error, so an encoding that reached the limit is
 //! never mistaken for a malformed value and a malformed value is never mistaken for an oversize one.
+//!
+//! An owner that must know the exact size before it admits the memory writes the same encoding into
+//! [`CountedBytes`] first. The size comes from the encoder itself, so it never drifts from what the
+//! encoder writes.
 
 #![cfg_attr(
     nervix_lint,
@@ -22,6 +27,7 @@
 
 use std::{io, num::NonZeroUsize};
 
+use arch_into::ArchInto as _;
 use thiserror::Error;
 
 /// The outcome of one bounded encoding.
@@ -124,6 +130,38 @@ impl io::Write for BoundedWriter {
         }
         self.reserve_within_limit(required);
         self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The failure a [`CountedBytes`] reports to the encoder writing into it once its count would pass
+/// what 64 bits hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("encoded output would exceed what 64 bits count")]
+pub struct CountReached;
+
+/// A writer that keeps nothing of what is written to it and counts its bytes.
+#[derive(Debug, Default)]
+pub struct CountedBytes(u64);
+
+impl CountedBytes {
+    /// How many bytes have been written.
+    pub fn count(&self) -> u64 {
+        self.0
+    }
+}
+
+impl io::Write for CountedBytes {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        let written: u64 = chunk.len().arch_into();
+        let Some(count) = self.0.checked_add(written) else {
+            return Err(io::Error::other(CountReached));
+        };
+        self.0 = count;
         Ok(chunk.len())
     }
 
@@ -283,6 +321,33 @@ mod tests {
                 "capacity {capacity} exceeded limit {limit_bytes}"
             );
         }
+    }
+
+    #[test]
+    fn a_counting_writer_adds_up_every_write_and_keeps_none() {
+        let mut counted = CountedBytes::default();
+        assert_eq!(counted.count(), 0);
+        for chunk in [&b"ab"[..], b"", b"cde"] {
+            assert_eq!(counted.write(chunk).ok(), Some(chunk.len()));
+        }
+        assert!(counted.flush().is_ok());
+        assert_eq!(counted.count(), 5);
+    }
+
+    #[test]
+    fn a_count_past_64_bits_is_refused_and_leaves_the_count() {
+        let mut counted = CountedBytes(u64::MAX - 1);
+        let refusal = match counted.write(b"ab") {
+            Ok(written) => panic!("{written} bytes were counted past 64 bits"),
+            Err(error) => error,
+        };
+        let reached = refusal
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<CountReached>());
+        assert_eq!(reached, Some(&CountReached));
+        assert_eq!(counted.count(), u64::MAX - 1);
+        assert_eq!(counted.write(b"a").ok(), Some(1));
+        assert_eq!(counted.count(), u64::MAX);
     }
 
     #[test]

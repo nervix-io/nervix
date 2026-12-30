@@ -37,7 +37,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -242,9 +242,9 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
       CREATE RELAY polled_events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT polled_http CONFIG {
-        'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-        'timeout_ms' = 5000,
-        'idle_timeout_ms' = 5000
+        endpoint = '{{mock_http_addr}}/http/{{test_id}}',
+        timeout_ms = 5000,
+        idle_timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled_source
         FROM polled_http METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -509,7 +509,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT stuck_api CONFIG {
-        'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.stuck}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -629,7 +629,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT stuck_api CONFIG {
-        'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.stuck}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -705,7 +705,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -801,7 +801,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -879,7 +879,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -1192,7 +1192,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
-        'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.down}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -1295,7 +1295,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -1357,7 +1357,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED

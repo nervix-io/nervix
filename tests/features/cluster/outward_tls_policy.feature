@@ -62,8 +62,8 @@ Feature: Committed outward TLS algorithm policy
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING policy_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT policy_client MOUNT policy_tls VERSION 1 CONFIG {
-        'endpoint' = '{{http_receiver.policy_peer}}', 'timeout_ms' = 5000,
-        'tls_ca_file' = '{{policy_tls}}/ca.pem'
+        endpoint = '{{http_receiver.policy_peer}}', timeout_ms = 5000,
+        tls_ca_file = '{{policy_tls}}/ca.pem'
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO policy_client METHOD 'POST' PATH '/events'
@@ -132,11 +132,11 @@ Feature: Committed outward TLS algorithm policy
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 MOUNT policy_tls VERSION 1 CONFIG {
-        'addr' = '{{redis_restricted_tls_addr}}',
-        'tls_ca_file' = '{{policy_tls}}/ca.pem',
-        'connect_timeout_ms' = '1000',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = '{{redis_restricted_tls_addr}}',
+        tls_ca_file = '{{policy_tls}}/ca.pem',
+        connect_timeout_ms = '1000',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_in
         FROM redis_main CHANNEL 'policy_in_{{test_id}}' MODE NO ACK

@@ -1,7 +1,7 @@
-Feature: Materialized capture under bulk memory contention
+Feature: Materialized capture under quiesce memory contention
 
   @restore_installation @deloxide_stress_restore
-  Scenario Outline: A stopped materialized capture waits for bulk memory other work holds and succeeds once it frees on <cluster_size> nodes
+  Scenario Outline: A stopped materialized capture waits for quiesce memory other work holds and succeeds once it frees on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -50,12 +50,11 @@ Feature: Materialized capture under bulk memory contention
       STOP;
       """
     Then the current leader node is saved as placeholder "leader"
-    # The capture's bulk share is larger than the free room, so the owner waits for it while it
-    # holds nothing of the class, and the cut stays pending instead of being refused.
-    When bulk memory on every node keeps only "3145728" bytes free
+    # The stopped capture waits until memory becomes available.
+    When quiesce memory on every node keeps only "0" bytes free
     And the CLI begins backing up "domain {{domain}} --timeout 60s" from node "{{leader}}" into "accepted.nvxb" in the background
     Then the background CLI backup remains pending for "3s"
-    When bulk memory on every node is released
+    When quiesce memory on every node is released
     Then the background CLI backup finishes
     And the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     # A hostname belongs to one domain, so the original gives its own up before its copy is

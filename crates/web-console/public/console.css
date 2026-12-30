@@ -176,6 +176,14 @@ button {
   color: var(--text-b);
 }
 .inspector-outline button { display: block; width: 100%; margin: 6px 0; text-align: left; }
+.inspector-memory { margin-top: 12px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.inspector-memory summary { cursor: pointer; color: var(--cyan); }
+.inspector-memory p,
+.inspector-memory-node { margin: 6px 0; color: var(--text-b); }
+.inspector-memory-server.short,
+.inspector-memory-crowded { color: var(--orange) !important; }
+.inspector-memory-node summary { color: var(--text); }
+.inspector-memory-node ul { margin: 4px 0 0; padding-left: 18px; }
 .inspector-relation-list { margin-top: 12px; font-size: 12px; }
 .inspector-relation-list summary { cursor: pointer; color: var(--cyan); }
 .inspector-relation-select { overflow-wrap: anywhere; }

@@ -482,7 +482,7 @@ impl Runtime {
     /// for as long as it runs, because a copy arrived damaged or its store did not take one.
     /// Once this node's schedule names a later history of the owner, nothing is refused: the owner
     /// offers everything it holds anew in it.
-    pub(super) fn refuse_offers_for_good(
+    pub(in crate::runtime) fn refuse_offers_for_good(
         &self,
         owner: &ClusterNodeName,
         placement: &RuntimeStatePlacement,

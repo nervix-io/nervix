@@ -90,8 +90,8 @@ impl Runtime {
     }
 
     /// Names the key of every record `unit` of `relay` holds on this node, within `max_bytes` of
-    /// memory. The caller runs it within an allowance of the bulk class: the catalog's charge draws
-    /// from a share the caller waited for while it held nothing.
+    /// memory. The catalog draws its charge from a share the caller waited for while it held
+    /// nothing.
     pub(crate) async fn materialized_key_catalog(
         &self,
         executor: &Executor,
@@ -102,7 +102,7 @@ impl Runtime {
     ) -> CountResult<StateInspectionKeyCatalog> {
         let form = self.key_catalog_form(domain, relay)?;
         let charge = executor
-            .reserve(MemoryClass::Bulk, 1)
+            .reserve(MemoryClass::Commands, 1)
             .await
             .change_context(StateCountError::Admission)?;
         let listing = KeyListing {
@@ -209,7 +209,7 @@ async fn run_count<T: Send + 'static>(
     walk: impl FnOnce(&Cancellation) -> CountResult<T> + Send + 'static,
 ) -> CountResult<T> {
     let job = executor
-        .reserve(MemoryClass::Bulk, 1)
+        .reserve(MemoryClass::Commands, 1)
         .await
         .change_context(StateCountError::Admission)?;
     executor

@@ -465,7 +465,7 @@ Feature: A hostname passes from one domain to the next as a whole
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING request_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED

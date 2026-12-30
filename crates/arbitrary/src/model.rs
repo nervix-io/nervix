@@ -10,7 +10,9 @@ use crate::Arbitrary;
 /// Builds an unpooled client of the named type from the parts every client declares.
 macro_rules! unpooled_client {
     ($arbitrary:ident, $Variant:ident, $Client:ident $(, $field:ident = $value:expr)?) => {{
-        let parts = $arbitrary.client_parts();
+        let parts = $arbitrary.client_parts_for(
+            nervix_models::$Client::<RequestedResourceVersion>::CONNECTOR,
+        );
         Model::$Variant(nervix_models::$Client {
             labels: Default::default(),
             name: parts.name,
@@ -24,7 +26,8 @@ macro_rules! unpooled_client {
 /// Builds a pooled client of the named type, which declares its connection-pool bounds too.
 macro_rules! pooled_client {
     ($arbitrary:ident, $Variant:ident, $Client:ident) => {{
-        let parts = $arbitrary.client_parts();
+        let parts = $arbitrary
+            .client_parts_for(nervix_models::$Client::<RequestedResourceVersion>::CONNECTOR);
         let pool = $arbitrary.pool_bounds();
         Model::$Variant(nervix_models::$Client {
             labels: Default::default(),
@@ -86,11 +89,13 @@ pub enum ModelVariant {
     Emitter,
     Placement,
     Udf,
+    ClientElasticsearch,
+    ClientSnowflake,
 }
 
 impl ModelVariant {
     /// Every variant, in declaration order.
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 48] = [
         Self::Schema,
         Self::WireJsonSchema,
         Self::WireCborSchema,
@@ -137,6 +142,8 @@ impl ModelVariant {
         Self::Emitter,
         Self::Placement,
         Self::Udf,
+        Self::ClientElasticsearch,
+        Self::ClientSnowflake,
     ];
 
     /// The variant `model` is. The match is exhaustive, so a new Model family does not compile
@@ -166,6 +173,7 @@ impl ModelVariant {
             Model::ClientPostgres(_) => Self::ClientPostgres,
             Model::ClientMySql(_) => Self::ClientMySql,
             Model::ClientMongoDb(_) => Self::ClientMongoDb,
+            Model::ClientSnowflake(_) => Self::ClientSnowflake,
             Model::ClientS3(_) => Self::ClientS3,
             Model::ClientGcs(_) => Self::ClientGcs,
             Model::ClientAzureBlob(_) => Self::ClientAzureBlob,
@@ -189,6 +197,7 @@ impl ModelVariant {
             Model::Emitter(_) => Self::Emitter,
             Model::Placement(_) => Self::Placement,
             Model::Udf(_) => Self::Udf,
+            Model::ClientElasticsearch(_) => Self::ClientElasticsearch,
         }
     }
 }
@@ -242,11 +251,25 @@ impl Arbitrary<'_> {
                     max_requests = self.client_max_requests()
                 )
             }
+            ModelVariant::ClientElasticsearch => unpooled_client!(
+                self,
+                ClientElasticsearch,
+                CreateClientElasticsearch,
+                max_requests = self.client_request_count()
+            ),
             ModelVariant::ClientPostgres => {
                 pooled_client!(self, ClientPostgres, CreateClientPostgres)
             }
             ModelVariant::ClientMySql => pooled_client!(self, ClientMySql, CreateClientMySql),
             ModelVariant::ClientMongoDb => pooled_client!(self, ClientMongoDb, CreateClientMongoDb),
+            ModelVariant::ClientSnowflake => {
+                unpooled_client!(
+                    self,
+                    ClientSnowflake,
+                    CreateClientSnowflake,
+                    max_requests = self.client_request_count()
+                )
+            }
             ModelVariant::ClientS3 => unpooled_client!(self, ClientS3, CreateClientS3),
             ModelVariant::ClientGcs => unpooled_client!(self, ClientGcs, CreateClientGcs),
             ModelVariant::ClientAzureBlob => {

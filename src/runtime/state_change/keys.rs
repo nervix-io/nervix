@@ -463,4 +463,4 @@ impl KeysChange<'_> {
 
 #[cfg(test)]
 #[path = "keys_tests.rs"]
-mod tests;
+pub(super) mod tests;

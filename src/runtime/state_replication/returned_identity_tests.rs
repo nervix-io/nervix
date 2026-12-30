@@ -446,7 +446,7 @@ async fn a_wasm_processor_created_again_saves_its_guest_state() {
         .replicated_wasm_processor_state(placement.clone())
         .expect("the guest state starts");
     assert!(runtime.check_wasm_state_authority(&dropped).is_ok());
-    dropped.save(vec![1]);
+    dropped.save(vec![1], nervix_branches::BranchLifetime::new(Some(1)));
     assert!(dropped.held_revision().is_some());
 
     runtime.install_schedule_state_identities(&schedule(Vec::new()));
@@ -511,6 +511,7 @@ fn copied_schedule(
     let relay = |name: &str, schema: &str| {
         scheduled_model(nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(name),
             schema: named(schema),
             buffer: nonzero!(2usize),
@@ -553,6 +554,7 @@ fn copied_schedule(
             copied(
                 nervix_models::Model::Deduplicator(nervix_models::CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_orders"),
                     from: nervix_models::ProcessorInputs::single(named("orders")),
                     output_routes: routes("unique_orders"),
@@ -569,6 +571,7 @@ fn copied_schedule(
             copied(
                 nervix_models::Model::Reorderer(nervix_models::CreateReorderer {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("sorted_orders"),
                     from: nervix_models::ProcessorInputs::single(named("orders")),
                     output_routes: routes("ordered_orders"),

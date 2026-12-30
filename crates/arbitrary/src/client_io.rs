@@ -11,7 +11,7 @@ use nervix_models::{
     ClientAttachmentId, ClientBatchRows, ClientConsumerLimits, ClientConsumerSessionBytes,
     ClientEndpointContract, ClientProducerDescription, ClientProducerGrant, ClientProducerLimits,
     ClientProducerPolicy, ClientProducerSessionBytes, ClientRowOutcome, ClientRowResult,
-    ClientSubmissionOutcome, ClientSubmissionRefusal, ClientSubmissionRows,
+    ClientSubmissionOutcome, ClientSubmissionRefusal, ClientSubmissionRows, DurationValue,
     MAX_CLIENT_CONSUMER_BATCHES, MAX_CLIENT_PRODUCER_BATCHES,
 };
 use strum::IntoEnumIterator;
@@ -156,9 +156,15 @@ impl Arbitrary<'_> {
         let row_count = NonZeroU32::new(count).assured("a batch with row results has rows");
         let incomplete = (0..count)
             .filter_map(|row| {
-                let result = match self.entropy.byte() % 4 {
+                let result = match self.entropy.byte() % 6 {
                     0 => return None,
                     1 => ClientRowResult::Interrupted,
+                    2 => ClientRowResult::Throttled {
+                        retry_after: DurationValue::from_nanoseconds(
+                            self.entropy.any_u64().cast_signed() & i64::MAX,
+                        ),
+                    },
+                    3 => ClientRowResult::NotTaken,
                     _ => ClientRowResult::failed(self.variant()),
                 };
                 Some(ClientRowOutcome { row, result })

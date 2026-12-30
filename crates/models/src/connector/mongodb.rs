@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
@@ -39,14 +39,6 @@ use crate::{
 configured_client!(MongoDb: pooled, CreateClientMongoDb => MongoDbConfigEntry);
 
 pub type MongoDbValueMapping = EmitterValueMapping;
-
-impl MongoDbCollectionEmitter {
-    /// BSON encodes a field name as a NUL-terminated string. Other characters retain their
-    /// external spelling; server-side query and index restrictions are separate contracts.
-    pub fn admits_value_key(&self, key: &str) -> bool {
-        !key.contains('\0')
-    }
-}
 
 /// The BSON document limit, including an identifier the driver or server adds.
 #[cfg_attr(
@@ -172,6 +164,8 @@ pub enum MongoDbConflictAction {
 /// What the connector of a MONGODB COLLECTION holds and how long it waits.
 const MONGODB_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
+        name: BufferName::new("connection_pool"),
+        counting: BufferCounting::Unknown,
         holds: "connections the pool holds",
         bound: BufferBound::Bounded {
             capacity: BufferCapacity::Setting("POOL SIZE MAX"),
@@ -304,6 +298,17 @@ impl EmitterEntityBody for MongoDbCollectionEmitter {
 
     fn value_mappings(&self) -> EmitterValueMappings<'_> {
         EmitterValueMappings::values(&self.values)
+    }
+
+    /// BSON encodes a field name as a NUL-terminated string. Other characters retain their
+    /// external spelling; server-side query and index restrictions are separate contracts.
+    fn check_value_key(&self, key: &str) -> Result<(), ExternalNameError> {
+        if key.contains('\0') {
+            return Err(ExternalNameError::InvalidSequence {
+                sequence: "a NUL byte",
+            });
+        }
+        Ok(())
     }
 }
 

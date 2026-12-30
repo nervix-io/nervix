@@ -27,7 +27,9 @@ use nervix_client_core::{
         grpc::{EXCHANGE_PATH, SERVICE_NAME, ServerExchangeCodec},
     },
 };
-use nervix_models::{DomainClockPeriod, DomainClockSkew, DomainClockState, DomainTimeRate};
+use nervix_models::{
+    CredentialRevision, DomainClockPeriod, DomainClockSkew, DomainClockState, DomainTimeRate,
+};
 use nervix_primitives::{
     net::TcpListener,
     runtime::Runtime,
@@ -782,6 +784,10 @@ impl StreamingService<VerifiedFrame<ClientFrame>> for OpenExchange {
             nervix_client_core::wire::grpc::limits::write(
                 response.metadata_mut(),
                 SessionLimits::DEFAULT,
+            );
+            nervix_client_core::wire::grpc::authentication::write(
+                response.metadata_mut(),
+                CredentialRevision::at_revision(1),
             );
             Ok(response)
         })

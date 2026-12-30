@@ -87,7 +87,7 @@ public final class NoticeTests {
             completed(session, "CREATE SYSLOG CODEC " + codec + " TO SCHEMA " + event + ";");
             // The emitter refuses the record before it sends anything, so nothing listens at the address.
             completed(session, "CREATE SYSLOG CLIENT " + collector
-                + " CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:1' };");
+                + " CONFIG { protocol = 'udp', addr = '127.0.0.1:1' };");
             // A datagram carries at most 65,507 bytes, and the message alone is longer than that.
             completed(session, "CREATE SYSLOG COLLECTOR EMITTER " + emitter + " FROM " + rows + " TO " + collector
                 + " MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING " + codec

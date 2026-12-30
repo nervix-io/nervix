@@ -55,6 +55,8 @@ pub enum MappedValueTypes {
     /// those, each held as the store's declaration states or refused when the statement is
     /// created.
     Columns(&'static crate::StoreEncodings),
+    /// Store columns and a separately projected required document ID.
+    Document(&'static crate::StoreEncodings),
     /// Named protocol fields have exact types; optional metadata groups (`ATTRIBUTES`, `RESOURCE`,
     /// `LABELS`) use the declared type families.
     Fields {
@@ -82,11 +84,15 @@ impl MappedValueTypes {
     /// The type of a key in its group, or absence when that key or group is unavailable.
     pub fn value_type(self, section: MappedValueSection, key: &str) -> Option<MappedValueType> {
         match self {
-            Self::Columns(_) => match section {
+            Self::Document(_) if section == MappedValueSection::DocumentId => {
+                Some(MappedValueType::String)
+            }
+            Self::Columns(_) | Self::Document(_) => match section {
                 MappedValueSection::Values => Some(MappedValueType::Column),
                 MappedValueSection::Attributes
                 | MappedValueSection::Resource
-                | MappedValueSection::Labels => None,
+                | MappedValueSection::Labels
+                | MappedValueSection::DocumentId => None,
             },
             Self::Fields {
                 values,
@@ -105,6 +111,7 @@ impl MappedValueTypes {
                 MappedValueSection::Attributes => attributes,
                 MappedValueSection::Resource => resource,
                 MappedValueSection::Labels => labels,
+                MappedValueSection::DocumentId => None,
             },
         }
     }

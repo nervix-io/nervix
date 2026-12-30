@@ -575,6 +575,119 @@ impl NatsStreamPull {
         .await
     }
 
+    /// Returns `positions` to the consumer unconsumed for a `RATE LIMIT … PAUSE` stop.
+    ///
+    /// If a pull request is still outstanding on the current inbox, replaces the inbox first and
+    /// drains the old inbox so the server delivers nothing into this client during the pause wait,
+    /// then negatively acknowledges both any in-transit deliveries from the retired inbox and
+    /// every position in `positions`, answering once the server answered each `-NAK`.
+    pub(super) async fn return_positions(
+        &mut self,
+        positions: &[NatsStreamIngestorPosition],
+        deadline: Option<ConfiguredDeadline>,
+    ) -> NatsStreamIngestorResult<()> {
+        let in_transit = if self.state.is_waiting() {
+            self.retire_open_pull(deadline).await?
+        } else {
+            self.state = PullState::Idle;
+            Vec::new()
+        };
+        for reply in in_transit {
+            nervix_primitives::task::consume_budget().await;
+            self.settle(
+                reply,
+                AckKind::Nak(None),
+                NatsStreamIngestorError::NegativelyAcknowledge,
+            )
+            .await?;
+        }
+        for position in positions {
+            nervix_primitives::task::consume_budget().await;
+            self.settle(
+                position.acknowledgement_subject(),
+                AckKind::Nak(None),
+                NatsStreamIngestorError::NegativelyAcknowledge,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Replaces the pull's inbox subscription with a fresh one, drains the retired inbox so no
+    /// delivery from the prior pull arrives during a pause, and returns the acknowledgement
+    /// subjects of any deliveries that had already reached the client before drain completed.
+    async fn retire_open_pull(
+        &mut self,
+        deadline: Option<ConfiguredDeadline>,
+    ) -> NatsStreamIngestorResult<Vec<Subject>> {
+        let fresh_inbox = Subject::from(self.client.new_inbox());
+        let fresh_deliveries = self
+            .client
+            .subscribe_with_jetstream_delivery_limit(fresh_inbox.clone(), self.limits.bytes)
+            .await
+            .map_err(|source| {
+                Report::new(source).change_context(NatsStreamIngestorError::Release)
+            })?;
+        self.inbox = fresh_inbox;
+        let mut old_deliveries = std::mem::replace(&mut self.deliveries, fresh_deliveries);
+        self.state = PullState::Idle;
+
+        let drain = async {
+            nervix_primitives::select! {
+                biased;
+                result = Self::collect_in_transit(&mut old_deliveries) => result,
+                refusal = self.refusals.next() => Err(Self::refused(refusal)),
+                _ = self.connection_lost.recv() => {
+                    Err(Report::new(NatsStreamIngestorError::ConnectionLost))
+                }
+            }
+        };
+        let Some(deadline) = deadline else {
+            return drain.await;
+        };
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(deadline.bound(), drain)
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                let elapsed = deadline.elapsed("retiring the NATS JetStream pull for a pause");
+                Err(Report::new(elapsed).change_context(NatsStreamIngestorError::Release))
+            }
+        }
+    }
+
+    /// Unsubscribes and drains `deliveries`, returning the acknowledgement subject of every
+    /// delivery the driver had already placed in the inbox before unsubscription completed.
+    async fn collect_in_transit(
+        deliveries: &mut Subscriber<BoundedDelivery>,
+    ) -> NatsStreamIngestorResult<Vec<Subject>> {
+        deliveries
+            .drain()
+            .await
+            .change_context(NatsStreamIngestorError::DrainInbox)?;
+        let mut replies = Vec::new();
+        while let Some(delivery) = deliveries.next().await {
+            nervix_primitives::task::consume_budget().await;
+            let reply = match delivery {
+                BoundedDelivery::Message(message)
+                    if PullStatus::of(&message) == PullStatus::Delivery =>
+                {
+                    message.reply
+                }
+                BoundedDelivery::Message(_) => None,
+                BoundedDelivery::Oversized(delivery) => Some(delivery.reply),
+            };
+            if let Some(reply) = reply {
+                replies.push(reply);
+            }
+        }
+        Ok(replies)
+    }
+
     async fn settle(
         &mut self,
         reply: Subject,

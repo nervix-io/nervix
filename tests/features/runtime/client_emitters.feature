@@ -942,9 +942,6 @@ Feature: Client emitters
   Scenario Outline: Consumers on the emitter's node whose windows together exceed what a small node once allowed all open, and the last one receives
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-1 starts with execution-bulk-memory-bytes = 32MiB
-    And node-2 starts with execution-bulk-memory-bytes = 32MiB
-    And node-3 starts with execution-bulk-memory-bytes = 32MiB
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -1006,9 +1003,6 @@ Feature: Client emitters
   Scenario: Five consumers served through another node open at once where four once filled its bulk pool, and the last one receives
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-1 starts with execution-bulk-memory-bytes = 32MiB
-    And node-2 starts with execution-bulk-memory-bytes = 32MiB
-    And node-3 starts with execution-bulk-memory-bytes = 32MiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -1069,9 +1063,6 @@ Feature: Client emitters
   Scenario: A command sent after a consumer open through another node is answered while four consumers hold that node
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-1 starts with execution-bulk-memory-bytes = 32MiB
-    And node-2 starts with execution-bulk-memory-bytes = 32MiB
-    And node-3 starts with execution-bulk-memory-bytes = 32MiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -1116,9 +1107,6 @@ Feature: Client emitters
   Scenario: An application that drops its client right after a consumer open through another node ends its session at once
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-1 starts with execution-bulk-memory-bytes = 32MiB
-    And node-2 starts with execution-bulk-memory-bytes = 32MiB
-    And node-3 starts with execution-bulk-memory-bytes = 32MiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -1166,9 +1154,6 @@ Feature: Client emitters
   Scenario: A backup through a node that serves four idle consumers of an emitter on another node stages its archive at once
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-1 starts with execution-bulk-memory-bytes = 32MiB
-    And node-2 starts with execution-bulk-memory-bytes = 32MiB
-    And node-3 starts with execution-bulk-memory-bytes = 32MiB
     And a 3 node nervix cluster is started
     And the active domain is "{{domain}}"
     And the leader node is configured with these Plexus commands
@@ -1214,9 +1199,6 @@ Feature: Client emitters
   Scenario: Consumers served through another node that do not read hold back no other consumer between the same nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-1 starts with execution-bulk-memory-bytes = 32MiB
-    And node-2 starts with execution-bulk-memory-bytes = 32MiB
-    And node-3 starts with execution-bulk-memory-bytes = 32MiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

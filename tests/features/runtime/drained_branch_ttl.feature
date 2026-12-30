@@ -217,10 +217,10 @@ Feature: A branch's TTL counts from the moment the branch is drained
         TO shipments INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT warehouse CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'connect_timeout_ms' = '1000',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        connect_timeout_ms = '1000',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER published FROM shipments ATTACHED
         TO warehouse MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s
@@ -308,7 +308,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
         TO shipments INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM shipments ATTACHED
         TO api METHOD 'POST' PATH '/shipments'
@@ -398,7 +398,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
         TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM parcels ATTACHED
         TO api METHOD 'POST' PATH '/parcels'
@@ -557,7 +557,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
         TO heartbeats SET tenant = branch.tenant, amount = relay_state.readings.amount
         FLUSH EACH 10m MAX BATCH SIZE 1MiB;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM heartbeats ATTACHED
         TO api METHOD 'POST' PATH '/heartbeats'
@@ -635,7 +635,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
         TO heartbeats SET tenant = branch.tenant, amount = relay_state.readings.amount
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM heartbeats ATTACHED
         TO api METHOD 'POST' PATH '/heartbeats'
@@ -924,7 +924,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       CREATE GENERATOR filler USING MATERIALIZED STATE seeds EACH 10ms UNPARAMETRIZED
         TO fillers SET text = repeat(relay_state.seeds.text, 4096) FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM parcels ATTACHED
         TO api METHOD 'POST' PATH '/parcels'

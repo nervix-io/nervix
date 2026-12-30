@@ -1,12 +1,16 @@
 # Capacity Planning For Parametrized Graphs
 
-Nervix bounds work; the operator sizes it. The runtime provides backpressure for message-batch
-processing through bounded [relay capacity](relay.md#capacity). The required `MAX BRANCHES <n>
-EVICT LRU` clause limits the live branch population of each parametrizer across its partitions,
-each partition holding its share, and `TTL` determines when an idle branch expires. The capacity-planning contract
-also requires observable eviction and resource consumption. Current signals cover process memory,
-traffic, latency, relay-buffer occupancy, branch population, eviction counts, and branch-local
-relay inspection, but not per-node state size. Remaining signals are stated in
+Nervix bounds work; the operator sizes it. [Planning Memory For A Graph](memory-planning.md) shows how
+Nervix adds the bounds of a graph up, warns when a server lacks the room for them, and takes the
+memory you expect instead. This chapter says what a branch costs and which knobs change it.
+
+The runtime provides backpressure for message-batch processing through bounded
+[relay capacity](relay.md#capacity). The required `MAX BRANCHES <n> EVICT LRU` clause limits the live
+branch population of each parametrizer across its partitions, each partition holding its share, and
+`TTL` determines when an idle branch expires. The capacity-planning contract also requires observable
+eviction and resource consumption. Current signals cover process memory, the state each graph node
+retains, the memory planned for it, traffic, latency, relay-buffer occupancy, branch population,
+eviction counts, and branch-local relay inspection. Remaining signals are stated in
 [Branch Lifecycle Signals](metrics-and-observability.md#branch-lifecycle-signals).
 
 Sizing inside those mechanisms is the operator's responsibility. There is no universal
@@ -160,23 +164,23 @@ permit on one node-wide semaphore. The connector limit and the thread ceiling ar
 together so there is room for two ordinary file or database calls with all connector permits
 occupied. See [Execution Capabilities](node-settings.md#execution-capabilities) for the sizing rule.
 
-The staged snapshot encoder uses a buffer of one resolved bulk chunk. When sizing bulk memory
-for concurrent backup and restore work, allow that buffer for each encoding job alongside its
-checkpoint or tensor working memory. Persisted checkpoint segments are 64 KiB. The staging and
+The staged snapshot encoder uses a buffer of one configured bulk chunk. Allow that buffer for
+each encoding job alongside its checkpoint or tensor working memory. Capture can use the Quiesce
+Extra, and restore preparation and conversion use Data. Persisted checkpoint segments are 64 KiB. The staging and
 installation charges are detailed in [Backup And Restore Architecture](backup-and-restore-architecture.md).
 
-An ONNX binding inspection is admitted with a bulk admission token behind the control semaphore.
+An ONNX binding inspection takes a Commands admission token behind the control semaphore.
 Its thirty-second deadline includes waiting for that admission, for a control permit, and the
 native session's build, metadata extraction and release. ONNX Runtime's own heap remains outside
 the executor's charges; the inspection's session keeps no working memory, since it never runs the
 model. The inspection uses the ONNX Runtime the node loaded at startup and reads no library: at
 startup, the ONNX Runtime probe reads an `ORT_DYLIB_PATH` that names an absolute path to a regular
 file once, sequentially, through one bulk chunk (`--execution-bulk-chunk-bytes`, at most 64 KiB by
-default) charged to the bulk budget, before it opens the library. Native calls cannot be preempted
+default) admitted for the load, before it opens the library. Native calls cannot be preempted
 by dropping their awaiter; a running job retains its charge until it returns.
 
 What an inferencer's charges cover: loading a model's session behind the data-path semaphore is
-charged only an admission token of the bulk memory class, and each model run reserves its working
+charged only a control-plane admission token, and each model run reserves its working
 set in Data as accepted work, the mapped
 input, the native copy the model reads, its public outputs and any carried state. The session a
 node loads of a model stays outside every executor budget for as long as a branch runs it, once on
@@ -198,24 +202,21 @@ back into its transport, so a node whose data-path permits stay held delays poll
 lets each transport keep what it holds within its own bounds; see
 [When Every Data-Path Permit Is Held](./ingestors.md#when-every-data-path-permit-is-held).
 
-Transient memory ceilings derive from the node's known memory. Management gets 1/128, commands
-and bulk each 1/32, relay 1/16, bulk receive windows 1/64, credentials 1/256, and restore metadata
-1/8. Active materialized reads and retained source reads each default to the resolved relay
-capacity. Minimum working sets, representation caps, explicit overrides and unknown-capacity
-defaults are listed in [Execution Capabilities](node-settings.md#execution-capabilities).
-The 1 GiB example totals 427 MiB of executor ceilings. The pools cannot borrow from one another.
+Executor ceilings derive from the node's known memory. One Data limit covers work that the node's
+graphs hold, with extras for completion, transfers, delivery to an external system and quiesce.
+Management, Commands, State Read, State Read Cache and Credentials also have ceilings. Minimum
+working sets, explicit overrides and unknown-capacity defaults are listed in
+[Execution Capabilities](node-settings.md#execution-capabilities).
 
 A relay operation defaults to 1/96 of the node's memory each for encoded body and decoded data, and
 1/192 for scratch, capped at 32, 32 and 16 MiB respectively. Data holds two complete operations, and
-so do the state-read pools, so a blocked channel leaves room for another. Bulk streams retain their own
-1 MiB default receive window, drawn from the dedicated bulk-window pool; when that pool is full the
-stream waits until a stream holding a window returns it, or until a deadline its caller named
-passes.
-An Iceberg commit charges the bulk budget for the staged batches it reads back, one group at a
-time, so a commit whose staged batches exceed the budget reads them in groups, a single staged batch
-larger than the budget waits until the whole budget is free and is charged all of it, and a commit
-whose group finds the budget full waits for room, holding nothing of it, while its emitter shows
-the wait.
+so do the state-read pools, so a blocked channel leaves room for another. A bulk stream charges
+its 1 MiB default receive window and working buffers to Transfer before sending its request. It
+waits for room up to any deadline its caller names. Startup validates that the Transfer Extra can
+back one state copy at Data, including a chunk for a send in the other direction.
+An Iceberg commit uses Data and the Emitting Extra for the staged batches it reads back. It reads
+bounded groups, waits for room for each group, and reports a single staged batch that cannot fit
+even with Data and the Emitting Extra empty.
 The node's total also carries the acknowledgement watches a relay owner keeps for rows another node
 delivered with acknowledgements: 1 KiB per row until the owner reports that row's outcome, and
 4 KiB per delivery. A delivery of 8 MiB of 164-byte rows therefore needs about 51 MiB of watches
@@ -279,10 +280,10 @@ cannot hold it:
 
 - **Memory.** The node's memory limit is `--node-memory-limit` (`NERVIX_NODE_MEMORY_LIMIT`) when given, and
   otherwise the smallest memory limit of its control group and the groups above it, or its
-  physical memory when no group limit is smaller. It must hold all nine derived executor pools
-  and both node client-credit capacities once each, plus the configured node and consensus database
-  caches (32 MiB each by default). A 1 GiB node can start with the default
-  derivations; explicit oversized totals refuse startup. Leave headroom for graph state, engine
+  physical memory when no group limit is smaller. Startup checks Data, its four extras, and the
+  configured node and consensus database caches (32 MiB each by default) against that limit. It
+  also checks that Transfer Extra can back one state copy while Data is full. A 1 GiB node can start
+  with the default derivations. Leave headroom for engine
   allocations and stacks. The databases' memtables are such engine memory, which the check does
   not count and Nervix does not limit: each of the 15 keyspaces, 11 in the node database and 4 in
   the consensus database, collects new writes in a memtable that grows to 64 MiB before it is
@@ -346,9 +347,13 @@ The claim does not itself resize executor pools or memory budgets.
   `PARTITIONS 4 MAX BRANCHES 2000` holds at most 2000 live branches, 500 in each partition, and
   adding partitions divides the same total rather than raising it. Partitions start empty. A
   parametrizer whose observed inherited partitions outnumber its `MAX BRANCHES` holds one branch per
-  partition; see [Inherited Partitions](partitioned-branches.md#the-branch-maximum-of-an-observed-count). Use
-  the declared maximum to plan placement and the live branch metric to see how much of that
-  population is present.
+  partition; see [Inherited Partitions](partitioned-branches.md#the-branch-maximum-of-an-observed-count).
+  Nervix [plans memory](memory-planning.md#how-many-branches-one-unit-serves) for the declared maximum,
+  so a maximum far above the keys that ever arrive warns about memory nobody will use. The live branch
+  metric shows how much of that population is present.
+- `MEMORY REQUEST <bytes>` changes nothing a graph node does. It tells the planner what one running
+  copy normally uses, in place of the most it can hold. See [Write Down What You
+  Expect](memory-planning.md#write-down-what-you-expect).
 - Parametrizer `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
   partition of a relay has its own owner, buffer, dispatch slots and metric series, and the
   scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through
@@ -387,8 +392,7 @@ The claim does not itself resize executor pools or memory budgets.
   application progress, drain exchanges, relay admission, cancellation, and the relay
   acknowledgement stream even when shared management requests are busy.
   Bulk gives dedicated joint streams to small typed bulk and snapshot requests while deriving
-  concurrent bulk transfer stream capacity directly from how many bulk receive windows fit the
-  `bulk_window` memory budget. A runtime state snapshot is described before it is fetched, so a node that
+  concurrent bulk transfer stream capacity from the windows Data and the Transfer Extra can back. A runtime state snapshot is described before it is fetched, so a node that
   already holds the current revision causes no scan and no encoding on the node that owns it.
   Consensus replication uses one ordered append stream per follower, bounded at 16 outstanding
   batches and 16 MiB, and charges each batch against the shared command budget for as long as it
@@ -396,8 +400,8 @@ The claim does not itself resize executor pools or memory budgets.
   handoff requests sharing the replication pool never wait behind it. A Raft snapshot is sealed
   and moved one bounded section at a time, so neither construction nor transfer grows with the size
   of the replicated state.
-  Keep `MAX BATCH SIZE` well below 32 MiB on a route that feeds an Iceberg emitter, whose commit
-  reads a staged batch above the bulk budget only once the whole budget is free. On a route whose
+  Keep each Iceberg staged batch within Data and the Emitting Extra. A commit waits for room
+  for the full batch before reading it. On a route whose
   consumer may be scheduled on another node, a batch whose encoded body is longer than the sending
   node's `--execution-relay-encoded-bytes`, 32 MiB at most by default, arrives all the same, in
   smaller deliveries one right after another. The node finds that out while it encodes the batch, so
@@ -473,12 +477,26 @@ defaults.
   bodies and the credits of the batches client producers send. The `emitters` figure includes OTLP
   export request storage and the deliveries client consumers have not settled.
   `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
-  command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
+  command asks that node. See [Counting what a buffer
+  holds](connector-contract.md#counting-what-a-buffer-holds).
 - `nervix_physical_memory_room_bytes` is how much more of its server's RAM a node can take, under the
   limit that leaves the least: Data, the RAM available on the server, or a container's memory limit.
   Its `bound` label names that limit, and `coverage="partial"` says that another one could not be
   read. `DESCRIBE CLUSTER` and `SHOW NODES` name the control group and every missing figure.
   [How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains the figures.
+- `nervix_domain_memory_planned_bytes` is what the graphs of a domain are planned to hold on a server,
+  and `nervix_graph_node_planned_memory_bytes` the same for each unit. A plan above the server's room
+  is no fault by itself: compare `nervix_graph_node_planned_branches` with `nervix_branches` to see how
+  far the graph is from it. See [Planned Memory](metrics-and-observability.md#planned-memory).
+- `nervix_domain_memory_measured_bytes` is what one domain holds of a server's memory, so it shows which
+  domain fills a server, and `nervix_graph_node_measured_memory_bytes` shows which of its graph nodes do.
+  `coverage="partial"` means that a connector also keeps a buffer nobody measures, and
+  `nervix_ingestor_buffer_measurement_state{state="unknown"}` and its emitter counterpart name it. Leave
+  room for these buffers yourself: their drivers' settings bound them, not Nervix. `DESCRIBE DOMAIN` shows
+  the same figures for every server at once, beside the plan. See [Measured Memory Of A
+  Graph](metrics-and-observability.md#measured-memory-of-a-graph).
+- `nervix_graph_node_memory_limit_used_bytes` beside `nervix_graph_node_memory_limit_bytes` shows how close
+  the fullest copy of a graph node is to a limit of its statement, such as a window's `MAX STATE SIZE`.
 - `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`
   show which graph steps retain state on each server. Use these when the `state` line grows.
   Private bytes identify the state structures and allocations each step owns. Shared bytes

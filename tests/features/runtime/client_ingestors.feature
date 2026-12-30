@@ -4,6 +4,48 @@ Feature: Client ingestors
   unit: it completes once every route and acknowledging emitter its rows reached confirmed them. See
   docs/src/ingestors.md#client-ingestors and docs/src/client-library.md#producers.
 
+  @client_ingestor @listener_data_admission
+  Scenario Outline: A client producer waits for batch memory while its session remains usable on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value STRING);
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR intake FROM SCHEMA event
+        MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION received_events TO events;
+      START;
+      """
+    And <session> is connected to node "node-1"
+    When <session> opens producer "input" on ingestor "intake" expecting fields "value STRING"
+    And node "node-1" fills its Data
+    And producer "input" starts submitting batch "waiting" with rows
+      | value             |
+      | after-credit-wait |
+    Then within "10s" node "node-1" observability metric "nervix_data_requests_waiting" with labels eventually reaches at least 1
+      """
+      kind="source"
+      """
+    When within "10s" <session> opens producer "control" on ingestor "intake" expecting fields "value STRING"
+    Then the relay subscription does not receive a payload within "1s"
+    When node "node-1" releases the room it filled
+    Then batch "waiting" completes
+    And within "15s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "value":"after-credit-wait"
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size | session                 |
+      | 1            | client "app"            |
+      | 3            | client "app"            |
+      | 1            | WebSocket session "app" |
+      | 3            | WebSocket session "app" |
+
   @client_ingestor
   Scenario Outline: Producers publish typed batches through transforming and parametrized routes to an acknowledging emitter
     Given HTTP receiver "emitter" is running
@@ -52,7 +94,7 @@ Feature: Client ingestors
       );
       CREATE WIRE JSON CODEC order_body_codec FROM WIRE SCHEMA order_body_wire TO SCHEMA order_body;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders_deduped
         TO sink_api
@@ -205,7 +247,7 @@ Feature: Client ingestors
           FLUSH IMMEDIATE
           ON ANY ERROR DROP;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -328,7 +370,7 @@ Feature: Client ingestors
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -401,7 +443,7 @@ Feature: Client ingestors
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -454,7 +496,7 @@ Feature: Client ingestors
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -523,7 +565,7 @@ Feature: Client ingestors
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -635,7 +677,7 @@ Feature: Client ingestors
         TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -783,7 +825,7 @@ Feature: Client ingestors
         TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -914,7 +956,7 @@ Feature: Client ingestors
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -992,7 +1034,7 @@ Feature: Client ingestors
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -1049,7 +1091,7 @@ Feature: Client ingestors
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -1109,7 +1151,7 @@ Feature: Client ingestors
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -1187,7 +1229,7 @@ Feature: Client ingestors
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -1243,7 +1285,7 @@ Feature: Client ingestors
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -1339,7 +1381,7 @@ Feature: Client ingestors
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -1464,7 +1506,7 @@ Feature: Client ingestors
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
@@ -1538,7 +1580,7 @@ Feature: Client ingestors
         TIMESTAMP NOW
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api

@@ -626,6 +626,7 @@ impl RunningJunctions {
             key: Some(branch),
             last_ingestion: self.now(),
             incarnation: INCARNATION,
+            wasm: nervix_models::BranchWasmStates::none(),
             claimed_in: None,
         };
         let list = PersistedRuntimeStateEntry {

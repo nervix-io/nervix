@@ -18,15 +18,15 @@ Feature: Redis trust in the host's certificates
       CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
       CREATE RELAY delivered SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
         TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT secure POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = '{{redis_tls_addr}}',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = '{{redis_tls_addr}}',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };
       CREATE REDIS PUBSUB EMITTER published FROM polled
         TO secure CHANNEL 'trust_{{test_id}}'

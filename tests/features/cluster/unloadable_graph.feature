@@ -32,8 +32,8 @@ Feature: A server that cannot load the committed graphs
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
       CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
-        INGESTOR { 'max_connections' = '16' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' }
+        INGESTOR { max_connections = '16' };
       CREATE SYSLOG LISTENER INGESTOR forwarded_logs
         FROM forwarders MODE NO ACK
         ON QUIESCE SUSPEND
@@ -66,7 +66,7 @@ Feature: A server that cannot load the committed graphs
     And the data of stopped node "<refusing>" defines these in domain "{{base}}_logs" instead
       """
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' };
       """
     And node "<refusing>" is started
     Then within "60s" the cluster status of node "<refusing>" names no loaded graph and refuses domain "{{base}}_logs" because
@@ -79,8 +79,8 @@ Feature: A server that cannot load the committed graphs
     And the data of stopped node "<refusing>" defines these in domain "{{base}}_logs" instead
       """
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
-        INGESTOR { 'max_connections' = '16' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' }
+        INGESTOR { max_connections = '16' };
       """
     And node "<refusing>" is started
     Then node "<refusing>" observability path "/readyz" eventually responds with 200 and "ready"
@@ -123,8 +123,8 @@ Feature: A server that cannot load the committed graphs
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
       CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
-        INGESTOR { 'max_connections' = '16' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' }
+        INGESTOR { max_connections = '16' };
       CREATE SYSLOG LISTENER INGESTOR forwarded_logs
         FROM forwarders MODE NO ACK
         ON QUIESCE SUSPEND
@@ -170,7 +170,7 @@ Feature: A server that cannot load the committed graphs
     And the data of stopped node "node-3" defines these in domain "{{base}}_logs" instead
       """
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' };
       """
     And node "node-3" is started
     Then within "60s" the cluster status of node "node-3" names no loaded graph and refuses domain "{{base}}_logs" because
@@ -262,8 +262,8 @@ Feature: A server that cannot load the committed graphs
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
       CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
-        INGESTOR { 'max_connections' = '16' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' }
+        INGESTOR { max_connections = '16' };
       CREATE SYSLOG LISTENER INGESTOR forwarded_logs
         FROM forwarders MODE NO ACK
         ON QUIESCE SUSPEND
@@ -311,7 +311,7 @@ Feature: A server that cannot load the committed graphs
     And the data of stopped node "node-3" defines these in domain "{{base}}_logs" instead
       """
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' };
       """
     And node "node-3" is started
     Then within "60s" the cluster status of node "node-3" names no loaded graph and refuses domain "{{base}}_logs" because
@@ -388,8 +388,8 @@ Feature: A server that cannot load the committed graphs
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
       CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
-        INGESTOR { 'max_connections' = '16' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' }
+        INGESTOR { max_connections = '16' };
       CREATE SYSLOG LISTENER INGESTOR forwarded_logs
         FROM forwarders MODE NO ACK
         ON QUIESCE SUSPEND
@@ -438,7 +438,7 @@ Feature: A server that cannot load the committed graphs
     And the data of stopped node "node-3" defines these in domain "{{base}}_logs" instead
       """
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' };
       """
     Given application progress reports from node "node-3" pause before sending
     When node "node-3" is started
@@ -507,8 +507,8 @@ Feature: A server that cannot load the committed graphs
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
       CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
-        INGESTOR { 'max_connections' = '16' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' }
+        INGESTOR { max_connections = '16' };
       CREATE SYSLOG LISTENER INGESTOR forwarded_logs
         FROM forwarders MODE NO ACK
         ON QUIESCE SUSPEND
@@ -553,7 +553,7 @@ Feature: A server that cannot load the committed graphs
     And the data of stopped node "node-3" defines these in domain "{{base}}_logs" instead
       """
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' };
       """
     Given application progress reports from node "node-3" pause before sending
     When node "node-3" is started
@@ -616,8 +616,8 @@ Feature: A server that cannot load the committed graphs
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
       CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
-        INGESTOR { 'max_connections' = '16' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' }
+        INGESTOR { max_connections = '16' };
       CREATE SYSLOG LISTENER INGESTOR forwarded_logs
         FROM forwarders MODE NO ACK
         ON QUIESCE SUSPEND
@@ -637,7 +637,7 @@ Feature: A server that cannot load the committed graphs
     And the data of stopped node "node-3" defines these in domain "{{base}}_logs" instead
       """
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' };
       """
     Given application progress reports from node "node-1" pause before sending
     And application progress reports from node "node-2" pause before sending
@@ -692,8 +692,8 @@ Feature: A server that cannot load the committed graphs
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
       CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
-        INGESTOR { 'max_connections' = '16' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' }
+        INGESTOR { max_connections = '16' };
       CREATE SYSLOG LISTENER INGESTOR forwarded_logs
         FROM forwarders MODE NO ACK
         ON QUIESCE SUSPEND
@@ -716,7 +716,7 @@ Feature: A server that cannot load the committed graphs
     And the data of stopped node "node-3" defines these in domain "{{base}}" instead
       """
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' };
       """
     And node "node-3" is started
     Then within "60s" the cluster status of node "node-3" names no loaded graph and refuses domain "{{base}}" because
@@ -770,8 +770,8 @@ Feature: A server that cannot load the committed graphs
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
       CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
-        INGESTOR { 'max_connections' = '16' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' }
+        INGESTOR { max_connections = '16' };
       CREATE SYSLOG LISTENER INGESTOR forwarded_logs
         FROM forwarders MODE NO ACK
         ON QUIESCE SUSPEND
@@ -786,7 +786,7 @@ Feature: A server that cannot load the committed graphs
     When the data of exited server process node "{{refusing}}" defines these in domain "{{base}}_logs" instead
       """
       CREATE SYSLOG CLIENT forwarders
-        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
+        CONFIG { protocol = 'tcp', addr = '127.0.0.1:5514' };
       """
     And server process node "{{refusing}}" restarts from its existing database
     Then the log of server process node "{{refusing}}" eventually contains "missing client config key 'max_connections' in INGESTOR" 1 times

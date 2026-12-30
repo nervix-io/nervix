@@ -31,7 +31,7 @@ Feature: Row emitters store each value exactly or refuse its row
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE POSTGRES CLIENT postgres_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
+      CREATE POSTGRES CLIENT postgres_client POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER to_pg FROM readings TO postgres_client TABLE 'floats_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "tenant" = input.tenant, "id" = input.id, "ratio" = PARSE::< F64 >(input.ratio) }
@@ -138,9 +138,9 @@ Feature: Row emitters store each value exactly or refuse its row
       """
 
     Examples:
-      | cluster_size | store | entity      | label | columns                            | client                                                                                      | mode                                       |
-      | 1            | MySQL | MYSQL TABLE | MYSQL | tenant text, id text, ratio double | CREATE MYSQL CLIENT store_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' } | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s |
-      | 3            | MySQL | MYSQL TABLE | MYSQL | tenant text, id text, ratio double | CREATE MYSQL CLIENT store_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' } | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s |
+      | cluster_size | store | entity      | label | columns                            | client                                                                                    | mode                                       |
+      | 1            | MySQL | MYSQL TABLE | MYSQL | tenant text, id text, ratio double | CREATE MYSQL CLIENT store_client POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' } | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s |
+      | 3            | MySQL | MYSQL TABLE | MYSQL | tenant text, id text, ratio double | CREATE MYSQL CLIENT store_client POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' } | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s |
 
   # A BSON Date holds whole milliseconds, so an instant with finer digits refuses its row instead of
   # being rounded down; an instant on a whole millisecond is stored exactly.
@@ -167,7 +167,7 @@ Feature: Row emitters store each value exactly or refuse its row
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE MONGODB CLIENT mongodb_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };
+      CREATE MONGODB CLIENT mongodb_client POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' };
       CREATE MONGODB COLLECTION EMITTER to_mongodb FROM readings TO mongodb_client COLLECTION 'instants_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "tenant" = input.tenant, "id" = input.id, "at" = PARSE::< DATETIME >(input.at) }
@@ -224,15 +224,15 @@ Feature: Row emitters store each value exactly or refuse its row
       CREATE SCHEMA counted (id STRING, count U64, counts VEC<U64>);
       CREATE RELAY counts SCHEMA counted UNPARAMETRIZED;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_rest_addr}}',
-        'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}',
+        warehouse = 's3://nervix-iceberg/warehouse'
       };
       """
     When these Plexus commands fail with "VALUES key 'count' is a U64, which ICEBERG TABLE declares rejected: Iceberg has no unsigned 64-bit type"
@@ -270,7 +270,7 @@ Feature: Row emitters store each value exactly or refuse its row
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
         TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
-        'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
+        addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER readings_out FROM readings TO db TABLE 'decimal_values_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -326,7 +326,7 @@ Feature: Row emitters store each value exactly or refuse its row
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
         TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = '{{mongodb_addr}}', 'database' = 'nervix'
+        addr = '{{mongodb_addr}}', database = 'nervix'
       };
       CREATE MONGODB COLLECTION EMITTER readings_out FROM readings TO db COLLECTION 'decimal_values_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -391,11 +391,11 @@ Feature: Row emitters store each value exactly or refuse its row
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
         TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_addr}}', 'region' = 'us-east-1', 'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin', 'path_style_access' = true
+        endpoint = '{{rustfs_addr}}', region = 'us-east-1', access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin', path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
-        'uri' = '{{iceberg_rest_addr}}', 'warehouse' = 's3://nervix-iceberg/warehouse'
+        uri = '{{iceberg_rest_addr}}', warehouse = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER readings_out FROM readings TO s3_main
         TABLE 'decimal_values_{{test_id}}' NAMESPACE '{{domain}}'

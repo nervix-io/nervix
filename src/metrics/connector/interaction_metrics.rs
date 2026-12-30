@@ -113,9 +113,10 @@ fn every_bounded_child_is_registered_at_zero_with_the_vocabulary_labels() {
     }
     assert_eq!(attempts, 8);
     assert_eq!(durations, 2);
-    // The rejection family holds one child for each of the six classes of the REJECTED group, and
-    // the lost-in-flight family one for each action beside the latest occurrence.
-    assert_eq!(handle.describe_lines().len(), 44);
+    // The rejection family holds one child for each of the six classes of the REJECTED group, the
+    // lost-in-flight family one for each action beside the latest occurrence, and the family of
+    // records without an answer a single one.
+    assert_eq!(handle.describe_lines().len(), 45);
 }
 
 #[test]
@@ -193,9 +194,10 @@ fn registration_keeps_process_totals_and_separates_nodes_entities_and_processes(
     );
     let lines = metrics.describe_emitter_interactions(&entity);
     assert_eq!(lines[0], "destination:");
-    // Three registrations, each with one rejection child for every class of the REJECTED group and
-    // one lost-in-flight child for every action beside the latest occurrence.
-    assert_eq!(lines.len(), 132);
+    // Three registrations, each with one rejection child for every class of the REJECTED group, one
+    // lost-in-flight child for every action beside the latest occurrence and one child for records
+    // without an answer.
+    assert_eq!(lines.len(), 135);
     let missing = DomainNodeRef::node_in(
         entity.domain,
         ModelKind::Emitter,

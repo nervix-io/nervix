@@ -1,0 +1,76 @@
+BEGIN;
+
+CREATE SCHEMA swap_reading (
+  tenant STRING,
+  seq I64,
+  amount I64
+);
+CREATE SCHEMA swap_summary (
+  tenant STRING,
+  count I64,
+  total I64
+);
+CREATE SCHEMA swap_customer (
+  tenant STRING
+);
+
+CREATE WIRE JSON SCHEMA swap_reading_wire MODE STRICT (
+  tenant STRING,
+  seq INTEGER,
+  amount INTEGER
+);
+CREATE WIRE JSON CODEC swap_reading_json
+  FROM WIRE SCHEMA swap_reading_wire
+  TO SCHEMA swap_reading;
+
+CREATE WIRE JSON SCHEMA swap_summary_wire MODE STRICT (
+  tenant STRING,
+  count INTEGER,
+  total INTEGER
+);
+CREATE WIRE JSON CODEC swap_summary_json
+  FROM WIRE SCHEMA swap_summary_wire
+  TO SCHEMA swap_summary;
+
+CREATE PARAMETRIZER by_swap_customer SCHEMA swap_customer TTL 1h PARTITIONS 4 MAX BRANCHES 65536 EVICT LRU;
+CREATE RELAY swap_readings SCHEMA swap_reading PARAMETRIZED BY by_swap_customer CAPACITY 16;
+CREATE RELAY swap_summaries SCHEMA swap_summary PARAMETRIZED BY by_swap_customer CAPACITY 16;
+
+CREATE KAFKA CLIENT swap_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE VHOST swap_edge failed-swap.example;
+CREATE HTTP ENDPOINT swap_ingress ON swap_edge PATH '/readings';
+
+CREATE HTTP ENDPOINT INGESTOR swap_http
+  FROM swap_ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE
+  DECODE USING swap_reading_json
+  TO swap_readings
+    INHERIT ALL
+    PARAMETRIZED BY by_swap_customer SET tenant = message.tenant
+    FLUSH IMMEDIATE;
+
+CREATE WINDOW PROCESSOR swap_totals
+  FROM swap_readings
+  ATTACHED
+  WIDTH 3 MESSAGES
+  STEP 3 MESSAGES
+  PARAMETRIZED BY by_swap_customer
+  TO swap_summaries
+    SET tenant = first(input.tenant),
+        count = count(input.amount),
+        total = sum(input.amount);
+
+CREATE KAFKA TOPIC EMITTER swap_out
+  FROM swap_summaries
+  DETACHED
+  TO swap_destination TOPIC 'chaos_failed_swap_output'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING swap_summary_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

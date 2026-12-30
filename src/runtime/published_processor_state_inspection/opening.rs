@@ -133,12 +133,10 @@ pub(super) async fn try_open_sealed_window(
         .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
     let length = u64::try_from(sealed.len()).assured("a resident window's length fits u64");
     let metadata = WindowCheckpointLayout::metadata_share(length).map_err(unopened_window)?;
-    let Ok(metadata) = node.try_reserve(MemoryClass::RestoreMetadata, metadata) else {
+    let Ok(metadata) = node.try_reserve(nervix_execution::DataKind::Completion, metadata) else {
         return Ok(None);
     };
-    let metadata_allowance = node
-        .allowance_of(metadata)
-        .change_context(ProcessorStatePageError::Admission)?;
+    let metadata_allowance = node.allowance_of(metadata);
     let (generation, admitted) =
         WindowCheckpointLayout::open_owned(&metadata_allowance, generation, sealed_publication)
             .await
@@ -151,14 +149,10 @@ pub(super) async fn try_open_sealed_window(
     let Ok(kept) = node.try_reserve(MemoryClass::StateRead, need.kept) else {
         return Ok(None);
     };
-    let Ok(working) = node.try_reserve(MemoryClass::Bulk, need.working) else {
+    let Ok(working) = node.try_reserve(nervix_execution::DataKind::Completion, need.working) else {
         return Ok(None);
     };
-    let within = node
-        .allowance_of(kept)
-        .change_context(ProcessorStatePageError::Admission)?
-        .allowance_of(working)
-        .change_context(ProcessorStatePageError::Admission)?;
+    let within = node.allowance_of(kept).allowance_of(working);
     let mut decoded = decode_window_processor_layout(payload, &within, schemas, admitted.layout)
         .await
         .map_err(unopened_window)?;

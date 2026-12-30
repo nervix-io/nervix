@@ -175,6 +175,7 @@ mod tests {
     fn relay(name: &str) -> Model {
         Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: RelayName::parse(name).expect("valid relay name"),
             schema: SchemaName::parse("events").expect("valid schema name"),
             buffer: nonzero_ext::nonzero!(4usize),

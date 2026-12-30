@@ -10,11 +10,11 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::num::NonZeroU16;
+use std::{collections::BTreeSet, num::NonZeroU16};
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::Entropy;
-use nervix_interconnect::state_change::VISITED_BYTES_MAX;
+use nervix_interconnect::state_change::{ConfirmedPartitions, UnitTaskId, VISITED_BYTES_MAX};
 use nervix_models::{
     BranchKeyFingerprint, BranchKeyPosition, CheckpointLineage, HolderStart, KeyVisit,
 };
@@ -108,6 +108,7 @@ fn owning(
                 after: after.map(pos),
                 through: through.map(pos),
                 visits,
+                confirmed: None,
             },
         });
     }
@@ -352,7 +353,48 @@ fn a_unit_that_refuses_takes_no_further_part_but_its_visits_stand() {
             after: Some(pos(3)),
             through: None,
             visits: vec![visit(0, &[6, 10])],
+            confirmed: None,
         }
+    );
+}
+
+/// The owners of a unit's branch tables confirm them for the statement in the unit's first step.
+/// Each later step tells the unit so, and only that unit.
+#[test]
+fn a_unit_is_told_in_every_later_step_which_tables_it_had_confirmed() {
+    let confirmed = |task| ConfirmedBranchTables {
+        task: UnitTaskId::new([task; 16]),
+        partitions: ConfirmedPartitions::EachInChange,
+    };
+    let told = |step: Option<Vec<UnitRun>>| {
+        let mut told = Vec::new();
+        for run in step.assured("the statement has another step") {
+            told.push(run.scope.confirmed());
+        }
+        told
+    };
+    let mut rounds = ChangeRounds::over(&moving(2, nonzero!(2_u16)), 8, VISITED_BYTES_MAX);
+
+    assert_eq!(rounds.next_step(), holding(&[0, 1], None));
+    rounds.visited(Unit::partition(0), visit(0, &[1]), Some(pos(1)));
+    rounds.finished(Unit::partition(1));
+    assert_eq!(told(rounds.next_step()), [None, None]);
+    rounds.confirmed(Unit::partition(1), confirmed(1));
+    all_finish(&mut rounds, 2);
+
+    assert_eq!(rounds.next_step(), holding(&[0], Some(1)));
+    rounds.visited(Unit::partition(0), visit(0, &[3]), Some(pos(3)));
+    assert_eq!(told(rounds.next_step()), [None, Some(confirmed(1))]);
+    // The unit has another task by now, and that one had the tables confirmed for itself.
+    rounds.confirmed(Unit::partition(1), confirmed(2));
+    rounds.confirmed(Unit::partition(0), confirmed(3));
+    all_finish(&mut rounds, 2);
+
+    assert_eq!(rounds.next_step(), holding(&[0], Some(3)));
+    rounds.finished(Unit::partition(0));
+    assert_eq!(
+        told(rounds.next_step()),
+        [Some(confirmed(3)), Some(confirmed(2))]
     );
 }
 

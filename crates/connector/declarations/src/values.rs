@@ -27,6 +27,8 @@ pub enum MappedValueSection {
     Attributes,
     Resource,
     Labels,
+    #[strum(serialize = "DOCUMENT ID")]
+    DocumentId,
 }
 
 /// An exact type or a declared type family, without coercion between its members.

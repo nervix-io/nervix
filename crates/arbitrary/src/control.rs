@@ -136,7 +136,8 @@ impl Arbitrary<'_> {
 
     /// One domain a restore of `mode` recreates from the archived domain `source` under the name
     /// `domain`, with any counts, lifecycle and start generation. Only a dry run carries the
-    /// planner's report on the domain's models, and only when the domain holds models to plan.
+    /// planner's report on the domain's models, and only when the domain holds models to plan. Only
+    /// a restore that applies carries what its servers lack of the memory planned for them.
     fn restored_domain(
         &mut self,
         source: DomainName,
@@ -160,6 +161,15 @@ impl Arbitrary<'_> {
         } else {
             None
         };
+        let warns_of_memory = match mode {
+            RestoreMode::Apply => self.entropy.flag(),
+            RestoreMode::DryRun => false,
+        };
+        let applied_memory_warnings = if warns_of_memory {
+            Some(self.memory_warnings())
+        } else {
+            None
+        };
         RestoredDomain {
             source,
             domain,
@@ -168,6 +178,7 @@ impl Arbitrary<'_> {
             status,
             start_version,
             planned_models,
+            applied_memory_warnings,
         }
     }
 

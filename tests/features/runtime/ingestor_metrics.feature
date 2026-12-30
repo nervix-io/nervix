@@ -221,15 +221,15 @@ Feature: Ingestor metrics
         CREATE RELAY notifications SCHEMA notification <relay_parametrization>;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-metrics-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-metrics-{{test_id}}'
         };
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{redis_addr}}',
-          'max_message_size' = '1048576',
-          'idle_timeout_ms' = '30000'
+          addr = '{{redis_addr}}',
+          max_message_size = '1048576',
+          idle_timeout_ms = '30000'
         };
         CREATE <source_head> INGESTOR ingestor_metrics_ingestor
         FROM <source_clause>
@@ -313,8 +313,8 @@ Feature: Ingestor metrics
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_immediate_source;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-immediate-flush-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-immediate-flush-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR immediate_ingestor
         FROM mqtt_main TOPIC 'immediate_notifications_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -432,9 +432,9 @@ Feature: Ingestor metrics
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{redis_addr}}',
-          'max_message_size' = '1048576',
-          'idle_timeout_ms' = '30000'
+          addr = '{{redis_addr}}',
+          max_message_size = '1048576',
+          idle_timeout_ms = '30000'
         };
         CREATE REDIS PUBSUB INGESTOR remote_owner_metrics_ingestor
         FROM redis_main CHANNEL 'remote_owner_notifications_{{test_id}}' MODE NO ACK

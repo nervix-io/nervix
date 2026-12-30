@@ -164,6 +164,9 @@ impl CreateIngestor {
                     .apply_alteration(alteration)
                     .change_context(AlterIngestorError::ErrorArms)?;
             }
+            AlterIngestorOperation::AlterMemoryRequest { alteration } => {
+                self.memory_request = alteration.request();
+            }
         }
         Ok(())
     }

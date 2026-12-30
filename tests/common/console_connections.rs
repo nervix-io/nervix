@@ -293,9 +293,9 @@ impl ReportedLeader {
     fn of_session_end(reason: SessionEndReason) -> Option<Self> {
         match reason {
             SessionEndReason::LeaderRedirect(redirect) => Self::named_by(redirect),
-            SessionEndReason::ServerShuttingDown | SessionEndReason::ProtocolViolated { .. } => {
-                None
-            }
+            SessionEndReason::ServerShuttingDown
+            | SessionEndReason::AuthenticationRevoked
+            | SessionEndReason::ProtocolViolated { .. } => None,
         }
     }
 

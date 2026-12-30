@@ -301,6 +301,7 @@ impl NamedBranch {
             key: BranchKey::to_remote_key(&Some(self.key.clone())),
             incarnation: self.incarnation,
             kind,
+            wasm: BranchWasmStates::none(),
         }
     }
 }

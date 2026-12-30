@@ -26,10 +26,10 @@ use nervix_models::EmitterName;
 use nervix_primitives::time::{Instant, timeout};
 
 use super::{
-    DescribedRetry, ICEBERG_REST_ADDR, IcebergCatalogGate, ScenarioWorld, append_cucumber_log_line,
-    common::iceberg_catalog_gate::HeldCommitArrival, current_leader_node, docstring,
-    expand_placeholders, iceberg_row_matches_expected, iceberg_staging_files, iceberg_table_rows,
-    parse_duration_text, run_plexus_commands_on_node, rustfs_iceberg_table,
+    ICEBERG_REST_ADDR, IcebergCatalogGate, ScenarioWorld, append_cucumber_log_line,
+    common::iceberg_catalog_gate::HeldCommitArrival, docstring, expand_placeholders,
+    iceberg_row_matches_expected, iceberg_staging_files, iceberg_table_rows, parse_duration_text,
+    rustfs_iceberg_table,
 };
 
 /// The snapshot summary property that counts every row the table holds at that snapshot.
@@ -468,76 +468,6 @@ async fn then_within_the_iceberg_table_holds_rows(
             Instant::now() < deadline,
             "Iceberg table {table} did not hold {rows} rows within {bound:?}: last observed \
              {observed}"
-        );
-        nervix_primitives::time::sleep(POLL_INTERVAL).await;
-    }
-}
-
-/// What DESCRIBE EMITTER reports while an Iceberg commit waits for the whole bulk memory class to
-/// read one staged batch larger than it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WholeClassWait {
-    capacity: u64,
-    batch_bytes: u64,
-}
-
-impl WholeClassWait {
-    fn from_describe_output(output: &str) -> Option<Self> {
-        let error = DescribedRetry::from_describe_output(output).transient_error?;
-        let wait =
-            error.strip_prefix("Iceberg commit waits for the whole bulk memory class of ")?;
-        let (capacity, batch) = wait.split_once(" bytes for a staged batch of ")?;
-        let batch_bytes = batch.strip_suffix(" bytes")?;
-        let (Ok(capacity), Ok(batch_bytes)) = (capacity.parse::<u64>(), batch_bytes.parse::<u64>())
-        else {
-            panic!("DESCRIBE EMITTER reports the whole-class wait in byte counts, got '{error}'");
-        };
-        Some(Self {
-            capacity,
-            batch_bytes,
-        })
-    }
-}
-
-/// Waits until DESCRIBE EMITTER reports an Iceberg commit waiting for the whole bulk memory class,
-/// requires the staged batch it reads to be larger than the class, and saves the batch's bytes.
-#[then(
-    expr = "within {string} DESCRIBE EMITTER {string} on the leader node reports an Iceberg \
-            commit waiting for the whole bulk memory class, whose staged batch bytes are saved as \
-            placeholder {string}"
-)]
-async fn then_describe_emitter_reports_a_whole_class_wait(
-    world: &mut ScenarioWorld,
-    bound: String,
-    emitter: String,
-    placeholder: String,
-) {
-    let bound = parse_duration_text(&bound).assured("the scenario declares a valid bound");
-    let emitter = expand_placeholders(world, &emitter);
-    let deadline = Instant::now() + bound;
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let leader = current_leader_node(world).await;
-        let output =
-            run_plexus_commands_on_node(world, &leader, &format!("DESCRIBE EMITTER {emitter};"))
-                .await
-                .unwrap_or_else(|error| panic!("DESCRIBE EMITTER {emitter} failed: {error:?}"));
-        world.last_command_output = Some(output.clone());
-        if let Some(wait) = WholeClassWait::from_describe_output(&output) {
-            assert!(
-                wait.batch_bytes > wait.capacity,
-                "a commit waits for the whole bulk memory class only for a staged batch larger \
-                 than it, got {wait:?}"
-            );
-            world
-                .placeholders
-                .insert(placeholder, wait.batch_bytes.to_string());
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "DESCRIBE EMITTER {emitter} did not report a commit waiting for the whole bulk memory \
-             class within {bound:?}. last output: {output}"
         );
         nervix_primitives::time::sleep(POLL_INTERVAL).await;
     }

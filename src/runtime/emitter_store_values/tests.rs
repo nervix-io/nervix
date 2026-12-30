@@ -1,8 +1,9 @@
 use arrow_array::{
-    ArrayRef, Float64Array, Int64Array, RecordBatch, TimestampNanosecondArray, UInt64Array,
+    ArrayRef, Float64Array, Int64Array, NullArray, RecordBatch, TimestampNanosecondArray,
+    UInt64Array,
     builder::{FixedSizeListBuilder, ListBuilder, TimestampNanosecondBuilder},
 };
-use arrow_schema::{Field, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use nervix_models::{MONGODB_STORE_ENCODINGS, MYSQL_STORE_ENCODINGS, POSTGRES_STORE_ENCODINGS};
 use nervix_primitives::sync::StdArc;
 
@@ -114,6 +115,18 @@ fn a_value_nested_at_any_depth_refuses_the_row_that_carries_it() {
         refused_rows(&checks, &mapped),
         [(1, "postgres.pairs".to_owned())]
     );
+}
+
+#[test]
+fn a_fixed_list_is_checked_behind_more_elements_than_an_i32_counts() {
+    // Elements without a type take no memory, however many there are.
+    let width = 1 << 10;
+    let row = 1 << 21;
+    let elements = NullArray::new(width * (row + 1));
+    let element = StdArc::new(Field::new("item", DataType::Null, true));
+    let length = width.try_into().assured("the width is small");
+    let lists = FixedSizeListArray::new(element, length, StdArc::new(elements), None);
+    assert!(holds(&lists, row, StorePrecision::Exact));
 }
 
 #[test]

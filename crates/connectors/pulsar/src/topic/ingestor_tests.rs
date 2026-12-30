@@ -1691,7 +1691,32 @@ async fn a_suspended_ingestor_settles_no_position_until_it_resumes() {
         format!("{rejected:#}"),
         "failed to reject PULSAR ingestor positions: PULSAR consumer closed"
     );
+
+    let returned = ingestor
+        .return_positions(&positions)
+        .await
+        .expect_err("a suspended ingestor has no consumer to return positions through");
+    assert_eq!(
+        returned.current_context(),
+        &IngestorError::Return {
+            connector: pulsar_keyword()
+        }
+    );
+    assert!(
+        matches!(
+            pulsar_failure(&returned),
+            PulsarTopicIngestorError::ConsumerClosed
+        ),
+        "{returned:?}"
+    );
+    assert_eq!(
+        format!("{returned:#}"),
+        "failed to return PULSAR ingestor positions: PULSAR consumer closed"
+    );
 }
+
+#[path = "ingestor_return_tests.rs"]
+mod return_tests;
 
 /// The reason the loopback broker gives when it refuses to close a consumer.
 const CLOSE_REFUSAL: &str = "Consumer not found";

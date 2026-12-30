@@ -26,6 +26,7 @@ pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
         "ConsumerInterruptedError",
         "ReopenRequiredError",
         "FatalError",
+        "AuthenticationRevokedError",
     ] {
         module.define_error(name, base)?;
     }
@@ -81,6 +82,7 @@ fn annotated(ruby: &Ruby, failure: &Failure) -> Result<Error, Error> {
         FailureKind::Interrupted => "ConsumerInterruptedError",
         FailureKind::ReopenRequired => "ReopenRequiredError",
         FailureKind::Fatal => "FatalError",
+        FailureKind::AuthenticationRevoked => "AuthenticationRevokedError",
     };
     let module: RModule = ruby.class_object().const_get("Nervix")?;
     let module: RModule = module.const_get("Client")?;

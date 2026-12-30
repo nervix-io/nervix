@@ -1,0 +1,12 @@
+[package]
+description = "Which rows the Snowflake emitter writes with one statement, and what an attempt at a write proves about its rows"
+edition.workspace = true
+license-file.workspace = true
+name = "nervix-connector-snowflake-writes"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+meticulous = { workspace = true }

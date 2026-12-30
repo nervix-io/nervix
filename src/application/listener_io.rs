@@ -73,6 +73,11 @@ impl<IO: AsyncRead + Unpin> RefusedTransport<IO> {
 #[derive(Clone)]
 pub(in crate::application) struct OwedAnswers(watch::Sender<usize>);
 impl OwedAnswers {
+    #[cfg(all(test, not(any(feature = "loom", feature = "deloxide"))))]
+    pub(super) fn for_test() -> Self {
+        Self(watch::channel(0).0)
+    }
+
     /// Runs `answer`, the node's work on one answer, to its end, and owes the client that answer
     /// while the client has to wait for it. An answer that is ready at once keeps no one waiting.
     #[cfg_attr(
@@ -95,7 +100,7 @@ impl OwedAnswers {
         .await
     }
     /// Owe the client one answer until the returned answer drops.
-    fn owe(&self) -> OwedAnswer {
+    pub(super) fn owe(&self) -> OwedAnswer {
         self.0.send_modify(|owed| {
             *owed = owed.checked_add(1).assured(
                 "a connection owes one answer for each request or frame it is answering, and both \
@@ -107,7 +112,7 @@ impl OwedAnswers {
 }
 
 /// One answer the node owes on its connection, which is no longer owed once this drops.
-struct OwedAnswer(watch::Sender<usize>);
+pub(super) struct OwedAnswer(watch::Sender<usize>);
 impl Drop for OwedAnswer {
     fn drop(&mut self) {
         self.0.send_modify(|owed| {

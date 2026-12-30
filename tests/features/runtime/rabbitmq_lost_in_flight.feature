@@ -33,9 +33,9 @@ Feature: A RabbitMQ emitter can choose what to do when a write loses its broker 
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING intake_codec
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
         FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT cut_broker CONFIG { 'addr' = '{{rabbitmq_stallable_addr}}' };
-      CREATE RABBITMQ CLIENT direct_broker CONFIG { 'addr' = '{{rabbitmq_addr}}' }
-        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ CLIENT cut_broker CONFIG { addr = '{{rabbitmq_stallable_addr}}' };
+      CREATE RABBITMQ CLIENT direct_broker CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ <entity> EMITTER rabbit_out FROM events WHERE input.branch = 'alpha' ATTACHED
         TO cut_broker <destination>
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT <action>
@@ -130,7 +130,7 @@ Feature: A RabbitMQ emitter can choose what to do when a write loses its broker 
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = 'amqp://guest:guest@127.0.0.1:5672/%2f' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = 'amqp://guest:guest@127.0.0.1:5672/%2f' };
       """
     When these Plexus commands fail
       """

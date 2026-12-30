@@ -29,8 +29,7 @@ use error_stack::Report;
 use meticulous::ResultExt as _;
 use nervix_consensus::LeadershipObservation;
 use nervix_interconnect::{
-    EntityGatePurpose, EntityGateRequest as RemoteEntityGateRequest, RemoteOperationFailure,
-    RemoteOperationSubject,
+    EntityGateRequest as RemoteEntityGateRequest, RemoteOperationFailure, RemoteOperationSubject,
 };
 use nervix_models::{ClusterNodeName, CoordinationIdentity, DomainName, NodeUnitRef};
 use nervix_primitives::time::{sleep, timeout_at};
@@ -123,7 +122,7 @@ impl SessionServiceImpl {
         request: &RemoteEntityGateRequest,
         lease: EntityGateLease<'_>,
     ) -> Result<(), RemoteOperationFailure> {
-        if request.purpose == EntityGatePurpose::OwnershipHandoff {
+        if request.purpose.is_ownership_handoff() {
             #[cfg(feature = "testing")]
             self.inner
                 .runtime

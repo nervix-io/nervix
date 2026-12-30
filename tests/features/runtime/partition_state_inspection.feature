@@ -231,10 +231,8 @@ Feature: A moving processor key has one inspection partition
       """
     And the cluster is restarted
     # A key that does not reappear stays in the partition that holds it, so the change stays open.
-    # Opening a stored window takes restore-metadata and state-read memory, and so does a list of
-    # which partition holds each moving key. The node opened the windows once, as it restored their
-    # branches. A read takes their rows from the branches and lists no keys, so it needs none of that
-    # memory, and an operation that holds it all does not keep the read waiting.
+    # The node opened the windows when it restored their branches. The read takes their resident
+    # rows from those branches, so a hold on Data or State Read cannot force it to reopen a copy.
     Then within "60s" a client of every node sees window "remembered" hold 2 rows
     And the last processor state lists the moving branch under partition 1
     And the last state page reports private bytes and shared input
@@ -245,8 +243,8 @@ Feature: A moving processor key has one inspection partition
     When <memory> memory on the reading node is released
 
     Examples:
-      | cluster_size | memory           |
-      | 1            | state-read       |
-      | 3            | state-read       |
-      | 1            | restore-metadata |
-      | 3            | restore-metadata |
+      | cluster_size | memory     |
+      | 1            | state-read |
+      | 3            | state-read |
+      | 1            | data       |
+      | 3            | data       |

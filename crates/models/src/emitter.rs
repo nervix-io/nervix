@@ -30,6 +30,9 @@ use crate::{
 )]
 pub struct CreateEmitter {
     pub labels: crate::EntityLabels,
+    /// `MEMORY REQUEST <bytes>`, absent where the statement writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<crate::MemoryRequest>,
     pub name: EmitterName,
     pub from: ProcessorInputs,
     /// `INSTANCES <count>` or `INSTANCES PER PARTITION`, or [`EmitterInstances::ONE`] where the
@@ -216,6 +219,10 @@ impl CreateEmitter {
             }
             AlterEmitterOperation::SetInstances { instances } => self.set_instances(*instances),
             AlterEmitterOperation::SetLostInFlight { action } => self.set_lost_in_flight(*action),
+            AlterEmitterOperation::AlterMemoryRequest { alteration } => {
+                self.memory_request = alteration.request();
+                Ok(())
+            }
         }
     }
 
@@ -489,6 +496,10 @@ pub enum AlterEmitterOperation {
     /// which keeps the rest of the mode.
     SetLostInFlight {
         action: crate::LostInFlightAction,
+    },
+    /// `SET MEMORY REQUEST <bytes>` or `DROP MEMORY REQUEST`.
+    AlterMemoryRequest {
+        alteration: crate::MemoryRequestAlteration,
     },
 }
 

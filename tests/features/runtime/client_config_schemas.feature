@@ -11,8 +11,8 @@ Feature: Declared connector client configuration
     When these Plexus commands fail with "invalid client config key 'max_message_size'"
       """
       CREATE REDIS CLIENT checked POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:6379/0',
-        'max_message_size' = '18446744073709551615'
+        addr = 'redis://127.0.0.1:6379/0',
+        max_message_size = '18446744073709551615'
       };
       """
 
@@ -30,8 +30,8 @@ Feature: Declared connector client configuration
     When these Plexus commands fail with "handshake_buffer_capacity"
       """
       CREATE WEBSOCKETS CLIENT checked CONFIG {
-        'endpoint' = 'ws://127.0.0.1:8080',
-        'handshake_buffer_capacity' = '{{ 65536 }}'
+        endpoint = 'ws://127.0.0.1:8080',
+        handshake_buffer_capacity = '{{ 65536 }}'
       };
       """
 
@@ -49,8 +49,8 @@ Feature: Declared connector client configuration
     When these Plexus commands fail with "addr"
       """
       CREATE PROMETHEUS CLIENT checked CONFIG {
-        'addr' = '{{ "http://127.0.0.1:9090/?query=private-api-value" }}',
-        'timeout_ms' = '100'
+        addr = '{{ "http://127.0.0.1:9090/?query=private-api-value" }}',
+        timeout_ms = '100'
       };
       """
     Then the last command error does not contain
@@ -72,13 +72,13 @@ Feature: Declared connector client configuration
     When these Plexus commands are executed on the leader node
       """
       CREATE WEBSOCKETS CLIENT checked CONFIG {
-        'endpoint' = 'ws://127.0.0.1:8080',
-        'handshake_buffer_capacity' = '{{ 16 }}',
-        'idle_timeout_ms' = '1000',
-        'max_frame_size' = '4096',
-        'max_message_size' = '8192',
-        'ping_interval_ms' = '100',
-        'write_buffer_size' = '{{ 0 }}'
+        endpoint = 'ws://127.0.0.1:8080',
+        handshake_buffer_capacity = '{{ 16 }}',
+        idle_timeout_ms = '1000',
+        max_frame_size = '4096',
+        max_message_size = '8192',
+        ping_interval_ms = '100',
+        write_buffer_size = '{{ 0 }}'
       };
       SHOW CREATE CLIENT checked;
       """
@@ -101,15 +101,15 @@ Feature: Declared connector client configuration
     When these Plexus commands are executed on the leader node
       """
       CREATE REDIS CLIENT checked POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:6379/0',
-        'idle_timeout_ms' = '1000',
-        'max_message_size' = '1048576'
+        addr = 'redis://127.0.0.1:6379/0',
+        idle_timeout_ms = '1000',
+        max_message_size = '1048576'
       };
       SHOW CREATE CLIENT checked;
       """
     Then the last command output contains
       """
-      'max_message_size' = '1048576'
+      max_message_size = '1048576'
       """
 
     Examples:
@@ -126,13 +126,13 @@ Feature: Declared connector client configuration
     When these Plexus commands are executed on the leader node
       """
       CREATE S3 CLIENT checked CONFIG {
-        'endpoint' = 'https://objects.example.com/?sig=private-cloud-signature'
+        endpoint = 'https://objects.example.com/?sig=private-cloud-signature'
       };
       SHOW CREATE CLIENT checked;
       """
     Then the last command output contains
       """
-      'endpoint' = '********'
+      endpoint = '********'
       """
     And the last command output does not contain
       """
@@ -178,8 +178,8 @@ Feature: Declared connector client configuration
     When these Plexus commands fail with "duplicate client config key 'addr'"
       """
       CREATE MQTT CLIENT checked CONFIG {
-        'addr' = 'mqtt://127.0.0.1:1883',
-        'addr' = 'mqtt://127.0.0.1:1884'
+        addr = 'mqtt://127.0.0.1:1883',
+        addr = 'mqtt://127.0.0.1:1884'
       };
       """
 
@@ -196,7 +196,7 @@ Feature: Declared connector client configuration
       """
     When these Plexus commands fail with "missing required client config key 'addr'"
       """
-      CREATE MQTT CLIENT checked CONFIG { 'client_id' = 'checked' };
+      CREATE MQTT CLIENT checked CONFIG { client_id = 'checked' };
       """
 
     Examples:
@@ -213,9 +213,9 @@ Feature: Declared connector client configuration
     When these Plexus commands fail with "invalid client config key 'bind'"
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
-        'addr' = 'tcp://127.0.0.1:5555',
-        'bind' = 'sometimes',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:5555',
+        bind = 'sometimes',
+        max_message_size = '16777216'
       };
       """
 
@@ -232,7 +232,7 @@ Feature: Declared connector client configuration
       """
     When these Plexus commands fail with "client config key 'addr' requires 'tls_ca_file'"
       """
-      CREATE MQTT CLIENT checked CONFIG { 'addr' = 'mqtts://127.0.0.1:8883' };
+      CREATE MQTT CLIENT checked CONFIG { addr = 'mqtts://127.0.0.1:8883' };
       """
 
     Examples:
@@ -260,9 +260,9 @@ Feature: Declared connector client configuration
       CREATE MQTT CLIENT checked
       MOUNT trust_files VERSION 1
       CONFIG {
-        'addr' = 'mqtts://127.0.0.1:8883',
-        'client_id' = 'config-{{ instance }}',
-        'tls_ca_file' = '{{ trust_files }}/ca.pem'
+        addr = 'mqtts://127.0.0.1:8883',
+        client_id = 'config-{{ instance }}',
+        tls_ca_file = '{{ trust_files }}/ca.pem'
       };
       SHOW CREATE CLIENT checked;
       """
@@ -272,7 +272,7 @@ Feature: Declared connector client configuration
       """
     And the last command output contains
       """
-      'tls_ca_file' = '{{ trust_files }}/ca.pem'
+      tls_ca_file = '{{ trust_files }}/ca.pem'
       """
 
     Examples:
@@ -289,8 +289,8 @@ Feature: Declared connector client configuration
     When these Plexus commands fail with "client config file key 'tls_ca_file' is not a readable file"
       """
       CREATE MQTT CLIENT checked CONFIG {
-        'addr' = 'mqtts://127.0.0.1:8883',
-        'tls_ca_file' = '<trust_path>'
+        addr = 'mqtts://127.0.0.1:8883',
+        tls_ca_file = '<trust_path>'
       };
       """
 
@@ -310,8 +310,8 @@ Feature: Declared connector client configuration
     When these Plexus commands fail with "client config key 'tls_cert_file' requires 'tls_key_file'"
       """
       CREATE MQTT CLIENT checked CONFIG {
-        'addr' = 'mqtts://127.0.0.1:8883',
-        'tls_cert_file' = 'client.pem'
+        addr = 'mqtts://127.0.0.1:8883',
+        tls_cert_file = 'client.pem'
       };
       """
 
@@ -329,7 +329,7 @@ Feature: Declared connector client configuration
     When these Plexus commands fail with "unknown client config key 'fetch.wait.max.ms'"
       """
       CREATE MQTT CLIENT checked CONFIG {
-        'addr' = 'mqtt://127.0.0.1:1883',
+        addr = 'mqtt://127.0.0.1:1883',
         'fetch.wait.max.ms' = '100'
       };
       """
@@ -371,14 +371,14 @@ Feature: Declared connector client configuration
     When these Plexus commands are executed on the leader node
       """
       CREATE NATS CLIENT checked CONFIG {
-        'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576,
-        'timeout_ms' = '100'
+        addr = 'nats://127.0.0.1:4222', max_message_size = 1048576,
+        timeout_ms = '100'
       };
       SHOW CREATE CLIENT checked;
       """
     Then the last command output contains
       """
-      'timeout_ms' = '100'
+      timeout_ms = '100'
       """
 
     Examples:
@@ -438,7 +438,7 @@ Feature: Declared connector client configuration
     When these Plexus commands fail with "invalid client config key 'addr'"
       """
       CREATE MYSQL CLIENT checked POOL SIZE MIN 0 MAX 4 CONFIG {
-        'addr' = 'http://127.0.0.1/database'
+        addr = 'http://127.0.0.1/database'
       };
       """
 
@@ -456,16 +456,16 @@ Feature: Declared connector client configuration
     When these Plexus commands are executed on the leader node
       """
       CREATE SQS CLIENT checked CONFIG {
-        'endpoint' = 'http://127.0.0.1:4566',
-        'region' = 'us-east-1',
-        'access_key_id' = 'test-key',
-        'secret_access_key' = 'task-config-secret'
+        endpoint = 'http://127.0.0.1:4566',
+        region = 'us-east-1',
+        access_key_id = 'test-key',
+        secret_access_key = 'task-config-secret'
       };
       SHOW CREATE CLIENT checked;
       """
     Then the last command output contains
       """
-      'secret_access_key' = '********'
+      secret_access_key = '********'
       """
     And the last command output does not contain
       """
@@ -499,7 +499,7 @@ Feature: Declared connector client configuration
     When client "owner" fails to execute these Plexus commands
       """
       CREATE MYSQL CLIENT checked POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'http://user:private-driver-credential@127.0.0.1:3306/database'
+        addr = 'http://user:private-driver-credential@127.0.0.1:3306/database'
       };
       """
     Then the last command error contains
@@ -513,7 +513,7 @@ Feature: Declared connector client configuration
     When client "owner" executes these Plexus commands
       """
       CREATE REDIS CLIENT valid POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:6379/0'
+        addr = 'redis://127.0.0.1:6379/0'
       };
       COMMIT;
       SHOW CREATE CLIENT valid;

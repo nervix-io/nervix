@@ -20,15 +20,15 @@ Feature: Redis client declarations
       """
 
     Examples:
-      | cluster_size | config                                                                                                                      | key              |
-      | 1            | 'idle_timeout_ms' = '30000', 'max_message_size' = '1048576'                                                                 | addr             |
-      | 3            | 'idle_timeout_ms' = '30000', 'max_message_size' = '1048576'                                                                 | addr             |
-      | 1            | 'addr' = 'redis://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'max_message_size' = '1048576', 'adrr' = 'redis://127.0.0.1:1' | adrr             |
-      | 3            | 'addr' = 'redis://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'max_message_size' = '1048576', 'adrr' = 'redis://127.0.0.1:1' | adrr             |
-      | 1            | 'addr' = 'http://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'max_message_size' = '1048576'                                  | addr             |
-      | 3            | 'addr' = 'http://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'max_message_size' = '1048576'                                  | addr             |
-      | 1            | 'addr' = 'redis://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'max_message_size' = 'not-a-size'                              | max_message_size |
-      | 3            | 'addr' = 'redis://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'max_message_size' = 'not-a-size'                              | max_message_size |
+      | cluster_size | config                                                                                                                | key              |
+      | 1            | idle_timeout_ms = '30000', max_message_size = '1048576'                                                               | addr             |
+      | 3            | idle_timeout_ms = '30000', max_message_size = '1048576'                                                               | addr             |
+      | 1            | addr = 'redis://127.0.0.1:1', idle_timeout_ms = '30000', max_message_size = '1048576', 'adrr' = 'redis://127.0.0.1:1' | adrr             |
+      | 3            | addr = 'redis://127.0.0.1:1', idle_timeout_ms = '30000', max_message_size = '1048576', 'adrr' = 'redis://127.0.0.1:1' | adrr             |
+      | 1            | addr = 'http://127.0.0.1:1', idle_timeout_ms = '30000', max_message_size = '1048576'                                  | addr             |
+      | 3            | addr = 'http://127.0.0.1:1', idle_timeout_ms = '30000', max_message_size = '1048576'                                  | addr             |
+      | 1            | addr = 'redis://127.0.0.1:1', idle_timeout_ms = '30000', max_message_size = 'not-a-size'                              | max_message_size |
+      | 3            | addr = 'redis://127.0.0.1:1', idle_timeout_ms = '30000', max_message_size = 'not-a-size'                              | max_message_size |
 
   Scenario Outline: Redis client declarations refuse invalid command pool lifetimes at CREATE
     Given a <cluster_size> node nervix cluster is started
@@ -39,7 +39,7 @@ Feature: Redis client declarations
     When these Plexus commands fail
       """
       CREATE REDIS CLIENT refused_client POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:1', <config>
+        addr = 'redis://127.0.0.1:1', <config>
       };
       """
     Then the last command error contains
@@ -48,13 +48,13 @@ Feature: Redis client declarations
       """
 
     Examples:
-      | cluster_size | config                          | error                                                                                               |
-      | 1            | 'pool_max_lifetime_ms' = '0'    | invalid client config key 'pool_max_lifetime_ms': expected positive, schedulable whole milliseconds |
-      | 3            | 'pool_max_lifetime_ms' = '0'    | invalid client config key 'pool_max_lifetime_ms': expected positive, schedulable whole milliseconds |
-      | 1            | 'pool_idle_timeout_ms' = '1.5s' | invalid client config key 'pool_idle_timeout_ms': expected positive, schedulable whole milliseconds |
-      | 3            | 'pool_idle_timeout_ms' = '1.5s' | invalid client config key 'pool_idle_timeout_ms': expected positive, schedulable whole milliseconds |
-      | 1            | 'pool_max_lifetime' = '1000'    | unknown client config key 'pool_max_lifetime'                                                       |
-      | 3            | 'pool_max_lifetime' = '1000'    | unknown client config key 'pool_max_lifetime'                                                       |
+      | cluster_size | config                        | error                                                                                               |
+      | 1            | pool_max_lifetime_ms = '0'    | invalid client config key 'pool_max_lifetime_ms': expected positive, schedulable whole milliseconds |
+      | 3            | pool_max_lifetime_ms = '0'    | invalid client config key 'pool_max_lifetime_ms': expected positive, schedulable whole milliseconds |
+      | 1            | pool_idle_timeout_ms = '1.5s' | invalid client config key 'pool_idle_timeout_ms': expected positive, schedulable whole milliseconds |
+      | 3            | pool_idle_timeout_ms = '1.5s' | invalid client config key 'pool_idle_timeout_ms': expected positive, schedulable whole milliseconds |
+      | 1            | 'pool_max_lifetime' = '1000'  | unknown client config key 'pool_max_lifetime'                                                       |
+      | 3            | 'pool_max_lifetime' = '1000'  | unknown client config key 'pool_max_lifetime'                                                       |
 
   Scenario Outline: Redis client declarations refuse an invalid answer deadline at CREATE
     Given a <cluster_size> node nervix cluster is started
@@ -65,9 +65,9 @@ Feature: Redis client declarations
     When these Plexus commands fail
       """
       CREATE REDIS CLIENT refused_client POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:1'
+        addr = 'redis://127.0.0.1:1'
       } EMITTER {
-        'timeout_ms' = '<value>'
+        timeout_ms = '<value>'
       };
       """
     Then the last command error contains
@@ -88,7 +88,7 @@ Feature: Redis client declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE REDIS CLIENT checked POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:1'
+        addr = 'redis://127.0.0.1:1'
       };
       """
     When these Plexus commands are executed
@@ -115,8 +115,8 @@ Feature: Redis client declarations
     When these Plexus commands are executed
       """
       CREATE REDIS CLIENT checked POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:1',
-        'pool_idle_timeout_ms' = '45000', 'pool_max_lifetime_ms' = '90000'
+        addr = 'redis://127.0.0.1:1',
+        pool_idle_timeout_ms = '45000', pool_max_lifetime_ms = '90000'
       };
       DESCRIBE CLIENT checked;
       """

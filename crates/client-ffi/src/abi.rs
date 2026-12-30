@@ -341,6 +341,8 @@ neutral_kind!(
     EndpointState => Closed,
     SubmissionResult => OutcomeUnknown,
     StopEnding => Completed,
+    SyncLevel => InMemoryToReplicas,
+    SyncEnding => Failed,
     NoticeLevel => Error,
     NoticeKind => Runtime,
     EventKind => Interrupted,

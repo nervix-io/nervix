@@ -509,7 +509,7 @@ Feature: Tolerant conversions
     And these Plexus commands are executed on the leader node
       """
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4
-        CONFIG { 'addr' = 'postgresql://nervix@localhost/nervix?sslmode=disable' };
+        CONFIG { addr = 'postgresql://nervix@localhost/nervix?sslmode=disable' };
       """
     And these Plexus commands fail with "Write PARSE::"
       """

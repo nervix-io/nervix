@@ -1092,8 +1092,7 @@ impl EmitterTask {
                         task_work_cancel.send_replace(true);
                     }
                 }));
-            let held_buffers = runtime
-                .executor()
+            let held_buffers = unit_executor
                 .held_memory()
                 .line(nervix_models::HeldMemoryHolder::Buffers);
             let mut interaction_inputs = Vec::with_capacity(inputs.len());
@@ -2285,6 +2284,7 @@ impl EmitterBatchContext<'_> {
                 .runtime
                 .handle_structured_message_error_until_dropped(
                     MessageErrorHandling {
+                        executor: self.executor,
                         routing: Some(&self.error_routing.load()),
                         domain: self.domain,
                         node_kind: ModelKind::Emitter,
@@ -2335,6 +2335,7 @@ impl EmitterBatchContext<'_> {
         }
         self.runtime
             .handle_planned_message_errors_until_dropped(
+                self.executor,
                 &self.error_routing.load(),
                 self.domain,
                 NodeRef::new(ModelKind::Emitter, self.emitter),

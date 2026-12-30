@@ -2,7 +2,8 @@
 //!
 //! Layer: connector declarations.
 //! - **Owns.** Authored client configuration entries and blocks, key names, presence, types,
-//!   confidentiality, file roles, the entities that read each key, exclusion groups, delegated
+//!   confidentiality, file roles, the files a client takes only from its own mount, the entities
+//!   that read each key, exclusion groups, the uses a client is written for one at a time, delegated
 //!   namespaces, the clause that sets a reserved key a statement owns, the other names a driver
 //!   reads for one property and the family of secret keys an operator names.
 //! - **Depends on.** Connector and entity kinds, the shared deadline contract, `host:port`
@@ -197,6 +198,57 @@ impl ClientConfigOwner {
             (Self::Nervix, Self::Nervix) | (Self::Driver, Self::Driver)
         )
     }
+}
+
+/// How a Plexus client configuration block writes a setting's key.
+///
+/// The grammar, canonical renderer, web console, and generated reference all read this one answer
+/// from each connector's [`ClientConfigSchema`] so no second list can drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClientConfigKeyWrittenForm {
+    /// Written without quotes in exact lower case (`endpoint = '…'`).
+    Keyword,
+    /// Written as a quoted string literal (`'s3.sse.type' = 'kms'`).
+    Quoted,
+}
+
+impl ClientConfigKeyWrittenForm {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Keyword => "without quotes",
+            Self::Quoted => "quoted",
+        }
+    }
+}
+
+/// Whether `name` is a Plexus word: nonempty, starting with an ASCII letter or `_`, followed by
+/// ASCII letters, digits, or `_`.
+///
+/// ```
+/// use nervix_connector_declarations::is_plexus_word;
+/// assert!(is_plexus_word("timeout_ms"));
+/// assert!(!is_plexus_word("oauth2-server-uri"));
+/// assert!(!is_plexus_word("bootstrap.servers"));
+/// assert!(!is_plexus_word(""));
+/// ```
+pub const fn is_plexus_word(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    let mut index = 1;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if !(byte.is_ascii_alphanumeric() || byte == b'_') {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -499,6 +551,8 @@ pub enum ClientConfigFile {
     Certificate,
     PrivateKey,
     MountedFile,
+    /// One access token on one line, and nothing else, which the connector sends to sign in.
+    AccessToken,
 }
 
 impl ClientConfigFile {
@@ -509,6 +563,7 @@ impl ClientConfigFile {
                 | (Self::Certificate, Self::Certificate)
                 | (Self::PrivateKey, Self::PrivateKey)
                 | (Self::MountedFile, Self::MountedFile)
+                | (Self::AccessToken, Self::AccessToken)
         )
     }
 }
@@ -529,6 +584,8 @@ pub enum ClientConfigValue {
     /// RFC 9113 section 6.9.1 admits.
     Http2WindowBytes,
     Url(&'static [&'static str]),
+    /// A scheme, a host and an optional nonzero port, without credentials, path, query or fragment.
+    Origin(&'static [&'static str]),
     /// A URL with one of these schemes that names a host and a nonzero port and nothing else: no
     /// credentials, path, query or fragment.
     HostPortUrl(&'static [&'static str]),
@@ -559,6 +616,7 @@ impl ClientConfigValue {
             | (Self::DriverAddress, Self::DriverAddress)
             | (Self::HostPort, Self::HostPort) => true,
             (Self::Url(left), Self::Url(right))
+            | (Self::Origin(left), Self::Origin(right))
             | (Self::HostPortUrl(left), Self::HostPortUrl(right))
             | (Self::Choice(left), Self::Choice(right)) => const_str_slice_eq(left, right),
             (Self::DriverUrl(left), Self::DriverUrl(right)) => left.const_eq(right),
@@ -585,6 +643,7 @@ impl ClientConfigValue {
                 "whole seconds from 1000 through 32767000 milliseconds"
             }
             Self::Url(_) => "URL",
+            Self::Origin(_) => "origin URL with only a scheme, host and optional port",
             Self::HostPortUrl(_) => "URL naming only a host and a port",
             Self::DriverAddress => "driver address, including its delegated query options",
             Self::DriverUrl(_) => {
@@ -678,9 +737,9 @@ impl ClientConfigValue {
                     return Err(Report::new(invalid()));
                 }
             }
-            Self::Url(_) | Self::HostPortUrl(_) => {
+            Self::Url(_) | Self::Origin(_) | Self::HostPortUrl(_) => {
                 let parsed = Url::parse(value).change_context(invalid())?;
-                if !self.admits_url(&parsed) {
+                if !self.admits_url(value, &parsed) {
                     return Err(Report::new(invalid()));
                 }
             }
@@ -710,16 +769,22 @@ impl ClientConfigValue {
         Ok(())
     }
 
-    /// Whether a parsed `address` has one of this kind's schemes and the parts the kind requires: a
-    /// host for a URL, and only a host and a nonzero port for a host-and-port URL. No other kind
-    /// admits a URL.
-    fn admits_url(self, address: &Url) -> bool {
+    /// Whether the scheme and address fit this URL kind. An origin also checks the written value
+    /// for extra parts the URL parser can normalize away.
+    fn admits_url(self, written: &str, address: &Url) -> bool {
         match self {
             Self::Url(schemes) => {
                 schemes.contains(&address.scheme()) && address.host_str().is_some()
             }
             Self::HostPortUrl(schemes) => {
-                schemes.contains(&address.scheme()) && Self::names_only_host_and_port(address)
+                schemes.contains(&address.scheme())
+                    && address.port().is_some()
+                    && Self::names_only_origin(address)
+            }
+            Self::Origin(schemes) => {
+                schemes.contains(&address.scheme())
+                    && Self::names_only_origin(address)
+                    && Self::writes_only_origin(written)
             }
             Self::String
             | Self::PercentEncodedHeaders
@@ -740,11 +805,23 @@ impl ClientConfigValue {
         }
     }
 
-    /// Whether `address` names a host and a nonzero port and nothing else: no credentials, no path
+    /// URL normalization can remove an empty user-info field and path dot segments. Require the
+    /// written origin to contain only an authority and, optionally, the root slash.
+    fn writes_only_origin(value: &str) -> bool {
+        let Some((_, authority)) = value.split_once("://") else {
+            return false;
+        };
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
+        !authority.is_empty()
+            && !authority.contains(['/', '\\', '@', '?', '#'])
+            && !value.chars().any(char::is_whitespace)
+    }
+
+    /// Whether `address` names a host and optional nonzero port and nothing else: no credentials, no path
     /// beyond the root, no query and no fragment.
-    fn names_only_host_and_port(address: &Url) -> bool {
+    fn names_only_origin(address: &Url) -> bool {
         let names_host = matches!(address.host_str(), Some(host) if !host.is_empty());
-        let names_port = matches!(address.port(), Some(port) if port != 0);
+        let names_port = address.port() != Some(0);
         let names_root = matches!(address.path(), "" | "/");
         let names_credentials = !address.username().is_empty() || address.password().is_some();
         let names_query_or_fragment = address.query().is_some() || address.fragment().is_some();
@@ -766,7 +843,11 @@ impl ClientConfigValue {
     fn address_is_confidential(self, value: &str) -> bool {
         if !matches!(
             self,
-            Self::Url(_) | Self::HostPortUrl(_) | Self::DriverAddress | Self::DriverUrl(_)
+            Self::Url(_)
+                | Self::Origin(_)
+                | Self::HostPortUrl(_)
+                | Self::DriverAddress
+                | Self::DriverUrl(_)
         ) {
             return false;
         }
@@ -801,6 +882,9 @@ pub struct ClientConfigKey {
     pub block: ClientConfigBlock,
     pub readers: ClientConfigReaders,
     pub choice: Option<ClientConfigChoice>,
+    /// Whether the file this key names must lie in the resource the client mounts with `MOUNT`, so
+    /// that every node reads the version the client is bound to. Only a file key declares it.
+    pub mounted: bool,
 }
 
 impl ClientConfigKey {
@@ -862,6 +946,7 @@ impl ClientConfigKey {
             && self.confidential == other.confidential
             && self.block.const_eq(other.block)
             && self.readers.const_eq(other.readers)
+            && self.mounted == other.mounted
             && choice_eq
     }
 
@@ -875,6 +960,7 @@ impl ClientConfigKey {
             block: ClientConfigBlock::Global,
             readers: ClientConfigReaders::All,
             choice: None,
+            mounted: false,
         }
     }
 
@@ -920,6 +1006,31 @@ impl ClientConfigKey {
     pub const fn secret(self) -> Self {
         Self {
             confidential: true,
+            ..self
+        }
+    }
+
+    /// Take the file this key names only from the resource the client mounts with `MOUNT`.
+    ///
+    /// ```
+    /// use nervix_connector_declarations::ClientConfigKey;
+    /// const TRUST_ROOT: ClientConfigKey = ClientConfigKey::TLS_CA.from_mount();
+    /// assert!(TRUST_ROOT.mounted);
+    /// ```
+    ///
+    /// A setting that names no file comes from no mount:
+    ///
+    /// ```compile_fail
+    /// use nervix_connector_declarations::ClientConfigKey;
+    /// const TIMEOUT: ClientConfigKey = ClientConfigKey::TIMEOUT.from_mount();
+    /// ```
+    pub const fn from_mount(self) -> Self {
+        assert!(
+            matches!(self.value, ClientConfigValue::File(_)),
+            "only a file comes from a client's mount"
+        );
+        Self {
+            mounted: true,
             ..self
         }
     }
@@ -982,6 +1093,30 @@ impl ClientConfigKey {
         Self {
             owner: ClientConfigOwner::Driver,
             ..self
+        }
+    }
+
+    /// How a Plexus client configuration block writes this declared key.
+    ///
+    /// A Nervix-owned key whose name is a Plexus word is written without quotes in lower case;
+    /// every driver-owned key and every non-word key (such as `oauth2-server-uri`) stays quoted.
+    ///
+    /// ```
+    /// use nervix_connector_declarations::{
+    ///     ClientConfigKey as K, ClientConfigKeyWrittenForm as W, ClientConfigValue as V,
+    /// };
+    /// assert_eq!(K::required("endpoint", V::String).written_form(), W::Keyword);
+    /// assert_eq!(K::optional("oauth2-server-uri", V::String).written_form(), W::Quoted);
+    /// assert_eq!(K::optional("token", V::String).driver().written_form(), W::Quoted);
+    /// ```
+    pub const fn written_form(self) -> ClientConfigKeyWrittenForm {
+        match self.owner {
+            ClientConfigOwner::Nervix if is_plexus_word(self.name) => {
+                ClientConfigKeyWrittenForm::Keyword
+            }
+            ClientConfigOwner::Nervix | ClientConfigOwner::Driver => {
+                ClientConfigKeyWrittenForm::Quoted
+            }
         }
     }
 
@@ -1132,6 +1267,8 @@ pub struct ClientConfigSchema {
     /// The prefix of the secret keys an operator names on this client, when it declares them.
     secret_key_prefix: Option<&'static str>,
     mutually_exclusive: Option<&'static [&'static str]>,
+    /// The clauses of which a client writes exactly one, when it is written for one use.
+    single_use: Option<&'static [ClientConfigBlock]>,
 }
 
 #[derive(Clone, Copy)]
@@ -1219,6 +1356,22 @@ pub enum ClientConfigSchemaError {
         connector: ConnectorKind,
         block: ClientConfigBlock,
     },
+    #[error("{connector} CLIENT is written for one use: it cannot hold both {first} and {second}")]
+    MixedUses {
+        connector: ConnectorKind,
+        first: ClientConfigBlock,
+        second: ClientConfigBlock,
+    },
+    #[error("{connector} CLIENT is written for one use; add {}", use_list(.uses))]
+    MissingUse {
+        connector: ConnectorKind,
+        uses: &'static [ClientConfigBlock],
+    },
+    #[error("missing required client config key '{key}' in {block}")]
+    MissingUseKey {
+        key: &'static str,
+        block: ClientConfigBlock,
+    },
     #[error("{entity} does not read client config key '{key}' in {block}")]
     KeyNotRead {
         key: &'static str,
@@ -1246,6 +1399,12 @@ pub enum ClientConfigSchemaError {
     DriverPrefix { key: String, prefix: &'static str },
 }
 
+/// The clauses a client is written for one at a time, as its refusal and its reference name them.
+fn use_list(uses: &[ClientConfigBlock]) -> String {
+    let named: Vec<&str> = uses.iter().map(|block| block.keyword()).collect();
+    named.join(" or ")
+}
+
 impl ClientConfigSchema {
     pub const fn const_eq(&self, other: &Self) -> bool {
         if self.keys.len() != other.keys.len()
@@ -1255,6 +1414,7 @@ impl ClientConfigSchema {
             || self.aliases.len() != other.aliases.len()
             || !const_opt_str_eq(self.secret_key_prefix, other.secret_key_prefix)
             || !const_opt_str_slice_eq(self.mutually_exclusive, other.mutually_exclusive)
+            || !Self::same_uses(self.single_use, other.single_use)
         {
             return false;
         }
@@ -1332,6 +1492,7 @@ impl ClientConfigSchema {
             stripped_prefix: None,
             secret_key_prefix: None,
             mutually_exclusive: None,
+            single_use: None,
         }
     }
 
@@ -1397,6 +1558,79 @@ impl ClientConfigSchema {
     /// The declared group from which a client may set at most one key.
     pub const fn mutually_exclusive_keys(self) -> Option<&'static [&'static str]> {
         self.mutually_exclusive
+    }
+
+    /// Declares that a client of this connector is written for one use: it writes exactly one of
+    /// `uses`, with every setting that clause requires. Each use declares a key of its own.
+    ///
+    /// ```
+    /// use nervix_connector_declarations::{
+    ///     ClientConfigBlock as B, ClientConfigKey as K, ClientConfigReaders as R,
+    ///     ClientConfigSchema,
+    /// };
+    /// const SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
+    ///     &[K::TIMEOUT.as_required().in_block(B::Emitter, R::All)], &[], &[],
+    /// ).with_single_use(&[B::Emitter]);
+    /// assert_eq!(SCHEMA.single_use(), Some([B::Emitter].as_slice()));
+    /// ```
+    ///
+    /// The shared settings are no use:
+    ///
+    /// ```compile_fail
+    /// use nervix_connector_declarations::{
+    ///     ClientConfigBlock as B, ClientConfigKey as K, ClientConfigSchema,
+    /// };
+    /// const SCHEMA: ClientConfigSchema = ClientConfigSchema::new(&[K::TIMEOUT], &[], &[])
+    ///     .with_single_use(&[B::Global]);
+    /// ```
+    pub const fn with_single_use(mut self, uses: &'static [ClientConfigBlock]) -> Self {
+        assert!(!uses.is_empty(), "a single-use client has at least one use");
+        let mut index = 0;
+        while index < uses.len() {
+            assert!(
+                !uses[index].const_eq(ClientConfigBlock::Global),
+                "the shared settings are no use of their own"
+            );
+            assert!(
+                Self::declares_in(self.keys, uses[index]),
+                "each use declares a setting"
+            );
+            let mut earlier = 0;
+            while earlier < index {
+                assert!(
+                    !uses[earlier].const_eq(uses[index]),
+                    "each use is named once"
+                );
+                earlier += 1;
+            }
+            index += 1;
+        }
+        self.single_use = Some(uses);
+        self
+    }
+
+    /// The clauses of which a client writes exactly one, when its connector declares it for one
+    /// use.
+    pub const fn single_use(self) -> Option<&'static [ClientConfigBlock]> {
+        self.single_use
+    }
+
+    /// Whether every client of this connector mounts a resource, because a setting it always
+    /// writes names a file that is taken only from there.
+    ///
+    /// ```
+    /// use nervix_connector_declarations::{ClientConfigKey as K, ClientConfigSchema};
+    /// const OPTIONAL: ClientConfigSchema =
+    ///     ClientConfigSchema::new(&[K::TLS_CA.from_mount()], &[], &[]);
+    /// const REQUIRED: ClientConfigSchema =
+    ///     ClientConfigSchema::new(&[K::TLS_CA.from_mount().as_required()], &[], &[]);
+    /// assert!(!OPTIONAL.requires_mount());
+    /// assert!(REQUIRED.requires_mount());
+    /// ```
+    pub fn requires_mount(self) -> bool {
+        self.keys
+            .iter()
+            .any(|key| key.mounted && matches!(key.presence, ClientConfigPresence::Required))
     }
 
     /// Declares the reserved keys a statement sets: `keys`, sorted by key, each one reserved.
@@ -1503,6 +1737,41 @@ impl ClientConfigSchema {
             index += 1;
         }
         false
+    }
+
+    /// Whether `keys` declares a setting written in `block`.
+    const fn declares_in(keys: &[ClientConfigKey], block: ClientConfigBlock) -> bool {
+        let mut index = 0;
+        while index < keys.len() {
+            if keys[index].block.const_eq(block) {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    /// Whether two schemas declare the same uses in the same order.
+    const fn same_uses(
+        left: Option<&[ClientConfigBlock]>,
+        right: Option<&[ClientConfigBlock]>,
+    ) -> bool {
+        let (left, right) = match (left, right) {
+            (None, None) => return true,
+            (Some(left), Some(right)) => (left, right),
+            _ => return false,
+        };
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut index = 0;
+        while index < left.len() {
+            if !left[index].const_eq(right[index]) {
+                return false;
+            }
+            index += 1;
+        }
+        true
     }
 
     /// Whether one of `aliases` refuses `name`.
@@ -1736,6 +2005,62 @@ impl ClientConfigSchema {
         }
     }
 
+    /// How a Plexus client configuration block writes `key` for this client.
+    ///
+    /// Declared keys follow [`ClientConfigKey::written_form`]; undeclared keys (delegated driver
+    /// namespaces, operator-named secret keys, and any unknown key carried by a Model) are written
+    /// quoted.
+    pub fn key_written_form(self, key: &str) -> ClientConfigKeyWrittenForm {
+        match self.key(key) {
+            Some(declared) => declared.written_form(),
+            None => ClientConfigKeyWrittenForm::Quoted,
+        }
+    }
+
+    /// Whether `block` of this client accepts `key` written as a quoted string literal in Plexus.
+    ///
+    /// A quoted key is accepted only when it is:
+    /// - a declared key of `block` whose written form is [`ClientConfigKeyWrittenForm::Quoted`]
+    ///   (a driver-owned key or a Nervix-owned non-word key such as `oauth2-server-uri`),
+    /// - a key under a declared delegated driver namespace (on blocks other than `QUERY`), or
+    /// - a key in the client's declared `with_secret_keys` family in `CONFIG` (`Global`).
+    ///
+    /// Every other quoted key — including the previous quoted spelling of a Nervix keyword and
+    /// every quoted key on a strict client — is refused by the parser.
+    ///
+    /// ```
+    /// use nervix_connector_declarations::{
+    ///     ClientConfigBlock as B, ClientConfigKey as K, ClientConfigNamespace as N,
+    ///     ClientConfigSchema, ClientConfigValue as V,
+    /// };
+    /// const SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
+    ///     &[
+    ///         K::optional("endpoint", V::String),
+    ///         K::optional("oauth2-server-uri", V::String),
+    ///         K::optional("scope", V::String).driver(),
+    ///     ],
+    ///     &[N::Prefix("s3.")],
+    ///     &[],
+    /// ).with_secret_keys("secret.");
+    /// assert!(!SCHEMA.accepts_quoted_key(B::Global, "endpoint"));
+    /// assert!(SCHEMA.accepts_quoted_key(B::Global, "oauth2-server-uri"));
+    /// assert!(SCHEMA.accepts_quoted_key(B::Global, "scope"));
+    /// assert!(SCHEMA.accepts_quoted_key(B::Global, "s3.sse.type"));
+    /// assert!(SCHEMA.accepts_quoted_key(B::Global, "secret.api_key"));
+    /// assert!(!SCHEMA.accepts_quoted_key(B::Ingestor, "secret.api_key"));
+    /// assert!(!SCHEMA.accepts_quoted_key(B::Global, "unknown"));
+    /// ```
+    pub fn accepts_quoted_key(self, block: ClientConfigBlock, key: &str) -> bool {
+        if let Some(declared) = self.key(key) {
+            return declared.block == block
+                && declared.written_form() == ClientConfigKeyWrittenForm::Quoted;
+        }
+        if block == ClientConfigBlock::Global && self.names_secret_key(key) {
+            return true;
+        }
+        block != ClientConfigBlock::Query && self.delegates(key)
+    }
+
     /// Whether `value`, written for `choice`'s selector, selects one of its choices. A Boolean
     /// selector selects its `true` or `false` in any case, as a Boolean value is written; a choice
     /// key selects a choice as it is spelled.
@@ -1804,6 +2129,57 @@ impl ClientConfigSchema {
             || (block != ClientConfigBlock::Query && !self.namespaces.is_empty())
     }
 
+    /// Holds a client that is written for one use to exactly one use clause, one its connector
+    /// declares, with every setting that use requires.
+    fn validate_single_use(
+        self,
+        connector: ConnectorKind,
+        config: &ClientConfig,
+    ) -> Result<(), Report<ClientConfigSchemaError>> {
+        let Some(uses) = self.single_use else {
+            return Ok(());
+        };
+        let mut chosen: Option<(ClientConfigBlock, &[ClientConfigEntry])> = None;
+        for (block, written) in config.blocks() {
+            if block == ClientConfigBlock::Global {
+                continue;
+            }
+            if !uses.contains(&block) {
+                return Err(Report::new(ClientConfigSchemaError::UnsupportedBlock {
+                    connector,
+                    block,
+                }));
+            }
+            if let Some((first, _)) = chosen {
+                return Err(Report::new(ClientConfigSchemaError::MixedUses {
+                    connector,
+                    first,
+                    second: block,
+                }));
+            }
+            chosen = Some((block, written));
+        }
+        let Some((block, written)) = chosen else {
+            return Err(Report::new(ClientConfigSchemaError::MissingUse {
+                connector,
+                uses,
+            }));
+        };
+        for key in self.keys {
+            let required = key.block == block
+                && key.readers == ClientConfigReaders::All
+                && key.presence == ClientConfigPresence::Required;
+            // A use clause holds at most the few settings its connector declares for it.
+            if required && !written.iter().any(|entry| entry.key == key.name) {
+                return Err(Report::new(ClientConfigSchemaError::MissingUseKey {
+                    key: key.name,
+                    block,
+                }));
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the authored placement and each combination a client can pass to a connector.
     pub fn validate_blocks(
         self,
@@ -1837,7 +2213,7 @@ impl ClientConfigSchema {
                 self.validate(&config.entries_for(block))?;
             }
         }
-        Ok(())
+        self.validate_single_use(connector, config)
     }
 
     /// Checks the written shared and use-specific keys visible to a binding.

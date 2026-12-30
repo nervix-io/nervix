@@ -9,7 +9,7 @@ use arrow_array::{
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field};
 use meticulous::ResultExt as _;
-use nervix_execution::{BudgetedBuffer, ExecutionConfig, MemoryClass};
+use nervix_execution::{BudgetedBuffer, ExecutionConfig};
 use nervix_models::{
     DecimalDigits, DecimalValue, DurationValue, ExternalPartition, FieldName,
     InheritedPartitionOrigin, PartitionEpochNumber, Unit,
@@ -167,7 +167,7 @@ fn sealing_identities_holds_at_most_what_their_seal_charges() {
             .seal()
             .assured("a test group's seal is counted");
         let section = executor
-            .try_reserve(MemoryClass::Bulk, seal.section)
+            .try_reserve(nervix_execution::DataKind::Quiesce, seal.section)
             .assured("an idle pool admits a test section");
         let (peak, archived) = peak_of(|| {
             archive_identities(
@@ -204,7 +204,7 @@ fn opening_identities_holds_at_most_what_their_opening_charges() {
             .seal()
             .assured("a test group's seal is counted");
         let section = executor
-            .try_reserve(MemoryClass::Bulk, seal.section)
+            .try_reserve(nervix_execution::DataKind::Quiesce, seal.section)
             .assured("an idle pool admits a test section");
         let archived = archive_identities(
             identities_of(&keys),
@@ -501,7 +501,7 @@ fn sealing_columns_holds_at_most_what_their_seal_charges() {
         let framing = empty_section_length(&schema).assured("an empty test section encodes");
         let charge = column_encoding(&layout, framing).assured("a test group's charge fits");
         let section = executor
-            .try_reserve(MemoryClass::Bulk, charge.encoded)
+            .try_reserve(nervix_execution::DataKind::Quiesce, charge.encoded)
             .assured("an idle pool admits a test section");
         let (peak, written) = peak_of(|| {
             let projected = RuntimeRecordBatch::from_rows_in_layout(
@@ -571,13 +571,12 @@ fn a_one_record_group_is_sealed_within_less_than_one_identity_record_bound() {
 async fn a_container_header_takes_exactly_its_archive() {
     let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
     let charge = executor
-        .try_reserve(MemoryClass::Bulk, header_bytes())
+        .try_reserve(nervix_execution::DataKind::Quiesce, header_bytes())
         .assured("an idle pool admits a header");
     let header = super::super::encode_header_within(
         &executor,
         SealedSnapshotHeader {
             revision: u64::MAX,
-            fence: u64::MAX,
             branch_generation: u64::MAX,
             records: u64::MAX,
             groups: u32::MAX,

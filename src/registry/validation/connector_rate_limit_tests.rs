@@ -237,3 +237,40 @@ fn a_rabbitmq_no_ack_ingestor_accepts_skip_and_refuses_pause() {
         "{error:#}"
     );
 }
+
+#[test]
+fn a_client_producer_accepts_pause_and_skip_and_refuses_batch_payload_measures() {
+    let bytes = vec![7; 1024];
+    let kind = IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer);
+    let mut ingestor = Arbitrary::new(&bytes, Domain::Plexus).create_ingestor_from(kind);
+    let IngestorInput::Client(input) = &mut ingestor.input else {
+        panic!("the generated ingestor reads a client producer");
+    };
+    input.rate_limits = RateLimits::from(vec![
+        RateLimit {
+            behavior: RateLimitBehavior::Pause,
+            ..clause("10", None, "1s")
+        },
+        RateLimit {
+            behavior: RateLimitBehavior::Skip,
+            ..clause("20", None, "1s")
+        },
+    ]);
+    clauses(&ingestor).assured("CLIENT PRODUCER accepts counting PAUSE and SKIP clauses");
+    measures(&ingestor).assured("counting clauses need no per-row measure");
+
+    for field in ["rows", "bytes"] {
+        let IngestorInput::Client(input) = &mut ingestor.input else {
+            panic!("the generated ingestor reads a client producer");
+        };
+        input.rate_limits = RateLimits::from(vec![RateLimit {
+            behavior: RateLimitBehavior::Skip,
+            ..clause("10", Some(payload(field)), "1s")
+        }]);
+        let issue = measure_issue(measures(&ingestor), 1);
+        assert!(
+            matches!(issue, RateLimitMeasureIssue::BatchPayloadField { .. }),
+            "CLIENT PRODUCER refuses OF payload.{field}: got {issue:?}"
+        );
+    }
+}

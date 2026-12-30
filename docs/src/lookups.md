@@ -120,7 +120,9 @@ waits for room rather than failing, and only a line larger than the whole of Dat
 While the reader holds a long line, its reservation also counts as held `state`. Once the lookup
 loads, the node counts the loaded record buffers as `state` for as long as it holds the table.
 `DESCRIBE CLUSTER`, `SHOW NODES` and `nervix_held_memory_bytes` include those bytes in the node's
-total. Replacing or dropping a lookup releases its count as the node releases its copy.
+total. Replacing or dropping a lookup releases its count as the node releases its copy. No clause
+limits how large a table may grow, so the [memory plan](memory-planning.md#where-a-limit-is-missing)
+of a domain lists its hash maps on every server without a size limit.
 
 A payload that fails to decode fails the hash map's creation with a diagnostic naming where it
 starts in the file: the line, counted from one, for a codec that reads lines; for a codec that

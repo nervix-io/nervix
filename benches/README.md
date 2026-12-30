@@ -312,17 +312,26 @@ The full measurements and generated-instruction inspection are in
 
 `just bench-emitter-flush --rows 32 --iterations 1000 --trials 9` measures a retained emitter's
 complete flush: buffering, identity-transformation encoding, scripted confirmation and host
-outcome accounting. Each batch exceeds a one-byte size boundary and publishes in that call.
+outcome accounting. `--emitter` picks what the emitter makes of the rows:
+
+- `records`, the default, encodes each row as one JSON record;
+- `json-batch` and `cbor-batch` encode the flush as one payload of a batch codec;
+- `mapped-rows` evaluates a `VALUES` mapping of one passed-through and one computed column and
+  writes its columns through a row emitter, such as the ClickHouse and PostgreSQL ones;
+- `keyed-row-writes` evaluates the same mapping and writes it through a row write emitter, such
+  as the Snowflake one, whose writes the host repeats whole after a lost answer.
+
+Each batch exceeds a one-byte size boundary and publishes in that call.
 Construction, policy parsing and metric registration precede timing. Every iteration checks
-the delivered row count. Each trial writes its row count, iteration count and elapsed nanoseconds
-as JSON. The arguments bound rows, iterations, trials and warmup; the scripted connector retains
-only the writes of that bounded trial.
+the delivered row count. Each trial writes its emitter, row count, iteration count and elapsed
+nanoseconds as JSON. The arguments bound rows, iterations, trials and warmup; the scripted connector
+retains only the writes of that bounded trial.
 
 Build both revisions before timing and alternate their executables on one host. Keep the same
 compiler, profile, batch sizes and confirmation script, and retain source and driver identities
 with the measurements on the owning task. The scripted confirmation isolates host work; broker
 latency and end-to-end throughput are outside this measurement's scope. `bench-smoke` executes
-one flush and its row oracle.
+one flush of records, of mapped rows and of keyed row writes, each with its row oracle.
 `just check-emitter-flush-graph` also checks that the scripted boundary is enabled by
 `benchmarks` and absent from the ordinary server's normal and build dependencies.
 

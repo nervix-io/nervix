@@ -24,7 +24,7 @@ Feature: MySQL answers and table verification
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
+      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'missing_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
@@ -71,7 +71,7 @@ Feature: MySQL answers and table verification
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
+      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'columns_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
@@ -117,7 +117,7 @@ Feature: MySQL answers and table verification
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
+      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'dropped_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
@@ -170,7 +170,7 @@ Feature: MySQL answers and table verification
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{late_addr}}' };
+      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{late_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'login_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
@@ -218,7 +218,7 @@ Feature: MySQL answers and table verification
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{legacy_addr}}' };
+      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{legacy_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'method_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
@@ -266,7 +266,7 @@ Feature: MySQL answers and table verification
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{reader_addr}}' };
+      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{reader_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'privileged_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
@@ -321,7 +321,7 @@ Feature: MySQL answers and table verification
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
+      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'rejecting_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }

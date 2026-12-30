@@ -25,8 +25,8 @@ Feature: SQS emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingress-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingress-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -38,10 +38,10 @@ Feature: SQS emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SQS CLIENT sqs_main
         CONFIG {
-          'endpoint' = '{{sqs_endpoint}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'scenario-key',
-          'secret_access_key' = 'scenario-secret'
+          endpoint = '{{sqs_endpoint}}',
+          region = 'us-east-1',
+          access_key_id = 'scenario-key',
+          secret_access_key = 'scenario-secret'
         };
         CREATE SQS QUEUE EMITTER sqs_notifications FROM notifications TO sqs_main QUEUE 'notifications_out_{{test_id}}' SEND <publishing_mode> MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
@@ -104,8 +104,8 @@ Feature: SQS emission
       CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-sqs-poison-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-sqs-poison-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'sqs_poison_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -116,10 +116,10 @@ Feature: SQS emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
-        'endpoint' = '{{sqs_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER sqs_notifications
       FROM notifications
@@ -188,8 +188,8 @@ Feature: SQS emission
       CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-sqs-noncharacter-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-sqs-noncharacter-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notes
       FROM mqtt_ingress TOPIC 'sqs_noncharacter_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -200,10 +200,10 @@ Feature: SQS emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
-        'endpoint' = '{{sqs_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER sqs_notes
       FROM notes
@@ -269,8 +269,8 @@ Feature: SQS emission
       CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-sqs-fifo-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-sqs-fifo-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_orders
       FROM mqtt_ingress TOPIC 'sqs_fifo_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -283,10 +283,10 @@ Feature: SQS emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
-        'endpoint' = '{{sqs_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER sqs_orders
       FROM orders
@@ -354,8 +354,8 @@ Feature: SQS emission
       CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-sqs-fifo-kept-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-sqs-fifo-kept-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_orders
       FROM mqtt_ingress TOPIC 'sqs_fifo_kept_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -368,10 +368,10 @@ Feature: SQS emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
-        'endpoint' = '{{sqs_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER sqs_orders
       FROM orders
@@ -441,8 +441,8 @@ Feature: SQS emission
       CREATE RELAY rejected_orders SCHEMA rejected_order UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-sqs-fifo-failed-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-sqs-fifo-failed-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_orders
       FROM mqtt_ingress TOPIC 'sqs_fifo_failed_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -454,10 +454,10 @@ Feature: SQS emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
-        'endpoint' = '{{sqs_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER sqs_orders
       FROM orders
@@ -537,8 +537,8 @@ Feature: SQS emission
       CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-sqs-typed-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-sqs-typed-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_readings
       FROM mqtt_ingress TOPIC 'sqs_typed_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -549,10 +549,10 @@ Feature: SQS emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
-        'endpoint' = '{{sqs_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER typed_attributes
       FROM readings
@@ -615,8 +615,8 @@ Feature: SQS emission
       CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-sqs-dedup-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-sqs-dedup-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_orders
       FROM mqtt_ingress TOPIC 'sqs_dedup_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -627,10 +627,10 @@ Feature: SQS emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
-        'endpoint' = '{{sqs_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER deduplicated
       FROM orders
@@ -686,8 +686,8 @@ Feature: SQS emission
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-sqs-delay-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-sqs-delay-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'sqs_delay_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -698,10 +698,10 @@ Feature: SQS emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
-        'endpoint' = '{{sqs_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER delayed
       FROM notifications
@@ -762,8 +762,8 @@ Feature: SQS emission
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}', region = 'us-east-1',
+        access_key_id = 'scenario-key', secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER deleted FROM events
         TO sqs_main QUEUE 'deleted_{{test_id}}' SEND <send>
@@ -840,8 +840,8 @@ Feature: SQS emission
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_scripted_endpoint}}', 'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_scripted_endpoint}}', region = 'us-east-1',
+        access_key_id = 'scenario-key', secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER denied FROM events
         TO sqs_main QUEUE 'denied_{{test_id}}' SEND <send>
@@ -931,8 +931,8 @@ Feature: SQS emission
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_scripted_endpoint}}', 'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_scripted_endpoint}}', region = 'us-east-1',
+        access_key_id = 'scenario-key', secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER refused FROM events
         TO sqs_main QUEUE 'refused_{{test_id}}' SEND <send>
@@ -994,8 +994,8 @@ Feature: SQS emission
         TO events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_scripted_endpoint}}', 'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_scripted_endpoint}}', region = 'us-east-1',
+        access_key_id = 'scenario-key', secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER retried FROM events
         TO sqs_main QUEUE 'batch_retry_{{test_id}}' SEND BATCH
@@ -1053,8 +1053,8 @@ Feature: SQS emission
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_endpoint}}', region = 'us-east-1',
+        access_key_id = 'scenario-key', secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE EMITTER missing FROM events
         TO sqs_main QUEUE 'missing_{{test_id}}' SEND <send>

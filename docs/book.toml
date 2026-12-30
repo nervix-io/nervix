@@ -44,6 +44,7 @@ include = [
   "emitters.md",
   "placement.md",
   "capacity-planning.md",
+  "memory-planning.md",
   "udfs.md",
   "roto-language-reference.md",
   "lookups.md",

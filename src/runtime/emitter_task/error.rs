@@ -97,6 +97,11 @@ pub(in crate::runtime) enum EmitterRuntimeError {
         record: usize,
         violation: RowRequestDivisionViolation,
     },
+    #[error("emitter connector broke its answer for row write {write}: {violation}")]
+    RowRefusal {
+        write: usize,
+        violation: RowRefusalViolation,
+    },
     #[error("fault injector failed emitter publish")]
     FaultInjected,
     #[error("emitter shutdown while stalled")]
@@ -171,6 +176,7 @@ impl EmitterRuntimeError {
             | Self::UndeclaredLostInFlight { .. }
             | Self::RowPreparation { .. }
             | Self::RowRequestDivision { .. }
+            | Self::RowRefusal { .. }
             | Self::InvalidConnectorConfig
             | Self::InitializeConnector
             | Self::CloseConnector
@@ -250,6 +256,7 @@ impl EmitterRuntimeError {
             | Self::UndeclaredLostInFlight { .. }
             | Self::RowPreparation { .. }
             | Self::RowRequestDivision { .. }
+            | Self::RowRefusal { .. }
             | Self::FlushTiming
             | Self::RetryTiming
             | Self::BuildPublishBatch

@@ -38,7 +38,7 @@ def decode_row($cols):
        payload: ([range(2; $cols | length) as $i | {key: $cols[$i].name, value: $cells[$i].value}] | from_entries)};
 
 require(length == 1; "expected one inspection document") | .[0]
-| require(.entity == {domain: "chaos_baseline", kind: "Relay", name: $relay}; "wrong inspected entity")
+| require(.entity == {domain: $domain, kind: "Relay", name: $relay}; "wrong inspected entity")
 | require(.outcome == "table"; "inspection did not return a state table")
 | require(.table == "record"; "wrong inspected state table")
 | require(has("continuation") and .continuation == null; "inspection page has unread state")

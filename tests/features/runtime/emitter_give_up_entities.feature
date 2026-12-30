@@ -33,56 +33,56 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
       CREATE KAFKA CLIENT kafka_down CONFIG {
         'bootstrap.servers' = '127.0.0.1:1', 'socket.timeout.ms' = '1000'
       };
-      CREATE PULSAR CLIENT pulsar_down CONFIG { 'addr' = 'pulsar://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE PULSAR CLIENT pulsar_down CONFIG { addr = 'pulsar://127.0.0.1:1', max_message_size = 1048576 };
       CREATE RABBITMQ CLIENT rabbitmq_down CONFIG {
-        'addr' = 'amqp://127.0.0.1:1', 'connect_timeout_ms' = '1000'
+        addr = 'amqp://127.0.0.1:1', connect_timeout_ms = '1000'
       };
       CREATE MQTT CLIENT mqtt_down CONFIG {
-        'addr' = 'mqtt://127.0.0.1:1', 'client_id' = 'give-up-{{test_id}}'
+        addr = 'mqtt://127.0.0.1:1', client_id = 'give-up-{{test_id}}'
       };
-      CREATE NATS CLIENT nats_down CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576, 'timeout_ms' = '1000' };
-      CREATE NATS CLIENT nats_stream_down CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_down CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576, timeout_ms = '1000' };
+      CREATE NATS CLIENT nats_stream_down CONFIG { addr = 'nats://127.0.0.1:1', max_message_size = 1048576 };
       CREATE REDIS CLIENT redis_down POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:1', 'connect_timeout_ms' = '1000'
+        addr = 'redis://127.0.0.1:1', connect_timeout_ms = '1000'
       };
       CREATE ZEROMQ CLIENT zeromq_down CONFIG {
-        'addr' = 'tcp://127.0.0.1:1', 'bind' = 'false', 'timeout_ms' = '1000',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:1', bind = 'false', timeout_ms = '1000',
+        max_message_size = '16777216'
       };
       CREATE SQS CLIENT sqs_down CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'region' = 'eu-west-1',
-        'access_key_id' = 'give-up-key', 'secret_access_key' = 'give-up-secret',
-        'timeout_ms' = '1000'
+        endpoint = 'http://127.0.0.1:1', region = 'eu-west-1',
+        access_key_id = 'give-up-key', secret_access_key = 'give-up-secret',
+        timeout_ms = '1000'
       };
       CREATE SENTRY CLIENT sentry_down CONFIG {
-        'dsn' = 'http://public@127.0.0.1:1/1', 'timeout_ms' = 1000
+        dsn = 'http://public@127.0.0.1:1/1', timeout_ms = 1000
       };
-      CREATE HTTP CLIENT http_down CONFIG { 'endpoint' = 'http://127.0.0.1:1', 'timeout_ms' = 1000 };
+      CREATE HTTP CLIENT http_down CONFIG { endpoint = 'http://127.0.0.1:1', timeout_ms = 1000 };
       CREATE OTEL CLIENT otel_down CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 1000
+        endpoint = 'http://127.0.0.1:1', protocol = 'grpc', timeout_ms = 1000
       };
       CREATE POSTGRES CLIENT postgres_down POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'postgresql://postgres:nervix@127.0.0.1:1/postgres?sslmode=disable',
-        'pool_acquire_timeout_ms' = '1000'
+        addr = 'postgresql://postgres:nervix@127.0.0.1:1/postgres?sslmode=disable',
+        pool_acquire_timeout_ms = '1000'
       };
       CREATE MYSQL CLIENT mysql_down POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'mysql://nervix:nervix@127.0.0.1:1/nervix', 'pool_acquire_timeout_ms' = '1000'
+        addr = 'mysql://nervix:nervix@127.0.0.1:1/nervix', pool_acquire_timeout_ms = '1000'
       };
       CREATE CLICKHOUSE CLIENT clickhouse_down CONFIG {
-        'addr' = 'http://127.0.0.1:1', 'timeout_ms' = '1000'
+        addr = 'http://127.0.0.1:1', timeout_ms = '1000'
       };
       CREATE MONGODB CLIENT mongodb_down POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'mongodb://root:nervix@127.0.0.1:1/nervix?authSource=admin', 'database' = 'nervix'
+        addr = 'mongodb://root:nervix@127.0.0.1:1/nervix?authSource=admin', database = 'nervix'
       };
       CREATE SYSLOG CLIENT syslog_down CONFIG {
-        'protocol' = 'tcp', 'addr' = '127.0.0.1:1', 'connect_timeout_ms' = '1000'
+        protocol = 'tcp', addr = '127.0.0.1:1', connect_timeout_ms = '1000'
       };
       CREATE S3 CLIENT s3_down CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'region' = 'us-east-1',
-        'access_key_id' = 'give-up', 'secret_access_key' = 'give-up'
+        endpoint = 'http://127.0.0.1:1', region = 'us-east-1',
+        access_key_id = 'give-up', secret_access_key = 'give-up'
       };
       CREATE ICEBERG_REST CLIENT catalog_down CONFIG {
-        'uri' = 'http://127.0.0.1:1', 'warehouse' = 's3://warehouse'
+        uri = 'http://127.0.0.1:1', warehouse = 's3://warehouse'
       };
       CREATE KAFKA TOPIC EMITTER kafka_stranded FROM events
         TO kafka_down TOPIC 'stranded_{{test_id}}'

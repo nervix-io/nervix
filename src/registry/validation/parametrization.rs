@@ -1639,6 +1639,7 @@ mod tests {
                     ),
                     Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named("ing_b"),
                         output_routes: with_output_parametrization(
                             with_inherit_all(ProcessorOutputs::single(named("notifications")))
@@ -1812,6 +1813,7 @@ mod tests {
                     parametrizer("branch_b", "value_branch"),
                     Model::Generator(CreateGenerator {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named("generate"),
                         materialized_relay: named("input"),
                         parametrized_by: NodeParametrization::parametrized_by(named("branch_b")),
@@ -2035,6 +2037,7 @@ mod tests {
                     parametrizer("by_route_logs", "tenant_user_id_branch"),
                     Model::Reingestor(CreateReingestor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named("route_logs"),
                         from: ProcessorInputs::single(named("notifications")),
                         output_routes: with_output_parametrization(

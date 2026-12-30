@@ -100,6 +100,12 @@ create_exception!(
 );
 create_exception!(
     nervix_client,
+    AuthenticationRevokedError,
+    ClientError,
+    "The credential that opened the session was superseded. Sign in again."
+);
+create_exception!(
+    nervix_client,
     FatalError,
     ClientError,
     "A defect in the Nervix client, never an outcome of the call. It poisoned the session the \
@@ -162,6 +168,10 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add("ReopenRequiredError", py.get_type::<ReopenRequiredError>())?;
     module.add("FatalError", py.get_type::<FatalError>())?;
+    module.add(
+        "AuthenticationRevokedError",
+        py.get_type::<AuthenticationRevokedError>(),
+    )?;
     Ok(())
 }
 
@@ -184,6 +194,7 @@ pub(crate) fn raise(py: Python<'_>, failure: Failure) -> PyErr {
         HostKind::Interrupted => ConsumerInterruptedError::new_err(message),
         HostKind::ReopenRequired => ReopenRequiredError::new_err(message),
         HostKind::Fatal => FatalError::new_err(message),
+        HostKind::AuthenticationRevoked => AuthenticationRevokedError::new_err(message),
     };
     match annotate(py, &error, &failure) {
         Ok(()) => error,

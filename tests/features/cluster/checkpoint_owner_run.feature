@@ -9,10 +9,15 @@ Feature: Checkpoints belong to the owner run that wrote them
     And a 3 node nervix-server process cluster is started
     And the server process cluster leader is saved as placeholder "leader"
     And a server process cluster node other than placeholder "leader" is saved as placeholder "owner"
+    And a server process cluster node other than placeholders "leader" and "owner" is saved as placeholder "spare"
+    # The scenarios pause and kill the server that keeps the copies, and rows still have to pass.
+    # So that server is neither the leader nor runs anything itself: it is cordoned until the
+    # relays and the parametrizer have their servers, and the leader is while the copies get theirs.
     And the server process cluster is configured with these Plexus commands
       """
       ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 1,
         RUNTIME_STATE_SNAPSHOT_INTERVAL = 100ms, NODE_UNAVAILABILITY_TIMEOUT = 2m;
+      CORDON NODE {{spare}};
       CREATE UNPACED DOMAIN {{domain}};
       CREATE RESOURCE inference;
       UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
@@ -42,6 +47,8 @@ Feature: Checkpoints belong to the owner run that wrote them
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO payments INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CORDON NODE {{leader}};
+      UNCORDON NODE {{spare}};
       CREATE DEDUPLICATOR ledger FROM payments
         DEDUPLICATE ON SCHEMA payment_key INHERIT payment_id
         MAX TIME 10m PARAMETRIZED BY tenants TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
@@ -58,7 +65,7 @@ Feature: Checkpoints belong to the owner run that wrote them
       CREATE JAQ JSON CODEC payment_body TO SCHEMA payment
         WITH JAQ TRANSFORMATIONS ON EMITTING '{tenant: .tenant, payment_id: .payment_id, attempt: .attempt}';
       CREATE HTTP CLIENT payment_api CONFIG {
-        'endpoint' = '{{http_receiver.payments}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.payments}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER payments_out FROM unique_payments
         ATTACHED
@@ -74,11 +81,13 @@ Feature: Checkpoints belong to the owner run that wrote them
       RELOCATE INFERENCER running ONTO NODE {{owner}} IGNORE PREFERENCES;
       RELOCATE WINDOW PROCESSOR payment_window ONTO NODE {{owner}} IGNORE PREFERENCES;
       RELOCATE DEDUPLICATOR ledger ONTO NODE {{owner}} IGNORE PREFERENCES;
+      UNCORDON NODE {{leader}};
       DESCRIBE DEDUPLICATOR ledger;
       """
     Then the last command output contains
       """
       owner: {{owner}}
+      replicas: {{spare}}
       """
     And the first replica in the last command output is saved as placeholder "replica"
     Given the server process cluster is configured with these Plexus commands

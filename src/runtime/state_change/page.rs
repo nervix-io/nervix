@@ -88,9 +88,23 @@ pub(crate) struct ChangedPage {
     pub(crate) next: NextPage,
 }
 
+impl ChangedPage {
+    /// A page that visited no branch, because it could not go by the tables that name them.
+    pub(super) fn unconfirmed() -> Self {
+        Self {
+            counts: StateChangeCounts::default(),
+            failed: FailedBranchChanges::default(),
+            next: NextPage::Unconfirmed,
+        }
+    }
+}
+
 /// Where a change goes on after a page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NextPage {
+    /// With the same branches in the same unit's task, once the owners of the tables that name them
+    /// confirmed these tables for the statement.
+    Unconfirmed,
     /// With the branches whose positions follow this one, in the same unit's task.
     After(BranchKeyPosition),
     /// Nowhere: the page covered the last branch of the range.
@@ -309,6 +323,10 @@ impl ChangePage {
     /// The first branches of `range` within `seek` that `tables` list for the unit, up to a page,
     /// in key order.
     ///
+    /// While keys move between the partitions of `tables`, the page also covers the branches that
+    /// left one of them and that no table on this node names yet. The unit's lookup of a branch
+    /// tells whether there is state to change.
+    ///
     /// The tables already stand in key order, so the walk enters at the start of the range and
     /// stops once it has one page and knows whether another branch follows.
     pub(super) async fn of_tables(
@@ -320,7 +338,11 @@ impl ChangePage {
             return Self::empty(range.after.clone());
         };
         let keys = narrowed_range(order, seek, range.after.as_ref(), range.through.as_ref());
-        let walk = BranchWalk::over(tables.tables.iter().cloned(), keys);
+        let views = tables.tables.iter().cloned();
+        let walk = match tables.moving {
+            Some(_) => BranchWalk::across_change(views, keys),
+            None => BranchWalk::over(views, keys),
+        };
         let mut branches = Vec::new();
         let mut units = CooperativeUnits::new();
         let mut last = true;

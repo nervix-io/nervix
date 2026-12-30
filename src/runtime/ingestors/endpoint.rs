@@ -569,6 +569,7 @@ pub(super) mod tests {
             })),
             scheduled_model(Model::Relay(CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: relay.clone(),
                 schema,
                 buffer: nonzero!(2usize),
@@ -629,6 +630,7 @@ pub(super) mod tests {
             };
             let ingestor = scheduled_model(Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
+                memory_request: None,
                 name: fixture.name.clone(),
                 output_routes: with_inherit_all(ProcessorOutputs::single(relay.clone()))
                     .with_flush_policy(FlushPolicy::Immediate)

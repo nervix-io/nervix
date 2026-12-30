@@ -116,7 +116,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       """
       CREATE SCHEMA telemetry ( event_ts DATETIME, body STRING, trace_id STRING, span_id STRING, value F64 );
       CREATE RELAY events SCHEMA telemetry UNPARAMETRIZED;
-      CREATE OTEL CLIENT collector CONFIG { 'endpoint' = 'http://127.0.0.1:4317', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
+      CREATE OTEL CLIENT collector CONFIG { endpoint = 'http://127.0.0.1:4317', protocol = 'grpc', timeout_ms = 5000 };
       CREATE OTEL <entity> EMITTER outgoing FROM events TO collector <options>
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { <values> }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
@@ -148,7 +148,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE SCHEMA event ( seq I64 );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE <storage> CLIENT storage CONFIG { <config> };
-      CREATE ICEBERG_REST CLIENT catalog CONFIG { 'uri' = 'http://127.0.0.1:8181', 'warehouse' = 'warehouse' };
+      CREATE ICEBERG_REST CLIENT catalog CONFIG { uri = 'http://127.0.0.1:8181', warehouse = 'warehouse' };
       CREATE ICEBERG TABLE EMITTER outgoing FROM events TO storage TABLE 'Orders' NAMESPACE '{{domain}}'
         LOCATION '<location>' CATALOG catalog COMMIT EACH 1m MAX SIZE 64MiB
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'seq' = input.seq }
@@ -161,13 +161,13 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       """
 
     Examples:
-      | cluster_size | storage    | config                                                                         | location                                      |
-      | 1            | S3         | 'region' = 'us-east-1', 'access_key_id' = 'test', 'secret_access_key' = 'test' | s3://warehouse/Orders                         |
-      | 3            | S3         | 'region' = 'us-east-1', 'access_key_id' = 'test', 'secret_access_key' = 'test' | s3://warehouse/Orders                         |
-      | 1            | GCS        | 'no_auth' = true                                                               | gs://warehouse/Orders                         |
-      | 3            | GCS        | 'no_auth' = true                                                               | gs://warehouse/Orders                         |
-      | 1            | AZURE_BLOB | 'account_name' = 'devstoreaccount1', 'account_key' = 'test'                    | wasb://warehouse@account.blob.core.net/Orders |
-      | 3            | AZURE_BLOB | 'account_name' = 'devstoreaccount1', 'account_key' = 'test'                    | wasb://warehouse@account.blob.core.net/Orders |
+      | cluster_size | storage    | config                                                                   | location                                      |
+      | 1            | S3         | region = 'us-east-1', access_key_id = 'test', secret_access_key = 'test' | s3://warehouse/Orders                         |
+      | 3            | S3         | region = 'us-east-1', access_key_id = 'test', secret_access_key = 'test' | s3://warehouse/Orders                         |
+      | 1            | GCS        | no_auth = true                                                           | gs://warehouse/Orders                         |
+      | 3            | GCS        | no_auth = true                                                           | gs://warehouse/Orders                         |
+      | 1            | AZURE_BLOB | account_name = 'devstoreaccount1', account_key = 'test'                  | wasb://warehouse@account.blob.core.net/Orders |
+      | 3            | AZURE_BLOB | account_name = 'devstoreaccount1', account_key = 'test'                  | wasb://warehouse@account.blob.core.net/Orders |
 
   @kinded_emitter_head
   Scenario Outline: Iceberg refuses a client outside its declared object stores
@@ -181,7 +181,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE SCHEMA event ( seq I64 );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE ICEBERG_REST CLIENT catalog CONFIG { 'uri' = 'http://127.0.0.1:8181', 'warehouse' = 'warehouse' };
+      CREATE ICEBERG_REST CLIENT catalog CONFIG { uri = 'http://127.0.0.1:8181', warehouse = 'warehouse' };
       """
     And these Plexus commands fail with "ICEBERG TABLE emitter requires a S3 or GCS or AZURE_BLOB client, found KAFKA"
       """
@@ -219,8 +219,8 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       """
 
     Examples:
-      | cluster_size | connector | entity     | locator    | name          | config                                                                      |
-      | 1            | POSTGRES  | TABLE      | TABLE      | public.Orders | 'addr' = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable' |
-      | 3            | POSTGRES  | TABLE      | TABLE      | public.Orders | 'addr' = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable' |
-      | 1            | MONGODB   | COLLECTION | COLLECTION | Orders        | 'addr' = 'mongodb://127.0.0.1:27017', 'database' = 'nervix'                 |
-      | 3            | MONGODB   | COLLECTION | COLLECTION | Orders        | 'addr' = 'mongodb://127.0.0.1:27017', 'database' = 'nervix'                 |
+      | cluster_size | connector | entity     | locator    | name          | config                                                                    |
+      | 1            | POSTGRES  | TABLE      | TABLE      | public.Orders | addr = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable' |
+      | 3            | POSTGRES  | TABLE      | TABLE      | public.Orders | addr = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable' |
+      | 1            | MONGODB   | COLLECTION | COLLECTION | Orders        | addr = 'mongodb://127.0.0.1:27017', database = 'nervix'                   |
+      | 3            | MONGODB   | COLLECTION | COLLECTION | Orders        | addr = 'mongodb://127.0.0.1:27017', database = 'nervix'                   |

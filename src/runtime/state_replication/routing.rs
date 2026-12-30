@@ -46,7 +46,18 @@ type MaterializedRoutes = GenericHashMap<
     DefaultSharedPtr,
 >;
 
-#[derive(Clone, Default)]
+fn routing_hasher() -> ahash::RandomState {
+    #[cfg(any(feature = "shuttle", feature = "turmoil"))]
+    {
+        ahash::RandomState::with_seeds(0, 0, 0, 0)
+    }
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    {
+        ahash::RandomState::default()
+    }
+}
+
+#[derive(Clone)]
 struct Routing {
     #[cfg_attr(
         nervix_lint,
@@ -81,7 +92,9 @@ pub(in crate::runtime) struct MaterializedRelayPublication {
 impl MaterializedRelayPublication {
     fn new() -> Self {
         Self {
-            current: Arc::new(ArcSwap::from_pointee(MaterializedRoutes::default())),
+            current: Arc::new(ArcSwap::from_pointee(MaterializedRoutes::with_hasher(
+                routing_hasher(),
+            ))),
             installed: Arc::new(nervix_primitives::sync::watch::Sender::new(0)),
         }
     }
@@ -554,13 +567,9 @@ impl ContinuingUnitHistory {
     /// Whether this continuing unit still names `placement`'s state. A state whose identity ended
     /// (for example after a schema change or domain restart) starts anew instead of continuing.
     pub(super) fn keeps_placement(&self, placement: &RuntimeStatePlacement) -> bool {
-        let branch = placement
-            .branch_key
-            .as_ref()
-            .map(|branch| branch.fingerprint());
         self.identity
             .as_ref()
-            .is_none_or(|identity| identity.names(placement.state, branch.as_ref()))
+            .is_none_or(|identity| identity.names(placement.state))
     }
 }
 
@@ -1467,6 +1476,16 @@ impl Runtime {
         self.inner
             .state_replication_routing
             .install(placement.clone(), assignment, state);
+    }
+}
+
+impl Default for Routing {
+    fn default() -> Self {
+        Self {
+            routes: Routes::with_hasher(routing_hasher()),
+            assignments: Assignments::with_hasher(routing_hasher()),
+            materialized: MaterializedRelays::with_hasher(routing_hasher()),
+        }
     }
 }
 

@@ -106,7 +106,7 @@ Feature: MQTT sessions belong to their declared ingestor
     And an MQTT session ingestor named "events" runs with client id "moving_{{test_id}}"
     When these Plexus statements are executed
       """
-      CREATE MQTT CLIENT proxied CONFIG { 'addr' = '{{mqtt_stallable_addr}}', 'client_id' = 'moving_{{test_id}}' };
+      CREATE MQTT CLIENT proxied CONFIG { addr = '{{mqtt_stallable_addr}}', client_id = 'moving_{{test_id}}' };
       ALTER MQTT TOPIC INGESTOR events
         SET FROM proxied TOPIC 'session_{{test_id}}'
         SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
@@ -150,7 +150,7 @@ Feature: MQTT sessions belong to their declared ingestor
     And an MQTT session ingestor named "events" runs with client id "unreached_{{test_id}}"
     When these Plexus statements are executed
       """
-      CREATE MQTT CLIENT proxied CONFIG { 'addr' = '{{mqtt_stallable_addr}}', 'client_id' = 'unreached_{{test_id}}' };
+      CREATE MQTT CLIENT proxied CONFIG { addr = '{{mqtt_stallable_addr}}', client_id = 'unreached_{{test_id}}' };
       ALTER MQTT TOPIC INGESTOR events
         SET FROM proxied TOPIC 'session_{{test_id}}'
         SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
@@ -237,7 +237,7 @@ Feature: MQTT sessions belong to their declared ingestor
     And an MQTT session ingestor named "events" runs with client id "rebuilt_{{test_id}}"
     When these Plexus statements are executed
       """
-      CREATE MQTT CLIENT proxied CONFIG { 'addr' = '{{mqtt_stallable_addr}}', 'client_id' = 'rebuilt_{{test_id}}' };
+      CREATE MQTT CLIENT proxied CONFIG { addr = '{{mqtt_stallable_addr}}', client_id = 'rebuilt_{{test_id}}' };
       ALTER MQTT TOPIC INGESTOR events
         SET FROM proxied TOPIC 'session_{{test_id}}'
         SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
@@ -318,7 +318,7 @@ Feature: MQTT sessions belong to their declared ingestor
     And an MQTT session ingestor named "events" runs with client id "reduced_{{test_id}}"
     When these Plexus statements are executed
       """
-      CREATE MQTT CLIENT proxied CONFIG { 'addr' = '{{mqtt_stallable_addr}}', 'client_id' = 'reduced_{{test_id}}_{{instance}}' };
+      CREATE MQTT CLIENT proxied CONFIG { addr = '{{mqtt_stallable_addr}}', client_id = 'reduced_{{test_id}}_{{instance}}' };
       ALTER MQTT TOPIC INGESTOR events
         SET FROM proxied TOPIC 'session_{{test_id}}' INSTANCES 2
         SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
@@ -398,7 +398,7 @@ Feature: MQTT sessions belong to their declared ingestor
     And an MQTT session ingestor named "events" runs with client id "stopped_{{test_id}}"
     When these Plexus statements are executed
       """
-      CREATE MQTT CLIENT proxied CONFIG { 'addr' = '{{mqtt_stallable_addr}}', 'client_id' = 'stopped_{{test_id}}' };
+      CREATE MQTT CLIENT proxied CONFIG { addr = '{{mqtt_stallable_addr}}', client_id = 'stopped_{{test_id}}' };
       ALTER MQTT TOPIC INGESTOR events
         SET FROM proxied TOPIC 'session_{{test_id}}'
         SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
@@ -468,7 +468,7 @@ Feature: MQTT sessions belong to their declared ingestor
     And an MQTT session ingestor named "events" runs with client id "relocated_{{test_id}}"
     When these Plexus statements are executed
       """
-      CREATE MQTT CLIENT proxied CONFIG { 'addr' = '{{mqtt_stallable_addr}}', 'client_id' = 'relocated_{{test_id}}' };
+      CREATE MQTT CLIENT proxied CONFIG { addr = '{{mqtt_stallable_addr}}', client_id = 'relocated_{{test_id}}' };
       ALTER MQTT TOPIC INGESTOR events
         SET FROM proxied TOPIC 'session_{{test_id}}'
         SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
@@ -540,7 +540,7 @@ Feature: MQTT sessions belong to their declared ingestor
     And an MQTT session ingestor named "events" runs with client id "restarted_{{test_id}}"
     When these Plexus statements are executed
       """
-      CREATE MQTT CLIENT proxied CONFIG { 'addr' = '{{mqtt_stallable_addr}}', 'client_id' = 'restarted_{{test_id}}' };
+      CREATE MQTT CLIENT proxied CONFIG { addr = '{{mqtt_stallable_addr}}', client_id = 'restarted_{{test_id}}' };
       ALTER MQTT TOPIC INGESTOR events
         SET FROM proxied TOPIC 'session_{{test_id}}'
         SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
@@ -613,7 +613,7 @@ Feature: MQTT sessions belong to their declared ingestor
     And an MQTT session ingestor named "events" runs with client id "failed_over_{{test_id}}"
     When these Plexus statements are executed
       """
-      CREATE MQTT CLIENT proxied CONFIG { 'addr' = '{{mqtt_stallable_addr}}', 'client_id' = 'failed_over_{{test_id}}' };
+      CREATE MQTT CLIENT proxied CONFIG { addr = '{{mqtt_stallable_addr}}', client_id = 'failed_over_{{test_id}}' };
       ALTER MQTT TOPIC INGESTOR events
         SET FROM proxied TOPIC 'session_{{test_id}}'
         SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;

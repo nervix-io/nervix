@@ -849,8 +849,9 @@ impl ClientIngestorStartPlan {
 
 /// The identity of a client ingestor's endpoint contract: the ingestor as producers see it, its
 /// input schema, and the parametrizations its routes construct. Flush cadence is left out, so
-/// a change that only retunes flushing keeps every producer attached. Descriptive labels on the
-/// ingestor and its schemas do not participate in the endpoint contract.
+/// a change that only retunes flushing keeps every producer attached. Neither descriptive labels on
+/// the ingestor and its schemas nor the memory the ingestor is planned with participate in the
+/// endpoint contract.
 /// Non-security BLAKE3: detects endpoint contract changes; authentication/admission are separate.
 fn client_endpoint_contract(
     ingestor: &CreateIngestor,
@@ -861,6 +862,7 @@ fn client_endpoint_contract(
         ingestor: ingestor.name.clone(),
     };
     let mut contract_ingestor = ingestor.clone();
+    contract_ingestor.memory_request = None;
     for route in &mut contract_ingestor.output_routes.routes {
         route.flush_policy = Some(FlushPolicy::Immediate);
     }
@@ -1336,6 +1338,7 @@ mod tests {
     fn ingestor_model(source: IngestorEntity) -> Model {
         Model::Ingestor(CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("source"),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                 .with_flush_policy(FlushPolicy::Immediate)
@@ -2301,6 +2304,7 @@ mod tests {
     fn client_ingestor_model(ack_timeout: &str, backoff: &str, max_backoff: &str) -> Model {
         Model::Ingestor(CreateIngestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("source"),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                 .with_flush_policy(FlushPolicy::Immediate)

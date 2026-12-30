@@ -316,9 +316,9 @@ Feature: Ingestor acknowledgement and lifecycle interactions
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = '{{rabbitmq_stallable_addr}}',
-        'connect_timeout_ms' = '1000'
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = '{{rabbitmq_stallable_addr}}',
+        connect_timeout_ms = '1000'
+      } INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
         FROM rabbit_main QUEUE 'lost_broker_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -405,8 +405,8 @@ Feature: Ingestor acknowledgement and lifecycle interactions
 
   # The emitter's fault mode fails every tree the ingestor waits on, so each delivery is rejected and
   # requeued until the fault clears. Its stall mode then keeps a later delivery's tree alive,
-  # unconfirmed, until the domain stops the ingestor. Other nodes apply STOP afterward, so a
-  # remote emitter cannot resolve that tree by dropping its buffer before the ingestor stops.
+  # unconfirmed, until STOP ends the domain. Whichever node applies STOP first, the ingestor stops
+  # with one unconfirmed position, closes its RabbitMQ consumer, and returns the message to the queue.
   Scenario Outline: A RabbitMQ ingestor counts failed trees and the positions it stopped before confirming on <cluster_size> nodes
     Given RabbitMQ is running
     And HTTP receiver "api" is running
@@ -423,9 +423,9 @@ Feature: Ingestor acknowledgement and lifecycle interactions
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
-        INGESTOR { 'max_message_size' = 1048576 };
-      CREATE HTTP CLIENT receiver_api CONFIG { 'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE HTTP CLIENT receiver_api CONFIG { endpoint = '{{http_receiver.api}}', timeout_ms = 5000 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
         FROM rabbit_main QUEUE 'failed_trees_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -489,13 +489,12 @@ Feature: Ingestor acknowledgement and lifecycle interactions
       {"user_id":2}
       """
     And RabbitMQ queue "failed_trees_{{test_id}}" eventually has 1 unacknowledged deliveries
-    When runtime installation on every node is paused
-    And runtime installation on node "{{ingestor_owner}}" is released
-    And these Plexus commands begin executing in the background
+    When these Plexus commands are executed on the leader node
       """
       STOP;
       """
     Then RabbitMQ queue "failed_trees_{{test_id}}" eventually has 0 consumers
+    And RabbitMQ queue "failed_trees_{{test_id}}" holds 1 messages
     And node "{{ingestor_owner}}" observability metric "nervix_ingestor_unconfirmed_stop_positions_total" with labels eventually equals 1
       """
       ingestor="rabbit_in"
@@ -523,13 +522,125 @@ Feature: Ingestor acknowledgement and lifecycle interactions
       entity="QUEUE"
       """
 
-    # The owner consumed its released pause while applying STOP. Arm it again so the all-node
-    # release has one control per node; this new pause is released before another install waits.
-    When runtime installation on node "{{ingestor_owner}}" is paused
-    And runtime installation on every node is released
-    Then the background Plexus execution succeeds
-
     Examples:
       | cluster_size |
       | 1            |
       | 3            |
+
+  # On three nodes, the remote emitter's node may apply DomainStatus::Stopped and tear down its
+  # retrying buffer before the ingestor's node installs the stop. Holding node-1's runtime
+  # installation after STOP has quiesced intake forces node-3 to tear down first while node-1 still
+  # runs the ingestor across an intermediate relay on node-2. The ingestor must still treat that
+  # stop teardown as a clean shutdown rather than a failed tree, close its consumer, return the
+  # unconfirmed delivery to RabbitMQ, take no work while stopped, and redeliver it after START.
+  @rabbitmq_stop_remote_teardown
+  Scenario: A RabbitMQ ingestor closes its consumer cleanly when a remote emitter tears down first for STOP
+    Given RabbitMQ is running
+    And HTTP receiver "api" is running
+    And HTTP receiver "api" answers unscripted requests with "hold response until released"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "stop_remote_teardown_{{test_id}}" exists
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( user_id I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE HTTP CLIENT receiver_api CONFIG { endpoint = '{{http_receiver.api}}', timeout_ms = 60000 };
+      CREATE RABBITMQ QUEUE INGESTOR rabbit_in
+        FROM rabbit_main QUEUE 'stop_remote_teardown_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 200ms
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP REQUEST EMITTER forwarded FROM events
+        TO receiver_api METHOD 'POST' PATH '/events'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 403 MISCONFIGURED
+        ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
+        MODE ACK RETRY POLICY BACKOFF 10s MAX 10s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      RELOCATE INGESTOR rabbit_in ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY events ONTO NODE node-2 IGNORE PREFERENCES;
+      RELOCATE EMITTER forwarded ONTO NODE node-3 IGNORE PREFERENCES;
+      START;
+      """
+    Then RabbitMQ queue "stop_remote_teardown_{{test_id}}" eventually has 1 consumers
+    When RabbitMQ message is published to queue "stop_remote_teardown_{{test_id}}"
+      """
+      {"user_id":1}
+      """
+    Then HTTP receiver "api" eventually receives at least 1 request
+    And RabbitMQ queue "stop_remote_teardown_{{test_id}}" eventually has 1 unacknowledged deliveries
+    When these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then within "30s" DESCRIBE INGESTOR "rabbit_in" on the leader node contains
+      """
+      status: quiesced
+      """
+    When runtime installation on node "node-1" is paused
+    And HTTP receiver "api" answers unscripted requests with "respond 503"
+    And HTTP receiver "api" releases its held responses with "respond 503"
+    Then node "node-1" reaches its runtime installation pause
+    And RabbitMQ queue "stop_remote_teardown_{{test_id}}" eventually has 0 consumers
+    And RabbitMQ queue "stop_remote_teardown_{{test_id}}" holds 1 messages
+    And node "node-1" observability metric "nervix_ingestor_unconfirmed_stop_positions_total" with labels eventually equals 1
+      """
+      ingestor="rabbit_in"
+      connector="RABBITMQ"
+      entity="QUEUE"
+      """
+    And node "node-1" observability metric "nervix_ingestor_ack_outcomes_total" with labels eventually equals 1
+      """
+      ingestor="rabbit_in"
+      connector="RABBITMQ"
+      entity="QUEUE"
+      outcome="shutdown"
+      """
+    And node "node-1" observability metric "nervix_ingestor_ack_outcomes_total" with labels eventually equals 0
+      """
+      ingestor="rabbit_in"
+      connector="RABBITMQ"
+      entity="QUEUE"
+      outcome="failed"
+      """
+    And node "node-1" observability metric "nervix_ingestor_ack_outcomes_total" with labels eventually equals 0
+      """
+      ingestor="rabbit_in"
+      connector="RABBITMQ"
+      entity="QUEUE"
+      outcome="timed_out"
+      """
+    And node "node-1" observability metric "nervix_ingestor_transient_failure" with labels eventually equals 0
+      """
+      ingestor="rabbit_in"
+      connector="RABBITMQ"
+      entity="QUEUE"
+      """
+    When runtime installation on node "node-1" is released
+    Then the background Plexus execution succeeds
+    When RabbitMQ message is published to queue "stop_remote_teardown_{{test_id}}"
+      """
+      {"user_id":2}
+      """
+    Then RabbitMQ queue "stop_remote_teardown_{{test_id}}" eventually has 0 consumers
+    And RabbitMQ queue "stop_remote_teardown_{{test_id}}" holds 2 messages
+    When HTTP receiver "api" answers unscripted requests with "respond 204"
+    And these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    Then RabbitMQ queue "stop_remote_teardown_{{test_id}}" eventually has 1 consumers
+    And HTTP receiver "api" eventually receives at least 3 requests
+    And RabbitMQ queue "stop_remote_teardown_{{test_id}}" eventually has 0 unacknowledged deliveries
+    And RabbitMQ queue "stop_remote_teardown_{{test_id}}" holds 0 messages

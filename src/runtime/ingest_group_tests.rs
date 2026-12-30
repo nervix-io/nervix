@@ -203,7 +203,7 @@ async fn decode_batch_keeping(
     let mut events = Vec::new();
     loop {
         let event = decoding
-            .next(runtime, collector)
+            .next(runtime, runtime.executor(), collector)
             .await
             .expect("the test executor admits every job");
         let finished = matches!(event, DecodeEvent::Finished);
@@ -323,7 +323,7 @@ fn accept_runs(
     }
     collector
         .collect(IngestGroupContribution {
-            handles: &IngestTaskHandles::detached(&domain("default")),
+            handles: &IngestTaskHandles::detached(&domain("default"), &Executor::default()),
             domain: &domain("default"),
             ingestor: &named("grouped_event_ingestor"),
             timestamp_source: None,
@@ -848,7 +848,7 @@ async fn a_schemaful_payload_waits_for_room_in_data_before_it_is_decoded() {
         RefusedPayloadBytes::Discard,
     );
 
-    let mut next = Box::pin(decoding.next(&runtime, &mut collector));
+    let mut next = Box::pin(decoding.next(&runtime, runtime.executor(), &mut collector));
     assert!(
         futures_util::poll!(next.as_mut()).is_pending(),
         "a source's payload waits while Data has no room"
@@ -895,7 +895,7 @@ async fn an_admitted_payload_decodes_within_the_completion_extra_when_data_is_fu
     .reserving_as(nervix_execution::DataKind::Completion);
 
     let event = decoding
-        .next(&runtime, &mut collector)
+        .next(&runtime, runtime.executor(), &mut collector)
         .await
         .expect("the test executor admits every job");
 
@@ -987,7 +987,7 @@ async fn a_payload_that_fills_its_group_goes_on_into_the_next_one() {
     let mut runs = Vec::new();
     loop {
         let event = decoding
-            .next(&runtime, &mut collector)
+            .next(&runtime, runtime.executor(), &mut collector)
             .await
             .expect("the test executor admits every job");
         match event {
@@ -1384,7 +1384,7 @@ async fn ingest_route_collector_reports_identity_and_unaccepted_rows() {
     let no_metadata = nervix_connector::NoIngestMetadata(0);
     let identity_error = expect_failure(
         collector.collect(IngestGroupContribution {
-            handles: &IngestTaskHandles::detached(&domain("default")),
+            handles: &IngestTaskHandles::detached(&domain("default"), &Executor::default()),
             domain: &other_domain,
             ingestor: &ingestor,
             timestamp_source: None,
@@ -2873,7 +2873,7 @@ async fn a_message_whose_read_metadata_value_its_type_cannot_hold_is_refused_bef
     rows.ingest_metadata = ingest_metadata_for_test(projection.clone(), &metadata_rows);
     rows.acks = vec![refused_acks, admitted_acks];
     let context = IngestGroupContext {
-        handles: IngestTaskHandles::detached(&test_domain),
+        handles: IngestTaskHandles::detached(&test_domain, runtime.executor()),
         domain: test_domain.clone(),
         ingestor: named("rabbit_orders"),
         timestamp_source: None,

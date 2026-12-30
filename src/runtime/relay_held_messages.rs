@@ -35,13 +35,14 @@ pub(super) struct RelayHeldMessages {
     /// Opened only while destroying this relay's dependent consumers. Its contents are the
     /// queued copies the consumers returned during that destruction.
     departures: ArcSwapOption<OrdSet<RelayMessageSpan>>,
-    /// The node's line for what relays hold, resolved when the relay was bound. Each batch this
+    /// The relay's line for what relays hold, resolved when the relay was bound. Each batch this
     /// relay holds counts in it for as long as its hold lives.
     held: nervix_execution::HeldLine,
-    /// The node's line for batches that wait for room in a relay, or for a relay's owner on
+    /// The relay's line for batches that wait for room in it, or for its owner on
     /// another node to take them.
     waiting: nervix_execution::HeldLine,
-    /// The node's total, which every batch this relay takes counts in through its buffers' claim.
+    /// The relay's account of the node's total, which every batch this relay takes counts in through
+    /// its buffers' claim.
     pool: crate::runtime_schema::HeldArrowPool,
 }
 
@@ -50,14 +51,14 @@ pub(super) struct RelayMessageHold {
     owner: Arc<RelayHeldMessages>,
     ticket: u64,
     span: RelayMessageSpan,
-    /// The batch's bytes in the node's line for what relays hold, from its admission until the
+    /// The batch's bytes in the relay's line for what relays hold, from its admission until the
     /// relay's last share of it, in the owner's buffer, its hand-off or a reader's queue, is gone.
     /// The total counts the batch's buffers through their claim.
     _held: nervix_execution::HeldBytes,
 }
 
 impl RelayHeldMessages {
-    /// The message ranges of a relay bound on a node whose held memory is `memory`.
+    /// The message ranges of a relay that counts what it holds in `memory`.
     pub(super) fn new(memory: &nervix_execution::HeldMemory) -> Self {
         Self {
             origin: uuid_v7().into_bytes(),
@@ -70,8 +71,13 @@ impl RelayHeldMessages {
         }
     }
 
+    /// The held memory this relay counts in, which work done for the relay alone counts in too.
+    pub(super) fn memory(&self) -> &nervix_execution::HeldMemory {
+        self.pool.memory()
+    }
+
     /// Count `batch` as waiting for this relay to take it, until the returned guard is dropped:
-    /// in the node's line for what waits, and through its buffers in the total.
+    /// in the relay's line for what waits, and through its buffers in the total.
     pub(super) fn wait_for_room(&self, batch: &RelayRecordBatch) -> nervix_execution::HeldBytes {
         batch.claim_shared(&self.pool);
         self.waiting.hold_shared(batch.held_bytes())

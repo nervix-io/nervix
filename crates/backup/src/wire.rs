@@ -208,11 +208,18 @@ pub(crate) struct UsersWire {
     pub(crate) label_policy: nervix_models::EntityLabelPolicy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub(crate) enum UserAccessStatusWire {
+    Enabled,
+    Disabled,
+}
+
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub(crate) struct UserWire {
     pub(crate) name: String,
     pub(crate) password_credential: nervix_models::PasswordCredential,
     pub(crate) labels: nervix_models::EntityLabels,
+    pub(crate) status: UserAccessStatusWire,
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]

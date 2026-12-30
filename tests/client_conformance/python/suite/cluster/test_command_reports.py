@@ -1,5 +1,8 @@
-"""The typed reports of a DROP, a STOP and a change of state rows: what a dropped entity discarded, how
-a stop ended and what it cut, and what each partition changed. Each test creates its own graph."""
+"""The typed reports of a DROP, a STOP, a change of state rows and a SYNC, the memory warnings of a
+change and the memory report of a domain: what a dropped entity discarded, how a stop ended and what
+it cut, what each partition changed, how far each partition of a domain came, what a change is planned
+to need that its servers lack, and what a graph holds beside what it asked for. Each test creates its
+own graph."""
 
 from __future__ import annotations
 
@@ -75,7 +78,8 @@ def test_a_drop_report_says_what_the_dropped_entity_discarded(
     assert configuration.drop_report.entities[0].discarded == {}
     completed(session, f"CREATE SCHEMA unused_{unique} ( id U32 );")
     assert execute(session, f"DROP SCHEMA unused_{unique};").drop_report is None
-    assert execute(session, "SHOW NODES;").stop_report is None
+    other = execute(session, "SHOW NODES;")
+    assert (other.stop_report, other.sync_report) == (None, None)
 
 
 def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut(
@@ -113,6 +117,238 @@ def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut(
         assert isinstance(report, nx.StopReport)
         assert report.ending == nx.StopEnding.ENFORCED_BY_OPERATOR
         assert report.enforcing_request == enforced.execution_reference
+
+
+def test_memory_warnings_say_what_a_change_needs_that_its_servers_lack(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    domain = f"{cluster.domain}_memory_{unique}"
+    completed(session, f"CREATE UNPACED DOMAIN {domain};")
+    with cluster.connect(domain=domain) as owner:
+        schema = completed(owner, "CREATE SCHEMA purchase ( customer STRING, amount I64 );")
+        assert schema.memory_warnings is None
+        # ANCHOR: memory_warnings
+        # No server has a pebibyte of room, so the change does not fit. It is made all the same.
+        outcome = completed(
+            owner,
+            "CREATE RELAY purchases SCHEMA purchase UNPARAMETRIZED MEMORY REQUEST 1024TiB;",
+        )
+        warnings = outcome.memory_warnings
+        assert isinstance(warnings, nx.MemoryWarnings)
+        (shortfall,) = warnings.shortfalls
+        assert isinstance(shortfall, nx.ServerShortfall)
+        (node,) = shortfall.nodes
+        assert isinstance(node, nx.NodeShortfall)
+        assert (node.entity_kind, node.entity, node.units) == ("RELAY", "purchases", 1)
+        # What it stands on: the request of the statement, not what the graph's limits allow.
+        assert node.basis == nx.PlanBasis.REQUEST
+        assert isinstance(node.planned, nx.PlannedMemory)
+        assert (node.planned.bytes, node.planned.at_least) == (1 << 50, False)
+        # No other server has the room either.
+        assert node.elsewhere is None
+        room = shortfall.room
+        assert isinstance(room, nx.MemoryRoom)
+        assert shortfall.short_by.bytes == (1 << 50) - room.bytes, shortfall.server
+        # ANCHOR_END: memory_warnings
+        assert (shortfall.planned.bytes, shortfall.planned.at_least) == (1 << 50, False)
+        assert not shortfall.short_by.at_least
+        assert (room.control_group is not None) == (
+            room.bound == nx.MemoryRoomBound.CONTROL_GROUP
+        )
+        # A figure the server could not read makes its room incomplete, and changes nothing else.
+        assert isinstance(room.complete, bool)
+        assert warnings.awaiting == []
+        assert [
+            (crowded.parametrizer, crowded.partitions, crowded.max_branches)
+            for crowded in warnings.crowded
+        ] == []
+
+        for statement in (
+            "CREATE SCHEMA customer_key ( customer STRING );",
+            """CREATE PARAMETRIZER by_customer SCHEMA customer_key
+                TTL 5m PARTITIONS INHERITED MAX BRANCHES 3000 EVICT LRU;""",
+            "CREATE RELAY orders SCHEMA purchase PARAMETRIZED BY by_customer;",
+            "CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( customer string, amount integer );",
+            "CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA purchase;",
+            "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9' };",
+        ):
+            assert completed(owner, statement).memory_warnings is None
+        # The domain has not started, so no broker has said how many partitions the topic has.
+        warnings = completed(
+            owner,
+            """CREATE KAFKA TOPIC INGESTOR orders_in FROM broker TOPIC 'orders' OFFSET BY DOMAIN
+                INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND
+                DECODE USING order_codec MEMORY REQUEST 2MiB
+                TO orders INHERIT ALL PARAMETRIZED BY by_customer SET customer = message.customer
+                FLUSH EACH 1s MAX BATCH SIZE 1MiB;""",
+        ).memory_warnings
+        assert warnings is not None
+        assert (warnings.shortfalls, warnings.crowded) == ([], [])
+        pending = {}
+        for awaiting in warnings.awaiting:
+            assert isinstance(awaiting, nx.AwaitingMemory)
+            pending[(awaiting.entity_kind, awaiting.entity)] = (
+                awaiting.planned.bytes,
+                awaiting.planned.at_least,
+                awaiting.basis,
+            )
+        # The relay keeps one batch in each partition, and their number is not known.
+        assert pending == {
+            ("INGESTOR", "orders_in"): (6000 << 20, False, nx.PlanBasis.REQUEST),
+            ("RELAY", "orders"): (1 << 20, True, nx.PlanBasis.MAXIMUM),
+        }
+
+
+def graph_with_a_window_and_a_destination(session: nx.Session) -> None:
+    """A window processor that asks for memory and limits its state, for up to three customers, and an
+    emitter that writes what the windows give to an HTTP service. No record reaches either."""
+
+    for statement in (
+        "CREATE SCHEMA purchase ( customer STRING, amount I64 );",
+        "CREATE SCHEMA customer_key ( customer STRING );",
+        "CREATE PARAMETRIZER by_customer SCHEMA customer_key TTL 5m MAX BRANCHES 3 EVICT LRU;",
+        "CREATE RELAY purchases SCHEMA purchase PARAMETRIZED BY by_customer;",
+        "CREATE RELAY largest SCHEMA purchase PARAMETRIZED BY by_customer;",
+        """CREATE WINDOW PROCESSOR per_hundred FROM purchases
+            WIDTH 100 MESSAGES STEP 100 MESSAGES MAX STATE SIZE 1MiB
+            PARAMETRIZED BY by_customer MEMORY REQUEST 2MiB
+            TO largest SET customer = FIRST(input.customer), amount = MAX(input.amount);""",
+        "CREATE HTTP CLIENT billing CONFIG { endpoint = 'http://127.0.0.1:9', timeout_ms = 5000 };",
+        """CREATE HTTP REQUEST EMITTER invoices FROM largest ATTACHED
+            TO billing METHOD 'POST' PATH '/invoices' ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
+            MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY FLUSH IMMEDIATE;""",
+    ):
+        completed(session, statement)
+
+
+def rows_are_measured(session: nx.Session, reorderer: str) -> bool:
+    """Whether every server answered the memory report, every branch was counted and the rows
+    `reorderer` keeps are among what is held."""
+
+    memory = completed(session, "DESCRIBE DOMAIN;").domain_memory
+    assert memory is not None
+    if any(server.unavailable is not None for server in memory.servers):
+        return False
+    if any(branches.counted is None or branches.uncounted for branches in memory.branches):
+        return False
+    return any(
+        node.entity == reorderer and node.totals[0].held.bytes > 0 for node in memory.graph_nodes
+    )
+
+
+def test_a_memory_report_shows_what_a_graph_holds_beside_its_request_and_its_limit(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    assert execute(session, "SHOW NODES;").domain_memory is None
+    domain = f"{cluster.domain}_held_{unique}"
+    completed(session, f"CREATE UNPACED DOMAIN {domain};")
+    with cluster.connect(domain=domain) as owner:
+        graph_with_a_window_and_a_destination(owner)
+        stopped = completed(owner, "DESCRIBE DOMAIN;").domain_memory
+        assert stopped is not None
+        (branches,) = stopped.branches
+        assert isinstance(branches, nx.LiveBranches)
+        assert (branches.parametrizer, branches.max_branches) == ("by_customer", 3)
+        # A stopped domain has no live branches to count.
+        assert branches.counted is None
+        completed(owner, "START;")
+        with rows_held_by_a_reorderer(owner, domain, unique) as reorderer:
+            wait_until(
+                lambda: rows_are_measured(owner, reorderer), "the measured rows of the reorderer"
+            )
+            # ANCHOR: domain_memory
+            memory = completed(owner, "DESCRIBE DOMAIN;").domain_memory
+            assert isinstance(memory, nx.DomainMemory)
+            nodes = {(node.entity_kind, node.entity): node for node in memory.graph_nodes}
+
+            # The window asks for 2 MiB for each branch, and its parametrizer allows three.
+            window = nodes["WINDOW PROCESSOR", "per_hundred"]
+            assert isinstance(window, nx.GraphNodeMemory)
+            assert isinstance(window.plan, nx.GraphNodePlan)
+            assert (window.plan.request_bytes, window.plan.planned.bytes) == (2 << 20, 6 << 20)
+            for on_server in window.servers:
+                assert isinstance(on_server, nx.GraphNodeOnServer)
+                # Without an answer there is nothing to show, and no figure of another time either.
+                assert on_server.holdings is not None, on_server.server
+                for holdings in on_server.holdings:
+                    (limited,) = holdings.limits
+                    assert isinstance(limited, nx.LimitedUse)
+                    assert limited.resource == nx.LimitedResource.WINDOW_STATE
+                    assert limited.fullest_bytes <= limited.limit_bytes == 1 << 20
+
+            # The reorderer keeps two rows. Everything it holds is measured.
+            (held,) = nodes["REORDERER", reorderer].totals
+            assert held.memory_class == nx.PhysicalMemoryClass.HOST
+            assert held.held.bytes > 0 and not held.held.at_least
+
+            # Nobody measures the request an HTTP client sends, so the figure is a lower bound. The
+            # answers it reads are measured, and there are none.
+            (on_server,) = nodes["EMITTER", "invoices"].servers
+            assert on_server.holdings is not None, on_server.server
+            (holdings,) = on_server.holdings
+            assert holdings.held.at_least
+            buffers = {buffer.buffer: buffer for buffer in holdings.buffers}
+            assert buffers["request_body"].held_bytes is None
+            assert buffers["response_body"].held_bytes == 0
+            # ANCHOR_END: domain_memory
+
+            for node in memory.graph_nodes:
+                # Nothing is planned for a parametrizer, which holds what its live branches cost.
+                assert (node.plan is None) == (node.entity_kind == "PARAMETRIZER"), node.entity
+                on_servers = 0
+                for on_server in node.servers:
+                    assert on_server.holdings is not None, (node.entity, on_server.server)
+                    for holdings in on_server.holdings:
+                        assert isinstance(holdings, nx.GraphNodeHoldings)
+                        assert holdings.memory.memory_class == nx.PhysicalMemoryClass.HOST
+                        assert holdings.held.bytes == holdings.own_bytes + holdings.shared_bytes
+                        on_servers += holdings.held.bytes
+                assert [total.held.bytes for total in node.totals] == [on_servers], node.entity
+            assert window.plan.basis == nx.PlanBasis.REQUEST
+            assert window.plan.maximum.bytes >= 3 << 20
+            (on_server,) = window.servers
+            assert on_server.planned is not None and on_server.holdings is not None
+            assert (on_server.planned.bytes, on_server.planned.at_least) == (6 << 20, False)
+            # No customer bought anything yet, so no copy of the window runs.
+            (holdings,) = on_server.holdings
+            (limited,) = holdings.limits
+            assert (limited.copies, limited.used_bytes) == (0, 0)
+            reordering = nodes["REORDERER", reorderer].plan
+            assert reordering is not None and reordering.request_bytes is None
+            for name, buffer in buffers.items():
+                assert isinstance(buffer, nx.ConnectorBuffer)
+                assert (buffer.connector, buffer.entity) == ("HTTP", "REQUEST"), name
+                # What bounds a buffer is told only where nobody measures it.
+                assert (buffer.bounded_by is None) == (buffer.held_bytes is not None), name
+
+            (total,) = memory.totals
+            assert isinstance(total, nx.MemoryTotal)
+            assert isinstance(total.held, nx.MeasuredMemory)
+            assert total.memory_class == nx.PhysicalMemoryClass.HOST
+            assert total.held.at_least and total.held.bytes >= held.held.bytes
+            on_servers = 0
+            for server in memory.servers:
+                assert isinstance(server, nx.ServerMemory)
+                assert server.unavailable is None, server.server
+                reading = server.reading
+                assert isinstance(reading, nx.ServerReading)
+                assert reading.held_bytes <= reading.data_limit_bytes
+                assert isinstance(reading.room, nx.MemoryRoom)
+                (in_ram,) = reading.memories
+                assert isinstance(in_ram, nx.HeldInMemory)
+                assert isinstance(in_ram.memory, nx.PhysicalMemory)
+                assert in_ram.memory.memory_class == nx.PhysicalMemoryClass.HOST
+                assert (in_ram.memory.gpu, in_ram.memory.gpu_instance) == (None, None)
+                on_servers += in_ram.held.bytes
+            assert on_servers == total.held.bytes
+            (branches,) = memory.branches
+            assert branches.counted == 0
+            for uncounted in branches.uncounted:
+                assert isinstance(uncounted, nx.UncountedPartitions)
+                raise AssertionError(
+                    f"{uncounted.reason} {uncounted.partitions} {uncounted.server} {uncounted.detail}"
+                )
+            assert memory.crowded == []
 
 
 def readings_seen_by_a_deduplicator(session: nx.Session, domain: str, unique: str) -> str:
@@ -317,3 +553,86 @@ def test_a_state_change_report_says_what_each_partition_changed(
         assert (deleted_infer.table, deleted_infer.operation) == ("state", nx.StateChangeOperation.DELETE)
         assert sum(change.rows_changed for change in deleted_infer.partitions) == 1
         assert infer_rows("") == 1
+
+
+def test_a_sync_report_says_how_far_each_partition_came(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    domain = f"{cluster.domain}_sync_{unique}"
+    completed(session, f"CREATE UNPACED DOMAIN {domain};")
+    with cluster.connect(domain=domain) as owner:
+        completed(owner, "START;")
+        emitter = f"receipts_out_{unique}"
+        for statement in (
+            f"CREATE SCHEMA receipt_{unique} ( id U32 );",
+            f"CREATE RELAY receipts_{unique} SCHEMA receipt_{unique} UNPARAMETRIZED;",
+            f"""CREATE CLIENT CONSUMER EMITTER {emitter} FROM receipts_{unique}
+                TO SCHEMA receipt_{unique}
+                  MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+                INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;""",
+        ):
+            completed(owner, statement)
+        with rows_held_by_a_reorderer(owner, domain, unique) as reorderer:
+            # ANCHOR: sync_report
+            outcome = execute(owner, "SYNC DURABLE TO OWNER;")
+            assert outcome.disposition == nx.Disposition.COMPLETED, outcome.message
+            report = outcome.sync_report
+            assert isinstance(report, nx.SyncReport)
+            assert report.domain == domain
+            assert report.level == nx.SyncLevel.DURABLE_TO_OWNER
+            assert report.ending == nx.SyncEnding.REACHED
+            for partition in report.partitions:
+                assert isinstance(partition, nx.PartitionSync)
+                assert partition.outcome == nx.PartitionSyncOutcome.REACHED
+                assert partition.owner is not None
+            # What an emitter has not sent yet has no saved form, so no SYNC covers it.
+            (kept,) = report.unsaved
+            assert isinstance(kept, nx.UnsavedStates)
+            assert (kept.entity_kind, kept.entity) == ("EMITTER", emitter)
+            assert kept.states == [nx.OwnershipStateComponent.EMITTER_UNCOMMITTED_RECORDS]
+            # ANCHOR_END: sync_report
+            assert (report.level_replicas, report.cancel_after_nanos) == (None, None)
+            entities = [(partition.entity_kind, partition.entity) for partition in report.partitions]
+            assert entities == [
+                ("EMITTER", emitter),
+                ("INGESTOR", f"readings_in_{unique}"),
+                ("REORDERER", reorderer),
+            ]
+            for partition in report.partitions:
+                unit = (partition.unit_kind, partition.unit_index)
+                assert unit == (nx.InspectionUnitKind.SINGLE, None)
+                assert partition.asked == 0
+                assert (partition.waiting_for, partition.failure) == (None, None)
+
+            def waits_for_more_servers() -> bool:
+                # ANCHOR: sync_report_cancelled
+                outcome = execute(owner, "SYNC IN MEMORY TO 8 REPLICAS CANCEL AFTER 1s;")
+                assert outcome.disposition == nx.Disposition.FAILED
+                report = outcome.sync_report
+                assert isinstance(report, nx.SyncReport)
+                assert report.ending == nx.SyncEnding.CANCELLED_BY_LIMIT
+                waits = []
+                for partition in report.partitions:
+                    assert partition.outcome == nx.PartitionSyncOutcome.CANCELLED
+                    assert partition.confirmed < partition.asked
+                    wait = partition.waiting_for
+                    assert isinstance(wait, nx.SyncWait)
+                    waits.append(wait)
+                # ANCHOR_END: sync_report_cancelled
+                assert report.level == nx.SyncLevel.IN_MEMORY_TO_REPLICAS
+                assert (report.level_replicas, report.cancel_after_nanos) == (8, 1_000_000_000)
+                if any(wait.kind != nx.SyncWaitKind.SERVERS for wait in waits):
+                    return False
+                assert len(waits) == 3
+                for wait in waits:
+                    # A server beside the owner keeps each copy, and the cluster has at most three.
+                    assert wait.assigned is not None and wait.assigned < 3
+                    assert (wait.states, wait.nodes) == (None, None)
+                return True
+
+            completed(owner, "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 8;")
+            try:
+                wait_until(waits_for_more_servers, "every partition waiting for more servers")
+            finally:
+                completed(owner, "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0;")
+            assert completed(owner, "STOP;").sync_report is None

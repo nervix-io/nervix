@@ -662,7 +662,10 @@ fn alter_client_config_patch_parses_completes_and_round_trips() {
         ("ALTER KAFKA CLIENT broker ", "SET INGESTOR"),
         ("ALTER KAFKA CLIENT broker ", "SET EMITTER"),
         ("ALTER KAFKA CLIENT broker SET CONFIG { ", "\"client.id\""),
-        ("ALTER KAFKA CLIENT broker SET CONFIG { ", "config_key"),
+        (
+            "ALTER KAFKA CLIENT broker SET CONFIG { ",
+            "\"bootstrap.servers\"",
+        ),
     ] {
         let suggestions = suggest_statement(prefix, prefix.len());
         assert!(
@@ -1677,8 +1680,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE HTTP CLIENT http_main
               CONFIG {
-                'endpoint' = 'https://api.example.com/events',
-                'timeout_ms' = 5000
+                endpoint = 'https://api.example.com/events',
+                timeout_ms = 5000
               };
         "#,
         None,
@@ -1688,11 +1691,11 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE OTEL CLIENT otel_main
               CONFIG {
-                'endpoint' = 'https://collector.example.com:4317',
-                'protocol' = 'grpc',
-                'headers' = 'authorization=Bearer token',
-                'compression' = 'gzip',
-                'timeout_ms' = 5000
+                endpoint = 'https://collector.example.com:4317',
+                protocol = 'grpc',
+                headers = 'authorization=Bearer token',
+                compression = 'gzip',
+                timeout_ms = 5000
               };
         "#,
         None,
@@ -1702,8 +1705,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE RABBITMQ CLIENT rabbit_main
               CONFIG {
-                'addr' = 'amqp://guest:guest@localhost:5672/%2f',
-                'connection_name' = 'nervix-rabbit'
+                addr = 'amqp://guest:guest@localhost:5672/%2f',
+                connect_timeout_ms = 5000
               };
         "#,
         None,
@@ -1713,8 +1716,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE WEBSOCKETS CLIENT ws_main
               CONFIG {
-                'endpoint' = 'wss://api.example.com/ws',
-                'subprotocol' = 'notifications'
+                endpoint = 'wss://api.example.com/ws',
+                ping_interval_ms = 5000
               };
         "#,
         None,
@@ -1725,8 +1728,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
             CREATE REDIS CLIENT redis_main
               POOL SIZE MIN 1 MAX 4
               CONFIG {
-                'addr' = 'redis://127.0.0.1:6379/',
-                'read_timeout_ms' = 5000
+                addr = 'redis://127.0.0.1:6379/',
+                connect_timeout_ms = 5000
               };
         "#,
         None,
@@ -1736,8 +1739,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE MQTT CLIENT mqtt_main
               CONFIG {
-                'addr' = 'mqtt://127.0.0.1:1883',
-                'client_id' = 'nervix-mqtt'
+                addr = 'mqtt://127.0.0.1:1883',
+                client_id = 'nervix-mqtt'
               };
         "#,
         None,
@@ -1747,7 +1750,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE PROMETHEUS CLIENT prom_main
               CONFIG {
-                'addr' = 'http://127.0.0.1:9090'
+                addr = 'http://127.0.0.1:9090'
               };
         "#,
         None,

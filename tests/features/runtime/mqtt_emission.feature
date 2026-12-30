@@ -24,8 +24,8 @@ Feature: MQTT emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingress-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingress-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -37,8 +37,8 @@ Feature: MQTT emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-emitter-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-emitter-{{test_id}}'
         };
         CREATE MQTT TOPIC EMITTER mqtt_notifications_out FROM notifications TO mqtt_main TOPIC 'notifications_out_{{test_id}}' QOS 1 MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
@@ -116,8 +116,8 @@ Feature: MQTT emission
           SET user_id = message.user_id
           FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
-        'addr' = '{{mqtt_stallable_addr}}',
-        'client_id' = 'nervix-mqtt-boundary-{{test_id}}'
+        addr = '{{mqtt_stallable_addr}}',
+        client_id = 'nervix-mqtt-boundary-{{test_id}}'
       };
       CREATE MQTT TOPIC EMITTER mqtt_boundary FROM notifications
         ATTACHED
@@ -198,8 +198,8 @@ Feature: MQTT emission
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
-        'addr' = '{{mqtt_filtered_addr}}',
-        'client_id' = 'nervix-pubcomp-{{test_id}}'
+        addr = '{{mqtt_filtered_addr}}',
+        client_id = 'nervix-pubcomp-{{test_id}}'
       };
       CREATE MQTT TOPIC EMITTER pubcomp_out FROM notifications
         ATTACHED
@@ -255,8 +255,8 @@ Feature: MQTT emission
         TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-pairing-ingress-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-pairing-ingress-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'pairing_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -266,8 +266,8 @@ Feature: MQTT emission
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-pairing-emitter-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-pairing-emitter-{{test_id}}'
       };
       CREATE MQTT TOPIC EMITTER pairing_out FROM notifications
         TO mqtt_sink TOPIC 'pairing_out_{{test_id}}'
@@ -330,8 +330,8 @@ Feature: MQTT emission
         TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-window-ingress-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-window-ingress-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'window_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -341,8 +341,8 @@ Feature: MQTT emission
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
-        'addr' = '{{mqtt_filtered_addr}}',
-        'client_id' = 'nervix-window-emitter-{{test_id}}'
+        addr = '{{mqtt_filtered_addr}}',
+        client_id = 'nervix-window-emitter-{{test_id}}'
       };
       CREATE MQTT TOPIC EMITTER window_out FROM notifications
         TO mqtt_sink TOPIC 'window_out_{{test_id}}'
@@ -422,8 +422,8 @@ Feature: MQTT emission
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_held CONFIG {
-        'addr' = '{{mqtt_stallable_addr}}',
-        'client_id' = 'nervix-cucumber-held-{{test_id}}'
+        addr = '{{mqtt_stallable_addr}}',
+        client_id = 'nervix-cucumber-held-{{test_id}}'
       };
       CREATE MQTT TOPIC EMITTER held_output FROM held_events
         TO mqtt_held TOPIC 'held_out_{{test_id}}'
@@ -493,7 +493,7 @@ Feature: MQTT emission
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_main CONFIG {
-        'addr' = '{{mqtt_addr}}', 'client_id' = 'refused_publisher_{{test_id}}'
+        addr = '{{mqtt_addr}}', client_id = 'refused_publisher_{{test_id}}'
       };
       CREATE MQTT TOPIC EMITTER refused FROM events
         TO mqtt_main TOPIC 'refused_{{test_id}}' <qos>

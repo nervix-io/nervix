@@ -104,7 +104,7 @@ fn example_gpus() -> GpuDevices {
 }
 
 /// A reading with every figure of one group, and with no figure of the group above it.
-fn example_reading() -> NodeMemoryReading {
+pub(crate) fn example_reading() -> NodeMemoryReading {
     let group = |hierarchy, path: &str| ControlGroup {
         hierarchy,
         path: path.to_string(),
@@ -140,7 +140,7 @@ fn example_reading() -> NodeMemoryReading {
 }
 
 /// A reading of a node that got to none of the kernel's figures.
-fn example_reading_of_data_alone() -> NodeMemoryReading {
+pub(crate) fn example_reading_of_data_alone() -> NodeMemoryReading {
     NodeMemoryReading {
         incarnation: ClusterNodeIncarnation::new(4),
         observed_at: Timestamp::from_unix_nanos(-1),

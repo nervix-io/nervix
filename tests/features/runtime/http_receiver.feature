@@ -31,8 +31,8 @@ Feature: HTTP receiver fixture
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE HTTP CLIENT receiver_api
         CONFIG {
-          'endpoint' = '{{http_receiver.api}}/poll/{{test_id}}?page=1',
-          'timeout_ms' = 5000
+          endpoint = '{{http_receiver.api}}/poll/{{test_id}}?page=1',
+          timeout_ms = 5000
         };
       CREATE HTTP REQUEST INGESTOR poll_receiver
         FROM receiver_api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -100,11 +100,11 @@ Feature: HTTP receiver fixture
       CREATE HTTP CLIENT receiver_secure
         MOUNT receiver_tls VERSION 1
         CONFIG {
-          'endpoint' = '{{http_receiver.secure}}/poll/{{test_id}}',
-          'timeout_ms' = 5000,
-          'tls_ca_file' = '{{receiver_tls}}/ca.pem',
-          'tls_cert_file' = '{{receiver_tls}}/client.pem',
-          'tls_key_file' = '{{receiver_tls}}/client-key.pem'
+          endpoint = '{{http_receiver.secure}}/poll/{{test_id}}',
+          timeout_ms = 5000,
+          tls_ca_file = '{{receiver_tls}}/ca.pem',
+          tls_cert_file = '{{receiver_tls}}/client.pem',
+          tls_key_file = '{{receiver_tls}}/client-key.pem'
         };
       CREATE HTTP REQUEST INGESTOR poll_secure
         FROM receiver_secure METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -153,8 +153,8 @@ Feature: HTTP receiver fixture
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE HTTP CLIENT receiver_untrusted
         CONFIG {
-          'endpoint' = '{{http_receiver.untrusted}}/poll/{{test_id}}',
-          'timeout_ms' = 5000
+          endpoint = '{{http_receiver.untrusted}}/poll/{{test_id}}',
+          timeout_ms = 5000
         };
       CREATE HTTP REQUEST INGESTOR poll_untrusted
         FROM receiver_untrusted METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s

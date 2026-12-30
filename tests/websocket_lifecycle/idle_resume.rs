@@ -28,7 +28,7 @@ async fn responsive_handoff_peer(world: &mut ScenarioWorld, idle: String) {
     initialize_scenario_identity(world);
     let configured = match idle.as_str() {
         "derived" => "",
-        "configured" => ", 'idle_timeout_ms' = '3000'",
+        "configured" => ", idle_timeout_ms = '3000'",
         _ => panic!("the handoff regression declares derived or configured idle time"),
     };
     world

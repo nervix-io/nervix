@@ -30,7 +30,7 @@ Feature: Fixed-format emitter batch envelopes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = '{{sentry_dns_dsn}}', 'timeout_ms' = 5000
+        dsn = '{{sentry_dns_dsn}}', timeout_ms = 5000
       };
       CREATE SENTRY EVENT EMITTER batched_sentry FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
@@ -93,7 +93,7 @@ Feature: Fixed-format emitter batch envelopes
         TO errors INHERIT ALL SET message = repeat(input.message, 1000000)
           UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = '{{sentry_dns_dsn}}', 'timeout_ms' = 5000
+        dsn = '{{sentry_dns_dsn}}', timeout_ms = 5000
       };
       CREATE SENTRY EVENT EMITTER batched_sentry FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
@@ -145,7 +145,7 @@ Feature: Fixed-format emitter batch envelopes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
-        'protocol' = 'udp', 'addr' = '{{syslog_emit_addr}}'
+        protocol = 'udp', addr = '{{syslog_emit_addr}}'
       };
       CREATE SYSLOG COLLECTOR EMITTER batched_syslog FROM events
         TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
@@ -209,7 +209,7 @@ Feature: Fixed-format emitter batch envelopes
         TO events INHERIT ALL SET message = repeat(input.message, 65500)
           UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
-        'protocol' = 'udp', 'addr' = '{{syslog_emit_addr}}'
+        protocol = 'udp', addr = '{{syslog_emit_addr}}'
       };
       CREATE SYSLOG COLLECTOR EMITTER batched_syslog FROM events
         TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
@@ -261,16 +261,16 @@ Feature: Fixed-format emitter batch envelopes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
-        'protocol' = 'tcp',
-        'addr' = '{{syslog_ingest_addr}}'
-      } INGESTOR { 'max_connections' = '64', 'max_message_size' = '4096' };
+        protocol = 'tcp',
+        addr = '{{syslog_ingest_addr}}'
+      } INGESTOR { max_connections = '64', max_message_size = '4096' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
         TO received_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}',
-        'framing' = '<framing>'
+        protocol = 'tcp', addr = '{{syslog_ingest_addr}}',
+        framing = '<framing>'
       };
       CREATE SYSLOG COLLECTOR EMITTER batched_syslog FROM events
         TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -337,11 +337,11 @@ Feature: Fixed-format emitter batch envelopes
       CREATE SYSLOG CLIENT syslog_listener
         MOUNT syslog_tls VERSION 1
         CONFIG {
-          'protocol' = 'tls',
-          'addr' = '{{syslog_ingest_addr}}',
-          'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
-          'tls_key_file' = '{{ syslog_tls }}/tls.key'
-        } INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt' };
+          protocol = 'tls',
+          addr = '{{syslog_ingest_addr}}',
+          tls_cert_file = '{{ syslog_tls }}/tls.crt',
+          tls_key_file = '{{ syslog_tls }}/tls.key'
+        } INGESTOR { max_connections = '64', tls_client_ca_file = '{{ syslog_tls }}/ca.crt' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
@@ -349,11 +349,11 @@ Feature: Fixed-format emitter batch envelopes
       CREATE SYSLOG CLIENT syslog_main
         MOUNT syslog_tls VERSION 1
         CONFIG {
-          'protocol' = 'tls',
-          'addr' = '{{syslog_ingest_addr}}',
-          'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
-          'tls_key_file' = '{{ syslog_tls }}/tls.key'
-        } EMITTER { 'tls_ca_file' = '{{ syslog_tls }}/ca.crt' };
+          protocol = 'tls',
+          addr = '{{syslog_ingest_addr}}',
+          tls_cert_file = '{{ syslog_tls }}/tls.crt',
+          tls_key_file = '{{ syslog_tls }}/tls.key'
+        } EMITTER { tls_ca_file = '{{ syslog_tls }}/ca.crt' };
       CREATE SYSLOG COLLECTOR EMITTER batched_syslog FROM events
         TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
           ENCODE USING syslog_codec
@@ -405,9 +405,9 @@ Feature: Fixed-format emitter batch envelopes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
-        'endpoint' = '<endpoint>',
-        'protocol' = '<protocol>',
-        'timeout_ms' = 5000
+        endpoint = '<endpoint>',
+        protocol = '<protocol>',
+        timeout_ms = 5000
       };
       CREATE OTEL LOGS EMITTER accepted_otel FROM events
         TO otel_main

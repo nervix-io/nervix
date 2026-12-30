@@ -13,35 +13,39 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::collections::BTreeMap;
+
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, ModelVariant};
 use nervix_models::{
     AckWindow, AlterEmitter, AlterEmitterError, AlterEmitterOperation, BatchMessageLimit,
     BatchUnavailability, ClickHouseEmitter, ClickHouseEmitterEntity, ClickHouseTableEmitter,
     ClientConsumerEmitter, ClientEmitterEntity, ClientIngestMode, ClientIngestorEntity, ClientName,
-    ConnectorKind, DeclaredIntakeBatch, DeclaredPolls, EmitterBatchLegality, EmitterBatchPolicy,
-    EmitterBodyForm, EmitterClientReference, EmitterEntity, EmitterEntityCapabilities,
-    EmitterEntityKind, EmitterReference, EmitterValueMapping, EndpointIngestMode, EndpointType,
-    Expression, FirstPoll, HeaderLayout, HeaderModel, HttpEmitterEntity, HttpEndpointIngestor,
-    HttpIngestor, HttpIngestorEntity, IcebergCatalog, IcebergEmitter, IcebergEmitterEntity,
-    IcebergTableEmitter, IngestAcknowledgement, IngestQuiesceMode, IngestQuiesceOverflow,
-    IngestorDrive, IngestorEntity, IngestorEntityCapabilities, IngestorEntityKind,
-    IngestorExecution, IngestorHostPolicy, IngestorMetadataType, IngestorReferenceKind,
-    IntakeFlush, KafkaEmitterEntity, KafkaIngestMode, KafkaIngestorEntity, KafkaOffsetMode,
-    KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model, ModelKind, MongoDbCollectionEmitter,
-    MongoDbConflictAction, MongoDbEmitter, MongoDbEmitterEntity, MqttEmitterEntity, MqttIngestMode,
-    MqttIngestorEntity, MqttQos, MqttSession, MqttTopicIngestor, MySqlConflictAction, MySqlEmitter,
-    MySqlEmitterEntity, MySqlTableEmitter, NatsEmitterEntity, NatsIngestorEntity, NodeResolverUse,
-    OtelEmitter, OtelEmitterEntity, OtelLogsEmitter, OtelMappings, OtelMetric, OtelMetricKind,
+    ConnectorKind, DeclaredIntakeBatch, DeclaredPolls, ElasticsearchEmitterEntity,
+    EmitterBatchLegality, EmitterBatchPolicy, EmitterBodyForm, EmitterClientReference,
+    EmitterEntity, EmitterEntityCapabilities, EmitterEntityKind, EmitterReference,
+    EmitterValueMapping, EndpointIngestMode, EndpointType, Expression, FirstPoll, HeaderLayout,
+    HeaderModel, HttpEmitterEntity, HttpEndpointIngestor, HttpIngestor, HttpIngestorEntity,
+    IcebergCatalog, IcebergEmitter, IcebergEmitterEntity, IcebergTableEmitter,
+    IngestAcknowledgement, IngestQuiesceMode, IngestQuiesceOverflow, IngestorDrive, IngestorEntity,
+    IngestorEntityCapabilities, IngestorEntityKind, IngestorExecution, IngestorHostPolicy,
+    IngestorMetadataType, IngestorReferenceKind, IntakeFlush, KafkaEmitterEntity, KafkaIngestMode,
+    KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model,
+    ModelKind, MongoDbCollectionEmitter, MongoDbConflictAction, MongoDbEmitter,
+    MongoDbEmitterEntity, MqttEmitterEntity, MqttIngestMode, MqttIngestorEntity, MqttQos,
+    MqttSession, MqttTopicIngestor, MySqlConflictAction, MySqlEmitter, MySqlEmitterEntity,
+    MySqlTableEmitter, NatsEmitterEntity, NatsIngestorEntity, NodeResolverUse, OtelEmitter,
+    OtelEmitterEntity, OtelLogsEmitter, OtelMappings, OtelMetric, OtelMetricKind,
     OtelMetricsEmitter, OtelTracesEmitter, PollIntakeBatch, PostgresConflictAction,
     PostgresEmitter, PostgresEmitterEntity, PostgresTableEmitter, PrometheusEmitterEntity,
     PrometheusIngestorEntity, PulsarEmitterEntity, PulsarIngestorEntity, PulsarTopicEmitter,
     QuiescedIntake, RabbitMqEmitterEntity, RabbitMqIngestorEntity, RedisEmitter,
     RedisEmitterEntity, RedisIngestor, RedisIngestorEntity, RedisPubSubEmitter,
     RedisPubSubIngestMode, RedisPubSubIngestor, RetryPolicy, SchemaName, SentryEmitter,
-    SentryEmitterEntity, SentryEventEmitter, SqsEmitterEntity, SqsIngestorEntity,
-    SyslogEmitterEntity, SyslogIngestorEntity, WebsocketsEndpointIngestor,
-    WebsocketsIngestorEntity, ZeroMqEmitterEntity, ZeroMqIngestorEntity,
+    SentryEmitterEntity, SentryEventEmitter, SnowflakeEmitter, SnowflakeEmitterEntity,
+    SnowflakeTableEmitter, SqsEmitterEntity, SqsIngestorEntity, SyslogEmitterEntity,
+    SyslogIngestorEntity, WebsocketsEndpointIngestor, WebsocketsIngestorEntity,
+    ZeroMqEmitterEntity, ZeroMqIngestorEntity,
 };
 use rstest::rstest;
 use strum::IntoEnumIterator as _;
@@ -124,11 +128,13 @@ fn every_connector_kind_is_spelled_as_plexus_spells_it() {
             "POSTGRES",
             "MYSQL",
             "MONGODB",
+            "SNOWFLAKE",
             "ICEBERG",
             "S3",
             "GCS",
             "AZURE_BLOB",
             "ICEBERG_REST",
+            "ELASTICSEARCH",
         ]
     );
     for kind in ConnectorKind::iter() {
@@ -195,7 +201,9 @@ fn the_emitter_kinds_name_every_pair_once_with_its_phrase() {
             "POSTGRES TABLE",
             "MYSQL TABLE",
             "MONGODB COLLECTION",
+            "SNOWFLAKE TABLE",
             "ICEBERG TABLE",
+            "ELASTICSEARCH INDEX",
         ]
     );
     assert_names_each_once(&phrases);
@@ -764,6 +772,35 @@ fn a_source_references_the_client_or_endpoint_its_body_names() {
     );
 }
 
+/// A memory report, a metric label and the connector's own request for a line all call a buffer by
+/// its declared name, so within one entity a name stands for one buffer however many settings bound
+/// it, and it is a word a label can carry.
+#[test]
+fn a_buffers_name_stands_for_one_buffer_of_its_entity() {
+    let ingestors = IngestorEntityKind::all()
+        .map(|kind| (kind.phrase(), IngestorEntityCapabilities::of(kind).bounds));
+    let emitters = EmitterEntityKind::all()
+        .map(|kind| (kind.phrase(), EmitterEntityCapabilities::of(kind).bounds));
+    for (entity, bounds) in ingestors.chain(emitters) {
+        let mut declared = BTreeMap::new();
+        for buffer in bounds.buffers {
+            let name = buffer.name.as_str();
+            let is_a_word = name.starts_with(|first: char| first.is_ascii_lowercase())
+                && !name.ends_with('_')
+                && !name.contains("__")
+                && name
+                    .chars()
+                    .all(|each| each.is_ascii_lowercase() || each.is_ascii_digit() || each == '_');
+            assert!(is_a_word, "{entity} names a buffer '{name}'");
+            let counting = *declared.entry(buffer.name).or_insert(buffer.counting);
+            assert_eq!(
+                counting, buffer.counting,
+                "{entity} counts its buffer '{name}' in two ways"
+            );
+        }
+    }
+}
+
 #[test]
 fn endpoints_declare_the_node_settings_that_bound_their_input() {
     use nervix_models::{BufferBound, BufferCapacity, BufferOverflow, WaitBound};
@@ -805,17 +842,17 @@ fn endpoints_declare_the_node_settings_that_bound_their_input() {
             }
         )));
     }
-    for setting in [
-        "endpoint-websocket-max-message-bytes",
-        "endpoint-websocket-max-frame-bytes",
+    for parameter in [
+        nervix_models::ClusterParameterKey::EndpointWebsocketMaxMessageBytes,
+        nervix_models::ClusterParameterKey::EndpointWebsocketMaxFrameBytes,
     ] {
         let limit = BufferBound::Bounded {
-            capacity: BufferCapacity::NodeSetting(setting),
+            capacity: BufferCapacity::ClusterParameter(parameter),
             overflow: BufferOverflow::CloseSession,
         };
         assert!(
             websocket.buffers.iter().any(|buffer| buffer.bound == limit),
-            "{setting} must close only the session that sent the oversized input"
+            "{parameter} must close only the session that sent the oversized input"
         );
     }
     let write_buffer = BufferBound::Bounded {
@@ -965,7 +1002,9 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
         )
         | EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table)
         | EmitterEntityKind::MySql(MySqlEmitterEntity::Table)
-        | EmitterEntityKind::MongoDb(MongoDbEmitterEntity::Collection) => request(required),
+        | EmitterEntityKind::MongoDb(MongoDbEmitterEntity::Collection)
+        | EmitterEntityKind::Snowflake(SnowflakeEmitterEntity::Table)
+        | EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::Index) => request(required),
         EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition) => EmitterDeclaration {
             headers: None,
             body: EmitterBodyForm::Values,
@@ -1120,6 +1159,8 @@ fn every_client_model_names_the_connector_it_configures_and_no_other_model_does(
             ConnectorKind::Gcs,
             ConnectorKind::AzureBlob,
             ConnectorKind::IcebergRest,
+            ConnectorKind::Elasticsearch,
+            ConnectorKind::Snowflake,
         ]
     );
 }
@@ -1353,6 +1394,21 @@ fn direct_value_mappings_cover_all_external_value_sections() {
             collection: named::<nervix_models::MongoDbCollectionName>("events"),
             values: single_value(),
             conflict_action: MongoDbConflictAction::None,
+        })),
+        EmitterEntity::Snowflake(SnowflakeEmitter::Table(SnowflakeTableEmitter {
+            mode: nervix_models::SnowflakeTablePublishingMode::Ack {
+                retry_policy: nervix_models::EmitterRetryPolicy {
+                    pacing: nervix_models::RetryPolicy {
+                        backoff: "250ms".to_string(),
+                        max_backoff: "30s".to_string(),
+                    },
+                    give_up_after: None,
+                    lost_in_flight: None,
+                },
+            },
+            client: client.clone(),
+            table: named("events"),
+            values: single_value(),
         })),
         EmitterEntity::Iceberg(IcebergEmitter::Table(IcebergTableEmitter {
             mode: nervix_models::IcebergTablePublishingMode::Ack {

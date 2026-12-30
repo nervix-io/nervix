@@ -25,19 +25,19 @@ fn waits_for(time: Duration) -> ExchangeDeadline {
 
 /// Takes all the bulk memory `executor` has free but `room` bytes.
 fn hold_bulk_memory_but(executor: &Executor, room: u64) -> Reservation {
-    let free = executor.memory(MemoryClass::Bulk).available_bytes();
+    let free = executor.memory(MemoryClass::Commands).available_bytes();
     let held = free
         .checked_sub(room)
         .assured("the class has more room than the test leaves");
     executor
-        .try_reserve(MemoryClass::Bulk, held)
+        .try_reserve(MemoryClass::Commands, held)
         .assured("the class has the room it reported")
 }
 
 /// Returns once a charge waits for bulk memory of `executor`, of which a test has left a few bytes
 /// free: a charge that waits takes each of them.
 async fn until_a_charge_waits(executor: &Executor) {
-    while executor.memory(MemoryClass::Bulk).available_bytes() > 0 {
+    while executor.memory(MemoryClass::Commands).available_bytes() > 0 {
         nervix_primitives::task::consume_budget().await;
         nervix_primitives::task::yield_now().await;
     }
@@ -69,7 +69,7 @@ fn answer_resource_streams(transports: &ConnectedTransports) -> StdArc<AtomicUsi
                 async move {
                     answered.fetch_add(1, Ordering::AcqRel);
                     let chunk = executor
-                        .charge_owned(MemoryClass::Bulk, b"resource".to_vec())
+                        .charge_owned(MemoryClass::Commands, b"resource".to_vec())
                         .await
                         .map_err(StreamHandlerError::with_cause)?;
                     Ok(StreamingResponse::new(
@@ -127,7 +127,7 @@ fn assert_waited_in_vain(
 
 fn assert_no_bulk_memory_is_held(transports: &ConnectedTransports) {
     for executor in [&transports.executor_a, &transports.executor_b] {
-        let held = executor.memory(MemoryClass::Bulk).reserved_bytes;
+        let held = executor.memory(MemoryClass::Commands).reserved_bytes;
         assert_eq!(held, 0, "a request that waited in vain holds nothing");
     }
 }
@@ -414,7 +414,7 @@ async fn a_request_its_target_works_on_outlasts_its_time_to_wait() {
             async move {
                 nervix_primitives::time::sleep_until(deadline.at()).await;
                 let chunk = executor
-                    .charge_owned(MemoryClass::Bulk, b"late".to_vec())
+                    .charge_owned(MemoryClass::Commands, b"late".to_vec())
                     .await
                     .map_err(StreamHandlerError::with_cause)?;
                 Ok(StreamingResponse::new(

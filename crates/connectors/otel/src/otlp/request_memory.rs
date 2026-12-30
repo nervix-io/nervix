@@ -1,7 +1,8 @@
 //! Allocations owned by an export while the connector prepares it.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The held-byte charge and measurement of OTLP request allocations.
+//! - **Owns.** The held-byte charge and measurement of OTLP request allocations, and the lines in
+//!   which the emitter's measured buffers count.
 //! - **Depends on.** The export's protobuf storage and the host's held-memory handle.
 //! - **Must not know.** The graph, its memory limits or the delivery decision.
 
@@ -11,13 +12,30 @@
 )]
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_connector::{HeldBytes, HeldLine};
+use nervix_connector::{EmitterHost, HeldBytes, HeldLine};
+use nervix_models::{OTEL_EXPORT_REQUEST, OTEL_EXPORT_RESPONSE};
 use opentelemetry_proto::tonic::metrics::v1::Exemplar;
 
 use super::{
     AnyValue, HistogramDataPoint, InstrumentationScope, KeyValue, LogRecord, Metric,
     NumberDataPoint, OtelExportRequest, Resource, Span, any_value, metric,
 };
+
+/// Where the emitter counts each buffer its entity declares as measured.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ExportMemory {
+    pub(super) request: Option<HeldLine>,
+    pub(super) response: Option<HeldLine>,
+}
+
+impl ExportMemory {
+    pub(super) fn of(host: &EmitterHost) -> Self {
+        Self {
+            request: host.held_buffer_line(OTEL_EXPORT_REQUEST),
+            response: host.held_buffer_line(OTEL_EXPORT_RESPONSE),
+        }
+    }
+}
 
 pub(super) struct RequestMemory(Option<HeldBytes>);
 

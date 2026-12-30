@@ -3,7 +3,7 @@ BEGIN;
 CREATE POSTGRES CLIENT chaos_life_fill_pg
   POOL SIZE MIN 1 MAX 1
   CONFIG {
-    'addr' = 'postgresql://postgres:nervix@postgres:5432/postgres?sslmode=disable&application_name=chaos_life_fill'
+    addr = 'postgresql://postgres:nervix@postgres:5432/postgres?sslmode=disable&application_name=chaos_life_fill'
   };
 
 CREATE RELAY chaos_life_filled SCHEMA chaos_life_record UNPARAMETRIZED CAPACITY 1;

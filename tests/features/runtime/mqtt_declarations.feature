@@ -13,7 +13,7 @@ Feature: MQTT TOPIC declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1' };
       """
     When these Plexus commands are executed on the leader node
       """
@@ -68,7 +68,7 @@ Feature: MQTT TOPIC declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1' };
       """
     When these Plexus commands fail
       """
@@ -103,7 +103,7 @@ Feature: MQTT TOPIC declarations
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1' };
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI suggests for "CREATE MQTT TOPIC INGESTOR intake FROM mqtt_main TOPIC 'devices/+' <choices> MODE |" on node "{{leader}}"
@@ -133,7 +133,7 @@ Feature: MQTT TOPIC declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1' };
       """
     When these Plexus commands fail
       """
@@ -167,7 +167,7 @@ Feature: MQTT TOPIC declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1' };
       CREATE MQTT TOPIC INGESTOR acknowledged
         FROM mqtt_main TOPIC 'devices/+' SESSION PERSISTENT QOS 2
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
@@ -211,7 +211,7 @@ Feature: MQTT TOPIC declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1' };
       """
     When these Plexus commands fail
       """
@@ -245,7 +245,7 @@ Feature: MQTT TOPIC declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1' };
       """
     When these Plexus commands fail
       """
@@ -276,7 +276,7 @@ Feature: MQTT TOPIC declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1' };
       """
     When these Plexus commands fail
       """
@@ -311,7 +311,7 @@ Feature: MQTT TOPIC declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1' };
       CREATE MQTT TOPIC EMITTER publishing FROM events TO mqtt_main TOPIC 'devices/orders'
         QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ENCODE USING event_codec INHERIT ALL
@@ -410,18 +410,18 @@ Feature: MQTT TOPIC declarations
     When these Plexus commands are executed on the leader node
       """
       CREATE MQTT CLIENT checked CONFIG {
-        'addr' = '<addr>',
-        'client_id' = 'Nervix-Reader'
+        addr = '<addr>',
+        client_id = 'Nervix-Reader'
       };
       SHOW CREATE CLIENT checked;
       """
     Then the last command output contains
       """
-      'addr' = '<addr>'
+      addr = '<addr>'
       """
     And the last command output contains
       """
-      'client_id' = 'Nervix-Reader'
+      client_id = 'Nervix-Reader'
       """
 
     Examples:
@@ -453,33 +453,33 @@ Feature: MQTT TOPIC declarations
       """
 
     Examples:
-      | cluster_size | config                                                                                             | error                                                                        |
-      | 1            | 'client_id' = 'nervix'                                                                             | missing required client config key 'addr'                                    |
-      | 3            | 'client_id' = 'nervix'                                                                             | missing required client config key 'addr'                                    |
-      | 1            | 'addr' = 'mqtt://127.0.0.1:1883', 'adrr' = 'mqtt://127.0.0.1:1883'                                 | unknown client config key 'adrr'                                             |
-      | 3            | 'addr' = 'mqtt://127.0.0.1:1883', 'adrr' = 'mqtt://127.0.0.1:1883'                                 | unknown client config key 'adrr'                                             |
-      | 1            | 'addr' = 'tcp://127.0.0.1:1883'                                                                    | invalid client config key 'addr'                                             |
-      | 3            | 'addr' = 'tcp://127.0.0.1:1883'                                                                    | invalid client config key 'addr'                                             |
-      | 1            | 'addr' = 'mqtt://127.0.0.1'                                                                        | invalid client config key 'addr': expected URL naming only a host and a port |
-      | 3            | 'addr' = 'mqtt://127.0.0.1'                                                                        | invalid client config key 'addr': expected URL naming only a host and a port |
-      | 1            | 'addr' = 'mqtt://127.0.0.1:0'                                                                      | invalid client config key 'addr': expected URL naming only a host and a port |
-      | 3            | 'addr' = 'mqtt://127.0.0.1:0'                                                                      | invalid client config key 'addr': expected URL naming only a host and a port |
-      | 1            | 'addr' = 'mqtt://127.0.0.1:1883?keep_alive=30'                                                     | invalid client config key 'addr': expected URL naming only a host and a port |
-      | 3            | 'addr' = 'mqtt://127.0.0.1:1883?keep_alive=30'                                                     | invalid client config key 'addr': expected URL naming only a host and a port |
-      | 1            | 'addr' = 'mqtt://reader:secret@127.0.0.1:1883'                                                     | invalid client config key 'addr': expected URL naming only a host and a port |
-      | 3            | 'addr' = 'mqtt://reader:secret@127.0.0.1:1883'                                                     | invalid client config key 'addr': expected URL naming only a host and a port |
-      | 1            | 'addr' = 'mqtt://127.0.0.1:1883/devices'                                                           | invalid client config key 'addr': expected URL naming only a host and a port |
-      | 3            | 'addr' = 'mqtt://127.0.0.1:1883/devices'                                                           | invalid client config key 'addr': expected URL naming only a host and a port |
-      | 1            | 'addr' = 'mqtt://127.0.0.1:1883#devices'                                                           | invalid client config key 'addr': expected URL naming only a host and a port |
-      | 3            | 'addr' = 'mqtt://127.0.0.1:1883#devices'                                                           | invalid client config key 'addr': expected URL naming only a host and a port |
-      | 1            | 'addr' = 'mqtts://127.0.0.1:8883'                                                                  | client config key 'addr' requires 'tls_ca_file'                              |
-      | 3            | 'addr' = 'mqtts://127.0.0.1:8883'                                                                  | client config key 'addr' requires 'tls_ca_file'                              |
-      | 1            | 'addr' = 'mqtt://127.0.0.1:1883', 'tls_ca_file' = 'authority.pem'                                  | client config key 'tls_ca_file' requires 'addr' to use mqtts                 |
-      | 3            | 'addr' = 'mqtt://127.0.0.1:1883', 'tls_ca_file' = 'authority.pem'                                  | client config key 'tls_ca_file' requires 'addr' to use mqtts                 |
-      | 1            | 'addr' = 'mqtt://127.0.0.1:1883', 'tls_cert_file' = 'client.pem', 'tls_key_file' = 'client.key'    | client config key 'tls_cert_file' requires 'addr' to use mqtts               |
-      | 3            | 'addr' = 'mqtt://127.0.0.1:1883', 'tls_cert_file' = 'client.pem', 'tls_key_file' = 'client.key'    | client config key 'tls_cert_file' requires 'addr' to use mqtts               |
-      | 1            | 'addr' = 'mqtts://127.0.0.1:8883', 'tls_ca_file' = 'authority.pem', 'tls_cert_file' = 'client.pem' | client config key 'tls_cert_file' requires 'tls_key_file'                    |
-      | 3            | 'addr' = 'mqtts://127.0.0.1:8883', 'tls_ca_file' = 'authority.pem', 'tls_cert_file' = 'client.pem' | client config key 'tls_cert_file' requires 'tls_key_file'                    |
+      | cluster_size | config                                                                                       | error                                                                        |
+      | 1            | client_id = 'nervix'                                                                         | missing required client config key 'addr'                                    |
+      | 3            | client_id = 'nervix'                                                                         | missing required client config key 'addr'                                    |
+      | 1            | addr = 'mqtt://127.0.0.1:1883', 'adrr' = 'mqtt://127.0.0.1:1883'                             | unknown client config key 'adrr'                                             |
+      | 3            | addr = 'mqtt://127.0.0.1:1883', 'adrr' = 'mqtt://127.0.0.1:1883'                             | unknown client config key 'adrr'                                             |
+      | 1            | addr = 'tcp://127.0.0.1:1883'                                                                | invalid client config key 'addr'                                             |
+      | 3            | addr = 'tcp://127.0.0.1:1883'                                                                | invalid client config key 'addr'                                             |
+      | 1            | addr = 'mqtt://127.0.0.1'                                                                    | invalid client config key 'addr': expected URL naming only a host and a port |
+      | 3            | addr = 'mqtt://127.0.0.1'                                                                    | invalid client config key 'addr': expected URL naming only a host and a port |
+      | 1            | addr = 'mqtt://127.0.0.1:0'                                                                  | invalid client config key 'addr': expected URL naming only a host and a port |
+      | 3            | addr = 'mqtt://127.0.0.1:0'                                                                  | invalid client config key 'addr': expected URL naming only a host and a port |
+      | 1            | addr = 'mqtt://127.0.0.1:1883?keep_alive=30'                                                 | invalid client config key 'addr': expected URL naming only a host and a port |
+      | 3            | addr = 'mqtt://127.0.0.1:1883?keep_alive=30'                                                 | invalid client config key 'addr': expected URL naming only a host and a port |
+      | 1            | addr = 'mqtt://reader:secret@127.0.0.1:1883'                                                 | invalid client config key 'addr': expected URL naming only a host and a port |
+      | 3            | addr = 'mqtt://reader:secret@127.0.0.1:1883'                                                 | invalid client config key 'addr': expected URL naming only a host and a port |
+      | 1            | addr = 'mqtt://127.0.0.1:1883/devices'                                                       | invalid client config key 'addr': expected URL naming only a host and a port |
+      | 3            | addr = 'mqtt://127.0.0.1:1883/devices'                                                       | invalid client config key 'addr': expected URL naming only a host and a port |
+      | 1            | addr = 'mqtt://127.0.0.1:1883#devices'                                                       | invalid client config key 'addr': expected URL naming only a host and a port |
+      | 3            | addr = 'mqtt://127.0.0.1:1883#devices'                                                       | invalid client config key 'addr': expected URL naming only a host and a port |
+      | 1            | addr = 'mqtts://127.0.0.1:8883'                                                              | client config key 'addr' requires 'tls_ca_file'                              |
+      | 3            | addr = 'mqtts://127.0.0.1:8883'                                                              | client config key 'addr' requires 'tls_ca_file'                              |
+      | 1            | addr = 'mqtt://127.0.0.1:1883', tls_ca_file = 'authority.pem'                                | client config key 'tls_ca_file' requires 'addr' to use mqtts                 |
+      | 3            | addr = 'mqtt://127.0.0.1:1883', tls_ca_file = 'authority.pem'                                | client config key 'tls_ca_file' requires 'addr' to use mqtts                 |
+      | 1            | addr = 'mqtt://127.0.0.1:1883', tls_cert_file = 'client.pem', tls_key_file = 'client.key'    | client config key 'tls_cert_file' requires 'addr' to use mqtts               |
+      | 3            | addr = 'mqtt://127.0.0.1:1883', tls_cert_file = 'client.pem', tls_key_file = 'client.key'    | client config key 'tls_cert_file' requires 'addr' to use mqtts               |
+      | 1            | addr = 'mqtts://127.0.0.1:8883', tls_ca_file = 'authority.pem', tls_cert_file = 'client.pem' | client config key 'tls_cert_file' requires 'tls_key_file'                    |
+      | 3            | addr = 'mqtts://127.0.0.1:8883', tls_ca_file = 'authority.pem', tls_cert_file = 'client.pem' | client config key 'tls_cert_file' requires 'tls_key_file'                    |
 
   Scenario Outline: MQTT client declarations show the declared defaults and redact the password
     Given a <cluster_size> node nervix cluster is started
@@ -490,9 +490,9 @@ Feature: MQTT TOPIC declarations
     When these Plexus commands are executed on the leader node
       """
       CREATE MQTT CLIENT checked CONFIG {
-        'addr' = 'mqtt://127.0.0.1:1883',
-        'username' = 'nervix-reader',
-        'password' = 'private-mqtt-password'
+        addr = 'mqtt://127.0.0.1:1883',
+        username = 'nervix-reader',
+        password = 'private-mqtt-password'
       };
       DESCRIBE CLIENT checked;
       """
@@ -531,7 +531,7 @@ Feature: MQTT TOPIC declarations
     When these Plexus commands fail
       """
       CREATE MQTT CLIENT refused_client CONFIG {
-        'addr' = 'mqtt://127.0.0.1:1883'<shared_settings>
+        addr = 'mqtt://127.0.0.1:1883'<shared_settings>
       } <ingestor_settings>;
       """
     Then the last command error contains
@@ -540,18 +540,18 @@ Feature: MQTT TOPIC declarations
       """
 
     Examples:
-      | cluster_size | shared_settings                | ingestor_settings                            | error                                                                                        |
-      | 1            | , 'keep_alive_ms' = '1500'     |                                              | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
-      | 3            | , 'keep_alive_ms' = '1500'     |                                              | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
-      | 1            | , 'keep_alive_ms' = '65536000' |                                              | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
-      | 3            | , 'keep_alive_ms' = '65536000' |                                              | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
-      | 1            | , 'keep_alive_ms' = '0'        |                                              | invalid client config key 'keep_alive_ms': expected positive, schedulable whole milliseconds |
-      | 3            | , 'keep_alive_ms' = '0'        |                                              | invalid client config key 'keep_alive_ms': expected positive, schedulable whole milliseconds |
-      | 1            |                                | INGESTOR { 'max_packet_size' = '0' }         | invalid client config key 'max_packet_size': expected positive integer                       |
-      | 3            |                                | INGESTOR { 'max_packet_size' = '0' }         | invalid client config key 'max_packet_size': expected positive integer                       |
-      | 1            |                                | INGESTOR { 'max_packet_size' = '268435461' } | 'max_packet_size' must be at most 268435460                                                  |
-      | 3            |                                | INGESTOR { 'max_packet_size' = '268435461' } | 'max_packet_size' must be at most 268435460                                                  |
-      | 1            | , 'client_id' = ''             |                                              | 'client_id' must not be empty                                                                |
-      | 3            | , 'client_id' = ''             |                                              | 'client_id' must not be empty                                                                |
-      | 1            | , 'keepalive' = '30'           |                                              | unknown client config key 'keepalive'                                                        |
-      | 3            | , 'keepalive' = '30'           |                                              | unknown client config key 'keepalive'                                                        |
+      | cluster_size | shared_settings              | ingestor_settings                          | error                                                                                        |
+      | 1            | , keep_alive_ms = '1500'     |                                            | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
+      | 3            | , keep_alive_ms = '1500'     |                                            | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
+      | 1            | , keep_alive_ms = '65536000' |                                            | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
+      | 3            | , keep_alive_ms = '65536000' |                                            | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
+      | 1            | , keep_alive_ms = '0'        |                                            | invalid client config key 'keep_alive_ms': expected positive, schedulable whole milliseconds |
+      | 3            | , keep_alive_ms = '0'        |                                            | invalid client config key 'keep_alive_ms': expected positive, schedulable whole milliseconds |
+      | 1            |                              | INGESTOR { max_packet_size = '0' }         | invalid client config key 'max_packet_size': expected positive integer                       |
+      | 3            |                              | INGESTOR { max_packet_size = '0' }         | invalid client config key 'max_packet_size': expected positive integer                       |
+      | 1            |                              | INGESTOR { max_packet_size = '268435461' } | 'max_packet_size' must be at most 268435460                                                  |
+      | 3            |                              | INGESTOR { max_packet_size = '268435461' } | 'max_packet_size' must be at most 268435460                                                  |
+      | 1            | , client_id = ''             |                                            | 'client_id' must not be empty                                                                |
+      | 3            | , client_id = ''             |                                            | 'client_id' must not be empty                                                                |
+      | 1            | , 'keepalive' = '30'         |                                            | unknown client config key 'keepalive'                                                        |
+      | 3            | , 'keepalive' = '30'         |                                            | unknown client config key 'keepalive'                                                        |

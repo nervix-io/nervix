@@ -236,8 +236,7 @@ impl Generated {
         format!("{} MODE ", self.through_destination())
     }
 
-    /// Whether the statement writes `option` after its body: a direct `VALUES` emitter writes its
-    /// optional options there, and every required option before `MODE`.
+    /// Whether the statement writes `option` after its body.
     fn written_after_body(&self, option: &WrittenOption) -> bool {
         let declared = EmitterEntityCapabilities::of(self.kind);
         if declared.body != EmitterBodyForm::Values {
@@ -246,7 +245,7 @@ impl Generated {
         let Some(declaration) = declared.option(option.keywords) else {
             return true;
         };
-        !declaration.is_required()
+        !declared.option_precedes_mode(declaration)
     }
 
     fn text(&self) -> String {
@@ -696,8 +695,7 @@ fn completion_after_the_destination_offers_exactly_the_options_that_may_come_nex
                     next_required = Some(index);
                     break;
                 }
-                // A direct `VALUES` emitter writes its options after the body.
-                if declared.body != EmitterBodyForm::Values {
+                if declared.option_precedes_mode(option) {
                     continuations.extend(option.examples());
                 }
             }

@@ -465,7 +465,7 @@ impl RetainedDelivery<'_> {
             biased;
             output = delivery => Some(output),
             _ = stopping.wait_for(|stop| *stop) => None,
-            () = self.control.wait_until_quiesced() => None,
+            () = self.control.wait_until_replay_stops() => None,
             () = abandoned => None,
         }
     }

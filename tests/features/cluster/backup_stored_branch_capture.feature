@@ -3,7 +3,7 @@ Feature: Admitted capture of stored deduplicator and window checkpoints
   retained view, and write bounded archive groups that preserve every key, row and aggregate.
 
   @long_running
-  Scenario Outline: Stored branch checkpoints above the bulk budget re-export exactly under admission on <cluster_size> nodes
+  Scenario Outline: Stored branch checkpoints above 32 MiB re-export exactly on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started

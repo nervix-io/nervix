@@ -69,6 +69,22 @@ pub(super) struct PlannedScope {
 }
 
 impl PlannedScope {
+    /// The users of the cluster, without any domain.
+    pub(super) fn users() -> Self {
+        Self {
+            scope: ArchiveScope::Cluster,
+            domains: Vec::new(),
+        }
+    }
+
+    /// One domain by itself.
+    pub(super) fn domain(domain: &DomainName) -> Self {
+        Self {
+            scope: ArchiveScope::Domain(domain.clone()),
+            domains: vec![domain.clone()],
+        }
+    }
+
     /// Whether the archive holds the users, which only a cluster backup does.
     pub(super) fn with_users(&self) -> bool {
         matches!(self.scope, ArchiveScope::Cluster)
@@ -97,6 +113,7 @@ pub(super) fn plan_sections(
                     labels: credentials.labels.clone(),
                     name: credentials.name.clone(),
                     password_credential: credentials.password_credential.clone(),
+                    status: credentials.status,
                 })
                 .collect(),
         };
@@ -592,6 +609,7 @@ mod tests {
                         210000, [33; 16], [33; 64],
                     )
                     .assured("the fixed credential has a bounded iteration count"),
+                    status: nervix_models::UserAccessStatus::Enabled,
                 },
             )]),
             resource_labels: BTreeMap::from([(

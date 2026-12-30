@@ -19,22 +19,26 @@
 use std::num::NonZeroU64;
 
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_connector_fake::{EmitterFamily, FakeEmitter, PublishAnswer, PublishScript};
 use nervix_models::{
     BatchMessageLimit, ByteSizeUnit, CodecJaqFormat, CodecJaqTransformations, CodecWireFormat,
     CreateCodec, CreateJsonWireSchema, DecimalType, DomainClockAuthority, DomainConfig, DomainName,
     DomainNodeRef, DomainPace, DomainStartPoint, DomainState, DomainStatus, EmitterBatchPolicy,
-    EmitterName, FieldName, JsonType, ModelKind, ParseAsType, PayloadSizeLimit,
-    ResolvedCodecWireFormat, SchemaDefinition, SchemaName, Timestamp, WireSchemaField,
-    WireSchemaStrictness,
+    EmitterEntityKind, EmitterName, EmitterValueMapping, FieldName, JsonType, ModelKind,
+    ParseAsType, PayloadSizeLimit, ResolvedCodecWireFormat, SchemaDefinition, SchemaName,
+    Timestamp, WireSchemaField, WireSchemaStrictness,
 };
 
 use super::{
     BranchAckBoundary, BranchKey, CompiledCodec, DomainClockLifecycle, DomainRoutingSnapshot,
-    EmitterConnectorContext, EmitterPublishBatch, Executor, IngestorAckRootTrackers, RelayMessage,
-    RelayRecordBatch, Runtime, SharedRemoteAckTiming,
-    emitter_encoding::encode_pending_broker_payloads, prepare_parametrized_entrypoint_input,
+    EmitterConnector, EmitterConnectorContext, EmitterPublishBatch, Executor,
+    IngestorAckRootTrackers, MappedRowEmitter, MappedRowWriteEmitter, MappedValuesProjection,
+    MappedValuesProjectionInit, RelayMessage, RelayRecordBatch, Runtime, SharedRemoteAckTiming,
+    emitter_encoding::{EncodedRecordEmitter, encode_pending_broker_payloads},
+    prepare_parametrized_entrypoint_input,
 };
 use crate::{
+    emitter_start_plan::{EmitterPlanLabel, MappedValuesPlan},
     runtime_ack::{AckOutcome, AckSet},
     runtime_schema::{
         CompiledSchema, JsonDecoder, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow,
@@ -297,15 +301,16 @@ pub struct TransformedEncodingBenchmark {
 impl TransformedEncodingBenchmark {
     /// A batch of `rows` rows of one tenant, encoded with an identity transformation.
     pub fn new(rows: usize) -> Self {
-        Self::with_runtime(rows, CodecJaqFormat::Json, benchmark_runtime)
+        Self::with_runtime(rows, FlushedEmitter::Records, benchmark_runtime)
     }
 
     fn with_runtime(
         rows: usize,
-        format: CodecJaqFormat,
+        flushed: FlushedEmitter,
         build_runtime: impl FnOnce() -> nervix_primitives::runtime::Runtime,
     ) -> Self {
         let schema = benchmark_schema();
+        let format = flushed.codec_format();
         let transformations = CodecJaqTransformations {
             on_ingestion: None,
             on_emitting: Some(".".to_string()),
@@ -379,9 +384,7 @@ impl TransformedEncodingBenchmark {
                     &emitter,
                     nervix_models::Unit::SINGLE,
                     None,
-                    nervix_models::EmitterEntityKind::Kafka(
-                        nervix_models::KafkaEmitterEntity::Topic,
-                    ),
+                    flushed.kind(),
                 ),
                 remote_ack_timing: node_runtime.remote_ack_timing().clone(),
                 task_end: nervix_primitives::sync::CancellationToken::new(),
@@ -424,7 +427,114 @@ impl TransformedEncodingBenchmark {
     }
 }
 
-/// One retained emitter and buffer, with all rows confirmed by the scripted record boundary.
+/// What a benchmarked emitter makes of the rows a flush gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushedEmitter {
+    /// One JSON record for each row.
+    Records,
+    /// One payload of a batch codec for all of them.
+    Batch(CodecJaqFormat),
+    /// One write of their mapped `VALUES` columns, whose unresolved rows a later attempt maps again.
+    MappedRows,
+    /// Keyed writes of their mapped `VALUES` columns, which a later attempt repeats whole.
+    KeyedRowWrites,
+}
+
+impl FlushedEmitter {
+    /// The entity the emitter's interactions are counted for.
+    fn kind(self) -> EmitterEntityKind {
+        match self {
+            Self::Records | Self::Batch(_) => nervix_connector_fake::Records::KIND,
+            Self::MappedRows => nervix_connector_fake::Rows::KIND,
+            Self::KeyedRowWrites => nervix_connector_fake::RowWrites::KIND,
+        }
+    }
+
+    /// The format of the codec a record emitter encodes with. A database emitter has none, and the
+    /// one the driver compiles for every emitter stays unused.
+    fn codec_format(self) -> CodecJaqFormat {
+        match self {
+            Self::Batch(format) => format,
+            Self::Records | Self::MappedRows | Self::KeyedRowWrites => CodecJaqFormat::Json,
+        }
+    }
+
+    /// The production emitter around a scripted boundary that confirms every row.
+    fn connector(
+        self,
+        rows: usize,
+        codec: &nervix_primitives::sync::Arc<CompiledCodec>,
+    ) -> Box<dyn EmitterConnector> {
+        match self {
+            Self::Records => Box::new(EncodedRecordEmitter {
+                connector: Box::new(confirming::<nervix_connector_fake::Records>()),
+                codec: nervix_primitives::sync::Arc::clone(codec),
+                batch: None,
+            }),
+            Self::Batch(_) => {
+                let max_messages = BatchMessageLimit::try_from(
+                    u32::try_from(rows).assured("the benchmark row count fits a batch limit"),
+                )
+                .assured("the benchmark has at least one row");
+                let max_size = PayloadSizeLimit::new(NonZeroU64::MIN, ByteSizeUnit::MiB)
+                    .assured("one mebibyte fits a payload limit");
+                Box::new(EncodedRecordEmitter {
+                    connector: Box::new(confirming::<nervix_connector_fake::Records>()),
+                    codec: nervix_primitives::sync::Arc::clone(codec),
+                    batch: Some(EmitterBatchPolicy {
+                        max_messages,
+                        max_size,
+                    }),
+                })
+            }
+            Self::MappedRows => Box::new(MappedRowEmitter::new(
+                Box::new(confirming::<nervix_connector_fake::Rows>()),
+                self.mapped_values(),
+            )),
+            Self::KeyedRowWrites => Box::new(MappedRowWriteEmitter::new(
+                Box::new(confirming::<nervix_connector_fake::RowWrites>()),
+                self.mapped_values(),
+            )),
+        }
+    }
+
+    /// The `VALUES` of a benchmarked database emitter: a column passed through and a computed one.
+    fn mapped_values(self) -> MappedValuesProjection {
+        let emitter = identifier::<EmitterName>("admitted_work_emitter");
+        let schema = benchmark_schema();
+        let value = |column: &str, expression: &str| EmitterValueMapping {
+            column: column.to_string(),
+            expression: nervix_plexus::parse_expression(expression)
+                .assured("the benchmark's VALUES expressions are valid Plexus"),
+        };
+        let mapping = MappedValuesPlan::decide(
+            &emitter,
+            &EmitterPlanLabel::new(self.kind().connector()),
+            &[
+                value("tenant", "input.tenant"),
+                value("doubled", "input.value * 2"),
+            ],
+            None,
+        )
+        .assured("the benchmark's VALUES lower without a store's encodings");
+        MappedValuesProjection::compile(MappedValuesProjectionInit {
+            vm_settings: nervix_vm::VmSettings::default(),
+            emitter: &emitter,
+            mapping: &mapping,
+            input_schema: schema.arrow_schema(),
+            input_sensitivity: schema.vm_sensitivity(),
+            udfs: None,
+        })
+        .assured("the benchmark's VALUES read the fields of its schema")
+    }
+}
+
+/// A scripted boundary that confirms everything it is given.
+fn confirming<F: EmitterFamily>() -> FakeEmitter<F> {
+    FakeEmitter::new(PublishScript::Repeat(PublishAnswer::ConfirmAll))
+}
+
+/// One retained emitter and buffer, with all rows confirmed by the scripted boundary of its kind.
 /// Construction and handle registration stay outside the measured flush.
 pub struct EmitterFlushBenchmark {
     work: TransformedEncodingBenchmark,
@@ -439,42 +549,18 @@ pub struct EmitterFlushBenchmark {
 }
 
 impl EmitterFlushBenchmark {
-    /// A flush of `rows` rows, published as individual JSON records or with a batch codec.
-    pub fn new(rows: usize, batch_codec: Option<CodecJaqFormat>) -> Self {
-        let format = batch_codec.unwrap_or(CodecJaqFormat::Json);
-        let work = TransformedEncodingBenchmark::with_runtime(rows, format, || {
+    /// A flush of `rows` rows through `flushed`.
+    pub fn new(rows: usize, flushed: FlushedEmitter) -> Self {
+        let work = TransformedEncodingBenchmark::with_runtime(rows, flushed, || {
             nervix_primitives::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_time()
                 .build()
                 .assured("the flush host runs on a two-worker runtime with timers")
         });
-        let driver = nervix_connector_fake::FakeEmitter::<nervix_connector_fake::Records>::new(
-            nervix_connector_fake::PublishScript::Repeat(
-                nervix_connector_fake::PublishAnswer::ConfirmAll,
-            ),
+        let connector = super::emitter_publishing::EmitterConnectorState::opened(
+            flushed.connector(rows, &work.codec),
         );
-        let batch = if batch_codec.is_some() {
-            let max_messages = BatchMessageLimit::try_from(
-                u32::try_from(rows).assured("the benchmark row count fits a batch limit"),
-            )
-            .assured("the benchmark has at least one row");
-            let max_size = PayloadSizeLimit::new(NonZeroU64::MIN, ByteSizeUnit::MiB)
-                .assured("one mebibyte fits a payload limit");
-            Some(EmitterBatchPolicy {
-                max_messages,
-                max_size,
-            })
-        } else {
-            None
-        };
-        let connector = super::emitter_publishing::EmitterConnectorState::opened(Box::new(
-            super::emitter_encoding::EncodedRecordEmitter {
-                connector: Box::new(driver),
-                codec: nervix_primitives::sync::Arc::clone(&work.codec),
-                batch,
-            },
-        ));
         let buffer = super::emitter_buffer::EmitterBatchBuffer::new(
             &work.context,
             &nervix_models::FlushPolicy::Each {
@@ -500,8 +586,8 @@ impl EmitterFlushBenchmark {
         }
     }
 
-    /// Buffer, encode and publish one batch through the same owner that flushes a running emitter.
-    /// The returned delivered-row count is the benchmark's complete publication oracle.
+    /// Buffer, encode or map, and publish one batch through the same owner that flushes a running
+    /// emitter. The returned delivered-row count is the benchmark's complete publication oracle.
     pub fn flush(&mut self) -> u64 {
         // The benchmarked emitter declares no GIVE UP AFTER, as the running emitter it measures.
         let mut give_up = super::emitter_retry::EmitterGiveUp::new(None);
@@ -651,7 +737,9 @@ impl JaqDecodingBenchmark {
             );
             let mut messages = 0_usize;
             loop {
-                let event = decoding.next(&self.node, &mut collector).await;
+                let event = decoding
+                    .next(&self.node, self.node.executor(), &mut collector)
+                    .await;
                 match event {
                     Ok(super::DecodeEvent::Run { messages: run, .. }) => {
                         messages = messages

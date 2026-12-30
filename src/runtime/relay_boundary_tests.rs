@@ -109,7 +109,7 @@ async fn relay_task_stops_classify_cancelled_joins_by_task_kind() {
         unit: Unit::SINGLE,
         task: aborted_task(),
         commands,
-        change_turn: crate::runtime::state_change::ChangeTurn::default(),
+        change_turn: crate::runtime::state_change::ChangeTurn::of_new_task(),
     };
     let state_error = state
         .stop(crate::runtime::TaskStopWait::Finish {
@@ -892,6 +892,7 @@ async fn execution_builder_uses_direct_fanout_for_unparametrized_relay() {
                     })),
                     scheduled_model(nervix_models::Model::Relay(CreateRelay {
                         labels: Default::default(),
+                        memory_request: None,
                         name: relay.clone(),
                         schema,
                         buffer: STUPID_CHANNEL_CAPACITY_REMOVE_ME,
@@ -948,6 +949,7 @@ async fn inbound_subscription_wait_does_not_hold_domain_execution() {
                     })),
                     scheduled_model(nervix_models::Model::Relay(CreateRelay {
                         labels: Default::default(),
+                        memory_request: None,
                         name: relay.clone(),
                         schema: schema_name,
                         buffer: nonzero!(2usize),

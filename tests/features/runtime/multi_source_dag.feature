@@ -39,12 +39,12 @@ Feature: Multi-source DAG routing
         };
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
-          'addr' = '{{rabbitmq_addr}}'
-        } INGESTOR { 'max_message_size' = 1048576 };
+          addr = '{{rabbitmq_addr}}'
+        } INGESTOR { max_message_size = 1048576 };
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{redis_addr}}'
+          addr = '{{redis_addr}}'
         };
         CREATE KAFKA TOPIC INGESTOR kafka_notifications
         FROM kafka_main TOPIC 'dag_kafka_{{test_id}}' OFFSET BY CONSUMER GROUP 'dag_cucumber_{{test_id}}' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s

@@ -27,12 +27,14 @@ async fn a_handed_over_restore_continues_once_a_lifecycle_is_installed() {
     let directory = tempfile::tempdir().expect("the state directory opens");
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
-    let mut instances = ProcessorBranches::new();
+    let mut instances =
+        ProcessorParts::over_test_partition(&runtime, &domain, &fixture.template.owner);
     let mut last_persisted_lru_lsm = 0;
     let mut restore = PendingProcessorBranchRestore::new(vec![ProcessorBranchHandoff {
         key: string_branch_key("tenant", "alpha"),
         restored_at: Timestamp::from_unix_nanos(2_000),
         incarnation: 6,
+        wasm_generation: None,
         claimed_in: None,
         claimed_copy: None,
         pending_materialized: VecDeque::new(),

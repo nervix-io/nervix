@@ -78,6 +78,14 @@ pub(crate) enum OwnershipHandoffError {
         kind: ModelKind,
         identifier: ModelName,
     },
+    /// The move that asked for the checkpoint no longer freezes the unit, so nobody takes what its
+    /// branches would hand over.
+    #[error(
+        "the move of {} '{}' ended before its branches had handed over",
+        .node.kind.as_str(),
+        .node.identifier.as_str()
+    )]
+    MoveEnded { node: NodeRef },
     /// The node's runtime state storage failed; its `RuntimePersistenceError` report is beneath.
     #[error("ownership handoff state storage failed")]
     Persistence,

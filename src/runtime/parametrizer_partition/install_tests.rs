@@ -67,6 +67,7 @@ impl TestNode {
                 key: Some((*key).clone()),
                 last_ingestion: at(1),
                 incarnation: *incarnation,
+                wasm: nervix_models::BranchWasmStates::none(),
                 claimed_in: None,
             });
         }

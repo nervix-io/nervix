@@ -99,7 +99,7 @@ Feature: Default runtime state replica count and under-replicated unit reporting
       CREATE JAQ JSON CODEC payment_body TO SCHEMA payment
         WITH JAQ TRANSFORMATIONS ON EMITTING '{tenant: .tenant, payment_id: .payment_id, attempt: .attempt}';
       CREATE HTTP CLIENT payment_api CONFIG {
-        'endpoint' = '{{http_receiver.payments}}', 'timeout_ms' = 30000
+        endpoint = '{{http_receiver.payments}}', timeout_ms = 30000
       };
       CREATE HTTP REQUEST EMITTER payments_out FROM unique_payments
         ATTACHED
@@ -334,7 +334,7 @@ Feature: Default runtime state replica count and under-replicated unit reporting
       CREATE JAQ JSON CODEC payment_body TO SCHEMA payment
         WITH JAQ TRANSFORMATIONS ON EMITTING '{tenant: .tenant, payment_id: .payment_id, attempt: .attempt}';
       CREATE HTTP CLIENT payment_api CONFIG {
-        'endpoint' = '{{http_receiver.payments}}', 'timeout_ms' = 30000
+        endpoint = '{{http_receiver.payments}}', timeout_ms = 30000
       };
       CREATE HTTP REQUEST EMITTER payments_out FROM unique_payments
         ATTACHED

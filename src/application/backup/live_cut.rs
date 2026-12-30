@@ -3,8 +3,8 @@
 //! Layer: control plane.
 //! - **Owns.** Having a domain's owners capture it for a live cut again until the domain's committed
 //!   records were the same before and after their captures, within the one budget all the attempts
-//!   share, judging an owner's failure by the same comparison, and releasing what an attempt staged
-//!   that does not become the cut.
+//!   share, judging an owner's failure by the same comparison, releasing what an attempt staged
+//!   before the next one, and that a count of the domain needs its owners' answers alone.
 //! - **Depends on.** The committed records of the domain and their strict read, the capture of the
 //!   domain's scheduled state owners, and the domain drain timeout.
 //! - **Must not know.** What an owner stages or how it reads it, how sections travel, or how the
@@ -17,6 +17,10 @@
 //! the revision the attempt began with, and nothing an owner applied is newer than the strict read
 //! that ends the attempt. Equal records at both ends therefore mean that each owner captured the
 //! domain as that one schedule places it, or failed for a reason of its own.
+//!
+//! The attempts of one cut share the coordination of the backup's pass, and an owner may still work
+//! on an attempt the coordinator gave up on. It keeps the share asked for at the newest revision, so
+//! what comes of an earlier attempt never takes the place of a later one's.
 
 #![cfg_attr(
     nervix_lint,
@@ -26,29 +30,24 @@
     )
 )]
 
+use std::time::Duration;
+
 use error_stack::Report;
-use nervix_consensus::{ConfigurationCapture, DomainReadConflict, DomainRecords};
-use nervix_models::{CommandExecutionReference, DomainName, Timestamp};
+use nervix_consensus::{DomainReadConflict, DomainRecords};
+use nervix_models::{BackupCut, CommandExecutionReference, DomainName};
 use nervix_primitives::time::{Instant, timeout_at};
 use tracing::info;
 
 use super::{
-    BackupError, CaptureHold, OwnerCaptures, StateInventory,
+    BackupError, CaptureHold, CapturePass, CapturedDomain, OwnerCaptures,
     cut_progress::{CaptureContext, CutPhase, CutProgress},
+    interconnect::{CapturePurpose, ReleasedCapture},
 };
 use crate::application::{domain_clock::current_timestamp, session_service::SessionServiceImpl};
 
-/// One domain as a live cut captured it: its configuration, when the cut read it, and what its
-/// owners staged.
-pub(super) struct LiveCapture {
-    pub(super) configuration: ConfigurationCapture,
-    pub(super) captured_at: Timestamp,
-    pub(super) inventories: Vec<StateInventory>,
-}
-
 /// What one attempt came to.
 enum Attempt {
-    /// The domain held still and every owner captured its state.
+    /// Every owner captured its state, and the domain held still if the cut depends on it.
     Complete,
     /// The domain changed, so what its owners answered says nothing about it.
     Overtaken(DomainReadConflict),
@@ -59,17 +58,19 @@ enum Attempt {
 }
 
 impl SessionServiceImpl {
-    /// Captures `domain` for the live cut of `execution` while its intake goes on.
+    /// Captures `domain` for `pass` of the backup `execution` while its intake goes on.
     ///
-    /// The cut has no limit of its own. All its attempts share the budget a quiesced cut without
-    /// `TIMEOUT` has, and a domain that changes during each of them ends the cut there.
+    /// All the attempts share `budget`, and a domain that changes during each of them ends the cut
+    /// there. What the last attempt staged stays with `pass`.
     pub(super) async fn capture_live_domain(
         &self,
         execution: &CommandExecutionReference,
         domain: &DomainName,
-    ) -> error_stack::Result<LiveCapture, BackupError> {
+        budget: Duration,
+        pass: &mut CapturePass,
+    ) -> error_stack::Result<CapturedDomain, BackupError> {
         let started = Instant::now();
-        let deadline = started + self.inner.runtime.domain_drain_timeout();
+        let deadline = started + budget;
         let mut progress = CutProgress::at(
             domain.clone(),
             CaptureContext::Coordinator {
@@ -94,10 +95,11 @@ impl SessionServiceImpl {
             let captured_at = current_timestamp();
             progress.enter(CutPhase::OwnerCapture);
             let OwnerCaptures {
-                inventories,
+                asked,
+                shares,
                 failure,
             } = self
-                .capture_owner_state(domain, &configuration, CaptureHold::Live, deadline)
+                .capture_owner_state(domain, &configuration, CaptureHold::Live, deadline, pass)
                 .await;
             if let Some(failure) = &failure {
                 info!(
@@ -107,17 +109,24 @@ impl SessionServiceImpl {
                     "an owner could not capture its state for a live backup"
                 );
             }
-            progress.enter(CutPhase::DomainRecheck);
-            let failure = match self
-                .judge_live_attempt(domain, &before, failure, deadline)
-                .await
-            {
+            let attempt = match (pass.purpose, failure) {
+                // A count sizes the room of a cut still to come, which a state that changed
+                // meanwhile does as well as any.
+                (CapturePurpose::Measure, None) => Attempt::Complete,
+                (CapturePurpose::Measure | CapturePurpose::Stage, failure) => {
+                    progress.enter(CutPhase::DomainRecheck);
+                    self.judge_live_attempt(domain, &before, failure, deadline)
+                        .await
+                }
+            };
+            match attempt {
                 Attempt::Complete => {
                     progress.log_completed();
-                    return Ok(LiveCapture {
-                        configuration,
+                    return Ok(CapturedDomain {
+                        capture: configuration,
+                        cut: BackupCut::Live,
                         captured_at,
-                        inventories,
+                        shares,
                     });
                 }
                 Attempt::Overtaken(change) if Instant::now() < deadline => {
@@ -128,28 +137,26 @@ impl SessionServiceImpl {
                         "a live backup captures its domain again, which changed while its owners \
                          read it"
                     );
-                    // The next attempt stages the same state again, within the same quota.
-                    self.release_captured_sections(&inventories).await;
+                    // The next attempt stages the same state again, within the same room.
+                    let released = ReleasedCapture::Domain(domain.clone());
+                    self.release_captures(pass, asked, released).await;
                     progress.start_over(CutPhase::ConfigurationRead);
                     last_change = Some(change);
-                    continue;
                 }
                 Attempt::Overtaken(change) => {
-                    Report::new(change).change_context(progress.timeout())
+                    return Err(Report::new(change).change_context(progress.timeout()));
                 }
-                Attempt::Failed(failure) => failure,
+                Attempt::Failed(failure) => return Err(failure),
                 Attempt::OutOfTime(failure) => {
                     let timeout = progress.timeout();
                     // An attempt that began late ran out of time because of the change before it.
-                    match (last_change, failure) {
+                    return Err(match (last_change, failure) {
                         (Some(change), _) => Report::new(change).change_context(timeout),
                         (None, Some(failure)) => failure.change_context(timeout),
                         (None, None) => Report::new(timeout),
-                    }
+                    });
                 }
-            };
-            self.release_captured_sections(&inventories).await;
-            return Err(failure);
+            }
         }
     }
 

@@ -774,7 +774,7 @@ impl Runtime {
         }
     }
 
-    /// Whether this unit's own partition table still holds `key` at `incarnation` without draining
+    /// Whether this unit's own partition table still holds `key` at `incarnation` without releasing
     /// it (`Placed` or `Pending`). Returns `None` while the own partition's table is unread.
     pub(in crate::runtime) fn own_partition_holds_branch(
         &self,
@@ -791,8 +791,8 @@ impl Runtime {
     }
 
     /// Whether this unit's own partition is currently giving away `key` at `incarnation`
-    /// (`draining = true`) while the claimant partition has not yet finished claiming and having
-    /// it forgotten.
+    /// (published as `Release`) while the claimant partition has not yet finished claiming and
+    /// having it forgotten.
     pub(in crate::runtime) fn own_partition_is_giving_away(
         &self,
         domain: &DomainName,
@@ -1145,7 +1145,7 @@ mod tests {
         );
         assert!(!runtime.own_partition_is_giving_away(&domain, &transition, &key_old, 5));
 
-        own.publish(2, [(key_old.clone(), 5, BranchDecisionKind::Drain)]);
+        own.publish(2, [(key_old.clone(), 5, BranchDecisionKind::Release)]);
         assert_eq!(
             runtime.own_partition_holds_branch(&domain, &transition, &key_old, 5),
             Some(false)

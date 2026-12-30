@@ -313,7 +313,7 @@ impl OwnedInference {
         Self::assign(&self.runtime, &self.placement, replicas);
     }
 
-    pub(super) fn store(&self) -> &RuntimeStateStore {
+    pub(super) fn store(&self) -> &Arc<RuntimeStateStore> {
         self.runtime
             .inner
             .state_store
@@ -454,7 +454,7 @@ impl OwnedInference {
             lsm: revision,
             payload: self.generations.at(u64::from(batch)).copy.clone(),
         };
-        let charge = executor.charge_nothing(MemoryClass::Bulk);
+        let charge = executor.charge_nothing(nervix_execution::DataKind::Quiesce);
         ReplicatedInferencerState::new(
             self.placement.clone(),
             Some((copy, charge)),
@@ -499,9 +499,15 @@ impl OwnedInference {
         };
         let checkpoint =
             StoredBranchCheckpoint::new(checkpoint).assured("the listed copy has a size");
+        let room = self
+            .runtime
+            .snapshot_staging()
+            .reserve(checkpoint.stored_bytes())
+            .await
+            .assured("the staging area holds the stored copy");
         CapturedInferencer::stored(
             checkpoint,
-            &self.runtime,
+            room,
             self.runtime.executor(),
             self.generations.0.snapshot_bytes,
         )

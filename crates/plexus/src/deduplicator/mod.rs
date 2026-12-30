@@ -24,9 +24,9 @@ use crate::{
         alter_op_separator, alter_processor_operation, completion_context, completion_tokens,
         deduplicator_name, deduplicator_ref, duration_lit, error_arms, filter_where_clause,
         flushed_processor_outputs, from_relay_clauses, if_not_exists_clause, into_parse_error, kw,
-        kw_phrase2, kw_phrase3, lex_input, materialized_state_dependencies, node_parametrization,
-        processor_key, processor_key_completion, relay_ref, suggest_from, suggestions_from_errors,
-        tok,
+        kw_phrase2, kw_phrase3, lex_input, materialized_state_dependencies, memory_request,
+        node_parametrization, processor_key, processor_key_completion, relay_ref, suggest_from,
+        suggestions_from_errors, tok,
     },
 };
 
@@ -95,6 +95,7 @@ pub fn create_deduplicator_parser<'src>()
             .boxed()
             .then(node_parametrization())
             .then(materialized_state_dependencies())
+            .then(memory_request())
             .then(error_arms().then(flushed_processor_outputs()))
             .map(
                 |(
@@ -102,20 +103,24 @@ pub fn create_deduplicator_parser<'src>()
                         (
                             (
                                 (
-                                    ((((if_not_exists, name), from_input), mode), filter_where),
-                                    deduplicate_on,
+                                    (
+                                        ((((if_not_exists, name), from_input), mode), filter_where),
+                                        deduplicate_on,
+                                    ),
+                                    max_time,
                                 ),
-                                max_time,
+                                parametrized_by,
                             ),
-                            parametrized_by,
+                            materialized_state,
                         ),
-                        materialized_state,
+                        memory_request,
                     ),
                     (error_arms, outputs),
                 )| {
                     CreateStatement::new(
                         CreateDeduplicator {
                             labels: Default::default(),
+                            memory_request,
                             name,
                             from: from_input,
                             output_routes: outputs,

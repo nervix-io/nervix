@@ -7,7 +7,8 @@
 //!   connector reads and commits them through its host handle, that a registration for the next
 //!   change of its partitions completes only once a revision the node installs changes them, that
 //!   a rebind hands exactly the unit that runs on them its next originator, and that a stop waits
-//!   for the replica of a unit this node owns and never for that of a unit it lost.
+//!   for the replica of a unit this node owns unless the unit or its domain was dropped, the
+//!   schedule took the unit from this node, or an enforced stop ended its domain.
 //! - **Depends on.** The production composition path, the replicated offset state, a loopback
 //!   cluster of one node, the composing-node fixture and the scripted connector.
 //! - **Must not know.** Broker drivers, relays, or how a schedule places a unit.
@@ -238,6 +239,10 @@ struct UnitWaitingForItsReplica {
 
 impl UnitWaitingForItsReplica {
     async fn start() -> Self {
+        Self::start_in_mode(FakeMode::AckSequential).await
+    }
+
+    async fn start_in_mode(mode: FakeMode) -> Self {
         let mut node = ComposingNode::resolving().await;
         let offsets = node.offsets();
         offsets.learn_history(OWNED);
@@ -251,13 +256,15 @@ impl UnitWaitingForItsReplica {
             partition: 0,
         });
         let plan = Plan::opening(connector)
-            .in_mode(FakeMode::AckSequential)
+            .in_mode(mode)
             .committing_through(originator);
         node.start_copy(plan).await;
-        let delivered = timeout(PATIENCE, node.delivered(1))
-            .await
-            .expect("the unit delivers its record");
-        assert_eq!(delivered, [1]);
+        if mode != FakeMode::NoAck {
+            let delivered = timeout(PATIENCE, node.delivered(1))
+                .await
+                .expect("the unit delivers its record");
+            assert_eq!(delivered, [1]);
+        }
         timeout(PATIENCE, async {
             while offsets.recorded() != Some(2) {
                 nervix_primitives::task::consume_budget().await;
@@ -271,14 +278,17 @@ impl UnitWaitingForItsReplica {
 
     /// Stops the unit, which this node lost. A stop that waited for the replica would keep the node
     /// from applying any later schedule.
-    async fn ends_unconfirmed(mut self) {
+    async fn ends_unconfirmed(self) {
         timeout(PATIENCE, self.node.stop_copy())
             .await
             .expect("a stop never waits for the replica of a unit its node lost");
+        self.assert_ended_unconfirmed();
+    }
 
+    fn assert_ended_unconfirmed(mut self) {
         assert!(
             self.node.delivered_now().is_empty(),
-            "the unit delivers nothing again beside its next owner"
+            "the unit delivers nothing again after ending unconfirmed"
         );
         let observations = self.observations.lock();
         assert_eq!(observations.read, [1]);
@@ -359,6 +369,151 @@ async fn a_closing_unit_another_node_took_over_commits_only_what_its_replica_hol
     assert!(matches!(
         refused.downcast_ref::<StateReplicationError>(),
         Some(StateReplicationError::Superseded { .. })
+    ));
+
+    bound.confirm("node-2", 2);
+    timeout(PATIENCE, offsets.commit(next_offset(2)))
+        .await
+        .expect("the replica is not waited for")
+        .assured("the replica holds the position");
+}
+
+/// A dropped ingestor's replicas may already have withdrawn their copies, and nobody reads on from
+/// its position, so `DROP INGESTOR` ends the unit without waiting for replica confirmation, both
+/// when this node still owns it and after the schedule drops its lineage entry.
+#[nervix_primitives::test]
+async fn a_drop_ends_a_unit_its_node_owns_while_it_waits_for_its_replica() {
+    for forget_lineage in [false, true] {
+        let waiting = UnitWaitingForItsReplica::start().await;
+        if forget_lineage {
+            waiting.node.offsets().forget_history();
+        }
+        timeout(PATIENCE, waiting.node.drop_copy())
+            .await
+            .expect("DROP INGESTOR never waits for the dropped unit's replica");
+        waiting.assert_ended_unconfirmed();
+    }
+}
+
+/// Dropping the whole domain ends every running unit without waiting for its replicas.
+#[nervix_primitives::test]
+async fn a_domain_drop_ends_a_unit_its_node_owns_while_it_waits_for_its_replica() {
+    let waiting = UnitWaitingForItsReplica::start().await;
+    waiting.node.offsets().forget_history();
+    timeout(
+        PATIENCE,
+        waiting.node.runtime.stop_domain_ingestors_for(
+            &waiting.node.domain,
+            RouteStop::FinishWithDomain,
+            waiting.node.runtime.graceful_task_stop(),
+            IngestorUnitStop::Dropped,
+        ),
+    )
+    .await
+    .expect("DROP DOMAIN never waits for a dropped domain unit's replica");
+    waiting.assert_ended_unconfirmed();
+}
+
+/// A closing dropped unit rejects unconfirmed commits with [`StateReplicationError::Dropped`] and
+/// still treats a position its replica already holds as confirmed.
+#[nervix_primitives::test]
+async fn a_closing_dropped_unit_commits_only_what_its_replica_holds() {
+    let node = ComposingNode::resolving().await;
+    let bound = node.offsets();
+    bound.learn_history(OWNED);
+    let originator = bound.bind_confirmed_by("node-2");
+    let start = node.compose(plan().committing_through(originator)).await;
+    let offsets = reached(&start);
+    node.run(&start);
+    node.drop_copy().await;
+
+    let refused = timeout(PATIENCE, offsets.commit(next_offset(1)))
+        .await
+        .expect("a commit of a dropped unit waits for no replica")
+        .err()
+        .assured("no replica holds the position");
+    assert_eq!(
+        *refused.current_context(),
+        DomainOffsetError::Commit {
+            connector: ConnectorKind::ZeroMq
+        }
+    );
+    assert!(matches!(
+        refused.downcast_ref::<StateReplicationError>(),
+        Some(StateReplicationError::Dropped { .. })
+    ));
+
+    bound.confirm("node-2", 2);
+    timeout(PATIENCE, offsets.commit(next_offset(2)))
+        .await
+        .expect("the replica is not waited for")
+        .assured("the replica holds the position");
+}
+
+/// Once `STOP ENFORCE AFTER` reaches its deadline, the stop ends a unit this node still owns
+/// without waiting for a lost replica, in both `MODE NO ACK` and `MODE ACK SEQUENTIAL`, and also
+/// on a returning node that applies the enforced stop after its report was committed.
+#[nervix_primitives::test]
+async fn an_enforced_stop_ends_a_unit_its_node_owns_while_it_waits_for_its_replica() {
+    for (mode, after_report) in [
+        (FakeMode::NoAck, false),
+        (FakeMode::AckSequential, false),
+        (FakeMode::AckSequential, true),
+    ] {
+        let waiting = UnitWaitingForItsReplica::start_in_mode(mode).await;
+        if after_report {
+            waiting.node.end_by_an_enforced_stop_after_report();
+        } else {
+            waiting.node.end_by_an_enforced_stop();
+        }
+        timeout(
+            PATIENCE,
+            waiting.node.runtime.stop_domain_ingestors(
+                &waiting.node.domain,
+                RouteStop::Now,
+                waiting.node.runtime.graceful_task_stop(),
+            ),
+        )
+        .await
+        .expect("an enforced stop never waits for a lost replica");
+        waiting.assert_ended_unconfirmed();
+    }
+}
+
+/// A closing unit ended by an enforced stop rejects unconfirmed commits with
+/// [`StateReplicationError::StopEnforced`] and keeps a position its replica already holds.
+#[nervix_primitives::test]
+async fn a_closing_unit_an_enforced_stop_ended_commits_only_what_its_replica_holds() {
+    let node = ComposingNode::resolving().await;
+    let bound = node.offsets();
+    bound.learn_history(OWNED);
+    let originator = bound.bind_confirmed_by("node-2");
+    let start = node.compose(plan().committing_through(originator)).await;
+    let offsets = reached(&start);
+    node.run(&start);
+    node.end_by_an_enforced_stop();
+    node.runtime
+        .stop_domain_ingestors(
+            &node.domain,
+            RouteStop::Now,
+            node.runtime.graceful_task_stop(),
+        )
+        .await;
+
+    let refused = timeout(PATIENCE, offsets.commit(next_offset(1)))
+        .await
+        .expect("a commit of an enforced-stopped unit waits for no replica")
+        .err()
+        .assured("no replica holds the position");
+    assert_eq!(
+        *refused.current_context(),
+        DomainOffsetError::Commit {
+            connector: ConnectorKind::ZeroMq
+        }
+    );
+    assert!(matches!(
+        refused.downcast_ref::<StateReplicationError>(),
+        Some(StateReplicationError::StopEnforced { .. })
     ));
 
     bound.confirm("node-2", 2);

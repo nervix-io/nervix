@@ -1,0 +1,48 @@
+BEGIN;
+
+// The graph of the missed-rows scenario: a relay that keeps the last reading of every branch as its
+// row, under a parametrizer whose branches lie where their producer writes them.
+//
+// The list of a new partition goes to the node that has most relays of that partition, and its state
+// replica to the next one. Nothing uses the two spare relays. With them the node that is to own the list
+// has two relays of the partition, and the node that keeps the rows has one.
+
+CREATE SCHEMA kept_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  value I64
+);
+CREATE SCHEMA kept_key (
+  branch_name STRING
+);
+
+CREATE WIRE JSON SCHEMA kept_record_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  value INTEGER
+);
+CREATE WIRE JSON CODEC kept_record_json
+  FROM WIRE SCHEMA kept_record_wire
+  TO SCHEMA kept_record;
+
+CREATE PARAMETRIZER by_kept_key SCHEMA kept_key TTL 1h PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY kept_rows SCHEMA kept_record PARAMETRIZED BY by_kept_key CAPACITY 16 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY kept_first_spare SCHEMA kept_record PARAMETRIZED BY by_kept_key CAPACITY 16;
+CREATE RELAY kept_second_spare SCHEMA kept_record PARAMETRIZED BY by_kept_key CAPACITY 16;
+
+CREATE KAFKA CLIENT kept_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+
+CREATE KAFKA TOPIC INGESTOR kept_in
+  FROM kept_source TOPIC 'chaos_missed_rows_input' OFFSET BY CONSUMER GROUP 'chaos_missed_rows' START AT EARLIEST MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING kept_record_json
+  TO kept_rows
+    INHERIT ALL
+    PARAMETRIZED BY by_kept_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+COMMIT;

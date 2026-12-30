@@ -846,14 +846,15 @@ impl IngestorRouteRuntime {
         );
         let force_flush = runtime_handle.force_flush_participant(&domain, quiesce.counters());
         let executor = runtime_handle.unit_executor(&quiesce.counters());
+        let held = super::held_batches::HeldBatchLine::of(
+            &executor,
+            nervix_models::HeldMemoryHolder::Buffers,
+        );
         let task = nervix_primitives::task::spawn(
             IngestorRouteTask {
                 executor,
                 remote_ack_timing: runtime_handle.remote_ack_timing().clone(),
-                held: super::held_batches::HeldBatchLine::of(
-                    runtime_handle.executor(),
-                    nervix_models::HeldMemoryHolder::Buffers,
-                ),
+                held,
                 runtime_handle,
                 domain,
                 ingestor,

@@ -26,9 +26,9 @@ Feature: Altering schemas on a running domain
 
       CREATE ZEROMQ CLIENT running_event_sink
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
 
       CREATE VHOST edge http-{{test_id}}-alter.example.com;
@@ -108,9 +108,9 @@ Feature: Altering schemas on a running domain
 
       CREATE ZEROMQ CLIENT timeout_sink
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
       CREATE VHOST timeout_edge http-{{test_id}}-alter-timeout.example.com;
       CREATE HTTP ENDPOINT timeout_ingress
@@ -193,9 +193,9 @@ Feature: Altering schemas on a running domain
 
       CREATE ZEROMQ CLIENT drain_sink
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
       CREATE VHOST drain_edge http-{{test_id}}-alter-drain.example.com;
       CREATE HTTP ENDPOINT drain_ingress
@@ -399,9 +399,9 @@ Feature: Altering schemas on a running domain
 
       CREATE ZEROMQ CLIENT rollback_sink
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
 
       CREATE VHOST rollback_edge http-{{test_id}}-rollback.example.com;

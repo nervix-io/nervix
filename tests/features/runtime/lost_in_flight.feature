@@ -48,16 +48,16 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
         FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
-        'protocol' = 'tcp',
-        'addr' = '{{syslog_ingest_addr}}'
-      } INGESTOR { 'max_connections' = '64', 'max_message_size' = '16777216' };
+        protocol = 'tcp',
+        addr = '{{syslog_ingest_addr}}'
+      } INGESTOR { max_connections = '64', max_message_size = '16777216' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO received_events SET branch = message.branch, record = message.record UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_cut}}'
+        protocol = 'tcp', addr = '{{syslog_cut}}'
       };
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -140,16 +140,16 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
         FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
-        'protocol' = 'tcp',
-        'addr' = '{{syslog_ingest_addr}}'
-      } INGESTOR { 'max_connections' = '64', 'max_message_size' = '16777216' };
+        protocol = 'tcp',
+        addr = '{{syslog_ingest_addr}}'
+      } INGESTOR { max_connections = '64', max_message_size = '16777216' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO received_events SET branch = message.branch, record = message.record UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_cut}}'
+        protocol = 'tcp', addr = '{{syslog_cut}}'
       };
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -229,16 +229,16 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
         FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
-        'protocol' = 'tcp',
-        'addr' = '{{syslog_ingest_addr}}'
-      } INGESTOR { 'max_connections' = '64', 'max_message_size' = '16777216' };
+        protocol = 'tcp',
+        addr = '{{syslog_ingest_addr}}'
+      } INGESTOR { max_connections = '64', max_message_size = '16777216' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO received_events SET branch = message.branch, record = message.record UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_cut}}'
+        protocol = 'tcp', addr = '{{syslog_cut}}'
       };
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT FAIL
@@ -296,7 +296,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (host string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE SYSLOG CLIENT forwarder CONFIG { 'protocol' = '<protocol>', 'addr' = '127.0.0.1:5514' };
+      CREATE SYSLOG CLIENT forwarder CONFIG { protocol = '<protocol>', addr = '127.0.0.1:5514' };
       """
     When these Plexus commands fail
       """
@@ -326,7 +326,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (host string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE SYSLOG CLIENT forwarder CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:5514' };
+      CREATE SYSLOG CLIENT forwarder CONFIG { protocol = 'udp', addr = '127.0.0.1:5514' };
       """
     When these Plexus commands fail
       """
@@ -355,8 +355,8 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (host string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE SYSLOG CLIENT datagrams CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:5514' };
-      CREATE SYSLOG CLIENT stream CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5515' };
+      CREATE SYSLOG CLIENT datagrams CONFIG { protocol = 'udp', addr = '127.0.0.1:5514' };
+      CREATE SYSLOG CLIENT stream CONFIG { protocol = 'tcp', addr = '127.0.0.1:5515' };
       CREATE SYSLOG COLLECTOR EMITTER moving FROM events TO datagrams
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
         FLUSH IMMEDIATE;

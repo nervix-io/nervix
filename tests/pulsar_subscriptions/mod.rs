@@ -67,7 +67,7 @@ async fn create_pulsar_domain_graph(world: &mut ScenarioWorld, max_message_size:
             CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
             CREATE RELAY output SCHEMA item UNPARAMETRIZED;
             CREATE PULSAR CLIENT broker
-              CONFIG {{ 'addr' = '{addr}', 'max_message_size' = {max_message_size} }};
+              CONFIG {{ addr = '{addr}', max_message_size = {max_message_size} }};
             START;
             "#
         ),

@@ -448,7 +448,7 @@ async fn a_claimant_whose_partition_began_the_key_anew_takes_no_branch_of_the_fo
         .node_tasks
         .insert(holder, scheduled_unit_without_reads(commands, task));
 
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     assert!(
         claims.admit(&beta, 20).is_none(),
         "the record waits until the unit knows where its key lies"
@@ -735,7 +735,7 @@ async fn a_third_partition_takes_no_branch_belonging_to_the_second_when_the_hold
         .node_tasks
         .insert(holder, scheduled_unit_without_reads(commands, task));
 
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
     assert!(
         claims.admit(&beta_third, 20).is_none(),
         "the record waits until the unit knows where its key lies"

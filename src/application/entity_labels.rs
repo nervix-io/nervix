@@ -27,7 +27,7 @@ use super::{
     command_result::CommandResult,
     model_mutation::{command_error, command_ok},
     session_service::SessionServiceImpl,
-    transaction::InspectingSession,
+    transaction::{InspectingSession, MemoryCheck},
 };
 
 #[derive(Debug, Error)]
@@ -134,8 +134,8 @@ impl SessionServiceImpl {
             .plan_transaction_statements_against(
                 &statements,
                 &references,
-                0,
                 true,
+                MemoryCheck::Skipped,
                 snapshot.control,
                 |models, resources| match &entity {
                     EntityLabelOwner::Model(model) => {

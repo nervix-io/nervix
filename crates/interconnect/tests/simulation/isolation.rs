@@ -16,7 +16,9 @@ use std::{
 
 use error_stack::Report;
 use futures_util::{StreamExt as _, future::join_all, stream};
-use nervix_execution::{CpuPermitCounts, ExecutionConfig, ExecutorSnapshot, MemoryBudgets};
+use nervix_execution::{
+    CpuPermitCounts, DataLimits, ExecutionConfig, ExecutorSnapshot, OperationLimits,
+};
 use nervix_interconnect::{
     ConnectionDirection, IncomingByteStream, InterconnectStreamRequest, ReceivedEnvelope,
     RelayAdmissionDecision, RelayAdmissionStatus, StreamHandlerError, StreamingResponse,
@@ -48,8 +50,7 @@ const ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER: usize = 1;
 /// the stalled peer's shared stream and the acknowledgement stream to the healthy peer.
 const MANAGEMENT_STREAMS_AFTER_HEALTHY_EXCHANGE: usize =
     SHARED_MANAGEMENT_STREAMS + ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER;
-/// How many bulk receive windows the stalled peer's budget backs, bounding its concurrent
-/// `Bulk::Transfer` streams to two so a third resource stream must wait.
+/// How many concurrent receive windows fit the stalled peer's Data and transfer extra.
 const STALLED_BULK_TRANSFER_STREAMS: usize = 2;
 /// Shared bulk requests one burst sends to a peer whose bulk connection has one shared stream.
 const BURST_REQUESTS: usize = 11;
@@ -187,22 +188,30 @@ impl InterconnectStreamRequest for ResourceStream {
 }
 
 /// Permit counts fixed independently of the machine, so every replay admits the same jobs.
-fn executor(bulk_window: Option<ByteUnit>) -> Executor {
-    let mut budgets = MemoryBudgets::default();
-    if let Some(bulk_window) = bulk_window {
-        budgets.bulk_window = bulk_window;
-    }
-    Executor::new(ExecutionConfig {
+fn executor(stalled_reader: bool) -> Executor {
+    let mut config = ExecutionConfig {
         permits: CpuPermitCounts {
             data_path: NonZeroUsize::MIN,
             password: NonZeroUsize::MIN,
             control: NonZeroUsize::MIN,
         },
         connector_blocking_permits: Some(NonZeroUsize::MIN),
-        budgets,
         ..ExecutionConfig::default()
-    })
-    .assured("the fixture keeps valid budgets and operation limits")
+    };
+    if stalled_reader {
+        config.data = DataLimits {
+            data: ByteUnit::Mebibyte(1),
+            transfer_extra: ByteUnit::Kibibyte(1536),
+            ..config.data
+        };
+        config.limits = OperationLimits {
+            relay_encoded_bytes: ByteUnit::Kibibyte(128),
+            relay_decoded_bytes: ByteUnit::Kibibyte(128),
+            relay_scratch_bytes: ByteUnit::Kibibyte(64),
+            ..config.limits
+        };
+    }
+    Executor::new(config).assured("the fixture keeps valid budgets and operation limits")
 }
 
 async fn bind_host(
@@ -292,8 +301,6 @@ impl HostBounds {
         for budget in [
             executor.management_memory,
             executor.commands_memory,
-            executor.bulk_memory,
-            executor.bulk_window_memory,
             executor.credentials_memory,
         ] {
             assert!(
@@ -389,8 +396,6 @@ impl Observation {
         for budget in [
             executor.management_memory,
             executor.commands_memory,
-            executor.bulk_memory,
-            executor.bulk_window_memory,
             executor.credentials_memory,
         ] {
             assert_eq!(budget.reserved_bytes, 0, "{host}: {self:?}");
@@ -665,9 +670,9 @@ impl PeerHost {
             .as_u64()
             .checked_mul(streams)
             .assured("fixture stream windows are small");
-        assert_eq!(
-            observation.executor.bulk_window_memory.reserved_bytes, windows,
-            "every unread stream backs exactly its one window"
+        assert!(
+            observation.executor.data.total_bytes >= windows,
+            "every unread stream backs its full window"
         );
         assert_eq!(
             observation.pending(ConnectionDirection::Outbound, RequestSubquota::Transfer),
@@ -749,8 +754,8 @@ impl PeerHost {
             observation.pending(ConnectionDirection::Outbound, RequestSubquota::Transfer),
             0
         );
-        assert_eq!(observation.executor.bulk_memory.reserved_bytes, 0);
-        assert_eq!(observation.executor.bulk_window_memory.reserved_bytes, 0);
+        assert_eq!(observation.executor.commands_memory.reserved_bytes, 0);
+        assert_eq!(observation.executor.data.total_bytes, 0);
         self.trace.record(
             self.name,
             format!(
@@ -1182,8 +1187,8 @@ impl HubHost {
             .assured("an uncontended bulk request completes");
         self.wait_until("the warm-up bulk stream to close", |observation| {
             observation.leased(PoolClass::Bulk) == 0
-                && observation.executor.bulk_memory.reserved_bytes
-                    == before.executor.bulk_memory.reserved_bytes
+                && observation.executor.commands_memory.reserved_bytes
+                    == before.executor.commands_memory.reserved_bytes
         })
         .await;
 
@@ -1233,10 +1238,10 @@ impl HubHost {
             answered.executor.data_path.admitted, before.executor.data_path.admitted,
             "small requests and their answers take no data-path permit: {answered:?}"
         );
-        let bulk_before = before.executor.bulk_memory.reserved_bytes;
+        let bulk_before = before.executor.commands_memory.reserved_bytes;
         self.wait_until("the bulk class drained", |observation| {
             observation.leased(PoolClass::Bulk) == 0
-                && observation.executor.bulk_memory.reserved_bytes == bulk_before
+                && observation.executor.commands_memory.reserved_bytes == bulk_before
         })
         .await;
         self.trace.record(
@@ -1267,7 +1272,7 @@ impl HubHost {
         );
         let before = self.observe();
         let sent_before = before.bulk_sent();
-        let bulk_before = before.executor.bulk_memory.reserved_bytes;
+        let bulk_before = before.executor.data.total_bytes;
         let sent_after = |streams: u64| {
             let windows = window
                 .checked_mul(streams)
@@ -1310,13 +1315,13 @@ impl HubHost {
         let first = self
             .wait_until(
                 "the first unread stream to hold only the chunk its window refused",
-                |observation| observation.executor.bulk_memory.reserved_bytes < unsettled(1),
+                |observation| observation.executor.data.total_bytes < unsettled(1),
             )
             .await;
         let per_stream = first
             .executor
-            .bulk_memory
-            .reserved_bytes
+            .data
+            .total_bytes
             .checked_sub(bulk_before)
             .assured("the stalled stream adds its charge");
         assert!(
@@ -1344,7 +1349,7 @@ impl HubHost {
             .assured("two stream charges are small");
         self.wait_until(
             "both unread streams to hold only the chunks their windows refused",
-            |observation| observation.executor.bulk_memory.reserved_bytes == both_streams,
+            |observation| observation.executor.data.total_bytes == both_streams,
         )
         .await;
         self.trace.record(
@@ -1383,7 +1388,7 @@ impl HubHost {
             "a stalled stream ended on a live connection: {held:?}"
         );
         assert_eq!(
-            held.executor.bulk_memory.reserved_bytes, both_streams,
+            held.executor.data.total_bytes, both_streams,
             "a stalled stream returned its memory on a live connection: {held:?}"
         );
         self.trace.record(
@@ -1403,7 +1408,7 @@ impl HubHost {
             "both read streams to return their admission and memory",
             |observation| {
                 observation.pending(ConnectionDirection::Inbound, RequestSubquota::Transfer) == 0
-                    && observation.executor.bulk_memory.reserved_bytes == bulk_before
+                    && observation.executor.data.total_bytes == bulk_before
             },
         )
         .await;
@@ -1672,24 +1677,15 @@ struct PeerPlan {
 
 impl PeerPlan {
     async fn start(self) -> Result<(), io::Error> {
-        let bulk_window = (self.name == STALLED).then(|| {
-            let window = TransportOptions::default()
-                .peer_receive
-                .unwrap_or_default()
-                .bulk_window_bytes
-                .value()
-                .as_u64();
-            let streams = u64::try_from(STALLED_BULK_TRANSFER_STREAMS)
-                .assured("fixture stream counts fit u64");
-            ByteUnit::Byte(
-                window
-                    .checked_mul(streams)
-                    .assured("fixture bulk window budget fits u64"),
-            )
-        });
-        let executor = executor(bulk_window);
+        let executor = executor(self.name == STALLED);
         let (transport, incoming) =
             bind_host(self.name, self.credentials, self.seed, executor.clone()).await;
+        if self.name == STALLED {
+            assert_eq!(
+                transport.bulk_transfer_stream_capacity(),
+                STALLED_BULK_TRANSFER_STREAMS,
+            );
+        }
         transport
             .register_handler::<LivenessRequest, _, _>(|context, _| async move {
                 LivenessResponse {
@@ -1765,7 +1761,7 @@ struct HubPlan {
 
 impl HubPlan {
     async fn start(self) -> Result<(), io::Error> {
-        let executor = executor(None);
+        let executor = executor(false);
         let (transport, incoming) =
             bind_host(HUB, self.credentials, self.seed, executor.clone()).await;
         let stalled_connector = executor.connector_blocking_permit().await;
@@ -1822,7 +1818,7 @@ impl HubPlan {
                     // bulk memory shows exactly what the stream holds in flight.
                     let produced = stream::iter(0..count).map(move |_| {
                         executor
-                            .try_charge_owned(MemoryClass::Bulk, vec![7_u8; STREAM_CHUNK_BYTES])
+                            .try_charge_owned(DataKind::Transfer, vec![7_u8; STREAM_CHUNK_BYTES])
                             .map_err(StreamHandlerError::with_cause)
                     });
                     Ok(StreamingResponse::new(STREAM_BYTES, produced))

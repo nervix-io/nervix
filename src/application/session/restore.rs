@@ -22,7 +22,7 @@ use nervix_client_wire::{
     RequestId, RestoreDisposition, RestoreFrame, RestoreMessage, RestoreReply,
     RestoreUploadFailure, VerifiedFrame,
 };
-use nervix_models::{Statement, UserName};
+use nervix_models::Statement;
 use nervix_plexus::client_statement::ClientStatement;
 
 use super::outcome::command_outcome;
@@ -63,7 +63,7 @@ fn upload_failure(refusal: &StagingRefusal) -> RestoreUploadFailure {
             RestoreUploadFailure::SizeMismatch
         }
         StagingRefusal::DigestMismatch => RestoreUploadFailure::DigestMismatch,
-        StagingRefusal::TooLarge { .. } | StagingRefusal::StagingFull { .. } => {
+        StagingRefusal::TooLarge { .. } | StagingRefusal::NoRoomInTime { .. } => {
             RestoreUploadFailure::QuotaExceeded
         }
         StagingRefusal::StagingFailed => RestoreUploadFailure::StagingFailed,
@@ -75,8 +75,9 @@ impl SessionServiceImpl {
     /// returned as the transport's own error; everything else is answered with a reply.
     pub(in crate::application) async fn serve_restore<S, E>(
         &self,
-        user: UserName,
+        authentication: &nervix_consensus::UserAuthentication,
         mut frames: S,
+        revoked: fn() -> E,
     ) -> Result<RestoreReply, E>
     where
         S: Stream<Item = Result<VerifiedFrame<RestoreFrame>, E>> + Unpin + Send,
@@ -143,7 +144,9 @@ impl SessionServiceImpl {
             archive: start.archive,
         };
         let parts = frames.map(|item| item.map(restore_part));
-        let answer = self.serve_restore_stream(user, request, parts).await?;
+        let answer = self
+            .serve_restore_stream(authentication, request, parts, revoked)
+            .await?;
         let disposition = match answer {
             RestoreAnswer::Outcome(response) => {
                 RestoreDisposition::Outcome(Box::new(command_outcome(reference, *response)))

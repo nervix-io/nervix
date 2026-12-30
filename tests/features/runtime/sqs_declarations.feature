@@ -13,11 +13,11 @@ Feature: SQS queue declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:1',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret',
-        'timeout_ms' = '5000'
+        endpoint = 'http://127.0.0.1:1',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret',
+        timeout_ms = '5000'
       };
       """
     When these Plexus commands are executed on the leader node
@@ -87,10 +87,10 @@ Feature: SQS queue declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:1',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret'
+        endpoint = 'http://127.0.0.1:1',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret'
       };
       """
     When these Plexus commands fail
@@ -126,10 +126,10 @@ Feature: SQS queue declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:1',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret'
+        endpoint = 'http://127.0.0.1:1',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret'
       };
       """
     When these Plexus commands are executed on the leader node
@@ -163,10 +163,10 @@ Feature: SQS queue declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:1',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret'
+        endpoint = 'http://127.0.0.1:1',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret'
       };
       """
     When these Plexus commands fail
@@ -201,10 +201,10 @@ Feature: SQS queue declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:1',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret'
+        endpoint = 'http://127.0.0.1:1',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret'
       };
       """
     When these Plexus commands fail
@@ -242,10 +242,10 @@ Feature: SQS queue declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:1',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret'
+        endpoint = 'http://127.0.0.1:1',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret'
       };
       """
     When these Plexus commands fail
@@ -302,21 +302,21 @@ Feature: SQS queue declarations
       """
 
     Examples:
-      | cluster_size | config                                                                                                                                                             | expected                                                                                  |
-      | 1            | 'region' = 'eu-west-1', 'access_key_id' = 'declaration-key', 'secret_access_key' = 'declaration-secret'                                                            | missing required client config key 'endpoint'                                             |
-      | 3            | 'region' = 'eu-west-1', 'access_key_id' = 'declaration-key', 'secret_access_key' = 'declaration-secret'                                                            | missing required client config key 'endpoint'                                             |
-      | 1            | 'endpoint' = 'http://127.0.0.1:1', 'access_key_id' = 'declaration-key', 'secret_access_key' = 'declaration-secret'                                                 | missing required client config key 'region'                                               |
-      | 3            | 'endpoint' = 'http://127.0.0.1:1', 'access_key_id' = 'declaration-key', 'secret_access_key' = 'declaration-secret'                                                 | missing required client config key 'region'                                               |
-      | 1            | 'endpoint' = 'http://127.0.0.1:1', 'region' = 'eu-west-1', 'secret_access_key' = 'declaration-secret'                                                              | missing required client config key 'access_key_id'                                        |
-      | 3            | 'endpoint' = 'http://127.0.0.1:1', 'region' = 'eu-west-1', 'secret_access_key' = 'declaration-secret'                                                              | missing required client config key 'access_key_id'                                        |
-      | 1            | 'endpoint' = 'http://127.0.0.1:1', 'region' = 'eu-west-1', 'access_key_id' = 'declaration-key'                                                                     | missing required client config key 'secret_access_key'                                    |
-      | 3            | 'endpoint' = 'http://127.0.0.1:1', 'region' = 'eu-west-1', 'access_key_id' = 'declaration-key'                                                                     | missing required client config key 'secret_access_key'                                    |
-      | 1            | 'endpoint' = 'ftp://127.0.0.1:1', 'region' = 'eu-west-1', 'access_key_id' = 'declaration-key', 'secret_access_key' = 'declaration-secret'                          | invalid client config key 'endpoint': expected URL                                        |
-      | 3            | 'endpoint' = 'ftp://127.0.0.1:1', 'region' = 'eu-west-1', 'access_key_id' = 'declaration-key', 'secret_access_key' = 'declaration-secret'                          | invalid client config key 'endpoint': expected URL                                        |
-      | 1            | 'endpoint' = 'http://127.0.0.1:1', 'region' = 'eu-west-1', 'access_key_id' = 'declaration-key', 'secret_access_key' = 'declaration-secret', 'timeout_ms' = 'soon'  | invalid client config key 'timeout_ms': expected positive, schedulable whole milliseconds |
-      | 3            | 'endpoint' = 'http://127.0.0.1:1', 'region' = 'eu-west-1', 'access_key_id' = 'declaration-key', 'secret_access_key' = 'declaration-secret', 'timeout_ms' = 'soon'  | invalid client config key 'timeout_ms': expected positive, schedulable whole milliseconds |
-      | 1            | 'endpoint' = 'http://127.0.0.1:1', 'region' = 'eu-west-1', 'access_key_id' = 'declaration-key', 'secret_access_key' = 'declaration-secret', 'regoin' = 'eu-west-1' | unknown client config key 'regoin'                                                        |
-      | 3            | 'endpoint' = 'http://127.0.0.1:1', 'region' = 'eu-west-1', 'access_key_id' = 'declaration-key', 'secret_access_key' = 'declaration-secret', 'regoin' = 'eu-west-1' | unknown client config key 'regoin'                                                        |
+      | cluster_size | config                                                                                                                                                     | expected                                                                                  |
+      | 1            | region = 'eu-west-1', access_key_id = 'declaration-key', secret_access_key = 'declaration-secret'                                                          | missing required client config key 'endpoint'                                             |
+      | 3            | region = 'eu-west-1', access_key_id = 'declaration-key', secret_access_key = 'declaration-secret'                                                          | missing required client config key 'endpoint'                                             |
+      | 1            | endpoint = 'http://127.0.0.1:1', access_key_id = 'declaration-key', secret_access_key = 'declaration-secret'                                               | missing required client config key 'region'                                               |
+      | 3            | endpoint = 'http://127.0.0.1:1', access_key_id = 'declaration-key', secret_access_key = 'declaration-secret'                                               | missing required client config key 'region'                                               |
+      | 1            | endpoint = 'http://127.0.0.1:1', region = 'eu-west-1', secret_access_key = 'declaration-secret'                                                            | missing required client config key 'access_key_id'                                        |
+      | 3            | endpoint = 'http://127.0.0.1:1', region = 'eu-west-1', secret_access_key = 'declaration-secret'                                                            | missing required client config key 'access_key_id'                                        |
+      | 1            | endpoint = 'http://127.0.0.1:1', region = 'eu-west-1', access_key_id = 'declaration-key'                                                                   | missing required client config key 'secret_access_key'                                    |
+      | 3            | endpoint = 'http://127.0.0.1:1', region = 'eu-west-1', access_key_id = 'declaration-key'                                                                   | missing required client config key 'secret_access_key'                                    |
+      | 1            | endpoint = 'ftp://127.0.0.1:1', region = 'eu-west-1', access_key_id = 'declaration-key', secret_access_key = 'declaration-secret'                          | invalid client config key 'endpoint': expected URL                                        |
+      | 3            | endpoint = 'ftp://127.0.0.1:1', region = 'eu-west-1', access_key_id = 'declaration-key', secret_access_key = 'declaration-secret'                          | invalid client config key 'endpoint': expected URL                                        |
+      | 1            | endpoint = 'http://127.0.0.1:1', region = 'eu-west-1', access_key_id = 'declaration-key', secret_access_key = 'declaration-secret', timeout_ms = 'soon'    | invalid client config key 'timeout_ms': expected positive, schedulable whole milliseconds |
+      | 3            | endpoint = 'http://127.0.0.1:1', region = 'eu-west-1', access_key_id = 'declaration-key', secret_access_key = 'declaration-secret', timeout_ms = 'soon'    | invalid client config key 'timeout_ms': expected positive, schedulable whole milliseconds |
+      | 1            | endpoint = 'http://127.0.0.1:1', region = 'eu-west-1', access_key_id = 'declaration-key', secret_access_key = 'declaration-secret', 'regoin' = 'eu-west-1' | unknown client config key 'regoin'                                                        |
+      | 3            | endpoint = 'http://127.0.0.1:1', region = 'eu-west-1', access_key_id = 'declaration-key', secret_access_key = 'declaration-secret', 'regoin' = 'eu-west-1' | unknown client config key 'regoin'                                                        |
 
   Scenario Outline: An SQS client carries a session token as a confidential key
     Given a <cluster_size> node nervix cluster is started
@@ -327,17 +327,17 @@ Feature: SQS queue declarations
     When these Plexus commands are executed on the leader node
       """
       CREATE SQS CLIENT session_client CONFIG {
-        'endpoint' = 'http://127.0.0.1:1',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret',
-        'session_token' = 'declaration-session-token'
+        endpoint = 'http://127.0.0.1:1',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret',
+        session_token = 'declaration-session-token'
       };
       SHOW CREATE CLIENT session_client;
       """
     Then the last command output contains
       """
-      'session_token' = '********'
+      session_token = '********'
       """
     And the last command output does not contain
       """
@@ -366,13 +366,13 @@ Feature: SQS queue declarations
       CREATE SQS CLIENT identity_client
       MOUNT sqs_tls VERSION 1
       CONFIG {
-        'endpoint' = 'https://127.0.0.1:1',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret',
-        'tls_ca_file' = '{{ sqs_tls }}/ca.crt',
-        'tls_cert_file' = '{{ sqs_tls }}/tls.crt',
-        'tls_key_file' = '{{ sqs_tls }}/tls.key'
+        endpoint = 'https://127.0.0.1:1',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret',
+        tls_ca_file = '{{ sqs_tls }}/ca.crt',
+        tls_cert_file = '{{ sqs_tls }}/tls.crt',
+        tls_key_file = '{{ sqs_tls }}/tls.key'
       };
       """
     Then the last command error contains
@@ -384,17 +384,17 @@ Feature: SQS queue declarations
       CREATE SQS CLIENT trusting_client
       MOUNT sqs_tls VERSION 1
       CONFIG {
-        'endpoint' = 'https://127.0.0.1:1',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret',
-        'tls_ca_file' = '{{ sqs_tls }}/ca.crt'
+        endpoint = 'https://127.0.0.1:1',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret',
+        tls_ca_file = '{{ sqs_tls }}/ca.crt'
       };
       SHOW CREATE CLIENT trusting_client;
       """
     Then the last command output contains
       """
-      'tls_ca_file' = '{{ sqs_tls }}/ca.crt'
+      tls_ca_file = '{{ sqs_tls }}/ca.crt'
       """
 
     Examples:
@@ -422,11 +422,11 @@ Feature: SQS queue declarations
       CREATE SQS CLIENT untrusting_client
       MOUNT sqs_trust VERSION 1
       CONFIG {
-        'endpoint' = 'https://127.0.0.1:1',
-        'region' = 'eu-west-1',
-        'access_key_id' = 'declaration-key',
-        'secret_access_key' = 'declaration-secret',
-        'tls_ca_file' = '{{ sqs_trust }}/<file>'
+        endpoint = 'https://127.0.0.1:1',
+        region = 'eu-west-1',
+        access_key_id = 'declaration-key',
+        secret_access_key = 'declaration-secret',
+        tls_ca_file = '{{ sqs_trust }}/<file>'
       };
       """
     Then the last command error contains

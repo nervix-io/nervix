@@ -18,11 +18,11 @@ Feature: SQS client transport
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = 'http://{{sqs_peer}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret',
-        'timeout_ms' = 1000
+        endpoint = 'http://{{sqs_peer}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret',
+        timeout_ms = 1000
       };
       CREATE SQS QUEUE INGESTOR sqs_in
         FROM sqs_main QUEUE 'unanswered_{{test_id}}'
@@ -66,10 +66,10 @@ Feature: SQS client transport
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_forwarded_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret'
+        endpoint = '{{sqs_forwarded_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE INGESTOR sqs_in
         FROM sqs_main QUEUE 'contract_in_{{test_id}}' INSTANCES 1
@@ -122,11 +122,11 @@ Feature: SQS client transport
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
-        'endpoint' = '{{sqs_endpoint}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key',
-        'secret_access_key' = 'scenario-secret',
-        'timeout_ms' = 5000
+        endpoint = '{{sqs_endpoint}}',
+        region = 'us-east-1',
+        access_key_id = 'scenario-key',
+        secret_access_key = 'scenario-secret',
+        timeout_ms = 5000
       };
       CREATE SQS QUEUE INGESTOR sqs_in
         FROM sqs_main QUEUE 'proxied_in_{{test_id}}'

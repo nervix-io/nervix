@@ -16,14 +16,14 @@ use std::convert::Infallible;
 
 use crate::{
     ClientResourceMount, CodecProtobufConfig, CodecWireFormat, CreateClientAzureBlob,
-    CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
-    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
-    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
-    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
-    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateInferencer,
-    CreateLookup, CreateSignalingProtocol, CreateVhost, CreateWasmProcessor, Model,
-    RequestedResourceVersion, ResourceName, SignalingProtobufConfig, SignalingWireFormat,
-    VhostTlsResource,
+    CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs, CreateClientHttp,
+    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
+    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
+    CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
+    CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateInferencer, CreateLookup,
+    CreateSignalingProtocol, CreateVhost, CreateWasmProcessor, Model, RequestedResourceVersion,
+    ResourceName, SignalingProtobufConfig, SignalingWireFormat, VhostTlsResource,
 };
 
 /// One stored Model rebuilt with a different version of the resource it binds.
@@ -91,6 +91,8 @@ impl_client_resource_versions! {
     CreateClientSqs {};
     CreateClientSyslog {};
     CreateClientClickHouse { max_requests };
+    CreateClientSnowflake { max_requests };
+    CreateClientElasticsearch { max_requests };
     CreateClientS3 {};
     CreateClientGcs {};
     CreateClientAzureBlob {};
@@ -324,6 +326,7 @@ impl<Version> CreateWasmProcessor<Version> {
         let resource_version = map(&self.resource, self.resource_version)?;
         Ok(CreateWasmProcessor {
             labels: self.labels,
+            memory_request: self.memory_request,
             name: self.name,
             from: self.from,
             output_routes: self.output_routes,

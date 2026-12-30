@@ -121,9 +121,9 @@ async fn a_duplex_opening_a_full_class_cannot_decode_now_waits_and_opens_once_ro
             Ok(DuplexResponses::new(futures_util::stream::empty()))
         })
         .assured("the fresh transport registers one bulk opening handler");
-    let capacity = executor_b.memory(MemoryClass::Bulk).capacity_bytes;
+    let capacity = executor_b.memory(MemoryClass::Commands).capacity_bytes;
     let held = executor_b
-        .try_reserve(MemoryClass::Bulk, capacity)
+        .try_reserve(MemoryClass::Commands, capacity)
         .assured("the fixture holds the whole untouched bulk class");
     let opener = transport_a.clone();
     let opening = nervix_primitives::task::spawn(async move {
@@ -149,7 +149,7 @@ async fn a_duplex_opening_a_full_class_cannot_decode_now_waits_and_opens_once_ro
     }
     transport_a.shutdown(crate::test_teardown_ceiling()).await;
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
-    assert_eq!(executor_b.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor_b.memory(MemoryClass::Commands).reserved_bytes, 0);
 }
 
 /// An opening that can be larger than the window its peer grants a stream.

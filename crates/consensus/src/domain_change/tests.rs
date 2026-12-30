@@ -52,6 +52,7 @@ fn node(raw: &str) -> ClusterNodeName {
 fn relay(raw: &str, owner: &str, replicas: &[&str]) -> NodeSchedule {
     let model = Model::Relay(CreateRelay {
         labels: EntityLabels::default(),
+        memory_request: None,
         name: RelayName::parse(raw).assured("the test relay is an identifier-shaped literal"),
         schema: SchemaName::parse("event").assured("the test schema is a valid literal"),
         buffer: NonZeroUsize::MIN,

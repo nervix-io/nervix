@@ -184,7 +184,7 @@ that record describes.
 
 Archives travel as streamed bulk transfers with an exact declared length, in bounded chunks under
 HTTP/2 flow control, so neither end holds a whole archive in memory. An interrupted transfer is not
-resumed; its retry fetches the archive again from the beginning. Cluster Interconnect defines the bulk pool, its memory-derived transfer streams, and the transfer
+resumed; its retry fetches the archive again from the beginning. Cluster Interconnect defines the bulk traffic pool, its configured stream limit, and the transfer
 subquota in [Traffic And Resource Isolation](./interconnect.md#traffic-and-resource-isolation), and
 the streamed response and its deadlines in [Exchange Forms](./interconnect.md#exchange-forms).
 
@@ -326,9 +326,12 @@ clause. Omitting the clause is a parse error.
 Client CONFIG preflight renders mount templates against the candidate's pinned completed version
 before a standalone mutation or transaction commits, including a resource rebinding that changes a
 client. It checks the rendered schema and readability of Nervix-owned file keys without selecting
-a newer version or contacting the connector's service. Client initialization retains its material
-and network checks at the load boundary above. The [Connector Contract](connector-contract.md)
-defines the shared key schema and offline driver checks.
+a newer version or contacting the connector's service. Some keys take their file only from the
+version the client itself mounts: Elasticsearch's API key and certificate files and Snowflake's
+access token and certificate files. The check follows links and parent components, and it refuses a
+path that leads anywhere else. It also reads what these files hold. Client initialization retains
+its material and network checks at the load boundary above. The [Connector
+Contract](connector-contract.md) defines the shared key schema and offline driver checks.
 
 Registry planning derives typed lookup and WASM resource inputs from each committed schedule. The
 lookup input carries the exact resource identity, version, file path, codec, and key field. The
@@ -447,7 +450,8 @@ sees models that earlier statements of the same transaction create or drop.
    target contributes no change and is reported as `unchanged`.
 5. The rebuilt models pass the same checks as `CREATE`: registry validation of the complete
    candidate graph, and the leader's content checks for each changed VHOST, hash map, signaling
-   protocol, inferencer, and WASM processor against the target version. One failing model rejects the
+   protocol, inferencer, WASM processor and client against the target version. One failing model
+   rejects the
    whole statement, and the error names it, for example
    `INFERENCER '<name>' binding validation failed in domain '<domain>': ...`.
 
@@ -465,8 +469,8 @@ commit.
 
 The remaining content that only a consumer can prove is proven when nodes build the consumers
 from the committed schedule's typed plans: the protobuf sources a codec compiles, and every line of a
-hash-map file. A client mount only needs the version's directory; the connector reads the files it
-names when it uses them. A version that fails during activation fails the command after its models
+hash-map file. A client reads the files its settings name again when it opens, although each was
+checked before the commit. A version that fails during activation fails the command after its models
 were committed, as described in [Failure Semantics And Recovery](#failure-semantics-and-recovery). A
 stopped domain builds its codecs, signaling protocols and hash maps, so an unusable version bound by
 one of its other consumers surfaces when the domain starts.
@@ -559,7 +563,7 @@ sequenceDiagram
     L->>R: assign version 2 (applying)
     L->>L: verify, install, and promote its copy
     L->>R: publish version 2 with the leader's ready replica
-    N->>L: fetch the archive over the bulk class
+    N->>L: fetch the archive over the bulk connection
     N->>N: verify, install, and promote
     N->>L: ready replica for this incarnation
     L->>R: record the replicas, then version 2 completed
@@ -735,7 +739,7 @@ each kind of ending.
 | Command results | `uploaded resource version <n>`, every `resolved VERSION LATEST ...` line, and the rebinding summary with one `from`/`to` line per selected usage. |
 | Web console | The highest completed version of each resource in the sidebar and, in the resource dialog, every version's entries and the models bound to it, read from the typed resource description. See [Web Console](./client-tools-web-console.md#uploading-resources). |
 | Server log | `rebound resource usages` at `info` once the leader has applied a rebinding's step, before the step's outcome is recorded, with the domain, resource, target version, and the counts of selected and changed usages; `installed HTTPS listener TLS configuration` at `info` whenever a node's listener starts presenting a changed set of certificates. |
-| Interconnect metrics | Archive fetches in flight appear in `nervix_interconnect_pending_operations` with `operation="transfer"`. Their bytes count toward `nervix_interconnect_bulk_bytes_total{class="bulk"}`. Consensus snapshot transfers share the Bulk pool but move as requests, which `nervix_interconnect_requests_total{operation="snapshot"}` counts instead. See [Metrics And Observability](./metrics-and-observability.md#interconnection-metrics). |
+| Interconnect metrics | Archive fetches in flight appear in `nervix_interconnect_pending_operations` with `operation="transfer"`. Their bytes count toward `nervix_interconnect_bulk_bytes_total{class="bulk"}`. Consensus snapshot transfers use the Bulk transport class and send typed requests, which `nervix_interconnect_requests_total{operation="snapshot"}` counts instead. See [Metrics And Observability](./metrics-and-observability.md#interconnection-metrics). |
 
 A version's upload outcome is not a line of its own. `latest:` names the highest completed version,
 and the per-node lines show which incarnations installed a version and why one failed; replica

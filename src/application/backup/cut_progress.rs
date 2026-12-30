@@ -49,6 +49,8 @@ pub(in crate::application) enum CutPhase {
     RevisionWait,
     ClusterStateApply,
     LifecycleCheckpoints,
+    /// The files that borrowed the room the capture was promised end and give it back.
+    StagingRoom,
     StorageCapture,
     Staging,
 }

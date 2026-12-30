@@ -26,6 +26,7 @@ meticulous = { workspace = true }
 nervix-approx-into = { workspace = true }
 nervix-connector-clickhouse-declarations = { workspace = true }
 nervix-connector-declarations = { workspace = true }
+nervix-connector-elasticsearch-declarations = { workspace = true }
 nervix-connector-http-declarations = { workspace = true }
 nervix-connector-iceberg-declarations = { workspace = true }
 nervix-connector-kafka-declarations = { workspace = true }
@@ -40,6 +41,7 @@ nervix-connector-pulsar-declarations = { workspace = true }
 nervix-connector-rabbitmq-declarations = { workspace = true }
 nervix-connector-redis-declarations = { workspace = true }
 nervix-connector-sentry-declarations = { workspace = true }
+nervix-connector-snowflake-declarations = { workspace = true }
 nervix-connector-sqs-declarations = { workspace = true }
 nervix-connector-syslog-declarations = { workspace = true }
 nervix-connector-websockets-declarations = { workspace = true }

@@ -71,12 +71,17 @@ impl<K: Clone + Eq + Hash> InstalledPartitions<K> {
         self.published.load_full()
     }
 
-    pub(super) fn insert(&self, key: K, service: Arc<ParametrizerPartitionService>) {
-        self.published.rcu(|current| {
+    pub(super) fn insert(
+        &self,
+        key: K,
+        service: Arc<ParametrizerPartitionService>,
+    ) -> Option<Arc<ParametrizerPartitionService>> {
+        let preceding = self.published.rcu(|current| {
             let mut next = (**current).clone();
             next.insert(key.clone(), service.clone());
             next
         });
+        preceding.get(&key).cloned()
     }
 
     /// Withdraws the service installed under `key` and returns it, for the caller to end.

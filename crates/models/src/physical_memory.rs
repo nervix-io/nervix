@@ -20,6 +20,7 @@
 use std::{collections::BTreeSet, fmt, num::NonZeroU64};
 
 use indexmap::{IndexMap, map::Entry};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Serialize, Serializer};
 
 use crate::{Detected, GpuDevice, GpuInventory, GpuMemory, GpuPartition, GpuPartitions, GpuUuid};
@@ -51,7 +52,19 @@ impl fmt::Display for PhysicalMemoryClass {
 
 /// Names one physical memory of a server. Two names are equal exactly when they mean the same
 /// memory of that server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
 pub enum PhysicalMemoryId {
     /// The server's RAM, which a GPU without memory of its own uses too.
     HostRam,

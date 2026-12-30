@@ -553,6 +553,7 @@ fn junction_alter_is_applied_before_diff_based_quiesce_classification() {
                 relay("outgoing", "event_schema"),
                 Model::Junction(CreateJunction {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("route_events"),
                     from: ProcessorInputs::single(named("incoming")),
                     output_routes: with_inherit_all(ProcessorOutputs::single(named("outgoing")))

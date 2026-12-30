@@ -17,22 +17,22 @@ Feature: Every connector entity uses the shared inspection rows
       CREATE HTTP ENDPOINT http_ingress ON edge PATH '/events';
       CREATE WEBSOCKETS ENDPOINT ws_ingress ON edge PATH '/stream';
       CREATE HTTP CLIENT http_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:9',
-        'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:9',
+        timeout_ms = 5000
       };
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576 };
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' }
-        INGESTOR { 'max_message_size' = 1048576 };
-      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = 'redis://127.0.0.1:6379', 'max_message_size' = '1048576', 'idle_timeout_ms' = '30000' };
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
-      CREATE NATS CLIENT nats_main_stream CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 } INGESTOR { 'max_pull_bytes' = 1048576 };
-      CREATE PROMETHEUS CLIENT prom_main CONFIG { 'addr' = 'http://127.0.0.1:9090', 'timeout_ms' = 5000 };
-      CREATE ZEROMQ CLIENT zmq_main CONFIG { 'addr' = 'tcp://127.0.0.1:5555', 'bind' = 'false', 'max_message_size' = '16777216' };
-      CREATE SQS CLIENT sqs_main CONFIG { 'endpoint' = 'http://127.0.0.1:9324', 'region' = 'us-east-1', 'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret' };
-      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = 'ws://127.0.0.1:9/stream' };
-      CREATE SYSLOG CLIENT syslog_main CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:5514' };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { addr = 'pulsar://127.0.0.1:6650', max_message_size = 1048576 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = 'amqp://127.0.0.1:5672' }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { addr = 'redis://127.0.0.1:6379', max_message_size = '1048576', idle_timeout_ms = '30000' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1883' };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:4222', max_message_size = 1048576 };
+      CREATE NATS CLIENT nats_main_stream CONFIG { addr = 'nats://127.0.0.1:4222', max_message_size = 1048576 } INGESTOR { max_pull_bytes = 1048576 };
+      CREATE PROMETHEUS CLIENT prom_main CONFIG { addr = 'http://127.0.0.1:9090', timeout_ms = 5000 };
+      CREATE ZEROMQ CLIENT zmq_main CONFIG { addr = 'tcp://127.0.0.1:5555', bind = 'false', max_message_size = '16777216' };
+      CREATE SQS CLIENT sqs_main CONFIG { endpoint = 'http://127.0.0.1:9324', region = 'us-east-1', access_key_id = 'scenario-key', secret_access_key = 'scenario-secret' };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = 'ws://127.0.0.1:9/stream' };
+      CREATE SYSLOG CLIENT syslog_main CONFIG { protocol = 'udp', addr = '127.0.0.1:5514' };
       CREATE HTTP REQUEST INGESTOR http_request_ingestor
         FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -180,21 +180,21 @@ Feature: Every connector entity uses the shared inspection rows
       CREATE HTTP ENDPOINT http_ingress ON edge PATH '/events';
       CREATE WEBSOCKETS ENDPOINT ws_ingress ON edge PATH '/stream';
       CREATE HTTP CLIENT http_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:9',
-        'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:9',
+        timeout_ms = 5000
       };
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576 };
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' }
-        INGESTOR { 'max_message_size' = 1048576 };
-      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = 'redis://127.0.0.1:6379', 'max_message_size' = '1048576', 'idle_timeout_ms' = '30000' };
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
-      CREATE PROMETHEUS CLIENT prom_main CONFIG { 'addr' = 'http://127.0.0.1:9090', 'timeout_ms' = 5000 };
-      CREATE ZEROMQ CLIENT zmq_main CONFIG { 'addr' = 'tcp://127.0.0.1:5555', 'bind' = 'false', 'max_message_size' = '16777216' };
-      CREATE SQS CLIENT sqs_main CONFIG { 'endpoint' = 'http://127.0.0.1:9324', 'region' = 'us-east-1', 'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret' };
-      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = 'ws://127.0.0.1:9/stream' };
-      CREATE SYSLOG CLIENT syslog_main CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:5514' };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { addr = 'pulsar://127.0.0.1:6650', max_message_size = 1048576 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = 'amqp://127.0.0.1:5672' }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { addr = 'redis://127.0.0.1:6379', max_message_size = '1048576', idle_timeout_ms = '30000' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1883' };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:4222', max_message_size = 1048576 };
+      CREATE PROMETHEUS CLIENT prom_main CONFIG { addr = 'http://127.0.0.1:9090', timeout_ms = 5000 };
+      CREATE ZEROMQ CLIENT zmq_main CONFIG { addr = 'tcp://127.0.0.1:5555', bind = 'false', max_message_size = '16777216' };
+      CREATE SQS CLIENT sqs_main CONFIG { endpoint = 'http://127.0.0.1:9324', region = 'us-east-1', access_key_id = 'scenario-key', secret_access_key = 'scenario-secret' };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = 'ws://127.0.0.1:9/stream' };
+      CREATE SYSLOG CLIENT syslog_main CONFIG { protocol = 'udp', addr = '127.0.0.1:5514' };
       CREATE HTTP REQUEST INGESTOR http_request_ingestor
         FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -255,14 +255,14 @@ Feature: Every connector entity uses the shared inspection rows
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SCHEMA telemetry (event_ts DATETIME, body STRING, trace_id STRING, span_id STRING, value F64);
       CREATE RELAY telemetry_events SCHEMA telemetry UNPARAMETRIZED;
-      CREATE SENTRY CLIENT sentry_main CONFIG { 'dsn' = 'http://public@127.0.0.1:9000/1', 'timeout_ms' = '1000' };
-      CREATE OTEL CLIENT collector CONFIG { 'endpoint' = 'http://127.0.0.1:4317', 'protocol' = 'grpc', 'timeout_ms' = '1000' };
-      CREATE CLICKHOUSE CLIENT clickhouse_main CONFIG { 'addr' = 'http://127.0.0.1:8123', 'user' = 'default', 'database' = 'test', 'timeout_ms' = '1000' };
-      CREATE POSTGRES CLIENT postgres_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'postgres://test:test@127.0.0.1:5432/test?sslmode=disable' };
-      CREATE MYSQL CLIENT mysql_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'mysql://test:test@127.0.0.1:3306/test' };
-      CREATE MONGODB CLIENT mongodb_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'mongodb://127.0.0.1:27017', 'database' = 'test' };
-      CREATE S3 CLIENT storage CONFIG { 'region' = 'us-east-1', 'access_key_id' = 'test', 'secret_access_key' = 'test' };
-      CREATE ICEBERG_REST CLIENT catalog CONFIG { 'uri' = 'http://127.0.0.1:8181', 'warehouse' = 'warehouse' };
+      CREATE SENTRY CLIENT sentry_main CONFIG { dsn = 'http://public@127.0.0.1:9000/1', timeout_ms = '1000' };
+      CREATE OTEL CLIENT collector CONFIG { endpoint = 'http://127.0.0.1:4317', protocol = 'grpc', timeout_ms = '1000' };
+      CREATE CLICKHOUSE CLIENT clickhouse_main CONFIG { addr = 'http://127.0.0.1:8123', user = 'default', database = 'test', timeout_ms = '1000' };
+      CREATE POSTGRES CLIENT postgres_main POOL SIZE MIN 0 MAX 2 CONFIG { addr = 'postgres://test:test@127.0.0.1:5432/test?sslmode=disable' };
+      CREATE MYSQL CLIENT mysql_main POOL SIZE MIN 0 MAX 2 CONFIG { addr = 'mysql://test:test@127.0.0.1:3306/test' };
+      CREATE MONGODB CLIENT mongodb_main POOL SIZE MIN 0 MAX 2 CONFIG { addr = 'mongodb://127.0.0.1:27017', database = 'test' };
+      CREATE S3 CLIENT storage CONFIG { region = 'us-east-1', access_key_id = 'test', secret_access_key = 'test' };
+      CREATE ICEBERG_REST CLIENT catalog CONFIG { uri = 'http://127.0.0.1:8181', warehouse = 'warehouse' };
       CREATE <phrase> EMITTER outgoing FROM <relay> TO <destination> MODE <mode>
         <payload> <batching> FLUSH IMMEDIATE;
       DESCRIBE EMITTER outgoing;

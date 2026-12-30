@@ -35,7 +35,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'events_{{test_id}}' ROUTING KEY input.category
           MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
@@ -99,7 +99,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'events_{{test_id}}' ROUTING KEY input.category
           MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
@@ -151,7 +151,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'provisioned_{{test_id}}' ROUTING KEY input.category
           MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
@@ -210,7 +210,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_writer_addr}}' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{rabbitmq_writer_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'deleted_{{test_id}}' ROUTING KEY input.category
           MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s <lost_in_flight>
@@ -293,7 +293,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'events_{{test_id}}' ROUTING KEY input.category
           MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
@@ -372,7 +372,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_confirm_addr}}' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{rabbitmq_confirm_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'events_{{test_id}}' ROUTING KEY input.category
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
@@ -443,7 +443,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
         TO broker QUEUE 'deleted_{{test_id}}'
           MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
@@ -511,7 +511,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
         TO broker QUEUE 'dropped_{{test_id}}'
           MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>

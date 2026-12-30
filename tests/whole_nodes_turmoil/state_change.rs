@@ -1,17 +1,19 @@
 //! The whole-node checks of a statement that deletes state rows while the node that runs the units
-//! it changes is cut off from the node that asked, starts again, or gives the units away, and of one
-//! that is called off while that node cannot be reached.
+//! it changes is cut off from the node that asked or from the one that keeps their branch lists,
+//! starts again, or gives the units away, and of one that is called off while that node cannot be
+//! reached.
 //!
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
-//! - **Owns.** The graph and the rows the statement finds, the moment at which each fault meets it,
-//!   and what its report and the keys it left must be.
+//! - **Owns.** The graph and the rows the statement finds, which node keeps the branch lists, the
+//!   moment at which each fault meets the statement, and what its report and the keys it left must
+//!   be.
 //! - **Depends on.** The whole-node fixture's hosts, faults and client sessions, the hold before a
 //!   page of a change, and the Rust client's typed report.
 //! - **Must not know.** The messages between the node that asked and the node that runs the units,
 //!   or how a unit finds and forgets a key.
 
-use std::io;
+use std::{io, time::Duration};
 
 use meticulous::ResultExt as _;
 use nervix_client_core::{Client, CommandOutcome};
@@ -32,6 +34,10 @@ use super::{
 pub(super) enum StateChangeFault {
     /// The link between the two nodes is broken from before the units are changed until after.
     LostLink,
+    /// The link between the units' node and the one that keeps the branch lists of both partitions
+    /// is broken from before the statement comes to the units until after. It comes to them through
+    /// the leader, and changes neither before somebody can confirm the lists.
+    LostLists,
     /// The units' node crashes before it changes them, and starts again with its own files.
     OwnerRestart,
     /// The units move to the third node while the link between the first two is broken, one of them
@@ -66,6 +72,9 @@ const EVENTS: [(&str, i64); 4] = [("eta", 10), ("eta", 20), ("gamma", 20), ("gam
 const KEYS_BEFORE: u64 = 4;
 const KEYS_AFTER: u64 = 2;
 
+/// How long the plan looks on while the units wait for a list that nobody can confirm.
+const UNCONFIRMED: Duration = Duration::from_secs(10);
+
 /// What a partition counts whose one branch remembers the key the statement names.
 const ONE_KEY: StateChangeCounts = StateChangeCounts {
     branches_examined: 1,
@@ -92,7 +101,8 @@ struct Hosts<'a> {
     leader: Host<'a>,
     /// The follower that runs both units of the deduplicator.
     owner: Host<'a>,
-    /// The other follower, which the client asks to delete the keys.
+    /// The other follower, which the client asks to delete the keys. Where this one keeps the branch
+    /// lists, the client asks the leader.
     asked: Host<'a>,
 }
 
@@ -120,18 +130,31 @@ impl<'a> Hosts<'a> {
         })
     }
 
-    /// Builds the graph, gives both units of the deduplicator to the owner, and publishes the events
-    /// whose keys its branches remember.
-    async fn remember_keys(&self) -> io::Result<()> {
+    /// Builds the graph with the branch lists of both partitions on the node `lists`, gives both
+    /// units of the deduplicator to the owner, and publishes the events whose keys its branches
+    /// remember.
+    ///
+    /// A statement has the list of a unit confirmed before it changes the unit. So which node keeps
+    /// the lists decides whether a broken link holds the statement up. A list stays on the node
+    /// where it began, and only `lists` takes one while the others are cordoned.
+    async fn remember_keys(&self, lists: &Host<'_>) -> io::Result<()> {
         let leader = self.leader.session;
+        let hosts = [&self.leader, &self.owner, &self.asked];
+        let others = hosts.into_iter().filter(|host| host.name != lists.name);
+        for host in others.clone() {
+            command(leader, &format!("CORDON NODE {};", host.name)).await?;
+        }
         command(leader, "CREATE UNPACED DOMAIN replay_domain;").await?;
-        for host in [&self.leader, &self.owner, &self.asked] {
+        for host in hosts {
             host.session.set_domain(Some(domain())).await;
         }
         command(leader, "BEGIN;").await?;
         command(leader, GRAPH).await?;
         command(leader, "COMMIT;").await?;
         command(leader, "START;").await?;
+        for host in others {
+            command(leader, &format!("UNCORDON NODE {};", host.name)).await?;
+        }
         self.relocate(&self.owner).await?;
         for (tenant, value) in EVENTS {
             publish_tenant(leader, tenant, value).await?;
@@ -244,6 +267,22 @@ impl<'a> HeldUnits<'a> {
         Ok(())
     }
 
+    /// Looks on for `duration`. No page may begin meanwhile, so none may come to its hold.
+    async fn must_not_begin_within(&self, duration: Duration) -> io::Result<()> {
+        let begun = async {
+            nervix_primitives::select! {
+                () = self.holds.wait_for_state_change(&self.first) => &self.first,
+                () = self.holds.wait_for_state_change(&self.second) => &self.second,
+            }
+        };
+        if let Ok(unit) = timeout(duration, begun).await {
+            return Err(io::Error::other(format!(
+                "a page of {unit:?} began although nobody could confirm its branch list"
+            )));
+        }
+        Ok(())
+    }
+
     /// Waits until the held page of the second partition gave up its hold by itself.
     async fn second_gave_up(&self) -> io::Result<()> {
         timeout(READY, self.holds.wait_until_state_change_left(&self.second))
@@ -268,32 +307,89 @@ impl<'a> HeldDelete<'a> {
         holds: &'a ConfiguredFaultInjection,
         trace: &'a SemanticTrace,
     ) -> io::Result<Self> {
-        let units = HeldUnits::hold(holds);
-        let deleting = RunningDelete::begin(hosts.asked.session);
-        units.reached().await?;
-        trace.record(
+        let held = Self::ask(&hosts.asked, hosts, faults, holds, trace);
+        held.units.reached().await?;
+        held.trace.record(
             "observer",
             format!(
                 "{} asked {} to change both partitions, and neither is changed yet",
                 hosts.asked.name, hosts.owner.name
             ),
         );
-        Ok(Self {
+        Ok(held)
+    }
+
+    /// The same while the owner can't reach the node that keeps the lists of its units. No page
+    /// begins before the link is back, since a list could lack a branch that the owner has not heard
+    /// of. The leader still reaches both nodes, so the statement comes to the units, and neither
+    /// node leaves the cluster.
+    async fn begin_without_lists(
+        hosts: &'a Hosts<'a>,
+        faults: &'a mpsc::Sender<FaultRequest>,
+        holds: &'a ConfiguredFaultInjection,
+        trace: &'a SemanticTrace,
+    ) -> io::Result<Self> {
+        let Hosts {
+            leader,
+            owner,
+            asked: keeper,
+        } = hosts;
+        request(faults, Fault::Sever(keeper.name, owner.name)).await?;
+        let held = Self::ask(leader, hosts, faults, holds, trace);
+        held.units.must_not_begin_within(UNCONFIRMED).await?;
+        held.deleting.must_still_run()?;
+        trace.record(
+            "observer",
+            format!(
+                "neither partition was begun while {} could not ask {} about the lists",
+                owner.name, keeper.name
+            ),
+        );
+        request(faults, Fault::Mend(keeper.name, owner.name)).await?;
+        held.units.reached().await?;
+        trace.record(
+            "observer",
+            format!(
+                "{} could ask {} again, and neither partition is changed yet",
+                owner.name, keeper.name
+            ),
+        );
+        Ok(held)
+    }
+
+    fn ask(
+        node: &Host<'_>,
+        hosts: &'a Hosts<'a>,
+        faults: &'a mpsc::Sender<FaultRequest>,
+        holds: &'a ConfiguredFaultInjection,
+        trace: &'a SemanticTrace,
+    ) -> Self {
+        Self {
             hosts,
-            units,
-            deleting,
+            units: HeldUnits::hold(holds),
+            deleting: RunningDelete::begin(node.session),
             faults,
             trace,
-        })
+        }
     }
 
     /// Has `fault` meet the statement, and leaves nothing of the fault behind.
     async fn meet(&self, fault: StateChangeFault) -> io::Result<()> {
         match fault {
             StateChangeFault::LostLink => self.lose_the_link().await,
+            // It met the statement before the first page, and is over.
+            StateChangeFault::LostLists => {
+                self.let_both_be_changed();
+                Ok(())
+            }
             StateChangeFault::OwnerRestart => self.restart_the_owner().await,
             StateChangeFault::Move => self.move_the_units().await,
         }
+    }
+
+    fn let_both_be_changed(&self) {
+        self.units.holds.release_state_change(&self.units.first);
+        self.units.holds.release_state_change(&self.units.second);
     }
 
     /// Both partitions are changed while nothing the owner says reaches the node that asked.
@@ -304,8 +400,7 @@ impl<'a> HeldDelete<'a> {
             asked,
         } = self.hosts;
         request(self.faults, Fault::Sever(asked.name, owner.name)).await?;
-        self.units.holds.release_state_change(&self.units.first);
-        self.units.holds.release_state_change(&self.units.second);
+        self.let_both_be_changed();
         wait_for_held_rows(leader.session, DEDUPLICATOR, "keys", KEYS_AFTER).await?;
         self.deleting.must_still_run()?;
         self.trace.record(
@@ -374,12 +469,25 @@ pub(super) async fn state_change_plan(
     fault: StateChangeFault,
 ) -> io::Result<()> {
     let hosts = Hosts::around(leader, sessions)?;
-    hosts.remember_keys().await?;
+    let lists = match fault {
+        StateChangeFault::LostLists => &hosts.asked,
+        StateChangeFault::LostLink | StateChangeFault::OwnerRestart | StateChangeFault::Move => {
+            &hosts.leader
+        }
+    };
+    hosts.remember_keys(lists).await?;
     if fault == StateChangeFault::OwnerRestart {
         hosts.outlast_a_crash().await?;
     }
 
-    let held = HeldDelete::begin(&hosts, faults, holds, &trace).await?;
+    let held = match fault {
+        StateChangeFault::LostLists => {
+            HeldDelete::begin_without_lists(&hosts, faults, holds, &trace).await?
+        }
+        StateChangeFault::LostLink | StateChangeFault::OwnerRestart | StateChangeFault::Move => {
+            HeldDelete::begin(&hosts, faults, holds, &trace).await?
+        }
+    };
     held.meet(fault).await?;
     let outcome = held.deleting.outcome().await?;
     check_applied(&outcome, [ONE_KEY, ONE_KEY])?;
@@ -410,7 +518,7 @@ pub(super) async fn called_off_state_change_plan(
 ) -> io::Result<()> {
     let hosts = Hosts::around(leader, sessions)?;
     let Hosts { owner, asked, .. } = &hosts;
-    hosts.remember_keys().await?;
+    hosts.remember_keys(&hosts.leader).await?;
 
     let held = HeldDelete::begin(&hosts, faults, holds, &trace).await?;
     held.change_one_partition_unheard().await?;

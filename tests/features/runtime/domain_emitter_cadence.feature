@@ -238,16 +238,16 @@ Feature: Domain-paced emitter cadence
           FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main
         CONFIG {
-          'endpoint' = '{{rustfs_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true
+          endpoint = '{{rustfs_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true
         };
       CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{iceberg_rest_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          uri = '{{iceberg_rest_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_cadence FROM notifications TO s3_main TABLE 'cadence_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/cadence_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 40s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } <batch> FLUSH EACH 40s MAX BATCH SIZE 1MiB;
       START AT '2000-01-01T00:00:00Z' TIME RATE 20.0;

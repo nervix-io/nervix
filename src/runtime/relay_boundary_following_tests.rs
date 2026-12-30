@@ -40,6 +40,7 @@ fn following_owner(
         orders,
         tenure,
         executor: runtime.executor().clone(),
+        session_executor: runtime.executor().clone(),
     };
     (branches, ordering)
 }

@@ -105,6 +105,7 @@ fn taking_input_on(listeners: &[&str]) -> Arc<ExecutionRevision> {
                 }),
                 Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("events_in"),
                     output_routes: outputs,
                     input: IngestorInput::Transport(TransportIngestorInput {

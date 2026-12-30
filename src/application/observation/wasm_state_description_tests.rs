@@ -127,6 +127,7 @@ fn report_of(domain: &ScheduledDomain, owner: &ClusterNodeName, branches: u64) -
         vec![format!("reported by {owner}")],
         checkpoints,
         BTreeMap::new(),
+        BTreeMap::new(),
     )
     .assured("every scheduled unit of a WASM processor has lifetimes")
 }
@@ -174,8 +175,15 @@ async fn a_branch_counts_in_the_unit_that_holds_its_state() {
                 bytes: 131_072,
             },
         )]);
-        let holding = WasmOwnerReport::of(placed(&domain), &first, Vec::new(), held, guests)
-            .assured("every scheduled unit of a WASM processor has lifetimes");
+        let holding = WasmOwnerReport::of(
+            placed(&domain),
+            &first,
+            Vec::new(),
+            held,
+            BTreeMap::new(),
+            guests,
+        )
+        .assured("every scheduled unit of a WASM processor has lifetimes");
         let waiting = report_of(&domain, &second, 0);
         let mut reports = WasmReports::of(placed(&domain));
         reports.add(&first, holding);

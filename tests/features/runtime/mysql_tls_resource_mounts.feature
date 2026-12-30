@@ -36,8 +36,8 @@ Feature: MySQL TLS resource mounts
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-mysql-tls-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-mysql-tls-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'mysql_tls_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -51,8 +51,8 @@ Feature: MySQL TLS resource mounts
         POOL SIZE MIN 2 MAX 8
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'addr' = '{{mysql_tls_addr}}',
-          'tls_ca_file' = '{{dev_tls}}/ca.pem'
+          addr = '{{mysql_tls_addr}}',
+          tls_ca_file = '{{dev_tls}}/ca.pem'
         };
         CREATE MYSQL TABLE EMITTER to_mysql FROM notifications TO mysql_client TABLE 'tls_notifications_mysql_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mysql_user_id" = input.user_id, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = LOWER(input.action) } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -111,8 +111,8 @@ Feature: MySQL TLS resource mounts
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-mysql-tls-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-mysql-tls-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'mysql_tls_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -126,11 +126,11 @@ Feature: MySQL TLS resource mounts
         POOL SIZE MIN 2 MAX 8
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'addr' = '{{mysql_mtls_addr}}',
-          'timeout_ms' = '10000',
-          'tls_ca_file' = '{{dev_tls}}/ca.pem',
-          'tls_cert_file' = '{{dev_tls}}/node.pem',
-          'tls_key_file' = '{{dev_tls}}/client-key.pem'
+          addr = '{{mysql_mtls_addr}}',
+          timeout_ms = '10000',
+          tls_ca_file = '{{dev_tls}}/ca.pem',
+          tls_cert_file = '{{dev_tls}}/node.pem',
+          tls_key_file = '{{dev_tls}}/client-key.pem'
         };
         CREATE MYSQL TABLE EMITTER to_mysql FROM notifications TO mysql_client TABLE 'tls_notifications_mysql_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mysql_user_id" = input.user_id, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = LOWER(input.action) } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;

@@ -49,7 +49,7 @@ pub(crate) struct ScriptedConnection {
 
 /// A subscription the client made: the subject it listens on and the id it named it by.
 pub(crate) struct Subscription {
-    subject: String,
+    pub(crate) subject: String,
     sid: String,
 }
 
@@ -586,6 +586,30 @@ impl ScriptedConnection {
             subject,
             reply,
             message,
+        }
+    }
+
+    /// Waits for the client's `UNSUB <sid>` and answers the following `PING` with `PONG`,
+    /// mirroring a real NATS server's response to `Subscriber::drain()`.
+    pub(crate) async fn expect_unsub_and_answer_ping(&mut self, subscription: &Subscription) {
+        let mut saw_unsub = false;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let line = self.read_line().await;
+            let trimmed = line.trim_end();
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            if tokens
+                .first()
+                .is_some_and(|op| op.eq_ignore_ascii_case("UNSUB"))
+                && tokens.get(1) == Some(&subscription.sid.as_str())
+            {
+                saw_unsub = true;
+            } else if trimmed.eq_ignore_ascii_case("PING") {
+                self.send(b"PONG\r\n").await;
+                if saw_unsub {
+                    return;
+                }
+            }
         }
     }
 

@@ -261,8 +261,8 @@ Feature: The web console continues when the event it waits for happens
       | 1            |
       | 3            |
 
-  # The page shows its sign-in form after the node refused the credentials its session had. The
-  # operator's new sign-in is the event the session waits for.
+  # The page reports that the console's sign-in ended. The operator's new sign-in is the event
+  # the session waits for.
   Scenario Outline: Signing in again connects the console without pausing on <cluster_size> nodes
     Given node-1 starts with web-console-retry-max-backoff = 20s
     And node-1 starts with web-console-retry-backoff = 20s
@@ -279,7 +279,7 @@ Feature: The web console continues when the event it waits for happens
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
     When the credentials the web console was opened with stop being accepted
     And the web console loses its session connection
-    Then selector ".auth-error" contains "Authentication failed"
+    Then selector ".auth-error" contains "Authentication has ended. Sign in again."
     When selector ".auth-password" is filled with "nervix-test-password"
     And selector ".auth-submit" is clicked
     And the current time is saved as timestamp placeholder "signed in"

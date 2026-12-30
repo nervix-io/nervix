@@ -8,8 +8,8 @@ Feature: Accepted restores wait for client inspection capacity
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://127.0.0.1:19080',
-        'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:19080',
+        timeout_ms = 5000
       };
       """
     Then the current leader node is saved as placeholder "leader"

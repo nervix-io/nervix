@@ -15,7 +15,7 @@ Feature: WebSocket client ingestor scheduling
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT ws_main
         CONFIG {
-          'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
+          endpoint = '{{mock_ws_addr}}/ws/{{test_id}}'
         };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK
@@ -76,7 +76,7 @@ Feature: WebSocket client ingestor scheduling
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT ws_main
         CONFIG {
-          'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
+          endpoint = '{{mock_ws_addr}}/ws/{{test_id}}'
         };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK
@@ -120,7 +120,7 @@ Feature: WebSocket client ingestor scheduling
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT ws_main
         CONFIG {
-          'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
+          endpoint = '{{mock_ws_addr}}/ws/{{test_id}}'
         };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK
@@ -168,7 +168,7 @@ Feature: WebSocket client ingestor scheduling
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT ws_main
         CONFIG {
-          'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
+          endpoint = '{{mock_ws_addr}}/ws/{{test_id}}'
         };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK

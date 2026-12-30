@@ -61,11 +61,11 @@ impl CabledTransports {
                     let is_first = requests.fetch_add(1, Ordering::SeqCst) == 0;
                     async move {
                         let head = answers
-                            .charge_owned(MemoryClass::Bulk, b"half".to_vec())
+                            .charge_owned(MemoryClass::Commands, b"half".to_vec())
                             .await
                             .map_err(StreamHandlerError::with_cause)?;
                         let tail = answers
-                            .charge_owned(MemoryClass::Bulk, b"rest".to_vec())
+                            .charge_owned(MemoryClass::Commands, b"rest".to_vec())
                             .await
                             .map_err(StreamHandlerError::with_cause)?;
                         let rest = futures_util::stream::once(async move {
@@ -219,7 +219,7 @@ async fn a_stream_whose_connection_is_lost_while_its_peer_opens_it_is_requested_
                         std::future::pending::<()>().await;
                     }
                     let whole = answers
-                        .charge_owned(MemoryClass::Bulk, b"whole".to_vec())
+                        .charge_owned(MemoryClass::Commands, b"whole".to_vec())
                         .await
                         .map_err(StreamHandlerError::with_cause)?;
                     Ok(StreamingResponse::new(
@@ -288,12 +288,12 @@ async fn a_stream_whose_connection_is_lost_while_its_request_is_sent_is_requeste
     let capacity = cabled
         .ends
         .executor_b
-        .memory(MemoryClass::Bulk)
+        .memory(MemoryClass::Commands)
         .capacity_bytes;
     let held = cabled
         .ends
         .executor_b
-        .reserve(MemoryClass::Bulk, capacity)
+        .reserve(MemoryClass::Commands, capacity)
         .await
         .expect("the fixture holds the whole class");
     let padding = usize::try_from(window)

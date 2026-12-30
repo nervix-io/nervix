@@ -37,7 +37,7 @@ use error_stack::Report;
 use h2::{RecvStream, server};
 use http::{Response, StatusCode, Version};
 use meticulous::OptionExt as _;
-use nervix_execution::{ChargedBytes, MemoryClass};
+use nervix_execution::MemoryClass;
 use nervix_models::{ClusterNodeName, RemoteAckOutcome, RemoteAckResolution};
 use nervix_primitives::sync::{Arc, CancellationToken, StdArc, mpsc, oneshot};
 use nervix_recovery::{Discarded as _, NoReceiver as _};
@@ -46,7 +46,7 @@ use tracing::debug;
 use super::{
     InboundPeer, MemberLink, PoolClass, RelayAdmissionKey, RelayAdmissionRecord, StreamLease,
     TransportState,
-    duplex::{FrameReader, FrameWriter, OpenedDuplexStream},
+    duplex::{FrameReader, FrameWriter, OpenedDuplexStream, PreparedFrame},
     until_reset,
 };
 use crate::{
@@ -100,6 +100,19 @@ impl AdmissionOutcome {
 )]
 const NEXT_IN_LINE: usize = 1;
 
+/// Most consecutive already-buffered acknowledgement frames applied before emitting one cumulative
+/// [`AcknowledgementReceipt`]. When no further frame is already buffered in the stream reader, a
+/// receipt is emitted immediately with zero extra wait.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "bounds receipt coalescing under burst arrival while emitting immediately when \
+                  no further frame is buffered"
+    )
+)]
+const MAX_COALESCED_RECEIPTS: u64 = 64;
+
 /// The acknowledgements this node owes one peer, handed to the task that carries them.
 pub(super) struct AcknowledgementLane {
     owed: mpsc::Sender<OwedAcknowledgement>,
@@ -139,8 +152,9 @@ impl AcknowledgementUnderWay {
 
 /// One acknowledgement this node owes a peer.
 struct OwedAcknowledgement {
-    /// The encoded acknowledgement, charged to the management class until the peer confirms it.
-    frame: ChargedBytes,
+    /// The encoded acknowledgement, length-prefixed once while uniquely owned and charged to the
+    /// management class until the peer confirms it.
+    frame: PreparedFrame,
     admission: Option<AdmissionOutcome>,
     confirmed: oneshot::Sender<Result<(), Report<TransportError>>>,
 }
@@ -183,7 +197,7 @@ impl AcknowledgementLane {
     /// handed over before. From then on the lane delivers it even when this caller stops waiting.
     async fn hand_over(
         &self,
-        frame: ChargedBytes,
+        frame: PreparedFrame,
         admission: Option<AdmissionOutcome>,
     ) -> Result<AcknowledgementUnderWay, Report<TransportError>> {
         let (completion, confirmed) = oneshot::channel();
@@ -447,7 +461,7 @@ impl LaneTask {
                 .await;
             let OpenedDuplexStream { writer, body } = lease
                 .connection
-                .open_duplex_raw(
+                .open_duplex_prepared(
                     &self.state,
                     ACKNOWLEDGEMENTS_PATH,
                     class,
@@ -717,9 +731,9 @@ fn finish_idle_writer(writer: Option<FrameWriter>) {
 
 async fn write_frame(
     mut writer: FrameWriter,
-    frame: ChargedBytes,
+    frame: PreparedFrame,
 ) -> (FrameWriter, Result<(), Report<TransportError>>) {
-    let result = writer.send_frame(frame, false).await;
+    let result = writer.send_prepared(frame, false).await;
     (writer, result)
 }
 
@@ -775,6 +789,7 @@ impl TransportState {
             ack,
         )
         .await?;
+        let frame = FrameWriter::prepare_frame(frame)?;
         let lane = self.acknowledgement_lane(peer).await?;
         lane.hand_over(frame, admission).await
     }
@@ -848,6 +863,7 @@ impl TransportState {
                 .map_err(TransportError::from)?,
         );
         let mut applied = 0_u64;
+        let mut unconfirmed_receipts = 0_u64;
         loop {
             nervix_primitives::task::consume_budget().await;
             let received = async {
@@ -887,6 +903,22 @@ impl TransportState {
             applied = applied
                 .checked_add(1)
                 .assured("a stream carries fewer than u64::MAX frames");
+            unconfirmed_receipts = unconfirmed_receipts
+                .checked_add(1)
+                .assured("bounded coalesced receipt count fits in u64");
+            if unconfirmed_receipts >= MAX_COALESCED_RECEIPTS || !reader.has_buffered_frame() {
+                let receipt = wire::encode_rkyv(
+                    &self.executor,
+                    class.charge(),
+                    class.control_body_limit(&self.executor),
+                    AcknowledgementReceipt { applied },
+                )
+                .await?;
+                writer.send_frame(receipt, false).await?;
+                unconfirmed_receipts = 0;
+            }
+        }
+        if unconfirmed_receipts > 0 {
             let receipt = wire::encode_rkyv(
                 &self.executor,
                 class.charge(),

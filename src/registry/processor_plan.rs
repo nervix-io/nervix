@@ -12,17 +12,19 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use std::num::NonZeroU64;
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 use ahash::{HashMap, HashSet};
+use arch_into::ArchInto as _;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
     CreateInferencer, CreateParametrizer, FieldName, FlushPolicy, InferencerExecutionMode,
-    InferencerTensorDeclaration, Model, ModelKind, ModelName, NodeRef, ParametrizerName,
-    ProcessorInputWhere, ProcessorInputs, ProcessorKey, ProcessorOutput as ModelProcessorOutput,
-    ProcessorOutputs as ModelProcessorOutputs, RelayName, ResolvedParametrization, ResourceName,
-    ScheduledNodes, SchemaDefinition, SchemaFingerprint, SchemaName, WindowBound,
+    InferencerTensorDeclaration, LimitedResource, Model, ModelKind, ModelName, NodeRef,
+    ParametrizerName, ProcessorInputWhere, ProcessorInputs, ProcessorKey,
+    ProcessorOutput as ModelProcessorOutput, ProcessorOutputs as ModelProcessorOutputs, RelayName,
+    ResolvedParametrization, ResourceName, ScheduledNodes, SchemaDefinition, SchemaFingerprint,
+    SchemaName, WindowBound, WindowStateLimit,
 };
 use nervix_primitives::sync::Arc;
 
@@ -158,6 +160,53 @@ pub(crate) enum ParametrizedProcessorOperationSpec {
         limits: nervix_models::WasmProcessorLimits,
         rejected_state_policy: nervix_models::WasmRejectedStatePolicy,
     },
+}
+
+impl ParametrizedProcessorOperationSpec {
+    /// The most one running copy of the processor may take of each resource its statement limits.
+    /// These are the limits the copy enforces, so a figure held against one tells how close the
+    /// copy is to refusing a row or ending a guest.
+    pub(crate) fn memory_limits(&self) -> BTreeMap<LimitedResource, u64> {
+        let mut limits = BTreeMap::new();
+        match self {
+            Self::WindowProcessor { state_limit, .. } => match state_limit {
+                WindowStateLimit::MaxBytes(bytes) => {
+                    limits.insert(LimitedResource::WindowState, bytes.get());
+                }
+                WindowStateLimit::Unbounded => {}
+            },
+            Self::Inferencer { state, .. } => {
+                if let Some(state) = state {
+                    limits.insert(LimitedResource::CarriedState, state.bytes_per_branch);
+                }
+            }
+            Self::WasmProcessor {
+                limits: declared, ..
+            } => {
+                limits.insert(
+                    LimitedResource::GuestMemory,
+                    declared.max_memory_bytes.get(),
+                );
+                // Without an element the guest has no table to take memory for.
+                if declared.max_table_elements > 0 {
+                    let slot: u64 = nervix_wasm::TABLE_SLOT_BYTES.arch_into();
+                    let tables = nervix_primitives::expect_lint!(
+                        nervix::clamped_arithmetic,
+                        "the statement may allow more elements than any address space holds, and \
+                         such a limit is one no guest can reach",
+                        declared.max_table_elements.saturating_mul(slot)
+                    );
+                    limits.insert(LimitedResource::GuestTables, tables);
+                }
+            }
+            // No statement limits what these keep.
+            Self::Deduplicator { .. }
+            | Self::Reorderer { .. }
+            | Self::Correlator { .. }
+            | Self::Junction { .. } => {}
+        }
+        limits
+    }
 }
 
 /// One model input the VM evaluates for every admitted message.
@@ -804,6 +853,7 @@ mod tests {
         let junction = ScheduledNode::new(
             Model::Junction(CreateJunction {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("route_events"),
                 from: ProcessorInputs::single(named(input)),
                 output_routes: ProcessorOutputs::new(vec![

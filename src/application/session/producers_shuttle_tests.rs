@@ -52,6 +52,7 @@ async fn waiting_credit() -> WaitingCredit {
     let (commands, pump) = mpsc::unbounded_channel();
     let reserving = ReservingCredit {
         route: CreditRoute::Local,
+        executor: executor.clone(),
         ingest: executor.held_memory().line(HeldMemoryHolder::Ingest),
         commands,
         released: credit.released.clone(),
@@ -59,7 +60,6 @@ async fn waiting_credit() -> WaitingCredit {
     let node = ClusterNodeName::parse("node-1").assured("a literal node name is valid");
     let bytes = NonZeroU64::new(CREDIT_BYTES).assured("a literal non-zero size");
     let holding = nervix_primitives::task::spawn(reserving.hold(
-        executor.clone(),
         node,
         RequestId::new(NonZeroU64::MIN),
         bytes,

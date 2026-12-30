@@ -123,7 +123,7 @@ Feature: Domain entity labels
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE HTTP CLIENT publication_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO publication_api METHOD 'POST' PATH '/orders'
@@ -335,7 +335,7 @@ Feature: Domain entity labels
         DEDUPLICATE ON SCHEMA distinct_ids_key INHERIT id MAX TIME 5m PARAMETRIZED BY tenants
         TO distinct_orders INHERIT ALL FLUSH IMMEDIATE;
       CREATE HTTP CLIENT publication_api CONFIG {
-        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.emitter}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM distinct_orders
         INSTANCES 3
@@ -1276,7 +1276,7 @@ Feature: Domain entity labels
         TO regrouped INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE
         LABELS { 'kind' = 'reingestor' };
-      CREATE HTTP CLIENT api CONFIG { 'endpoint' = 'http://127.0.0.1:1', 'timeout_ms' = 5000 }
+      CREATE HTTP CLIENT api CONFIG { endpoint = 'http://127.0.0.1:1', timeout_ms = 5000 }
         LABELS { 'kind' = 'client' };
       CREATE HTTP REQUEST EMITTER publish FROM routed
         ATTACHED

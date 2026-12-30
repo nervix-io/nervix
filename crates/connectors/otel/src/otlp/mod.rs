@@ -52,8 +52,8 @@ use nervix_connector::{
     BackoffHint, ClientConfigError, ClientConfigReader, ClientConfigReaderExt as _,
     ClientConfigResult, ConfiguredDeadline, ConnectorDeclarations as _, EmitterFinish,
     EmitterFinishResult, EmitterHost, EmitterOpenError, EmitterRecordPosition, EmitterRowRequest,
-    EmitterStartResult, EmitterWriteError, EmitterWriteResult, HeldLine, Http2Windows,
-    HttpClientConfig, MappedEmitterCarrier, MappedEmitterRows, MeasuredRequest, PreparedRowRequest,
+    EmitterStartResult, EmitterWriteError, EmitterWriteResult, Http2Windows, HttpClientConfig,
+    MappedEmitterCarrier, MappedEmitterRows, MeasuredRequest, PreparedRowRequest,
     RejectedEmitterMember, RowRequest, RowRequestLimits, RowRequestOutcome, RowRequestPreparation,
     TlsFile, UnavailableRowRequest, client_tls_paths,
 };
@@ -102,7 +102,7 @@ mod request_memory;
 mod transport;
 
 use record_error::OtelRecordError;
-use request_memory::RequestMemory;
+use request_memory::{ExportMemory, RequestMemory};
 use transport::TransportBody;
 
 const MEASURED_REQUEST: &str = "OTEL export request";
@@ -110,7 +110,7 @@ const MEASURED_REQUEST: &str = "OTEL export request";
 /// The OpenTelemetry emitter, which exports each mapped row as one OTLP record.
 pub(super) struct OtlpEncoder {
     host: EmitterHost,
-    buffer_memory: Option<HeldLine>,
+    buffer_memory: ExportMemory,
     client: OtelClient,
     signal: OtlpSignal,
     /// Where the signal's Export requests go, and the response each is answered with.
@@ -676,7 +676,7 @@ impl OtlpEncoder {
             signal,
             batch: RowRequestLimits::from(batch),
             batch_max_size: batch.max_size,
-            buffer_memory: host.held_buffer_line(),
+            buffer_memory: ExportMemory::of(&host),
             host,
             attribute_offset: values.len(),
             value_columns,
@@ -945,7 +945,7 @@ impl OtlpEncoder {
         rows: MappedEmitterRows<'_>,
     ) -> EmitterWriteResult<RowRequestPreparation> {
         let mut preparation = RowRequestPreparation::default();
-        let mut prepared_memory = RequestMemory::new(self.buffer_memory.as_ref());
+        let mut prepared_memory = RequestMemory::new(self.buffer_memory.request.as_ref());
         let observed_time = match OtlpEncoder::observation_time_unix_nano() {
             Ok(observed_time) => observed_time,
             Err(refused) => return Err(OtelRecordError::failed_preparation(refused)),
@@ -985,7 +985,7 @@ impl OtlpEncoder {
     )]
     pub(super) async fn publish(&mut self, requests: Vec<EmitterRowRequest>) -> RowRequestOutcome {
         let mut outcome = RowRequestOutcome::with_capacity(requests.len());
-        let mut pending_memory = RequestMemory::new(self.buffer_memory.as_ref());
+        let mut pending_memory = RequestMemory::new(self.buffer_memory.request.as_ref());
         let pending_bytes = requests
             .iter()
             .map(|request| request.body.capacity())
@@ -1006,7 +1006,7 @@ impl OtlpEncoder {
             let body = TransportBody::into_bytes(body, held);
             let answer = match self
                 .client
-                .export(self.service, body.clone(), self.buffer_memory.as_ref())
+                .export(self.service, body.clone(), &self.buffer_memory)
                 .await
             {
                 OtelTransportOutcome::Accepted(partial_success) => {
@@ -1084,7 +1084,7 @@ impl OtlpEncoder {
             row_index: row,
         };
         let mut positions = Vec::with_capacity(carrier.selected_rows.len());
-        let mut building = RequestMemory::new(self.buffer_memory.as_ref());
+        let mut building = RequestMemory::new(self.buffer_memory.request.as_ref());
         let request = match &self.signal {
             OtlpSignal::Logs => {
                 let mut records = Vec::with_capacity(carrier.selected_rows.len());
@@ -1178,7 +1178,7 @@ impl OtlpEncoder {
             let export = request.members(candidate);
             let size = u64::try_from(export.encoded_len())
                 .assured("Nervix runs on 64-bit targets, so u64 holds a protobuf length");
-            let held = export.hold_allocations(self.buffer_memory.as_ref());
+            let held = export.hold_allocations(self.buffer_memory.request.as_ref());
             MeasuredRequest {
                 size,
                 request: (export, held),
@@ -2492,7 +2492,11 @@ mod tests {
             panic!("an unavailable endpoint must initialize for publish-time retry: {error:?}")
         });
         let outcome = transport
-            .export(OtelExportService::Logs, Bytes::new(), None)
+            .export(
+                OtelExportService::Logs,
+                Bytes::new(),
+                &ExportMemory::default(),
+            )
             .await;
         let OtelTransportOutcome::Failed(error) = outcome else {
             panic!("an unavailable endpoint must fail as infrastructure");
@@ -2575,7 +2579,7 @@ mod tests {
                     }
                     .encode_to_vec(),
                 ),
-                None,
+                &ExportMemory::default(),
             )
             .await;
         assert!(matches!(outcome, OtelTransportOutcome::Failed(_)));

@@ -29,19 +29,24 @@ use hyper::{
     body::{Bytes, Incoming as HyperIncoming},
     header::{
         ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-        CONNECTION, LOCATION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE,
+        ACCESS_CONTROL_EXPOSE_HEADERS, CONNECTION, LOCATION, SEC_WEBSOCKET_ACCEPT,
+        SEC_WEBSOCKET_KEY, UPGRADE,
     },
     upgrade,
 };
 use hyper_util::rt::TokioIo;
 use meticulous::ResultExt as _;
-use nervix_client_wire::websocket::{
-    CONSOLE_BACKUP_DOWNLOAD_PATH, CONSOLE_RESTORE_PATH, CONSOLE_SESSION_PATH,
+use nervix_client_wire::{
+    AUTHENTICATION_REVOKED, AUTHENTICATION_STATUS_HEADER, CREDENTIAL_REVISION_HEADER,
+    websocket::{
+        CONSOLE_BACKUP_DOWNLOAD_PATH, CONSOLE_RESTORE_PATH, CONSOLE_SESSION_PATH,
+        CREDENTIAL_REVISION_QUERY,
+    },
 };
-use nervix_consensus::ConsensusError;
+use nervix_consensus::{ConsensusError, UserAuthentication};
 use nervix_models::{
     DomainName, NodeEndpoint, NodeServiceUrl, NodeServiceUrlParseError, ResourceName,
-    ResourceUploadIdentity, ResourceUploadKey, UserName,
+    ResourceUploadIdentity, ResourceUploadKey,
 };
 use nervix_primitives::{
     sync::{CancellationToken, StdArc},
@@ -96,12 +101,32 @@ fn web_console_upload_text_response(
         .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(ACCESS_CONTROL_ALLOW_METHODS, "POST, OPTIONS")
-        .header(ACCESS_CONTROL_ALLOW_HEADERS, "content-type")
+        .header(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            "content-type, nervix-credential-revision",
+        )
         .body(Full::new(body.into()))
         .assured(
             "the status and header values are typed constants or generated ASCII, which the http \
              builder always accepts",
         )
+}
+
+fn revoked_upload_response() -> HyperResponse<Full<Bytes>> {
+    let mut response = web_console_upload_text_response(
+        StatusCode::UNAUTHORIZED,
+        "Authentication has ended. Sign in again and use the original upload identity to recover \
+         its outcome.",
+    );
+    response.headers_mut().insert(
+        AUTHENTICATION_STATUS_HEADER,
+        hyper::header::HeaderValue::from_static(AUTHENTICATION_REVOKED),
+    );
+    response.headers_mut().insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        hyper::header::HeaderValue::from_static(AUTHENTICATION_STATUS_HEADER),
+    );
+    response
 }
 
 /// The call an upgraded console WebSocket carries, which its path names.
@@ -150,14 +175,28 @@ async fn authenticate_console_request(
     service: &SessionServiceImpl,
     peer: SocketAddr,
     request: &HyperRequest<HyperIncoming>,
-) -> Result<UserName, AuthenticationRefusal> {
+) -> Result<UserAuthentication, AuthenticationRefusal> {
     let call = ClientCall {
         transport: SessionTransport::Console,
         peer: Some(peer),
     };
     let credentials = credentials_from_web_console_request(request);
+    let expected = if let Some(header) = request.headers().get(CREDENTIAL_REVISION_HEADER) {
+        let value = header
+            .to_str()
+            .map_err(|_| AuthenticationRefusal::Rejected)?;
+        Some(value.to_owned())
+    } else {
+        web_console_query_param(request.uri().query(), CREDENTIAL_REVISION_QUERY)
+    };
+    let expected = match expected {
+        Some(value) => Some(nervix_models::CredentialRevision::at_revision(
+            value.parse().map_err(|_| AuthenticationRefusal::Rejected)?,
+        )),
+        None => None,
+    };
     service
-        .authenticate_client(call, credentials.as_ref())
+        .authenticate_client(call, credentials.as_ref(), expected)
         .await
 }
 
@@ -169,13 +208,27 @@ async fn handle_web_console_request(
 ) -> Result<HyperResponse<Full<Bytes>>, Infallible> {
     if request.method() == Method::GET && request.uri().path() == WEB_CONSOLE_AUTH_CHECK_PATH {
         let authenticated = authenticate_console_request(&service, peer, &request).await;
-        return Ok(match authenticated {
-            Ok(_) => text_response(StatusCode::NO_CONTENT, ""),
+        let mut response = match authenticated {
+            Ok(authenticated) => {
+                let mut response = text_response(StatusCode::NO_CONTENT, "");
+                response.headers_mut().insert(
+                    CREDENTIAL_REVISION_HEADER,
+                    hyper::header::HeaderValue::from(authenticated.revision().revision()),
+                );
+                authenticated.while_current(|| response).unwrap_or_else(|| {
+                    text_response(StatusCode::UNAUTHORIZED, "authentication failed")
+                })
+            }
             Err(AuthenticationRefusal::Missing | AuthenticationRefusal::Rejected) => {
                 text_response(StatusCode::UNAUTHORIZED, "authentication failed")
             }
             Err(AuthenticationRefusal::Unavailable) => busy_authentication_response(),
-        });
+        };
+        response.headers_mut().insert(
+            ACCESS_CONTROL_ALLOW_ORIGIN,
+            hyper::header::HeaderValue::from_static("*"),
+        );
+        return Ok(response);
     }
 
     if request.method() == Method::GET
@@ -195,7 +248,14 @@ async fn handle_web_console_request(
         let authenticated = authenticate_console_request(&service, peer, &request).await;
         let authenticated_user = match authenticated {
             Ok(user) => user,
-            Err(refusal) => return Ok(refusal.console_response()),
+            Err(refusal) => {
+                let mut response = refusal.console_response();
+                response.headers_mut().insert(
+                    ACCESS_CONTROL_ALLOW_ORIGIN,
+                    hyper::header::HeaderValue::from_static("*"),
+                );
+                return Ok(response);
+            }
         };
 
         return Ok(service
@@ -249,7 +309,7 @@ async fn upgrade_console_websocket(
     call: ConsoleCall,
 ) -> HyperResponse<Full<Bytes>> {
     let authenticated = authenticate_console_request(&service, peer, &request).await;
-    let authenticated_user = match authenticated {
+    let authentication = match authenticated {
         Ok(user) => user,
         Err(refusal) => return refusal.console_response(),
     };
@@ -288,6 +348,8 @@ async fn upgrade_console_websocket(
     let service_tasks = service.inner.service_tasks.clone();
     service_tasks.spawn(async move {
         let upgraded = nervix_primitives::select! {
+            biased;
+            _ = authentication.revoked() => return,
             _ = service.inner.admission_shutdown.cancelled() => return,
             upgraded = on_upgrade => upgraded,
         };
@@ -298,7 +360,7 @@ async fn upgrade_console_websocket(
                 return;
             }
         };
-        let opening = service.session_opening();
+        let opening = service.session_opening(authentication.revision());
         let config = console_websocket_config(&opening.limits, &settings);
         let websocket =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
@@ -306,17 +368,17 @@ async fn upgrade_console_websocket(
         match call {
             ConsoleCall::Session => {
                 service
-                    .serve_console_session(authenticated_user, opening, websocket)
+                    .serve_console_session(authentication, opening, websocket)
                     .await;
             }
             ConsoleCall::BackupDownload => {
                 service
-                    .serve_console_download(authenticated_user, opening, websocket)
+                    .serve_console_download(authentication, opening, websocket)
                     .await;
             }
             ConsoleCall::Restore => {
                 service
-                    .serve_console_restore(authenticated_user, opening, websocket)
+                    .serve_console_restore(authentication, opening, websocket)
                     .await;
             }
         }
@@ -480,7 +542,7 @@ impl SessionServiceImpl {
     async fn handle_web_console_resource_upload(
         &self,
         request: HyperRequest<HyperIncoming>,
-        authenticated_user: UserName,
+        authentication: UserAuthentication,
     ) -> HyperResponse<Full<Bytes>> {
         let Some(resource_name) = web_console_query_param(request.uri().query(), "resource") else {
             return web_console_upload_text_response(
@@ -563,35 +625,57 @@ impl SessionServiceImpl {
             }
         };
 
-        match self
-            .stage_web_console_resource_upload(request, boundary)
-            .await
-        {
-            Ok(archive) => match self
-                .install_uploaded_resource_archive(
-                    ResourceUploadKey::new(authenticated_user, domain, identifier, upload_identity),
-                    archive.path(),
-                    archive.root_checksum().to_string(),
-                )
-                .await
-            {
-                Ok(installation) => web_console_upload_text_response(
-                    StatusCode::OK,
-                    format!("uploaded resource version {}", installation.version),
-                ),
-                Err(error) => {
-                    let status = if let Some(ConsensusError::LeadershipLost { .. }) =
-                        error.downcast_ref::<ConsensusError>()
-                    {
-                        StatusCode::CONFLICT
-                    } else {
-                        StatusCode::BAD_REQUEST
-                    };
-                    web_console_upload_text_response(status, format!("{error:#}"))
-                }
-            },
-            Err((status, message)) => web_console_upload_text_response(status, message),
-        }
+        let staged = nervix_primitives::select! {
+            biased;
+            _ = authentication.revoked() => return web_console_upload_text_response(StatusCode::UNAUTHORIZED, "authentication failed"),
+            staged = self.stage_web_console_resource_upload(request, boundary) => staged,
+        };
+        let archive = match staged {
+            Ok(archive) => archive,
+            Err((status, message)) => return web_console_upload_text_response(status, message),
+        };
+        let key = ResourceUploadKey::new(
+            authentication.user().clone(),
+            domain,
+            identifier,
+            upload_identity,
+        );
+        let Some(installation) = self.start_resource_upload(&authentication, key, archive) else {
+            return web_console_upload_text_response(
+                StatusCode::UNAUTHORIZED,
+                "authentication failed",
+            );
+        };
+        let finished = nervix_primitives::select! {
+            biased;
+            _ = authentication.revoked() => return revoked_upload_response(),
+            finished = installation => finished,
+        };
+        let response = match finished {
+            Ok(Some(Ok(installation))) => web_console_upload_text_response(
+                StatusCode::OK,
+                format!("uploaded resource version {}", installation.version),
+            ),
+            Ok(Some(Err(error))) => {
+                let status = if error
+                    .downcast_ref::<ConsensusError>()
+                    .is_some_and(|error| matches!(error, ConsensusError::LeadershipLost { .. }))
+                {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                web_console_upload_text_response(status, format!("{error:#}"))
+            }
+            Ok(None) | Err(nervix_primitives::task::Cancelled) => web_console_upload_text_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the node stopped while handling the upload. Use the original upload identity to \
+                 recover its outcome.",
+            ),
+        };
+        authentication
+            .while_current(|| response)
+            .unwrap_or_else(revoked_upload_response)
     }
 
     async fn stage_web_console_resource_upload(
@@ -637,17 +721,18 @@ impl SessionServiceImpl {
                         format!("failed to read uploaded file chunk: {error}"),
                     )
                 })? {
-                    nervix_primitives::task::consume_budget().await;
-                    let chunk = self
-                        .inner
-                        .resource_store
-                        .admit_staging_bytes(&chunk)
-                        .await
-                        .map_err(web_console_bundle_error)?;
-                    staging
-                        .write_chunk(chunk)
-                        .await
-                        .map_err(web_console_bundle_error)?;
+                    let store = &self.inner.resource_store;
+                    for piece in chunk.chunks(store.staging_chunk_bytes()) {
+                        nervix_primitives::task::consume_budget().await;
+                        let chunk = store
+                            .admit_staging_bytes(piece)
+                            .await
+                            .map_err(web_console_bundle_error)?;
+                        staging
+                            .write_chunk(chunk)
+                            .await
+                            .map_err(web_console_bundle_error)?;
+                    }
                 }
             }
             Ok(())

@@ -492,6 +492,7 @@ fn apply_batch_accepts_unconditional_processor_output_route() {
                 explicitly_unparametrized_relay("projected_events", "event_schema"),
                 Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_events"),
                     from: ProcessorInputs::single(named("raw_events")),
                     output_routes: with_inherit_all(ProcessorOutputs::single(named(
@@ -542,6 +543,7 @@ fn apply_batch_rejects_zero_input_collection_boundaries() {
         inputs.collect_policy = Some(collect_policy);
         let junction = Model::Junction(CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name: named("collect_events"),
             from: inputs,
             output_routes: unparametrized_transforming_outputs("collected_events"),
@@ -646,6 +648,7 @@ fn apply_batch_rejects_multiple_deduplicator_inputs_with_different_schemas() {
                 explicitly_unparametrized_relay("deduped", "event_schema"),
                 Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("dedup_notifications"),
                     from: ProcessorInputs::new(
                         vec![named("notifications_a"), named("notifications_b")],
@@ -1184,6 +1187,7 @@ fn apply_batch_rejects_output_predicate_missing_from_schema() {
                 ),
                 Model::Reingestor(CreateReingestor {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("route_logs"),
                     from: ProcessorInputs::single(named("notifications")),
                     output_routes: with_output_parametrization(

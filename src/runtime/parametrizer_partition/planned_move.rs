@@ -227,7 +227,7 @@ impl Runtime {
         let Some(owner) = self.installed_partition_owner(service).await else {
             return OwnerReadiness::NotOwner;
         };
-        if service.freeze.is_copied() || owner.has_successor {
+        if service.freeze.is_copied() || owner.has_successor || owner.swap_pending {
             return OwnerReadiness::Rests;
         }
         OwnerReadiness::Decides(owner)
@@ -274,6 +274,9 @@ impl Runtime {
         let Some(owner) = self.installed_partition_owner(&service).await else {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         };
+        if owner.swap_pending {
+            return Err(Report::new(BranchOwnershipError::Unavailable));
+        }
         if !service.freeze.mark_copied(coordination) {
             return Err(Report::new(BranchOwnershipError::MoveEnded));
         }

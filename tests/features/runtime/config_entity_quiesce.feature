@@ -20,9 +20,9 @@ Feature: Config entity quiesce classification
 
       CREATE ZEROMQ CLIENT config_sink
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
 
       CREATE VHOST config_edge http-{{test_id}}-config.example.com;
@@ -98,10 +98,10 @@ Feature: Config entity quiesce classification
       DROP CLIENT config_sink;
       CREATE ZEROMQ CLIENT config_sink
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'timeout_ms' = 5000,
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          timeout_ms = 5000,
+          max_message_size = '16777216'
         };
       CREATE ZEROMQ PUSH EMITTER config_out
         FROM config_events

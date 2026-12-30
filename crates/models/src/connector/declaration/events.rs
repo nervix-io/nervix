@@ -27,6 +27,8 @@
 pub enum ConnectorEvent {
     /// Redis accepted a PUBLISH and reported no channel receivers.
     PublishedWithoutSubscribers,
+    /// Elasticsearch created a document with fewer successful shards than it reported in total.
+    ElasticsearchCreateWithShardShortfall,
 }
 
 /// The entity's complete current event set. Names come only from [`ConnectorEvent`].

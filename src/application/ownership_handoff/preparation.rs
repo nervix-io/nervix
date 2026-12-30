@@ -67,10 +67,12 @@ impl SessionServiceImpl {
     /// one after another made a reader regrouped from twelve units into sixteen wait for every one
     /// of its sixteen moves, each reading all twelve old units, in turn.
     ///
-    /// A capture only reads, so the first failed capture ends the step at once. A preparation
-    /// persists on its recipients, so every attempt is recorded before any preparation starts, and
-    /// after a failure the preparations already started finish, or reach the deadline, before the
-    /// caller discards the attempts.
+    /// The first failed capture ends the step at once, because a capture leaves nothing that the
+    /// caller would have to discard. The other captures end where they run: a processor's branch that
+    /// is handing over finishes that, and its unit stays frozen on its node until then. A
+    /// preparation persists on its recipients, so every attempt is recorded before any preparation
+    /// starts, and after a failure the preparations already started finish, or reach the deadline,
+    /// before the caller discards the attempts.
     pub(super) async fn prepare_planned_ownership_moves(
         &self,
         scope: &PlannedHandoffRequestScope<'_>,

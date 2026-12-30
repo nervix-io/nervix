@@ -36,7 +36,7 @@ impl ResetCover {
     pub(super) fn of(
         steps: &UnitSteps,
         prepared: Option<&PreparedWasmStateReset>,
-        fence: Option<&nervix_models::WasmStateReset>,
+        fence: Option<&WasmStateResetFence>,
     ) -> Self {
         let prepared = match prepared {
             Some(reset) => reset.uncommitted_scope(),
@@ -45,7 +45,7 @@ impl ResetCover {
         Self {
             preparing: steps.reset_scope(),
             prepared,
-            fenced: fence.map(|reset| *reset.scope()),
+            fenced: fence.map(WasmStateResetFence::scope),
         }
     }
 

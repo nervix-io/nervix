@@ -87,7 +87,7 @@ Feature: Ingest listener peer IPs
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA measured UNPARAMETRIZED;
-      CREATE SYSLOG CLIENT listener CONFIG {'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'};
+      CREATE SYSLOG CLIENT listener CONFIG {protocol = 'udp', addr = '{{syslog_ingest_addr}}'};
       CREATE SYSLOG LISTENER INGESTOR measured_in
         FROM listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         FILTER WHERE payload.bytes > (CAST::< U64 >(0))

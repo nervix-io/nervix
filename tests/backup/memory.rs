@@ -13,8 +13,7 @@ use super::*;
 /// How often a sampler reads every node's gauges.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Reads every node's bulk and restore-metadata executor gauges, and the harness process's heap,
-/// from before an operation starts until it is finished.
+/// Samples each node's graph memory and the harness process's heap around an operation.
 pub(crate) struct MemorySampler {
     stop: CancellationToken,
     sampler: AbortOnDropHandle<SampledMemory>,
@@ -23,11 +22,9 @@ pub(crate) struct MemorySampler {
 /// What a sampler observed. Peaks are sampled observations, not continuous maxima; process heap
 /// figures include every in-process node, fixture and harness allocation.
 pub(crate) struct SampledMemory {
-    pub(crate) bulk_peaks: BTreeMap<String, f64>,
-    pub(crate) bulk_capacities: BTreeMap<String, f64>,
-    pub(crate) metadata_peaks: BTreeMap<String, f64>,
-    /// When each node was first and last sampled holding restore-metadata memory.
-    metadata_held: BTreeMap<String, HeldSpan>,
+    pub(crate) held_peaks: BTreeMap<String, f64>,
+    pub(crate) initial_held: BTreeMap<String, f64>,
+    ceilings: BTreeMap<String, f64>,
     baseline_refusals: BTreeMap<String, f64>,
     final_refusals: BTreeMap<String, f64>,
     initial_heap: u64,
@@ -35,13 +32,6 @@ pub(crate) struct SampledMemory {
     initial_resident: u64,
     peak_resident: u64,
     samples: u64,
-}
-
-/// The first and the last sample at which a node held memory of one class.
-#[derive(Clone, Copy)]
-struct HeldSpan {
-    first: Instant,
-    last: Instant,
 }
 
 impl MemorySampler {
@@ -64,10 +54,9 @@ impl MemorySampler {
         let sampler = AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
             let client = reqwest::Client::new();
             let mut sampled = SampledMemory {
-                bulk_peaks: BTreeMap::new(),
-                bulk_capacities: BTreeMap::new(),
-                metadata_peaks: BTreeMap::new(),
-                metadata_held: BTreeMap::new(),
+                held_peaks: BTreeMap::new(),
+                initial_held: BTreeMap::new(),
+                ceilings: BTreeMap::new(),
                 baseline_refusals: BTreeMap::new(),
                 final_refusals: BTreeMap::new(),
                 initial_heap: initial_usage.allocated,
@@ -123,65 +112,56 @@ impl MemorySampler {
 }
 
 impl SampledMemory {
-    /// Records one node's bulk and restore-metadata gauges from its metrics `body`.
+    /// Records the node's total graph memory, its Data and extras, and its admission refusals.
     fn record(&mut self, node: &str, body: &str) {
+        let mut ceiling = 0.0;
         for line in body.lines() {
-            let metadata = line.contains("class=\"restore_metadata\"");
-            if !line.contains("class=\"bulk\"") && !metadata {
+            let Some((metric, value)) = line.rsplit_once(' ') else {
                 continue;
-            }
-            let value = line
-                .split_whitespace()
-                .last()
-                .assured("a metric sample contains its value")
-                .parse::<f64>()
-                .assured("the metric value is numeric");
-            if line.starts_with("nervix_execution_memory_reserved_bytes{") {
-                let peaks = if metadata {
-                    &mut self.metadata_peaks
-                } else {
-                    &mut self.bulk_peaks
-                };
-                let peak = peaks.entry(node.to_string()).or_default();
-                *peak = peak.max(value);
-                if metadata && value > 0.0 {
-                    let now = Instant::now();
-                    let span = self
-                        .metadata_held
-                        .entry(node.to_string())
-                        .or_insert(HeldSpan {
-                            first: now,
-                            last: now,
-                        });
-                    span.last = now;
+            };
+            let value = || {
+                value
+                    .parse::<f64>()
+                    .assured("the sampled metric is numeric")
+            };
+            match metric {
+                "nervix_held_memory_bytes" => {
+                    let held = value();
+                    self.initial_held.entry(node.to_string()).or_insert(held);
+                    let peak = self.held_peaks.entry(node.to_string()).or_default();
+                    *peak = peak.max(held);
                 }
-            } else if !metadata && line.starts_with("nervix_execution_memory_capacity_bytes{") {
-                self.bulk_capacities.insert(node.to_string(), value);
-            } else if !metadata && line.starts_with("nervix_execution_memory_rejections_total{") {
-                self.baseline_refusals
-                    .entry(node.to_string())
-                    .or_insert(value);
-                self.final_refusals.insert(node.to_string(), value);
+                "nervix_data_limit_bytes" => ceiling += value(),
+                "nervix_data_rejections_total" => {
+                    let refused = value();
+                    self.baseline_refusals
+                        .entry(node.to_string())
+                        .or_insert(refused);
+                    self.final_refusals.insert(node.to_string(), refused);
+                }
+                extra if extra.starts_with("nervix_data_extra_bytes{") => ceiling += value(),
+                _ => {}
             }
         }
+        assert!(ceiling > 0.0, "node '{node}' reports Data and its extras");
+        self.ceilings.insert(node.to_string(), ceiling);
     }
 
-    /// Asserts that no node's bulk class refused a reservation while the operation ran.
-    pub(crate) fn assert_no_bulk_refusal(&self, operation: &str) {
+    pub(crate) fn assert_no_data_refusal(&self, operation: &str) {
+        assert_eq!(self.baseline_refusals.len(), self.held_peaks.len());
         assert_eq!(self.baseline_refusals, self.final_refusals, "{operation}");
     }
 
-    /// Asserts that no node's sampled bulk reservations exceeded that node's bulk budget.
-    pub(crate) fn assert_bulk_within_budget(&self) {
-        assert!(!self.bulk_peaks.is_empty(), "every node was sampled");
-        for (node, peak) in &self.bulk_peaks {
-            let capacity = self
-                .bulk_capacities
+    pub(crate) fn assert_within_graph_memory(&self) {
+        assert!(!self.held_peaks.is_empty(), "every node was sampled");
+        for (node, peak) in &self.held_peaks {
+            let ceiling = self
+                .ceilings
                 .get(node)
-                .assured("every sampled node reports its bulk budget");
+                .assured("every sampled node reports Data and its extras");
             assert!(
-                peak <= capacity,
-                "node '{node}' reserved {peak} bulk bytes of its {capacity}-byte budget"
+                peak <= ceiling,
+                "node '{node}' held {peak} bytes against its {ceiling}-byte graph limit"
             );
         }
     }
@@ -194,19 +174,11 @@ impl SampledMemory {
         archive_bytes: u64,
         elapsed: Duration,
     ) -> serde_json::Value {
-        let mut metadata_held_milliseconds = BTreeMap::new();
-        for (node, span) in &self.metadata_held {
-            metadata_held_milliseconds.insert(
-                node.clone(),
-                span.last.duration_since(span.first).as_millis(),
-            );
-        }
         serde_json::json!({
-            "test_id": world.test_id, "nodes": self.bulk_peaks.len(), "archive_bytes": archive_bytes,
+            "test_id": world.test_id, "nodes": self.held_peaks.len(), "archive_bytes": archive_bytes,
             "milliseconds": elapsed.as_millis(), "sample_interval_milliseconds": SAMPLE_INTERVAL.as_millis(), "samples": self.samples,
-            "sampled_bulk_peaks_bytes": self.bulk_peaks, "bulk_budget_bytes": self.bulk_capacities,
-            "sampled_restore_metadata_peaks_bytes": self.metadata_peaks,
-            "sampled_restore_metadata_held_milliseconds": metadata_held_milliseconds,
+            "held_memory_before_bytes": self.initial_held, "sampled_held_memory_peaks_bytes": self.held_peaks,
+            "graph_memory_ceilings_bytes": self.ceilings,
             "harness_heap_before_bytes": self.initial_heap, "harness_heap_peak_bytes": self.peak_heap,
             "harness_allocator_resident_before_bytes": self.initial_resident, "harness_allocator_resident_peak_bytes": self.peak_resident,
             "heap_scope": "every in-process cluster and harness allocation; allocator resident excludes mappings outside jemalloc"

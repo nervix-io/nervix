@@ -36,7 +36,9 @@ The planner and executor partition that ordered sequence the same way:
 and change none of its configuration, so queuing one is refused when it is queued, naming the
 statement, and the transaction keeps what it already holds. They run on their own, after
 `COMMIT`, and a transaction plans every step against the domain's committed lifecycle state:
-running, paused or stopped as the domain record says when the step is planned.
+running, paused or stopped as the domain record says when the step is planned. A
+[`SYNC`](./domains-and-time.md#saving-a-domain-on-request), which changes nothing, is refused the
+same way.
 
 A model run's configuration and schedule are published in one authoritative step. Its *base-to-final*
 diff determines the effective impact: an intermediate change can be cancelled, a drop followed by
@@ -129,7 +131,8 @@ The pause requirement is a typed `NO_PAUSE`, `SUBGRAPH`, or `DOMAIN` value. The 
 derived from that value, so a domain level cannot carry an entity-only scope. A model change's
 entity gate is installed on every live node for the affected relay and branch coverage. An
 ownership-handoff gate is installed on the live nodes that run part of the moved unit's boundary,
-as [Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines them. The
+as [Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines them. A model
+change that moves units, and neither replaces nor drops an entity, installs that gate alone. The
 planner includes downstream consumers and every member of an affected hard placement group.
 Engaging any entity gate also requests a force flush of the full current execution graph;
 **force-flushed work is not the set of paused entities**. A domain pause covers all execution nodes
@@ -362,6 +365,21 @@ domain. The last step's commit frees the observation even while the servers are 
 that step. An open transaction allows observations to continue. If an observation changes what a
 preview read before commit admission, the existing preview freshness check applies.
 
+The report also carries what the change adds to the memory of each server, beside the room the server
+has for it ([Planning Memory For A Graph](memory-planning.md)). The servers are asked for their room
+when `DESCRIBE TRANSACTION` or `COMMIT` plans the transaction, and only when a statement in it can
+give a server more to hold. The room changes with every batch, so it is no part of the planning
+basis: it makes no preview stale, and a commit is never refused for it. Two plans of one preview can
+therefore show another room, and place a new unit on another server. Everything else in the report
+follows from the basis. So that this holds for moves too, the plan decides without any reading where
+a unit goes that takes over work, and only then places the new units. The plan made when a statement
+is queued asks nobody and carries no memory figures.
+
+`COMMIT` plans the transaction once more with fresh readings before admission, and the plan it admits
+is the one it executes. Its answer carries the [warnings](memory-planning.md#when-nervix-warns) of that
+last plan, as typed values beside its other results. They are stored with the transaction's outcome,
+so a repeated `COMMIT`, a reconnecting client and a new leader all give the same ones.
+
 A standalone command, one statement outside `BEGIN … COMMIT`, has no reviewed preview. When an
 allowed planning change, such as a committed parameter, a schedule publication or a membership
 change, moves its transaction's preview between its statement's preflight and its commit, the
@@ -578,7 +596,9 @@ and after topology at stable positions, then offers **Before**, **Changes**, and
 **Planned** or **Actual** views. Details show reasons, operation attribution, branch coverage,
 parallel relations, shared gates, ownership moves, rebuilds, and state resets. A domain-wide pause
 gets an explicit domain outline; a force flush outside the pictured subgraph remains visible in
-the domain summary. An incomplete or stale preview is marked, and a refresh obtains a new basis.
+the domain summary. The outline lists the [memory plan](./memory-planning.md#read-the-plan) of the
+chosen scope and marks each server that lacks the room for it. An incomplete or stale preview is
+marked, and a refresh obtains a new basis.
 A complete report of the attached transaction is the commit basis for the position it names, even
 when it arrives before the outcome of the append that reached that position, as a report read on
 the session's concurrent lane can; the console commits against it once its status reaches that

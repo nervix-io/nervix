@@ -243,7 +243,7 @@ mod tests {
     async fn needed_by(wasm: &'static [u8]) -> Option<RefusedWasmProposals> {
         let executor = Executor::default();
         let reservation = executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(MemoryClass::Commands)
             .await
             .expect("an idle executor admits one byte of bulk memory");
         executor

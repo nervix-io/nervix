@@ -18,8 +18,8 @@
 
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
-    EntityLabelPolicy, UserAccessStatus, UserCreateDeclaration, UserDescription,
-    UserDirectoryEntry, UserDirectoryPage, UserName,
+    EntityLabelPolicy, UserCreateDeclaration, UserDescription, UserDirectoryEntry,
+    UserDirectoryPage, UserName,
 };
 use nervix_primitives::sync::blocking::RwLock;
 use thiserror::Error;
@@ -76,26 +76,26 @@ fn inspect_user_directory_page(
     let mut has_more = false;
     match after {
         Some(cursor) => {
-            for (name, _record) in state.users.range_after(cursor) {
+            for (name, committed) in state.users.range_after(cursor) {
                 if users.len() == max_entries {
                     has_more = true;
                     break;
                 }
                 users.push(UserDirectoryEntry {
                     name: name.clone(),
-                    status: UserAccessStatus::Enabled,
+                    status: committed.record.status,
                 });
             }
         }
         None => {
-            for (name, _record) in state.users.iter() {
+            for (name, committed) in state.users.iter() {
                 if users.len() == max_entries {
                     has_more = true;
                     break;
                 }
                 users.push(UserDirectoryEntry {
                     name: name.clone(),
-                    status: UserAccessStatus::Enabled,
+                    status: committed.record.status,
                 });
             }
         }
@@ -125,13 +125,14 @@ fn inspect_user_description(
     name: &UserName,
 ) -> Result<UserDescription, Report<UserDirectoryReadError>> {
     let policy = label_policy(state)?;
-    let record = state
+    let committed = state
         .users
         .get(name)
         .ok_or_else(|| Report::new(UserDirectoryReadError::UserNotFound { name: name.clone() }))?;
+    let record = &committed.record;
     UserDescription::new(
         record.name.clone(),
-        UserAccessStatus::Enabled,
+        record.status,
         revision(state),
         record.labels.clone(),
         policy,
@@ -154,13 +155,14 @@ fn inspect_user_create_declaration(
     name: &UserName,
 ) -> Result<UserCreateDeclaration, Report<UserDirectoryReadError>> {
     let policy = label_policy(state)?;
-    let record = state
+    let committed = state
         .users
         .get(name)
         .ok_or_else(|| Report::new(UserDirectoryReadError::UserNotFound { name: name.clone() }))?;
+    let record = &committed.record;
     UserCreateDeclaration::new(
         record.name.clone(),
-        UserAccessStatus::Enabled,
+        record.status,
         revision(state),
         record.labels.clone(),
         policy,

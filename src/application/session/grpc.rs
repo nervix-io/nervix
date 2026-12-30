@@ -42,10 +42,10 @@ use nervix_client_wire::{
     grpc::{
         DOWNLOAD_BACKUP_PATH, EXCHANGE_PATH, RESTORE_BACKUP_PATH, SERVICE_NAME,
         ServerBackupDownloadCodec, ServerExchangeCodec, ServerRestoreCodec, ServerUploadCodec,
-        UPLOAD_RESOURCE_PATH,
+        UPLOAD_RESOURCE_PATH, authentication,
     },
 };
-use nervix_models::UserName;
+use nervix_consensus::{CredentialRevocation, UserAuthentication};
 use nervix_primitives::sync::{CancellationToken, oneshot};
 use nervix_recovery::Discarded as _;
 use tonic::{
@@ -86,11 +86,13 @@ impl PresentedCall {
     async fn authenticate(
         self,
         service: &SessionServiceImpl,
-    ) -> Result<UserName, Report<GrpcAuthenticationError>> {
+        metadata: &tonic::metadata::MetadataMap,
+    ) -> Result<UserAuthentication, Status> {
+        let expected = authentication::read(metadata)?;
         service
-            .authenticate_client(self.call, self.credentials.as_ref())
+            .authenticate_client(self.call, self.credentials.as_ref(), expected)
             .await
-            .map_err(|refusal| Report::new(refusal.into()))
+            .map_err(|refusal| GrpcAuthenticationError::status(Report::new(refusal.into())))
     }
 }
 
@@ -203,10 +205,11 @@ impl StreamingService<VerifiedFrame<ClientFrame>> for Exchange {
         let service = self.service.clone();
         let limits = self.limits;
         Box::pin(async move {
-            let user = PresentedCall::of(&request)
-                .authenticate(&service)
-                .await
-                .map_err(GrpcAuthenticationError::status)?;
+            let authenticated = PresentedCall::of(&request)
+                .authenticate(&service, request.metadata())
+                .await?;
+            let user = authenticated.user().clone();
+            let revision = authenticated.revision();
             let (failure_sender, failure) = oneshot::channel();
             let mut failure_report = FailureReport {
                 sender: Some(failure_sender),
@@ -214,8 +217,12 @@ impl StreamingService<VerifiedFrame<ClientFrame>> for Exchange {
             let inbound = request
                 .into_inner()
                 .map(move |item| failure_report.inbound_frame(item));
-            let (outbound, frames) =
-                outbound::channel(CancellationToken::new(), &service.inner.operational.session);
+            let (outbound, frames) = outbound::authenticated_channel(
+                CancellationToken::new(),
+                &service.inner.operational.session,
+                authenticated.clone(),
+                limits,
+            );
             // The response opens the exchange to the client. Register before it can send a
             // write or a transfer, even if the session event task has not started polling yet.
             let write_ready = service.inner.leadership.follow_write_readiness();
@@ -242,7 +249,10 @@ impl StreamingService<VerifiedFrame<ClientFrame>> for Exchange {
             let responses: ExchangeStream = Box::pin(responses);
             let mut response = Response::new(responses);
             nervix_client_wire::grpc::limits::write(response.metadata_mut(), limits);
-            Ok(response)
+            authentication::write(response.metadata_mut(), revision);
+            authenticated
+                .while_current(|| response)
+                .ok_or_else(|| Status::unauthenticated("authentication failed"))
         })
     }
 }
@@ -294,16 +304,19 @@ impl ClientStreamingService<VerifiedFrame<UploadFrame>> for Upload {
         let limits = self.limits;
         let admission = service.inner.admission_shutdown.clone();
         until_admission_closes(admission, async move {
-            let user = PresentedCall::of(&request)
-                .authenticate(&service)
-                .await
-                .map_err(GrpcAuthenticationError::status)?;
+            let authenticated = PresentedCall::of(&request)
+                .authenticate(&service, request.metadata())
+                .await?;
             if let Some(refusal) =
                 nervix_client_wire::grpc::limits::offer_refusal(request.metadata(), limits)
             {
                 return Err(refusal);
             }
-            let reply = service.serve_upload(user, request.into_inner()).await?;
+            let reply = nervix_primitives::select! {
+                biased;
+                _ = authenticated.revoked() => return Err(authentication::revoked()),
+                reply = service.serve_upload(&authenticated, request.into_inner(), authentication::revoked) => reply?,
+            };
             #[cfg(feature = "testing")]
             if service.loses_installed_upload_reply(&reply) {
                 return Err(Status::unavailable(
@@ -320,7 +333,9 @@ impl ClientStreamingService<VerifiedFrame<UploadFrame>> for Upload {
             };
             let mut response = Response::new(frame);
             nervix_client_wire::grpc::limits::write(response.metadata_mut(), limits);
-            Ok(response)
+            authenticated
+                .while_current(|| response)
+                .ok_or_else(authentication::revoked)
         })
     }
 }
@@ -340,16 +355,19 @@ impl ClientStreamingService<VerifiedFrame<RestoreFrame>> for Restore {
         let limits = self.limits;
         let admission = service.inner.admission_shutdown.clone();
         until_admission_closes(admission, async move {
-            let user = PresentedCall::of(&request)
-                .authenticate(&service)
-                .await
-                .map_err(GrpcAuthenticationError::status)?;
+            let authenticated = PresentedCall::of(&request)
+                .authenticate(&service, request.metadata())
+                .await?;
             if let Some(refusal) =
                 nervix_client_wire::grpc::limits::offer_refusal(request.metadata(), limits)
             {
                 return Err(refusal);
             }
-            let reply = service.serve_restore(user, request.into_inner()).await?;
+            let reply = nervix_primitives::select! {
+                biased;
+                _ = authenticated.revoked() => return Err(authentication::revoked()),
+                reply = service.serve_restore(&authenticated, request.into_inner(), authentication::revoked) => reply?,
+            };
             let frame = match reply.encode(&limits) {
                 Ok(frame) => frame,
                 Err(error) => {
@@ -360,7 +378,9 @@ impl ClientStreamingService<VerifiedFrame<RestoreFrame>> for Restore {
             };
             let mut response = Response::new(frame);
             nervix_client_wire::grpc::limits::write(response.metadata_mut(), limits);
-            Ok(response)
+            authenticated
+                .while_current(|| response)
+                .ok_or_else(authentication::revoked)
         })
     }
 }
@@ -387,20 +407,29 @@ impl ServerStreamingService<VerifiedFrame<BackupDownloadRequestFrame>> for Downl
         let limits = self.limits;
         let admission = service.inner.admission_shutdown.clone();
         until_admission_closes(admission.clone(), async move {
-            let user = PresentedCall::of(&request)
-                .authenticate(&service)
-                .await
-                .map_err(GrpcAuthenticationError::status)?;
-            let frames = service
-                .serve_backup_download(user, request.get_ref(), limits)
-                .await
-                .map_err(|error| {
-                    Status::internal(format!(
-                        "the download answer does not fit a frame: {error:#}"
-                    ))
-                })?;
+            let authenticated = PresentedCall::of(&request)
+                .authenticate(&service, request.metadata())
+                .await?;
+            let user = authenticated.user().clone();
+            let revocation = async move { authenticated.revoked().await };
+            let mut revoked = Box::pin(revocation);
+            let frames = nervix_primitives::select! {
+                biased;
+                _ = revoked.as_mut() => return Err(authentication::revoked()),
+                frames = service.serve_backup_download(user, request.get_ref(), limits) => frames,
+            }
+            .map_err(|error| {
+                Status::internal(format!(
+                    "the download answer does not fit a frame: {error:#}"
+                ))
+            })?;
             let frames = frames.into_stream();
-            let responses = DownloadResponse::Frames { frames, admission }.into_stream();
+            let responses = DownloadResponse::Frames {
+                frames,
+                admission,
+                revoked,
+            }
+            .into_stream();
             let mut response = Response::new(responses);
             nervix_client_wire::grpc::limits::write(response.metadata_mut(), limits);
             Ok(response)
@@ -414,6 +443,7 @@ enum DownloadResponse {
     Frames {
         frames: DownloadFrameStream,
         admission: CancellationToken,
+        revoked: Pin<Box<dyn Future<Output = CredentialRevocation> + Send>>,
     },
     /// The call sent the status it ends with.
     Ended,
@@ -425,6 +455,7 @@ enum DownloadStep {
     Frame(Option<EncodedFrame<BackupDownloadFrame>>),
     /// The node closed admission.
     AdmissionClosed,
+    AuthenticationRevoked,
 }
 
 impl DownloadResponse {
@@ -436,21 +467,31 @@ impl DownloadResponse {
         let Self::Frames {
             mut frames,
             admission,
+            mut revoked,
         } = self
         else {
             return None;
         };
         let step = nervix_primitives::select! {
             biased;
+            _ = revoked.as_mut() => DownloadStep::AuthenticationRevoked,
             _ = admission.cancelled() => DownloadStep::AdmissionClosed,
             frame = frames.next() => DownloadStep::Frame(frame),
         };
         match step {
-            DownloadStep::Frame(Some(frame)) => {
-                Some((Ok(frame), Self::Frames { frames, admission }))
-            }
+            DownloadStep::Frame(Some(frame)) => Some((
+                Ok(frame),
+                Self::Frames {
+                    frames,
+                    admission,
+                    revoked,
+                },
+            )),
             DownloadStep::Frame(None) => None,
             DownloadStep::AdmissionClosed => Some((Err(shutting_down()), Self::Ended)),
+            DownloadStep::AuthenticationRevoked => {
+                Some((Err(authentication::revoked()), Self::Ended))
+            }
         }
     }
 }
@@ -524,6 +565,7 @@ mod tests {
         let mut responses = DownloadResponse::Frames {
             frames: DownloadFrames::Archive(archive).into_stream(),
             admission: admission.clone(),
+            revoked: Box::pin(std::future::pending()),
         }
         .into_stream();
 
@@ -557,6 +599,7 @@ mod tests {
         let mut responses = DownloadResponse::Frames {
             frames: DownloadFrames::Answer(download_frame()).into_stream(),
             admission,
+            revoked: Box::pin(std::future::pending()),
         }
         .into_stream();
 

@@ -247,6 +247,7 @@ struct SubmissionRow {
     row: u32,
     result: host::SubmissionRowResult,
     message: String,
+    retry_after_nanos: Option<i64>,
 }
 
 impl SubmissionRow {
@@ -262,11 +263,19 @@ impl SubmissionRow {
         crate::errors::guarded_value(None, || self.message.as_str())
     }
 
+    fn retry_after_nanos(&self) -> Result<Option<i64>, Error> {
+        crate::errors::guarded_value(None, || self.retry_after_nanos)
+    }
+
     fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
         let row = crate::class(ruby, module, "SubmissionRow")?;
         row.define_method("row", method!(SubmissionRow::row, 0))?;
         row.define_method("result", method!(SubmissionRow::result, 0))?;
         row.define_method("message", method!(SubmissionRow::message, 0))?;
+        row.define_method(
+            "retry_after_nanos",
+            method!(SubmissionRow::retry_after_nanos, 0),
+        )?;
         Ok(())
     }
 }
@@ -307,6 +316,7 @@ impl SubmissionOutcome {
                 row: entry.row,
                 result: entry.result,
                 message: entry.message.to_owned(),
+                retry_after_nanos: entry.retry_after_nanos,
             }))
         })
     }

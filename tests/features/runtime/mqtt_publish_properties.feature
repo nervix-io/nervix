@@ -16,7 +16,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_input CONFIG {
-        'addr' = '{{mqtt_addr}}', 'client_id' = 'properties-in-{{test_id}}'
+        addr = '{{mqtt_addr}}', client_id = 'properties-in-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR notification_input
         FROM mqtt_input TOPIC 'mqtt_properties_in_{{test_id}}'
@@ -24,7 +24,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_output CONFIG {
-        'addr' = '{{mqtt_addr}}', 'client_id' = 'properties-out-{{test_id}}'
+        addr = '{{mqtt_addr}}', client_id = 'properties-out-{{test_id}}'
       };
       CREATE MQTT TOPIC EMITTER notification_output
         FROM notifications TO mqtt_output TOPIC 'mqtt_properties_out_{{test_id}}'
@@ -79,7 +79,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_output CONFIG {
-        'addr' = '{{mqtt_addr}}', 'client_id' = 'properties-types-{{test_id}}'
+        addr = '{{mqtt_addr}}', client_id = 'properties-types-{{test_id}}'
       };
       """
     When these Plexus commands fail with "<required_type>"
@@ -118,7 +118,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_input CONFIG {
-        'addr' = '{{mqtt_addr}}', 'client_id' = 'retry-in-{{test_id}}'
+        addr = '{{mqtt_addr}}', client_id = 'retry-in-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR notification_input
         FROM mqtt_input TOPIC 'mqtt_properties_in_{{test_id}}'
@@ -126,7 +126,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_output CONFIG {
-        'addr' = '{{mqtt_publication_addr}}', 'client_id' = 'retry-out-{{test_id}}'
+        addr = '{{mqtt_publication_addr}}', client_id = 'retry-out-{{test_id}}'
       };
       CREATE MQTT TOPIC EMITTER notification_output
         FROM notifications TO mqtt_output TOPIC 'mqtt_properties_retry_{{test_id}}'
@@ -173,7 +173,7 @@ Feature: MQTT publications carry the envelope the statement prepares
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RELAY rejections SCHEMA rejected_notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_input CONFIG {
-        'addr' = '{{mqtt_addr}}', 'client_id' = 'size-in-{{test_id}}'
+        addr = '{{mqtt_addr}}', client_id = 'size-in-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR notification_input
         FROM mqtt_input TOPIC 'mqtt_properties_in_{{test_id}}'
@@ -181,7 +181,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_output CONFIG {
-        'addr' = '{{mqtt_publication_addr}}', 'client_id' = 'size-out-{{test_id}}'
+        addr = '{{mqtt_publication_addr}}', client_id = 'size-out-{{test_id}}'
       };
       CREATE MQTT TOPIC EMITTER notification_output
         FROM notifications TO mqtt_output TOPIC 'mqtt_properties_size_{{test_id}}'

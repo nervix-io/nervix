@@ -31,7 +31,7 @@ Feature: Real process crash recovery
       CREATE POSTGRES CLIENT crash_postgres
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{postgres_addr}}'
+          addr = '{{postgres_addr}}'
         };
       CREATE POSTGRES TABLE EMITTER window_output FROM window_outputs
         TO crash_postgres TABLE 'process_window_{{test_id}}'
@@ -125,7 +125,7 @@ Feature: Real process crash recovery
       CREATE POSTGRES CLIENT counted_postgres
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{postgres_addr}}'
+          addr = '{{postgres_addr}}'
         };
       CREATE POSTGRES TABLE EMITTER counted_output FROM counted_events
         TO counted_postgres TABLE 'process_guest_{{test_id}}'
@@ -225,7 +225,7 @@ Feature: Real process crash recovery
       CREATE POSTGRES CLIENT reading_postgres
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{postgres_addr}}'
+          addr = '{{postgres_addr}}'
         };
       CREATE POSTGRES TABLE EMITTER copied_output FROM copied_readings
         TO reading_postgres TABLE 'process_open_windows_{{test_id}}'
@@ -345,7 +345,7 @@ Feature: Real process crash recovery
       CREATE POSTGRES CLIENT crash_postgres
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{postgres_addr}}'
+          addr = '{{postgres_addr}}'
         };
       CREATE POSTGRES TABLE EMITTER crash_output FROM crash_unique
         TO crash_postgres TABLE 'process_crash_{{test_id}}'
@@ -408,7 +408,7 @@ Feature: Real process crash recovery
       {"user_id":{{load_id}},"tenant":"alpha"}
       {"user_id":{{load_id}},"tenant":"beta"}
       """
-    Then the server process load admits at least 50 payloads
+    Then the HTTP load admits at least 50 payloads
     And the Postgres table eventually contains a row
       """
       {"postgres_user_id":10000,"postgres_action":"alpha"}
@@ -502,7 +502,7 @@ Feature: Real process crash recovery
       CREATE POSTGRES CLIENT totals_postgres
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{postgres_addr}}'
+          addr = '{{postgres_addr}}'
         };
       CREATE POSTGRES TABLE EMITTER total_output FROM reading_totals
         TO totals_postgres TABLE 'returning_window_{{test_id}}'
@@ -634,7 +634,7 @@ Feature: Real process crash recovery
       CREATE POSTGRES CLIENT totals_postgres
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{postgres_addr}}'
+          addr = '{{postgres_addr}}'
         };
       CREATE POSTGRES TABLE EMITTER total_output FROM reading_totals
         TO totals_postgres TABLE 'moved_window_{{test_id}}'
@@ -770,7 +770,7 @@ Feature: Real process crash recovery
       CREATE POSTGRES CLIENT totals_postgres
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{postgres_addr}}'
+          addr = '{{postgres_addr}}'
         };
       CREATE POSTGRES TABLE EMITTER total_output FROM reading_totals
         TO totals_postgres TABLE 'moved_back_window_{{test_id}}'
@@ -898,7 +898,7 @@ Feature: Real process crash recovery
       CREATE POSTGRES CLIENT totals_postgres
         POOL SIZE MIN 1 MAX 4
         CONFIG {
-          'addr' = '{{postgres_addr}}'
+          addr = '{{postgres_addr}}'
         };
       CREATE POSTGRES TABLE EMITTER total_output FROM reading_totals
         TO totals_postgres TABLE 'given_away_window_{{test_id}}'

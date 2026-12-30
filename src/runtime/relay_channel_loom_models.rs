@@ -42,7 +42,8 @@ use nervix_primitives::sync::{
 
 use super::{
     OwnedRelayDispatchPermit, RelayAdmissionFreed, RelayAdmissionWait, RelayBroadcast,
-    RelayDispatchFence, RelayDispatchGate, RelayDispatchLeft, deadline_no_model_reaches,
+    RelayDispatchFence, RelayDispatchGate, RelayDispatchLeft, TakenBatch,
+    deadline_no_model_reaches,
 };
 
 const ENTRY_FENCE: InvariantId = InvariantId::new("runtime.relay-dispatch-gate.entry-fence");
@@ -288,8 +289,8 @@ fn loom_a_consumer_freeing_room_admits_or_wakes_the_publisher_waiting_for_it() {
         let consuming_fanout = Arc::clone(&fanout.fanout);
         let consuming_queue = Arc::clone(&receiver.consumer);
         let consumer = spawn(move || {
-            let (_batch, freed) = consuming_fanout
-                .take_from(&consuming_queue)
+            let TakenBatch { freed, .. } = consuming_fanout
+                .take_from_with(&consuming_queue, || ())
                 .assured("the consumer holds one delivered batch");
             freed
         });

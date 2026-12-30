@@ -37,7 +37,7 @@ Feature: An installation a node began finishes when the request that began it en
         TO state INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT stopping_api CONFIG {
-        'endpoint' = '{{http_receiver.stopping}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.stopping}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM state
         ATTACHED
@@ -80,7 +80,7 @@ Feature: An installation a node began finishes when the request that began it en
         TO events INHERIT ALL UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT pausing_api CONFIG {
-        'endpoint' = '{{http_receiver.pausing}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.pausing}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM events
         ATTACHED

@@ -272,6 +272,17 @@ single_client_emitter_plan! {
 }
 
 single_client_emitter_plan! {
+    /// One provisioned Elasticsearch index and its projected create documents.
+    ElasticsearchIndexEmitterPlan {
+        max_requests: std::num::NonZeroU32,
+        index: nervix_models::ElasticsearchIndexName,
+        document_id: bool,
+        mapping: MappedValuesPlan,
+        batch: EmitterBatchPolicy,
+    }
+}
+
+single_client_emitter_plan! {
     /// A Postgres emitter: the table it inserts into, the mapping of each column, what a conflicting
     /// row does, the most rows one insert carries, and the bounds of the pool its client shares.
     PostgresTableEmitterPlan {
@@ -304,6 +315,17 @@ single_client_emitter_plan! {
         collection: nervix_models::MongoDbCollectionName,
         mapping: MappedValuesPlan,
         conflict_action: nervix_models::MongoDbConflictAction,
+        batch: EmitterBatchPolicy,
+    }
+}
+
+single_client_emitter_plan! {
+    /// A Snowflake emitter: the table it appends to, the mapping of each column, the limits of one
+    /// statement, and how many requests its client takes at once.
+    SnowflakeTableEmitterPlan {
+        max_requests: std::num::NonZeroU32,
+        table: nervix_models::SnowflakeTableName,
+        mapping: MappedValuesPlan,
         batch: EmitterBatchPolicy,
     }
 }

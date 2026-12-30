@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 
 use error_stack::{Report, ResultExt as _};
-use nervix_models::{CheckpointLineage, CheckpointRevision, DomainNodeUnitRef};
+use nervix_models::{CheckpointLineage, CheckpointRevision, DomainNodeUnitRef, ModelKind};
 use nervix_primitives::sync::{Arc, StdArc};
 
 use super::{
@@ -121,7 +121,14 @@ impl Runtime {
              replicas",
             self.replicated_branch_lifecycle(&placement),
         );
-        if !lifecycle.publish_own(&checkpoint, &placement.checkpoint_lineage) {
+        let lineage = &placement.checkpoint_lineage;
+        let held = match placement.kind {
+            ModelKind::Ingestor | ModelKind::Reingestor => {
+                lifecycle.publish_newest_own(&checkpoint, lineage)
+            }
+            _ => lifecycle.publish_own(&checkpoint, lineage),
+        };
+        if !held {
             return Err(Report::new(BranchLruSnapshotError::Superseded { lsm }));
         }
         if let Some(store) = store {

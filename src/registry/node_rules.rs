@@ -134,6 +134,15 @@ pub(crate) struct UnitRuleReport {
     pub(crate) state: UnitRuleState,
 }
 
+/// A constrained runtime node that has no unit yet, because its partitions are not known, and that
+/// no candidate node could run now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AwaitingNodeReport {
+    pub(crate) node: NodeRef,
+    /// The winning `REQUIRE` rules its units will wait for.
+    pub(crate) rules: Vec<PlacementName>,
+}
+
 /// What one node rule declares and where it wins, for inspection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NodeRulePlan {
@@ -500,6 +509,33 @@ impl NodeRules {
         reports
     }
 
+    /// The constrained runtime nodes of `scheduled` that have no unit yet and that none of
+    /// `candidates` could run. How many units will wait is known only with their partitions.
+    fn awaiting_nodes(
+        &self,
+        scheduled: &ScheduledDomain,
+        matches: &NodeRuleMatches,
+        candidates: &BTreeSet<ClusterNodeName>,
+    ) -> Vec<AwaitingNodeReport> {
+        let mut awaiting = Vec::new();
+        for scheduled_node in scheduled.schedule.nodes.values() {
+            let node = scheduled_node.identity();
+            if scheduled_node.config.executes_on_every_cluster_node()
+                || !scheduled.placement.of(&node).units.is_empty()
+            {
+                continue;
+            }
+            let Some(admitted) = self.admitted(matches, &node) else {
+                continue;
+            };
+            if admitted.is_disjoint(candidates) {
+                let rules = self.requirement_rules(&node);
+                awaiting.push(AwaitingNodeReport { node, rules });
+            }
+        }
+        awaiting
+    }
+
     /// Whether a candidate node can take `member`: one its winning requirements admit, and, for a
     /// member of the hard colocation group at `group`, one every member's requirements admit.
     fn has_admitted_candidate(
@@ -619,6 +655,8 @@ fn strongest_claims(rules: &[NodeRule], claims: &[usize]) -> Vec<usize> {
 pub(crate) struct NodeRuleJudgement {
     /// Every unit a winning `REQUIRE` rule constrains, in schedule order.
     pub(crate) units: Vec<UnitRuleReport>,
+    /// The runtime nodes that have no unit yet and that no candidate could run, in schedule order.
+    pub(crate) awaiting: Vec<AwaitingNodeReport>,
     /// The position of each unit in `units`.
     by_unit: BTreeMap<NodeUnitRef, usize>,
     plans: Vec<NodeRulePlan>,
@@ -811,6 +849,7 @@ impl crate::registry::graph::ActiveGraph {
         }
         let matches = rules.evaluate(domain, live_records)?;
         let units = rules.judge(scheduled, &matches, candidates, activity);
+        let awaiting = rules.awaiting_nodes(scheduled, &matches, candidates);
         let mut by_unit = BTreeMap::new();
         let mut admitted = BTreeMap::new();
         for (index, report) in units.iter().enumerate() {
@@ -822,6 +861,7 @@ impl crate::registry::graph::ActiveGraph {
         }
         Ok(NodeRuleJudgement {
             units,
+            awaiting,
             by_unit,
             plans: rules.plans(),
             matches,

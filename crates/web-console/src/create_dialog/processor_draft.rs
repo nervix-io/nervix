@@ -1180,6 +1180,7 @@ impl ProcessorDraft {
         let output = self.build_output()?;
         Ok(CreateJunction {
             labels: Default::default(),
+            memory_request: None,
             name,
             from: input.inputs,
             output_routes: output.routes,
@@ -1204,6 +1205,7 @@ impl ProcessorDraft {
         let output = self.build_output()?;
         Ok(CreateDeduplicator {
             labels: Default::default(),
+            memory_request: None,
             name,
             from: input.inputs,
             output_routes: output.routes,
@@ -1230,6 +1232,7 @@ impl ProcessorDraft {
         let output = self.build_output()?;
         Ok(CreateReorderer {
             labels: Default::default(),
+            memory_request: None,
             name,
             from: input.inputs,
             output_routes: output.routes,
@@ -1255,6 +1258,7 @@ impl ProcessorDraft {
         let output = self.build_output()?;
         Ok(CreateWindowProcessor {
             labels: Default::default(),
+            memory_request: None,
             name,
             from: input.inputs,
             output_routes: output.routes,
@@ -1283,6 +1287,7 @@ impl ProcessorDraft {
         let output = self.build_output()?;
         Ok(CreateCorrelator {
             labels: Default::default(),
+            memory_request: None,
             name,
             left,
             right: correlation.right,
@@ -1306,6 +1311,7 @@ impl ProcessorDraft {
         let output = self.build_output()?;
         Ok(CreateReingestor {
             labels: Default::default(),
+            memory_request: None,
             name,
             from: input.inputs,
             output_routes: output.routes,
@@ -1329,6 +1335,7 @@ impl ProcessorDraft {
         let output = self.build_output()?;
         Ok(CreateGenerator {
             labels: Default::default(),
+            memory_request: None,
             name,
             materialized_relay: source.relay,
             parametrized_by: parametrization,
@@ -1380,6 +1387,7 @@ impl ProcessorDraft {
         let output = self.build_output()?;
         Ok(CreateWasmProcessor {
             labels: Default::default(),
+            memory_request: None,
             name,
             from: input.inputs,
             output_routes: output.routes,

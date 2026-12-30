@@ -3,7 +3,7 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** Counting the bytes a projected Arrow batch writes with the same Parquet properties
 //!   as the table data-file writer, including the footer.
-//! - **Depends on.** Arrow batches and the Parquet writer.
+//! - **Depends on.** Arrow batches, the Parquet writer and the shared counting writer.
 //! - **Must not know.** Catalog commits, staging lifetimes, acknowledgements or graph state.
 
 #![cfg_attr(
@@ -14,34 +14,15 @@
     )
 )]
 
-use std::io::{self, Write};
-
 use arrow_array::RecordBatch;
+use nervix_bounded_write::CountedBytes;
 use parquet::{arrow::ArrowWriter, errors::Result, file::properties::WriterProperties};
-
-/// A sink for the real Parquet encoding that retains only its byte count. The encoding itself may
-/// buffer a row group, but measuring does not keep a second copy of its finished file in memory.
-#[derive(Default)]
-struct CountedBytes(u64);
-
-impl Write for CountedBytes {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let written = u64::try_from(bytes.len())
-            .map_err(|_| io::Error::other("Parquet write length exceeds u64"))?;
-        self.0 = self
-            .0
-            .checked_add(written)
-            .ok_or_else(|| io::Error::other("Parquet file length exceeds u64"))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 /// The complete bytes the table's default Parquet writer would write for one data file. The
 /// batch has already been projected onto the current table schema, including its field IDs.
+///
+/// The encoding itself may buffer a row group, but measuring does not keep a second copy of its
+/// finished file in memory.
 pub(super) fn measured_file_size(batch: &RecordBatch) -> Result<u64> {
     let mut writer = ArrowWriter::try_new(
         CountedBytes::default(),
@@ -49,7 +30,7 @@ pub(super) fn measured_file_size(batch: &RecordBatch) -> Result<u64> {
         Some(WriterProperties::builder().build()),
     )?;
     writer.write(batch)?;
-    Ok(writer.into_inner()?.0)
+    Ok(writer.into_inner()?.count())
 }
 
 #[cfg(test)]

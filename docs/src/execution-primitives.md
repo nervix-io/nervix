@@ -212,7 +212,7 @@ or forced recovery restores to prove a copy takes its share before it reads the 
 metadata, the order every operation takes those two classes in. See
 [Guest Memory On A Node](./wasm-processor-guests.md#guest-memory-on-a-node).
 
-A snapshot decoder already holds its encoded input under bulk admission, so it never queues for its
+A snapshot decoder already holds its encoded input under its operation's admission, so it never queues for its
 scratch behind that input. It draws the scratch from its owner's share of the class: within a share
 a charge never waits, and one the share has no room for fails at once with the share the owner
 needs, so the owner gives everything back, the input included, and reads again within that share,
@@ -683,30 +683,12 @@ several units opens each unit's stored rows, builds the unit's state from them, 
 state-read memory they were opened in, and only then opens the next unit's. The relay still starts
 whole: its units' states are published together once every one of them is built.
 
-An operation that holds several classes takes them in one order: state-read and restore metadata
-before bulk, and before a bulk stream's receive window (`BulkWindow`) and stream slot, which an open
-stream holds until it ends. Two operations that took them in opposite orders could each hold what
-the other waits for. So no operation waits for state-read or restore metadata room while it holds
-bulk memory or an open bulk stream:
-
-- An operation that knows what it keeps of the earlier classes takes it first. A transferred
-  snapshot's install opens the copy the transfer left in its store, taking its state-read share
-  before it charges any section it reads. A checkpoint fetch that decodes its copy at once admits the
-  whole payload before it opens the stream, and a receive into the store admits the one chunk it
-  holds before it opens its stream. The receive gives that chunk's share back with its last write,
-  before its copy is synchronized or selected, which take a share of bulk memory of their own.
-- An operation that keeps memory across steps that take classes of their own keeps it in the class
-  it takes first. The description of a relay keeps the census of its moving keys in state-read
-  memory, and admits it together with one share of that class for the steps that may need it
-  (`Executor::allowance_of`), so no step waits for the class while the operation holds part of it.
-
-An operation that keeps memory of a class for as long as it runs, and learns only on the way that a
-step needs more of it, gives all of it back before it waits. A restore keeps its archive's
-description in restore metadata and takes the keys of a keyspace it converts at once; when the class
-has no room for them, it gives its description back with them, waits for both as one charge, and opens
-its archive again. It holds that room only in the step that converts keys, until the last of them has
-converted, because its other steps wait for imports and for the work of other nodes, which may need
-the room.
+An operation that needs several allocations together can reserve their working set in Data,
+then split it or draw each allocation from its allowance. Drawing on the allowance never waits.
+A restore that needs more conversion room releases its description and the attempted conversion
+before it reserves both together and reopens the archive. A backup capture uses the same rule
+with the Quiesce Extra. A state copy admits its window and receive buffers together before the
+stream opens, and the sender admits one chunk as the transport needs it.
 
 A WASM guest's growth is the exception. The guest keeps its linear memory and table while a growth
 waits for room, because they are the state it keeps between calls rather than a working set it could
@@ -720,12 +702,6 @@ runs before the operation takes its shares, so the operation never holds a share
 waits for room of its own.
 
 ## Executor Admission And Draining
-
-`Executor::bulk_read_batch_bytes` derives a read batch from the immutable bulk quantum and pool
-capacity, leaving room for a preceding charged batch. It reads no admission counters or semaphore
-state. [Node Settings](node-settings.md#execution-capabilities) owns the sizing rule; the production
-admission check covers defaults, a tuned quantum larger than a pool fraction, and an odd-byte pool.
-
 
 The consensus store's single lane, `OrderedConsensusIo`, dispatches its jobs in admission order.
 Its worker retains the same dispatch while a backlog remains. In a native node

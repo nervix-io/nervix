@@ -70,7 +70,7 @@ impl Seen {
             ownership_transition: recorded.cloned(),
             wasm_state_generations: None::<WasmStateGenerations>,
             wasm_state_reset: None,
-            wasm_state_recoveries: None,
+            wasm_state_recovery: None,
         };
         let placement = NodePlacement {
             units: BTreeMap::from([(Unit::SINGLE, unit)]),

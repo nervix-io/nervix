@@ -7,8 +7,8 @@
 //!   copies is the newest, in which order the others are forgotten, and reading the catalog of the
 //!   keys that other units hold for one claimant.
 //! - **Depends on.** The partition transition of the claimant's unit, the units the installed
-//!   revision schedules, the claimant's requests to the owners of those units, and bulk memory for
-//!   the answers of one lookup.
+//!   revision schedules, the claimant's requests to the owners of those units, and the memory
+//!   needed for the answers of one lookup.
 //! - **Must not know.** What a claimant does with a key it found, how a key's state travels, or when
 //!   a transition retires.
 
@@ -135,7 +135,7 @@ impl Runtime {
         let _memory = self
             .inner
             .executor
-            .reserve(nervix_execution::MemoryClass::Bulk, bytes.max(1))
+            .reserve(nervix_execution::DataKind::Source, bytes.max(1))
             .await
             .change_context_lazy(admission)?;
         let mut candidates = Vec::new();
@@ -212,7 +212,7 @@ impl Runtime {
         let _memory = self
             .inner
             .executor
-            .reserve(nervix_execution::MemoryClass::Bulk, bytes.max(1))
+            .reserve(nervix_execution::DataKind::Source, bytes.max(1))
             .await
             .change_context_lazy(admission)?;
         let mut candidates: Vec<(Unit, CopyAge)> = Vec::new();

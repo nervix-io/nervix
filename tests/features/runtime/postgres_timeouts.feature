@@ -23,7 +23,7 @@ Feature: Postgres statement deadlines
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = '{{postgres_addr}}', 'timeout_ms' = '1000'
+        addr = '{{postgres_addr}}', timeout_ms = '1000'
       };
       CREATE POSTGRES TABLE EMITTER outgoing FROM notifications
         TO db TABLE 'statement_timeout_{{test_id}}'
@@ -82,8 +82,8 @@ Feature: Postgres statement deadlines
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = '{{postgres_peer}}', 'timeout_ms' = '1000',
-        'pool_test_before_acquire' = 'false'
+        addr = '{{postgres_peer}}', timeout_ms = '1000',
+        pool_test_before_acquire = 'false'
       };
       CREATE POSTGRES TABLE EMITTER outgoing FROM notifications
         TO db TABLE 'silent_statement_{{test_id}}'
@@ -128,13 +128,13 @@ Feature: Postgres statement deadlines
     When these Plexus statements are executed on the leader node
       """
       CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 2 CONFIG {
-        'addr' = 'postgres://127.0.0.1:5432/nervix?sslmode=disable', 'timeout_ms' = '1500'
+        addr = 'postgres://127.0.0.1:5432/nervix?sslmode=disable', timeout_ms = '1500'
       };
       SHOW CREATE CLIENT db;
       """
     Then the last command output contains
       """
-      'timeout_ms' = '1500'
+      timeout_ms = '1500'
       """
     When these Plexus statements are executed on the leader node
       """
@@ -159,7 +159,7 @@ Feature: Postgres statement deadlines
     When these Plexus statements fail with "invalid client config key 'timeout_ms'"
       """
       CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 2 CONFIG {
-        'addr' = 'postgres://127.0.0.1:5432/nervix?sslmode=disable', 'timeout_ms' = '<timeout>'
+        addr = 'postgres://127.0.0.1:5432/nervix?sslmode=disable', timeout_ms = '<timeout>'
       };
       """
 
@@ -180,7 +180,7 @@ Feature: Postgres statement deadlines
       CREATE SCHEMA event ( seq I64 );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 2
-        CONFIG { 'addr' = 'postgres://127.0.0.1:5432/nervix?sslmode=disable' };
+        CONFIG { addr = 'postgres://127.0.0.1:5432/nervix?sslmode=disable' };
       CREATE POSTGRES TABLE EMITTER configured FROM events TO db TABLE 'events'
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
@@ -201,7 +201,7 @@ Feature: Postgres statement deadlines
     And these Plexus statements fail with "unknown client config key 'unrecognized_option'"
       """
       CREATE POSTGRES CLIENT refused POOL SIZE MIN 0 MAX 2 CONFIG {
-        'addr' = 'postgres://127.0.0.1:5432/nervix?sslmode=disable',
+        addr = 'postgres://127.0.0.1:5432/nervix?sslmode=disable',
         'unrecognized_option' = 'value'
       };
       """
