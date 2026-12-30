@@ -110,6 +110,7 @@ pub enum ChoiceTarget {
     /// that more than one eligible kind shares. Asked with the domain alone.
     PlacementMember,
     EmitterElasticsearchIndexReference,
+    EmitterElasticsearchDataStreamReference,
 }
 
 wire_enum!(ALL_CHOICE_TARGETS: ChoiceTarget => wire::ChoiceTarget {
@@ -182,6 +183,7 @@ wire_enum!(ALL_CHOICE_TARGETS: ChoiceTarget => wire::ChoiceTarget {
     GeneratorMaterializedRelay,
     PlacementMember,
     EmitterElasticsearchIndexReference,
+    EmitterElasticsearchDataStreamReference,
 });
 
 impl ChoiceTarget {
@@ -245,6 +247,9 @@ impl ChoiceTarget {
             nervix_models::EmitterEntityKind::Elasticsearch(
                 nervix_models::ElasticsearchEmitterEntity::Index,
             ) => Self::EmitterElasticsearchIndexReference,
+            nervix_models::EmitterEntityKind::Elasticsearch(
+                nervix_models::ElasticsearchEmitterEntity::DataStream,
+            ) => Self::EmitterElasticsearchDataStreamReference,
             nervix_models::EmitterEntityKind::Postgres(
                 nervix_models::PostgresEmitterEntity::Table,
             ) => Self::EmitterPostgresTableReference,
@@ -331,6 +336,11 @@ impl ChoiceTarget {
             Self::EmitterElasticsearchIndexReference => {
                 Some(nervix_models::EmitterEntityKind::Elasticsearch(
                     nervix_models::ElasticsearchEmitterEntity::Index,
+                ))
+            }
+            Self::EmitterElasticsearchDataStreamReference => {
+                Some(nervix_models::EmitterEntityKind::Elasticsearch(
+                    nervix_models::ElasticsearchEmitterEntity::DataStream,
                 ))
             }
             Self::EmitterPostgresTableReference => {
@@ -481,6 +491,7 @@ impl ChoiceTarget {
             | Self::EmitterOtelMetricsReference
             | Self::EmitterClickHouseTableReference
             | Self::EmitterElasticsearchIndexReference
+            | Self::EmitterElasticsearchDataStreamReference
             | Self::EmitterPostgresTableReference
             | Self::EmitterMySqlTableReference
             | Self::EmitterMongoDbCollectionReference

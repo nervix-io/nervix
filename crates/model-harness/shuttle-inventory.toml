@@ -918,6 +918,7 @@ name = "nervix-connector-prometheus"
 
 [[package]]
 checks = [
+  "response::shuttle_checks::shuttle_rollover_can_extend_but_never_withdraw_a_settled_prefix",
   "upload::shuttle_checks::shuttle_finishing_an_attempt_during_an_upload_preserves_the_boundary",
 ]
 name = "nervix-connector-elasticsearch"

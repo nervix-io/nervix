@@ -1004,7 +1004,9 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
         | EmitterEntityKind::MySql(MySqlEmitterEntity::Table)
         | EmitterEntityKind::MongoDb(MongoDbEmitterEntity::Collection)
         | EmitterEntityKind::Snowflake(SnowflakeEmitterEntity::Table)
-        | EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::Index) => request(required),
+        | EmitterEntityKind::Elasticsearch(
+            ElasticsearchEmitterEntity::Index | ElasticsearchEmitterEntity::DataStream,
+        ) => request(required),
         EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition) => EmitterDeclaration {
             headers: None,
             body: EmitterBodyForm::Values,

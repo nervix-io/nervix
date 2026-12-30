@@ -1,4 +1,4 @@
-//! The Nervix emitter that appends documents to an operator-provisioned Elasticsearch index.
+//! Nervix emitters that append documents to provisioned Elasticsearch indices and data streams.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Read-only verification, preparation and one external attempt at a time, and the
@@ -8,15 +8,18 @@
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(engine, reason = "runs Elasticsearch index writes")
+    nervix::layer(engine, reason = "runs Elasticsearch bulk writes")
 )]
 #![cfg_attr(
     nervix_lint,
-    nervix::connector(implementation, reason = "implements the declared index entity")
+    nervix::connector(
+        implementation,
+        reason = "implements the declared Elasticsearch entities"
+    )
 )]
 #![cfg_attr(
     nervix_lint,
-    nervix::input(plans, reason = "opens the validated index emitter plan")
+    nervix::input(plans, reason = "opens the validated Elasticsearch emitter plans")
 )]
 #![cfg_attr(
     nervix_lint,
@@ -28,6 +31,7 @@
 )]
 
 mod client;
+mod data_stream;
 mod document;
 mod mapping;
 mod response;
@@ -36,7 +40,7 @@ mod upload;
 use std::{collections::VecDeque, io, num::NonZeroUsize, ops::Range};
 
 use arch_into::ArchInto as _;
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use bytes::Bytes;
 pub use client::validate_client_configuration;
 use error_stack::{Report, ResultExt as _};
@@ -52,27 +56,27 @@ use nervix_connector::{
     RowRequestLimits,
 };
 use nervix_connector_elasticsearch_declarations::{
-    BULK_REPLY_ENVELOPE_BYTES, BULK_REPLY_ITEM_BYTES, ElasticsearchDeclarations, INDEX_WRITER,
-    MAX_BULK_REPLY_BYTES, MAX_INDEX_METADATA_BYTES,
+    BULK_REPLY_ENVELOPE_BYTES, BULK_REPLY_ITEM_BYTES, DATA_STREAM_TIMESTAMP, DATA_STREAM_WRITER,
+    ElasticsearchDeclarations, INDEX_WRITER, MAX_BULK_REPLY_BYTES, MAX_INDEX_METADATA_BYTES,
 };
 use nervix_execution::{BudgetedBuffer, ChargedBytes, DataKind};
 use nervix_models::{
-    ConnectorEvent, ElasticsearchIndexName, EmitterBatchPolicy, EmitterEntityKind,
-    ExternalErrorCode,
+    ConnectorEvent, ElasticsearchDataStreamName, ElasticsearchIndexName, EmitterBatchPolicy,
+    EmitterEntityKind, ExternalErrorCode,
 };
 use nervix_primitives::time::Instant;
 use thiserror::Error;
 
 use self::{
     client::{Client, ExchangeError, Reply},
-    document::Document,
+    data_stream::{StreamError, StreamSnapshot},
+    document::{Document, DocumentError},
     mapping::FieldEncoding,
     response::{BulkReply, FailureKind, ItemOutcome, ReplyShape, ServiceFailure},
     upload::UploadProgress,
 };
 
 const CONNECTOR: &str = "ELASTICSEARCH";
-const ENTITY: &str = "Elasticsearch index";
 const NDJSON: &str = "application/x-ndjson";
 /// Keep only the service facts used to settle a create. In particular, do not request error
 /// details that may quote document contents or add unbounded shard failure objects.
@@ -80,6 +84,24 @@ const BULK_RESULT_FIELDS: &str = concat!(
     "errors,status,error.type,items.*._index,items.*._id,items.*.status,items.*.result,",
     "items.*._shards.total,items.*._shards.successful,items.*._shards.failed,items.*.error.type",
 );
+const BULK_PARAMETERS: &[(&str, &str)] = &[
+    ("filter_path", BULK_RESULT_FIELDS),
+    ("include_source_on_error", "false"),
+];
+const STREAM_BULK_PARAMETERS: &[(&str, &str)] = &[
+    BULK_PARAMETERS[0],
+    BULK_PARAMETERS[1],
+    ("require_data_stream", "true"),
+];
+const STREAM_METADATA_PARAMETERS: &[(&str, &str)] = &[(
+    "filter_path",
+    concat!(
+        "data_streams.name,data_streams.timestamp_field.name,data_streams.index_mode,",
+        "data_streams.indices.index_name,data_streams.indices.index_mode",
+    ),
+)];
+const INDEX_SETTINGS_PARAMETERS: &[(&str, &str)] =
+    &[("flat_settings", "true"), ("include_defaults", "true")];
 
 /// The decided client, index, projection, identity and batch limits for one emitter instance.
 pub struct ElasticsearchIndexEmitterConfig {
@@ -90,41 +112,179 @@ pub struct ElasticsearchIndexEmitterConfig {
     pub batch: EmitterBatchPolicy,
 }
 
-pub struct ElasticsearchIndexEmitter {
+/// The decided client, stream, projection, identity and batch limits for one stream emitter.
+pub struct ElasticsearchDataStreamEmitterConfig {
+    pub client: ResolvedClientConfig,
+    pub stream: ElasticsearchDataStreamName,
+    pub projection: SchemaRef,
+    pub document_id: bool,
+    pub batch: EmitterBatchPolicy,
+}
+
+enum Target {
+    Index(ElasticsearchIndexName),
+    DataStream(ElasticsearchDataStreamName),
+}
+
+impl Target {
+    fn name(&self) -> &str {
+        match self {
+            Self::Index(index) => index.as_str(),
+            Self::DataStream(stream) => stream.as_str(),
+        }
+    }
+
+    fn description(&self) -> &'static str {
+        match self {
+            Self::Index(_) => "Elasticsearch index",
+            Self::DataStream(_) => "Elasticsearch data stream",
+        }
+    }
+
+    fn bulk_parameters(&self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Index(_) => BULK_PARAMETERS,
+            Self::DataStream(_) => STREAM_BULK_PARAMETERS,
+        }
+    }
+}
+
+struct VerifiedWrite {
+    encodings: Vec<FieldEncoding>,
+    stream_index: Option<String>,
+}
+
+struct BulkWriter {
     client: Client,
-    index: ElasticsearchIndexName,
+    target: Target,
     host: EmitterHost,
     fields: Vec<String>,
     projection: SchemaRef,
     id_column: Option<usize>,
-    encodings: Option<Vec<FieldEncoding>>,
+    timestamp_column: Option<usize>,
+    verified: Option<VerifiedWrite>,
     limits: RowRequestLimits,
     shard_shortfall: ConnectorEventCounter,
 }
 
-impl ConnectorDeclarations for ElasticsearchIndexEmitter {
-    const DEFINED_NAMES: ConnectorDefinedNames = ElasticsearchDeclarations::DEFINED_NAMES;
+macro_rules! bulk_emitter {
+    ($emitter:ident, $plan:ident, $kind:ident, $locator:ident, $target:ident) => {
+        pub struct $emitter(BulkWriter);
+
+        impl ConnectorDeclarations for $emitter {
+            const DEFINED_NAMES: ConnectorDefinedNames = ElasticsearchDeclarations::DEFINED_NAMES;
+        }
+
+        impl EmitterConnector for $emitter {
+            const KIND: EmitterEntityKind = $kind;
+            type Plan = $plan;
+
+            async fn open(plan: Self::Plan, host: EmitterHost) -> EmitterStartResult<Self> {
+                let target = Target::$target(plan.$locator);
+                let writer = BulkWriter::open(
+                    target,
+                    plan.client,
+                    plan.projection,
+                    plan.document_id,
+                    plan.batch,
+                    host,
+                )
+                .await?;
+                Ok(Self(writer))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl EmitterLifecycle for $emitter {
+            fn kind(&self) -> EmitterEntityKind {
+                Self::KIND
+            }
+
+            fn needs_resume(&mut self) -> bool {
+                self.0.verified.is_none()
+            }
+
+            fn suspend(&mut self) -> EmitterLifecycleStep<'_, ()> {
+                self.0.verified = None;
+                EmitterLifecycleStep::ready(Ok(()))
+            }
+
+            fn verify_entity(&mut self) -> Option<EntityVerification<'_>> {
+                self.0.verify_entity()
+            }
+
+            async fn finish(&mut self, _deadline: Instant) -> EmitterFinishResult {
+                Ok(EmitterFinish::NothingHeld)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl RowEmitter for $emitter {
+            async fn publish(&mut self, rows: MappedEmitterRows<'_>) -> Outcome {
+                self.0.publish(rows).await
+            }
+        }
+    };
 }
 
-impl EmitterConnector for ElasticsearchIndexEmitter {
-    const KIND: EmitterEntityKind = INDEX_WRITER;
-    type Plan = ElasticsearchIndexEmitterConfig;
+bulk_emitter!(
+    ElasticsearchIndexEmitter,
+    ElasticsearchIndexEmitterConfig,
+    INDEX_WRITER,
+    index,
+    Index
+);
+bulk_emitter!(
+    ElasticsearchDataStreamEmitter,
+    ElasticsearchDataStreamEmitterConfig,
+    DATA_STREAM_WRITER,
+    stream,
+    DataStream
+);
 
-    async fn open(plan: Self::Plan, host: EmitterHost) -> EmitterStartResult<Self> {
-        let client = Client::open(plan.client, &host).await?;
-        let count = plan.projection.fields().len();
-        let id_column = plan.document_id.then(|| {
+impl BulkWriter {
+    async fn open(
+        target: Target,
+        config: ResolvedClientConfig,
+        projection: SchemaRef,
+        document_id: bool,
+        batch: EmitterBatchPolicy,
+        host: EmitterHost,
+    ) -> EmitterStartResult<Self> {
+        let count = projection.fields().len();
+        let id_column = document_id.then(|| {
             count
                 .checked_sub(1)
                 .assured("the last projected field holds DOCUMENT ID")
         });
-        let fields = plan
-            .projection
+        let fields = projection
             .fields()
             .iter()
             .take(id_column.unwrap_or(count))
             .map(|field| field.name().to_owned())
             .collect();
+        let timestamp_column = if matches!(target, Target::DataStream(_)) {
+            let (position, _) = projection
+                .column_with_name(DATA_STREAM_TIMESTAMP.key)
+                .filter(|(position, field)| {
+                    Some(*position) != id_column
+                        && matches!(
+                            field.data_type(),
+                            DataType::Timestamp(TimeUnit::Nanosecond, _)
+                        )
+                })
+                .ok_or_else(|| {
+                    Report::new(DocumentError::Timestamp).change_context(
+                        EmitterOpenError::InvalidConfiguration {
+                            connector: CONNECTOR,
+                        },
+                    )
+                })?;
+            Some(position)
+        } else {
+            None
+        };
+        let client = Client::open(config, &host).await?;
         let shard_shortfall = host
             .event_counter(ConnectorEvent::ElasticsearchCreateWithShardShortfall)
             .change_context(EmitterOpenError::Initialize {
@@ -136,82 +296,82 @@ impl EmitterConnector for ElasticsearchIndexEmitter {
             .ok()
             .and_then(NonZeroUsize::new)
             .assured("the bulk reply limit holds a positive number of items");
-        let limits = RowRequestLimits::from(plan.batch).with_native_rows(max_items);
+        let limits = RowRequestLimits::from(batch).with_native_rows(max_items);
         Ok(Self {
             client,
-            index: plan.index,
+            target,
             host,
             fields,
-            projection: plan.projection,
+            projection,
             id_column,
-            encodings: None,
+            timestamp_column,
+            verified: None,
             limits,
             shard_shortfall,
         })
     }
-}
-
-#[async_trait::async_trait]
-impl EmitterLifecycle for ElasticsearchIndexEmitter {
-    fn kind(&self) -> EmitterEntityKind {
-        Self::KIND
-    }
-
-    fn needs_resume(&mut self) -> bool {
-        self.encodings.is_none()
-    }
-
-    fn suspend(&mut self) -> EmitterLifecycleStep<'_, ()> {
-        self.encodings = None;
-        EmitterLifecycleStep::ready(Ok(()))
-    }
-
     fn verify_entity(&mut self) -> Option<EntityVerification<'_>> {
-        if self.encodings.is_some() {
+        if self.verified.is_some() {
             return None;
         }
         Some(Box::pin(async move {
-            self.encodings = Some(self.verify_index().await?);
+            self.verified = Some(self.verify_target().await?);
             Ok(())
         }))
     }
 
-    async fn finish(&mut self, _deadline: Instant) -> EmitterFinishResult {
-        Ok(EmitterFinish::NothingHeld)
+    async fn verify_target(&self) -> error_stack::Result<VerifiedWrite, EntityVerificationError> {
+        let stream_index = match &self.target {
+            Target::Index(index) => {
+                let resolved = self
+                    .metadata(&["_resolve", "index", index.as_str()], &[])
+                    .await?;
+                mapping::verify_target(index.as_str(), resolved.as_slice())
+                    .change_context_lazy(|| self.incompatible())?;
+                None
+            }
+            Target::DataStream(stream) => {
+                let metadata = self
+                    .metadata(
+                        &["_data_stream", stream.as_str()],
+                        STREAM_METADATA_PARAMETERS,
+                    )
+                    .await?;
+                let snapshot = StreamSnapshot::decode(stream.as_str(), metadata.as_slice())
+                    .change_context_lazy(|| self.incompatible())?;
+                Some(snapshot.into_write_index())
+            }
+        };
+        let index = stream_index
+            .as_deref()
+            .unwrap_or_else(|| self.target.name());
+        let metadata = self.metadata(&[index], INDEX_SETTINGS_PARAMETERS).await?;
+        let encodings = self.verify_mappings(index, metadata.as_slice())?;
+        Ok(VerifiedWrite {
+            encodings,
+            stream_index,
+        })
     }
-}
 
-impl ElasticsearchIndexEmitter {
-    async fn verify_index(
+    fn verify_mappings(
         &self,
+        index: &str,
+        metadata: &[u8],
     ) -> error_stack::Result<Vec<FieldEncoding>, EntityVerificationError> {
-        let resolved = self
-            .metadata(&["_resolve", "index", self.index.as_str()], false)
-            .await?;
-        mapping::verify_target(self.index.as_str(), resolved.as_slice())
-            .change_context_lazy(|| self.incompatible())?;
-        drop(resolved);
-        let metadata = self.metadata(&[self.index.as_str()], true).await?;
         let fields = self
             .fields
             .iter()
             .zip(self.projection.fields())
             .map(|(name, field)| (name.as_str(), field.data_type()));
-        mapping::verify_mappings(self.index.as_str(), fields, metadata.as_slice())
+        mapping::verify_mappings(index, fields, metadata)
             .change_context_lazy(|| self.incompatible())
     }
 
     async fn metadata(
         &self,
         segments: &[&str],
-        effective_settings: bool,
+        params: &[(&str, &str)],
     ) -> error_stack::Result<BudgetedBuffer, EntityVerificationError> {
-        let params: &[(&str, &str)] = if effective_settings {
-            &[("flat_settings", "true"), ("include_defaults", "true")]
-        } else {
-            &[]
-        };
-        let lookup = self.client.request(Method::GET, segments, params);
         let reservation = self
             .host
             .executor()
@@ -219,17 +379,28 @@ impl ElasticsearchIndexEmitter {
             .await
             .change_context_lazy(|| self.unavailable())?;
         let mut buffer = BudgetedBuffer::with_limit(reservation, MAX_INDEX_METADATA_BYTES);
+        self.get_metadata(segments, params, &mut buffer).await?;
+        Ok(buffer)
+    }
+
+    async fn get_metadata(
+        &self,
+        segments: &[&str],
+        params: &[(&str, &str)],
+        buffer: &mut BudgetedBuffer,
+    ) -> error_stack::Result<(), EntityVerificationError> {
+        let lookup = self.client.request(Method::GET, segments, params);
         let reply = self
             .client
-            .exchange(lookup, &mut buffer, &UploadProgress::default())
+            .exchange(lookup, buffer, &UploadProgress::default())
             .await
             .result
             .change_context_lazy(|| self.unavailable())?;
         if reply.status == StatusCode::NOT_FOUND {
             return Err(Report::new(EntityVerificationError::Missing(
                 MissingExternalEntity {
-                    kind: ENTITY,
-                    name: self.index.as_str().to_owned(),
+                    kind: self.target.description(),
+                    name: self.target.name().to_owned(),
                 },
             )));
         }
@@ -237,12 +408,12 @@ impl ElasticsearchIndexEmitter {
             return Err(error.change_context(self.unavailable()));
         }
         if reply.status == StatusCode::OK {
-            return Ok(buffer);
+            return Ok(());
         }
         let context = match reply.status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => EntityVerificationError::Refused {
-                kind: ENTITY,
-                name: self.index.as_str().to_owned(),
+                kind: self.target.description(),
+                name: self.target.name().to_owned(),
             },
             StatusCode::BAD_REQUEST => self.incompatible(),
             _ => self.unavailable(),
@@ -255,15 +426,15 @@ impl ElasticsearchIndexEmitter {
 
     fn incompatible(&self) -> EntityVerificationError {
         EntityVerificationError::Incompatible {
-            kind: ENTITY,
-            name: self.index.as_str().to_owned(),
+            kind: self.target.description(),
+            name: self.target.name().to_owned(),
         }
     }
 
     fn unavailable(&self) -> EntityVerificationError {
         EntityVerificationError::Unavailable {
-            kind: ENTITY,
-            name: self.index.as_str().to_owned(),
+            kind: self.target.description(),
+            name: self.target.name().to_owned(),
         }
     }
 
@@ -276,11 +447,13 @@ impl ElasticsearchIndexEmitter {
             batch: rows.carriers[member.carrier].batch,
             row: member.row,
             fields: &self.fields,
-            encodings: self
-                .encodings
-                .as_deref()
-                .assured("a publish follows successful verification"),
+            encodings: &self
+                .verified
+                .as_ref()
+                .assured("a publish follows successful verification")
+                .encodings,
             id_column: self.id_column,
+            timestamp_column: self.timestamp_column,
         }
     }
 }
@@ -359,26 +532,54 @@ enum RequestEnd {
     Interrupted { repair_index: bool },
 }
 
-#[async_trait::async_trait]
-impl RowEmitter for ElasticsearchIndexEmitter {
+struct StreamPublication<'a> {
+    write_index: &'a mut String,
+    metadata: BudgetedBuffer,
+}
+
+struct ReplyBuffers<'a> {
+    bulk: BudgetedBuffer,
+    stream: Option<StreamPublication<'a>>,
+}
+
+struct CheckedReply {
+    bulk: BulkReply,
+    verification_error: Option<Report<EntityVerificationError>>,
+}
+
+impl BulkWriter {
     async fn publish(&mut self, rows: MappedEmitterRows<'_>) -> Outcome {
         let mut outcome = Outcome::empty();
-        if !rows.carriers.is_empty() && self.encodings.is_none() {
+        if !rows.carriers.is_empty() && self.verified.is_none() {
             outcome.fail(Report::new(EmitterWriteError::NotInitialized {
                 connector: CONNECTOR,
             }));
             return outcome;
         }
-        if self.publish_verified(&rows, &mut outcome).await {
-            self.encodings = None;
+        let mut stream_index = self
+            .verified
+            .as_ref()
+            .and_then(|verified| verified.stream_index.clone());
+        if self
+            .publish_verified(&rows, &mut outcome, &mut stream_index)
+            .await
+        {
+            self.verified = None;
+        } else if let Some(verified) = &mut self.verified {
+            verified.stream_index = stream_index;
         }
         outcome
     }
 }
 
-impl ElasticsearchIndexEmitter {
+impl BulkWriter {
     /// True when the next publish must verify the index again.
-    async fn publish_verified(&self, rows: &MappedEmitterRows<'_>, outcome: &mut Outcome) -> bool {
+    async fn publish_verified(
+        &self,
+        rows: &MappedEmitterRows<'_>,
+        outcome: &mut Outcome,
+        stream_index: &mut Option<String>,
+    ) -> bool {
         if rows.member_count() == 0 {
             return false;
         }
@@ -402,9 +603,14 @@ impl ElasticsearchIndexEmitter {
             .checked_mul(BULK_REPLY_ITEM_BYTES.arch_into())
             .and_then(|bytes| bytes.checked_add(BULK_REPLY_ENVELOPE_BYTES))
             .assured("the row divider bounds the maximum admitted reply");
+        let metadata_bytes = match stream_index {
+            Some(_) => MAX_INDEX_METADATA_BYTES,
+            None => 0,
+        };
         let Some(bytes) = count
             .checked_mul(per_member)
             .and_then(|bytes| bytes.checked_add(reply_bytes))
+            .and_then(|bytes| bytes.checked_add(metadata_bytes))
         else {
             outcome.fail(Report::new(BulkError::Size).change_context(publish_error()));
             return false;
@@ -424,7 +630,24 @@ impl ElasticsearchIndexEmitter {
         let reply_reservation = workspace
             .split_off(reply_bytes)
             .assured("completion admission covers the reply and the other retained shapes");
-        let mut reply_buffer = BudgetedBuffer::with_limit(reply_reservation, reply_bytes);
+        let stream = match stream_index {
+            Some(write_index) => {
+                // Admit the metadata with the bulk reply so a rollover check can never wait for
+                // completion memory held by the reply it is checking.
+                let reservation = workspace
+                    .split_off(metadata_bytes)
+                    .assured("completion admission includes the stream metadata reply");
+                Some(StreamPublication {
+                    write_index,
+                    metadata: BudgetedBuffer::with_limit(reservation, metadata_bytes),
+                })
+            }
+            None => None,
+        };
+        let mut replies = ReplyBuffers {
+            bulk: BudgetedBuffer::with_limit(reply_reservation, reply_bytes),
+            stream,
+        };
         let members = self.measure_documents(rows, outcome).await;
         let requests = self.limits.try_divide(members.len(), |range| {
             let size = Self::measure(&members[range])?;
@@ -456,13 +679,7 @@ impl ElasticsearchIndexEmitter {
                     ..
                 } => {
                     match self
-                        .write_request(
-                            rows,
-                            &members[range.clone()],
-                            size,
-                            &mut reply_buffer,
-                            outcome,
-                        )
+                        .write_request(rows, &members[range.clone()], size, &mut replies, outcome)
                         .await
                     {
                         RequestEnd::Settled => {}
@@ -546,7 +763,7 @@ impl ElasticsearchIndexEmitter {
         rows: &MappedEmitterRows<'_>,
         members: &[Member<'_>],
         size: u64,
-        reply_buffer: &mut BudgetedBuffer,
+        buffers: &mut ReplyBuffers<'_>,
         outcome: &mut Outcome,
     ) -> RequestEnd {
         let encoded = self.encode_request(rows, members, size).await;
@@ -569,28 +786,32 @@ impl ElasticsearchIndexEmitter {
             .client
             .request(
                 Method::POST,
-                &[self.index.as_str(), "_bulk"],
-                &[
-                    ("filter_path", BULK_RESULT_FIELDS),
-                    ("include_source_on_error", "false"),
-                ],
+                &[self.target.name(), "_bulk"],
+                self.target.bulk_parameters(),
             )
             .header(header::CONTENT_TYPE, NDJSON)
             .header(header::CONTENT_LENGTH, size)
             .body(progress.body(bytes, positions));
-        let exchange = self.client.exchange(request, reply_buffer, &progress).await;
+        let exchange = self
+            .client
+            .exchange(request, &mut buffers.bulk, &progress)
+            .await;
         let offered = &members[..exchange.offered];
         match exchange.result {
-            Ok(reply) if reply.status == StatusCode::OK => self.settle_items(
-                rows,
-                members,
-                offered,
-                reply,
-                reply_buffer.as_slice(),
-                outcome,
-            ),
+            Ok(reply) if reply.status == StatusCode::OK => {
+                let ids: Vec<_> = members.iter().map(|member| member.id).collect();
+                let body = buffers.bulk.as_slice();
+                let checked = match &mut buffers.stream {
+                    Some(stream) => self.check_stream_reply(&ids, body, stream).await,
+                    None => CheckedReply {
+                        bulk: BulkReply::decode(self.target.name(), &ids, body),
+                        verification_error: None,
+                    },
+                };
+                self.settle_items(rows, members, offered, reply, checked, outcome)
+            }
             Ok(reply) => {
-                Self::settle_request_failure(rows, offered, reply, reply_buffer.as_slice(), outcome)
+                Self::settle_request_failure(rows, offered, reply, buffers.bulk.as_slice(), outcome)
             }
             Err(error) => {
                 outcome.fail_in_flight(
@@ -602,6 +823,78 @@ impl ElasticsearchIndexEmitter {
                 }
             }
         }
+    }
+
+    async fn check_stream_reply(
+        &self,
+        ids: &[Option<&str>],
+        body: &[u8],
+        stream: &mut StreamPublication<'_>,
+    ) -> CheckedReply {
+        let mut bulk = BulkReply::decode_stream(stream.write_index, None, ids, body);
+        if bulk.shape != ReplyShape::UnverifiedBackingIndex {
+            return CheckedReply {
+                bulk,
+                verification_error: None,
+            };
+        }
+        let snapshot = self.stream_snapshot(&mut stream.metadata).await;
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return CheckedReply {
+                    bulk,
+                    verification_error: Some(error),
+                };
+            }
+        };
+        // Keep the index verified before sending, even if retention removed it from the metadata.
+        bulk = BulkReply::decode_stream(stream.write_index, Some(&snapshot), ids, body);
+        let current = snapshot.into_write_index();
+        let verification_error = self.adopt_stream_index(stream, current).await.err();
+        CheckedReply {
+            bulk,
+            verification_error,
+        }
+    }
+
+    async fn stream_snapshot(
+        &self,
+        metadata: &mut BudgetedBuffer,
+    ) -> error_stack::Result<StreamSnapshot, EntityVerificationError> {
+        let name = self.target.name();
+        self.get_metadata(
+            &["_data_stream", name],
+            STREAM_METADATA_PARAMETERS,
+            metadata,
+        )
+        .await?;
+        StreamSnapshot::decode(name, metadata.as_slice())
+            .change_context_lazy(|| self.incompatible())
+    }
+
+    async fn adopt_stream_index(
+        &self,
+        stream: &mut StreamPublication<'_>,
+        current: String,
+    ) -> error_stack::Result<(), EntityVerificationError> {
+        if current == *stream.write_index {
+            return Ok(());
+        }
+        self.get_metadata(&[&current], INDEX_SETTINGS_PARAMETERS, &mut stream.metadata)
+            .await?;
+        let encodings = self.verify_mappings(&current, stream.metadata.as_slice())?;
+        let verified = self
+            .verified
+            .as_ref()
+            .assured("a publish follows successful verification");
+        if encodings != verified.encodings {
+            return Err(
+                Report::new(StreamError::ChangedMapping).change_context(self.incompatible())
+            );
+        }
+        *stream.write_index = current;
+        Ok(())
     }
 
     async fn encode_request(
@@ -700,11 +993,13 @@ impl ElasticsearchIndexEmitter {
         members: &[Member<'_>],
         offered: &[Member<'_>],
         reply: Reply,
-        body: &[u8],
+        checked: CheckedReply,
         outcome: &mut Outcome,
     ) -> RequestEnd {
-        let ids: Vec<_> = members.iter().map(|member| member.id).collect();
-        let decoded = BulkReply::decode(self.index.as_str(), &ids, body);
+        let CheckedReply {
+            bulk: decoded,
+            verification_error,
+        } = checked;
         let mut undecided = Vec::new();
         let mut retry = None;
         let mut misconfigured = None;
@@ -748,10 +1043,20 @@ impl ElasticsearchIndexEmitter {
                 .iter()
                 .map(|member| rows.position(member.row)),
         );
-        let repair_index = misconfigured.is_some();
+        let repair_index = misconfigured.is_some() || verification_error.is_some();
         let retry_hint = retry.as_ref().and(reply.backoff);
         let write_error = if let Some(error) = misconfigured {
             Some(external_refusal(&error, configuration_error()))
+        } else if let Some(error) = verification_error {
+            let context = if matches!(
+                error.current_context(),
+                EntityVerificationError::Unavailable { .. }
+            ) {
+                publish_error()
+            } else {
+                configuration_error()
+            };
+            Some(error.change_context(context))
         } else if let Some(error) = retry {
             Some(external_refusal(&error, publish_error()))
         } else if let Some(error) = reply.interrupted {

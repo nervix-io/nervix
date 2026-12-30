@@ -1191,6 +1191,7 @@ fn choices_for(request: &ChoiceLookupRequest) -> Result<Vec<Choice>, ChoiceStatu
         | ChoiceTarget::EmitterOtelMetricsReference
         | ChoiceTarget::EmitterClickHouseTableReference
         | ChoiceTarget::EmitterElasticsearchIndexReference
+        | ChoiceTarget::EmitterElasticsearchDataStreamReference
         | ChoiceTarget::EmitterPostgresTableReference
         | ChoiceTarget::EmitterMySqlTableReference
         | ChoiceTarget::EmitterMongoDbCollectionReference
@@ -1471,6 +1472,7 @@ impl SessionServiceImpl {
             | ChoiceTarget::EmitterOtelMetricsReference
             | ChoiceTarget::EmitterClickHouseTableReference
             | ChoiceTarget::EmitterElasticsearchIndexReference
+            | ChoiceTarget::EmitterElasticsearchDataStreamReference
             | ChoiceTarget::EmitterPostgresTableReference
             | ChoiceTarget::EmitterMySqlTableReference
             | ChoiceTarget::EmitterMongoDbCollectionReference

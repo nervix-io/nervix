@@ -68,7 +68,7 @@ one payload.
 | `POSTGRES TABLE` | Required | One insert's statement text and encoded bound arrays |
 | `MYSQL TABLE` | Required | One insert's statement text and encoded bound values |
 | `MONGODB COLLECTION` | Required | The inserted documents or upsert filter/update documents of one write |
-| `ELASTICSEARCH INDEX` | Required | One bulk request's uncompressed JSON lines, two for each document |
+| `ELASTICSEARCH INDEX`, `ELASTICSEARCH DATA STREAM` | Required | One bulk request's uncompressed JSON lines, two for each document |
 | `SNOWFLAKE TABLE` | Required | One insert's uncompressed JSON request, with the statement's text and every bound value |
 | `ICEBERG TABLE` | Optional | One complete Parquet data file |
 | `CLIENT CONSUMER` | Required | One Arrow IPC stream delivered to an application consumer |

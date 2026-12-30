@@ -143,6 +143,12 @@ envelope = "DOCUMENT ID supplies create metadata separately from document VALUES
 mirror = "Nervix appends to a provisioned index and settles each Bulk create independently. See [Elasticsearch emission](emitters.md#elasticsearch)."
 properties = "Document fields belong in VALUES."
 
+[entity."ELASTICSEARCH DATA STREAM"]
+emit_headers = "The emitter uses the named client's mounted credential. Field mappings contain document data."
+envelope = "DOCUMENT ID supplies create metadata separately from document VALUES."
+mirror = "Nervix appends timestamped documents to a provisioned standard data stream. Elasticsearch chooses the current write index. See [Elasticsearch data streams](emitters.md#elasticsearch-data-streams)."
+properties = "Document fields belong in VALUES, including the required DATETIME @timestamp."
+
 [entity."POSTGRES TABLE"]
 emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."

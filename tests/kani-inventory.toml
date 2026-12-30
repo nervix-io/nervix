@@ -907,6 +907,18 @@ timeout_seconds = 45
 witnesses = 3
 
 [[proof]]
+assumptions = "the field has a supported date or date_nanos mapping and the input is a signed nanosecond count"
+bound = "every signed 64-bit nanosecond timestamp"
+harness = "document::kani_proofs::date_encodings_accept_only_exact_representable_timestamps"
+id = "elasticsearch-datetime-encoding"
+invariant = "date accepts exactly whole milliseconds, date_nanos accepts exactly nonnegative nanoseconds, and each uses its exact precision"
+package = "nervix-connector-elasticsearch"
+solver = "cadical"
+source = "crates/connectors/elasticsearch/src/document.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
 assumptions = "the rows of the last run fit one statement together and a last run without a row needs nothing, the only states a new list of runs and every added row leave; there is a number for the next row, because the caller holds each row it adds in memory; one ended run stands for all of them, because the code only adds to them"
 bound = "every u64 room, every u64 need of memory and of constants of the last run and of the next row, and every usize place of the last run and of one that has ended"
 harness = "runs::kani_proofs::a_row_joins_the_last_run_exactly_while_one_statement_can_carry_both"

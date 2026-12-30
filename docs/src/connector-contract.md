@@ -4006,7 +4006,7 @@ inventory read the same declaration. These entities declare a partial transfer:
 | `SYSLOG COLLECTOR` | `MODE NO ACK` | `tcp` and `tls`, the choices of the client's `protocol` key | The frames of the current batch written on one connection, a partly written frame included |
 | `NATS SUBJECT` | `MODE NO ACK` | Every client transport | The records one Core NATS write handed to its client before the same connection finished flushing them |
 | `RABBITMQ QUEUE`, `RABBITMQ EXCHANGE` | `MODE NO ACK` | Every client transport | The messages of one write whose round-trip answer was lost or late, a partly written message included |
-| `ELASTICSEARCH INDEX` | `MODE ACK` | HTTPS | Documents offered to the HTTP upload for which no trustworthy outcome arrived |
+| `ELASTICSEARCH INDEX`, `ELASTICSEARCH DATA STREAM` | `MODE ACK` | HTTPS | Documents offered to the HTTP upload for which no trustworthy outcome arrived |
 | `CLICKHOUSE TABLE` | `MODE ACK` | Every client transport | The rows of one insert whose upload began before its connection broke or its `timeout_ms` expired without an answer |
 
 Every other entity declares that its emitters take no `ON LOST IN FLIGHT`, because none of its
@@ -5824,7 +5824,7 @@ scheduled, so a capped hint reads shorter there.
   it names, no buffer between its transport and the host, one wait, for a request, which the
   required `timeout_ms` bounds, and the 1,000,000-byte event limit.
   [Sentry emission](./emitters.md#sentry) defines the public behavior.
-- **Elasticsearch index.** `ELASTICSEARCH INDEX` accepts a host-projected Arrow batch.
+- **Elasticsearch index and data stream.** Both emitters accept a host-projected Arrow batch.
   The client declaration owns the verified origin, connection deadline, whole-request deadline
   and file roles. The composition root supplies the named client's request places, DNS and TLS
   policy. Client validation reads the mounted credential and trust anchor offline. The connector
@@ -5839,6 +5839,13 @@ scheduled, so a capped hint reads shorter there.
   against that request, keeping a trustworthy prefix across connection failures or invalid replies.
   The host owns retry, the disposition of unanswered documents, and acknowledgement release.
   The connector reports shard shortfall as a declared event on an otherwise successful create.
+  `ELASTICSEARCH DATA STREAM` requires a non-null timestamp in its projection. It verifies the
+  standard stream and its current write index, then submits creates to the logical stream with
+  `require_data_stream`. If a bulk item names an unverified index, the connector fetches one
+  bounded stream metadata reply and checks membership. That check can extend the prefix that
+  settles without withdrawing a result it already verified. The connector checks the effective
+  field mappings before continuing with a changed write index. The connector reserves room for
+  this metadata together with the bulk reply through Data Completion Extra.
   [Elasticsearch emission](./emitters.md#elasticsearch) describes the public behavior.
 - **Snowflake table.** `SNOWFLAKE TABLE` accepts host-projected Arrow batches as a
   [row write emitter](#row-write-emitters). The client declaration owns the verified HTTPS origin,
@@ -6369,6 +6376,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
 | `MONGODB COLLECTION` | None. The emitter sends its first insert or upsert directly, allowing MongoDB to create a missing collection. A later `NamespaceNotFound` answer fails the write and is retried without a lookup. | Permission to insert, and to update under `ON CONFLICT`; server authorization determines whether the write may create a missing collection. |
 | `ELASTICSEARCH INDEX` | The emitter resolves one open concrete index and reads its mapping and effective settings. | `view_index_metadata` on the provisioned index. |
+| `ELASTICSEARCH DATA STREAM` | The emitter resolves one standard data stream and reads the effective settings and mapping of its write index. It checks the stream metadata after a reply names a previously unverified index. | `view_index_metadata` on the provisioned data stream. |
 | `SNOWFLAKE TABLE` | The emitter reads the user's `AUTOCOMMIT` with `SHOW PARAMETERS`, the facts of the table and its columns from `INFORMATION_SCHEMA` and the whole column types with `DESCRIBE TABLE`, before its first write and after an answer that shows the definition may have changed. Snowflake shows a role only the tables it has a privilege on, so a table without a grant is reported as missing. Each insert compares the facts again in its own statement. | `USAGE` on the database, schema and warehouse, and a privilege that shows the table's structure, such as `REFERENCES`. [Snowflake access control privileges](https://docs.snowflake.com/en/user-guide/security-access-control-privileges) |
 | `CLICKHOUSE TABLE` | The emitter reads the mapped column types with `DESCRIBE TABLE` before its first write and after an answer that invalidates the cached definition. | `SHOW COLUMNS` on the table, which the emitter’s `INSERT` privilege implies. [ClickHouse SHOW privileges](https://clickhouse.com/docs/sql-reference/statements/grant#show) |
 | `MYSQL TABLE` | The emitter prepares its insert for one row, which the server answers as it would the insert without storing anything, and keeps that until an insert's answer says the setup is wrong. When the answer is a missing column, it reads the table's columns from `information_schema.COLUMNS` to name it. | The insert's own privileges: `INSERT` on the table or on its mapped columns, and `UPDATE` under `ON CONFLICT`. Naming a missing column reads only the columns the client may see. |

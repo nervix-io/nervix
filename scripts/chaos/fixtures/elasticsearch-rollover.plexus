@@ -1,0 +1,53 @@
+BEGIN;
+
+CREATE SCHEMA event (
+  event_id STRING,
+  sequence I64,
+  observed_at STRING
+);
+CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
+  event_id STRING,
+  sequence INTEGER,
+  observed_at STRING
+);
+CREATE WIRE JSON CODEC event_json
+  FROM WIRE SCHEMA event_wire
+  TO SCHEMA event;
+CREATE RELAY events SCHEMA event UNPARAMETRIZED CAPACITY 1;
+
+CREATE VHOST ingest elasticsearch-rollover.example;
+CREATE HTTP ENDPOINT receive ON ingest PATH '/events';
+CREATE HTTP ENDPOINT INGESTOR accept_events
+  FROM receive MODE ACK MAX 16 ACK TIMEOUT 1m ON QUIESCE BUFFER MAX SIZE 16MiB RESPOND AFTER RESUME
+  DECODE USING event_json
+  TO events
+    INHERIT ALL
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+
+CREATE ELASTICSEARCH CLIENT writer
+  MAX REQUESTS 1
+  MOUNT identity VERSION 1
+  CONFIG {
+    endpoint = 'https://elasticsearch:9200',
+    api_key_file = '{{ identity }}/encoded-api-key',
+    tls_ca_file = '{{ identity }}/ca.pem',
+    connect_timeout_ms = '5000'
+  }
+  EMITTER {
+    timeout_ms = '15000'
+  };
+
+CREATE ELASTICSEARCH DATA STREAM EMITTER archive_events
+  FROM events
+  ATTACHED
+  TO writer DATA STREAM 'chaos-elasticsearch-events' PROVISIONED DOCUMENT ID input.event_id
+    MODE ACK RETRY POLICY BACKOFF 100ms MAX 2s ON LOST IN FLIGHT FAIL
+    VALUES {
+      '@timestamp' = PARSE::<DATETIME>(input.observed_at),
+      'sequence' = input.sequence
+    }
+  BATCH MAX MESSAGES 8 MAX SIZE 64KiB
+  FLUSH EACH 750ms MAX BATCH SIZE 512KiB;
+
+COMMIT;

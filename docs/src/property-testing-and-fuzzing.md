@@ -825,6 +825,15 @@ recorded boundary, not a claim:
 
 Registered properties also hold behavioral contracts against independent references:
 
+- **Elasticsearch data streams.** `elasticsearch-stream-backing-metadata` (domain 1, 128 cases,
+  up to 4 KiB) checks that one exact standard stream provides every proved backing index and its
+  current write index. `elasticsearch-bulk-verified-prefix` (domain 2, 128 cases, up to 1 KiB)
+  checks ordered settlement across a changed write index. `elasticsearch-timestamp-exactness`
+  (domain 1, 128 cases, up to 8 bytes) decodes the emitted JSON timestamp and compares the full
+  signed nanosecond count wherever the mapping can represent it. The
+  `elasticsearch-data-stream-emitter-plan` property (domain 1, 256 cases, up to 1 KiB) checks that
+  composition preserves the logical name, client, batch, document ID choice and complete typed
+  projection.
 - **Operation sequences.** `relay-channel-operations` uses an independent queue of requested
   reservations and an ordered list with an unread set per item. It checks typed send results,
   each read and the exact charge. Round trips compare every retained item and reader position,

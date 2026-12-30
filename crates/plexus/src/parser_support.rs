@@ -247,13 +247,19 @@ pub fn inspection_format<'src>()
 pub fn kw_phrase<'src, const WORDS: usize>(
     words: [Identifier; WORDS],
 ) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
-    let spellings: [&'static str; WORDS] = words.map(<&'static str>::from);
-    let label = spellings.join(" ");
+    keyword_sequence(words)
+}
+
+fn keyword_sequence<'src>(
+    words: impl IntoIterator<Item = Identifier>,
+) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
+    let mut spellings = Vec::new();
     let mut phrase = empty().boxed();
     for word in words {
+        spellings.push(<&'static str>::from(word));
         phrase = phrase.ignore_then(kw(word)).boxed();
     }
-    phrase.labelled(label).boxed()
+    phrase.labelled(spellings.join(" ")).boxed()
 }
 
 pub fn kw_phrase2<'src>(
@@ -2654,10 +2660,11 @@ pub(crate) fn connector_entity_head<'src>(
         .keyword()
         .parse::<Identifier>()
         .assured("every declared connector keyword belongs to the shared token definition");
-    let entity = entity
-        .parse::<Identifier>()
-        .assured("every declared entity keyword belongs to the shared token definition");
-    kw_phrase([connector, entity, role])
+    let entity = entity.split_ascii_whitespace().map(|word| {
+        word.parse::<Identifier>()
+            .assured("every word of a declared entity belongs to the shared token definition")
+    });
+    keyword_sequence(std::iter::once(connector).chain(entity).chain([role]))
 }
 
 #[cfg(test)]

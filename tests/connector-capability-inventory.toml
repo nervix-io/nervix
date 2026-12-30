@@ -3000,6 +3000,90 @@ scenarios = [
 
 [[capability]]
 capability = "BATCH"
+entity = "ELASTICSEARCH DATA STREAM EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_stream_emission.feature", scenario = "Elasticsearch data stream follows rollover while a batch is in progress" },
+]
+
+[[capability]]
+capability = "MODE ACK"
+entity = "ELASTICSEARCH DATA STREAM EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_stream_emission.feature", scenario = "Elasticsearch data stream follows rollover while a batch is in progress" },
+]
+
+[[capability]]
+capability = "PROVISIONED"
+entity = "ELASTICSEARCH DATA STREAM EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_stream_emission.feature", scenario = "Elasticsearch data stream follows rollover while a batch is in progress" },
+]
+
+[[capability]]
+capability = "DOCUMENT ID"
+entity = "ELASTICSEARCH DATA STREAM EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_stream_emission.feature", scenario = "Elasticsearch data stream follows rollover while a batch is in progress" },
+]
+
+[[capability]]
+capability = "error.external_code"
+entity = "ELASTICSEARCH DATA STREAM EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_stream_emission.feature", scenario = "Elasticsearch data stream follows rollover while a batch is in progress" },
+]
+
+[[capability]]
+capability = "EVENT elasticsearch_create_with_shard_shortfall"
+entity = "ELASTICSEARCH DATA STREAM EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_stream_emission.feature", scenario = "Elasticsearch data stream follows rollover while a batch is in progress" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "ELASTICSEARCH DATA STREAM EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_stream_emission.feature", scenario = "Only the unanswered create follows the lost in flight action across rollover" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "ELASTICSEARCH DATA STREAM EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_stream_emission.feature", scenario = "Only the unanswered create follows the lost in flight action across rollover" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "ELASTICSEARCH DATA STREAM EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_stream_emission.feature", scenario = "Only the unanswered create follows the lost in flight action across rollover" },
+]
+
+[[capability]]
+capability = "STALLED PEER connect_timeout_ms"
+entity = "ELASTICSEARCH DATA STREAM EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_stream_emission.feature", scenario = "Elasticsearch stream verification reports a stalled TLS connection" },
+]
+
+[[capability]]
+capability = "STALLED PEER timeout_ms"
+entity = "ELASTICSEARCH DATA STREAM EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_stream_emission.feature", scenario = "Elasticsearch stream applies the operation deadline and gives up a refused document" },
+]
+
+[[capability]]
+capability = "GIVE UP AFTER"
+entity = "ELASTICSEARCH DATA STREAM EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/elasticsearch_stream_emission.feature", scenario = "Elasticsearch stream applies the operation deadline and gives up a refused document" },
+]
+
+[[capability]]
+capability = "BATCH"
 entity = "SNOWFLAKE TABLE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/snowflake_rows.feature", scenario = "Snowflake inserts carry as many rows as both BATCH limits allow on <cluster_size> nodes" },

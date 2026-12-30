@@ -69,7 +69,8 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> EMITTER <name>
 The declared pairs are `CLIENT CONSUMER`, `HTTP REQUEST`, `KAFKA TOPIC`, `PULSAR TOPIC`,
 `RABBITMQ QUEUE`, `RABBITMQ EXCHANGE`, `REDIS PUBSUB`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM`, `ZEROMQ PUSH`, `SQS QUEUE`,
 `SENTRY EVENT`, `SYSLOG COLLECTOR`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`,
-`PROMETHEUS EXPOSITION`, `CLICKHOUSE TABLE`, `ELASTICSEARCH INDEX`, `POSTGRES TABLE`, `MYSQL TABLE`,
+`PROMETHEUS EXPOSITION`, `CLICKHOUSE TABLE`, `ELASTICSEARCH INDEX`, `ELASTICSEARCH DATA STREAM`,
+`POSTGRES TABLE`, `MYSQL TABLE`,
 `MONGODB COLLECTION`, `SNOWFLAKE TABLE` and `ICEBERG TABLE`.
 A client consumer uses `TO SCHEMA <schema> MODE ACK ...`, with native output in place of a codec.
 All other destinations name a configured client. An Iceberg destination names its storage client;
@@ -483,7 +484,7 @@ whether they are sent again, counted as delivered or failed.
 | SQS | `ACK` | Successful per-record or per-entry service response |
 | Sentry | `ACK` | A `2xx` answer to the event's one-event envelope |
 | OTEL | `ACK` | Successful OTLP Export response; `partial_success` is acknowledged with a warning |
-| Elasticsearch INDEX | `ACK` with a required `ON LOST IN FLIGHT` action | One checked Elasticsearch Bulk create result for each document. |
+| Elasticsearch INDEX, DATA STREAM | `ACK` with a required `ON LOST IN FLIGHT` action | One checked Elasticsearch Bulk create result for each document. |
 | ClickHouse TABLE | `ACK` with a required `ON LOST IN FLIGHT` action | A successful insert result. If an upload starts and the result is lost, the declared action settles that insert's rows. |
 | Postgres, MySQL | `ACK` | Successful insert/write result |
 | MongoDB | `ACK` | The server's answer that it applied the document, from a successful write or from a failed one, such as a write whose write concern the deployment could not satisfy |
@@ -534,7 +535,7 @@ mode and keeps the rest of it.
 | RabbitMQ QUEUE and EXCHANGE | `MODE NO ACK` | The messages written before the channel was lost or the round-trip answer missed its deadline, including a message whose write had started |
 | Syslog COLLECTOR | `MODE NO ACK` over a `tcp` or `tls` client | The frames of one write on one connection, a partly written frame included |
 | NATS SUBJECT | `MODE NO ACK` over Core NATS | The records one write handed to the client before it lost its connection or timed out without completing its flush |
-| Elasticsearch INDEX | `MODE ACK` over HTTPS | Documents handed to the HTTP upload whose corresponding create result is unknown |
+| Elasticsearch INDEX, DATA STREAM | `MODE ACK` over HTTPS | Documents handed to the HTTP upload whose corresponding create result is unknown |
 | ClickHouse TABLE | `MODE ACK` over HTTP or HTTPS | The rows of one insert that started uploading before its connection broke or its reply timed out |
 
 Every other emitter takes no `ON LOST IN FLIGHT`.
@@ -1816,7 +1817,7 @@ Each emitter that writes transport headers declares a
 | `NATS STREAM` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | `SQS QUEUE` | `last_wins`, exact names; STRING as String; U8, I8, U16, I16, U32, I32, U64, I64 as Number; BYTES as Binary | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included; a value's exact type decides the type it travels as |
 
-`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `PROMETHEUS EXPOSITION`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `SNOWFLAKE TABLE`, `ICEBERG TABLE`, `ELASTICSEARCH INDEX` refuse `write_header`: their records write no headers of their own.
+`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `PROMETHEUS EXPOSITION`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `SNOWFLAKE TABLE`, `ICEBERG TABLE`, `ELASTICSEARCH INDEX`, `ELASTICSEARCH DATA STREAM` refuse `write_header`: their records write no headers of their own.
 <!-- connector-matrix:emit-headers:end -->
 
 Where an emitter keeps one value per name, a second `write_header` whose name is a string literal equal,
@@ -4506,6 +4507,87 @@ breaks, verified results still settle and only offered documents with unknown re
 configured loss action. `RESEND` can repeat an applied document with a server-generated ID.
 `ASSUME DELIVERED` can leave an unapplied document missing. `FAIL` reports the uncertainty for
 that record.
+
+#### Elasticsearch data streams
+
+Name an existing data stream to send readings to its current write index. Elasticsearch can roll
+over to a new index while Nervix is writing. The emitter continues using the same stream name
+and checks each document's answer against the stream's backing indices.
+
+<!-- connector-matrix:emit-elasticsearch-data-stream:start -->
+```plexus,ignore
+CREATE ELASTICSEARCH DATA STREAM EMITTER <name>
+  FROM <relay>
+  TO <client> DATA STREAM 'device-events' PROVISIONED
+  [DOCUMENT ID input.event_id]
+    MODE <mode>
+    ON LOST IN FLIGHT <action>
+    VALUES { '<field>' = <expression>, ... }
+  <construction>
+  BATCH MAX MESSAGES <count> MAX SIZE <bytes>
+  FLUSH IMMEDIATE;
+```
+
+Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
+
+| Capability | Declaration |
+| --- | --- |
+| Reference | ELASTICSEARCH client |
+| Locator and validation rule | DATA STREAM 'device-events' (elasticsearch_data_stream) |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND |
+| Options in statement order | `PROVISIONED` (required keyword); required<br>`DOCUMENT ID input.event_id` (required STRING expression); optional; omitted when unset |
+| Headers | Not offered: The emitter uses the named client's mounted credential. Field mappings contain document data. |
+| Connector events | `elasticsearch_create_with_shard_shortfall` |
+| Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
+| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| BATCH | required |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
+| Batch transformation required | no |
+| Envelope | Not offered: DOCUMENT ID supplies create metadata separately from document VALUES. |
+| PROPERTIES keys and exact types | Not offered: Document fields belong in VALUES, including the required DATETIME @timestamp. |
+| External code (`error.external_code`) | Elasticsearch error type: the structured error type identifier; for example `version_conflict_engine_exception` |
+| ON LOST IN FLIGHT | Required in `MODE ACK`, refused elsewhere; the transfer unit is Elasticsearch documents the HTTP client took for upload and the bulk reply did not settle; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
+| External outcomes | `text containing version_conflict_engine_exception`: record rejection<br>`text containing content_too_long_exception`: record rejection<br>`text containing request_entity_too_large_exception`: record rejection<br>`text containing document_parsing_exception`: record rejection<br>`text containing mapper_parsing_exception`: record rejection<br>`text containing invalid_index_name_exception`: misconfigured<br>`text containing index_not_found_exception`: misconfigured<br>`text containing resource_not_found_exception`: misconfigured<br>`text containing security_exception`: misconfigured<br>`text containing cluster_block_exception`: misconfigured<br>`text containing strict_dynamic_mapping_exception`: misconfigured<br>`text containing es_rejected_execution_exception`: transient<br>`text containing too_many_requests_exception`: transient<br>`text containing circuit_breaking_exception`: transient<br>`text containing unavailable_shards_exception`: transient |
+| Buffers | `bulk_request` (counted with the rest its ingestor or emitter holds): one encoded bulk request and its document positions: set by BATCH MAX SIZE and BATCH MAX MESSAGES; when exceeded, refuses the request as too large; the same request sent again is refused again<br>`bulk_reply` (counted with the rest its ingestor or emitter holds): one bulk reply and its checked item results: at most 16777216 bytes; when full, fails the publish for the host to retry<br>`index_metadata` (counted with the rest its ingestor or emitter holds): one index metadata reply: at most 4194304 bytes; when full, fails the publish for the host to retry<br>`stream_metadata` (counted with the rest its ingestor or emitter holds): one data stream metadata reply, also while checking a bulk reply across rollover: at most 4194304 bytes; when full, fails the publish for the host to retry |
+| Network waits | a place on the named client: unbounded<br>name resolution, connection and TLS negotiation: `connect_timeout_ms`; required<br>the entire metadata or bulk request through the last response byte: `timeout_ms`; required |
+| Driver limits | A request holds only as many documents as can fit their verified answers into the 16 MiB reply limit. |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
+| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`: short; every value<br>`I8`: byte; every value<br>`U16`: integer; every value<br>`I16`: short; every value<br>`U32`: long; every value<br>`I32`: integer; every value<br>`U64`: unsigned_long; every value<br>`I64`: long; every value<br>`F32`: finite float; every value<br>`F64`: finite double; every value<br>`STRING`: keyword or text with stored source; every value<br>`BYTES`: binary as standard padded base64; every value<br>`DATETIME`: date_nanos or a whole-millisecond date; every value<br>`DURATION`: refused when the statement is created: Elasticsearch has no exact DURATION field<br>`DECIMAL`: refused when the statement is created: Elasticsearch has no exact DECIMAL field |
+| VALUES held in a list (Elasticsearch stored JSON arrays) | `BOOL`: boolean; every value<br>`U8`: short; every value<br>`I8`: byte; every value<br>`U16`: integer; every value<br>`I16`: short; every value<br>`U32`: long; every value<br>`I32`: integer; every value<br>`U64`: unsigned_long; every value<br>`I64`: long; every value<br>`F32`: finite float; every value<br>`F64`: finite double; every value<br>`STRING`: keyword or text with stored source; every value<br>`BYTES`: binary as standard padded base64; every value<br>`DATETIME`: date_nanos or a whole-millisecond date; every value<br>`DURATION`: refused when the statement is created: Elasticsearch has no exact DURATION field<br>`DECIMAL`: refused when the statement is created: Elasticsearch has no exact DECIMAL field |
+
+See the [ELASTICSEARCH DATA STREAM capability and mirror reference](connector-capabilities.md#elasticsearch-data-stream-emit).
+<!-- connector-matrix:emit-elasticsearch-data-stream:end -->
+
+```plexus
+CREATE ELASTICSEARCH DATA STREAM EMITTER save_events
+  FROM readings
+  TO readings_writer DATA STREAM 'device-events' PROVISIONED
+    DOCUMENT ID input.event_id
+    MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT FAIL
+    VALUES { '@timestamp' = input.observed_at, 'value' = input.value }
+  BATCH MAX MESSAGES 500 MAX SIZE 512KiB
+  FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+```
+
+Provision one standard data stream with a matching template and stored `_source`. Give the
+writer only `view_index_metadata` and `create_doc` on that stream. Nervix checks the current
+write index and the declared field mappings using that identity. The emitter requires one exact,
+non-null `DATETIME` expression for `'@timestamp'` in `VALUES`. A `date` mapping holds whole
+milliseconds. A `date_nanos` mapping holds nanoseconds from the Unix epoch within the Plexus
+timestamp range. A reading outside its mapping's domain is rejected separately.
+[Elasticsearch data streams](https://www.elastic.co/docs/manage-data/data-store/data-streams)
+
+Nervix submits bulk creates to the stream name. When a reply names a backing index it has not
+verified, it checks the stream metadata once for that reply. A change in the write index triggers
+a check of its effective mappings before further writes. Keep the mapping contract stable while
+the graph runs. Drain before making incompatible template or destination changes. Elasticsearch
+can roll over between a metadata check and the write itself.
+
+Within one backing index, reusing a supplied ID produces a document conflict. The same ID can
+appear in two backing indices after rollover. With `ON LOST IN FLIGHT RESEND`, a write that
+succeeded before rollover can be written again to the new index if its reply was lost. The option
+applies only to transmitted writes that Nervix could not confirm. A confirmed write stays confirmed
+across rollover and retention.
 
 ### Snowflake
 

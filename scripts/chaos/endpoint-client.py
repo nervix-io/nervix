@@ -276,7 +276,7 @@ def run_posts(arguments: argparse.Namespace) -> int:
         attempt = post_once(target, arguments.host, arguments.path, record.encode("utf-8"),
                             arguments.attempt_timeout_seconds)
         return {"kind": "post", "sequence": sequence, "worker": worker, "target": target,
-                "started_ms": started_ms, **attempt}
+                "started_ms": started_ms, "ended_ms": wall_ms(), **attempt}
 
     return post_each_once(arguments, post)
 

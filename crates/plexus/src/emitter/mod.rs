@@ -877,6 +877,7 @@ fn declared_creation<'src>()
         creation::<OtelMetricsEmitter, _>(otel::metrics_body()),
         creation::<ClickHouseTableEmitter, _>(clickhouse::table_body()),
         creation::<ElasticsearchIndexEmitter, _>(elasticsearch::index_body()),
+        creation::<ElasticsearchDataStreamEmitter, _>(elasticsearch::data_stream_body()),
         creation::<PostgresTableEmitter, _>(postgres::table_body()),
         creation::<MySqlTableEmitter, _>(mysql::table_body()),
         creation::<MongoDbCollectionEmitter, _>(mongodb::collection_body()),
@@ -948,6 +949,10 @@ fn declared_alteration<'src>()
         alteration::<ElasticsearchIndexEmitter, _, _>(
             elasticsearch::index_body(),
             elasticsearch::change()
+        ),
+        alteration::<ElasticsearchDataStreamEmitter, _, _>(
+            elasticsearch::data_stream_body(),
+            elasticsearch::data_stream_change()
         ),
         alteration::<PostgresTableEmitter, _, _>(postgres::table_body(), postgres::change()),
         alteration::<MySqlTableEmitter, _, _>(mysql::table_body(), mysql::change()),

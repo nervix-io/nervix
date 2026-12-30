@@ -433,6 +433,13 @@
           "run": ["snowflake-appends", "--nodes", "3"]
         },
         {
+          "id": "elasticsearch-rollover",
+          "shard": 11,
+          "budget_minutes": 8,
+          "note": "checks producer acknowledgements and exact documents when an emitter move meets a real Elasticsearch data stream rollover",
+          "run": ["elasticsearch-rollover", "--nodes", "3"]
+        },
+        {
           "id": "moved-timers",
           "shard": 5,
           "budget_minutes": 12,

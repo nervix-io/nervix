@@ -22,12 +22,20 @@
 
 use nervix_connector_declarations::{
     ClientConfigBlock, ClientConfigEntity, ClientConfigFile, ClientConfigKey, ClientConfigReaders,
-    ClientConfigSchema, ClientConfigValue, ConnectorClientDeclaration, ConnectorDeclarations,
-    ConnectorDefinedNames, ConnectorKind, ElasticsearchEmitterEntity, EmitterEntityKind,
+    ClientConfigSchema, ClientConfigValue, ClosedValueField, ConnectorClientDeclaration,
+    ConnectorDeclarations, ConnectorDefinedNames, ConnectorKind, ElasticsearchEmitterEntity,
+    EmitterEntityKind, ValueFieldPresence, ValueFieldRule,
 };
 
 pub const INDEX_WRITER: EmitterEntityKind =
     EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::Index);
+pub const DATA_STREAM_WRITER: EmitterEntityKind =
+    EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::DataStream);
+pub const DATA_STREAM_TIMESTAMP: ClosedValueField = ClosedValueField {
+    key: "@timestamp",
+    presence: ValueFieldPresence::Required,
+    rule: ValueFieldRule::Timestamp,
+};
 pub const ENDPOINT: ClientConfigKey =
     ClientConfigKey::required("endpoint", ClientConfigValue::Origin(&["https"]));
 pub const CONNECT_TIMEOUT: ClientConfigKey = ClientConfigKey::CONNECT_TIMEOUT.as_required();
@@ -40,7 +48,10 @@ pub const API_KEY_FILE: ClientConfigKey = ClientConfigKey::required(
 pub const TLS_CA: ClientConfigKey = ClientConfigKey::TLS_CA.from_mount();
 pub const TIMEOUT: ClientConfigKey = ClientConfigKey::TIMEOUT.as_required().in_block(
     ClientConfigBlock::Emitter,
-    ClientConfigReaders::Only(&[ClientConfigEntity::Emitter(INDEX_WRITER)]),
+    ClientConfigReaders::Only(&[
+        ClientConfigEntity::Emitter(INDEX_WRITER),
+        ClientConfigEntity::Emitter(DATA_STREAM_WRITER),
+    ]),
 );
 
 /// Elasticsearch measures an explicitly supplied document ID in UTF-8 bytes.

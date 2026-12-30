@@ -443,6 +443,46 @@ impl Arbitrary<'_> {
                     },
                 ))
             }
+            EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::DataStream) => {
+                let mut retry_policy = self.emitter_retry_policy();
+                retry_policy.lost_in_flight = Some(self.entropy.pick([
+                    LostInFlightAction::Resend,
+                    LostInFlightAction::AssumeDelivered,
+                    LostInFlightAction::Fail,
+                ]));
+                let stream = self
+                    .entropy
+                    .pick(["device-events", "logs-readings", "série-events"]);
+                let mut values = self.value_mappings(0);
+                let timestamp = ELASTICSEARCH_DATA_STREAM_TIMESTAMP.key;
+                values.retain(|mapping| mapping.column != timestamp);
+                values.insert(
+                    0,
+                    EmitterValueMapping {
+                        column: timestamp.to_owned(),
+                        expression: Expression::Conversion {
+                            expression: Box::new(Expression::Literal(Literal::String(
+                                "2026-12-27T18:00:00.000000001Z".to_owned(),
+                            ))),
+                            function: ConversionFunction::Parse,
+                            target: Some(ParseAsType::Datetime),
+                        },
+                    },
+                );
+                EmitterEntity::Elasticsearch(ElasticsearchEmitter::DataStream(
+                    ElasticsearchDataStreamEmitter {
+                        client: self.name(),
+                        stream: ElasticsearchDataStreamName::try_from(stream)
+                            .verified("the generator supplies a literal Elasticsearch data stream"),
+                        document_id: self
+                            .entropy
+                            .flag()
+                            .then(|| ElasticsearchDocumentId::new(self.expression())),
+                        mode: ElasticsearchDataStreamPublishingMode::Ack { retry_policy },
+                        values,
+                    },
+                ))
+            }
             EmitterEntityKind::Client(ClientEmitterEntity::Consumer) => {
                 EmitterEntity::Client(ClientEmitter::Consumer(ClientConsumerEmitter {
                     mode: self.client_consumer_publication(),

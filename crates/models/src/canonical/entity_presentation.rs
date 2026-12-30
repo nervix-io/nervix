@@ -22,7 +22,7 @@ use super::{
     ingest_quiesce_to_plexus, retry_policy_to_plexus, string_literal, value_mapping_items,
 };
 use crate::{
-    ClickHouseEmitter, ClientProducerIngestor, ElasticsearchEmitter, ElasticsearchIndexEmitter,
+    ClickHouseEmitter, ClientProducerIngestor, ElasticsearchDocumentId, ElasticsearchEmitter,
     EmitterEntity, EmitterEntityKind, EmitterReference, HttpEmitter, HttpEndpointIngestor,
     HttpIngestor, HttpRequestHeader, HttpRequestHeaderValue, HttpRequestIngestor, IcebergCatalog,
     IcebergEmitter, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntity,
@@ -741,7 +741,12 @@ impl EmitterEntity {
                 presentation.external_locator(entity.table.as_str())
             }
             Self::Elasticsearch(ElasticsearchEmitter::Index(entity)) => {
-                presentation.elasticsearch_index_options(entity)?;
+                presentation
+                    .elasticsearch_options(entity.index.as_str(), entity.document_id.as_ref())?;
+            }
+            Self::Elasticsearch(ElasticsearchEmitter::DataStream(entity)) => {
+                presentation
+                    .elasticsearch_options(entity.stream.as_str(), entity.document_id.as_ref())?;
             }
             Self::Postgres(PostgresEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str());
@@ -804,17 +809,18 @@ impl RabbitMqEmitter {
 }
 
 impl EntityPresentation {
-    fn elasticsearch_index_options(
+    fn elasticsearch_options(
         &mut self,
-        entity: &ElasticsearchIndexEmitter,
+        locator: &str,
+        document_id: Option<&ElasticsearchDocumentId>,
     ) -> error_stack::Result<(), CanonicalPlexusError> {
-        self.external_locator(entity.index.as_str());
+        self.external_locator(locator);
         let provisioned = self.declaration("PROVISIONED");
         self.options.insert(
             provisioned.keywords,
             PresentedOption::WrittenInFull(provisioned.keywords.to_owned()),
         );
-        let document_id = match &entity.document_id {
+        let document_id = match document_id {
             Some(id) => Some(expression_to_plexus(id.expression())?),
             None => None,
         };

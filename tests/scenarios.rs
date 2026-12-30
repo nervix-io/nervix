@@ -596,7 +596,7 @@ struct ScenarioWorld {
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
     postgres_fixture_observations: Option<postgres_fixtures::Observations>,
     postgres_fixture_connection: Option<postgres_fixtures::ConnectionEstablishment>,
-    elasticsearch_emission: Option<elasticsearch_emission::ElasticsearchIndex>,
+    elasticsearch_emission: Option<elasticsearch_emission::ElasticsearchEmission>,
     scenario_admission: Option<ScenarioAdmission>,
     /// Publishes which phase this scenario is in for as long as its world lives, so a reader of
     /// the registry sees the work in flight rather than the last work that finished.

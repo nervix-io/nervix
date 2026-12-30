@@ -1,5 +1,5 @@
 [package]
-description = "The Elasticsearch index emitter for Nervix"
+description = "The Elasticsearch index and data stream emitters for Nervix"
 edition.workspace = true
 license-file.workspace = true
 name = "nervix-connector-elasticsearch"

@@ -79,6 +79,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     // rule of its kind.
     ("clickhouse_table", "'nx_table'"),
     ("elasticsearch_index", "'nx_index'"),
+    ("elasticsearch_data_stream", "'nx_stream'"),
     ("iceberg_table", "'nx_table'"),
     ("iceberg_namespace", "'Analytics.Events'"),
     ("mongodb_collection", "'nx_collection'"),

@@ -720,6 +720,19 @@ impl Scope {
         ensure_json_success(response, "describe Elasticsearch data stream").await
     }
 
+    /// Changes the number of replicas through the fixture administrator.
+    pub async fn set_index_replicas(&self, index: &str, replicas: u32) -> io::Result<()> {
+        let response = self
+            .admin
+            .request(Method::PUT, &[index, "_settings"])
+            .json(&json!({"index.number_of_replicas": replicas}))
+            .send()
+            .await
+            .map_err(sanitize_transport_error)?;
+        ensure_success(response, "set the Elasticsearch number of replicas").await?;
+        Ok(())
+    }
+
     /// Creates a scoped writer API key limited strictly to `create_doc` and `view_index_metadata`
     /// on the named targets.
     pub async fn create_writer_api_key(&self, targets: &[&str]) -> io::Result<ApiKey> {

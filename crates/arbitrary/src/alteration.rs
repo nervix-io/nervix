@@ -348,6 +348,18 @@ impl Arbitrary<'_> {
                     ])
                     .into()
             }
+            EmitterEntity::Elasticsearch(ElasticsearchEmitter::DataStream(entity)) => {
+                use ElasticsearchDataStreamEmitterChange as Change;
+                let document_id = ElasticsearchDocumentId::new(self.expression());
+                self.entropy
+                    .pick([
+                        Change::DataStream(entity.stream),
+                        Change::DocumentId(document_id),
+                        Change::DropDocumentId,
+                        Change::Mode(entity.mode),
+                    ])
+                    .into()
+            }
             EmitterEntity::Prometheus(PrometheusEmitter::Exposition(entity)) => {
                 self.prometheus_exposition_emitter_change(entity)
             }

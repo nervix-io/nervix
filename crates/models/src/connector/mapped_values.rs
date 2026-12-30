@@ -55,8 +55,11 @@ pub enum MappedValueTypes {
     /// those, each held as the store's declaration states or refused when the statement is
     /// created.
     Columns(&'static crate::StoreEncodings),
-    /// Store columns and a separately projected required document ID.
-    Document(&'static crate::StoreEncodings),
+    /// Store columns, required named document fields and a separately projected document ID.
+    Document {
+        encodings: &'static crate::StoreEncodings,
+        required_values: &'static [ClosedValueField],
+    },
     /// Named protocol fields have exact types; optional metadata groups (`ATTRIBUTES`, `RESOURCE`,
     /// `LABELS`) use the declared type families.
     Fields {
@@ -81,13 +84,32 @@ impl MappedValueTypes {
         }
     }
 
+    pub const fn required_document_values(self) -> &'static [ClosedValueField] {
+        match self {
+            Self::Document {
+                required_values, ..
+            } => required_values,
+            Self::Columns(_) | Self::Fields { .. } => &[],
+        }
+    }
+
     /// The type of a key in its group, or absence when that key or group is unavailable.
     pub fn value_type(self, section: MappedValueSection, key: &str) -> Option<MappedValueType> {
         match self {
-            Self::Document(_) if section == MappedValueSection::DocumentId => {
+            Self::Document { .. } if section == MappedValueSection::DocumentId => {
                 Some(MappedValueType::String)
             }
-            Self::Columns(_) | Self::Document(_) => match section {
+            Self::Document {
+                required_values, ..
+            } if section == MappedValueSection::Values => {
+                // This table belongs to the entity declaration and does not grow with a document.
+                let declared = required_values.iter().find(|field| field.key == key);
+                match declared {
+                    Some(field) => Some(field.rule.value_type()),
+                    None => Some(MappedValueType::Column),
+                }
+            }
+            Self::Columns(_) | Self::Document { .. } => match section {
                 MappedValueSection::Values => Some(MappedValueType::Column),
                 MappedValueSection::Attributes
                 | MappedValueSection::Resource

@@ -1002,7 +1002,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_model_roundtrip_canonical_plexus/corpus"
-domain_version = 115
+domain_version = 116
 features = []
 id = "plexus-model"
 invariant = "Canonical Plexus of a generated Model of every family reparses through the client and server grammars to the complete CREATE statement. Named deduplication keys preserve the schema reference, inheritance and exact ordered assignments. A MEMORY REQUEST keeps its exact bytes."
@@ -1017,7 +1017,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/backup/__fuzz__/backup__tests__bolero_models_exported_through_an_archive_reparse_to_themselves/corpus"
-domain_version = 119
+domain_version = 120
 features = []
 id = "plexus-archive-model"
 invariant = "Complete cluster/domain archives preserve every ordered canonical Model document through export, production restore reads, semantic reparse and byte-exact re-export. Archive model declarations keep every named key schema and ordered construction, and every MEMORY REQUEST."
@@ -1032,7 +1032,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/backup/src/__fuzz__/tests__bolero_domain_records_and_manifests_round_trip/corpus"
-domain_version = 47
+domain_version = 48
 features = []
 id = "backup-record-manifest"
 invariant = "All current archive records and manifests preserve complete users (including enabled and disabled access statuses), lifecycle, catalog, cut metadata, ordered section identities and native-width values through their owning codecs."
@@ -1272,7 +1272,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_roundtrip_canonical_plexus/corpus"
-domain_version = 139
+domain_version = 140
 features = []
 id = "plexus-statement"
 invariant = "Canonical Plexus of every generated current statement form, session-only forms, state-table SHOW ... STATE <table> [WHERE ...] forms and the ordered SET list of UPDATE ... STATE included, reparses through the client and server grammars to the complete statement. Deduplicator CREATE and ALTER preserve the named key construction and operation order. A MEMORY REQUEST keeps its exact bytes in CREATE and in the ALTER that sets it. Includes ALTER USER SET PASSWORD and ALTER USER DISABLE/ENABLE as structured statements with exact target and access status."
@@ -1362,7 +1362,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_text_is_canonical_or_rejected/corpus"
-domain_version = 137
+domain_version = 138
 features = []
 id = "plexus-statement-text"
 invariant = "Edited canonical text, including cluster user password and access-status changes, is either rejected with located diagnostics or read as statements whose canonical Plexus reparses to them."
@@ -1377,7 +1377,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatted_documents_keep_their_statements/corpus"
-domain_version = 134
+domain_version = 135
 features = []
 id = "plexus-format-document"
 invariant = "Formatting a generated document with gaps, comments and either line ending keeps its statements and comments and is idempotent."
@@ -1392,7 +1392,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatter_text_is_formatted_or_rejected/corpus"
-domain_version = 133
+domain_version = 134
 features = []
 id = "plexus-format-text"
 invariant = "Edited documents are either refused as unparseable or formatted without changing their statements, idempotently."
@@ -1437,7 +1437,7 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/external_names__bolero_external_names_round_trip_through_every_representation/corpus"
-domain_version = 15
+domain_version = 16
 features = []
 id = "models-external-names"
 invariant = "Every external name type keeps its exact text, case and punctuation through parsing, display, conversions, JSON and the archive."
@@ -1452,7 +1452,7 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/external_names__bolero_external_name_text_is_validated_or_rejected/corpus"
-domain_version = 14
+domain_version = 15
 features = []
 id = "models-external-name-validation"
 invariant = "On arbitrary text every external name type's parser, conversion, JSON decoder and archive decoder accept exactly the same text and keep it as written."
@@ -1467,7 +1467,7 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/connectors/__fuzz__/surface__bolero_generated_entities_state_only_what_their_entity_declares/corpus"
-domain_version = 79
+domain_version = 80
 features = []
 id = "models-connector-declarations"
 invariant = "A generated ingestor and emitter of every entity state only what their entity declares: a declared delivery or publishing mode whose required option choices they make, a quiesce mode and rate-limit clauses their entity honors, a lost-in-flight action wherever every transport requires one and none where it is refused, a body of the declared form, batching the declared legality admits, instances only where their entity runs several, a type contract exactly for direct-value bodies and a client of a declared connector."
@@ -1992,7 +1992,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/__fuzz__/schedule__tests__bolero_domain_writes_turn_one_domain_into_another_and_name_nothing_else/corpus"
-domain_version = 11
+domain_version = 12
 features = []
 id = "domain-writes"
 invariant = "The writes between two current states of one domain, either of them absent, turn the first into exactly the second, name no unit both place alike, are empty only for equal states, and restore from their archive with complete equality. The writes that create a state hold the whole of it."
@@ -2112,7 +2112,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/models__bolero_models_and_statements_round_trip_through_their_archives/corpus"
-domain_version = 128
+domain_version = 129
 features = []
 id = "models-archived-models"
 invariant = "Every generated Model family and statement form keeps every field through its archive, including the ordered client settings blocks, the named key schema and ordered construction, the ordered assignments of UPDATE ... STATE, each memory request with the ALTER that sets or drops it, the target and password of ALTER USER SET PASSWORD, and the target and access status of ALTER USER DISABLE/ENABLE. A stored Model widens to requested versions and pins back to itself."
@@ -2997,7 +2997,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__requests__bolero_client_requests_keep_complete_values/corpus"
-domain_version = 44
+domain_version = 45
 features = []
 id = "client-requests"
 invariant = "Every current typed client request decodes to its complete original value, including identities, positions, schemas, a restoration's expected schema, a producer's credit request and the credit each batch names, and opaque payloads."
@@ -3012,7 +3012,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 69
+domain_version = 70
 features = []
 id = "client-replies"
 invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop, state change and sync reports of every kind, the memory warnings of a command and of a restored domain, the memory plan of an inspected transaction, the memory of a described domain, the loaded, refused and under-replicated stateful units of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, replica revision, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, including typed producer row results with original indices, result counts, offsets and messages, and credit with its typed refusal. Password and access changes preserve typed missing-user, password-profile, unchanged, self-target, and last-enabled dispositions."
@@ -3822,7 +3822,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/backup/src/__fuzz__/archive_properties__bolero_complete_archives_preserve_every_record_section_and_payload/corpus"
-domain_version = 49
+domain_version = 50
 features = []
 id = "backup-complete-archives"
 invariant = "Every promised current record, ordered section, length, digest and raw payload, including user access statuses, deduplicator key and window row and argument groups, survives export, extraction, restore reads and deterministic re-export under cluster/domain and resource/state options."
@@ -3837,7 +3837,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/backup/src/__fuzz__/malformed_properties__bolero_malformed_current_records_return_safe_typed_errors/corpus"
-domain_version = 48
+domain_version = 49
 features = []
 id = "backup-malformed-records"
 invariant = "Bounded current malformed records and headers (including version 4 UsersRecord with UserAccessStatus) return safe typed owning errors and free every decoding allocation; accepted records preserve their complete value through re-encoding."
@@ -3852,7 +3852,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/backup/src/__fuzz__/malformed_properties__bolero_corrupt_archives_fail_before_restore_contents_are_returned/corpus"
-domain_version = 50
+domain_version = 51
 features = []
 id = "backup-corrupt-archives"
 invariant = "Changed current section lengths, digests, kinds, order, membership and record bytes (including version 4 UsersRecord), missing or misplaced deduplicator and window groups, or truncated sections fail before verified archive contents reach restore installation."
@@ -3897,7 +3897,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 184
+domain_version = 185
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including each domain's Models with their parametrizer partition epochs and the record of each of its units with its Raft owner revision, completed transaction drop publications, the memory plan of each planned step, the memory warnings of a finished command and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field. Complete user access status, credential publications, user access dispositions, and original password-change evidence survive recovery. Each node's physical memory claim survives the same recovery."
@@ -3912,7 +3912,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 184
+domain_version = 185
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged. User records carry their access status, credential revision, and optional change reference. The state decoder also validates the current node memory claim."
@@ -3927,7 +3927,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 185
+domain_version = 186
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for. Proposals record actor credential revisions, targets, access statuses, and prepared replacement credentials. Node publication keeps the complete physical memory claim. A planned step keeps its complete memory plan and a finished command its memory warnings."
@@ -3942,7 +3942,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 163
+domain_version = 164
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record. Malformed records use the current credential-replacement and user-access log shapes. Node publication uses the current physical memory shape."
@@ -6882,7 +6882,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_entity_presentations_keep_declared_rows_and_complete_configuration/corpus"
-domain_version = 72
+domain_version = 73
 features = []
 id = "connector-entity-presentation"
 invariant = "Every generated source and sink entity uses its declared phrase and ordered inspection rows, while the canonical Plexus built from that shared presentation reparses to its complete Model including rate-limit clauses, modes, payload mappings, flush and error arms, the node's own and its routes'."
@@ -6972,7 +6972,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/envelopes__bolero_envelopes_keep_every_clause_and_property_through_json_and_the_archive/corpus"
-domain_version = 34
+domain_version = 35
 features = []
 id = "models-emitter-envelopes"
 invariant = "A generated emitter envelope of every clause kind and of properties of any name in written order keeps every clause, duration and property through its complete JSON and archived representations."
@@ -6987,7 +6987,7 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/error_arms__bolero_error_arms_and_their_alterations_keep_every_part_through_json_and_the_archive/corpus"
-domain_version = 6
+domain_version = 7
 features = []
 id = "models-error-arms"
 invariant = "Every generated list of error arms, of every class selector, condition, action and ending in written order, and every generated change to one by position or as a whole, keeps its complete value through its JSON and archived representations."
@@ -7032,7 +7032,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/parser_support/__fuzz__/parser_support__error_arms__tests__bolero_error_arms_and_their_alterations_read_back_as_they_render/corpus"
-domain_version = 6
+domain_version = 7
 features = []
 id = "plexus-error-arms"
 invariant = "The canonical Plexus of every generated list of error arms, and of every generated change to one, reads back through the shared arm grammar as the complete Model."
@@ -7062,7 +7062,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/emitter/__fuzz__/emitter__envelope__tests__bolero_envelope_sections_read_back_as_the_envelopes_they_render/corpus"
-domain_version = 35
+domain_version = 36
 features = []
 id = "plexus-emitter-envelopes"
 invariant = "The canonical Plexus of a generated envelope section, of every clause kind and declared property, reads back through the shared envelope grammar as the complete envelope."
@@ -7422,7 +7422,7 @@ test_target = "bin:nervix-web-console"
 [[target]]
 case_timeout_seconds = 30
 corpus = "crates/web-console/src/create_dialog/__fuzz__/create_dialog__emitter_model_tests__bolero_emitter_drafts_preserve_every_complete_entity/corpus"
-domain_version = 40
+domain_version = 41
 features = []
 id = "console-emitter-drafts"
 invariant = "Every declared emitter entity's in-contract browser draft preserves the complete current Model and canonical Plexus, including publication windows, ordered inputs, state, construction, values, envelope, batching, retries, and ordered error arms; out-of-contract batch bounds retain their exact text and typed refusal."
@@ -7827,7 +7827,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/session_service/tests/__fuzz__/application__session_service__tests__page_continuation__bolero_choice_page_continuations_round_trip/corpus"
-domain_version = 14
+domain_version = 15
 features = []
 id = "choice-page-continuations"
 invariant = "A choice page continuation keeps its revision, position, query digest and candidate digest through the production text encoding and decoding pair, re-encodes to the same text, and paging a basis's choices with the continuations it issues returns every choice once, in order, a page at a time."
@@ -7842,7 +7842,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/session_service/tests/__fuzz__/application__session_service__tests__page_continuation__bolero_choice_page_cursor_text_continues_only_its_own_page/corpus"
-domain_version = 14
+domain_version = 15
 features = []
 id = "choice-page-cursors-malformed"
 invariant = "Arbitrary cursor text and issued choice continuations kept whole, truncated, extended, with a character replaced, deleted or inserted, of another revision or digest, or respelled never panic, continue the page exactly when they decode to the continuation that basis issues within its choices, and then continue no basis of another revision, question, content or choice set."
@@ -8307,7 +8307,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/entity_labels/__fuzz__/entity_labels__tests__bolero_entity_label_views_preserve_the_complete_map_identity_revision_and_policy/corpus"
-domain_version = 13
+domain_version = 14
 features = []
 id = "client-wire-entity-labels"
 invariant = "Current committed and staged label inspections preserve complete typed identity, exact ordered map, every revision bit and captured committed policy through command outcomes; malformed current maps are refused."
@@ -8877,16 +8877,61 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/elasticsearch/src/__fuzz__/response__tests__bolero_only_the_matching_bulk_item_prefix_can_confirm_an_upload/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "elasticsearch-bulk-verified-prefix"
-invariant = "A result can only confirm its own ordered create. A wrong item at any position leaves the proven earlier prefix intact."
+invariant = "Only an ordered create with the right ID and concrete target can settle. A stream reply can corroborate a new backing index from refreshed metadata without losing the prefix verified before rollover."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-connector-elasticsearch"
 random_iterations = 128
 source = "crates/connectors/elasticsearch/src/response.rs"
 test = "response::tests::bolero_only_the_matching_bulk_item_prefix_can_confirm_an_upload"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/elasticsearch/src/__fuzz__/data_stream__tests__bolero_an_accepted_metadata_reply_proves_only_its_exact_backing_indices/corpus"
+domain_version = 1
+features = []
+id = "elasticsearch-stream-backing-metadata"
+invariant = "A readable reply proves backing indices only for one standard stream with the exact requested name and timestamp field. The final entry is the write index, and no other name follows from the reply."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-connector-elasticsearch"
+random_iterations = 128
+source = "crates/connectors/elasticsearch/src/data_stream.rs"
+test = "data_stream::tests::bolero_an_accepted_metadata_reply_proves_only_its_exact_backing_indices"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/elasticsearch/src/__fuzz__/document__tests__bolero_timestamp_writes_the_exact_instant_or_refuses_the_row/corpus"
+domain_version = 1
+features = []
+id = "elasticsearch-timestamp-exactness"
+invariant = "A document keeps the exact nanosecond instant when the mapping can hold it. A negative date_nanos or fractional-millisecond date can never reach a request."
+manifest = "Cargo.toml"
+max_input_bytes = 8
+package = "nervix-connector-elasticsearch"
+random_iterations = 128
+source = "crates/connectors/elasticsearch/src/document.rs"
+test = "document::tests::bolero_timestamp_writes_the_exact_instant_or_refuses_the_row"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_elasticsearch_data_stream_emitter_plan/corpus"
+domain_version = 1
+features = []
+id = "elasticsearch-data-stream-emitter-plan"
+invariant = "The connector opens with the exact logical stream name, client configuration, batch limits, document ID presence, and complete ordered Arrow projection including the required timestamp."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_elasticsearch_data_stream_emitter_plan"
 test_target = "lib"
 
 [[target]]

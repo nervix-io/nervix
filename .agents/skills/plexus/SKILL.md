@@ -1201,6 +1201,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `endpoint`, mounted `api_key_file`, `connect_timeout_ms`, and `EMITTER { timeout_ms = ... }`.
   See [Elasticsearch emission](../../../docs/src/emitters.md#elasticsearch) for field types and
   delivery behavior.
+- Append to a standard Elasticsearch data stream with `CREATE ELASTICSEARCH DATA STREAM EMITTER`
+  and `TO <client> DATA STREAM '<literal stream name>' PROVISIONED`. Include one `'@timestamp'`
+  mapping to a required DATETIME in `VALUES`. Supply the event's timestamp at the exact precision
+  supported by the stream. Elasticsearch chooses the write index during rollover. `DOCUMENT ID`
+  can prevent a repeated create in one backing index, and the same ID can exist in other backing
+  indices. See [Elasticsearch data streams](../../../docs/src/emitters.md#elasticsearch-data-streams).
 - Append rows to an existing Snowflake table with `CREATE SNOWFLAKE TABLE EMITTER`. Use `TO
   <client> TABLE '<table>'`, `MODE ACK RETRY POLICY`, `VALUES { '<column>' = <expression> }`, `BATCH`
   and `FLUSH`. Write the table and every column exactly as Snowflake stores them: upper case, unless

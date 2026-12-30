@@ -4,10 +4,15 @@ set -euo pipefail
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=../fixtures/elasticsearch.sh
 source "${chaos_dir}/fixtures/elasticsearch.sh"
+# shellcheck source=../tool-images.sh
+source "${chaos_dir}/tool-images.sh"
 
 artifacts="$(mktemp -d)"
 trap 'rm -rf -- "${artifacts}"' EXIT
 export CHAOS_RUN_ID=elasticsearch-fixture-config-test
+export CHAOS_PYTHON_IMAGE="${chaos_python_image}"
+export CHAOS_SCRIPT_DIR="${chaos_dir}"
+export CHAOS_ENDPOINT_DIR="${artifacts}/endpoints"
 prepare_elasticsearch_fixture "${artifacts}"
 openssl verify -CAfile "${CHAOS_ELASTICSEARCH_TLS_DIR}/ca.pem" -verify_hostname elasticsearch \
     "${CHAOS_ELASTICSEARCH_TLS_DIR}/node.pem" >/dev/null
@@ -15,10 +20,15 @@ openssl verify -CAfile "${CHAOS_ELASTICSEARCH_TLS_DIR}/ca.pem" -verify_hostname 
     "${CHAOS_ELASTICSEARCH_TLS_DIR}/node.pem" >/dev/null
 openssl verify -CAfile "${CHAOS_ELASTICSEARCH_TLS_DIR}/ca.pem" -verify_ip 127.0.0.1 \
     "${CHAOS_ELASTICSEARCH_TLS_DIR}/node.pem" >/dev/null
-docker compose -f "${chaos_dir}/compose.elasticsearch.yaml" --profile elasticsearch config --format json |
-    jq -e --arg image "${CHAOS_ELASTICSEARCH_IMAGE}" '
+docker compose -f "${chaos_dir}/compose.elasticsearch.yaml" --profile elasticsearch --profile elasticsearch-rollover config --format json |
+    jq -e --arg image "${CHAOS_ELASTICSEARCH_IMAGE}" --arg python "${CHAOS_PYTHON_IMAGE}" '
         .services.elasticsearch as $es |
+        .services["elasticsearch-rollover-load"] as $load |
         ($es.image == $image)
+        and ($load.image == $python)
+        and ($load.networks | keys == ["chaos"])
+        and ($load.volumes | all(.read_only == true))
+        and ($load.environment == null)
         and (($es.mem_limit | tonumber) == 1073741824)
         and ($es.environment["discovery.type"] == "single-node")
         and ($es.environment["xpack.license.self_generated.type"] == "basic")
@@ -33,3 +43,24 @@ docker compose -f "${chaos_dir}/compose.elasticsearch.yaml" --profile elasticsea
             {"host_ip":"127.0.0.1","target":9200,"published":"0"}])
         and .networks["elasticsearch-private"].internal
     ' >/dev/null
+
+# Check the same comparison used by the packaged run, with one event on either side of rollover.
+requests='[{"event_id":"before","sequence":0,"observed_at":"instant-a"},{"event_id":"after","sequence":1,"observed_at":"instant-b"}]'
+posts='[{"kind":"post","sequence":0,"status":200,"started_ms":10,"ended_ms":20},{"kind":"post","sequence":1,"status":200,"started_ms":35,"ended_ms":45}]'
+search='[{"hits":{"total":{"value":2},"hits":[{"_id":"before","_index":"old","_source":{"sequence":0,"@timestamp":"instant-a"}},{"_id":"after","_index":"new","_source":{"sequence":1,"@timestamp":"instant-b"}}]}}]'
+
+verdict() {
+    jq -n --argjson requests "${requests}" --argjson posts "$1" --argjson search "$2" \
+        --argjson rollover_start 36 --argjson rollover_end 39 \
+        --argjson move '[{"requested_ms":32,"answered_ms":46}]' \
+        --argjson rollover '[{"old_index":"old","new_index":"new"}]' \
+        -f "${chaos_dir}/verify-elasticsearch-rollover.jq"
+}
+
+verdict "${posts}" "${search}" | jq -e '.passed and .symptoms == []' >/dev/null
+missing_document="$(jq -c 'del(.[0].hits.hits[1])' <<<"${search}")"
+verdict "${posts}" "${missing_document}" | jq -e '(.passed | not) and (.document_match | not)' >/dev/null
+failed_post="$(jq -c '.[1].status = 503' <<<"${posts}")"
+verdict "${failed_post}" "${search}" | jq -e '(.passed | not) and (.acknowledgement_match | not)' >/dev/null
+late_post="$(jq -c '.[1].started_ms = 40' <<<"${posts}")"
+verdict "${late_post}" "${search}" | jq -e '(.passed | not) and .in_flight_during_move_and_rollover == 0' >/dev/null

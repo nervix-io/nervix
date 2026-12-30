@@ -501,6 +501,7 @@ pub(super) enum ClickHouseEmitterPlan<Config = ResolvedClientConfig> {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum ElasticsearchEmitterPlan<Config = ResolvedClientConfig> {
     Index(ElasticsearchIndexEmitterPlan<Config>),
+    DataStream(ElasticsearchDataStreamEmitterPlan<Config>),
 }
 
 /// The table entity planned for Postgres execution.
@@ -713,6 +714,11 @@ impl<Config> EmitterConnectorPlan<Config> {
                     plan.batch,
                 )
             }
+            Self::Elasticsearch(ElasticsearchEmitterPlan::DataStream(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::ElasticsearchDataStreamEmitter, _>(
+                    plan.batch,
+                )
+            }
             Self::Postgres(PostgresEmitterPlan::Table(plan)) => {
                 PlannedEmitterDeclaration::of::<nervix_models::PostgresTableEmitter, _>(plan.batch)
             }
@@ -794,6 +800,11 @@ impl EmitterConnectorPlan<DeclaredClientConfig> {
             }
             Self::Elasticsearch(ElasticsearchEmitterPlan::Index(plan)) => {
                 EmitterConnectorPlan::Elasticsearch(ElasticsearchEmitterPlan::Index(
+                    plan.resolve_clients(resolve)?,
+                ))
+            }
+            Self::Elasticsearch(ElasticsearchEmitterPlan::DataStream(plan)) => {
+                EmitterConnectorPlan::Elasticsearch(ElasticsearchEmitterPlan::DataStream(
                     plan.resolve_clients(resolve)?,
                 ))
             }
@@ -944,7 +955,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
         let encodings = match connector.mapped_value_types() {
             Some(
                 nervix_models::MappedValueTypes::Columns(encodings)
-                | nervix_models::MappedValueTypes::Document(encodings),
+                | nervix_models::MappedValueTypes::Document { encodings, .. },
             ) => Some(encodings),
             Some(nervix_models::MappedValueTypes::Fields { .. }) | None => None,
         };
@@ -1320,6 +1331,30 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                         )?,
                         index: index.index.clone(),
                         document_id: index.document_id.is_some(),
+                        mapping: decide_values(&values)?,
+                    },
+                ))
+            }
+            (
+                EmitterEntity::Elasticsearch(ElasticsearchEmitter::DataStream(stream)),
+                Model::ClientElasticsearch(client),
+            ) => {
+                let values: Vec<_> = nervix_models::EmitterEntityBody::value_mappings(stream)
+                    .iter()
+                    .cloned()
+                    .collect();
+                EmitterConnectorPlan::Elasticsearch(ElasticsearchEmitterPlan::DataStream(
+                    ElasticsearchDataStreamEmitterPlan {
+                        batch: required_batch(),
+                        max_requests: client.max_requests,
+                        client: EmitterClientSpec::declared(
+                            &stream.client,
+                            &client.name,
+                            client.mount.as_ref(),
+                            &client.config,
+                        )?,
+                        stream: stream.stream.clone(),
+                        document_id: stream.document_id.is_some(),
                         mapping: decide_values(&values)?,
                     },
                 ))

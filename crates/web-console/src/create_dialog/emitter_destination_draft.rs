@@ -412,6 +412,9 @@ impl EmitterDestinationDraft {
             EmitterEntityKind::Elasticsearch(vocabulary::ElasticsearchEmitterEntity::Index) => {
                 self.elasticsearch_entity()
             }
+            EmitterEntityKind::Elasticsearch(
+                vocabulary::ElasticsearchEmitterEntity::DataStream,
+            ) => self.elasticsearch_data_stream_entity(),
             EmitterEntityKind::Postgres(vocabulary::PostgresEmitterEntity::Table) => {
                 self.postgres_entity()
             }
@@ -629,22 +632,43 @@ impl EmitterDestinationDraft {
     }
 
     fn elasticsearch_entity(&self) -> error_stack::Result<EmitterEntity, EmitterDraftError> {
-        let document_id = match self.document_id.trim() {
-            "" => None,
-            expression => Some(vocabulary::ElasticsearchDocumentId::new(
-                parse_expression(expression)
-                    .change_context(EmitterDraftError::Invalid("document ID"))?,
-            )),
-        };
         Ok(EmitterEntity::Elasticsearch(
             vocabulary::ElasticsearchEmitter::Index(vocabulary::ElasticsearchIndexEmitter {
                 mode: self.publication.elasticsearch()?,
                 client: self.client()?,
                 index: self.locator()?,
-                document_id,
+                document_id: self.elasticsearch_document_id()?,
                 values: Self::mappings(&self.values)?,
             }),
         ))
+    }
+
+    fn elasticsearch_data_stream_entity(
+        &self,
+    ) -> error_stack::Result<EmitterEntity, EmitterDraftError> {
+        Ok(EmitterEntity::Elasticsearch(
+            vocabulary::ElasticsearchEmitter::DataStream(
+                vocabulary::ElasticsearchDataStreamEmitter {
+                    mode: self.publication.elasticsearch_data_stream()?,
+                    client: self.client()?,
+                    stream: self.locator()?,
+                    document_id: self.elasticsearch_document_id()?,
+                    values: Self::mappings(&self.values)?,
+                },
+            ),
+        ))
+    }
+
+    fn elasticsearch_document_id(
+        &self,
+    ) -> error_stack::Result<Option<vocabulary::ElasticsearchDocumentId>, EmitterDraftError> {
+        let expression = self.document_id.trim();
+        if expression.is_empty() {
+            return Ok(None);
+        }
+        let expression = parse_expression(expression)
+            .change_context(EmitterDraftError::Invalid("document ID"))?;
+        Ok(Some(vocabulary::ElasticsearchDocumentId::new(expression)))
     }
 
     fn iceberg_entity(&self) -> error_stack::Result<EmitterEntity, EmitterDraftError> {

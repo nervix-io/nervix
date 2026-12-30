@@ -1,8 +1,8 @@
-//! Elasticsearch clients and provisioned index emitters in Plexus.
+//! Elasticsearch clients and provisioned index and data stream emitters in Plexus.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** The client and index emitter Models, external index names, the document mapping
-//!   contract, and the options and bounds exposed by the index writer.
+//! - **Owns.** The client and emitter Models, external target names, the document mapping contract,
+//!   and the options and bounds exposed by each writer.
 //! - **Depends on.** The driver-free declarations and common emitter vocabulary.
 //! - **Must not know.** The HTTP client, Arrow encoding, or Elasticsearch's live index state.
 
@@ -12,8 +12,8 @@
 )]
 
 use nervix_connector_elasticsearch_declarations::{
-    CONNECT_TIMEOUT, INDEX_WRITER, MAX_BULK_REPLY_BYTES, MAX_INDEX_METADATA_BYTES,
-    MAX_INDEX_NAME_BYTES, TIMEOUT,
+    CONNECT_TIMEOUT, DATA_STREAM_TIMESTAMP, DATA_STREAM_WRITER, INDEX_WRITER, MAX_BULK_REPLY_BYTES,
+    MAX_INDEX_METADATA_BYTES, MAX_INDEX_NAME_BYTES, TIMEOUT,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,7 @@ use crate::{
 configured_client!(Elasticsearch: required_request_limit, CreateClientElasticsearch => ElasticsearchConfigEntry);
 
 pub use nervix_connector_elasticsearch_declarations::{
+    DATA_STREAM_TIMESTAMP as ELASTICSEARCH_DATA_STREAM_TIMESTAMP,
     MAX_DOCUMENT_ID_BYTES as ELASTICSEARCH_MAX_DOCUMENT_ID_BYTES,
     admits_document_id_size as admits_elasticsearch_document_id_size,
 };
@@ -66,6 +67,17 @@ pub struct ElasticsearchIndexEmitter {
     pub index: ElasticsearchIndexName,
     pub document_id: Option<ElasticsearchDocumentId>,
     pub mode: ElasticsearchIndexPublishingMode,
+    pub values: Vec<EmitterValueMapping>,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct ElasticsearchDataStreamEmitter {
+    pub client: ClientName,
+    pub stream: ElasticsearchDataStreamName,
+    pub document_id: Option<ElasticsearchDocumentId>,
+    pub mode: ElasticsearchDataStreamPublishingMode,
     pub values: Vec<EmitterValueMapping>,
 }
 
@@ -190,35 +202,41 @@ pub const ELASTICSEARCH_ERROR_TYPES: ExternalCodeDeclaration = ExternalCodeDecla
     ],
 };
 
+const BULK_REQUEST_BUFFER: DeclaredBuffer = DeclaredBuffer {
+    name: BufferName::new("bulk_request"),
+    counting: BufferCounting::WithHolder,
+    holds: "one encoded bulk request and its document positions",
+    bound: BufferBound::Bounded {
+        capacity: BufferCapacity::Setting("BATCH MAX SIZE and BATCH MAX MESSAGES"),
+        overflow: BufferOverflow::RefuseOversized,
+    },
+};
+
+const BULK_REPLY_BUFFER: DeclaredBuffer = DeclaredBuffer {
+    name: BufferName::new("bulk_reply"),
+    counting: BufferCounting::WithHolder,
+    holds: "one bulk reply and its checked item results",
+    bound: BufferBound::Bounded {
+        capacity: BufferCapacity::Bytes(MAX_BULK_REPLY_BYTES),
+        overflow: BufferOverflow::FailPublish,
+    },
+};
+
+const INDEX_METADATA_BUFFER: DeclaredBuffer = DeclaredBuffer {
+    name: BufferName::new("index_metadata"),
+    counting: BufferCounting::WithHolder,
+    holds: "one index metadata reply",
+    bound: BufferBound::Bounded {
+        capacity: BufferCapacity::Bytes(MAX_INDEX_METADATA_BYTES),
+        overflow: BufferOverflow::FailPublish,
+    },
+};
+
 const BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
-        DeclaredBuffer {
-            name: BufferName::new("bulk_request"),
-            counting: BufferCounting::WithHolder,
-            holds: "one encoded bulk request and its document positions",
-            bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("BATCH MAX SIZE and BATCH MAX MESSAGES"),
-                overflow: BufferOverflow::RefuseOversized,
-            },
-        },
-        DeclaredBuffer {
-            name: BufferName::new("bulk_reply"),
-            counting: BufferCounting::WithHolder,
-            holds: "one bulk reply and its checked item results",
-            bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Bytes(MAX_BULK_REPLY_BYTES),
-                overflow: BufferOverflow::FailPublish,
-            },
-        },
-        DeclaredBuffer {
-            name: BufferName::new("index_metadata"),
-            counting: BufferCounting::WithHolder,
-            holds: "one index metadata reply",
-            bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Bytes(MAX_INDEX_METADATA_BYTES),
-                overflow: BufferOverflow::FailPublish,
-            },
-        },
+        BULK_REQUEST_BUFFER,
+        BULK_REPLY_BUFFER,
+        INDEX_METADATA_BUFFER,
     ],
     waits: &[
         DeclaredWait {
@@ -244,6 +262,25 @@ const BOUNDS: DeclaredBounds = DeclaredBounds {
         "A request holds only as many documents as can fit their verified answers into the 16 MiB \
          reply limit.",
     ],
+};
+
+const DATA_STREAM_BOUNDS: DeclaredBounds = DeclaredBounds {
+    buffers: &[
+        BULK_REQUEST_BUFFER,
+        BULK_REPLY_BUFFER,
+        INDEX_METADATA_BUFFER,
+        DeclaredBuffer {
+            name: BufferName::new("stream_metadata"),
+            counting: BufferCounting::WithHolder,
+            holds: "one data stream metadata reply, also while checking a bulk reply across \
+                    rollover",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Bytes(MAX_INDEX_METADATA_BYTES),
+                overflow: BufferOverflow::FailPublish,
+            },
+        },
+    ],
+    ..BOUNDS
 };
 
 impl EmitterDeclaration for ElasticsearchIndexEmitter {
@@ -277,6 +314,19 @@ impl EmitterDeclaration for ElasticsearchIndexEmitter {
     };
 }
 
+impl EmitterDeclaration for ElasticsearchDataStreamEmitter {
+    const STORE_ENCODINGS: Option<&'static StoreEncodings> = Some(&ELASTICSEARCH_STORE_ENCODINGS);
+    const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
+        publishing_modes: ElasticsearchDataStreamPublishingMode::KINDS,
+        locator: Some(LocatorDeclaration {
+            keywords: "DATA STREAM",
+            name: LocatorName::External(ElasticsearchDataStreamName::DECLARATION),
+        }),
+        bounds: DATA_STREAM_BOUNDS,
+        ..ElasticsearchIndexEmitter::CAPABILITIES
+    };
+}
+
 impl EmitterEntityBody for ElasticsearchIndexEmitter {
     fn reference(&self) -> EmitterReference<'_> {
         EmitterReference::Client(EmitterClientReference {
@@ -290,32 +340,74 @@ impl EmitterEntityBody for ElasticsearchIndexEmitter {
     }
 
     fn mapped_value_types(&self) -> Option<crate::MappedValueTypes> {
-        Self::STORE_ENCODINGS.map(crate::MappedValueTypes::Document)
+        Some(crate::MappedValueTypes::Document {
+            encodings: &ELASTICSEARCH_STORE_ENCODINGS,
+            required_values: &[],
+        })
     }
 
     fn value_mappings(&self) -> EmitterValueMappings<'_> {
-        EmitterValueMappings {
-            document_id: self.document_id.as_ref().map(|id| &id.0),
-            ..EmitterValueMappings::values(&self.values)
-        }
+        document_mappings(self.document_id.as_ref(), &self.values)
     }
 
     /// Elasticsearch keeps a document's ID beside its fields, so only `DOCUMENT ID` writes
     /// `_id`. A field has a name, and no name holds a NUL.
     fn check_value_key(&self, key: &str) -> Result<(), ExternalNameError> {
-        if key.is_empty() {
-            return Err(ExternalNameError::Empty);
-        }
-        if key == ELASTICSEARCH_DOCUMENT_ID {
-            return Err(ExternalNameError::Reserved {
-                name: ELASTICSEARCH_DOCUMENT_ID,
-            });
-        }
-        if key.contains('\0') {
-            return Err(ExternalNameError::InvalidChar { ch: '\0' });
-        }
-        Ok(())
+        check_document_key(key)
     }
+}
+
+impl EmitterEntityBody for ElasticsearchDataStreamEmitter {
+    fn reference(&self) -> EmitterReference<'_> {
+        EmitterReference::Client(EmitterClientReference {
+            client: &self.client,
+            connector: ConnectorKind::Elasticsearch,
+        })
+    }
+
+    fn client_mut(&mut self) -> Option<&mut ClientName> {
+        Some(&mut self.client)
+    }
+
+    fn mapped_value_types(&self) -> Option<crate::MappedValueTypes> {
+        Some(crate::MappedValueTypes::Document {
+            encodings: &ELASTICSEARCH_STORE_ENCODINGS,
+            required_values: &[DATA_STREAM_TIMESTAMP],
+        })
+    }
+
+    fn value_mappings(&self) -> EmitterValueMappings<'_> {
+        document_mappings(self.document_id.as_ref(), &self.values)
+    }
+
+    fn check_value_key(&self, key: &str) -> Result<(), ExternalNameError> {
+        check_document_key(key)
+    }
+}
+
+fn document_mappings<'a>(
+    document_id: Option<&'a ElasticsearchDocumentId>,
+    values: &'a [EmitterValueMapping],
+) -> EmitterValueMappings<'a> {
+    EmitterValueMappings {
+        document_id: document_id.map(|id| &id.0),
+        ..EmitterValueMappings::values(values)
+    }
+}
+
+fn check_document_key(key: &str) -> Result<(), ExternalNameError> {
+    if key.is_empty() {
+        return Err(ExternalNameError::Empty);
+    }
+    if key == ELASTICSEARCH_DOCUMENT_ID {
+        return Err(ExternalNameError::Reserved {
+            name: ELASTICSEARCH_DOCUMENT_ID,
+        });
+    }
+    if key.contains('\0') {
+        return Err(ExternalNameError::InvalidChar { ch: '\0' });
+    }
+    Ok(())
 }
 
 #[derive(
@@ -338,16 +430,7 @@ impl crate::EmitterEntityChange for ElasticsearchIndexEmitterChange {
         match self {
             Self::Index(index) => entity.index = index.clone(),
             Self::DocumentId(id) => entity.document_id = Some(id.clone()),
-            Self::DropDocumentId => {
-                if entity.document_id.take().is_none() {
-                    return Err(error_stack::Report::new(
-                        crate::AlterEmitterError::OptionNotWritten {
-                            entity: INDEX_WRITER,
-                            option: ELASTICSEARCH_DOCUMENT_ID_OPTION.keywords,
-                        },
-                    ));
-                }
-            }
+            Self::DropDocumentId => drop_document_id(&mut entity.document_id, INDEX_WRITER)?,
             Self::Mode(mode) => entity.mode = mode.clone(),
         }
         Ok(())
@@ -367,6 +450,63 @@ impl crate::EmitterEntityChange for ElasticsearchIndexEmitterChange {
     }
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub enum ElasticsearchDataStreamEmitterChange {
+    DataStream(ElasticsearchDataStreamName),
+    DocumentId(ElasticsearchDocumentId),
+    DropDocumentId,
+    Mode(ElasticsearchDataStreamPublishingMode),
+}
+
+impl crate::EmitterEntityChange for ElasticsearchDataStreamEmitterChange {
+    type Entity = ElasticsearchDataStreamEmitter;
+
+    fn apply_to(
+        &self,
+        entity: &mut Self::Entity,
+    ) -> error_stack::Result<(), crate::AlterEmitterError> {
+        match self {
+            Self::DataStream(stream) => entity.stream = stream.clone(),
+            Self::DocumentId(id) => entity.document_id = Some(id.clone()),
+            Self::DropDocumentId => drop_document_id(&mut entity.document_id, DATA_STREAM_WRITER)?,
+            Self::Mode(mode) => entity.mode = mode.clone(),
+        }
+        Ok(())
+    }
+
+    fn to_canonical_plexus(&self) -> error_stack::Result<String, crate::CanonicalPlexusError> {
+        let text = match self {
+            Self::DataStream(stream) => {
+                format!("SET DATA STREAM {}", crate::string_literal(stream.as_str()))
+            }
+            Self::DocumentId(id) => format!(
+                "SET DOCUMENT ID {}",
+                crate::expression_to_plexus(id.expression())?
+            ),
+            Self::DropDocumentId => "DROP DOCUMENT ID".to_owned(),
+            Self::Mode(mode) => format!("SET MODE {}", mode.publishing().to_canonical_plexus()),
+        };
+        Ok(text)
+    }
+}
+
+fn drop_document_id(
+    document_id: &mut Option<ElasticsearchDocumentId>,
+    entity: crate::EmitterEntityKind,
+) -> error_stack::Result<(), crate::AlterEmitterError> {
+    if document_id.take().is_none() {
+        return Err(error_stack::Report::new(
+            crate::AlterEmitterError::OptionNotWritten {
+                entity,
+                option: ELASTICSEARCH_DOCUMENT_ID_OPTION.keywords,
+            },
+        ));
+    }
+    Ok(())
+}
+
 connector_emitters! {
     connector Elasticsearch = "ELASTICSEARCH";
     /// What an Elasticsearch emitter writes.
@@ -378,6 +518,7 @@ connector_emitters! {
     /// The Elasticsearch entities an emitter can write.
     pub enum ElasticsearchEmitterEntity {
         Index(ElasticsearchIndexEmitter, ElasticsearchIndexPublishingMode, ElasticsearchIndexEmitterChange) = "INDEX";
+        DataStream(ElasticsearchDataStreamEmitter, ElasticsearchDataStreamPublishingMode, ElasticsearchDataStreamEmitterChange) = "DATA STREAM";
     }
 }
 
@@ -387,10 +528,22 @@ super::publishing::emitter_modes! {
     }
 }
 
+super::publishing::emitter_modes! {
+    pub enum ElasticsearchDataStreamPublishingMode {
+        Ack { retry_policy: crate::EmitterRetryPolicy } => RequestAck,
+    }
+}
+
 super::external_name::external_names! {
     /// The literal name of an existing Elasticsearch index.
     pub struct ElasticsearchIndexName => elasticsearch_index_name,
         label "elasticsearch_index", example "device-readings";
+}
+
+super::external_name::external_names! {
+    /// The literal name of an existing Elasticsearch data stream.
+    pub struct ElasticsearchDataStreamName => elasticsearch_index_name,
+        label "elasticsearch_data_stream", example "device-events";
 }
 
 fn elasticsearch_index_name(text: &str) -> Result<(), ExternalNameError> {

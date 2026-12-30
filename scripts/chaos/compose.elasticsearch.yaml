@@ -35,6 +35,40 @@ services:
       - elasticsearch-private
       - chaos
 
+  elasticsearch-rollover-load:
+    image: ${CHAOS_PYTHON_IMAGE:?load the Python image pin first}
+    profiles: [elasticsearch-rollover]
+    restart: "no"
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/endpoint-client.py
+      - posts
+      - --host
+      - elasticsearch-rollover.example
+      - --path
+      - /events
+      - --targets
+      - nervix-1:8080,nervix-2:8080
+      - --workers
+      - "8"
+      - --interval-ms
+      - "100"
+      - --attempt-timeout-seconds
+      - "60"
+      - --input
+      - /opt/chaos/endpoints/elasticsearch-events.ndjson
+      - --control
+      - /opt/chaos/endpoints/control
+    labels:
+      <<: *elasticsearch-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/endpoint-client.py:/opt/chaos/endpoint-client.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    networks:
+      - chaos
+
 networks:
   elasticsearch-private:
     internal: true

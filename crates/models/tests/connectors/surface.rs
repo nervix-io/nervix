@@ -382,6 +382,12 @@ fn emitter_surface(kind: EmitterEntityKind) -> EmitterSurface {
             "elasticsearch_index",
             &[("PROVISIONED", true), ("DOCUMENT ID", false)],
         ),
+        EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::DataStream) => located(
+            ConnectorKind::Elasticsearch,
+            "DATA STREAM",
+            "elasticsearch_data_stream",
+            &[("PROVISIONED", true), ("DOCUMENT ID", false)],
+        ),
         EmitterEntityKind::Iceberg(IcebergEmitterEntity::Table) => EmitterSurface {
             reference: EmitterReferenceKind::StorageClient(&[
                 ConnectorKind::S3,
@@ -515,6 +521,9 @@ fn every_external_name_declares_its_label_and_an_example_its_rule_admits() {
     assert_declares_an_admitted_example::<NatsConsumerName>("nats_consumer");
     assert_declares_an_admitted_example::<MqttTopicFilter>("mqtt_topic_filter");
     assert_declares_an_admitted_example::<ElasticsearchIndexName>("elasticsearch_index");
+    assert_declares_an_admitted_example::<nervix_models::ElasticsearchDataStreamName>(
+        "elasticsearch_data_stream",
+    );
 }
 
 /// Every option an entity of either side declares.

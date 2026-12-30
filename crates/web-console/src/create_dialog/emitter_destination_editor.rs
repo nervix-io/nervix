@@ -12,8 +12,9 @@
 
 use leptos::prelude::*;
 use nervix_models::{
-    EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind, HTTP_RESPONSE_ARM_CLAUSE,
-    OptionDeclaration, OptionForm, OptionPresence, OptionValue, OtelAggregationTemporality,
+    ELASTICSEARCH_DATA_STREAM_TIMESTAMP, ElasticsearchEmitterEntity, EmitterBodyForm,
+    EmitterEntityCapabilities, EmitterEntityKind, HTTP_RESPONSE_ARM_CLAUSE, OptionDeclaration,
+    OptionForm, OptionPresence, OptionValue, OtelAggregationTemporality,
 };
 
 use super::{
@@ -107,7 +108,7 @@ fn EmitterOption(
             "METRIC" => view! { <MetricEditor signals=signals /> }.into_any(),
             "SCOPE" => view! { <ScopeEditor signals=signals /> }.into_any(),
             "ON CONFLICT" => view! { <ConflictEditor option=option signals=signals /> }.into_any(),
-            "PROVISIONED" => view! { <p>"Use an existing Elasticsearch index."</p> }.into_any(),
+            "PROVISIONED" => view! { <p>"Use a destination already provisioned in Elasticsearch."</p> }.into_any(),
             "DOCUMENT ID" => view! { <EmitterText label="Document ID expression · optional" class_name="create-emitter-document-id" signals=signals multiline=true read=|draft| draft.destination.document_id.clone() write=|draft, value| draft.destination.document_id = value /> }.into_any(),
             "NAMESPACE" => view! { <EmitterText label=keyword class_name="create-emitter-namespace" signals=signals read=|draft| draft.destination.namespace.clone() write=|draft, value| draft.destination.namespace = value /> }.into_any(),
             "LOCATION" => view! { <EmitterText label=keyword class_name="create-emitter-location" signals=signals read=|draft| draft.destination.location.clone() write=|draft, value| draft.destination.location = value /> }.into_any(),
@@ -216,7 +217,13 @@ fn EmitterPayloadEditor(
             <ChoiceGroup class_name="create-emitter-codec" label="Encoding codec" control=ChoiceControl::EmitterCodec signals=signals request_tx=request_tx session_generation=session_generation show_detail=true />
             <Show when=move || signals.emitter.get().codec.as_ref().is_some_and(|codec| !codec.is_current()) fallback=|| ()><p class="create-reference-invalid">"This codec belongs to a changed context. Select it again."</p></Show>
         </Show>
-        <Show when=move || signals.emitter.get().body == Some(BodyChoice::Values) fallback=|| ()><h3>"VALUES"</h3><ValueRows signals=signals area=ValueArea::Values class_name="create-emitter-values" /></Show>
+        <Show when=move || signals.emitter.get().body == Some(BodyChoice::Values) fallback=|| ()>
+            <h3>"VALUES"</h3>
+            <Show when=move || signals.emitter.with(|draft| draft.destination.kind == Some(EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::DataStream))) fallback=|| ()>
+                <p class="create-emitter-timestamp-help">"Map "<code>{ELASTICSEARCH_DATA_STREAM_TIMESTAMP.key}</code>" to the event’s required DATETIME field."</p>
+            </Show>
+            <ValueRows signals=signals area=ValueArea::Values class_name="create-emitter-values" />
+        </Show>
     }
     .into_any()
 }
