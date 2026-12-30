@@ -383,17 +383,38 @@ pub(super) async fn exercise_pause_partition(
     }
     assert_eq!(received_seqs, vec![1, 2]);
 
-    // Wait until the producer observes Suspended admission before severing the link between
-    // serving and executing nodes.
+    // Wait until the producer observes Suspended admission, the owner has answered the initial
+    // burst (so `outstanding batches: 0`), and that NotTaken reply has had time to cross the
+    // owner -> serving -> client links (each <= 100ms simulated latency) while admission is still
+    // suspended by the 2-per-2s PAUSE allowance.
     timeout(READY, async {
         while producer.admission() != nervix_models::ClientProducerAdmission::Suspended {
+            sleep(POLL).await;
+        }
+        loop {
+            if command(owner_client, "DESCRIBE INGESTOR paced_in;")
+                .await?
+                .message
+                .contains("outstanding batches: 0")
+            {
+                return Ok::<(), io::Error>(());
+            }
             sleep(POLL).await;
         }
     })
     .await
     .map_err(|_| {
-        io::Error::other("the producer never observed suspended admission during PAUSE")
-    })?;
+        io::Error::other(
+            "the producer never observed suspended admission and the NotTaken settlement during \
+             PAUSE",
+        )
+    })??;
+    sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        producer.admission(),
+        nervix_models::ClientProducerAdmission::Suspended,
+        "admission must still be suspended when the partition severs the link"
+    );
 
     trace.record(
         "observer",
