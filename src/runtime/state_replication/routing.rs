@@ -597,12 +597,23 @@ impl StateReplicationRouting {
         // publication of a route. One that this read misses is published after it, and reads the
         // later history from its placement itself ([`Self::install`]).
         let published = self.current.rcu(StdArc::clone);
+        // Visit matching routes in canonical placement order rather than hash-map iteration order,
+        // so state-specific synchronization (`begin_owner_run`, `continue_lineage`, `set_lineage`)
+        // runs in a deterministic order across runs.
+        let mut matching = published
+            .routes
+            .values()
+            .filter_map(|route| {
+                let continuing = units.get(&route.placement.unit_ref())?;
+                Some((route, continuing))
+            })
+            .collect::<Vec<_>>();
+        matching.sort_unstable_by(|(left, _), (right, _)| {
+            left.placement.canonical_order(&right.placement)
+        });
         let mut offers = Vec::new();
-        for route in published.routes.values() {
+        for (route, continuing) in matching {
             let Some(state) = route.state.load_full() else {
-                continue;
-            };
-            let Some(continuing) = units.get(&route.placement.unit_ref()) else {
                 continue;
             };
             if !continuing.keeps_placement(&route.placement) {
@@ -1290,10 +1301,13 @@ impl StateReplicationRouting {
                 if &placement.entity() != entity {
                     return true;
                 }
-                route.clear_intake();
                 ended.push(route.clone());
                 false
             });
+            ended.sort_unstable_by(|left, right| left.placement.canonical_order(&right.placement));
+            for route in &ended {
+                route.clear_intake();
+            }
             for (unit, published) in next.materialized.iter() {
                 if &unit.entity == entity {
                     published.purge_stale();
@@ -1322,10 +1336,13 @@ impl StateReplicationRouting {
                 if &placement.unit_ref() != unit {
                     return true;
                 }
-                route.clear_intake();
                 ended.push(route.clone());
                 false
             });
+            ended.sort_unstable_by(|left, right| left.placement.canonical_order(&right.placement));
+            for route in &ended {
+                route.clear_intake();
+            }
             if let Some(published) = next.materialized.get(unit) {
                 published.purge_stale();
             }
@@ -1370,10 +1387,13 @@ impl StateReplicationRouting {
                 if &placement.unit_ref() != unit {
                     return true;
                 }
-                route.clear_intake();
                 ended.push(route.clone());
                 false
             });
+            ended.sort_unstable_by(|left, right| left.placement.canonical_order(&right.placement));
+            for route in &ended {
+                route.clear_intake();
+            }
             next.assignments.remove(unit);
             if let Some(published) = next.materialized.remove(unit) {
                 published.purge_stale();
@@ -1401,10 +1421,13 @@ impl StateReplicationRouting {
                 if &placement.domain != domain {
                     return true;
                 }
-                route.clear_intake();
                 ended.push(route.clone());
                 false
             });
+            ended.sort_unstable_by(|left, right| left.placement.canonical_order(&right.placement));
+            for route in &ended {
+                route.clear_intake();
+            }
             for (entity, published) in next.materialized.iter() {
                 if &entity.entity.domain == domain {
                     published.purge_stale();
@@ -1425,9 +1448,10 @@ impl StateReplicationRouting {
         let mut ended = Vec::new();
         self.current.rcu(|current| {
             ended.clear();
-            for route in current.routes.values() {
+            ended.extend(current.routes.values().cloned());
+            ended.sort_unstable_by(|left, right| left.placement.canonical_order(&right.placement));
+            for route in &ended {
                 route.clear_intake();
-                ended.push(route.clone());
             }
             for published in current.materialized.values() {
                 published.purge_stale();

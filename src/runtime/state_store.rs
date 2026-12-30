@@ -145,6 +145,55 @@ impl PartialEq for RuntimeStatePlacement {
 
 impl Eq for RuntimeStatePlacement {}
 
+impl RuntimeStatePlacement {
+    /// Deterministic total order over physical state placements (excluding the mutable
+    /// `checkpoint_lineage` handle), so passes over hash-keyed route tables visit states in the
+    /// same order across runs.
+    pub(in crate::runtime) fn canonical_order(&self, other: &Self) -> std::cmp::Ordering {
+        fn state_order(left: RuntimeState, right: RuntimeState) -> std::cmp::Ordering {
+            u8::from(left.kind())
+                .cmp(&u8::from(right.kind()))
+                .then_with(|| match (left.schema(), right.schema()) {
+                    (StateSchema::Independent, StateSchema::Independent) => {
+                        std::cmp::Ordering::Equal
+                    }
+                    (StateSchema::Independent, StateSchema::Fingerprinted(_)) => {
+                        std::cmp::Ordering::Less
+                    }
+                    (StateSchema::Fingerprinted(_), StateSchema::Independent) => {
+                        std::cmp::Ordering::Greater
+                    }
+                    (StateSchema::Fingerprinted(left), StateSchema::Fingerprinted(right)) => {
+                        left.as_digest().cmp(right.as_digest())
+                    }
+                })
+                .then_with(|| match (left, right) {
+                    (
+                        RuntimeState::Inferencer { model: left, .. },
+                        RuntimeState::Inferencer { model: right, .. },
+                    ) => left.as_digest().cmp(right.as_digest()),
+                    (
+                        RuntimeState::WasmProcessor {
+                            generation: left, ..
+                        },
+                        RuntimeState::WasmProcessor {
+                            generation: right, ..
+                        },
+                    ) => left.cmp(&right),
+                    _ => std::cmp::Ordering::Equal,
+                })
+        }
+
+        self.domain
+            .cmp(&other.domain)
+            .then_with(|| self.kind.as_str().cmp(other.kind.as_str()))
+            .then_with(|| self.identifier.cmp(&other.identifier))
+            .then_with(|| self.unit.cmp(&other.unit))
+            .then_with(|| state_order(self.state, other.state))
+            .then_with(|| BranchKey::canonical_order(&self.branch_key, &other.branch_key))
+    }
+}
+
 impl std::hash::Hash for RuntimeStatePlacement {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.domain.hash(state);
