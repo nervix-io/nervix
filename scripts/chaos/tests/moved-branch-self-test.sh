@@ -33,10 +33,10 @@ expect_setup_rejection() {
 
 grep -Fq 'moved-branch' <<<"$("${chaos_dir}/chaos.sh" list)" || fail 'scenario list omits moved-branch'
 expect_setup_rejection 'the fault names the nodes the crash kills' \
-    '--fault for moved-branch must be cluster-restart, holder-crash or claimant-loss, not owner-crash' \
+    '--fault for moved-branch must be cluster-restart, holder-crash, claimant-loss or row-claimant-loss, not owner-crash' \
     "${chaos_dir}/run-baseline.sh" --scenario moved-branch --image fixture --fault owner-crash
 expect_setup_rejection 'a moved-branch run always crashes nodes' \
-    '--fault for moved-branch must be cluster-restart, holder-crash or claimant-loss, not none' \
+    '--fault for moved-branch must be cluster-restart, holder-crash, claimant-loss or row-claimant-loss, not none' \
     "${chaos_dir}/run-baseline.sh" --scenario moved-branch --image fixture --fault none
 expect_setup_rejection 'one node cannot keep the former and the new partitions apart' \
     'holder-crash requires --nodes 3' \
@@ -44,6 +44,9 @@ expect_setup_rejection 'one node cannot keep the former and the new partitions a
 expect_setup_rejection 'one node has no replica that could go on' \
     'claimant-loss requires --nodes 3' \
     "${chaos_dir}/run-baseline.sh" --scenario moved-branch --image fixture --nodes 1 --fault claimant-loss
+expect_setup_rejection 'one node has no replica that could keep a row' \
+    'row-claimant-loss requires --nodes 3' \
+    "${chaos_dir}/run-baseline.sh" --scenario moved-branch --image fixture --nodes 1 --fault row-claimant-loss
 expect_setup_rejection 'an expected failure names a symptom of the scenario' \
     'moved-branch names no symptom returning-row-lost' \
     "${chaos_dir}/run-baseline.sh" --scenario moved-branch --image fixture \
@@ -78,6 +81,10 @@ jq -e -s '(map(.event_id) | unique | length) == 21
     and (map(select(.kind != "reading") | .event_id))
         == ["run-moved-beta-2", "run-moved-gamma-2", "run-moved-delta-2"]' "${tmp_dir}/touched.ndjson" >/dev/null \
     || fail 'a claimant-loss run does not send a touch in place of each reading of the move step'
+cat "${tmp_dir}"/{first,completion}.ndjson >"${tmp_dir}/unmoved.ndjson"
+jq -e -s '(map(.event_id) | unique | length) == 18 and all(.kind == "reading")' \
+    "${tmp_dir}/unmoved.ndjson" >/dev/null \
+    || fail 'a row-claimant-loss run does not send the readings of the first and the last step alone'
 
 # --- The deployment of a claimant-loss run -------------------------------------------------------
 
@@ -162,6 +169,7 @@ jq -n '
     taken_over windows || fail 'the settled moves of the windows are not taken as such'
     taken_over rows || fail 'the settled moves of the rows are not taken as such'
     taken_over windows rows || fail 'the settled moves are not taken as such'
+    taken_over claimed-rows || fail 'rows that settled in their new partitions are not taken as such'
     taken_over readings && fail 'a part the graph does not have passes for one that moved'
     describe_unit 'window_processor moved_window partition 7' 'held=0 claiming=0 waiting=0 claimed=1'
     taken_over windows && fail 'one branch of two in partition 7 passes for both'
@@ -177,6 +185,11 @@ jq -n '
     describe_unit 'relay moved_input partition 2' 'held=1 claiming=0 waiting=0 claimed=0'
     taken_over windows rows && fail 'a former partition that still holds a row passes for one that gave it up'
     taken_over windows || fail 'a row that did not move yet holds up the windows'
+    taken_over claimed-rows || fail 'a row that a former partition still has too passes for one that did not move'
+    describe_unit 'relay moved_input partition 7' 'held=0 claiming=1 waiting=0 claimed=1'
+    taken_over claimed-rows && fail 'a row that is still on its way passes for one that moved'
+    describe_unit 'relay moved_input partition 6' 'held=0 claiming=0 waiting=0 claimed=0'
+    taken_over claimed-rows && fail 'a row that no new partition has passes for one that moved'
     describe_moves
     sed -i '/^previous partitions/d' "${description}"
     taken_over windows && fail 'a change that finished passes for an open one'
@@ -216,11 +229,12 @@ jq -n '
     cluster_settled() {
         printf '%s\n' "${leader}" >"$1/leader.txt"
     }
-    fault=claimant-loss
-    for leader in node-1 node-3; do
-        moved_branch_choose_holder "${case_dir}"
-        [[ "${moved_branch_holder}" == node-1 && "${moved_branch_other_nodes[*]}" == 'node-2 node-3' ]] \
-            || fail "a claimant-loss run could empty the volume of node-1 while ${leader} leads"
+    for fault in claimant-loss row-claimant-loss; do
+        for leader in node-1 node-3; do
+            moved_branch_choose_holder "${case_dir}"
+            [[ "${moved_branch_holder}" == node-1 && "${moved_branch_other_nodes[*]}" == 'node-2 node-3' ]] \
+                || fail "a ${fault} run could empty the volume of node-1 while ${leader} leads"
+        done
     done
     fault=holder-crash
     leader=node-3
@@ -301,48 +315,132 @@ jq -n '
     sed -i '/unit=partition:2/d' "${cluster_status}"
     on_holder && fail 'a graph without one of its partitions passes'
 
-    # The nodes of a claimant-loss run. Describes the changed graph with the former partitions on
-    # node-1 and each new one on the OWNER:REPLICA given for it, from partition 4 on.
-    fault=claimant-loss
-    moved_branch_choose_holder "${case_dir}"
+    # The nodes of a run that loses one. Describes the changed graph with the former partitions of
+    # LOST, the kind and name of the graph node whose partition the run loses, on node-1 and each new
+    # one on the OWNER:REPLICA given for it, from partition 4 on. The other graph node of the two keeps
+    # partition 7 on node-2, or on node-1 once node-2 took over.
     describe_new_partitions() {
+        local lost="$1"
+        shift
+        local other='relay moved_input'
+        [[ "${lost}" != "${other}" ]] || other='window_processor moved_window'
         local partition="${moved_branch_partitions}"
         local nodes
         {
             status_line chaos_baseline relay chaos_records '' node-3 node-2
-            status_line chaos_moved window_processor moved_window ' unit=partition:0' node-1
+            status_line chaos_moved ${other} ' unit=partition:7' "${other_owner}" node-3
+            status_line chaos_moved ${lost} ' unit=partition:0' node-1
             for nodes in "$@"; do
-                status_line chaos_moved window_processor moved_window " unit=partition:${partition}" \
-                    "${nodes%:*}" "${nodes#*:}"
+                status_line chaos_moved ${lost} " unit=partition:${partition}" "${nodes%:*}" "${nodes#*:}"
                 partition=$((partition + 1))
             done
         } >"${cluster_status}"
     }
-    describe_new_partitions node-2:node-3 node-3:node-2 node-2:node-3 node-3:node-2
-    moved_branch_choose_claimant "${case_dir}" || fail 'a graph with replicas is not taken as such'
-    [[ "${moved_branch_claimant}" == node-3 && "${moved_branch_replica}" == node-2 ]] \
-        || fail 'the run does not lose the node that took delta over'
-    jq -e '.holder == "node-1" and .claimant == "node-3" and .replica == "node-2"' \
-        "${case_dir}/placement/lost-nodes.json" >/dev/null || fail 'the parts of the nodes are not kept'
     replicated() {
         moved_branch_replicated "${case_dir}/placement/changed"
     }
-    describe_new_partitions node-2:node-3 node-3:- node-2:node-3 node-3:node-2
-    replicated && fail 'a new partition without a replica passes'
-    describe_new_partitions node-2:node-3 node-3:node-2 node-2:node-3
-    replicated && fail 'a graph without one of its new partitions passes'
     replaced() {
         moved_branch_claimant_replaced "${case_dir}/replaced"
     }
-    describe_new_partitions node-2:node-1 node-2:node-1 node-2:node-1 node-2:node-1
-    replaced || fail 'partitions that went on where their replicas were are not taken as such'
-    describe_new_partitions node-2:node-1 node-3:node-1 node-2:node-1 node-2:node-1
-    replaced && fail 'a partition that is still on the lost node passes'
-    describe_new_partitions node-2:node-1 node-2:node-1 node-2:node-1 node-1:node-2
-    replaced && fail 'the partition of delta went on without its replica and passes'
+    for fault in claimant-loss row-claimant-loss; do
+        lost='window_processor moved_window'
+        [[ "${fault}" != row-claimant-loss ]] || lost='relay moved_input'
+        moved_branch_choose_holder "${case_dir}"
+        other_owner=node-2
+        describe_new_partitions "${lost}" node-2:node-3 node-3:node-2 node-2:node-3 node-3:node-2
+        moved_branch_choose_claimant "${case_dir}" || fail "a graph with replicas is not taken as such for ${fault}"
+        [[ "${moved_branch_claimant}" == node-3 && "${moved_branch_replica}" == node-2 ]] \
+            || fail "a ${fault} run does not lose the node that took delta over in ${lost}"
+        jq -e '.holder == "node-1" and .claimant == "node-3" and .replica == "node-2"' \
+            "${case_dir}/placement/lost-nodes.json" >/dev/null || fail 'the parts of the nodes are not kept'
+        describe_new_partitions "${lost}" node-2:node-3 node-3:- node-2:node-3 node-3:node-2
+        replicated && fail "a new partition of ${lost} without a replica passes"
+        describe_new_partitions "${lost}" node-2:node-3 node-3:node-2 node-2:node-3
+        replicated && fail "a graph without one of the new partitions of ${lost} passes"
+        other_owner=node-1
+        describe_new_partitions "${lost}" node-2:node-1 node-2:node-1 node-2:node-1 node-2:node-1
+        replaced || fail "partitions of ${lost} that went on where their replicas were are not taken as such"
+        describe_new_partitions "${lost}" node-2:node-1 node-3:node-1 node-2:node-1 node-2:node-1
+        replaced && fail "a partition of ${lost} that is still on the lost node passes"
+        describe_new_partitions "${lost}" node-2:node-1 node-2:node-1 node-2:node-1 node-1:node-2
+        replaced && fail "the partition of delta in ${lost} went on without its replica and passes"
+    done
+
+    # The moves of the runs that lose a node, step by step. A partition says what it holds as MOVED
+    # has it, once a step made it so.
+    (
+        steps="${case_dir}/move-steps.txt"
+        took_step() {
+            printf '%s\n' "$*" >>"${steps}"
+        }
+        branch_saves_set_interval() { took_step interval "$2"; }
+        moved_branch_change_partitions() { took_step change; }
+        moved_branch_choose_claimant() { took_step claimant; }
+        branch_saves_hold() { took_step hold; }
+        branch_saves_send() { took_step send "$2"; }
+        branch_saves_phase() { :; }
+        # A failure ends a run.
+        recovery_fail() {
+            took_step "$1 failure"
+            exit 1
+        }
+        # The former partitions keep their rows until the SYNC, which refused has fail.
+        kept='.["relay moved_input partition 0"].counts = "held=1 claiming=0 waiting=0 claimed=0"
+              | .["relay moved_input partition 2"].counts = "held=1 claiming=0 waiting=0 claimed=0"
+              | .["relay moved_input partition 3"].counts = "held=2 claiming=0 waiting=0 claimed=0"'
+        refused=''
+        branch_saves_cli() {
+            took_step "$1"
+            [[ "$1" != "${refused}" ]] || return 1
+            case "$1" in
+                DESCRIBE*) cat "${description}" ;;
+                SYNC*) describe_moves ;;
+            esac
+        }
+        # Runs MOVE from the start, and compares the steps it took with those on the input.
+        moves() {
+            : >"${steps}"
+            describe_moves "${kept}"
+            ("$1" "${case_dir}") || took_step failed
+            diff - "${steps}"
+        }
+        fault=claimant-loss
+        moves moved_branch_move_without_readings <<'EOF' || fail 'the moves of a claimant-loss run differ'
+interval 1h
+change
+claimant
+hold
+send primer
+hold
+send touch
+hold
+DESCRIBE PARAMETRIZER by_moved_key;
+EOF
+        fault=row-claimant-loss
+        moves moved_branch_move_rows_alone <<'EOF' || fail 'the moves of a row-claimant-loss run differ'
+interval 1h
+change
+claimant
+DESCRIBE PARAMETRIZER by_moved_key;
+SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+DESCRIBE PARAMETRIZER by_moved_key;
+EOF
+        refused='SYNC DURABLE TO OWNER CANCEL AFTER 60s;'
+        moves moved_branch_move_rows_alone <<'EOF' || fail 'a SYNC that failed does not end the run'
+interval 1h
+change
+claimant
+DESCRIBE PARAMETRIZER by_moved_key;
+SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+product failure
+failed
+EOF
+        exit 0
+    ) || exit 1
 
     # The steps while the node is lost, when it died before its partitions could tell their replicas
     # of another branch: ten minutes after 10:00:00.250.
+    fault=claimant-loss
     [[ "$((moved_branch_offer_interval_ms / 60000))" == "$(deployed_offer_minutes)" ]] \
         || fail 'the nodes tell their replicas of new branches in another interval than the run counts on'
     moved_branch_dir="${case_dir}"
@@ -354,6 +452,10 @@ jq -n '
     node_fault_empty_volume() { took_step empty "$2"; }
     moved_branch_claimant_replaced() { took_step replaced; }
     moved_branch_await_partitions() { took_step answered; }
+    moved_branch_shows_every_row() {
+        took_step rows
+        "${rows_answered}" && printf '[]\n' >"$1/lost-rows.json"
+    }
     branch_saves_observe() { :; }
     branch_saves_complete() { took_step completed; }
     cli_command() { took_step "$1"; }
@@ -379,6 +481,37 @@ DROP NODE node-3;
 EOF
     lost_at '2026-12-23T10:10:00.25Z' && fail 'a loss after the next offer counts as in time'
     diff - "${case_dir}/steps.txt" <<'EOF' || fail 'a late loss is not refused first'
+injection failure
+EOF
+    # A row-claimant-loss run counts on the interval after which a replica saves by itself, and it
+    # reads the rows before any branch sends another record.
+    fault=row-claimant-loss
+    [[ "${branch_saves_raised_interval}" == "$((moved_branch_raised_interval_ms / 3600000))h" ]] \
+        || fail 'a replica saves its rows in another interval than the run counts on'
+    moved_branch_offered_ms=''
+    moved_branch_changed_ms="${changed_ms}"
+    rows_answered=true
+    lost_at '2026-12-23T11:00:00.249Z' || fail 'a loss before the replicas save counts as late'
+    diff - "${case_dir}/steps.txt" <<'EOF' || fail 'the steps while the node with the rows is lost differ'
+empty nervix-3
+replaced
+answered
+rows
+completed
+DROP NODE node-3;
+EOF
+    rows_answered=false
+    rm "${case_dir}/lost-rows.json"
+    lost_at '2026-12-23T11:00:00.249Z' && fail 'a relay that never answered for its rows passes'
+    diff - "${case_dir}/steps.txt" <<'EOF' || fail 'a relay that never answered for its rows does not end the run'
+empty nervix-3
+replaced
+answered
+rows
+product failure
+EOF
+    lost_at '2026-12-23T11:00:00.25Z' && fail 'a loss after the replicas saved counts as in time'
+    diff - "${case_dir}/steps.txt" <<'EOF' || fail 'a loss after the replicas saved is not refused first'
 injection failure
 EOF
 
@@ -416,13 +549,66 @@ EOF
         losses >/dev/null && jq -e '.meant == 0' "${tmp_dir}/losses/losses.json" >/dev/null \
             || fail "a ${fault} run means to lose a node for good"
     done
-    fault=claimant-loss
-    losses >/dev/null && jq -e '.recorded == 3 and .meant == 1' "${tmp_dir}/losses/losses.json" >/dev/null \
-        || fail 'a claimant-loss run does not tell the node it lost for good from others'
+    for fault in claimant-loss row-claimant-loss; do
+        losses >/dev/null && jq -e '.recorded == 3 and .meant == 1' "${tmp_dir}/losses/losses.json" >/dev/null \
+            || fail "a ${fault} run does not tell the node it lost for good from others"
+    done
     loss_counts=([1]=0 [2]='' [3]=0)
     losses && fail 'a node that reports no loss counter passes for one that recorded none'
     grep -Fq 'nervix-2 does not report how many runs it recorded lost' "${tmp_dir}/losses.stderr" \
         || fail 'the node that reports no loss counter is not named'
+    exit 0
+) || exit 1
+
+# --- The rows after the loss ---------------------------------------------------------------------
+
+(
+    script_dir="${chaos_dir}"
+    artifact_dir="${tmp_dir}/rows"
+    # Read by the failure lines of the sourced functions.
+    # shellcheck disable=SC2034
+    scenario=moved-branch
+    # shellcheck source=../moved-branch-scenario.sh
+    source "${chaos_dir}/moved-branch-scenario.sh"
+    case_dir="${artifact_dir}/moved-branch"
+    mkdir -p "${case_dir}" "${artifact_dir}/fixtures"
+    cp "${tmp_dir}/first.ndjson" "${artifact_dir}/fixtures/moved-branch-first.ndjson"
+    run_cli() {
+        [[ "$1" == chaos_moved && -n "$3" \
+            && "$2" == 'SHOW RELAY moved_input MATERIALIZED STATE record LIMIT 100 FORMAT JSON;' ]] || return 1
+        cat "${case_dir}/answer.json"
+    }
+    # Whether the relay shows every row, when it answers with those that the jq filter EDIT makes of
+    # the rows of a run without a defect: the first reading of every branch, in its new partition.
+    shows() {
+        jq -s '{beta: 4, gamma: 7, delta: 7, alpha: 6, acme: 1} as $partitions
+            | map({partition: $partitions[.branch_name], record: .})' "${tmp_dir}/first.ndjson" \
+            | jq "$1" >"${case_dir}/rows.json"
+        jq -n --argjson rows "$(<"${case_dir}/rows.json")" --arg domain chaos_moved --arg relay moved_input \
+            -f "${chaos_dir}/tests/shown-rows-fixture.jq" >"${case_dir}/answer.json"
+        moved_branch_shows_every_row "${case_dir}"
+    }
+    lost_rows() {
+        jq -c . "${case_dir}/lost-rows.json"
+    }
+    shows . || fail 'a relay with the row of every branch is not taken as such'
+    [[ "$(lost_rows)" == '[]' ]] || fail 'a relay with every row lost one'
+    shows 'map(select(.partition != 7))' && fail 'a relay without the rows of a partition passes'
+    [[ "$(lost_rows)" == '[{"branch":"gamma"},{"branch":"delta"}]' ]] || fail 'the lost rows are not named'
+    shows '[]' && fail 'a relay without a row passes'
+    jq -e 'length == 5' "${case_dir}/lost-rows.json" >/dev/null || fail 'a relay without a row lost less than all'
+    shows '(.[] | select(.record.branch_name == "alpha")).record.sequence = 2' \
+        && fail 'a row that is not the reading its branch sent passes'
+    [[ "$(lost_rows)" == '[{"branch":"alpha"}]' ]] || fail 'a changed row is not named'
+    shows 'map(if .record.branch_name == "beta" then .partition = 0 else . end)' \
+        || fail 'a row that lies in its former partition again counts as lost'
+    # A read without an answer says nothing about the rows, those of the read before it included.
+    printf '{"outcome": "rejected", "rejection": "not_ready", "entity": {}}\n' >"${case_dir}/answer.json"
+    moved_branch_shows_every_row "${case_dir}" && fail 'a refused read passes for the row of every branch'
+    [[ ! -e "${case_dir}/lost-rows.json" ]] || fail 'a refused read says which rows are lost'
+    printf 'no document\n' >"${case_dir}/answer.json"
+    moved_branch_shows_every_row "${case_dir}" 2>/dev/null && fail 'an answer that cannot be read passes'
+    [[ ! -e "${case_dir}/lost-rows.json" ]] || fail 'an answer that cannot be read says which rows are lost'
     exit 0
 ) || exit 1
 
@@ -443,6 +629,12 @@ jq -e -s '
     map([.branch_name, .sequence, .total])
     == [["acme", 3, 6], ["alpha", 3, 6], ["beta", 4, 8], ["delta", 4, 8], ["gamma", 4, 8]]
 ' "${tmp_dir}/touched-expected.ndjson" >/dev/null || fail 'a touch gives its window a row'
+results <"${tmp_dir}/unmoved.ndjson" >"${tmp_dir}/unmoved-expected.ndjson"
+jq -e -s '
+    map([.branch_name, .sequence, .total])
+    == [["acme", 3, 6], ["alpha", 3, 6], ["beta", 4, 8], ["delta", 4, 8], ["gamma", 4, 8]]
+' "${tmp_dir}/unmoved-expected.ndjson" >/dev/null \
+    || fail 'a row-claimant-loss run does not complete the window of every branch after the loss'
 
 # --- The verdict ---------------------------------------------------------------------------------
 
@@ -470,7 +662,8 @@ holdings >"${tmp_dir}/kept.ndjson"
 # The verdict over the OBSERVED results, after a change that FINISHED or not, with the partitions'
 # HOLDINGS, by default those of a run without a defect, and with a node recorded lost LOSSES times, of
 # which the run MEANT some itself, neither unless named. The records are those of a run that sends
-# readings alone, unless ACCEPTED and EXPECTED name others.
+# readings alone, unless ACCEPTED and EXPECTED name others, and no row is lost unless LOST_ROWS names
+# its branch.
 verdict() {
     local observed="$1"
     local finished="$2"
@@ -479,6 +672,7 @@ verdict() {
     local meant="${5:-0}"
     local accepted="${6:-${tmp_dir}/accepted.ndjson}"
     local expected="${7:-${tmp_dir}/expected.ndjson}"
+    local lost_rows="${8:-[]}"
     local status=0
     "${chaos_dir}/verify-ledger.sh" "${expected}" "${observed}" "${tmp_dir}/ledger.json" \
         >"${tmp_dir}/ledger.txt" 2>&1 || status=$?
@@ -490,7 +684,7 @@ verdict() {
         >"${tmp_dir}/losses.json"
     jq -n --slurpfile totals "${tmp_dir}/ledger.json" --slurpfile lost "${tmp_dir}/lost.json" \
         --slurpfile holdings "${held}" --slurpfile change "${tmp_dir}/change.json" \
-        --slurpfile losses "${tmp_dir}/losses.json" \
+        --slurpfile losses "${tmp_dir}/losses.json" --argjson lost_rows "[${lost_rows}]" \
         -f "${chaos_dir}/verify-moved-branch.jq"
 }
 
@@ -530,6 +724,18 @@ jq -c 'select(.event_id != "run-moved-delta-1")' "${tmp_dir}/touched.ndjson" \
 touched_verdict "${tmp_dir}/copy-lost.ndjson" | jq -e '
     .symptoms == [{name: "window-results"}, {name: "readings-lost", readings: ["run-moved-delta-1"]}]
 ' >/dev/null || fail 'the reading that only the lost node held is not named'
+
+# A new partition of the relay that went on without its replica having stored the rows shows none of
+# them. The windows keep every reading, because nothing moved them before the loss.
+row_verdict() {
+    verdict "${tmp_dir}/unmoved-expected.ndjson" true "${tmp_dir}/kept.ndjson" 1 1 \
+        "${tmp_dir}/unmoved.ndjson" "${tmp_dir}/unmoved-expected.ndjson" "$1"
+}
+row_verdict '[]' | jq -e '.verdict == "pass"' >/dev/null \
+    || fail 'a row-claimant-loss run that kept every row did not pass'
+row_verdict '[{"branch":"gamma"},{"branch":"delta"}]' | jq -e '
+    .verdict == "fail" and .symptoms == [{name: "rows-lost", branches: [{branch: "gamma"}, {branch: "delta"}]}]
+' >/dev/null || fail 'the branches whose row is lost are not named by rows-lost'
 
 { cat "${tmp_dir}/expected.ndjson"; head -1 "${tmp_dir}/expected.ndjson"; } >"${tmp_dir}/duplicate.ndjson"
 verdict "${tmp_dir}/duplicate.ndjson" true \
@@ -587,13 +793,14 @@ done
     recovery_finding() {
         printf '%s\n' "$2"
     }
-    verdict "${tmp_dir}/claimed-again.ndjson" false "${tmp_dir}/returned.ndjson" 1 \
-        >"${tmp_dir}/verdict.json"
+    verdict "${tmp_dir}/claimed-again.ndjson" false "${tmp_dir}/returned.ndjson" 1 0 '' '' \
+        '[{"branch":"gamma"},{"branch":"delta"}]' >"${tmp_dir}/verdict.json"
     branch_saves_report "${tmp_dir}" >"${tmp_dir}/findings.txt"
     diff - "${tmp_dir}/findings.txt" <<'EOF' || fail 'the findings do not name what each symptom was seen in'
 window-results; see moved-branch/verdict.json
 readings-lost run-moved-beta-2 run-moved-gamma-2 run-moved-delta-2; see moved-branch/verdict.json
 branches-returned relay moved_input partition 0: held=0 before the crash, held=1 after it; window_processor moved_window partition 3: held=0 before the crash, held=2 after it; see moved-branch/verdict.json
+rows-lost gamma delta; see moved-branch/verdict.json
 change-unfinished; see moved-branch/verdict.json
 node-recorded-lost; see moved-branch/verdict.json
 EOF

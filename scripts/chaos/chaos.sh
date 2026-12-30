@@ -54,7 +54,8 @@ Usage:
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run drained-expiry --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3]
-      [--fault cluster-restart|holder-crash|claimant-loss] [--expect-failure SYMPTOM[,SYMPTOM...]]
+      [--fault cluster-restart|holder-crash|claimant-loss|row-claimant-loss]
+      [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run full-staging --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missed-inherited-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -347,9 +348,10 @@ drained-expiry  Branches whose TTL passes several times while they still hold re
 moved-branch  Branches that a partition count change moves to new partitions, and a crash of every
               node, after which the last of three starts late, or of the former partitions' node
               alone, before the partitions' next regular save, or the loss of a new partition's
-              node and its volume before that partition told its replica of the branch by itself,
-              judged by an exact result ledger, by the branches every partition says it holds and by
-              the nodes a leader gave up without cause (one-node, three-node by default)
+              node and its volume before that partition told its replica of the branch, or its replica
+              saved the relay's rows, by itself, judged by an exact result ledger, by the branches
+              every partition says it holds, by the rows the relay still shows and by the nodes a
+              leader gave up without cause (one-node, three-node by default)
 full-staging  A materialized relay whose saved copies need more room than its node's snapshot staging
               area has, lookups that read its rows, and a restart of that node in order, judged
               strictly: the newest row of every branch still held, and every lookup answered once

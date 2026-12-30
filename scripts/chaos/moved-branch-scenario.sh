@@ -2,8 +2,8 @@
 # Sourced by run-baseline.sh after the external cluster and the baseline graph are ready. Owns the
 # moved-branch scenario: branches that a partition count change moves to new partitions, and a crash
 # after those partitions took them over and before the partitions' next regular save, or the loss of
-# a node before that save reached the partitions' replicas, judged by a strict result ledger and by
-# the branches every partition says it holds.
+# a node before that save reached the partitions' replicas, judged by a strict result ledger, by the
+# branches every partition says it holds and by the rows the relay still shows.
 #
 # The domain chaos_moved installs fixtures/moved-branch.plexus: a materialized relay and a window
 # that sums three readings per branch, under a parametrizer with four partitions, fed by an
@@ -45,6 +45,15 @@
 #                    branches at most once every ten minutes, so the snapshot interval of an hour
 #                    leaves one way for a branch to reach the replica in time: that its new partition
 #                    makes sure of it.
+#   row-claimant-loss
+#                    the node that took the rows of gamma and delta over, together with everything it
+#                    saved, while the node of the former partitions and the node with the lost ones'
+#                    replicas stay up. The cluster keeps one state replica. The snapshot interval is an
+#                    hour, so the new partitions of the relay save the rows they took over, and offer
+#                    them to their replicas, only when SYNC DURABLE TO OWNER has them do so. That
+#                    statement asks nothing of the replicas, and their own next regular save is an hour
+#                    away. That leaves one way for a row to be stored on the replica in time: that the
+#                    replica stores it before it says that it has it.
 #
 # A claimant-loss run moves its windows without giving them a row, because a reading that a branch
 # processed is not promised to outlive a node before the replica has it. In place of move and rows:
@@ -61,12 +70,23 @@
 #               away. DROP NODE then takes it out of the cluster, and a new server with an empty
 #               volume joins in its place
 #
+# In a row-claimant-loss run no branch sends anything between the change and the loss, because a record
+# would bring a lost row back. In place of move and rows:
+#
+#   rows        the new partitions of the relay take their rows over, and SYNC has every owner save what
+#               it holds. Once the replicas of the new partitions say that they have the rows, the
+#               former partitions give theirs up
+#   loss        the node of partition 7 of the relay is killed and its volume emptied. Its partitions go
+#               on from their replicas, and the relay has to show the row of every branch. Completion,
+#               DROP NODE and the new server follow as in a claimant-loss run
+#
 # The verdict is strict: the result ledger is exactly what the accepted readings produce, three at a
 # time per branch. readings-lost names the readings a window passed over, branches-returned the
 # partitions that hold more branches after the crash than right before it, and change-unfinished a
-# change that did not finish although every moving branch sent a reading. node-recorded-lost says that
-# a leader gave a node up. Every killed node is back long before the cluster may do that, and what
-# such a node keeps for its branches is dropped with it.
+# change that did not finish although every moving branch sent a reading. rows-lost names the branches
+# whose row the relay no longer shows once a row-claimant-loss run lost its node. node-recorded-lost
+# says that a leader gave a node up. Every killed node is back long before the cluster may do that, and
+# what such a node keeps for its branches is dropped with it.
 
 # shellcheck source=branch-saves.sh
 source "${script_dir}/branch-saves.sh"
@@ -91,6 +111,11 @@ moved_branch_window_counts='{
     "0": {"held": 0, "claimed": 0}, "2": {"held": 1, "claimed": 0}, "3": {"held": 0, "claimed": 0},
     "4": {"held": 0, "claimed": 1}, "7": {"held": 0, "claimed": 2}
 }'
+# What the relay's new partitions took over once every row lies in one of them, alpha's included,
+# whether or not the former partitions gave theirs up.
+moved_branch_claimed_row_counts='{
+    "4": {"held": 0, "claimed": 1}, "6": {"held": 0, "claimed": 1}, "7": {"held": 0, "claimed": 2}
+}'
 # What the relay's partitions hold and took over once every row moved, alpha's included.
 moved_branch_row_counts='{
     "0": {"held": 0, "claimed": 0}, "2": {"held": 0, "claimed": 0}, "3": {"held": 0, "claimed": 0},
@@ -108,8 +133,17 @@ moved_branch_rows_bound=240
 # How often a partition of a claimant-loss run may tell its replicas of new branches by itself, which
 # compose.claimant-loss.yaml configures.
 moved_branch_offer_interval_ms=600000
+# How long after the change a replica of a new partition saves by itself in a row-claimant-loss run,
+# which is the raised interval.
+moved_branch_raised_interval_ms=3600000
 # The partition that takes delta over, after gamma.
 moved_branch_judged_partition=7
+# Below the bound of one CLI call, so a SYNC that runs out of time still answers what it waited for.
+moved_branch_sync_bound=60
+# How long the relay may take to show the row of every branch once every partition answers again. A
+# partition whose row another one still has takes that row over once more, which takes seconds. A row
+# that nobody has never comes back, because no branch sends anything meanwhile.
+moved_branch_rows_read_bound=60
 moved_branch_placement_bound=60
 # The bound on the failover of a lost node's partitions and on the join of the server that takes its
 # place.
@@ -120,12 +154,14 @@ moved_branch_describe_bound=30
 # The node that a run which kills some of the nodes puts the former partitions on, and the others.
 moved_branch_holder=''
 moved_branch_other_nodes=()
-# The node of the partition that takes delta over in a claimant-loss run, and the node that keeps the
-# partition's replica.
+# The node of the partition that takes delta over in a run that loses that node, and the node that
+# keeps the partition's replica.
 moved_branch_claimant=''
 moved_branch_replica=''
 # When the partitions of a claimant-loss run could first tell their replicas of a new branch.
 moved_branch_offered_ms=''
+# When a row-claimant-loss run began to change the partition count.
+moved_branch_changed_ms=''
 # The run's case directory, which the steps held inside a loss read.
 moved_branch_dir=''
 # When a holder-crash run began to install its interval. The former partitions of the relay save
@@ -149,8 +185,9 @@ moved_branch_shows() {
 }
 
 # True once each of PARTS lies in its new partitions and the former ones gave it up, while the change
-# is still open: windows are those of the move step's branches, and rows every row of the relay. OUTPUT
-# keeps the description that shows it.
+# is still open: windows are those of the move step's branches, and rows every row of the relay.
+# claimed-rows says of the rows only that they lie in their new partitions, whether or not the former
+# ones gave theirs up. OUTPUT keeps the description that shows it.
 moved_branch_taken_over() {
     local output="$1"
     shift
@@ -161,6 +198,10 @@ moved_branch_taken_over() {
             windows)
                 moved_branch_shows "${output}" "window_processor ${branch_saves_window}" \
                     "${moved_branch_window_counts}" || return 1
+                ;;
+            claimed-rows)
+                moved_branch_shows "${output}" "relay ${moved_branch_relay}" \
+                    "${moved_branch_claimed_row_counts}" || return 1
                 ;;
             rows)
                 moved_branch_shows "${output}" "relay ${moved_branch_relay}" \
@@ -215,10 +256,25 @@ moved_branch_keeps_apart() {
     [[ "${fault}" != cluster-restart ]]
 }
 
+# True when the run loses the node of a new partition for good, with everything it saved.
+moved_branch_loses_node() {
+    [[ "${fault}" == claimant-loss || "${fault}" == row-claimant-loss ]]
+}
+
+# Prints the graph node whose partition such a run loses, by its kind and name in SHOW CLUSTER STATUS:
+# the relay in a run about its rows, and the window in one about the windows.
+moved_branch_lost_node() {
+    if [[ "${fault}" == row-claimant-loss ]]; then
+        printf 'relay %s\n' "${moved_branch_relay}"
+    else
+        printf 'window_processor %s\n' "${branch_saves_window}"
+    fi
+}
+
 # Picks the node of the former partitions, which leaves the node the CLI talks to up. A holder-crash
 # run kills it, so it is the first of node-3 and node-2 that does not lead the cluster, and its crash
-# changes no leader. A claimant-loss run keeps it and empties the volume of another node, so it is
-# node-1: that one alone would begin a cluster of its own from an empty volume.
+# changes no leader. A run that loses a new partition's node keeps it and empties the volume of another
+# node, so it is node-1: that one alone would begin a cluster of its own from an empty volume.
 moved_branch_choose_holder() {
     local case_dir="$1"
     wait_for 'settled cluster before the placement' 120 cluster_settled "${case_dir}/placement" \
@@ -227,7 +283,7 @@ moved_branch_choose_holder() {
     leader="$(<"${case_dir}/placement/leader.txt")"
     local candidates=(node-3 node-2 node-1)
     local passed_over="${leader}"
-    if [[ "${fault}" == claimant-loss ]]; then
+    if moved_branch_loses_node; then
         candidates=(node-1 node-2 node-3)
         passed_over=''
     fi
@@ -345,18 +401,40 @@ moved_branch_move_without_readings() {
     branch_saves_send "${case_dir}" touch 0
     branch_saves_hold
     wait_for 'what every partition holds' "${moved_branch_change_bound}" \
-        moved_branch_describe "${case_dir}/before-crash" \
+        partition_moves_describe "${case_dir}/before-crash" \
         || recovery_fail product 'the partitions did not say what they hold; see moved-branch/before-crash.stderr'
 }
 
-# True once every new partition of the window runs beside a replica on another node, as read into
-# OUTPUT.
+# Changes the partition count and moves every row while no partition saves by itself. The new partitions
+# take the rows over at once. The SYNC has them save the rows and offer them to their replicas, and once
+# those say that they have the rows, the former partitions give theirs up. CASE_DIR/before-crash keeps
+# the description that shows it.
+moved_branch_move_rows_alone() {
+    local case_dir="$1"
+    branch_saves_set_interval "${case_dir}" "${branch_saves_raised_interval}"
+    moved_branch_changed_ms="$(epoch_ms)"
+    moved_branch_change_partitions "${case_dir}"
+    moved_branch_choose_claimant "${case_dir}"
+    wait_for 'the rows in their new partitions' "${moved_branch_change_bound}" \
+        moved_branch_taken_over "${case_dir}/taken-over" claimed-rows \
+        || recovery_fail product 'the new partitions did not take the rows over; see moved-branch/taken-over.txt'
+    branch_saves_phase 'every owner saves'
+    branch_saves_cli "SYNC DURABLE TO OWNER CANCEL AFTER ${moved_branch_sync_bound}s;" \
+        "${case_dir}/sync.stderr" >"${case_dir}/sync.txt" \
+        || recovery_fail product 'the owners did not save what they hold; see moved-branch/sync.txt'
+    wait_for 'the former partitions to give the rows up' "${moved_branch_change_bound}" \
+        moved_branch_taken_over "${case_dir}/before-crash" rows \
+        || recovery_fail product 'the former partitions did not give the rows up; see moved-branch/before-crash.txt'
+}
+
+# True once every new partition of the graph node that loses one runs beside a replica on another node,
+# as read into OUTPUT.
 moved_branch_replicated() {
     local output="$1"
     moved_branch_read_units "${output}" || return 1
-    jq -e --arg window "${branch_saves_window}" --argjson former "${moved_branch_partitions}" \
+    jq -e --arg lost "$(moved_branch_lost_node)" --argjson former "${moved_branch_partitions}" \
         --argjson partitions "${moved_branch_changed_partitions}" '
-        [.[] | select(.kind == "window_processor" and .name == $window)
+        [.[] | select("\(.kind) \(.name)" == $lost)
          | select((.unit | ltrimstr("partition:") | tonumber) >= $former)] as $new
         | ($new | length) == $partitions - $former
           and all($new[]; .replicas != "-" and .replicas != .owner)' "${output}.json" >/dev/null
@@ -369,8 +447,8 @@ moved_branch_choose_claimant() {
         moved_branch_replicated "${case_dir}/placement/changed" \
         || recovery_fail injection 'a new partition has no replica; see moved-branch/placement/changed.txt'
     local unit
-    unit="$(jq -c --arg window "${branch_saves_window}" --arg unit "partition:${moved_branch_judged_partition}" '
-        .[] | select(.kind == "window_processor" and .name == $window and .unit == $unit)' \
+    unit="$(jq -c --arg lost "$(moved_branch_lost_node)" --arg unit "partition:${moved_branch_judged_partition}" '
+        .[] | select("\(.kind) \(.name)" == $lost and .unit == $unit)' \
         "${case_dir}/placement/changed.json")"
     moved_branch_claimant="$(jq -r '.owner' <<<"${unit}")"
     moved_branch_replica="$(jq -r '.replicas' <<<"${unit}")"
@@ -419,22 +497,65 @@ moved_branch_claimant_replaced() {
     local output="$1"
     moved_branch_read_units "${output}" || return 1
     jq -e --arg claimant "${moved_branch_claimant}" --arg replica "${moved_branch_replica}" \
-        --arg window "${branch_saves_window}" --arg unit "partition:${moved_branch_judged_partition}" '
+        --arg lost "$(moved_branch_lost_node)" --arg unit "partition:${moved_branch_judged_partition}" '
         all(.[]; .owner != $claimant)
-        and any(.[]; .kind == "window_processor" and .name == $window and .unit == $unit
-                     and .owner == $replica)' "${output}.json" >/dev/null
+        and any(.[]; "\(.kind) \(.name)" == $lost and .unit == $unit and .owner == $replica)' \
+        "${output}.json" >/dev/null
 }
 
-# While the claimant is lost: nothing it saved is left, its partitions go on from their replicas,
-# every branch completes its window, and the cluster gives the node up.
+# Requires that the claimant died, as the inspected container in KILLED says, before the replicas could
+# get by themselves what the run asks about: the branches of a claimant-loss run with the partitions'
+# next offer, and the rows of a row-claimant-loss run with the replicas' own next save. OUTPUT keeps both
+# times.
+moved_branch_require_loss_in_time() {
+    local killed="$1"
+    local output="$2"
+    if [[ "${fault}" == row-claimant-loss ]]; then
+        moved_branch_killed_before "${killed}" \
+            "$((moved_branch_changed_ms + moved_branch_raised_interval_ms))" "${output}" \
+            || recovery_fail injection 'the node was lost after the replicas could save the rows by themselves; see moved-branch/loss/timing.json'
+        return
+    fi
+    moved_branch_killed_before "${killed}" \
+        "$((moved_branch_offered_ms + moved_branch_offer_interval_ms))" "${output}" \
+        || recovery_fail injection 'the node was lost after its partitions could tell their replicas of every branch; see moved-branch/loss/timing.json'
+}
+
+# True once the relay shows the row of every branch, which is the reading the branch sent before the
+# change. CASE_DIR/rows-replaced.json keeps the rows it shows, and lost-rows.json the branches whose row
+# is missing.
+moved_branch_shows_every_row() {
+    local case_dir="$1"
+    rm -f "${case_dir}/lost-rows.json"
+    branch_saves_read_rows "${case_dir}" replaced "${moved_branch_relay}" || return 1
+    jq -e '.answered' "${case_dir}/rows-replaced.json" >/dev/null || return 1
+    jq -n --slurpfile sent "${artifact_dir}/fixtures/${branch_saves_scenario}-first.ndjson" \
+        --slurpfile shown "${case_dir}/rows-replaced.json" \
+        -f "${script_dir}/moved-branch-lost-rows.jq" >"${case_dir}/lost-rows.json" || return 1
+    jq -e 'length == 0' "${case_dir}/lost-rows.json" >/dev/null
+}
+
+# Reads which rows outlived the claimant, before any branch sends another record. A row that is still
+# missing at the bound is lost, and the run goes on: the verdict names it. A relay that did not answer
+# at the bound leaves no lost-rows.json, and ends the run.
+moved_branch_read_kept_rows() {
+    local case_dir="$1"
+    branch_saves_phase 'rows after the loss'
+    wait_for 'the row of every branch' "${moved_branch_rows_read_bound}" \
+        moved_branch_shows_every_row "${case_dir}" || true
+    [[ -s "${case_dir}/lost-rows.json" ]] \
+        || recovery_fail product 'the relay did not answer for its rows after the loss; see moved-branch/rows-replaced.txt'
+}
+
+# While the claimant is lost: nothing it saved is left, its partitions go on from their replicas, the
+# relay shows which rows it kept in a run about them, every branch completes its window, and the cluster
+# gives the node up.
 moved_branch_while_lost() {
     local case_dir="${moved_branch_dir}"
     local loss_dir="${case_dir}/loss"
     local host
     host="$(branch_saves_host "${moved_branch_claimant}")"
-    moved_branch_killed_before "${loss_dir}/killed-${host}.json" \
-        "$((moved_branch_offered_ms + moved_branch_offer_interval_ms))" "${loss_dir}/timing.json" \
-        || recovery_fail injection 'the node was lost after its partitions could tell their replicas of every branch; see moved-branch/loss/timing.json'
+    moved_branch_require_loss_in_time "${loss_dir}/killed-${host}.json" "${loss_dir}/timing.json"
     node_fault_empty_volume "${loss_dir}" "${host}"
     branch_saves_phase "${moved_branch_replica} takes over"
     wait_for "the partitions of ${moved_branch_claimant} on other nodes" "${moved_branch_replacement_bound}" \
@@ -442,6 +563,9 @@ moved_branch_while_lost() {
         || recovery_fail product "the partitions of ${moved_branch_claimant} did not go on from their replicas; see moved-branch/loss/replaced.txt"
     moved_branch_await_partitions "${case_dir}"
     branch_saves_observe "${case_dir}" replaced
+    if [[ "${fault}" == row-claimant-loss ]]; then
+        moved_branch_read_kept_rows "${case_dir}"
+    fi
     branch_saves_complete "${case_dir}" 5
     branch_saves_phase "drop ${moved_branch_claimant}"
     cli_command "DROP NODE ${moved_branch_claimant};" >"${loss_dir}/drop-node.txt" 2>&1 \
@@ -509,7 +633,7 @@ moved_branch_read_losses() {
             || return 1
         recorded=$((recorded + counted))
     done
-    if [[ "${fault}" == claimant-loss ]]; then
+    if moved_branch_loses_node; then
         meant=1
     fi
     jq -n --argjson recorded "${recorded}" --argjson meant "${meant}" \
@@ -526,9 +650,13 @@ moved_branch_verify() {
         -f "${script_dir}/window-readings-lost.jq" >"${case_dir}/lost.json" \
         || recovery_fail observation 'the readings the window passed over could not be read'
     moved_branch_read_losses "${case_dir}"
+    if [[ "${fault}" != row-claimant-loss ]]; then
+        # Only that run asks for the rows, because every other one sends records that change them.
+        printf '[]\n' >"${case_dir}/lost-rows.json"
+    fi
     jq -n --slurpfile totals "${case_dir}/totals.json" --slurpfile lost "${case_dir}/lost.json" \
         --slurpfile holdings "${case_dir}/holdings.ndjson" --slurpfile change "${case_dir}/change.json" \
-        --slurpfile losses "${case_dir}/losses.json" \
+        --slurpfile losses "${case_dir}/losses.json" --slurpfile lost_rows "${case_dir}/lost-rows.json" \
         -f "${script_dir}/verify-moved-branch.jq" >"${case_dir}/verdict.json" \
         || recovery_fail observation 'could not judge the moved-branch evidence'
     branch_saves_report "${case_dir}"
@@ -548,6 +676,7 @@ run_moved_branch() {
     case "${fault}" in
         holder-crash) moved_branch_move_rows_first "${case_dir}" ;;
         claimant-loss) moved_branch_move_without_readings "${case_dir}" ;;
+        row-claimant-loss) moved_branch_move_rows_alone "${case_dir}" ;;
         *) moved_branch_move_windows_first "${case_dir}" ;;
     esac
     moved_branch_note_holdings "${case_dir}" before-crash "${case_dir}/before-crash"
@@ -557,7 +686,7 @@ run_moved_branch() {
     fi
     branch_saves_observe "${case_dir}" before-crash
 
-    if [[ "${fault}" == claimant-loss ]]; then
+    if moved_branch_loses_node; then
         moved_branch_lose_claimant "${case_dir}"
     else
         moved_branch_crash "${case_dir}"

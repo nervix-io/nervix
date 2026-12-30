@@ -1309,6 +1309,13 @@
           "run": ["moved-branch", "--nodes", "3", "--fault", "claimant-loss"]
         },
         {
+          "id": "moved-branch-row-claimant-loss",
+          "shard": 17,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the replicas that confirmed a relay's rows before they stored them; budget estimated before the first CI measurement",
+          "run": ["moved-branch", "--nodes", "3", "--fault", "row-claimant-loss"]
+        },
+        {
           "id": "replaced-state",
           "shard": 13,
           "budget_minutes": 12,

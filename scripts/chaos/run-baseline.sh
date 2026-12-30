@@ -62,8 +62,9 @@ Options:
                          owner-partition or cluster-restart; repartition fault: none,
                          holder-crash, claimant-crash, or leader-crash with --growth
                          sequential; moved-branch: cluster-restart (default),
-                         holder-crash or claimant-loss; database-failure: node-volume
-                         (default) or consensus-volume; binding-endpoints: none, owner-crash,
+                         holder-crash, claimant-loss or row-claimant-loss;
+                         database-failure: node-volume (default) or
+                         consensus-volume; binding-endpoints: none, owner-crash,
                          owner-stop or cluster-restart; domain-time fault: none,
                          voter-crash, voter-pause, voter-partition, voter-stop or
                          cluster-restart. One node supports none and cluster-restart (default:
@@ -179,7 +180,7 @@ declare -A scenario_verdict_symptoms=(
     [drained-expiry]='branches-expired-holding-work drained-branches-not-expired
         duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures error-events'
-    [moved-branch]='window-results readings-lost branches-returned change-unfinished node-recorded-lost'
+    [moved-branch]='window-results readings-lost branches-returned rows-lost change-unfinished node-recorded-lost'
     [full-staging]='relay-rows rows-lost lookup-answers lookups-lost'
     [replaced-owner]='window-results readings-lost'
     [returned-replica]='window-results readings-lost'
@@ -1062,8 +1063,8 @@ case "${scenario}" in
         ;;
     moved-branch)
         case "${fault}" in
-            cluster-restart | holder-crash | claimant-loss) ;;
-            *) setup_error "--fault for moved-branch must be cluster-restart, holder-crash or claimant-loss, not ${fault}" ;;
+            cluster-restart | holder-crash | claimant-loss | row-claimant-loss) ;;
+            *) setup_error "--fault for moved-branch must be cluster-restart, holder-crash, claimant-loss or row-claimant-loss, not ${fault}" ;;
         esac
         ;;
     binding-endpoints)
@@ -1560,7 +1561,7 @@ if [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch ]]; the
     # within each hold of the scenario, before it raises the interval and after it lowers it again.
     # No state replica: every killed node restarts from its own volume.
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
-    if [[ "${fault}" == claimant-loss ]]; then
+    if [[ "${fault}" == claimant-loss || "${fault}" == row-claimant-loss ]]; then
         # One state replica, from which the partitions of the node that never comes back go on.
         export CHAOS_REPLICA_COUNT=1
     fi
@@ -3667,7 +3668,7 @@ if [[ "${uses_pumba}" == true ]]; then
         "${pumba_image_id}" --version >"${artifact_dir}/pumba-version.txt"
     pumba_preflight=(stop --time 720 impossible-chaos-preflight-target)
     if [[ "${scenario}" == *-crash || "${scenario}" == former-owner-restart || "${scenario}" == cluster-restart \
-        || "${fault}" == *-crash || "${fault}" == cluster-restart || "${fault}" == claimant-loss ]]; then
+        || "${fault}" == *-crash || "${fault}" == cluster-restart || "${fault}" == claimant-loss || "${fault}" == row-claimant-loss ]]; then
         pumba_preflight=(kill --signal SIGKILL impossible-chaos-preflight-target)
     elif [[ "${scenario}" == pause-resume || "${scenario}" == paused-subscriber || "${fault}" == *-pause ]]; then
         pumba_preflight=(pause --duration 1s impossible-chaos-preflight-target)
