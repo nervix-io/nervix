@@ -123,7 +123,7 @@ impl CapturedGuestSave {
     pub(crate) fn staged_bytes(&self) -> u64 {
         match &self.source {
             GuestSaveSource::Stored { stored_bytes, .. } => *stored_bytes,
-            GuestSaveSource::Memory(save) => save.bytes().len().arch_into(),
+            GuestSaveSource::Memory(save) => save.stored().len().arch_into(),
         }
     }
 
@@ -153,7 +153,7 @@ impl CapturedGuestSave {
                     .change_context(BackupStateCaptureError::Storage)?;
                 Ok((revision, Box::new(reader)))
             }
-            GuestSaveSource::Memory(save) => Ok((save.revision().get(), Box::new(save.bytes()))),
+            GuestSaveSource::Memory(save) => Ok((save.revision().get(), Box::new(save.stored()))),
         }
     }
 
@@ -1360,9 +1360,7 @@ impl Runtime {
         let Some(assignment) = slot.load_full() else {
             return false;
         };
-        assignment
-            .identity
-            .names(stored.state, stored.branch.as_ref())
+        assignment.identity.names(stored.state)
     }
 
     /// The typed keys of the `needed` branches, read from the captured lifecycles of `current`.
@@ -1636,10 +1634,7 @@ impl Runtime {
                 placement.unit,
             ))?;
         let assignment = slot.load_full()?;
-        if !assignment
-            .identity
-            .names(placement.state, identity.branch.as_ref())
-        {
+        if !assignment.identity.names(placement.state) {
             return None;
         }
         Some(identity)
@@ -2065,6 +2060,7 @@ mod tests {
                 1_000 + i64::try_from(incarnation).assured("a small incarnation fits"),
             ),
             incarnation,
+            wasm: nervix_models::BranchWasmStates::none(),
             claimed_in: None,
         }
     }

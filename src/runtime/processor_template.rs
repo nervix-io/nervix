@@ -41,8 +41,26 @@ pub(super) struct ProcessorNodeBranch<'a> {
     pub(super) key: &'a Option<BranchKey>,
     /// The incarnation of the branch lifetime, which its retained state belongs to.
     pub(super) incarnation: u64,
+    /// The generation of WASM guest state the branch started of its own, when it started one.
+    /// A WASM branch runs it while its unit's generations still admit it, and every branch's
+    /// generation otherwise.
+    pub(super) own_wasm_generation: Option<nervix_models::WasmStateGeneration>,
     /// What the branch has in motion on this node, when a parametrizer partition decides about it.
     pub(super) work: Option<&'a BranchWork>,
+}
+
+/// Which generation of WASM guest state a branch being built runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BranchWasmGeneration {
+    /// The one the branch's partition records as its own, as this node's view of the partition
+    /// holds it, or every branch's.
+    Recorded,
+    /// The newer of the generation the unit's lifecycle or handoff already knew for this lifetime
+    /// and what the branch's partition records for it.
+    AtLeast(Option<nervix_models::WasmStateGeneration>),
+    /// The one a coordinated reset of the branch begins, which its partition records once the
+    /// reset commits.
+    Begun(nervix_models::WasmStateGeneration),
 }
 
 /// Every way applying a refreshed template to a running processor, or instantiating a processor
@@ -542,10 +560,12 @@ impl RelayProcessorTemplate {
         executor: &Executor,
         routes: &mut [RelayProcessorOutputNode],
     ) -> error_stack::Result<StartedHeldRows, ProcessorTemplateError> {
+        // Held rows belong to a reorderer's branch, which runs no WASM guest.
         let ProcessorNodeBranch {
             unit,
             key,
             incarnation,
+            own_wasm_generation: _,
             work,
         } = branch;
         let context = || ProcessorTemplateError::HeldRowsRestore {
@@ -622,6 +642,7 @@ impl RelayProcessorTemplate {
             unit,
             key,
             incarnation,
+            own_wasm_generation: _,
             work,
         } = branch;
         let layout = layout.ok_or_else(|| {
@@ -687,6 +708,7 @@ impl RelayProcessorTemplate {
             unit,
             key,
             incarnation,
+            own_wasm_generation,
             work,
         } = branch;
         // What the branch opens and keeps counts for its unit.
@@ -977,13 +999,12 @@ impl RelayProcessorTemplate {
                     compiled,
                 } => {
                     let placement = runtime
-                        .run_state_placement_for_unit(
+                        .run_wasm_state_placement_for_branch(
                             domain,
-                            RuntimeStateKind::WasmProcessor,
-                            self.kind,
                             &self.processor,
                             unit,
                             key.clone(),
+                            own_wasm_generation,
                         )
                         .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
                             kind: self.kind,
@@ -1017,6 +1038,9 @@ impl RelayProcessorTemplate {
                         compiled: compiled.clone(),
                         instance: None,
                         replicated_state,
+                        lifetime: nervix_branches::BranchLifetime::new(
+                            key.as_ref().map(|_| incarnation),
+                        ),
                         ack_map: WasmHeldInputs::new(
                             self.processor.clone(),
                             BranchScope::from(key),
@@ -1041,6 +1065,51 @@ impl RelayProcessorTemplate {
 }
 
 impl BranchTemplate {
+    /// The generation of guest state a WASM processor's branch of `key` started of its own, as
+    /// `wasm_generation` chooses it. `None` for every other kind of processor and for
+    /// unparametrized execution, which run every branch's generation.
+    fn own_wasm_generation(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        key: &Option<BranchKey>,
+        incarnation: u64,
+        wasm_generation: BranchWasmGeneration,
+    ) -> Option<nervix_models::WasmStateGeneration> {
+        if self.owner.node.kind != ModelKind::WasmProcessor {
+            return None;
+        }
+        match wasm_generation {
+            BranchWasmGeneration::Begun(generation) => Some(generation),
+            BranchWasmGeneration::Recorded => {
+                self.recorded_own_wasm_generation(runtime, domain, key, incarnation)
+            }
+            BranchWasmGeneration::AtLeast(known) => {
+                known.max(self.recorded_own_wasm_generation(runtime, domain, key, incarnation))
+            }
+        }
+    }
+
+    fn recorded_own_wasm_generation(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        key: &Option<BranchKey>,
+        incarnation: u64,
+    ) -> Option<nervix_models::WasmStateGeneration> {
+        let (Some(parametrizer), Some(key)) = (self.parametrizer.as_ref(), key.as_ref()) else {
+            return None;
+        };
+        runtime.recorded_branch_wasm_generation(
+            domain,
+            parametrizer,
+            self.owner.unit,
+            key,
+            incarnation,
+            &ModelName::from(&self.owner.node.identifier),
+        )
+    }
+
     /// Prepare every inferencer's shared definition: its output schema and, for an inferencer
     /// that declares `STATE`, the initial generation every new branch starts from.
     pub(super) async fn prepare_inferencers(
@@ -1131,8 +1200,11 @@ impl BranchTemplate {
         domain: &DomainName,
         key: Option<BranchKey>,
         incarnation: u64,
+        wasm_generation: BranchWasmGeneration,
         opening: &RetainedStateOpening,
     ) -> error_stack::Result<BranchLaneRuntime, ProcessorTemplateError> {
+        let own_wasm_generation =
+            self.own_wasm_generation(runtime, domain, &key, incarnation, wasm_generation);
         let delivery_lifetime = CancellationToken::new();
         // The branch's work, its deliveries to other nodes included, reserves through its unit's
         // executor, bound to the unit's quiesce scope.
@@ -1178,6 +1250,7 @@ impl BranchTemplate {
                         unit: self.owner.unit,
                         key: &key,
                         incarnation,
+                        own_wasm_generation,
                         work: work.as_ref(),
                     },
                     &self.revision,
@@ -1398,6 +1471,7 @@ mod tests {
                     unit: Unit::SINGLE,
                     key: &None,
                     incarnation: 1,
+                    own_wasm_generation: None,
                     work: None,
                 },
                 &revision,
@@ -1508,6 +1582,7 @@ mod tests {
                     unit: Unit::SINGLE,
                     key: &None,
                     incarnation: 1,
+                    own_wasm_generation: None,
                     work: None,
                 },
                 &ProcessorPlanRevision::new(),
@@ -1670,6 +1745,7 @@ mod tests {
             &domain,
             None,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -1801,6 +1877,7 @@ mod tests {
                     unit: Unit::SINGLE,
                     key: &None,
                     incarnation: 1,
+                    own_wasm_generation: None,
                     work: None,
                 },
                 &revision,

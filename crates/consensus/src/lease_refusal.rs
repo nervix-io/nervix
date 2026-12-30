@@ -308,7 +308,7 @@ mod tests {
             ownership_transition: None,
             wasm_state_generations: None,
             wasm_state_reset: reset,
-            wasm_state_recoveries: None,
+            wasm_state_recovery: None,
         };
         let inputs = StateMachineData::default().domain_planning_inputs(&domain);
         ConsensusCommand::ChangeDomainSchedule {
@@ -337,6 +337,7 @@ mod tests {
             request.clone(),
             WasmStateResetScope::AllBranches,
             WasmStateResetReason::Transaction,
+            nervix_models::WasmStateGeneration::FIRST,
         );
         assert_eq!(
             NamedWrite::for_proposal(&guest_state_change(Some(reset.clone()))),

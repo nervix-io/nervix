@@ -67,6 +67,11 @@ snowflake_appends_window_seconds=20
 # runs for two. The CLI needs less than one to send a statement.
 snowflake_appends_overdue_age_ms=2000
 snowflake_appends_slow_age_ms=500
+# How long a change may wait for the records in motion, as ENTITY_GATE_DEADLINE and
+# DOMAIN_DRAIN_TIMEOUT. Up to sixteen records are in motion, each of them goes to both tables, and
+# every overdue insert holds the only request place for five seconds. So the wait can be longer than
+# the thirty seconds that both limits have by default. A STOP waits without a limit.
+snowflake_appends_change_limit=120s
 # External bounds, in seconds.
 snowflake_appends_destination_bound=120
 snowflake_appends_placement_bound=60
@@ -485,7 +490,9 @@ snowflake_appends_measure() {
 
 # Summarizes the endpoint's answer to every post into CASE_DIR/answers.json, by what the answer says
 # (endpoint-answers.jq). A refusal belongs to a STOP when the post ended after the STOP was requested
-# and began before the node it went to had completed one again. Each step that met posts is listed
+# and began before its node had completed a post sent since the START. Only a completed post's answer
+# proves that the node lets posts in again, not the moment the client began it: that post can reach
+# the node behind later ones that found the route still closed. Each step that met posts is listed
 # with how many the endpoint had let in and not answered yet: while a change was made, and at the
 # moment a stop began.
 snowflake_appends_answers() {
@@ -496,7 +503,7 @@ snowflake_appends_answers() {
         | def sequences($answer): [$posts[] | select(.answer == $answer) | .sequence] | sort;
         def serving_from($since):
             [$posts[] | select(.answer == "completed" and .started_ms >= $since)]
-            | group_by(.target) | map({key: .[0].target, value: (map(.started_ms) | min)}) | from_entries;
+            | group_by(.target) | map({key: .[0].target, value: (map(.at_ms) | min)}) | from_entries;
         [$steps | to_entries[] | select(.value.kind == "stop" or .value.kind == "end")
          | (first($steps[.key + 1:][] | select(.kind == "start")) // null) as $start
          | {from_ms: .value.requested_ms,
@@ -671,10 +678,19 @@ snowflake_appends_start_destination() {
         || snowflake_appends_fail setup 'the Snowflake tables could not be created; see snowflake-appends/provision.log'
 }
 
+# Gives every change the time that the records in motion can take.
+snowflake_appends_raise_limits() {
+    local case_dir="$1"
+    cli_command "ALTER CLUSTER SET ENTITY_GATE_DEADLINE = ${snowflake_appends_change_limit}, DOMAIN_DRAIN_TIMEOUT = ${snowflake_appends_change_limit};" \
+        >"${case_dir}/limits.txt" 2>&1 \
+        || snowflake_appends_fail product "ENTITY_GATE_DEADLINE and DOMAIN_DRAIN_TIMEOUT could not be set to ${snowflake_appends_change_limit}; see snowflake-appends/limits.txt"
+}
+
 snowflake_appends_install() {
     local case_dir="$1"
     phase 'snowflake appends: install the graph'
     failure_category=product
+    snowflake_appends_raise_limits "${case_dir}"
     cli_command "CREATE UNPACED DOMAIN ${snowflake_appends_domain};" >"${case_dir}/create-domain.txt" 2>&1 \
         || snowflake_appends_fail product "the domain ${snowflake_appends_domain} could not be created; see snowflake-appends/create-domain.txt"
     snowflake_appends_cli "CREATE RESOURCE ${snowflake_appends_resource};" >"${case_dir}/create-resource.txt" 2>&1 \

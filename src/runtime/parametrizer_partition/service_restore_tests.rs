@@ -71,6 +71,11 @@ async fn a_failed_change_puts_every_partition_service_back_without_a_gap() {
             "the service of {:?} is the one from before the change",
             service.subject.unit
         );
+        assert!(
+            !service.is_superseded(),
+            "the restored service of {:?} is active again and no longer superseded",
+            service.subject.unit
+        );
         assert!(readable(service.subject.unit));
     }
     assert!(!readable(added), "the partition the change added is gone");

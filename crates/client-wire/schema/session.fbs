@@ -2377,12 +2377,19 @@ table NoDeclaredLimit {
 }
 union HoldingLimit { DeclaredLimit, NoDeclaredLimit }
 
+/// A unit holds it once, whatever it serves.
+table HeldPerUnit {}
+/// A unit holds it for each branch of the parametrizer it serves.
+table HeldPerBranch { parametrizer: string (required); }
+/// A unit holds it for each partition of the parametrizer it reads, whatever branches it has.
+table HeldPerPartition { parametrizer: string (required); }
+/// How often one unit of a graph node holds something.
+union HeldPer { HeldPerUnit, HeldPerBranch, HeldPerPartition }
+
 /// One thing a graph node holds in memory between the batches it works on.
 table PlannedHolding {
   kind: PlannedHoldingKind (required);
-  /// The parametrizer for each of whose branches a unit holds this. Absent when a unit holds it
-  /// once, whatever it serves.
-  for_each_branch_of: string;
+  per: HeldPer (required);
   /// The most one piece takes.
   limit: HoldingLimit (required);
 }
@@ -2406,6 +2413,12 @@ table ServedBranches {
   branches: ulong;
 }
 
+/// How many partitions of one parametrizer a unit reads.
+table ReadPartitions {
+  parametrizer: string (required);
+  partitions: ulong;
+}
+
 /// How many units of a range one server runs.
 table UnitsOnServer {
   server: string (required);
@@ -2415,11 +2428,15 @@ table UnitsOnServer {
   added: ulong;
 }
 
-/// Consecutive units that serve the same number of branches, so each of them is planned alike.
+/// Consecutive units that serve the same number of branches and read the same number of partitions,
+/// so each of them is planned alike.
 table PlannedUnitRun {
   range: PlannedUnitRange (required);
   /// In strictly ascending parametrizer order.
   branches: [ServedBranches] (required);
+  /// Of each parametrizer the node holds something for each partition of, in strictly ascending
+  /// parametrizer order.
+  partitions: [ReadPartitions] (required);
   /// The servers that run these units, in strictly ascending server order. Several of them run the
   /// same unit when it is one that every server runs. Units no server runs are missing here.
   servers: [UnitsOnServer] (required);
@@ -2435,8 +2452,8 @@ table ScheduledUnits {
 table UnitsAwaitingPartitions {
   /// How many units the node runs as, when its statement fixes that. Non-zero.
   units: ulong = null;
-  /// The MAX BRANCHES of each parametrizer the node works with, in strictly ascending parametrizer
-  /// order.
+  /// The MAX BRANCHES of each parametrizer whose branches the node's plan counts, in strictly
+  /// ascending parametrizer order.
   branches: [ServedBranches] (required);
 }
 union PlannedUnits { ScheduledUnits, UnitsAwaitingPartitions }

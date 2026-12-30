@@ -8,7 +8,7 @@ use http::StatusCode;
 use nervix_models::ExternalErrorCode;
 use nervix_primitives::sync::StdArc;
 use nervix_test_environment::snowflake::ScriptedReply;
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 use uuid::Uuid;
 
 use super::*;
@@ -481,6 +481,37 @@ async fn a_table_is_checked_by_three_read_only_statements() {
     assert_eq!(
         description,
         r#"DESCRIBE TABLE "LAB"."PUBLIC"."Measurements""#
+    );
+}
+
+/// Snowflake gives a long result in parts, and a table of many columns has one.
+#[nervix_primitives::test]
+async fn a_table_whose_lookups_come_in_parts_is_read_whole() {
+    let mut replies = vec![autocommit("true")];
+    for (columns, rows) in [
+        (FACTS.as_slice(), readings().fact_rows()),
+        (DESCRIPTION.as_slice(), readings().description_rows()),
+    ] {
+        let (first, others) = rows.split_at(1);
+        let answer = result(columns, first, &vec![1; others.len()]);
+        replies.push(ScriptedReply::json(StatusCode::OK, answer));
+        for row in others {
+            let part = json!({"data": [row]});
+            replies.push(ScriptedReply::json(StatusCode::OK, part));
+        }
+    }
+    let account = TestAccount::answering(replies).await;
+    let plan = look_up(&account)
+        .await
+        .expect("the table takes every value");
+    assert_eq!(plan, check(&readings(), &values()).expect("the same table"));
+    let mut methods = Vec::new();
+    for request in account.requests() {
+        methods.push(request.method);
+    }
+    assert_eq!(
+        methods,
+        ["POST", "POST", "GET", "GET", "POST", "GET", "GET"]
     );
 }
 

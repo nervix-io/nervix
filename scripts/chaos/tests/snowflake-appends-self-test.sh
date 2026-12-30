@@ -280,6 +280,16 @@ snowflake_appends_placed "${tmp_dir}" nervix-3 || fail 'two emitters that are re
 printf 'emitter\nowner: node-3\nstatus: PENDING\n' >"${tmp_dir}/describe.txt"
 ! snowflake_appends_placed "${tmp_dir}" nervix-3 || fail 'an emitter that is not ready counts as placed'
 
+cli_command() {
+    printf '%s\n' "$1" >>"${tmp_dir}/cluster-statements.txt"
+}
+snowflake_appends_raise_limits "${tmp_dir}"
+[[ "$(<"${tmp_dir}/cluster-statements.txt")" == \
+    'ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 120s, DOMAIN_DRAIN_TIMEOUT = 120s;' ]] \
+    || fail 'a change does not get the time that the records in motion can take'
+((snowflake_appends_statement_bound > ${snowflake_appends_change_limit%s})) \
+    || fail 'the run gives up on a change before the change gives up on the records in motion'
+
 # --- The summary of the inserts ------------------------------------------------------------------
 
 endpoint_statement_read_ledger() {
@@ -411,10 +421,11 @@ planned() {
     post 4 nervix-2:8080 1950 2090 200 "${completed}"
     # A refusal that ended before the STOP was requested belongs to none.
     post 5 nervix-1:8080 1500 1510 503 "${suspended}"
-    # Node 1 serves again with post 7, and node 2 with post 12.
+    # The answers to posts 7 and 12 prove that nodes 1 and 2 let posts in again. Post 18 began after
+    # post 7, but it can have reached node 1 first.
     post 6 nervix-1:8080 2150 2160 404 null
     post 7 nervix-1:8080 2400 2500 200 "${completed}"
-    post 8 nervix-1:8080 2450 2460 503 "${suspended}"
+    post 8 nervix-1:8080 2501 2510 503 "${suspended}"
     post 9 nervix-1:8080 2080 2150 400 "${failed}"
     post 10 nervix-2:8080 2090 2290 503 "${interrupted}"
     post 11 nervix-2:8080 2450 2460 503 null
@@ -425,13 +436,14 @@ planned() {
     post 16 nervix-2:8080 2950 3100 200 "${completed}"
     # No START follows the last STOP.
     post 17 nervix-1:8080 4050 4060 503 "${suspended}"
-    printf '{"kind":"posts_finished","worker":0,"posted":17}\n'
+    post 18 nervix-1:8080 2450 2460 404 null
+    printf '{"kind":"posts_finished","worker":0,"posted":18}\n'
 } >"${case_dir}/posts.ndjson"
 snowflake_appends_answers "${case_dir}"
-jq -e '.posts == 17 and .completed == [1, 2, 3, 4, 7, 12, 16] and .refused == [5, 6, 8, 11, 17]
+jq -e '.posts == 18 and .completed == [1, 2, 3, 4, 7, 12, 16] and .refused == [5, 6, 8, 11, 17, 18]
        and .failed == [9] and .unknown == [10] and .unanswered == [13]
        and (.unexpected | map({sequence, status})) == [{sequence: 14, status: 500}, {sequence: 15, status: 503}]
-       and .by_answer == {completed: 7, refused: 5, failed: 1, unknown: 1, unanswered: 1, unexpected: 2}
+       and .by_answer == {completed: 7, refused: 6, failed: 1, unknown: 1, unanswered: 1, unexpected: 2}
        and .refused_outside_stop == [5, 8]
        and .in_hand == [{step: 1, posts: 1, longest_ms: 200}, {step: 2, posts: 3, longest_ms: 200},
                         {step: 4, posts: 1, longest_ms: 150}]' \

@@ -43,7 +43,7 @@ nothing, and no change is refused for its figure. What a node's graphs may reall
 | Relay with materialized state | The last row of each branch | Nothing |
 | Ingestor | What each route gathers for a branch | The route's `MAX BATCH SIZE` |
 | | What `ON QUIESCE BUFFER` keeps during a pause, once for each instance | `MAX SIZE` |
-| Reingestor | What `COLLECT FOR` gathers from each input relay for a branch | Its `MAX BATCH SIZE` |
+| Reingestor | What `COLLECT FOR` gathers from each input relay, all branches together | Its `MAX BATCH SIZE` |
 | | What each route gathers for a branch: once for each input relay, and once more where their rows meet | The route's `MAX BATCH SIZE` |
 | Processor | What `COLLECT FOR` gathers from each input relay for a branch | Its `MAX BATCH SIZE` |
 | | The input of each branch that waits for [`REQUIRED WAIT`](processors.md#materialized-relay-state) state | Nothing |
@@ -58,7 +58,7 @@ nothing, and no change is refused for its figure. What a node's graphs may reall
 | | The linear memory of each branch's guest | `MAX MEMORY` |
 | | The tables of each branch's guest | `MAX TABLE ELEMENTS`, one pointer for each |
 | | Two [saves](wasm-state.md#the-save) of each branch's guest: the newest, and the one being written | `MAX MEMORY` for each |
-| Emitter | What `COLLECT FOR` gathers from each input relay for a branch | Its `MAX BATCH SIZE` |
+| Emitter | What `COLLECT FOR` gathers from each input relay, all branches together: once for each instance, or once for each partition an instance reads under `INSTANCES <n>` | Its `MAX BATCH SIZE` |
 | | The batch it is about to publish, once for each instance | The emitter's `MAX BATCH SIZE` |
 | | The rows its error arms read, once for each instance | The emitter's `MAX BATCH SIZE` |
 | Error arms of a route or an emitter | What each `SEND TO` gathers for a branch of the relay it names | The `MAX BATCH SIZE` of the route or the emitter |
@@ -66,8 +66,11 @@ nothing, and no change is refused for its figure. What a node's graphs may reall
 
 A graph node that is `UNPARAMETRIZED` holds each of these once instead of once for each branch.
 
-Three of these in more detail:
+Four of these in more detail:
 
+- `COLLECT FOR 100ms MAX BATCH SIZE 8MiB` on a relay with 2,000 branches is planned as 16,000 MiB for a
+  junction and as 8 MiB for an emitter. A processor collects the input of every branch on its own, a
+  reingestor and an emitter that of a whole relay.
 - The rows of a reorderer wait for their turn in the route's buffer. They leave in order after
   `MAX TIME` or when the route flushes, whichever comes first, so the route's `MAX BATCH SIZE` limits
   them.
@@ -163,6 +166,11 @@ Take a deduplicator that is planned to hold 2 MiB for each branch. With
 `PARTITIONS 2 MAX BRANCHES 2000` each partition serves 1,000 branches and is planned to hold 2,000 MiB,
 4,000 MiB in all. With `PARTITIONS 4` each partition is planned to hold 1,000 MiB, still 4,000 MiB in
 all. Where the partitions do not divide `MAX BRANCHES` evenly, the first ones serve one branch more.
+
+What an emitter collects does not grow with the branches. Under `INSTANCES <n>` it grows with the
+partitions, because an instance collects each partition it reads on its own. With `PARTITIONS 5`,
+`INSTANCES 2` and `COLLECT FOR 1s MAX BATCH SIZE 1MiB`, the first instance reads three partitions and is
+planned to collect 3 MiB, the second one reads two and is planned to collect 2 MiB.
 
 While a parametrizer moves to another partition count, the partitions of the former count still run
 and hold their branches. Each stays planned with the share it had.
@@ -308,6 +316,10 @@ broker reports it, the total is known and the figure of each partition is not. T
 warning: an input has not reported its partitions yet, so what each partition is planned to hold is pending
   ingestor orders: 6000MiB in all, by its MEMORY REQUEST
 ```
+
+What a graph node holds once for each partition, such as the batches of a relay or the input an emitter
+with several instances collects, has no total before that. Its figure counts one partition and reads
+`at least`.
 
 A graph node without any limit has no total to show and reads `nothing limits what it can hold`. One
 that holds nothing yet, such as a relay nobody writes to, is left out.

@@ -440,6 +440,7 @@ pub(super) fn branch_lifecycle_snapshot(
             key: key.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1),
             incarnation: 1,
+            wasm: nervix_models::BranchWasmStates::none(),
             claimed_in: None,
         });
     }

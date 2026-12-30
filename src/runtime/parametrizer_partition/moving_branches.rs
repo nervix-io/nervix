@@ -154,6 +154,7 @@ impl BranchTableView {
     /// less. It can leave as soon as this table is in place, and is noted again then. So a note that
     /// an owner's answer ends is never one that was made after the owner was asked.
     pub(super) fn in_place_of(mut self, replaced: &Self) -> Self {
+        self = self.adopting_parts(replaced);
         let Some(known) = &replaced.departures else {
             return self;
         };

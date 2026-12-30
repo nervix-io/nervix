@@ -152,6 +152,7 @@ pub(super) fn hear(
             key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation,
             kind,
+            wasm: BranchWasmStates::none(),
         }],
     };
     service.publish(&publication, &runtime.former_views(service))

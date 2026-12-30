@@ -9,7 +9,7 @@ use meticulous::ResultExt as _;
 use nervix_models::{
     ClusterNodeIncarnation, HeldMemoryReport, HeldPer, HoldingLimit, Measured, MemoryRequest,
     ModelKind, ModelName, NodeMemoryPlanParts, NodeMemoryReading, NodePlacement, NodeRef,
-    PlannedHolding, PlannedHoldingKind, PlannedUnitRun, RelayName, RunningCopies, ScheduledUnit,
+    ParametrizerName, PlannedHolding, PlannedHoldingKind, RelayName, RunningCopies, ScheduledUnit,
     Timestamp, UnitsOnServer, UnlimitedHolding,
 };
 use nonzero_ext::nonzero;
@@ -42,7 +42,7 @@ fn placed(units: impl IntoIterator<Item = (Unit, &'static str)>) -> NodePlacemen
             ownership_transition: None,
             wasm_state_generations: None,
             wasm_state_reset: None,
-            wasm_state_recoveries: None,
+            wasm_state_recovery: None,
         };
         placement.units.insert(unit, scheduled);
     }
@@ -68,6 +68,7 @@ fn run(
             .map(|count| (by_tenant(), count))
             .into_iter()
             .collect(),
+        partitions: BTreeMap::new(),
         servers: on_servers,
     }
 }
@@ -161,6 +162,49 @@ fn orders() -> NodeMemoryPlan {
         },
     })
     .assured("the plan counts the branches it names")
+}
+
+/// An emitter with two instances for the three partitions of its input. An instance collects 1 MiB
+/// for each partition it reads and sends at 512 KiB.
+fn sender() -> NodeMemoryPlan {
+    let relay = RelayName::parse("orders").assured("the test relay is an accepted literal");
+    let reads = |instance: u64, partitions: u64, name: &str| PlannedUnitRun {
+        partitions: BTreeMap::from([(by_tenant(), partitions)]),
+        ..run(
+            PlannedUnitRange::Instances {
+                first: instance,
+                last: instance,
+            },
+            None,
+            &[(name, nonzero!(1u64))],
+        )
+    };
+    NodeMemoryPlan::new(NodeMemoryPlanParts {
+        node: node(ModelKind::Emitter, "sender"),
+        request: None,
+        copies: RunningCopies {
+            parametrizers: BTreeSet::new(),
+            outside_branches: true,
+        },
+        holdings: vec![
+            PlannedHolding {
+                kind: PlannedHoldingKind::CollectedInput { relay },
+                per: HeldPer::Partition {
+                    parametrizer: by_tenant(),
+                },
+                limit: HoldingLimit::Bytes(MIB),
+            },
+            PlannedHolding {
+                kind: PlannedHoldingKind::Emission,
+                per: HeldPer::Unit,
+                limit: HoldingLimit::Bytes(MIB / 2),
+            },
+        ],
+        units: PlannedUnits::Scheduled {
+            runs: vec![reads(0, 2, "node-1"), reads(1, 1, "node-2")],
+        },
+    })
+    .assured("the plan counts the partitions it names")
 }
 
 /// Every series about planned memory in the text of one scrape of `name`, comments left out.
@@ -290,6 +334,36 @@ fn a_figure_without_every_limit_is_partial_and_the_next_scrape_forgets_it() {
              memory_class=\"host\",physical_node_id=\"node-1\"} 1048576000"
         ]
     );
+}
+
+#[test]
+fn an_instance_counts_the_partitions_it_reads_and_shows_no_branches() {
+    let mut placement = DomainPlacement::default();
+    let mut instances = Vec::new();
+    for (index, name) in [(0, "node-1"), (1, "node-2")] {
+        let unit = Unit::try_instance(index).expect("the instance is addressable");
+        instances.push((unit, name));
+    }
+    placement.place(node(ModelKind::Emitter, "sender"), placed(instances));
+    for (name, instance, bytes) in [("node-1", 0, 2_621_440), ("node-2", 1, 1_572_864)] {
+        let labels = format!(
+            "coverage=\"complete\",domain=\"shop\",instance=\"{instance}\",kind=\"emitter\",\
+             memory_class=\"host\",node=\"sender\",partition=\"-\",physical_node_id=\"{name}\""
+        );
+        assert_eq!(
+            scrape(&RuntimeMetrics::default(), name, &placement, &[sender()],),
+            [
+                format!(
+                    "nervix_domain_memory_planned_bytes{{coverage=\"complete\",domain=\"shop\",\
+                     memory_class=\"host\",physical_node_id=\"{name}\"}} {bytes}"
+                ),
+                format!("nervix_graph_node_maximum_memory_bytes{{{labels}}} {bytes}"),
+                format!(
+                    "nervix_graph_node_planned_memory_bytes{{basis=\"maximum\",{labels}}} {bytes}"
+                ),
+            ]
+        );
+    }
 }
 
 #[test]

@@ -2142,10 +2142,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/branch_ownership__properties__bolero_branch_ownership_messages_round_trip/corpus"
-domain_version = 8
+domain_version = 9
 features = []
 id = "branch-ownership-wire"
-invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, a follower's question whether the revision it holds, or none, is still the owner's and the owner's word that it is, follower progress, a table publication with the revision it follows and a replacement, the revision a follower holds or none, a page query on a reserved Commands stream, the refusal of an operation, one whose partition is moving to another node, and the refusal of a node that runs no graph."
+invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, a follower's question whether the revision it holds, or none, is still the owner's and the owner's word that it is, follower progress, a table publication with the revision it follows and a replacement, with each lifetime's WASM record, the revision a follower holds or none, a page query on a reserved Commands stream, the WASM generation and recovery requests with every admission and settlement answer, the refusal of an operation, one whose partition is moving to another node, and the refusal of a node that runs no graph."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -2157,7 +2157,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/branch_ownership__properties__bolero_damaged_branch_table_records_fail_typed/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "branch-table-records-malformed"
 invariant = "A change of a partition's table or a page of it whose encoded bytes were cut short or altered is refused with a typed error, or is read as a message the production codec then keeps bit for bit. It never panics, and a refused one gives back the memory it was read into."
@@ -3540,7 +3540,7 @@ corpus = "src/runtime/state_store/__fuzz__/runtime__state_store__wasm_properties
 domain_version = 37
 features = []
 id = "wasm-stored-checkpoints"
-invariant = "Stored checkpoint variants preserve complete bytes, revision, length and digest with fixed-size segmented headers; keys preserve complete typed placement and exact branch text, chunk-set projection preserves placement and revision with a cursor beyond every offset, and reset identity stays scoped to its selected branch."
+invariant = "Stored checkpoint variants preserve complete bytes, revision, length and digest with fixed-size segmented headers; keys preserve complete typed placement and exact branch text, chunk-set projection preserves placement and revision with a cursor beyond every offset, and a unit names exactly the generations it handed out since every branch's, a branch running its own one while the unit admits it."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"
@@ -3562,6 +3562,36 @@ package = "nervix-server"
 random_iterations = 256
 source = "src/runtime/state_store/wasm_properties.rs"
 test = "runtime::state_store::wasm_properties::bolero_malformed_stored_wasm_checkpoints_fail_within_bounds"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__wasm_guest_save_properties__bolero_guest_saves_seal_in_place_and_open_with_their_lifetime_and_bytes/corpus"
+domain_version = 1
+features = []
+id = "wasm-guest-saves"
+invariant = "A bounded guest save of no lifetime, the first, the last or any lifetime seals in place without moving the guest's bytes, equals the encoding of its owned record and opens to its exact lifetime and bytes."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/wasm_guest_save_properties.rs"
+test = "runtime::wasm_guest_save_properties::bolero_guest_saves_seal_in_place_and_open_with_their_lifetime_and_bytes"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__wasm_guest_save_properties__bolero_malformed_guest_saves_fail_typed_or_open_to_a_save_that_seals_alike/corpus"
+domain_version = 1
+features = []
+id = "wasm-guest-saves-malformed"
+invariant = "Arbitrary bytes read as a stored guest save fail with the typed decode refusal or open to a lifetime and guest bytes that seal and open again unchanged."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/wasm_guest_save_properties.rs"
+test = "runtime::wasm_guest_save_properties::bolero_malformed_guest_saves_fail_typed_or_open_to_a_save_that_seals_alike"
 test_target = "lib"
 
 [[target]]
@@ -3687,7 +3717,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__native_checkpoint_properties__bolero_streamed_lifecycle_preserves_complete_current_values/corpus"
-domain_version = 9
+domain_version = 10
 features = []
 id = "restore-native-lifecycle"
 invariant = "Streaming native lifecycle encoding preserves every current typed branch field including nested arrays, vector kinds and float bits, timestamp and incarnation in order."
@@ -3717,7 +3747,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__native_checkpoint_properties__bolero_captured_lifecycle_streams_its_complete_archive_record/corpus"
-domain_version = 10
+domain_version = 11
 features = []
 id = "backup-native-lifecycle"
 invariant = "A stored native lifecycle streams the archive record of every branch's typed key, nested arrays, vector kinds and float bits, last ingestion and incarnation in LRU order, with its revision and identity."
@@ -3867,7 +3897,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 183
+domain_version = 185
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including each domain's Models with their parametrizer partition epochs and the record of each of its units with its Raft owner revision, completed transaction drop publications, the memory plan of each planned step, the memory warnings of a finished command and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field. Complete user access status, credential publications, user access dispositions, and original password-change evidence survive recovery. Each node's physical memory claim survives the same recovery."
@@ -3882,7 +3912,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 183
+domain_version = 185
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged. User records carry their access status, credential revision, and optional change reference. The state decoder also validates the current node memory claim."
@@ -3897,7 +3927,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 184
+domain_version = 186
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for. Proposals record actor credential revisions, targets, access statuses, and prepared replacement credentials. Node publication keeps the complete physical memory claim. A planned step keeps its complete memory plan and a finished command its memory warnings."
@@ -3912,7 +3942,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 162
+domain_version = 164
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record. Malformed records use the current credential-replacement and user-access log shapes. Node publication uses the current physical memory shape."
@@ -4032,10 +4062,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/state_store/__fuzz__/runtime__state_store__snapshot_properties__bolero_runtime_state_snapshots_restore_every_stored_value/corpus"
-domain_version = 46
+domain_version = 47
 features = []
 id = "runtime-state-snapshots"
-invariant = "Kafka offsets and applied-start generation, branch lifecycles with activity, incarnations, optional claimed-in partition epoch, the partition transition they were stored in, the copy each branch was claimed with, and any branches the partition owner already gave away, deduplicator keyspaces with the incarnation of their branch, bit for bit in arrival order, and branch-aggregated metrics restore every stored value through their codecs and the inline checkpoint envelope. Deduplicator checkpoints also preserve nested key parts and exact F32 bits. A branch lifecycle encoded into a buffer of its measured size stays within that measure and equals its ordinary encoding byte for byte."
+invariant = "Kafka offsets and applied-start generation, branch lifecycles with activity, incarnations, WASM state records, optional claimed-in partition epoch, the partition transition they were stored in, the copy each branch was claimed with, and any branches the partition owner already gave away, deduplicator keyspaces with the incarnation of their branch, bit for bit in arrival order, and branch-aggregated metrics restore every stored value through their codecs and the inline checkpoint envelope. Deduplicator checkpoints also preserve nested key parts and exact F32 bits. A branch lifecycle encoded into a buffer of its measured size stays within that measure and equals its ordinary encoding byte for byte."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-server"
@@ -4047,7 +4077,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/state_store/__fuzz__/runtime__state_store__snapshot_properties__bolero_malformed_runtime_state_snapshots_fail_typed/corpus"
-domain_version = 12
+domain_version = 15
 features = []
 id = "runtime-state-snapshots-malformed"
 invariant = "Arbitrary bytes read as any snapshot payload free every decoding allocation and fail with that kind's typed decode failure or restore a value that stores back to the same payload."
@@ -8457,10 +8487,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/memory_plan/__fuzz__/memory_plan__tests__bolero_memory_plans_and_warnings_keep_every_part/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "client-wire-memory-plan"
-invariant = "The assessment of a planned step keeps every graph node's request, copies, holdings with their limits or the reason they have none, unit runs with their branches and servers, or its unknown partitions, every server's room or the reason it is not known, and every crowded parametrizer. A command outcome keeps every memory warning with its full-width figures."
+invariant = "The assessment of a planned step keeps every graph node's request, copies, holdings with their limits or the reason they have none, unit runs with their branches, the partitions they read and their servers, or its unknown partitions, every server's room or the reason it is not known, and every crowded parametrizer. A command outcome keeps every memory warning with its full-width figures."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-client-wire"
@@ -8472,7 +8502,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/memory_plan/__fuzz__/memory_plan__tests__bolero_damaged_memory_plan_frames_are_refused_or_keep_a_canonical_plan/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "client-wire-memory-plan-malformed"
 invariant = "A damaged reply frame with the memory plan of a transaction and every memory warning, and arbitrary bytes, are refused with a typed error or decode, and a plan and warnings that decode are ones the encoder writes and reads back as themselves."
@@ -8831,21 +8861,6 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "crates/connectors/bigquery/src/__fuzz__/encode__tests__bolero_bigquery_first_request_sizer_matches_prost_encoded_len/corpus"
-domain_version = 1
-features = []
-id = "bigquery-first-request-sizer"
-invariant = "FirstRequestSizer predicts the exact prost::Message::encoded_len of every first AppendRowsRequest carrying write_stream, writer_schema, and 1..=16 serialized rows of bounded sizes without over- or under-counting a single byte."
-manifest = "Cargo.toml"
-max_input_bytes = 256
-package = "nervix-connector-bigquery"
-random_iterations = 256
-source = "crates/connectors/bigquery/src/encode.rs"
-test = "encode::tests::bolero_bigquery_first_request_sizer_matches_prost_encoded_len"
-test_target = "lib"
-
-[[target]]
-case_timeout_seconds = 10
 corpus = "crates/connectors/elasticsearch/src/__fuzz__/document__tests__bolero_create_size_equals_the_encoded_json_lines/corpus"
 domain_version = 1
 features = []
@@ -8857,21 +8872,6 @@ package = "nervix-connector-elasticsearch"
 random_iterations = 128
 source = "crates/connectors/elasticsearch/src/document.rs"
 test = "document::tests::bolero_create_size_equals_the_encoded_json_lines"
-test_target = "lib"
-
-[[target]]
-case_timeout_seconds = 10
-corpus = "crates/connectors/bigquery/src/__fuzz__/errors__tests__bolero_bigquery_row_errors_validation_enforces_strict_bounds/corpus"
-domain_version = 1
-features = []
-id = "bigquery-row-errors-validation"
-invariant = "BigQuery row_errors validation returns Some only when non-empty and every index is in 0..batch_len without duplicates, and otherwise returns None so malformed indices never manufacture row rejections."
-manifest = "Cargo.toml"
-max_input_bytes = 128
-package = "nervix-connector-bigquery"
-random_iterations = 256
-source = "crates/connectors/bigquery/src/errors.rs"
-test = "errors::tests::bolero_bigquery_row_errors_validation_enforces_strict_bounds"
 test_target = "lib"
 
 [[target]]
@@ -8947,21 +8947,6 @@ package = "nervix-connector-snowflake"
 random_iterations = 256
 source = "crates/connectors/snowflake/src/statement/column_type.rs"
 test = "statement::column_type::tests::bolero_any_other_text_is_refused_as_a_type"
-test_target = "lib"
-
-[[target]]
-case_timeout_seconds = 10
-corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_bigquery_table_emitter_plan/corpus"
-domain_version = 1
-features = []
-id = "bigquery-table-emitter-plan"
-invariant = "A BigQuery table emitter start plan keeps the exact client, table name, batch limits, reopen policy, and ordered column bindings."
-manifest = "Cargo.toml"
-max_input_bytes = 1024
-package = "nervix-server"
-random_iterations = 256
-source = "src/runtime/emitter_connectors/plan_properties.rs"
-test = "runtime::emitter_connectors::plan_properties::bolero_bigquery_table_emitter_plan"
 test_target = "lib"
 
 [[target]]
@@ -9052,4 +9037,49 @@ package = "nervix-server"
 random_iterations = 256
 source = "src/runtime/emitter_connectors/plan_properties.rs"
 test = "runtime::emitter_connectors::plan_properties::bolero_snowflake_table_emitter_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/bigquery/src/__fuzz__/encode__tests__bolero_bigquery_first_request_sizer_matches_prost_encoded_len/corpus"
+domain_version = 1
+features = []
+id = "bigquery-first-request-sizer"
+invariant = "FirstRequestSizer predicts the exact prost::Message::encoded_len of every first AppendRowsRequest carrying write_stream, writer_schema, and 1..=16 serialized rows of bounded sizes without over- or under-counting a single byte."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-connector-bigquery"
+random_iterations = 256
+source = "crates/connectors/bigquery/src/encode.rs"
+test = "encode::tests::bolero_bigquery_first_request_sizer_matches_prost_encoded_len"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/bigquery/src/__fuzz__/errors__tests__bolero_bigquery_row_errors_validation_enforces_strict_bounds/corpus"
+domain_version = 1
+features = []
+id = "bigquery-row-errors-validation"
+invariant = "BigQuery row_errors validation returns Some only when non-empty and every index is in 0..batch_len without duplicates, and otherwise returns None so malformed indices never manufacture row rejections."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-connector-bigquery"
+random_iterations = 256
+source = "crates/connectors/bigquery/src/errors.rs"
+test = "errors::tests::bolero_bigquery_row_errors_validation_enforces_strict_bounds"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_bigquery_table_emitter_plan/corpus"
+domain_version = 1
+features = []
+id = "bigquery-table-emitter-plan"
+invariant = "A BigQuery table emitter start plan keeps the exact client, table name, batch limits, reopen policy, and ordered column bindings."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_bigquery_table_emitter_plan"
 test_target = "lib"

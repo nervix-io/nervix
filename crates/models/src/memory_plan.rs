@@ -88,6 +88,15 @@ impl PlannedMemory {
         self.with_bytes(bytes, other.is_partial())
     }
 
+    /// This figure at least once, while nobody knows how many times more. Nothing stays nothing,
+    /// however often it is held.
+    fn at_least_once(self) -> Self {
+        if self == Self::NOTHING {
+            return Self::NOTHING;
+        }
+        self.plus(Self::AtLeast(0))
+    }
+
     /// This figure for each of `copies`. None at all hold nothing, whatever one could hold.
     pub fn times(self, copies: u64) -> Self {
         if copies == 0 {
@@ -250,6 +259,8 @@ pub enum HeldPer {
     Unit,
     /// Once for each branch of `parametrizer` the unit serves.
     Branch { parametrizer: ParametrizerName },
+    /// Once for each partition of `parametrizer` the unit reads, whatever branches it has.
+    Partition { parametrizer: ParametrizerName },
 }
 
 /// Why no declared limit bounds a holding.
@@ -458,7 +469,8 @@ pub struct UnitsOnServer {
     pub added: u64,
 }
 
-/// Consecutive units that serve the same number of branches, so each of them is planned alike.
+/// Consecutive units that serve as many branches and read as many partitions, so each of them is
+/// planned alike.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -467,6 +479,9 @@ pub struct PlannedUnitRun {
     /// The most branches one of these units serves of each parametrizer the node works with. An
     /// emitter instance that no partition is dealt to serves none.
     pub branches: BTreeMap<ParametrizerName, u64>,
+    /// How many partitions one of these units reads of each parametrizer the node holds something
+    /// for each partition of. An emitter instance that no partition is dealt to reads none.
+    pub partitions: BTreeMap<ParametrizerName, u64>,
     /// The servers that run these units. Several of them run the same unit when it is one that
     /// every server runs.
     pub servers: BTreeMap<ClusterNodeName, UnitsOnServer>,
@@ -500,6 +515,14 @@ impl PlannedUnitRun {
             }
         }
         None
+    }
+
+    /// What one of these units serves.
+    fn served(&self) -> ServedParametrizers<'_> {
+        ServedParametrizers {
+            branches: &self.branches,
+            partitions: Some(&self.partitions),
+        }
     }
 
     /// How many units the range holds.
@@ -540,9 +563,9 @@ pub enum PlannedUnits {
     /// The units the schedule holds, in order. A run ends only where the share of one of the node's
     /// parametrizers changes, so the runs are few however many units there are.
     Scheduled { runs: Vec<PlannedUnitRun> },
-    /// Which branches each unit serves is known only once the input reports how many partitions it
-    /// has. Until then only the branches all of them serve together are known: each parametrizer's
-    /// `MAX BRANCHES`.
+    /// Which partitions and branches each unit serves is known only once the input reports how many
+    /// partitions it has. Until then only the branches all of them serve together are known: each
+    /// parametrizer's `MAX BRANCHES`.
     AwaitingPartitions {
         /// How many units the node runs as, when its statement fixes that.
         units: Option<NonZeroU64>,
@@ -550,29 +573,35 @@ pub enum PlannedUnits {
     },
 }
 
+/// What units serve of the parametrizers a plan counts by.
+struct ServedParametrizers<'plan> {
+    branches: &'plan BTreeMap<ParametrizerName, u64>,
+    /// Absent while the input has yet to report how many there are.
+    partitions: Option<&'plan BTreeMap<ParametrizerName, u64>>,
+}
+
 /// What units hold or are requested, apart by how often it counts.
 struct UnitMemory {
     /// Once for each unit, whatever it serves.
     once: PlannedMemory,
-    /// For all the branches served.
-    for_branches: PlannedMemory,
+    /// For all the branches and all the partitions served.
+    for_served: PlannedMemory,
 }
 
 impl UnitMemory {
-    /// What one unit comes to that serves all of these branches.
+    /// What one unit comes to that serves all of it.
     fn of_one_unit(&self) -> PlannedMemory {
-        self.once.plus(self.for_branches)
+        self.once.plus(self.for_served)
     }
 
-    /// What `units` units come to that serve these branches between them. While their number is not
-    /// known, what each of them holds once is counted for one, and there may be more.
+    /// What `units` units come to that serve it between them. While their number is not known, what
+    /// each of them holds once is counted for one, and there may be more.
     fn of_units(&self, units: Option<NonZeroU64>) -> PlannedMemory {
         let once = match units {
             Some(units) => self.once.times(units.get()),
-            None if self.once == PlannedMemory::NOTHING => PlannedMemory::NOTHING,
-            None => self.once.plus(PlannedMemory::AtLeast(0)),
+            None => self.once.at_least_once(),
         };
-        once.plus(self.for_branches)
+        once.plus(self.for_served)
     }
 }
 
@@ -584,6 +613,14 @@ pub enum MemoryPlanError {
         .node.kind.keyword_phrase(), .node.identifier
     )]
     BranchesMissing {
+        node: NodeRef,
+        parametrizer: ParametrizerName,
+    },
+    #[error(
+        "the memory plan of {} '{}' names parametrizer '{parametrizer}' without its partitions",
+        .node.kind.keyword_phrase(), .node.identifier
+    )]
+    PartitionsMissing {
         node: NodeRef,
         parametrizer: ParametrizerName,
     },
@@ -666,7 +703,8 @@ where
 
 impl NodeMemoryPlanParts {
     /// Why these parts describe no plan, when they do not. Every unit of a plan can be counted and
-    /// gives the branches of every parametrizer the plan names, so each of its figures is defined.
+    /// gives the branches and the partitions of every parametrizer the plan counts by them, so each
+    /// of its figures is defined.
     fn refusal(&self) -> Option<MemoryPlanError> {
         match &self.units {
             PlannedUnits::Scheduled { runs } => {
@@ -675,6 +713,9 @@ impl NodeMemoryPlanParts {
                         return Some(refusal);
                     }
                     if let Some(refusal) = self.branches_refusal(&run.branches) {
+                        return Some(refusal);
+                    }
+                    if let Some(refusal) = self.partitions_refusal(&run.partitions) {
                         return Some(refusal);
                     }
                 }
@@ -700,6 +741,24 @@ impl NodeMemoryPlanParts {
         for parametrizer in named {
             if !branches.contains_key(parametrizer) {
                 return Some(MemoryPlanError::BranchesMissing {
+                    node: self.node.clone(),
+                    parametrizer: parametrizer.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    /// The first parametrizer a holding counts the partitions of that `partitions` leaves out.
+    fn partitions_refusal(
+        &self,
+        partitions: &BTreeMap<ParametrizerName, u64>,
+    ) -> Option<MemoryPlanError> {
+        for holding in &self.holdings {
+            if let HeldPer::Partition { parametrizer } = &holding.per
+                && !partitions.contains_key(parametrizer)
+            {
+                return Some(MemoryPlanError::PartitionsMissing {
                     node: self.node.clone(),
                     parametrizer: parametrizer.clone(),
                 });
@@ -751,19 +810,30 @@ impl NodeMemoryPlan {
         }
     }
 
-    /// The most units hold that serve `branches`, as far as declared limits say.
-    fn held(&self, branches: &BTreeMap<ParametrizerName, u64>) -> UnitMemory {
+    /// The most units hold that serve `served`, as far as declared limits say.
+    fn held(&self, served: &ServedParametrizers<'_>) -> UnitMemory {
         let mut held = UnitMemory {
             once: PlannedMemory::NOTHING,
-            for_branches: PlannedMemory::NOTHING,
+            for_served: PlannedMemory::NOTHING,
         };
         for holding in &self.parts.holdings {
             let maximum = holding.maximum();
             match &holding.per {
                 HeldPer::Unit => held.once = held.once.plus(maximum),
                 HeldPer::Branch { parametrizer } => {
-                    let of_branches = maximum.times(Self::branches_of(branches, parametrizer));
-                    held.for_branches = held.for_branches.plus(of_branches);
+                    let of_branches =
+                        maximum.times(Self::branches_of(served.branches, parametrizer));
+                    held.for_served = held.for_served.plus(of_branches);
+                }
+                HeldPer::Partition { parametrizer } => {
+                    let of_partitions = match served.partitions {
+                        Some(partitions) => {
+                            maximum.times(Self::partitions_of(partitions, parametrizer))
+                        }
+                        // A parametrizer has at least one partition.
+                        None => maximum.at_least_once(),
+                    };
+                    held.for_served = held.for_served.plus(of_partitions);
                 }
             }
         }
@@ -782,51 +852,52 @@ impl NodeMemoryPlan {
         } else {
             PlannedMemory::NOTHING
         };
-        let mut for_branches = PlannedMemory::NOTHING;
+        let mut for_served = PlannedMemory::NOTHING;
         for parametrizer in &self.parts.copies.parametrizers {
             let of_branches = one_copy.times(Self::branches_of(branches, parametrizer));
-            for_branches = for_branches.plus(of_branches);
+            for_served = for_served.plus(of_branches);
         }
-        UnitMemory { once, for_branches }
+        UnitMemory { once, for_served }
     }
 
-    /// What is planned for units that serve `branches`: the request of each of the node's copies,
-    /// or the most they hold when the statement writes none.
-    fn planned_with(&self, branches: &BTreeMap<ParametrizerName, u64>) -> UnitMemory {
+    /// What is planned for units that serve `served`: the request of each of the node's copies, or
+    /// the most they hold when the statement writes none.
+    fn planned_with(&self, served: &ServedParametrizers<'_>) -> UnitMemory {
         match self.parts.request {
-            Some(request) => self.requested(request, branches),
-            None => self.held(branches),
+            Some(request) => self.requested(request, served.branches),
+            None => self.held(served),
         }
     }
 
     /// What `memory` comes to over all of the node's units.
-    fn over_units(
-        &self,
-        memory: impl Fn(&BTreeMap<ParametrizerName, u64>) -> UnitMemory,
-    ) -> PlannedMemory {
+    fn over_units(&self, memory: impl Fn(&ServedParametrizers<'_>) -> UnitMemory) -> PlannedMemory {
         match &self.parts.units {
             PlannedUnits::Scheduled { runs } => {
                 let mut total = PlannedMemory::NOTHING;
                 for run in runs {
-                    let of_unit = memory(&run.branches).of_one_unit();
+                    let of_unit = memory(&run.served()).of_one_unit();
                     total = total.plus(of_unit.times(run.planned_units()));
                 }
                 total
             }
             PlannedUnits::AwaitingPartitions { units, branches } => {
-                memory(branches).of_units(*units)
+                let served = ServedParametrizers {
+                    branches,
+                    partitions: None,
+                };
+                memory(&served).of_units(*units)
             }
         }
     }
 
-    /// The most a unit holds that serves `branches`, as far as declared limits say.
-    pub fn unit_maximum(&self, branches: &BTreeMap<ParametrizerName, u64>) -> PlannedMemory {
-        self.held(branches).of_one_unit()
+    /// The most one unit of `run`, a run of this plan, holds as far as declared limits say.
+    pub fn unit_maximum(&self, run: &PlannedUnitRun) -> PlannedMemory {
+        self.held(&run.served()).of_one_unit()
     }
 
-    /// What is planned for a unit that serves `branches`.
-    pub fn unit_planned(&self, branches: &BTreeMap<ParametrizerName, u64>) -> PlannedMemory {
-        self.planned_with(branches).of_one_unit()
+    /// What is planned for one unit of `run`, a run of this plan.
+    pub fn unit_planned(&self, run: &PlannedUnitRun) -> PlannedMemory {
+        self.planned_with(&run.served()).of_one_unit()
     }
 
     /// What is planned for `unit`, when that is known. While the branches it serves are not, it is
@@ -837,7 +908,7 @@ impl NodeMemoryPlan {
                 // The runs are few, however many units there are: a run ends only where the share
                 // of one of the node's parametrizers changes.
                 let run = runs.iter().find(|run| run.range.contains(unit))?;
-                Some(self.unit_planned(&run.branches))
+                Some(self.unit_planned(run))
             }
             PlannedUnits::AwaitingPartitions {
                 units: _,
@@ -854,12 +925,12 @@ impl NodeMemoryPlan {
 
     /// The most the whole node holds, over all of its units.
     pub fn maximum(&self) -> PlannedMemory {
-        self.over_units(|branches| self.held(branches))
+        self.over_units(|served| self.held(served))
     }
 
     /// What is planned for the whole node, over all of its units.
     pub fn planned(&self) -> PlannedMemory {
-        self.over_units(|branches| self.planned_with(branches))
+        self.over_units(|served| self.planned_with(served))
     }
 
     /// What is planned for the units of this node a change brings to `server` or plans more memory
@@ -876,7 +947,7 @@ impl NodeMemoryPlan {
             if on_server.added == 0 {
                 continue;
             }
-            let of_units = self.unit_planned(&run.branches).times(on_server.added);
+            let of_units = self.unit_planned(run).times(on_server.added);
             added.planned = added.planned.plus(of_units);
             added.units = nervix_primitives::expect_lint!(
                 nervix::clamped_arithmetic,
@@ -909,9 +980,7 @@ impl NodeMemoryPlan {
         };
         for run in runs {
             if let Some(on_server) = run.servers.get(server) {
-                let of_units = self
-                    .unit_planned(&run.branches)
-                    .times(on_server.units.get());
+                let of_units = self.unit_planned(run).times(on_server.units.get());
                 planned = planned.plus(of_units);
             }
         }
@@ -928,6 +997,16 @@ impl NodeMemoryPlan {
             .get(parametrizer)
             .assured("a plan is built only with the branches of every parametrizer it names")
     }
+
+    /// The partitions of `parametrizer` among `partitions`.
+    fn partitions_of(
+        partitions: &BTreeMap<ParametrizerName, u64>,
+        parametrizer: &ParametrizerName,
+    ) -> u64 {
+        *partitions
+            .get(parametrizer)
+            .assured("a plan is built only with the partitions of every parametrizer it holds by")
+    }
 }
 
 impl Serialize for NodeMemoryPlan {
@@ -940,6 +1019,7 @@ impl Serialize for NodeMemoryPlan {
         struct Run<'plan> {
             range: PlannedUnitRange,
             branches: &'plan BTreeMap<ParametrizerName, u64>,
+            partitions: &'plan BTreeMap<ParametrizerName, u64>,
             planned_for_each: PlannedMemory,
             maximum_for_each: PlannedMemory,
             servers: &'plan BTreeMap<ClusterNodeName, UnitsOnServer>,
@@ -973,8 +1053,9 @@ impl Serialize for NodeMemoryPlan {
                     .map(|run| Run {
                         range: run.range,
                         branches: &run.branches,
-                        planned_for_each: self.unit_planned(&run.branches),
-                        maximum_for_each: self.unit_maximum(&run.branches),
+                        partitions: &run.partitions,
+                        planned_for_each: self.unit_planned(run),
+                        maximum_for_each: self.unit_maximum(run),
                         servers: &run.servers,
                         unplaced: run.unplaced(),
                     })

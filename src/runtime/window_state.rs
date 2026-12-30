@@ -1304,16 +1304,17 @@ impl ReplicatedWindowProcessorState {
         Ok(())
     }
 
-    /// The lifetime of the branch key that the window published last belongs to: none when no
-    /// window is published, or when it names none, as the copy of a withdrawn window does. A sealed
-    /// window's lifetime is read from its header alone.
+    /// The lifetime of the branch key that the window published last belongs to: `None` when no
+    /// window is published, or `Some(BranchLifetime)` naming its incarnation (which is `None` when
+    /// a withdrawn window names no incarnation). A sealed window's lifetime is read from its
+    /// header alone.
     pub(super) fn published_lifetime(
         &self,
         executor: &Executor,
-    ) -> error_stack::Result<BranchLifetime, WindowSnapshotError> {
+    ) -> error_stack::Result<Option<BranchLifetime>, WindowSnapshotError> {
         let published = self.generations.load();
         let incarnation = match &published.value {
-            None => None,
+            None => return Ok(None),
             Some(WindowPublishedSnapshot::Live(snapshot)) => snapshot.incarnation,
             Some(WindowPublishedSnapshot::Sealed(sealed)) => match &sealed.restored {
                 Some(snapshot) => snapshot.incarnation,
@@ -1322,7 +1323,7 @@ impl ReplicatedWindowProcessorState {
                 }
             },
         };
-        Ok(BranchLifetime::new(incarnation))
+        Ok(Some(BranchLifetime::new(incarnation)))
     }
 
     /// Publish that no window is left, unless the last publication holds none or one that admitted

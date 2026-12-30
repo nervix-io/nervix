@@ -15,7 +15,7 @@ use nervix_models::{
 };
 use nervix_primitives::{sync::StdArc, time::timeout};
 use nervix_test_environment::snowflake::{CapturedRequest, ScriptedReply};
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 use uuid::Uuid;
 
 use super::*;
@@ -528,6 +528,35 @@ async fn a_table_that_changed_is_read_again_before_the_rows_are_written() {
     assert_ne!(first.body, second.body);
 }
 
+/// The host divides rows and writes them one write after the other, and the emitter may have read
+/// the table again in between.
+#[nervix_primitives::test]
+async fn rows_the_table_takes_no_longer_are_not_sent_and_divided_again() {
+    let narrow = ShownTable::with(vec![
+        ShownColumn::number("Id", 19, 0).required(),
+        ShownColumn::text("Note", 2),
+    ]);
+    let lookups = narrow.lookups().to_vec();
+    let policy = limits(1_000, "1MiB");
+    let mut fixture = Fixture::open(lookups, &narrow, policy, Executor::default()).await;
+    fixture.verify().await.expect("the table takes the values");
+    let key = EmitterRowWriteKey::issue();
+    let failure = fixture.publish(&two_rows(), key).await.not_written();
+    assert_eq!(failure.outcome(), ConnectorOutcome::Transient);
+    let message = failure.message();
+    assert!(
+        message.starts_with(
+            "SNOWFLAKE insert was not sent: the table does not take a value of the rows"
+        ),
+        "{message}"
+    );
+    assert!(fixture.inserts(LOOKUPS).is_empty());
+    assert!(
+        fixture.emitter.needs_resume(),
+        "the rows are divided for the definition the table has now"
+    );
+}
+
 #[nervix_primitives::test]
 async fn a_repeated_write_keeps_its_statement_whatever_the_table_is_by_now() {
     let changed = ShownTable {
@@ -784,6 +813,42 @@ async fn an_answer_that_finds_no_memory_is_asked_for_again_once_there_is_some() 
             );
         }
     }
+}
+
+/// The error page of a proxy can be so long that the insert it answers does not fit beside it. The
+/// insert was sent, so it stays open, and the next attempt needs no more memory than the first one.
+#[nervix_primitives::test]
+async fn an_answer_too_long_for_a_large_insert_holds_back_no_later_attempt() {
+    // An answer is read in eight times its length, which here is nearly all the node has.
+    let page = json!({"message": "x".repeat(130_000)});
+    let page = ScriptedReply::json(StatusCode::SERVICE_UNAVAILABLE, page);
+    let mut fixture = Fixture::checked(vec![page, inserted(300)]).await;
+    fixture.emitter.executor = Executor::default()
+        .reserve_allowance(DataKind::Emitting, 1024 * 1024)
+        .await
+        .expect("the node has the memory");
+    let ids: Vec<i64> = (0..300).collect();
+    let rows = rows(&ids, &vec!["note"; ids.len()]);
+    let key = EmitterRowWriteKey::issue();
+    let open = fixture.publish(&rows, key).await.unanswered();
+    assert_eq!(open.outcome(), ConnectorOutcome::Transient);
+    let message = open.message();
+    assert!(
+        message.starts_with(
+            "SNOWFLAKE insert has no answer yet, and asking again failed: the node gave no memory \
+             for the request"
+        ),
+        "{message}"
+    );
+    assert_eq!(fixture.inserts(LOOKUPS).len(), 1);
+    fixture.publish(&rows, key).await.delivered();
+    let inserts = fixture.inserts(LOOKUPS);
+    let [first, second] = inserts.as_slice() else {
+        panic!("each attempt sends one request, not {}", inserts.len());
+    };
+    assert!(!first.is_repeated);
+    assert!(second.is_repeated);
+    assert_eq!((&first.id, &first.body), (&second.id, &second.body));
 }
 
 #[test]

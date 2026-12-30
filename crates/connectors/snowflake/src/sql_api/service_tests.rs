@@ -170,23 +170,26 @@ async fn a_result_is_read_with_all_of_its_parts() {
     );
 }
 
-#[nervix_primitives::test]
-async fn a_compressed_part_is_read_like_any_other() {
+/// An answer with `body`, compressed as Snowflake compresses the later parts of a result.
+fn compressed(body: &[u8]) -> ScriptedReply {
     use std::io::Write as _;
 
-    let rows = vec![cells(&["2"])];
     let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    packed
-        .write_all(json!({"data": rows}).to_string().as_bytes())
-        .expect("a list takes every byte");
-    let part = ScriptedReply::Raw {
+    packed.write_all(body).expect("a list takes every byte");
+    ScriptedReply::Raw {
         status: StatusCode::OK,
         headers: vec![
             ("Content-Type".to_owned(), "application/json".to_owned()),
             ("Content-Encoding".to_owned(), "gzip".to_owned()),
         ],
         body: packed.finish().expect("a list takes every byte"),
-    };
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_compressed_part_is_read_like_any_other() {
+    let rows = vec![cells(&["2"])];
+    let part = compressed(json!({"data": rows}).to_string().as_bytes());
     let answer = result(&["ID"], &[cells(&["1"])], &[1]);
     let account =
         TestAccount::answering(vec![ScriptedReply::json(StatusCode::OK, answer), part]).await;
@@ -481,19 +484,24 @@ async fn a_server_that_asks_for_a_pause_is_heard() {
 #[nervix_primitives::test]
 async fn an_answer_longer_than_any_statement_needs_is_not_read() {
     let beyond = usize::try_from(SNOWFLAKE_ANSWER_BYTES).expect("the bound fits") + 1;
+    let blank = vec![b' '; beyond];
+    // The compressed one is a few kilobytes long and only turns out to be too long as it is read.
+    let unannounced = compressed(&blank);
     let announced = ScriptedReply::Raw {
         status: StatusCode::OK,
         headers: Vec::new(),
-        body: vec![b' '; beyond],
+        body: blank,
     };
-    let account = TestAccount::answering(vec![announced]).await;
-    let failure = failure(submitted(&account, &account.settings()).await);
-    assert_eq!(
-        *failure.current_context(),
-        RequestError::Oversized {
-            limit: SNOWFLAKE_ANSWER_BYTES
-        }
-    );
+    for long in [announced, unannounced] {
+        let account = TestAccount::answering(vec![long]).await;
+        let failure = failure(submitted(&account, &account.settings()).await);
+        assert_eq!(
+            *failure.current_context(),
+            RequestError::Oversized {
+                limit: SNOWFLAKE_ANSWER_BYTES
+            }
+        );
+    }
 }
 
 #[nervix_primitives::test]

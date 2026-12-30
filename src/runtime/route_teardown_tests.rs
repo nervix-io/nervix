@@ -658,6 +658,7 @@ async fn a_route_ends_its_part_of_a_branch_that_its_partition_gave_away() {
             &domain,
             acme.clone(),
             3,
+            BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await

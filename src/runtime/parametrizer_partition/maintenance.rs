@@ -774,7 +774,9 @@ impl Runtime {
                 if scan_due && removes_branches {
                     next_expiration_scan = Instant::now() + scan_interval;
                 }
-                if let Err(error) = runtime.persist_partition_registry(owner) {
+                if owner.transition.is_some()
+                    && let Err(error) = runtime.persist_partition_registry(owner)
+                {
                     runtime.events().report_error(format!(
                         "failed to persist parametrizer partition before handoff: {error:#}"
                     ));

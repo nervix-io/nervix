@@ -167,11 +167,11 @@ fn save_last_branch_list(
                   it"
     )
 )]
-pub(in crate::runtime) fn save_restored_branch_list<V: ListedBranch>(
+pub(in crate::runtime) fn save_restored_branch_list(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
-    instances: &BranchRegistry<Option<BranchKey>, V>,
+    instances: &impl BranchLifecycle,
     last_persisted_lsm: &mut u64,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let lsm = instances.version();
@@ -199,11 +199,11 @@ pub(in crate::runtime) fn save_restored_branch_list<V: ListedBranch>(
                   explicit lifetime boundary"
     )
 )]
-pub(in crate::runtime) fn save_branch_list<V: ListedBranch>(
+pub(in crate::runtime) fn save_branch_list(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
-    instances: &BranchRegistry<Option<BranchKey>, V>,
+    instances: &impl BranchLifecycle,
     last_persisted_lsm: &mut u64,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let lsm = instances.version();

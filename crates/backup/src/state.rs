@@ -20,8 +20,9 @@ use crate::{
     },
 };
 
-/// One branch's committed WASM guest save. The raw blob is a separate section at the descriptor's
-/// corresponding guest-blob path.
+/// One branch's committed WASM guest save. The save's stored record, the guest's bytes and the
+/// lifetime of the branch that saved them, is a separate section at the descriptor's corresponding
+/// guest-blob path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmStateDescriptor {
     pub domain: DomainName,
