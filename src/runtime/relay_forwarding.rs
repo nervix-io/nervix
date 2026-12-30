@@ -470,14 +470,17 @@ impl ForwardRun {
                                 .await
                             {
                                 LeftOver::GoesBack => {
-                                    undelivered.records.release_unadmitted();
+                                    // A forwarded batch owns only its single delivery share;
+                                    // clearing unadmitted correlations leaves that share intact
+                                    // for the returned remainder rather than acknowledging it.
+                                    undelivered.records.clear_unadmitted(&self.dispatcher);
                                     if let Some(counter) = admitted_so_far {
                                         counter.are_now(admitted);
                                     }
                                     return batch.rest_after(admitted);
                                 }
                                 LeftOver::GoesBackOffered => {
-                                    undelivered.records.release_unadmitted();
+                                    undelivered.records.clear_unadmitted(&self.dispatcher);
                                     if let Some(counter) = admitted_so_far {
                                         counter.are_now(admitted);
                                     }
@@ -490,7 +493,7 @@ impl ForwardRun {
                             }
                         }
                         DeliveryEnd::Cancelled => {
-                            undelivered.records.release_unadmitted();
+                            undelivered.records.clear_unadmitted(&self.dispatcher);
                             if let Some(counter) = admitted_so_far {
                                 counter.are_now(admitted);
                             }
@@ -570,7 +573,9 @@ impl ForwardRun {
         let records = undelivered.records;
         match undelivered.end {
             DeliveryEnd::Cancelled => {
-                records.release_unadmitted();
+                // A forwarded batch owns only its single delivery share; clearing unadmitted
+                // correlations leaves that share intact for the returned remainder.
+                records.clear_unadmitted(&self.dispatcher);
                 batch.rest_after(admitted)
             }
             DeliveryEnd::Unprepared { failure, .. } => {
@@ -584,11 +589,11 @@ impl ForwardRun {
                     .await
                 {
                     LeftOver::GoesBack => {
-                        records.release_unadmitted();
+                        records.clear_unadmitted(&self.dispatcher);
                         batch.rest_after(admitted)
                     }
                     LeftOver::GoesBackOffered => {
-                        records.release_unadmitted();
+                        records.clear_unadmitted(&self.dispatcher);
                         batch.recipients = Recipients::Sessions(SessionHandOver::Offered);
                         batch.rest_after(admitted)
                     }

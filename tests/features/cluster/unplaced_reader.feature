@@ -453,8 +453,15 @@ Feature: A relay whose reader is placed on no node pauses via backpressure and n
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge unplaced-part-{{test_id}}.example.com;
-      CREATE HTTP ENDPOINT intake ON edge PATH '/events';
-      CREATE HTTP ENDPOINT INGESTOR source FROM intake MODE ACK MAX 4 ACK TIMEOUT 2m
+      // Use separate HTTP entry points for the two partitions: a single entry point stops reading
+      // once its current batch waits for an unplaced partition, whereas separate senders show that
+      // inside the two-partition relay only partition 1 pauses while partition 0 keeps flowing.
+      CREATE HTTP ENDPOINT intake_p0 ON edge PATH '/p0';
+      CREATE HTTP ENDPOINT intake_p1 ON edge PATH '/p1';
+      CREATE HTTP ENDPOINT INGESTOR source_p0 FROM intake_p0 MODE ACK MAX 4 ACK TIMEOUT 2m
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR source_p1 FROM intake_p1 MODE ACK MAX 4 ACK TIMEOUT 2m
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
       CREATE JUNCTION forward FROM events PARAMETRIZED BY by_tenant
@@ -485,11 +492,11 @@ Feature: A relay whose reader is placed on no node pauses via backpressure and n
     And node "{{owner}}" is stopped
     Then within "60s" node "{{leader}}" eventually reports status containing "raft member '{{owner}}' is marked unavailable"
     And within "60s" node "{{leader}}" eventually reports status containing "kind=junction name=forward unit=partition:1 owner=- replicas=-"
-    When endpoint request "p1_paused" is posted on node "{{leader}}" host "unplaced-part-{{test_id}}.example.com" path "/events"
+    When endpoint request "p1_paused" is posted on node "{{leader}}" host "unplaced-part-{{test_id}}.example.com" path "/p1"
       """
       {"id":"p1","tenant":"gamma"}
       """
-    And endpoint request "p0_placed" is posted on node "{{leader}}" host "unplaced-part-{{test_id}}.example.com" path "/events"
+    And endpoint request "p0_placed" is posted on node "{{leader}}" host "unplaced-part-{{test_id}}.example.com" path "/p0"
       """
       {"id":"p0","tenant":"eta"}
       """

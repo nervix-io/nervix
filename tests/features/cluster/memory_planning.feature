@@ -6,7 +6,8 @@ Feature: Nervix plans memory for every graph node before it runs
   node whose figure does not fit on its server, and still succeeds. None of it reserves memory.
 
   # A route sends at 1 MiB and runs once for each of up to 2,000 tenants, so its rows can take 2,000
-  # MiB. The relay it writes keeps one of those batches. The server has 1 GiB of room.
+  # MiB. The relay it writes keeps one of those batches for each tenant, another 2,000 MiB. The
+  # server has 1 GiB of room.
   Scenario Outline: COMMIT warns when the most a graph node can hold does not fit on <cluster_size> nodes
     Given every node starts with execution-data-memory-bytes = 1GiB
     And the server of node "node-1" has 64GiB of RAM with 40GiB available
@@ -57,9 +58,9 @@ Feature: Nervix plans memory for every graph node before it runs
     And the last command output contains
       """
       warning: the memory planned for this change does not fit
-        server node-1: planned at least 2001MiB, room 1GiB limited by data, short by at least 977MiB
+        server node-1: planned at least 4000MiB, room 1GiB limited by data, short by at least 2976MiB
           deduplicator first_seen: at least 2000MiB, the most it can hold
-          relay first_notifications: 1MiB, the most it can hold
+          relay first_notifications: 2000MiB, the most it can hold
       """
 
     Examples:
