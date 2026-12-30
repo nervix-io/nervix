@@ -2340,7 +2340,7 @@ mod tests {
             connection.reply(&second_nak, "").await;
             answer_settlement(&mut connection, THIRD, b"-NAK").await;
 
-            expect_pull(&mut connection, 3).await;
+            expect_pull(&mut connection, 2).await;
             connection.deliver_for_reply(&inbox, SECOND, b"two").await;
             connection.deliver_for_reply(&inbox, THIRD, b"three").await;
             connection
@@ -2401,12 +2401,15 @@ mod tests {
         }
         assert!(!ingestor.needs_resume());
 
+        // Asking for exactly the returned deliveries ends the read with the last of them, however
+        // far apart they arrive.
         let redelivered = read(
             &mut ingestor,
             &host,
             IngestorBatchRequest {
-                max_messages: WINDOW,
-                batch_timeout: Some(Duration::from_millis(50)),
+                max_messages: NonZeroUsize::new(returned_positions.len())
+                    .assured("the check returned two positions"),
+                batch_timeout: Some(OBSERVATION_BOUND),
             },
         )
         .await;
@@ -2433,12 +2436,16 @@ mod tests {
         let script = nervix_primitives::task::spawn(async move {
             let (mut connection, old_inbox) = bind(&server).await;
             expect_pull(&mut connection, 3).await;
-            // Deliver only 2 of 3 so the pull stays open on old_inbox when batch_timeout fires.
+            // Deliver only 2 of 3 so the pull stays open on old_inbox when batch_timeout fires. One
+            // write brings both, so the batch holds both however soon it fires.
             connection
-                .deliver_for_reply(&old_inbox, FIRST, b"one")
-                .await;
-            connection
-                .deliver_for_reply(&old_inbox, SECOND, b"two")
+                .deliver_all_for_reply(
+                    &old_inbox,
+                    [
+                        (FIRST.to_owned(), b"one".to_vec()),
+                        (SECOND.to_owned(), b"two".to_vec()),
+                    ],
+                )
                 .await;
 
             // return_positions must open a fresh inbox, retire old_inbox, and -NAK both the
