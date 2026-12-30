@@ -7509,10 +7509,13 @@ across them. The boundary is
 borrowed string traversal; local SQL quoting callbacks retain their recurring-execution checks.
 Statement construction reaches no internal runtime acquisition.
 
-The Snowflake value readers carry one where they choose, by the run-time type of a mapped Arrow
-array, how its cells are read. The host's row writes carry one for the choice of the rows that a
-divided write keeps, and the reader of held memory for the iteration over the Arrow buffers a
-holder keeps. The callbacks themselves keep their recurring-execution checks.
+The Snowflake connector carries one in three places. Its value readers choose by the run-time type
+of a mapped Arrow array how its cells are read, hand each element of a mapped list to their caller,
+and let Arrow compute with a decimal in the width its array has. An insert takes its rows, and the
+values of each row, from an iterator of its caller. The SQL API's answer goes to a function of its
+caller, which only reads what is held in memory. The host's row writes carry one for the choice of
+the rows that a divided write keeps, and the reader of held memory for the iteration over the Arrow
+buffers a holder keeps. The callbacks themselves keep their recurring-execution checks.
 
 The list of a processor unit's running branches, which a count of its state asks for, carries a
 dispatch contract for the branch registry's opaque iterator over a unit's instances. The unit task

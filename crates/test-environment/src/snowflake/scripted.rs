@@ -18,6 +18,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
 };
 
+use error_stack::Report;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, request::Parts};
 use http_body_util::{BodyExt as _, Full};
 use hyper::{body::Bytes, server::conn::http1, service::service_fn};
@@ -110,12 +111,13 @@ pub enum ScriptedReply {
 }
 
 impl ScriptedReply {
-    /// The answer this reply gives to a request that was read whole.
-    pub(super) async fn answer(self) -> Result<http::Response<Full<Bytes>>, ConnectionEnded> {
+    /// The answer this reply gives to a request that was read whole, or `None` where the
+    /// connection ends instead.
+    pub(super) async fn answer(self) -> Option<http::Response<Full<Bytes>>> {
         match self {
-            Self::Disconnect => Err(ConnectionEnded),
+            Self::Disconnect => None,
             Self::Silence => pending().await,
-            reply => Ok(build_http_response(reply)),
+            reply => Some(build_http_response(reply)),
         }
     }
 
@@ -335,7 +337,10 @@ async fn serve_scripted_connection(
                         }),
                     )
                 });
-                reply.answer().await
+                let Some(answer) = reply.answer().await else {
+                    return Err(Report::new(ConnectionEnded));
+                };
+                Ok(answer)
             }
         }),
     );

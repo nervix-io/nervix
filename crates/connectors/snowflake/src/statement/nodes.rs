@@ -110,7 +110,7 @@ pub(super) fn same(left: Expr, right: Expr) -> Expr {
 }
 
 /// Every condition of `conditions` must hold, the first one included.
-pub(super) fn all(first: Expr, conditions: impl IntoIterator<Item = Expr>) -> Expr {
+pub(super) fn all(first: Expr, conditions: Vec<Expr>) -> Expr {
     let mut met = first;
     for condition in conditions {
         met = binary(met, BinaryOperator::And, condition);
