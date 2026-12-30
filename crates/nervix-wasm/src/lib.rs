@@ -25,6 +25,7 @@ mod engine_contract;
 mod guest_proposals;
 mod settings;
 use std::{
+    collections::BTreeMap,
     convert::Infallible,
     num::{NonZeroU32, NonZeroU64},
     ops::{Deref, DerefMut},
@@ -44,11 +45,7 @@ use nervix_execution::{
 use nervix_models::{DecimalType, HeldMemoryHolder, ParseAsType, Timestamp, WasmProcessorLimits};
 #[cfg(test)]
 use nervix_primitives::sync::Arc;
-use nervix_primitives::sync::{
-    StdArc,
-    atomic::{AtomicU64, Ordering},
-    mpsc,
-};
+use nervix_primitives::sync::{StdArc, blocking::Mutex, mpsc};
 // The external engine's epoch driver runs outside every model. Its wake handle is initialized
 // once by its constructor, read only when its owner drops, and never carries a modeled protocol.
 use nervix_primitives::unmodeled::{sync::OnceLock, thread::Thread, time::Instant as EpochInstant};
@@ -331,6 +328,10 @@ pub enum WasmGuestCallError {
     InvalidGlobalErrorText(#[source] std::string::FromUtf8Error),
     #[error("guest buffer size {size} exceeds configured limit {limit}")]
     GuestBufferTooLarge { size: usize, limit: usize },
+    #[error(
+        "guest buffer size {size} and {spare} bytes of spare capacity exceed the address space"
+    )]
+    SpareCapacityOverflow { size: usize, spare: usize },
 }
 
 impl WasmGuestCallError {
@@ -429,7 +430,8 @@ impl WasmGuestCallError {
             | Self::InvalidSize(_)
             | Self::InvalidBufferRange { .. }
             | Self::InvalidGlobalErrorText(_)
-            | Self::GuestBufferTooLarge { .. } => None,
+            | Self::GuestBufferTooLarge { .. }
+            | Self::SpareCapacityOverflow { .. } => None,
         }
     }
 }
@@ -617,26 +619,181 @@ struct GuestResourceLimiter {
     tally: Option<TalliedGuest>,
 }
 
-/// What the live guests of one execution unit hold together: how many there are, and the bytes of
-/// linear memory and table their limiters charge. Each guest's limiter keeps its own share current.
-///
-/// The figures are standalone counters: nothing reads one to decide anything, so no ordering
-/// between them is claimed and a reader sees each as it stood at some moment of its read.
+/// What the live guests of one execution unit are charged for together. Each guest's limiter keeps
+/// its own share current: from when the guest joins, at every growth Wasmtime asks for, until the
+/// guest ends. No other call of a guest reaches the tally, and nothing reads it to decide anything.
 #[derive(Debug, Default)]
-pub struct GuestMemoryTally {
-    guests: AtomicU64,
-    bytes: AtomicU64,
+pub struct GuestMemoryTally(Mutex<TalliedGuests>);
+
+/// What the live guests of one execution unit hold at one moment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuestFigures {
+    /// How many there are.
+    pub guests: u64,
+    pub linear_memory: GuestCharges,
+    pub tables: GuestCharges,
+}
+
+/// What the guests of one execution unit are charged for one of the two things a guest holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuestCharges {
+    /// All of them together.
+    pub bytes: u64,
+    /// The fullest of them.
+    pub fullest_bytes: u64,
+}
+
+impl GuestFigures {
+    /// Everything the guests are charged for.
+    pub fn bytes(&self) -> u64 {
+        self.linear_memory
+            .bytes
+            .checked_add(self.tables.bytes)
+            .assured("both charges fit their class, whose capacity fits u64 twice")
+    }
+}
+
+/// The figures of one execution unit's guests as their limiters keep them.
+#[derive(Debug, Default)]
+struct TalliedGuests {
+    guests: u64,
+    linear_memory: TalliedCharges,
+    tables: TalliedCharges,
+}
+
+/// One of the two charges of every guest a tally counts. It knows how many guests are charged for
+/// each size and never which guest is, so nothing in it belongs to one branch.
+#[derive(Debug, Default)]
+struct TalliedCharges {
+    bytes: u64,
+    guests_by_size: BTreeMap<u64, u64>,
+}
+
+impl TalliedCharges {
+    fn add(&mut self, bytes: u64) {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .assured("every guest is charged to one class, whose capacity fits u64");
+        let guests = self.guests_by_size.entry(bytes).or_insert(0);
+        *guests = guests
+            .checked_add(1)
+            .assured("a node runs fewer than 2^64 guests");
+    }
+
+    /// Takes back what one guest added.
+    fn take(&mut self, bytes: u64) {
+        self.bytes = self
+            .bytes
+            .checked_sub(bytes)
+            .verified("a guest takes back only the bytes it added");
+        let guests = self
+            .guests_by_size
+            .get_mut(&bytes)
+            .verified("a guest takes back only a size it added");
+        *guests = guests
+            .checked_sub(1)
+            .verified("a size stays listed only while a guest has it");
+        if *guests == 0 {
+            self.guests_by_size.remove(&bytes);
+        }
+    }
+
+    fn figures(&self) -> GuestCharges {
+        let fullest_bytes = match self.guests_by_size.last_key_value() {
+            Some((bytes, _guests)) => *bytes,
+            None => 0,
+        };
+        GuestCharges {
+            bytes: self.bytes,
+            fullest_bytes,
+        }
+    }
+}
+
+/// What one guest is charged for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GuestCharge {
+    linear_memory_bytes: u64,
+    table_bytes: u64,
 }
 
 impl GuestMemoryTally {
-    /// How many guests of the unit live now.
-    pub fn guests(&self) -> u64 {
-        self.guests.load(Ordering::Relaxed)
+    /// What the unit's guests hold now.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "the figures of one execution unit's guests",
+            bound = "a copy of the totals and the largest sizes, with no await",
+            reason = "an observer reads the count, the bytes and the fullest guest of one moment"
+        )
+    )]
+    pub fn figures(&self) -> GuestFigures {
+        let tallied = self.0.lock();
+        GuestFigures {
+            guests: tallied.guests,
+            linear_memory: tallied.linear_memory.figures(),
+            tables: tallied.tables.figures(),
+        }
     }
 
-    /// The bytes of linear memory and table the unit's guests are charged for now.
-    pub fn bytes(&self) -> u64 {
-        self.bytes.load(Ordering::Relaxed)
+    /// Counts a guest that is charged for `charge`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "the figures of one execution unit's guests",
+            bound = "one count for each of the guest's two sizes, with no await",
+            reason = "a guest joins its unit's figures once, when it starts"
+        )
+    )]
+    fn add(&self, charge: GuestCharge) {
+        let mut tallied = self.0.lock();
+        tallied.guests = tallied
+            .guests
+            .checked_add(1)
+            .assured("a node runs fewer than 2^64 guests");
+        tallied.linear_memory.add(charge.linear_memory_bytes);
+        tallied.tables.add(charge.table_bytes);
+    }
+
+    /// Counts a guest for `to` in place of `from`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "the figures of one execution unit's guests",
+            bound = "two counts for each of the guest's two sizes, with no await",
+            reason = "a guest's size changes only when Wasmtime asks to grow its memory or table"
+        )
+    )]
+    fn replace(&self, from: GuestCharge, to: GuestCharge) {
+        let mut tallied = self.0.lock();
+        tallied.linear_memory.take(from.linear_memory_bytes);
+        tallied.linear_memory.add(to.linear_memory_bytes);
+        tallied.tables.take(from.table_bytes);
+        tallied.tables.add(to.table_bytes);
+    }
+
+    /// Takes back a guest that is counted for `charge`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "the figures of one execution unit's guests",
+            bound = "one count for each of the guest's two sizes, with no await",
+            reason = "a guest leaves its unit's figures once, when it ends"
+        )
+    )]
+    fn take(&self, charge: GuestCharge) {
+        let mut tallied = self.0.lock();
+        tallied.guests = tallied
+            .guests
+            .checked_sub(1)
+            .verified("only a guest that joined takes itself back");
+        tallied.linear_memory.take(charge.linear_memory_bytes);
+        tallied.tables.take(charge.table_bytes);
     }
 }
 
@@ -644,34 +801,31 @@ impl GuestMemoryTally {
 #[derive(Debug)]
 struct TalliedGuest {
     tally: StdArc<GuestMemoryTally>,
-    /// What this guest adds to the unit's bytes now.
-    bytes: u64,
+    /// What the unit's figures count for this guest now.
+    counted: GuestCharge,
 }
 
 impl TalliedGuest {
-    fn join(tally: StdArc<GuestMemoryTally>, bytes: u64) -> Self {
-        tally.guests.fetch_add(1, Ordering::Relaxed);
-        tally.bytes.fetch_add(bytes, Ordering::Relaxed);
-        Self { tally, bytes }
+    fn join(tally: StdArc<GuestMemoryTally>, charge: GuestCharge) -> Self {
+        tally.add(charge);
+        Self {
+            tally,
+            counted: charge,
+        }
     }
 
-    /// Counts `bytes` from now on in place of what this guest counted.
-    fn set(&mut self, bytes: u64) {
-        if let Some(grown) = bytes.checked_sub(self.bytes) {
-            self.tally.bytes.fetch_add(grown, Ordering::Relaxed);
-        } else if let Some(shrunk) = self.bytes.checked_sub(bytes) {
-            self.tally.bytes.fetch_sub(shrunk, Ordering::Relaxed);
+    /// Counts `charge` from now on in place of what this guest counted.
+    fn set(&mut self, charge: GuestCharge) {
+        if self.counted != charge {
+            self.tally.replace(self.counted, charge);
+            self.counted = charge;
         }
-        self.bytes = bytes;
     }
 }
 
 impl Drop for TalliedGuest {
     fn drop(&mut self) {
-        // The unit's figures are the sum of what live guests added, each of which takes back only
-        // its own, so neither falls below zero.
-        self.tally.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
-        self.tally.guests.fetch_sub(1, Ordering::Relaxed);
+        self.tally.take(self.counted);
     }
 }
 
@@ -707,25 +861,25 @@ impl GuestResourceLimiter {
         }
     }
 
-    /// The bytes the guest is charged for now: its linear memory and its table.
-    fn charged_bytes(&self) -> u64 {
-        self.memory
-            .bytes()
-            .checked_add(self.table.bytes())
-            .assured("both charges fit their class, whose capacity fits u64 twice")
+    /// What the guest is charged for now.
+    fn charge(&self) -> GuestCharge {
+        GuestCharge {
+            linear_memory_bytes: self.memory.bytes(),
+            table_bytes: self.table.bytes(),
+        }
     }
 
     /// Counts this guest in `tally`, its execution unit's figures, from now until it ends.
     fn join_tally(&mut self, tally: StdArc<GuestMemoryTally>) {
-        let bytes = self.charged_bytes();
-        self.tally = Some(TalliedGuest::join(tally, bytes));
+        let charge = self.charge();
+        self.tally = Some(TalliedGuest::join(tally, charge));
     }
 
     /// Brings the guest's share of its unit's figures up to what it is charged for now.
     fn update_tally(&mut self) {
-        let bytes = self.charged_bytes();
+        let charge = self.charge();
         if let Some(tally) = &mut self.tally {
-            tally.set(bytes);
+            tally.set(charge);
         }
     }
 
@@ -2687,6 +2841,7 @@ impl BranchWasmGuest {
     async fn save_state(
         &mut self,
         context: WasmExecutionContext,
+        spare_capacity: usize,
     ) -> StackResult<Vec<u8>, WasmGuestError> {
         let snapshot = INVOCATION_NOW
             .scope(context.now(), async {
@@ -2706,10 +2861,12 @@ impl BranchWasmGuest {
                         code: size,
                     }));
                 }
-                let saved = self
-                    .read_guest_buffer(size, HeldMemoryHolder::State)
-                    .await?;
-                Ok(saved.to_vec())
+                self.read_guest_buffer_vec_with_spare_capacity(
+                    size,
+                    spare_capacity,
+                    HeldMemoryHolder::State,
+                )
+                .await
             })
             .await;
         snapshot.map_err(|cause| WasmGuestError::failed(WasmGuestOperation::StateSnapshot, cause))
@@ -2719,7 +2876,18 @@ impl BranchWasmGuest {
         &mut self,
         context: WasmExecutionContext,
     ) -> StackResult<Vec<u8>, WasmGuestError> {
-        self.save_state(context).await
+        self.save_state(context, 0).await
+    }
+
+    /// Asks the guest to serialize its state, and returns the bytes in a buffer with at least
+    /// `spare_capacity` bytes of capacity free after them, so a host that completes a record of
+    /// its own around the bytes in place does not move them.
+    pub async fn save_state_with_spare_capacity(
+        &mut self,
+        context: WasmExecutionContext,
+        spare_capacity: usize,
+    ) -> StackResult<Vec<u8>, WasmGuestError> {
+        self.save_state(context, spare_capacity).await
     }
 
     /// Hands the guest the state saved last. A rejection code is the guest's verdict on that
@@ -3098,6 +3266,33 @@ impl BranchWasmGuest {
         size: i32,
         holder: HeldMemoryHolder,
     ) -> StackResult<Bytes, WasmGuestCallError> {
+        let (out, held) = self.read_guest_buffer_held(size, 0, holder).await?;
+        Ok(Bytes::from_owner(HeldGuestCopy {
+            bytes: out,
+            _held: held,
+        }))
+    }
+
+    /// Reads the guest's buffer of `size` bytes into a `Vec<u8>` with `spare_capacity` bytes of
+    /// capacity free after the bytes it reads, counting the copy under `holder` while it is read.
+    async fn read_guest_buffer_vec_with_spare_capacity(
+        &mut self,
+        size: i32,
+        spare_capacity: usize,
+        holder: HeldMemoryHolder,
+    ) -> StackResult<Vec<u8>, WasmGuestCallError> {
+        let (out, _held) = self
+            .read_guest_buffer_held(size, spare_capacity, holder)
+            .await?;
+        Ok(out)
+    }
+
+    async fn read_guest_buffer_held(
+        &mut self,
+        size: i32,
+        spare_capacity: usize,
+        holder: HeldMemoryHolder,
+    ) -> StackResult<(Vec<u8>, HeldBytes), WasmGuestCallError> {
         let size = usize::try_from(size)
             .map_err(|_| Report::new(WasmGuestCallError::InvalidSize(size)))?;
         if size > self.max_guest_buffer_bytes {
@@ -3113,15 +3308,19 @@ impl BranchWasmGuest {
             .map_err(|source| WasmGuestCallError::call(self.limits, "nervix_buffer_ptr", source))?;
         let ptr = usize::try_from(ptr)
             .map_err(|_| Report::new(WasmGuestCallError::InvalidOffset(ptr)))?;
+        let capacity = size.checked_add(spare_capacity).ok_or_else(|| {
+            Report::new(WasmGuestCallError::SpareCapacityOverflow {
+                size,
+                spare: spare_capacity,
+            })
+        })?;
         let held = self.store.data().resource_limiter.hold_copy(holder, size);
-        let mut out = vec![0; size];
+        let mut out = Vec::with_capacity(capacity);
+        out.resize(size, 0);
         self.memory
             .read(&mut self.store, ptr, &mut out)
             .map_err(|source| Report::new(WasmGuestCallError::MemoryRead(source)))?;
-        Ok(Bytes::from_owner(HeldGuestCopy {
-            bytes: out,
-            _held: held,
-        }))
+        Ok((out, held))
     }
 
     async fn read_pending_emit(&mut self) -> StackResult<Vec<WasmEnvelope>, WasmGuestCallError> {
@@ -3294,7 +3493,10 @@ mod tests {
     use arrow_ipc::writer::StreamWriter;
     use arrow_schema::{DataType, Field, Schema};
     use nervix_models::{CreateSchema, FieldName, ParseAsType, SchemaField, SchemaName};
-    use nervix_primitives::sync::{StdArc, atomic::AtomicU64};
+    use nervix_primitives::sync::{
+        StdArc,
+        atomic::{AtomicU64, Ordering},
+    };
     use nonzero_ext::nonzero;
 
     use super::*;
@@ -5367,7 +5569,7 @@ mod tests {
             "the flush releases the buffered batch, whose only row has the odd ordinal 1"
         );
         let snapshot = owner
-            .save_state(test_execution_context())
+            .save_state(test_execution_context(), 0)
             .await
             .expect("a flushed guest must save its state");
 
@@ -5610,7 +5812,7 @@ mod tests {
             "the guest buffers this batch instead of emitting it"
         );
         let snapshot = owner
-            .save_state(test_execution_context())
+            .save_state(test_execution_context(), 0)
             .await
             .expect("a guest that buffers input must save its state");
 
@@ -5680,7 +5882,7 @@ mod tests {
             .expect("the guest accepts the batch that leaves it unable to serialize its state");
 
         let failure = branch
-            .save_state(test_execution_context())
+            .save_state(test_execution_context(), 0)
             .await
             .expect_err("a guest that cannot serialize its state must not look saved");
 
@@ -5739,7 +5941,7 @@ mod tests {
                 if reason == "guest error state for value -300"
         ));
         let snapshot = owner
-            .save_state(test_execution_context())
+            .save_state(test_execution_context(), 0)
             .await
             .expect("a guest in error state still saves its application state");
 
@@ -5798,7 +6000,7 @@ mod tests {
             .await
             .expect("input must process");
         let snapshot = owner
-            .save_state(test_execution_context())
+            .save_state(test_execution_context(), 0)
             .await
             .expect("guest state must save");
         let mut other_branch = init();
@@ -7381,7 +7583,8 @@ mod tests {
 
     /// What a guest is charged shows on the node's line for guests, and in its unit's tally once it
     /// joins it, at every size it grows to; a guest that joined no tally stays out of every tally,
-    /// and both figures lose a guest's share when it ends.
+    /// and both figures lose a guest's share when it ends. The tally also knows the fullest guest,
+    /// and the next fullest once that one has ended.
     #[nervix_primitives::test]
     async fn a_guests_charge_shows_in_held_memory_and_in_its_units_tally_until_it_ends() {
         let executor = Executor::default();
@@ -7407,9 +7610,22 @@ mod tests {
             "instantiation shows the initial page and slot"
         );
         let tally = StdArc::new(GuestMemoryTally::default());
+        assert_eq!(tally.figures(), GuestFigures::default());
         guest.join_tally(StdArc::clone(&tally));
-        assert_eq!((tally.guests(), tally.bytes()), (1, initial));
-        let scratch = compiled
+        let started = GuestFigures {
+            guests: 1,
+            linear_memory: GuestCharges {
+                bytes: WASM_PAGE_BYTES,
+                fullest_bytes: WASM_PAGE_BYTES,
+            },
+            tables: GuestCharges {
+                bytes: table_bytes(1),
+                fullest_bytes: table_bytes(1),
+            },
+        };
+        assert_eq!(tally.figures(), started);
+        assert_eq!(tally.figures().bytes(), initial);
+        let mut scratch = compiled
             .instantiate_branch(&executor, limits(), init(), test_execution_context(), None)
             .await
             .expect("a second guest instantiates");
@@ -7419,8 +7635,8 @@ mod tests {
             "every live guest shows on the node's line"
         );
         assert_eq!(
-            (tally.guests(), tally.bytes()),
-            (1, initial),
+            tally.figures(),
+            started,
             "a guest that joined no tally stays out of it"
         );
 
@@ -7435,19 +7651,31 @@ mod tests {
             grown + initial,
             "the node's line follows every growth"
         );
+        scratch.join_tally(StdArc::clone(&tally));
         assert_eq!(
-            (tally.guests(), tally.bytes()),
-            (1, grown),
-            "the unit's tally follows every growth"
+            tally.figures(),
+            GuestFigures {
+                guests: 2,
+                linear_memory: GuestCharges {
+                    bytes: 3 * WASM_PAGE_BYTES,
+                    fullest_bytes: 2 * WASM_PAGE_BYTES,
+                },
+                tables: GuestCharges {
+                    bytes: table_bytes(3),
+                    fullest_bytes: table_bytes(2),
+                },
+            },
+            "the unit's tally follows every growth and knows the fullest guest"
         );
         drop(guest);
         assert_eq!(
-            (tally.guests(), tally.bytes()),
-            (0, 0),
+            tally.figures(),
+            started,
             "an ending guest takes its share of the tally back"
         );
         assert_eq!(guests(), initial);
         drop(scratch);
+        assert_eq!(tally.figures(), GuestFigures::default());
         assert_eq!(guests(), 0, "every ended guest leaves the node's line");
     }
 

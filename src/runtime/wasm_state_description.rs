@@ -156,6 +156,15 @@ impl WasmDescriptionSource {
         WasmStateEntryKey(self.fingerprint)
     }
 
+    /// The lifetime of the branch that made the save a render restores. A guest that has saved
+    /// nothing names none.
+    fn lifetime(&self) -> nervix_branches::BranchLifetime {
+        match &self.save {
+            Some(save) => save.lifetime(),
+            None => nervix_branches::BranchLifetime::new(None),
+        }
+    }
+
     /// The revision a render restores; absent while the guest has saved nothing in this lifetime.
     fn revision(&self) -> Option<NonZeroU64> {
         self.save.as_ref().map(GuestSave::revision)
@@ -222,6 +231,8 @@ impl WasmDescriptionPlan {
         WasmBranchModule {
             processor: self.processor.clone(),
             branch: source.branch.clone(),
+            // Describing a save makes none, so the guest serves the lifetime that saved it.
+            lifetime: source.lifetime(),
             resource: ResourceId::new(
                 self.domain.clone(),
                 self.resource.clone(),
@@ -407,7 +418,7 @@ impl WasmRenderJob {
     ) -> Result<Vec<WasmGuestStateSection>, WasmRenderFailure> {
         let context = WasmExecutionContext::new(self.execution_now);
         let restored = match &self.save {
-            Some(save) => save.restorable(),
+            Some(save) => save.saved_guest_bytes(),
             None => None,
         };
         let mut restored_revision = None;
@@ -699,7 +710,7 @@ impl Runtime {
         // the save's size is what it charges, and at least one byte.
         let mut restored_bytes = 1;
         if let Some(save) = &source.save
-            && let Some(restored) = save.restorable()
+            && let Some(restored) = save.saved_guest_bytes()
         {
             restored_revision = Some(restored.revision);
             restored_bytes = u64::try_from(restored.bytes.len())
@@ -1071,6 +1082,7 @@ mod tests {
         WasmBranchModule {
             processor: ModelName::parse("counting_guest").assured("a literal name"),
             branch: None,
+            lifetime: nervix_branches::BranchLifetime::new(None),
             resource: ResourceId::new(
                 DomainName::parse("events").assured("a literal domain"),
                 ResourceName::parse("counting_guest").assured("a literal name"),
@@ -1173,8 +1185,10 @@ mod tests {
             .assured("the fixture module compiles");
         let compiled = Arc::new(compiled);
         let mut restored_bytes = 1;
-        if let Some(save) = &save {
-            restored_bytes = u64::try_from(save.bytes().len())
+        if let Some(save) = &save
+            && let Some(restored) = save.saved_guest_bytes()
+        {
+            restored_bytes = u64::try_from(restored.bytes.len())
                 .assured("a fixture save's length fits u64")
                 .max(1);
         }
@@ -1253,7 +1267,11 @@ mod tests {
 
     /// The guest's third save.
     fn third_save() -> GuestSave {
-        GuestSave::saved_at(nonzero_ext::nonzero!(3_u64), b"saved".to_vec())
+        GuestSave::saved_at(
+            nonzero_ext::nonzero!(3_u64),
+            nervix_branches::BranchLifetime::new(None),
+            b"saved".to_vec(),
+        )
     }
 
     /// The failure of a render whose guest restores the save at revision 3 by running `load`.

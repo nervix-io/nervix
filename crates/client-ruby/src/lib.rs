@@ -24,6 +24,7 @@ mod batches;
 mod clocks;
 mod cluster_status;
 mod command_reports;
+mod domain_memory;
 mod endpoints;
 mod entity_labels;
 mod enums;
@@ -59,6 +60,7 @@ pub fn register(ruby: &Ruby) -> Result<(), Error> {
     command_reports::register(ruby, client)?;
     state_change::register(ruby, client)?;
     memory_warnings::register(ruby, client)?;
+    domain_memory::register(ruby, client)?;
     cluster_status::register(ruby, client)?;
     subscriptions::register(ruby, client)?;
     clocks::register(ruby, client)?;

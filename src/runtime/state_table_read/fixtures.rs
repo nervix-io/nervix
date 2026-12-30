@@ -110,7 +110,7 @@ fn placed_here() -> ScheduledUnit {
         ownership_transition: None,
         wasm_state_generations: None,
         wasm_state_reset: None,
-        wasm_state_recoveries: None,
+        wasm_state_recovery: None,
     }
 }
 

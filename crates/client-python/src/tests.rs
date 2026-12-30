@@ -14,6 +14,8 @@
 mod cluster_status;
 #[path = "command_report_tests.rs"]
 mod command_reports;
+#[path = "domain_memory_tests.rs"]
+mod domain_memory;
 #[path = "inspection_tests.rs"]
 mod inspection;
 #[path = "memory_warnings_tests.rs"]

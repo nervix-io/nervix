@@ -173,7 +173,9 @@ impl ParametrizerPartitionService {
         if self.shows_table_of(owner) {
             return Ok(());
         }
-        news.store(owner)?;
+        if owner.needs_store_before_table() {
+            news.store(owner)?;
+        }
         self.replace_from_owner(owner, former);
         Ok(())
     }

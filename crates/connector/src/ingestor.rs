@@ -37,7 +37,7 @@ use bytes::Bytes;
 use error_stack::Report;
 use nervix_dns::DnsResolver;
 use nervix_execution::{Executor, HeldLine};
-use nervix_models::{ConnectorOutcome, PositionClass, Timestamp};
+use nervix_models::{BufferName, ConnectorOutcome, PositionClass, Timestamp};
 use nervix_primitives::{
     sync::{Arc, CancellationToken},
     time::Instant,
@@ -853,6 +853,20 @@ pub struct SplitAcknowledgedIntake {
     pub acknowledgement: Option<IngestorBatchAcknowledgement>,
 }
 
+/// What an individual acknowledged stop-and-return intake produced for one consumed message.
+pub enum IndividualIntakeOutcome {
+    Acknowledged(IngestorBatchAcknowledgement),
+    IntakeRefused,
+    Stopped,
+}
+
+/// What an individual acknowledged stop-and-return intake produced.
+pub struct SplitIndividualIntake {
+    pub split: IngestorRateLimitSplit,
+    /// One entry per consumed message in `0..split.consumed`, in read order.
+    pub outcomes: Vec<IndividualIntakeOutcome>,
+}
+
 /// Every runtime service the host's own loop drives one ingestor instance through.
 #[async_trait]
 #[cfg_attr(
@@ -924,6 +938,52 @@ pub trait IngestorLoopServices: Send + 'static {
                 pause_until: None,
             },
             acknowledgement: Some(acknowledgement),
+        })
+    }
+
+    /// Takes in an independently settled acknowledged batch on a returning transport, stopping at
+    /// the first `PAUSE` refusal so each message in `0..consumed` gets its own settlement outcome
+    /// while `consumed..` return to the transport.
+    async fn intake_acknowledged_individual_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+        mut maintenance: Option<&mut dyn IngestorReadHold>,
+    ) -> IngestorIntakeResult<SplitIndividualIntake> {
+        fn reborrow<'a>(
+            maintenance: &'a mut Option<&mut dyn IngestorReadHold>,
+        ) -> Option<&'a mut dyn IngestorReadHold> {
+            let transport = maintenance.as_deref_mut()?;
+            Some(transport)
+        }
+        let consumed = messages.len();
+        let mut outcomes = Vec::with_capacity(consumed);
+        for (index, message) in messages.into_iter().enumerate() {
+            nervix_primitives::task::consume_budget().await;
+            match self
+                .intake_acknowledged(vec![message], reborrow(&mut maintenance))
+                .await
+            {
+                Ok(acknowledgement) => {
+                    outcomes.push(IndividualIntakeOutcome::Acknowledged(acknowledgement));
+                }
+                Err(error) if error.current_context().stopped() => {
+                    for _ in index..consumed {
+                        outcomes.push(IndividualIntakeOutcome::Stopped);
+                    }
+                    break;
+                }
+                Err(error) => {
+                    self.report_error(format!("{error:#}"));
+                    outcomes.push(IndividualIntakeOutcome::IntakeRefused);
+                }
+            }
+        }
+        Ok(SplitIndividualIntake {
+            split: IngestorRateLimitSplit {
+                consumed,
+                pause_until: None,
+            },
+            outcomes,
         })
     }
 
@@ -1082,6 +1142,16 @@ impl IngestorLoopHost {
             .await
     }
 
+    pub async fn intake_acknowledged_individual_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+        maintenance: Option<&mut dyn IngestorReadHold>,
+    ) -> IngestorIntakeResult<SplitIndividualIntake> {
+        self.services
+            .intake_acknowledged_individual_splitting(messages, maintenance)
+            .await
+    }
+
     pub async fn flush(&mut self) -> IngestorIntakeResult<()> {
         self.services.flush().await
     }
@@ -1223,8 +1293,16 @@ pub trait IngestorHostServices: crate::ConnectorEventProvider + Send + Sync + 's
     fn report_error(&self, message: String);
     /// The node's bounded executor.
     fn executor(&self) -> Executor;
-    /// The ingest figure that counts buffers owned by this connector while it holds them.
-    fn held_buffer_line(&self) -> Option<HeldLine> {
+    /// The line that counts what the connector holds in `buffer`, or `None` on a host that counts
+    /// nothing.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes the line of each buffer it measures once, when it opens"
+        )
+    )]
+    fn held_buffer_line(&self, _buffer: BufferName) -> Option<HeldLine> {
         None
     }
     /// The node's resolver, or `None` on a node that runs without one.
@@ -1352,13 +1430,16 @@ impl IngestorHost {
         self.inner.services.executor()
     }
 
-    /// Resolve a handle to count the connector's buffers for the lifetime of this instance.
+    /// The line in which the connector counts what `buffer` holds, for the lifetime of this
+    /// instance. The connector takes one for each buffer its entity declares as
+    /// [`Measured`](nervix_models::BufferCounting::Measured), when it opens, so a report shows each
+    /// of them by itself.
     #[cfg_attr(
         nervix_lint,
         nervix::host_service(executor, reason = "reports owned buffers through the node executor")
     )]
-    pub fn held_buffer_line(&self) -> Option<HeldLine> {
-        self.inner.services.held_buffer_line()
+    pub fn held_buffer_line(&self, buffer: BufferName) -> Option<HeldLine> {
+        self.inner.services.held_buffer_line(buffer)
     }
 
     /// The node's resolver, through which a connector dials every host it names.

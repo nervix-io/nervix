@@ -156,11 +156,34 @@ pub(super) struct MessageErrorFailure {
 }
 
 pub(super) struct MessageErrorSourceContext<'a> {
+    /// The executor of the unit whose operation failed. What the arms' programs and the records
+    /// they send take counts for that unit, and is admitted as the node's own work is, also while a
+    /// quiesce holds the unit.
+    pub(super) executor: &'a Executor,
     pub(super) routing: Option<&'a DomainRoutingSnapshot>,
     pub(super) domain: &'a DomainName,
     pub(super) node_kind: ModelKind,
     pub(super) node: &'a ModelName,
     pub(super) execution_now: Timestamp,
+}
+
+impl<'a> MessageErrorSourceContext<'a> {
+    /// An operation of `node` that failed at `execution_now` in `branch`.
+    pub(super) fn in_branch(
+        branch: &'a BranchRuntime,
+        node_kind: ModelKind,
+        node: &'a ModelName,
+        execution_now: Timestamp,
+    ) -> Self {
+        Self {
+            executor: &branch.executor,
+            routing: branch.routing_snapshot.as_deref(),
+            domain: &branch.domain,
+            node_kind,
+            node,
+            execution_now,
+        }
+    }
 }
 
 impl MessageErrorFailure {
@@ -466,6 +489,7 @@ impl Runtime {
         failure: MessageErrorFailure,
     ) {
         let MessageErrorSourceContext {
+            executor,
             routing,
             domain,
             node_kind,
@@ -479,6 +503,7 @@ impl Runtime {
             operation,
         } = failure;
         self.handle_structured_message_error(MessageErrorHandling {
+            executor,
             routing,
             domain,
             node_kind,
@@ -651,6 +676,7 @@ impl Runtime {
     /// every row behind it are released as done, each counted once.
     pub(in crate::runtime) async fn handle_planned_message_errors_until_dropped(
         &self,
+        executor: &Executor,
         routing: &DomainRoutingSnapshot,
         domain: &DomainName,
         node: NodeRef,
@@ -668,6 +694,7 @@ impl Runtime {
             let outcome = self
                 .handle_structured_message_error_until_dropped(
                     MessageErrorHandling {
+                        executor,
                         routing: Some(routing),
                         domain,
                         node_kind: node.kind,
@@ -702,6 +729,7 @@ impl Runtime {
     )]
     pub(in crate::runtime) async fn handle_planned_message_errors(
         &self,
+        executor: &Executor,
         routing: Option<&DomainRoutingSnapshot>,
         domain: &DomainName,
         node: NodeRef,
@@ -711,6 +739,7 @@ impl Runtime {
         for error in errors {
             nervix_primitives::task::consume_budget().await;
             self.handle_structured_message_error(MessageErrorHandling {
+                executor,
                 routing,
                 domain,
                 node_kind: node.kind,

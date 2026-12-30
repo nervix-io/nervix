@@ -236,10 +236,14 @@ ownership. State the target contract and name any contradiction and the layer it
 - Every public listener enforces its declared
   [listener bounds](docs/src/node-settings.md#listener-bounds), node capabilities logged at startup
   and shown in `DESCRIBE CLUSTER`: a connection ceiling, request-head, TLS-handshake and idle
-  deadlines, keepalive, and body and message caps reserved in Data, as new work from a source,
-  before the bytes are held. Excess gets a typed refusal. An accept failure never stops an accept loop, the
-  interconnect's included, and a node-local one waits the declared pause. The replacement for
-  class-based buffer charges is specified in [Node memory and CPU](#node-memory-and-cpu).
+  deadlines, keepalive, and body and message caps. Graph endpoint WebSockets use the committed
+  cluster frame and message limits. HTTP body storage and endpoint WebSocket frame and message
+  allocations reserve in Data as new work from a source before they hold payload bytes.
+  A listener waiting for Data pauses its read and the deadline that
+  would expire while the client waits for the node. Protocol size limits still produce a typed
+  refusal. The listener bounds document the transport buffers covered by their own size and
+  concurrency limits. An accept failure never stops an accept loop, the interconnect's included,
+  and a node-local one waits the declared pause.
 - A consensus append-stream adapter consumes the caller's first request before attempting peer
   admission, so the caller's retry and cancellation gates also govern immediate failures. Leading
   empty probes use management capacity, where an unconfirmed first-data prefix is checked before
@@ -416,13 +420,15 @@ checklists.
   `just validate-connector-capabilities`. The generated capability matrix is checked against the
   declarations by `just validate-connector-matrix`. Unit tests never replace required scenarios
   or concurrency evidence.
-- Every buffer between transport and host is declared in the entity's `DeclaredBounds` with capacity
-  and overflow, and every network wait with what ends it, unbounded ones included. A change adds no
-  unbounded buffer and no wait only the host's stop ends, and an existing one stays declared
-  unbounded until bounded. Client deadline keys (`timeout_ms`, `connect_timeout_ms`) keep their one
-  contract meaning and are read through `ConfiguredDeadline`, no thread-parking driver call runs on
-  an async worker, and every deadline key an entity's waits name has its `STALLED PEER` scenario in
-  the capability inventory ([Bounds and
+- Every buffer between transport and host is declared in the entity's `DeclaredBounds` with its name,
+  capacity and overflow and [who counts its
+  bytes](docs/src/connector-contract.md#counting-what-a-buffer-holds), and every network wait with
+  what ends it, unbounded ones included. A buffer nobody measures is declared so, and no report or
+  metric shows it as empty. A change adds no unbounded buffer and no wait only the host's stop ends,
+  and an existing one stays declared unbounded until bounded. Client deadline keys (`timeout_ms`,
+  `connect_timeout_ms`) keep their one contract meaning and are read through `ConfiguredDeadline`,
+  no thread-parking driver call runs on an async worker, and every deadline key an entity's waits
+  name has its `STALLED PEER` scenario in the capability inventory ([Bounds and
   deadlines](docs/src/connector-contract.md#bounds-and-deadlines)).
 - A connector loses, duplicates or stalls nothing beyond its declarations. An ingestor entity declares
   the position class and acknowledgement confirmation its transport gives, and `acknowledge` returns
@@ -687,7 +693,8 @@ own contract.
   [Resource Versions And Bindings](docs/src/resource-versions.md)
 - What each graph node can hold by the limits its graph declares, `MEMORY REQUEST`, how branches and
   units multiply both, their part in choosing a server, the warnings of a change that does not fit,
-  and where the plan is shown. [Planning Memory For A Graph](docs/src/memory-planning.md) The order
+  where the plan is shown, and what a graph holds now beside it: what counts for whom, and what
+  nobody measures. [Planning Memory For A Graph](docs/src/memory-planning.md) The order
   of all placement inputs belongs in [Placement Policies](docs/src/placement.md#memory-for-new-units)
   and the room of a server in [Sizing A Node](docs/src/sizing.md#how-much-room-a-server-has).
 - Guest save contents, the save that completes a callback and the acknowledgements it holds, the
@@ -704,9 +711,10 @@ own contract.
   [Backup And Restore Architecture](docs/src/backup-and-restore-architecture.md) Statements, CLI
   and console, archive section and record tables, operator limits and failure reports belong in
   [Backup And Restore](docs/src/backup-and-restore.md).
-- Shutdown phases and deadlines, signals, terminating placement eligibility, intake stop, graph
-  drain and force flush, terminal teardown and startup recovery. Extend the single canonical
-  [Shutdown And Recovery](docs/src/shutdown.md) chapter.
+- When runtime state is saved, copied and forced to disk, what each level of a `SYNC` protects
+  against and what survives a loss, plus shutdown phases and deadlines, signals, terminating
+  placement eligibility, intake stop, graph drain and force flush, terminal teardown and startup
+  recovery. Extend the single canonical [Shutdown And Recovery](docs/src/shutdown.md) chapter.
 - Modeling and validating missing values, state variants, required identities, conversion
   failures and boundary representations. [Typed States And Validation Boundaries](docs/src/typed-states.md)
 - Label vocabulary and owners, captured policy and checks, owner commit paths, inspection and
@@ -1187,7 +1195,10 @@ in the same change.
 
 - **One total.** A node accounts for everything its graphs hold in one total. It includes work in
   motion, batches at rest and state, including inferencer sessions and WASM guest memory. Data is
-  a limit on that total. The embedded database stays outside it.
+  a limit on that total. The embedded database stays outside it. What a unit holds counts in the
+  unit's account too, so a new holder takes its executor or its line from its unit, and what serves
+  no single domain takes the node's ([What Counts For
+  Whom](docs/src/memory-planning.md#what-counts-for-whom)).
 - **Streaming and allocation.** Stream data wherever possible. When an operation needs a buffer,
   identify which bytes must coexist and derive the bound from the operation's contract or set it
   through an explicit operator control. Charge and allocate bytes only as arriving or running work
@@ -1277,6 +1288,15 @@ apply throughout the transition.
 | The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
 | The allocator watermarks and the memory-pressure pause | [Node Memory 12](https://app.clickup.com/t/86bd821vf) |
 | Relay grants, capacity refusals, held deliveries and `REMOTE_RELAY_TOTAL_TIMEOUT` | [Node Memory 16](https://app.clickup.com/t/86bd8220c) |
+
+### Saving state
+
+- Each kind of runtime state has one way to be saved and one way to be copied. The regular save,
+  `SYNC` and the last save of a stop all use them, and a new kind of state joins them in the change
+  that adds it, by [Adding A Kind Of State](docs/src/shutdown.md#adding-a-kind-of-state).
+- Nothing reports state as durable before it is forced to disk, and no replica confirms a copy it
+  does not hold.
+- A statement that waits for a save never holds up messages, transactions or a stop.
 
 ### Branch-local runtime state
 
@@ -2312,6 +2332,8 @@ without being a fix itself, keeps that scenario green before and after.
   Playwright-facing steps and public browser flow.
 - Use explicit conditions with generous bounded timeouts and useful failure messages. Use short
   polling intervals only within these waits. A bound that works only on an idle host is a test defect.
+- A test that needs saved state calls `SYNC`. Only a test of the regular save waits for its
+  interval. [Saving State](docs/src/shutdown.md#saving-state)
 - Run all scenarios alongside the rest, with no isolation or blocking through tags, locks or
   harness modes such as `@exclusive`. Use only declared weights and retry shares. `@slots_N` on a
   feature, rule, scenario or examples block declares measured load. Use the largest inherited

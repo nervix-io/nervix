@@ -59,7 +59,8 @@ impl Arbitrary<'_> {
     }
 
     /// The plan of one graph node of any kind: any request, holdings and units, with the branches
-    /// of every parametrizer it names, over units and servers that can be counted.
+    /// and the partitions of every parametrizer it names, over units and servers that can be
+    /// counted.
     pub fn node_memory_plan(&mut self) -> NodeMemoryPlan {
         let node = self.planned_node();
         let mut parametrizers = BTreeSet::new();
@@ -84,11 +85,15 @@ impl Arbitrary<'_> {
             });
         }
         for parametrizer in &parametrizers {
+            let parametrizer = parametrizer.clone();
+            let per = if self.entropy.flag() {
+                HeldPer::Branch { parametrizer }
+            } else {
+                HeldPer::Partition { parametrizer }
+            };
             holdings.push(PlannedHolding {
                 kind: self.planned_holding_kind(),
-                per: HeldPer::Branch {
-                    parametrizer: parametrizer.clone(),
-                },
+                per,
                 limit: self.holding_limit(),
             });
         }
@@ -100,8 +105,8 @@ impl Arbitrary<'_> {
             units: self.planned_units(&parametrizers),
         };
         NodeMemoryPlan::new(parts).assured(
-            "the units above serve branches of every parametrizer the plan names, and their \
-             ranges and servers are drawn within what 64 bits count",
+            "the units above count the branches and the partitions of every parametrizer the plan \
+             names, and their ranges and servers are drawn within what 64 bits count",
         )
     }
 
@@ -164,7 +169,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    fn planned_node(&mut self) -> NodeRef {
+    pub(crate) fn planned_node(&mut self) -> NodeRef {
         NodeRef::new(self.model_kind(), self.name::<ModelName>())
     }
 
@@ -186,7 +191,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    fn crowded_parametrizers(&mut self) -> Vec<CrowdedParametrizer> {
+    pub(crate) fn crowded_parametrizers(&mut self) -> Vec<CrowdedParametrizer> {
         let mut crowded = Vec::new();
         for _ in 0..self.entropy.count(LISTED) {
             let partitions = self.entropy.boundary_biased(1..=u64::from(u16::MAX));
@@ -262,29 +267,31 @@ impl Arbitrary<'_> {
                 } else {
                     None
                 },
-                branches: self.served_branches(parametrizers),
+                branches: self.count_of_each(parametrizers),
             };
         }
         let mut runs = Vec::new();
         for _ in 0..self.entropy.count(LISTED) {
             runs.push(PlannedUnitRun {
                 range: self.planned_unit_range(),
-                branches: self.served_branches(parametrizers),
+                branches: self.count_of_each(parametrizers),
+                partitions: self.count_of_each(parametrizers),
                 servers: self.units_on_servers(),
             });
         }
         PlannedUnits::Scheduled { runs }
     }
 
-    fn served_branches(
+    /// Any number of the branches or the partitions of each of `parametrizers`.
+    fn count_of_each(
         &mut self,
         parametrizers: &BTreeSet<ParametrizerName>,
     ) -> BTreeMap<ParametrizerName, u64> {
-        let mut branches = BTreeMap::new();
+        let mut counts = BTreeMap::new();
         for parametrizer in parametrizers {
-            branches.insert(parametrizer.clone(), self.entropy.any_u64());
+            counts.insert(parametrizer.clone(), self.entropy.any_u64());
         }
-        branches
+        counts
     }
 
     /// Any units a run can hold. Not every instance 64 bits can name is among them, because their

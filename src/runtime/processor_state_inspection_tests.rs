@@ -396,6 +396,7 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
         task: Mutex::new(None),
         continued_copy: None,
         claimed: None,
+        wasm_generation: None,
         claim_rest: None,
         claimed_copy: None,
     };
@@ -404,12 +405,12 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
 
 /// What a test unit runs. A branch that ends changes it before its task goes away, as the unit
 /// that ends it does.
-type Running = Arc<Mutex<ProcessorBranches>>;
+type Running = Arc<Mutex<ProcessorParts>>;
 
 fn list(running: &Running, key: Option<BranchKey>) -> mpsc::Receiver<ProcessorBranchCommand> {
     let (branch, commands) = branch_channels();
     let slot = ProcessorBranchSlot::Live(branch);
-    running.lock().insert_restored(key, at(0), 1, slot);
+    running.lock().restored(key, at(0), 1, slot);
     commands
 }
 
@@ -438,7 +439,12 @@ impl HoldingUnit {
     fn of_tenants<'a>(kind: ModelKind, tenants: impl IntoIterator<Item = &'a str>) -> Self {
         let runtime = Runtime::default();
         let mut node = TableNode::of_tenants(runtime, kind, "held_notifications", tenants);
-        let running: Running = Arc::new(Mutex::new(ProcessorBranches::new()));
+        let running: Running = Arc::new(Mutex::new(ProcessorParts::over_named_partition(
+            &node.runtime,
+            &node.domain,
+            &named("test_branch"),
+            &NodeUnitRef::new(node.node.clone(), Unit::SINGLE),
+        )));
         let mut asked = node.take_reads();
         let restore = node.restore.subscribe();
         let instances = running.clone();

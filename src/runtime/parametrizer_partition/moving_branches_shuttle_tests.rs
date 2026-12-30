@@ -188,6 +188,7 @@ impl Followed {
         table.branch = match decision {
             BranchDecisionKind::Create | BranchDecisionKind::Keep => OwnedBranch::Living,
             BranchDecisionKind::Release | BranchDecisionKind::Drain => OwnedBranch::Leaving,
+            BranchDecisionKind::Record => table.branch,
             BranchDecisionKind::Remove => OwnedBranch::Absent,
         };
         match news {
@@ -219,6 +220,7 @@ impl Followed {
                 key: BranchKey::to_remote_key(&Some(moving_key())),
                 incarnation: LIFETIME,
                 kind: decision,
+                wasm: BranchWasmStates::none(),
             }],
         });
         let held = runtime

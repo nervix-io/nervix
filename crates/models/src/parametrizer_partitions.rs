@@ -408,6 +408,13 @@ impl BranchShares {
         branches
     }
 
+    /// How many partitions instance `instance` of an emitter with `instances` instances serves:
+    /// every partition `p` with `p mod instances = instance`.
+    pub fn partitions_of_instance(self, instance: u64, instances: NonZeroU64) -> u64 {
+        let partitions = u64::from(self.partitions.count().get());
+        Self::dealt_below(partitions, instance, instances)
+    }
+
     /// How many of the partitions numbered below `end` are dealt to `instance` when they are dealt
     /// to `instances` in turn.
     fn dealt_below(end: u64, instance: u64, instances: NonZeroU64) -> u64 {

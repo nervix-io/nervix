@@ -41,6 +41,7 @@ SUITE_RELEASE(nx_stop_report, nx_stop_report_free)
 SUITE_RELEASE(nx_state_change_report, nx_state_change_report_free)
 SUITE_RELEASE(nx_sync_report, nx_sync_report_free)
 SUITE_RELEASE(nx_memory_warnings, nx_memory_warnings_free)
+SUITE_RELEASE(nx_domain_memory, nx_domain_memory_free)
 SUITE_RELEASE(nx_event, nx_event_release)
 SUITE_RELEASE(nx_clock_event, nx_clock_event_release)
 SUITE_RELEASE(nx_domain_clock, nx_domain_clock_release)
@@ -829,7 +830,9 @@ static void test_boundary_public_enumeration_domains(void) {
         NX_DISPOSITION_OUTCOME_UNKNOWN, NX_DISPOSITION_EXECUTION_REFERENCE_CONFLICT,
         NX_DISPOSITION_EXECUTION_REFERENCE_EXPIRED, NX_DISPOSITION_PREVIEW_STALE,
         NX_DISPOSITION_USER_NOT_FOUND, NX_DISPOSITION_PASSWORD_TOO_SHORT,
-        NX_DISPOSITION_PASSWORD_TOO_LONG);
+        NX_DISPOSITION_PASSWORD_TOO_LONG, NX_DISPOSITION_UNCHANGED,
+        NX_DISPOSITION_USER_ACCESS_SELF_TARGET, NX_DISPOSITION_LAST_ENABLED_USER);
+    DOMAIN(nx_user_access_status, NX_USER_ACCESS_ENABLED, NX_USER_ACCESS_DISABLED);
     DOMAIN(nx_upload_failure, NX_UPLOAD_INVALID_STREAM, NX_UPLOAD_RESOURCE_NOT_DECLARED,
         NX_UPLOAD_SIZE_MISMATCH, NX_UPLOAD_QUOTA_EXCEEDED, NX_UPLOAD_INSTALLATION_FAILED,
         NX_UPLOAD_IDENTITY_CONFLICT);
@@ -923,6 +926,12 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_plan_basis, NX_PLAN_BASIS_REQUEST, NX_PLAN_BASIS_MAXIMUM);
     DOMAIN(nx_memory_room_bound, NX_MEMORY_ROOM_BOUND_DATA, NX_MEMORY_ROOM_BOUND_AVAILABLE_RAM,
         NX_MEMORY_ROOM_BOUND_CONTROL_GROUP);
+    DOMAIN(nx_physical_memory_class, NX_PHYSICAL_MEMORY_CLASS_HOST, NX_PHYSICAL_MEMORY_CLASS_GPU);
+    DOMAIN(nx_limited_resource, NX_LIMITED_RESOURCE_WINDOW_STATE,
+        NX_LIMITED_RESOURCE_CARRIED_STATE, NX_LIMITED_RESOURCE_GUEST_MEMORY,
+        NX_LIMITED_RESOURCE_GUEST_TABLES);
+    DOMAIN(nx_uncounted_reason, NX_UNCOUNTED_REASON_WITHOUT_SERVER,
+        NX_UNCOUNTED_REASON_UNANSWERED, NX_UNCOUNTED_REASON_NOT_INSTALLED);
     DOMAIN(nx_unit_kind, NX_UNIT_SINGLE, NX_UNIT_PARTITION, NX_UNIT_INSTANCE);
 }
 #undef DOMAIN
@@ -2007,6 +2016,261 @@ static void test_memory_warnings_say_what_a_change_needs_that_its_servers_lack(v
     REQUIRE(planned == (uint64_t)1 << 20 && at_least && basis == NX_PLAN_BASIS_MAXIMUM);
     REQUIRE(!nx_memory_warnings_awaiting(warnings, 2, &kind, &kind_len, &name, &name_len, NULL, NULL,
                                          NULL));
+}
+
+/* A window processor that asks for memory and limits its state, for up to three customers, and an
+ * emitter that writes what the windows give to an HTTP service. No record reaches either. */
+static void suite_graph_with_a_window_and_a_destination(nx_session *session) {
+    suite_completed(session, "CREATE SCHEMA purchase ( customer STRING, amount I64 );");
+    suite_completed(session, "CREATE SCHEMA customer_key ( customer STRING );");
+    suite_completed(session,
+        "CREATE PARAMETRIZER by_customer SCHEMA customer_key TTL 5m MAX BRANCHES 3 EVICT LRU;");
+    suite_completed(session, "CREATE RELAY purchases SCHEMA purchase PARAMETRIZED BY by_customer;");
+    suite_completed(session, "CREATE RELAY largest SCHEMA purchase PARAMETRIZED BY by_customer;");
+    suite_completed(session,
+        "CREATE WINDOW PROCESSOR per_hundred FROM purchases "
+        "WIDTH 100 MESSAGES STEP 100 MESSAGES MAX STATE SIZE 1MiB "
+        "PARAMETRIZED BY by_customer MEMORY REQUEST 2MiB "
+        "TO largest SET customer = FIRST(input.customer), amount = MAX(input.amount);");
+    suite_completed(session,
+        "CREATE HTTP CLIENT billing CONFIG { endpoint = 'http://127.0.0.1:9', timeout_ms = 5000 };");
+    suite_completed(session,
+        "CREATE HTTP REQUEST EMITTER invoices FROM largest ATTACHED "
+        "TO billing METHOD 'POST' PATH '/invoices' ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED "
+        "MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY FLUSH IMMEDIATE;");
+}
+
+static nx_domain_memory *suite_domain_memory(nx_session *session) {
+    nx_outcome *outcome = suite_completed(session, "DESCRIBE DOMAIN;");
+    nx_domain_memory *memory = NULL;
+    suite_check(nx_outcome_domain_memory(outcome, &memory));
+    HOLD(nx_domain_memory, memory);
+    return memory;
+}
+
+/* The index of the graph node with this kind and this name in the memory report. */
+static size_t suite_graph_node(const nx_domain_memory *memory, const char *kind, const char *name) {
+    for (size_t index = 0; index < nx_domain_memory_graph_node_count(memory); ++index) {
+        const uint8_t *entity_kind = NULL, *entity = NULL;
+        size_t entity_kind_len = 0, entity_len = 0;
+        REQUIRE(nx_domain_memory_graph_node(memory, index, &entity_kind, &entity_kind_len, &entity,
+                                            &entity_len, NULL, NULL));
+        if (suite_equal(entity_kind, entity_kind_len, kind) && suite_equal(entity, entity_len, name))
+            return index;
+    }
+    suite_require(false, "the memory report shows the graph node");
+    return SIZE_MAX;
+}
+
+/* Waits until every server answered the memory report, every branch was counted and the rows c_held
+ * keeps are among what is held. */
+static void suite_await_measured_rows(nx_session *session) {
+    for (int attempt = 0; attempt < 480; ++attempt) {
+        size_t mark = suite_mark();
+        nx_domain_memory *memory = suite_domain_memory(session);
+        bool answered = true, running = false;
+        for (size_t server = 0; server < nx_domain_memory_server_count(memory); ++server)
+            if (nx_domain_memory_server_unavailable(memory, server, NULL, NULL)) answered = false;
+        size_t uncounted = 0;
+        REQUIRE(nx_domain_memory_branches(memory, 0, NULL, NULL, NULL, &running, NULL, &uncounted));
+        uint64_t bytes = 0;
+        REQUIRE(nx_domain_memory_graph_node_total(
+            memory, suite_graph_node(memory, "REORDERER", "c_held"), 0, NULL, &bytes, NULL));
+        suite_cleanup_to(mark);
+        if (answered && running && uncounted == 0 && bytes > 0) return;
+        struct timespec pause = {0, 250000000};
+        nanosleep(&pause, NULL);
+    }
+    suite_require(false, "the memory report showed the reorderer's rows within 120 seconds");
+}
+
+/* The figures of each graph node, of each server and of the graph describe the same bytes, all of
+ * them in the servers' RAM, and every server and every branch is among them. */
+static void suite_memory_report_adds_up(const nx_domain_memory *memory) {
+    const uint8_t *text = NULL;
+    size_t text_len = 0;
+    nx_physical_memory_class memory_class = NX_PHYSICAL_MEMORY_CLASS_GPU;
+    uint64_t bytes = 0, on_servers = 0;
+    uint32_t instance = 0;
+    bool at_least = false, is_instance = false;
+    for (size_t node = 0; node < nx_domain_memory_graph_node_count(memory); ++node) {
+        const uint8_t *kind = NULL;
+        size_t kind_len = 0, totals = 0, servers = 0;
+        REQUIRE(nx_domain_memory_graph_node(memory, node, &kind, &kind_len, NULL, NULL, &totals,
+                                            &servers));
+        REQUIRE(totals == 1);
+        /* Nothing is planned for a parametrizer, which holds what its live branches cost. */
+        REQUIRE(nx_domain_memory_graph_node_plan(memory, node, NULL, NULL, NULL, NULL, NULL)
+                != suite_equal(kind, kind_len, "PARAMETRIZER"));
+        on_servers = 0;
+        for (size_t server = 0; server < servers; ++server) {
+            size_t holdings = 0;
+            bool answered = false;
+            REQUIRE(nx_domain_memory_graph_node_server(memory, node, server, &text, &text_len,
+                                                       &answered, &holdings));
+            REQUIRE(text_len > 0 && answered);
+            for (size_t index = 0; index < holdings; ++index) {
+                uint64_t own = 0, shared = 0;
+                REQUIRE(nx_domain_memory_holdings(memory, node, server, index, &memory_class, &own,
+                                                  &shared, NULL, NULL, NULL));
+                REQUIRE(memory_class == NX_PHYSICAL_MEMORY_CLASS_HOST);
+                REQUIRE(!nx_domain_memory_holdings_gpu(memory, node, server, index, &text, &text_len,
+                                                       &is_instance, &instance));
+                on_servers += own + shared;
+            }
+        }
+        REQUIRE(nx_domain_memory_graph_node_total(memory, node, 0, &memory_class, &bytes, NULL));
+        REQUIRE(memory_class == NX_PHYSICAL_MEMORY_CLASS_HOST && bytes == on_servers);
+    }
+    on_servers = 0;
+    for (size_t server = 0; server < nx_domain_memory_server_count(memory); ++server) {
+        size_t memories = 0;
+        REQUIRE(nx_domain_memory_server(memory, server, &text, &text_len, &memories));
+        REQUIRE(text_len > 0 && memories == 1);
+        REQUIRE(!nx_domain_memory_server_unavailable(memory, server, &text, &text_len));
+        uint64_t held = 0, data_limit = 0, room = 0;
+        nx_memory_room_bound bound = NX_MEMORY_ROOM_BOUND_DATA;
+        REQUIRE(nx_domain_memory_server_reading(memory, server, &held, &data_limit, &room, &bound,
+                                                NULL));
+        REQUIRE(held <= data_limit);
+        REQUIRE(nx_domain_memory_server_control_group(memory, server, &text, &text_len)
+                == (bound == NX_MEMORY_ROOM_BOUND_CONTROL_GROUP));
+        REQUIRE(nx_domain_memory_server_memory(memory, server, 0, &memory_class, &bytes, NULL));
+        REQUIRE(memory_class == NX_PHYSICAL_MEMORY_CLASS_HOST);
+        REQUIRE(!nx_domain_memory_server_memory_gpu(memory, server, 0, &text, &text_len,
+                                                    &is_instance, &instance));
+        on_servers += bytes;
+    }
+    /* The emitter's request is not measured, so the whole figure is a lower bound too. */
+    REQUIRE(nx_domain_memory_total_count(memory) == 1);
+    REQUIRE(nx_domain_memory_total(memory, 0, &memory_class, &bytes, &at_least));
+    REQUIRE(memory_class == NX_PHYSICAL_MEMORY_CLASS_HOST && bytes == on_servers && at_least);
+    uint64_t max_branches = 0, counted = 1, partitions = 0;
+    size_t uncounted = 1;
+    bool running = false;
+    REQUIRE(nx_domain_memory_branches_count(memory) == 1);
+    REQUIRE(nx_domain_memory_branches(memory, 0, &text, &text_len, &max_branches, &running,
+                                      &counted, &uncounted));
+    REQUIRE(suite_equal(text, text_len, "by_customer") && max_branches == 3);
+    REQUIRE(running && counted == 0 && uncounted == 0);
+    nx_uncounted_reason reason = NX_UNCOUNTED_REASON_WITHOUT_SERVER;
+    REQUIRE(!nx_domain_memory_uncounted(memory, 0, 0, &reason, &partitions));
+    REQUIRE(!nx_domain_memory_uncounted_server(memory, 0, 0, &text, &text_len));
+    REQUIRE(!nx_domain_memory_uncounted_detail(memory, 0, 0, &text, &text_len));
+    uint32_t crowding = 0;
+    REQUIRE(nx_domain_memory_crowded_count(memory) == 0);
+    REQUIRE(!nx_domain_memory_crowded(memory, 0, &text, &text_len, &crowding, &max_branches));
+}
+
+static void test_memory_report_shows_what_a_graph_holds_beside_its_request_and_its_limit(void) {
+    char domain[256];
+    int length = snprintf(domain, sizeof domain, "%s_c_report", suite_env("NERVIX_PROBE_DOMAIN"));
+    REQUIRE(length > 0 && (size_t)length < sizeof domain);
+    char create[320];
+    length = snprintf(create, sizeof create, "CREATE UNPACED DOMAIN %s;", domain);
+    REQUIRE(length > 0 && (size_t)length < sizeof create);
+    nx_session *session = suite_connect(NULL, NULL);
+    nx_domain_memory *none = NULL;
+    suite_kind(nx_outcome_domain_memory(suite_completed(session, create), &none),
+               NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(none == NULL);
+    nx_session *owner = suite_connect(NULL, domain);
+    suite_graph_with_a_window_and_a_destination(owner);
+    /* A stopped domain has no live branches to count. */
+    bool running = true;
+    REQUIRE(nx_domain_memory_branches(suite_domain_memory(owner), 0, NULL, NULL, NULL, &running,
+                                      NULL, NULL));
+    REQUIRE(!running);
+    suite_completed(owner, "START;");
+    nx_producer *producer = suite_rows_held_by_a_reorderer(owner, domain);
+    suite_await_measured_rows(owner);
+    // ANCHOR: domain_memory
+    const uint64_t mebibyte = (uint64_t)1 << 20;
+    nx_outcome *outcome = suite_completed(owner, "DESCRIBE DOMAIN;");
+    nx_domain_memory *memory = NULL;
+    suite_check(nx_outcome_domain_memory(outcome, &memory));
+    HOLD(nx_domain_memory, memory);
+    suite_drop(outcome); /* The report is independent of its outcome. */
+
+    /* The window asks for 2 MiB for each branch, and its parametrizer allows three. */
+    size_t window = suite_graph_node(memory, "WINDOW PROCESSOR", "per_hundred");
+    uint64_t request = 0, planned = 0, maximum = 0;
+    bool planned_at_least = true, maximum_at_least = false;
+    nx_plan_basis basis = NX_PLAN_BASIS_MAXIMUM;
+    REQUIRE(nx_domain_memory_graph_node_request(memory, window, &request));
+    REQUIRE(nx_domain_memory_graph_node_plan(memory, window, &planned, &planned_at_least, &basis,
+                                             &maximum, &maximum_at_least));
+    REQUIRE(request == 2 * mebibyte && planned == 6 * mebibyte && basis == NX_PLAN_BASIS_REQUEST);
+    const uint8_t *server = NULL;
+    size_t server_len = 0, holdings = 0;
+    bool answered = false;
+    REQUIRE(nx_domain_memory_graph_node_server(memory, window, 0, &server, &server_len, &answered,
+                                               &holdings));
+    /* Without an answer there is nothing to show, and no figure of another time either. */
+    REQUIRE(answered && holdings == 1);
+    nx_limited_resource resource = NX_LIMITED_RESOURCE_GUEST_MEMORY;
+    uint64_t limit = 0, copies = 1, used = 1, fullest = 1;
+    REQUIRE(nx_domain_memory_holdings_limit(memory, window, 0, 0, 0, &resource, &limit, &copies,
+                                            &used, &fullest));
+    REQUIRE(resource == NX_LIMITED_RESOURCE_WINDOW_STATE && limit == mebibyte && fullest <= limit);
+
+    /* The reorderer keeps two rows. Everything it holds is measured. */
+    size_t reorderer = suite_graph_node(memory, "REORDERER", "c_held");
+    nx_physical_memory_class memory_class = NX_PHYSICAL_MEMORY_CLASS_GPU;
+    uint64_t bytes = 0;
+    bool at_least = true;
+    REQUIRE(nx_domain_memory_graph_node_total(memory, reorderer, 0, &memory_class, &bytes,
+                                              &at_least));
+    REQUIRE(memory_class == NX_PHYSICAL_MEMORY_CLASS_HOST && bytes > 0 && !at_least);
+
+    /* Nobody measures the request an HTTP client sends, so the figure is a lower bound. The answers
+     * it reads are measured, and there are none. */
+    size_t emitter = suite_graph_node(memory, "EMITTER", "invoices");
+    uint64_t own_bytes = 0, shared_bytes = 0;
+    size_t limits = 0, buffers = 0, found = 0;
+    REQUIRE(nx_domain_memory_holdings(memory, emitter, 0, 0, &memory_class, &own_bytes,
+                                      &shared_bytes, &at_least, &limits, &buffers));
+    REQUIRE(at_least);
+    for (size_t index = 0; index < buffers; ++index) {
+        const uint8_t *connector = NULL, *entity = NULL, *buffer = NULL;
+        size_t connector_len = 0, entity_len = 0, buffer_len = 0;
+        REQUIRE(nx_domain_memory_holdings_buffer(memory, emitter, 0, 0, index, &connector,
+                                                 &connector_len, &entity, &entity_len, &buffer,
+                                                 &buffer_len));
+        REQUIRE(suite_equal(connector, connector_len, "HTTP"));
+        REQUIRE(suite_equal(entity, entity_len, "REQUEST"));
+        bool measured = nx_domain_memory_holdings_buffer_held(memory, emitter, 0, 0, index, &bytes);
+        if (suite_equal(buffer, buffer_len, "request_body")) {
+            REQUIRE(!measured);
+            ++found;
+        } else if (suite_equal(buffer, buffer_len, "response_body")) {
+            REQUIRE(measured && bytes == 0);
+            ++found;
+        }
+    }
+    REQUIRE(found == 2);
+    // ANCHOR_END: domain_memory
+    REQUIRE(!planned_at_least && maximum >= 3 * mebibyte && limits == 0);
+    /* No customer bought anything yet, so no copy of the window runs. */
+    REQUIRE(copies == 0 && used == 0 && fullest == 0);
+    REQUIRE(!nx_domain_memory_holdings_limit(memory, window, 0, 0, 1, &resource, &limit, &copies,
+                                             &used, &fullest));
+    REQUIRE(nx_domain_memory_graph_node_server_planned(memory, window, 0, &planned,
+                                                       &planned_at_least));
+    REQUIRE(planned == 6 * mebibyte && !planned_at_least);
+    REQUIRE(!nx_domain_memory_graph_node_request(memory, reorderer, &request));
+    for (size_t index = 0; index < buffers; ++index) {
+        const uint8_t *bounded_by = NULL;
+        size_t bounded_by_len = 0;
+        /* What bounds a buffer is told only where nobody measures it. */
+        REQUIRE(nx_domain_memory_holdings_buffer_bounded_by(memory, emitter, 0, 0, index,
+                                                            &bounded_by, &bounded_by_len)
+                != nx_domain_memory_holdings_buffer_held(memory, emitter, 0, 0, index, NULL));
+    }
+    REQUIRE(!nx_domain_memory_holdings_buffer(memory, emitter, 0, 0, buffers, NULL, NULL, NULL, NULL,
+                                              NULL, NULL));
+    suite_memory_report_adds_up(memory);
+    suite_drop(producer);
 }
 
 /* Deduplicator c_seen has let one reading of each of four sensors through and remembers it in the
@@ -3682,6 +3946,7 @@ static void test_b14_rate_limit_skip_pause_and_not_taken(void) {
     {"cluster", "test_decimal_columns_carry_their_digits_through_a_producer", test_decimal_columns_carry_their_digits_through_a_producer}, \
     {"cluster", "test_stop_report_says_how_the_stop_ended_and_what_it_cut", test_stop_report_says_how_the_stop_ended_and_what_it_cut}, \
     {"cluster", "test_memory_warnings_say_what_a_change_needs_that_its_servers_lack", test_memory_warnings_say_what_a_change_needs_that_its_servers_lack}, \
+    {"cluster", "test_memory_report_shows_what_a_graph_holds_beside_its_request_and_its_limit", test_memory_report_shows_what_a_graph_holds_beside_its_request_and_its_limit}, \
     {"cluster", "test_state_change_report_says_what_each_partition_changed", test_state_change_report_says_what_each_partition_changed}, \
     {"cluster", "test_sync_report_says_how_far_each_partition_came", test_sync_report_says_how_far_each_partition_came}, \
     {"cluster", "test_inspection_retains_typed_state_after_its_outcome_is_released", test_inspection_retains_typed_state_after_its_outcome_is_released}, \

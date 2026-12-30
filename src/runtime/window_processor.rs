@@ -18,7 +18,10 @@ use self::output::{
     build_window_output, capture_partial_window_columns, report_failed_window_output,
     window_output_with_partial,
 };
-use super::*;
+use super::{
+    window_state_charge::{WindowChargeRule, WindowStateCharge},
+    *,
+};
 
 mod output;
 
@@ -186,6 +189,9 @@ pub(super) struct WindowProcessorState {
     last_accepted: Option<u64>,
     pub(super) incarnation: u64,
     pub(super) accumulators: Vec<WindowAccumulator>,
+    /// How [`Self::check_admission`] counts the rows, which goes out with every copy of a window
+    /// that limits its state.
+    charge: Option<WindowChargeRule>,
     private: Option<nervix_execution::HeldBytes>,
     /// The copy this window lifetime published last, or the one it was restored from.
     pub(super) last_copy: LastWindowCopy,
@@ -539,6 +545,7 @@ impl WindowProcessorState {
             last_accepted: None,
             incarnation,
             accumulators: plan.empty_accumulators(),
+            charge: WindowChargeRule::limiting(plan),
             private: None,
             last_copy: LastWindowCopy::Unpublished,
         }
@@ -616,6 +623,7 @@ impl WindowProcessorState {
         }
         Ok(WindowProcessorStateSnapshot {
             live_private_bytes: private,
+            charge: self.charge,
             retained: None,
             private: None,
             entries,
@@ -730,6 +738,7 @@ impl WindowProcessorState {
                 "the restore caller checked this snapshot against the branch incarnation",
             ),
             accumulators,
+            charge: WindowChargeRule::limiting(plan),
             private: None,
             last_copy: match snapshot.copy {
                 WindowCopy::Final => LastWindowCopy::Final,
@@ -752,7 +761,7 @@ impl WindowProcessorState {
         let Some(limit) = plan.max_state_bytes else {
             return Ok(());
         };
-        let mut charge = super::window_state_charge::WindowStateCharge::new(plan);
+        let mut charge = WindowStateCharge::new(WindowChargeRule::of(plan));
         for entry in &self.entries {
             charge.admit(&entry.key, &entry.record, &entry.row.arguments);
         }

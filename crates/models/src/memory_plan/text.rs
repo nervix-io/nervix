@@ -26,7 +26,7 @@ pub struct NodeMemoryPlanText {
     /// The node, its figure and what that is taken from.
     pub figure: String,
     /// How the figure comes about: each thing the node holds with its limit, then its units with
-    /// the branches each of them can serve.
+    /// the branches each of them can serve and the partitions it reads.
     pub details: Vec<String>,
 }
 
@@ -104,6 +104,9 @@ impl NodeMemoryPlan {
     fn holding_text(&self, holding: &PlannedHolding) -> String {
         let per = match &holding.per {
             HeldPer::Branch { parametrizer } => format!("for each branch of {parametrizer}"),
+            HeldPer::Partition { parametrizer } => {
+                format!("for each partition of {parametrizer}")
+            }
             HeldPer::Unit if self.runs_once() => "once".to_string(),
             HeldPer::Unit => "for each unit".to_string(),
         };
@@ -113,12 +116,12 @@ impl NodeMemoryPlan {
     fn run_text(&self, run: &PlannedUnitRun) -> String {
         let each = if run.range.is_one_unit() { "" } else { " each" };
         let mut text = format!("{}: ", run.range);
-        if !run.branches.is_empty() {
-            text.push_str(&format!("{}{each}, ", branches_text(&run.branches)));
+        if let Some(served) = run.served_text() {
+            text.push_str(&format!("{served}{each}, "));
         }
         text.push_str(&format!(
             "planned {}{each}, {}",
-            self.unit_planned(&run.branches),
+            self.unit_planned(run),
             run.servers_text()
         ));
         text
@@ -247,6 +250,21 @@ impl PlannedHolding {
 }
 
 impl PlannedUnitRun {
+    /// The branches one of these units serves and the partitions it reads, as far as the plan
+    /// counts by them.
+    fn served_text(&self) -> Option<String> {
+        match (self.branches.is_empty(), self.partitions.is_empty()) {
+            (false, false) => Some(format!(
+                "{} and {}",
+                branches_text(&self.branches),
+                partitions_text(&self.partitions)
+            )),
+            (false, true) => Some(branches_text(&self.branches)),
+            (true, false) => Some(partitions_text(&self.partitions)),
+            (true, true) => None,
+        }
+    }
+
     /// Which servers run these units, with how many of them when it has several.
     fn servers_text(&self) -> String {
         let one_unit = self.range.is_one_unit();
@@ -279,6 +297,17 @@ fn branches_text(branches: &BTreeMap<ParametrizerName, u64>) -> String {
         .map(|(parametrizer, count)| match count {
             1 => format!("1 branch of {parametrizer}"),
             _ => format!("{count} branches of {parametrizer}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+fn partitions_text(partitions: &BTreeMap<ParametrizerName, u64>) -> String {
+    partitions
+        .iter()
+        .map(|(parametrizer, count)| match count {
+            1 => format!("1 partition of {parametrizer}"),
+            _ => format!("{count} partitions of {parametrizer}"),
         })
         .collect::<Vec<_>>()
         .join(" and ")

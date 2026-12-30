@@ -35,6 +35,7 @@ mod consumer;
 mod decimal;
 mod delivery;
 mod domain_clock;
+mod domain_memory;
 mod entity_labels;
 mod event;
 mod failure;
@@ -157,6 +158,7 @@ mod tests;
 
 pub use cluster_status::*;
 pub use command_reports::*;
+pub use domain_memory::*;
 pub use entity_labels::*;
 pub use inspection::{
     NxInspectionColumnScope, nx_inspection_continuation, nx_inspection_counts, nx_inspection_free,
@@ -167,11 +169,12 @@ pub use inspection::{
 };
 pub use memory_warnings::*;
 pub use nervix_client_host::{
-    ClusterStatus, DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection,
-    Inspection, InspectionUnitKind, MemoryRoomBound, MemoryWarnings, OwnershipStateComponent,
-    PartitionChangeOutcome, PartitionSyncOutcome, PlanBasis, StateChangeCancellation,
-    StateChangeFailure, StateChangeOperation, StateChangeReport, StopCutKind, StopCutReason,
-    StopEnding, StopReport, SyncEnding, SyncFailure, SyncLevel, SyncReport, SyncWaitKind,
+    ClusterStatus, DiscardedWorkKind, DomainMemory, DropReport, EntityLabelViewKind,
+    EntityLabelsInspection, Inspection, InspectionUnitKind, LimitedResource, MemoryRoomBound,
+    MemoryWarnings, OwnershipStateComponent, PartitionChangeOutcome, PartitionSyncOutcome,
+    PhysicalMemoryClass, PlanBasis, StateChangeCancellation, StateChangeFailure,
+    StateChangeOperation, StateChangeReport, StopCutKind, StopCutReason, StopEnding, StopReport,
+    SyncEnding, SyncFailure, SyncLevel, SyncReport, SyncWaitKind, UncountedReason,
     UserAccessStatus, UserInspection, UserInspectionKind, UserInspectionRefusal,
 };
 pub use node_inspection::*;

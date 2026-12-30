@@ -14,14 +14,14 @@ use crate::{
     ServerShortfall,
 };
 
-fn basis(basis: PlanBasis) -> nervix_models::PlanBasis {
+pub(super) fn basis(basis: PlanBasis) -> nervix_models::PlanBasis {
     match basis {
         PlanBasis::Request => nervix_models::PlanBasis::Request,
         PlanBasis::Maximum => nervix_models::PlanBasis::Maximum,
     }
 }
 
-fn planned(shown: PlannedMemory) -> nervix_models::PlannedMemory {
+pub(super) fn planned(shown: PlannedMemory) -> nervix_models::PlannedMemory {
     if shown.at_least() {
         nervix_models::PlannedMemory::AtLeast(shown.bytes())
     } else {
@@ -29,11 +29,11 @@ fn planned(shown: PlannedMemory) -> nervix_models::PlannedMemory {
     }
 }
 
-fn node(kind: &str, name: &str) -> nervix_models::NodeRef {
+pub(super) fn node(kind: &str, name: &str) -> nervix_models::NodeRef {
     nervix_models::NodeRef::new(model_kind(kind), model_name(name))
 }
 
-fn assert_room(shown: &MemoryRoom, room: &nervix_models::MemoryRoom) {
+pub(super) fn assert_room(shown: &MemoryRoom, room: &nervix_models::MemoryRoom) {
     assert_eq!(shown.bytes(), room.bytes);
     assert_eq!(shown.is_complete(), room.is_complete());
     match &room.bound {

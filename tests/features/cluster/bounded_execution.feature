@@ -225,20 +225,20 @@ Feature: Bounded execution and transient memory
     And placeholder "leader_before" equals placeholder "leader_after"
     And within "180s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":1
-      key={"tenant":"beta"} | "tenant":"beta" | "seq":2
-      key={"tenant":"c"} | "tenant":"c" | "seq":3
-      key={"tenant":"d"} | "tenant":"d" | "seq":4
-      key={"tenant":"e"} | "tenant":"e" | "seq":5
-      key={"tenant":"f"} | "tenant":"f" | "seq":6
-      key={"tenant":"g"} | "tenant":"g" | "seq":7
-      key={"tenant":"h"} | "tenant":"h" | "seq":8
-      key={"tenant":"i"} | "tenant":"i" | "seq":9
-      key={"tenant":"j"} | "tenant":"j" | "seq":10
-      key={"tenant":"beta"} | "tenant":"beta" | "seq":12
-      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":11
-      key={"tenant":"beta"} | "tenant":"beta" | "seq":14
-      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":13
+      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":1,
+      key={"tenant":"beta"} | "tenant":"beta" | "seq":2,
+      key={"tenant":"c"} | "tenant":"c" | "seq":3,
+      key={"tenant":"d"} | "tenant":"d" | "seq":4,
+      key={"tenant":"e"} | "tenant":"e" | "seq":5,
+      key={"tenant":"f"} | "tenant":"f" | "seq":6,
+      key={"tenant":"g"} | "tenant":"g" | "seq":7,
+      key={"tenant":"h"} | "tenant":"h" | "seq":8,
+      key={"tenant":"i"} | "tenant":"i" | "seq":9,
+      key={"tenant":"j"} | "tenant":"j" | "seq":10,
+      key={"tenant":"beta"} | "tenant":"beta" | "seq":12,
+      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":11,
+      key={"tenant":"beta"} | "tenant":"beta" | "seq":14,
+      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":13,
       """
     And the relay subscription does not receive a payload within "2s"
 

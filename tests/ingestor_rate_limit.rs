@@ -143,11 +143,15 @@ async fn receive_and_record_arrivals(
 ) {
     let duration = parse_duration_text(&duration).assured("the step names a valid duration");
     let started_at = world.rate_limit.started_at;
-    let mut remaining = docstring_fragment_sets(world, step);
+    let expected = docstring_fragment_sets(world, step);
     assert!(
-        !remaining.is_empty(),
+        !expected.is_empty(),
         "the step docstring lists at least one expected payload"
     );
+    let mut remaining = match common::fragment_sets::ExpectedFragmentSets::new(expected) {
+        Ok(remaining) => remaining,
+        Err(error) => panic!("{error}"),
+    };
     let deadline = Instant::now() + duration;
     let mut observed = Vec::new();
     let mut arrivals = Vec::with_capacity(remaining.len());
@@ -163,8 +167,9 @@ async fn receive_and_record_arrivals(
         let Some(event) = received else {
             let sources = describe_sources(world).await;
             panic!(
-                "timed out waiting for payloads; still expected {remaining:?}, observed \
-                 {observed:?}\n{sources}"
+                "timed out waiting for payloads; still expected {:?}, observed \
+                 {observed:?}\n{sources}",
+                remaining.remaining()
             );
         };
         let arrived_at = Instant::now();
@@ -176,16 +181,16 @@ async fn receive_and_record_arrivals(
             )),
             None => append_cucumber_log_line(&format!("rate limit arrival: {payload}")),
         }
-        let matched = remaining
-            .iter()
-            .position(|fragments| fragments.iter().all(|fragment| payload.contains(fragment)));
-        let Some(index) = matched else {
-            panic!(
-                "payload {payload:?} matches no expected payload; still expected {remaining:?}, \
-                 observed {observed:?}"
-            );
-        };
-        remaining.remove(index);
+        match remaining.take_match(&payload) {
+            common::fragment_sets::MatchResult::Matched => {}
+            common::fragment_sets::MatchResult::Unmatched => {
+                panic!(
+                    "payload {payload:?} matches no expected payload; still expected {:?}, \
+                     observed {observed:?}",
+                    remaining.remaining()
+                );
+            }
+        }
         arrivals.push(arrived_at);
         observed.push(payload);
     }

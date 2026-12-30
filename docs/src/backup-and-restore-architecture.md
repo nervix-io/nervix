@@ -493,8 +493,7 @@ need not describe one quiesced moment. Capture then runs as one storage job:
    save that leaves memory between the two reads is stored by then, so the second snapshot holds it.
 5. A branch lifecycle is read only when a WASM, deduplicator, window or inferencer branch of its entity needs a
    typed key, one lifecycle at a time, and only the needed keys are kept. A branch its lifecycle no
-   longer holds was evicted and contributes nothing, even when its checkpoint remains for local
-   reappearance.
+   longer holds was evicted and contributes nothing.
    A guest in memory names its branch itself, so a live cut also takes the save of a branch that is
    too new for the lifecycle it read.
 6. A running or paused domain contributes the deduplicator keyspaces, windows and inference tensors its branch tasks
@@ -855,12 +854,17 @@ semaphore.
   domain of a cluster or domain archive, under its archived name or `AS` a new one.
 - **Users.** Each archived user under the `ON EXISTING USER` policy. Under `FAIL` every existing name
   refuses the restore before anything changes; a step already recorded is not planned again.
-  A replacement uses the destination's applied Raft revision for its credential identity. The
-  stored user and the recorded import step change in the same write. Applying that state invalidates
-  earlier authentication locally, including after a snapshot. It preserves the destination owner of
-  retained commands, uploads, transactions and archives. If the restore replaces its own account's
-  credential, the guarded transport ends while the accepted restore and its outcome remain owned by
-  that account.
+  Before mutating any user, both restore planning (for dry run and apply) and consensus import
+  validate the complete candidate user set through `decide_restore_users_safety`: `REPLACE` is
+  refused with `UserAccessSelfTarget` if it would disable the initiating account (even when another
+  user remains enabled), and with `LastEnabledUser` if the resulting cluster would hold zero enabled
+  accounts. A replacement takes the archived access status, labels, and exact credential, and uses
+  the destination's applied Raft revision for its credential identity. The stored user and the
+  recorded import step change in the same write. Applying that state invalidates earlier
+  authentication locally, including after a snapshot, and never restores an earlier session. It
+  preserves the destination owner of retained commands, uploads, transactions and archives. If the
+  restore replaces its own enabled account's credential, the guarded transport ends while the
+  accepted restore and its outcome remain owned by that account.
 - **Names.** A target domain name that exists refuses the restore, unless the restore already
   recorded creating it.
 - **Resource versions.** Only completed versions are imported, under their archived numbers; a

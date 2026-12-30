@@ -29,9 +29,9 @@ use nervix_models::{
     RebindResourceMembers, RebindResourceSelection, RedisIngestorEntity, RelayName,
     RelayParametrization, Relocation, RelocationMember, RelocationPreferenceOverride,
     RelocationPreferenceStrategy, RelocationSelection, ResetWasmState, ResolveOperation, Restore,
-    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, SetUserPassword, ShowClusterStatus,
-    ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowOperations, ShowPlacements,
-    ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
+    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, SetUserAccess, SetUserPassword,
+    ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowOperations,
+    ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
     ShowWasmProcessorState, SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
     StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
     SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
@@ -115,6 +115,7 @@ pub enum StatementVariant {
 
     CreateUser,
     SetUserPassword,
+    SetUserAccess,
     CreateResource,
     RebindResource,
     ResetWasmState,
@@ -217,6 +218,7 @@ impl StatementVariant {
             Statement::CreateDomain(_) => Self::CreateDomain,
             Statement::CreateUser(_) => Self::CreateUser,
             Statement::SetUserPassword(_) => Self::SetUserPassword,
+            Statement::SetUserAccess(_) => Self::SetUserAccess,
             Statement::CreateResource(_) => Self::CreateResource,
             Statement::RebindResource(_) => Self::RebindResource,
             Statement::ResetWasmState(_) => Self::ResetWasmState,
@@ -428,6 +430,12 @@ impl Arbitrary<'_> {
             ),
             nervix_models::ClusterParameterChange::HttpHeaderBytes(self.entropy.between(1..=256)),
             nervix_models::ClusterParameterChange::HttpHeaderFields(self.entropy.between(1..=256)),
+            nervix_models::ClusterParameterChange::EndpointWebsocketMaxMessageBytes(
+                self.entropy.between(1..=256),
+            ),
+            nervix_models::ClusterParameterChange::EndpointWebsocketMaxFrameBytes(
+                self.entropy.between(1..=256),
+            ),
             nervix_models::ClusterParameterChange::ClientBatchRows(self.entropy.between(1..=256)),
         ];
         nervix_models::AlterCluster {
@@ -481,6 +489,13 @@ impl Arbitrary<'_> {
             StatementVariant::SetUserPassword => Statement::SetUserPassword(SetUserPassword {
                 name: self.name(),
                 password: self.string(),
+            }),
+            StatementVariant::SetUserAccess => Statement::SetUserAccess(SetUserAccess {
+                name: self.name(),
+                status: self.entropy.pick([
+                    nervix_models::UserAccessStatus::Enabled,
+                    nervix_models::UserAccessStatus::Disabled,
+                ]),
             }),
             StatementVariant::CreateResource => {
                 let if_not_exists = self.entropy.flag();

@@ -203,6 +203,7 @@ async fn a_window_at_rest_keeps_its_branch_until_its_result_has_left() {
         branch.key.clone(),
         ProcessorBranchLifetime::Restored { claimed_copy: None },
         incarnation,
+        BranchWasmGeneration::Recorded,
         &RetainedStateOpening::OnNodeExecutor,
     )
     .await

@@ -39,7 +39,7 @@ use nervix_models::{
     BackupResources, DomainConfig, DomainName, DomainState, DomainStatus, EntityLabelLimits,
     EntityLabelOwner, ExistingUserPolicy, Model, ModelIndex, ModelName, RequestedResourceVersion,
     ResourceCatalogKey, ResourceId, ResourceName, ResourceVersion, Restore, RestoreLifecycle,
-    RestoreScope, RestoreStep, RestoredUsers, UserName,
+    RestoreScope, RestoreStep, RestoredUsers, UserAccessStatus, UserName,
 };
 use thiserror::Error;
 
@@ -67,6 +67,10 @@ pub(crate) enum RestorePlanError {
          REPLACE"
     )]
     UserExists { user: UserName },
+    #[error("user '{user}' cannot disable itself through restore")]
+    UserAccessSelfTarget { user: UserName },
+    #[error("cannot restore users because no enabled cluster user would remain")]
+    LastEnabledUser,
     #[error(
         "the archive's resource catalog of domain '{domain}' does not declare resource \
          '{resource}'"
@@ -153,7 +157,8 @@ pub(crate) struct ArchiveToRestore<'archive> {
 
 /// What the cluster already has, as a restore plans against it.
 pub(crate) struct ExistingState<'state> {
-    pub(crate) users: &'state BTreeSet<UserName>,
+    pub(crate) users: &'state BTreeMap<UserName, UserAccessStatus>,
+    pub(crate) initiating_user: Option<&'state UserName>,
     pub(crate) domains: &'state BTreeSet<DomainName>,
     /// The steps earlier attempts of the same restore recorded as applied. Empty for a restore not
     /// yet admitted.
@@ -324,10 +329,29 @@ fn plan_users(
     existing: &ExistingState<'_>,
 ) -> Result<PlannedUsers, Report<RestorePlanError>> {
     let recorded = existing.is_recorded(&RestoreStep::Users);
+    if !recorded {
+        match nervix_models::decide_restore_users_safety(
+            existing.users,
+            archived.users.iter().map(|user| (&user.name, user.status)),
+            policy,
+            existing.initiating_user,
+        ) {
+            nervix_models::RestoreUsersSafety::Allowed => {}
+            nervix_models::RestoreUsersSafety::UserExists(user) => {
+                return Err(Report::new(RestorePlanError::UserExists { user }));
+            }
+            nervix_models::RestoreUsersSafety::SelfDisable(user) => {
+                return Err(Report::new(RestorePlanError::UserAccessSelfTarget { user }));
+            }
+            nervix_models::RestoreUsersSafety::LastEnabledUser => {
+                return Err(Report::new(RestorePlanError::LastEnabledUser));
+            }
+        }
+    }
     let mut outcome = RestoredUsers::default();
     let mut users = Vec::with_capacity(archived.users.len());
     for user in &archived.users {
-        let exists = existing.users.contains(&user.name);
+        let exists = existing.users.contains_key(&user.name);
         let count = match (exists, policy) {
             (false, _) => &mut outcome.created,
             (true, ExistingUserPolicy::Skip) => &mut outcome.skipped,
@@ -356,6 +380,7 @@ fn plan_users(
             name: user.name.clone(),
             password_credential: user.password_credential.clone(),
             labels: user.labels.clone(),
+            status: user.status,
         });
     }
     Ok(PlannedUsers {
@@ -765,6 +790,7 @@ mod tests {
                             210000, [123; 16], [123; 64],
                         )
                         .assured("the fixed credential has a bounded iteration count"),
+                        status: UserAccessStatus::Enabled,
                     },
                     UserRecord {
                         labels: nervix_models::EntityLabels::default(),
@@ -773,6 +799,7 @@ mod tests {
                             210000, [170; 16], [170; 64],
                         )
                         .assured("the fixed credential has a bounded iteration count"),
+                        status: UserAccessStatus::Enabled,
                     },
                 ],
             }),
@@ -838,7 +865,8 @@ mod tests {
     }
 
     struct Cluster {
-        users: BTreeSet<UserName>,
+        users: BTreeMap<UserName, UserAccessStatus>,
+        initiating_user: Option<UserName>,
         domains: BTreeSet<DomainName>,
         recorded: BTreeSet<RestoreStep>,
     }
@@ -846,7 +874,8 @@ mod tests {
     impl Cluster {
         fn empty() -> Self {
             Self {
-                users: BTreeSet::new(),
+                users: BTreeMap::new(),
+                initiating_user: None,
                 domains: BTreeSet::new(),
                 recorded: BTreeSet::new(),
             }
@@ -855,6 +884,7 @@ mod tests {
         fn state(&self) -> ExistingState<'_> {
             ExistingState {
                 users: &self.users,
+                initiating_user: self.initiating_user.as_ref(),
                 domains: &self.domains,
                 recorded: &self.recorded,
                 label_limits: nervix_models::EntityLabelLimits::from(
@@ -883,7 +913,9 @@ mod tests {
     #[test]
     fn a_cluster_restore_imports_users_then_recreates_each_domain_in_archive_order() {
         let mut cluster = Cluster::empty();
-        cluster.users.insert(user("alice"));
+        cluster
+            .users
+            .insert(user("alice"), UserAccessStatus::Enabled);
         let planned = plan(
             &cluster_restore(ExistingUserPolicy::Skip),
             &cluster_archive(),
@@ -1090,7 +1122,7 @@ mod tests {
     #[test]
     fn each_user_policy_behaves_as_declared() {
         let mut cluster = Cluster::empty();
-        cluster.users.insert(user("bob"));
+        cluster.users.insert(user("bob"), UserAccessStatus::Enabled);
         let refused = plan(
             &cluster_restore(ExistingUserPolicy::Fail),
             &cluster_archive(),
@@ -1262,5 +1294,87 @@ mod tests {
             refused.current_context(),
             RestorePlanError::ModelsNotPinned { .. }
         ));
+    }
+
+    #[test]
+    fn restore_plan_enforces_self_disable_last_enabled_and_skip_rules() {
+        let mut description = cluster_archive();
+        {
+            let archived = description
+                .users
+                .as_mut()
+                .assured("cluster archive holds users");
+            archived.users[0].status = UserAccessStatus::Disabled; // alice disabled in archive
+            archived.users[1].status = UserAccessStatus::Enabled; // bob enabled in archive
+        }
+
+        let mut cluster = Cluster::empty();
+        cluster
+            .users
+            .insert(user("alice"), UserAccessStatus::Enabled);
+        cluster.users.insert(user("bob"), UserAccessStatus::Enabled);
+        cluster.initiating_user = Some(user("alice"));
+
+        // REPLACE by alice rejects disabled self-replacement even though bob stays enabled.
+        let self_refused = plan(
+            &cluster_restore(ExistingUserPolicy::Replace),
+            &description,
+            &cluster,
+        )
+        .expect_err("self-disable under REPLACE must be rejected");
+        assert_eq!(
+            self_refused.current_context(),
+            &RestorePlanError::UserAccessSelfTarget {
+                user: user("alice"),
+            }
+        );
+
+        // SKIP by alice keeps alice untouched and succeeds.
+        let skipped = plan(
+            &cluster_restore(ExistingUserPolicy::Skip),
+            &description,
+            &cluster,
+        )
+        .assured("SKIP leaves initiating user enabled");
+        assert_eq!(
+            skipped.users.assured("planned users").outcome,
+            RestoredUsers {
+                created: 0,
+                skipped: 2,
+                replaced: 0,
+            }
+        );
+
+        // REPLACE by bob succeeds when bob stays enabled and alice becomes disabled.
+        cluster.initiating_user = Some(user("bob"));
+        let allowed = plan(
+            &cluster_restore(ExistingUserPolicy::Replace),
+            &description,
+            &cluster,
+        )
+        .assured("enabled self-replacement is allowed");
+        assert_eq!(
+            allowed.users.assured("planned users").users[0].status,
+            UserAccessStatus::Disabled
+        );
+
+        // Disabling the last enabled user is rejected.
+        description
+            .users
+            .as_mut()
+            .assured("cluster archive holds users")
+            .users[1]
+            .status = UserAccessStatus::Disabled;
+        cluster.initiating_user = None;
+        let last_refused = plan(
+            &cluster_restore(ExistingUserPolicy::Replace),
+            &description,
+            &cluster,
+        )
+        .expect_err("replacing all users with disabled accounts must be rejected");
+        assert_eq!(
+            last_refused.current_context(),
+            &RestorePlanError::LastEnabledUser
+        );
     }
 }

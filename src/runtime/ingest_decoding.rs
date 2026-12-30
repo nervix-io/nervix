@@ -229,7 +229,7 @@ impl<'p> BatchDecoding<'p> {
         }
     }
 
-    /// The next event of the batch.
+    /// The next event of the batch, decoded through `executor`, its ingestor's.
     ///
     /// Every job of a payload waits behind the node's data-path semaphore, holding nothing while it
     /// waits for memory. The wait ends with a refusal only once the node's bounded execution admits
@@ -244,6 +244,7 @@ impl<'p> BatchDecoding<'p> {
     pub(in crate::runtime) async fn next(
         &mut self,
         runtime: &Runtime,
+        executor: &Executor,
         collector: &mut IngestRouteCollector,
     ) -> Result<DecodeEvent, Report<UnfoldingNotAdmitted>> {
         loop {
@@ -260,7 +261,8 @@ impl<'p> BatchDecoding<'p> {
                 .checked_sub(held)
                 .verified("the open group holds fewer rows than its bound, as checked above");
             if self.current.is_some() {
-                if self.advance(runtime, collector, room).await? {
+                let limit = self.limit(runtime, room).await;
+                if self.advance(executor, collector, limit).await? {
                     return Ok(DecodeEvent::GroupFull);
                 }
                 continue;
@@ -273,7 +275,7 @@ impl<'p> BatchDecoding<'p> {
                 continue;
             }
             match self
-                .admit_schemaful_payload(runtime, held > 0, payload, &next)
+                .admit_schemaful_payload(executor, held > 0, payload, &next)
                 .await?
             {
                 SchemafulAdmission::Admitted(charge) => {
@@ -291,26 +293,24 @@ impl<'p> BatchDecoding<'p> {
         }
     }
 
-    /// Admits one schemaful payload into Data, holding nothing of Data while waiting. When the
-    /// open group already holds decoded rows (`group_has_rows`) and Data has no immediate room,
-    /// returns [`SchemafulAdmission::NeedsFlush`] so the caller flushes the group before waiting.
+    /// Admits one schemaful payload into Data through `executor`, holding nothing of Data while
+    /// waiting. When the open group already holds decoded rows (`group_has_rows`) and Data has no
+    /// immediate room, returns [`SchemafulAdmission::NeedsFlush`] so the caller flushes the group
+    /// before waiting.
     async fn admit_schemaful_payload(
         &self,
-        runtime: &Runtime,
+        executor: &Executor,
         group_has_rows: bool,
         payload: usize,
         next: &BatchPayload<'p>,
     ) -> Result<SchemafulAdmission, Report<UnfoldingNotAdmitted>> {
         let payload_bytes: u64 = next.bytes().len().arch_into();
         if self.already_held {
-            let memory = runtime.executor().data_memory();
+            let memory = executor.data_memory();
             if let Some(ceiling) = memory.limits.ceiling(DataKind::Source)
                 && payload_bytes > ceiling
             {
-                let report = match runtime
-                    .executor()
-                    .try_reserve(DataKind::Source, payload_bytes)
-                {
+                let report = match executor.try_reserve(DataKind::Source, payload_bytes) {
                     Err(report) => report,
                     Ok(_) => Report::new(AdmissionError::ExceedsBudget {
                         class: nervix_execution::Charge::from(DataKind::Source).as_str(),
@@ -328,9 +328,9 @@ impl<'p> BatchDecoding<'p> {
             return Ok(SchemafulAdmission::Admitted(None));
         }
         let reserved = if group_has_rows {
-            runtime.executor().try_reserve(self.kind, payload_bytes)
+            executor.try_reserve(self.kind, payload_bytes)
         } else {
-            runtime.executor().reserve(self.kind, payload_bytes).await
+            executor.reserve(self.kind, payload_bytes).await
         };
         let charge = match reserved {
             Ok(charge) => charge,
@@ -428,23 +428,23 @@ impl<'p> BatchDecoding<'p> {
         }
     }
 
-    /// Runs the next job of the payload in progress, appends every message it produced to the open
-    /// group with `room` rows left, and gives the job's charge back. Answers `true` when the open
-    /// group already holds decoded rows and must flush before this job waits for room in Data.
+    /// Runs the next job of the payload in progress as far as `limit` lets it go, appends every
+    /// message it produced to the open group, and gives the job's charge back. Answers `true` when
+    /// the open group already holds decoded rows and must flush before this job waits for room in
+    /// Data.
     async fn advance(
         &mut self,
-        runtime: &Runtime,
+        executor: &Executor,
         collector: &mut IngestRouteCollector,
-        room: usize,
+        limit: SetLimit,
     ) -> Result<bool, Report<UnfoldingNotAdmitted>> {
-        let limit = self.limit(runtime, room).await;
         let yield_if_full = collector.decoded_rows() > 0;
         let current = self
             .current
             .as_mut()
             .verified("the caller advances only a payload in progress");
         let next = PayloadDecoding::next_set_yielding(
-            runtime.executor(),
+            executor,
             &mut current.decoding,
             current.bytes.bytes(),
             limit,
@@ -653,7 +653,7 @@ impl ArrivingDecoding {
         self.arrived
     }
 
-    /// The next event of the payload.
+    /// The next event of the payload, decoded through `executor`, its ingestor's.
     ///
     /// Every job waits behind the node's data-path semaphore, holding nothing while it waits for
     /// memory. The wait ends with a refusal only once the node's bounded execution admits no more
@@ -667,7 +667,7 @@ impl ArrivingDecoding {
     )]
     pub(in crate::runtime) async fn next(
         &mut self,
-        runtime: &Runtime,
+        executor: &Executor,
         collector: &mut IngestRouteCollector,
     ) -> Result<ArrivingEvent, Report<UnfoldingNotAdmitted>> {
         loop {
@@ -698,7 +698,7 @@ impl ArrivingDecoding {
             // arriving value never waits on room held by its own unread bytes.
             self.counted.resize(0);
             let next = PayloadDecoding::next_set_yielding(
-                runtime.executor(),
+                executor,
                 &mut self.decoding,
                 &self.held,
                 limit,

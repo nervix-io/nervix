@@ -33,6 +33,7 @@ rb-sys-env = { workspace = true }
 
 [dev-dependencies]
 bolero = { workspace = true }
+nervix-arbitrary = { workspace = true }
 nervix-recovery = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["process"] }

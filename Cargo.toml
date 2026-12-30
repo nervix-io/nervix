@@ -54,6 +54,7 @@ fips = ["nervix-crypto/fips", "nervix-connector-kafka/fips"]
 loom = [
   "nervix-tls/loom",
   "nervix-storage-keys/loom",
+  "nervix-connector-elasticsearch/loom",
   "nervix-connector-fake?/loom",
   "nervix-interconnect/loom",
   "nervix-consensus/loom",
@@ -72,6 +73,7 @@ shuttle = [
   "nervix-client-core/shuttle",
   "nervix-connector/shuttle",
   "nervix-connector-clickhouse/shuttle",
+  "nervix-connector-elasticsearch/shuttle",
   "nervix-connector-http/shuttle",
   "nervix-connector-iceberg/shuttle",
   "nervix-connector-kafka/shuttle",
@@ -86,6 +88,7 @@ shuttle = [
   "nervix-connector-rabbitmq/shuttle",
   "nervix-connector-redis/shuttle",
   "nervix-connector-sentry/shuttle",
+  "nervix-connector-snowflake/shuttle",
   "nervix-connector-sqs/shuttle",
   "nervix-connector-syslog/shuttle",
   "nervix-connector-websockets/shuttle",
@@ -194,6 +197,7 @@ nervix-client-wire = { workspace = true, features = ["grpc"] }
 nervix-columnar-json = { workspace = true }
 nervix-connector = { workspace = true }
 nervix-connector-clickhouse = { workspace = true }
+nervix-connector-elasticsearch = { workspace = true }
 nervix-connector-fake = { workspace = true, optional = true }
 nervix-connector-http = { workspace = true }
 nervix-connector-iceberg = { workspace = true }
@@ -209,6 +213,7 @@ nervix-connector-pulsar = { workspace = true }
 nervix-connector-rabbitmq = { workspace = true }
 nervix-connector-redis = { workspace = true }
 nervix-connector-sentry = { workspace = true }
+nervix-connector-snowflake = { workspace = true }
 nervix-connector-sqs = { workspace = true }
 nervix-connector-syslog = { workspace = true }
 nervix-connector-websockets = { workspace = true }
@@ -438,6 +443,8 @@ members = [
   "crates/connector-fake",
   "crates/connectors/clickhouse",
   "crates/connectors/clickhouse/declarations",
+  "crates/connectors/elasticsearch",
+  "crates/connectors/elasticsearch/declarations",
   "crates/connectors/http",
   "crates/connectors/http/declarations",
   "crates/connectors/iceberg",
@@ -466,6 +473,9 @@ members = [
   "crates/connectors/redis/declarations",
   "crates/connectors/sentry",
   "crates/connectors/sentry/declarations",
+  "crates/connectors/snowflake",
+  "crates/connectors/snowflake/declarations",
+  "crates/connectors/snowflake/writes",
   "crates/connectors/sqs",
   "crates/connectors/sqs/declarations",
   "crates/connectors/syslog",
@@ -775,6 +785,8 @@ nervix-connector = { package = "nervix-connector", path = "crates/connector" }
 nervix-connector-clickhouse = { package = "nervix-connector-clickhouse", path = "crates/connectors/clickhouse" }
 nervix-connector-clickhouse-declarations = { package = "nervix-connector-clickhouse-declarations", path = "crates/connectors/clickhouse/declarations" }
 nervix-connector-declarations = { package = "nervix-connector-declarations", path = "crates/connector/declarations" }
+nervix-connector-elasticsearch = { package = "nervix-connector-elasticsearch", path = "crates/connectors/elasticsearch" }
+nervix-connector-elasticsearch-declarations = { package = "nervix-connector-elasticsearch-declarations", path = "crates/connectors/elasticsearch/declarations" }
 nervix-connector-fake = { package = "nervix-connector-fake", path = "crates/connector-fake" }
 nervix-connector-http = { package = "nervix-connector-http", path = "crates/connectors/http" }
 nervix-connector-http-declarations = { package = "nervix-connector-http-declarations", path = "crates/connectors/http/declarations" }
@@ -804,6 +816,9 @@ nervix-connector-redis = { package = "nervix-connector-redis", path = "crates/co
 nervix-connector-redis-declarations = { package = "nervix-connector-redis-declarations", path = "crates/connectors/redis/declarations" }
 nervix-connector-sentry = { package = "nervix-connector-sentry", path = "crates/connectors/sentry" }
 nervix-connector-sentry-declarations = { package = "nervix-connector-sentry-declarations", path = "crates/connectors/sentry/declarations" }
+nervix-connector-snowflake = { package = "nervix-connector-snowflake", path = "crates/connectors/snowflake" }
+nervix-connector-snowflake-declarations = { package = "nervix-connector-snowflake-declarations", path = "crates/connectors/snowflake/declarations" }
+nervix-connector-snowflake-writes = { package = "nervix-connector-snowflake-writes", path = "crates/connectors/snowflake/writes" }
 nervix-connector-sqs = { package = "nervix-connector-sqs", path = "crates/connectors/sqs" }
 nervix-connector-sqs-declarations = { package = "nervix-connector-sqs-declarations", path = "crates/connectors/sqs/declarations" }
 nervix-connector-syslog = { package = "nervix-connector-syslog", path = "crates/connectors/syslog" }
@@ -904,9 +919,12 @@ pyo3-build-config = "0.30"
 # announcing a larger maxMessageSize and reads no frame above that limit and 10 KiB of room for its
 # command and metadata, reporting each refusal to its observer, a refused frame that stays the
 # connection's failure and the failure of every request after it, a consumer that ends with a
-# refusal instead of connecting again, and a request that consumer's ended engine never took
-# answered as closed.
-pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "8e600fb8f26f7ea67d81107c3030a2871ddc1090", default-features = false, features = [
+# refusal instead of connecting again, a request that consumer's ended engine never took answered
+# as closed, prioritized consumer control handling so control requests do not stall behind a full
+# receive queue, consumer pause()/resume() flow-permit control across reconnects, batched
+# nack_with_ids() redelivery requests, and PIP-84 consumer_epoch rewind filtering on Exclusive and
+# Failover subscriptions.
+pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "cdd7fb21ca9bca291a7f7f65a679694a1deb5fc3", default-features = false, features = [
   "compression",
   "tokio-rustls-runtime",
 ] }
@@ -987,6 +1005,7 @@ rustyline = "19.0.0"
 ryu = "1"
 sentry-types = "0.49.6"
 serde = { version = "1", features = ["derive"] }
+serde-jsonlines = "0.7"
 # `float_roundtrip` reads a decimal as the float nearest to it. serde_json's default reader is
 # best-effort and names a neighbouring float for 10 to 25 percent of the sixteen- and
 # seventeen-digit decimals that computed floats print as, which changed an F64 on its way through
@@ -1004,6 +1023,7 @@ simd-json = { version = "0.19.0", features = ["known-key"] }
 simdutf8 = "0.1.5"
 socket2 = "0.6"
 sorted-vec = "0.8"
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 sqlx = { version = "0.9", default-features = false, features = [
   "postgres",
   "runtime-tokio",
@@ -1127,6 +1147,8 @@ h2 = { git = "https://github.com/nervix-io/h2.git", rev = "36781ab409b9e7f097b24
 # hyper 1.13.1 exposes neither h2's small DATA frame budget nor its empty DATA frame limit, nor the
 # server's reset stream memory; take them as client and server builder settings.
 hyper = { git = "https://github.com/nervix-io/hyper.git", rev = "961ed5ac5157371b00cc9925791b0a5cf4f833c3" }
+# Tungstenite 0.24 asks Nervix for Data before reading or assembling an endpoint message.
+tungstenite = { git = "https://github.com/nervix-io/tungstenite-rs.git", rev = "5c1755437f07fd05aa0b3acce5d7f7a79d0e3085" }
 # The auto server builder tonic serves through forwards hyper's new HTTP/2 settings and the header
 # table size.
 hyper-util = { git = "https://github.com/nervix-io/hyper-util.git", rev = "f9360849ca6519acd2592caabf7711d46eab210c" }

@@ -62,7 +62,7 @@ use super::{
         ForgetAwaitedBy, ForgetPages, PartitionClaimError, UnitPartitionTransition,
     },
     processor_branch_task::ProcessorUnitRead,
-    processor_partition_moves::ProcessorBranches,
+    processor_parts::ProcessorParts,
 };
 
 /// A key that its holder offers the unit it belongs to now, because the key is in use and the
@@ -215,9 +215,9 @@ impl HeldBranchQuestion {
         runtime: &Runtime,
         domain: &DomainName,
         transition: &UnitPartitionTransition,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
     ) {
-        let Some(incarnation) = instances.incarnation_of(&Some(self.key.clone())) else {
+        let Some(incarnation) = parts.incarnation_of(&Some(self.key.clone())) else {
             return;
         };
         self.answer_copy(runtime, domain, transition, HeldCopy::Branch(incarnation));

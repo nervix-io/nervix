@@ -78,6 +78,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     // External names follow their own system's rules and are quoted, so each filler satisfies the
     // rule of its kind.
     ("clickhouse_table", "'nx_table'"),
+    ("elasticsearch_index", "'nx_index'"),
     ("iceberg_table", "'nx_table'"),
     ("iceberg_namespace", "'Analytics.Events'"),
     ("mongodb_collection", "'nx_collection'"),
@@ -85,6 +86,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("mysql_table", "'nx_table'"),
     ("nats_publish_subject", "'nx.subject'"),
     ("postgres_table", "'nx_table'"),
+    ("snowflake_table", "'nx_table'"),
     ("kafka_consumer_group", "'nx-group'"),
     ("kafka_topic", "'nx.topic'"),
     ("message_count", "100"),
@@ -135,6 +137,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
 const FREE_FORM_FILLERS: &[(&str, &str)] = &[
     ("assignment_target", "nx_out"),
     ("default_assignments", "nx_field = 1"),
+    ("elasticsearch_document_id", "'nx_document'"),
     ("fifo_group_expression", "'nx_group'"),
     ("inherit_targets", "ALL"),
     ("ref:inherit_field", "nx_field"),

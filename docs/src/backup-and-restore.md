@@ -454,8 +454,15 @@ source cluster never opens on it. Restoring into a fresh cluster is a clone with
 UUID and key. Recovering a licensed installation requires an administrative transfer to the rebuilt
 cluster.
 
-- **Users.** Each archived user, with its exact labels and complete credential. `ON EXISTING USER SKIP`
-  keeps both on the destination. `ON EXISTING USER REPLACE` imports both from the archive.
+- **Users.** Each archived user, with its access status (`enabled` or `disabled`), exact labels, and
+  complete credential. `ON EXISTING USER SKIP` keeps existing accounts untouched on the destination
+  and creates only absent archived users with their archived status. `ON EXISTING USER REPLACE`
+  imports the archived access status, labels, and credential without restoring any session, ending
+  active sessions for replaced accounts. Before mutating any user, restore planning (dry run and
+  apply) and consensus apply validate the complete candidate set: `REPLACE` rejects any archive that
+  would disable the initiating account (even if another account stays enabled) or leave zero enabled
+  accounts. An enabled credential-only self-replacement remains allowed and ends the initiating
+  session under the password-change session rule. A domain archive has no effect on accounts.
 - **Domains.** Each restored domain is initially created stopped, with its archived pace, labels,
   start generation and latest start point. Named placement rules are restored with the Models.
   Complete publication releases its installation
@@ -924,7 +931,7 @@ arrives.
 | `domains/<domain>/resources/<resource>/<version>/version.rkyv` | One resource version record | Every resource version |
 | `domains/<domain>/resources/<resource>/<version>/archive.tar` | The version's original upload | Published versions, unless `WITHOUT RESOURCES` |
 | `domains/<domain>/state/wasm_processor/<processor>/<unit>/<branch>/descriptor.rkyv` | Typed WASM checkpoint identity, schema fingerprint, generation and revision | Saved WASM branches unless `WITHOUT STATE` |
-| `domains/<domain>/state/wasm_processor/<processor>/<unit>/<branch>/guest.bin` | Raw guest save bytes | With each WASM descriptor |
+| `domains/<domain>/state/wasm_processor/<processor>/<unit>/<branch>/guest.bin` | The stored guest save: the guest's own bytes and the lifetime of the branch that saved them | With each WASM descriptor |
 | `domains/<domain>/state/inferencer/<processor>/<unit>/<branch>/descriptor.rkyv` | Inferencer identity, schema and model fingerprints, typed branch key and fingerprint, incarnation, revision, shapes, raw byte length and digest | Every captured inferencer branch unless `WITHOUT STATE` |
 | `domains/<domain>/state/inferencer/<processor>/<unit>/<branch>/state.bin` | Ordered little-endian F32 tensor bit patterns | With each inferencer descriptor |
 | `domains/<domain>/state/kafka_offset/<ingestor>/<unit>/offsets.rkyv` | Ingestor schema fingerprint and next offsets by topic and partition | Published Kafka domain offsets unless `WITHOUT STATE` |

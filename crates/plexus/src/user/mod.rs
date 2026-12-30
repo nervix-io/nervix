@@ -17,8 +17,9 @@ mod secret;
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
-    CreateStatement, CreateUser, DescribeUser, EntityLabels, InspectionFormat, SetUserPassword,
-    ShowCreateUser, ShowCurrentUser, ShowUsers, UserDirectoryPageRequest,
+    CreateStatement, CreateUser, DescribeUser, EntityLabels, InspectionFormat, SetUserAccess,
+    SetUserPassword, ShowCreateUser, ShowCurrentUser, ShowUsers, Statement, UserAccessStatus,
+    UserDirectoryPageRequest,
 };
 pub use secret::{
     CompletionRedaction, REDACTED_USER_PASSWORD_MARKER, RedactedSource, SecretSourceProtection,
@@ -73,17 +74,36 @@ pub fn create_user_parser<'src>()
     )
 }
 
-pub fn set_user_password_parser<'src>()
--> impl Parser<'src, &'src [Token], SetUserPassword, extra::Err<ParseError<'src>>> + Clone {
-    kw_phrase2(Identifier::Alter, Identifier::User)
-        .ignore_then(user_name())
-        .then_ignore(kw_phrase2(
+#[derive(Clone)]
+enum AlterUserAction {
+    SetPassword(String),
+    SetAccess(UserAccessStatus),
+}
+
+pub fn alter_user_parser<'src>()
+-> impl Parser<'src, &'src [Token], Statement, extra::Err<ParseError<'src>>> + Clone {
+    let action = choice((
+        kw_phrase2(
             PasswordStatementKind::Alter.clause_prefix(),
             Identifier::Password,
-        ))
-        .then(string_lit())
+        )
+        .ignore_then(string_lit())
+        .map(AlterUserAction::SetPassword),
+        kw(Identifier::Disable).to(AlterUserAction::SetAccess(UserAccessStatus::Disabled)),
+        kw(Identifier::Enable).to(AlterUserAction::SetAccess(UserAccessStatus::Enabled)),
+    ));
+    kw_phrase2(Identifier::Alter, Identifier::User)
+        .ignore_then(user_ref())
+        .then(action)
         .then_ignore(tok(Token::Semicolon).or_not())
-        .map(|(name, password)| SetUserPassword { name, password })
+        .map(|(name, action)| match action {
+            AlterUserAction::SetPassword(password) => {
+                Statement::SetUserPassword(SetUserPassword { name, password })
+            }
+            AlterUserAction::SetAccess(status) => {
+                Statement::SetUserAccess(SetUserAccess { name, status })
+            }
+        })
 }
 
 fn optional_format<'src>()
@@ -237,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn password_change_has_its_own_operation_and_completion() {
+    fn password_change_and_access_control_share_alter_user_grammar_and_completion() {
         let change = parse_statement("ALTER USER sam SET PASSWORD 'sample-password';")
             .assured("the new password command is part of the top-level grammar");
         let Statement::SetUserPassword(change) = change else {
@@ -245,12 +265,50 @@ mod tests {
         };
         assert_eq!(change.name.as_str(), "sam");
         assert_eq!(change.password, "sample-password");
-        assert!(parse_statement("ALTER USER sam WITH PASSWORD 'sample-password';").is_err());
-        assert!(parse_statement("ALTER USER sam SET PASSWORD sample_password;").is_err());
-        let incomplete = "ALTER USER sam ";
+
+        let disable = parse_statement("ALTER USER Sam DISABLE;")
+            .assured("ALTER USER DISABLE is part of the top-level grammar");
+        let Statement::SetUserAccess(disable) = disable else {
+            panic!("ALTER USER DISABLE must lower to SetUserAccess");
+        };
+        assert_eq!(disable.name.as_str(), "sam");
+        assert_eq!(disable.status, nervix_models::UserAccessStatus::Disabled);
+
+        let enable = parse_statement("ALTER USER SAM ENABLE;")
+            .assured("ALTER USER ENABLE is part of the top-level grammar");
+        let Statement::SetUserAccess(enable) = enable else {
+            panic!("ALTER USER ENABLE must lower to SetUserAccess");
+        };
+        assert_eq!(enable.name.as_str(), "sam");
+        assert_eq!(enable.status, nervix_models::UserAccessStatus::Enabled);
+
+        for invalid in [
+            "ALTER USER sam WITH PASSWORD 'sample-password';",
+            "ALTER USER sam SET PASSWORD sample_password;",
+            "ALTER USER sam DISABLE EXTRA;",
+            "ALTER USER sam ENABLE 'unused';",
+            "ALTER USER DISABLE;",
+            "ALTER USER sam;",
+        ] {
+            assert!(
+                parse_statement(invalid).is_err(),
+                "{invalid} must be rejected"
+            );
+        }
+
+        let after_alter_user = "ALTER USER ";
+        let user_expectations =
+            suggest_client_expectations(after_alter_user, after_alter_user.len());
         assert!(
-            suggest_statement(incomplete, incomplete.len()).contains(&"SET PASSWORD".to_string())
+            user_expectations.contains(&CompletionExpectation::Semantic(SemanticReference::User)),
+            "ALTER USER should expect SemanticReference::User, got {user_expectations:?}"
         );
+
+        let incomplete = "ALTER USER sam ";
+        let suggestions = suggest_statement(incomplete, incomplete.len());
+        assert!(suggestions.contains(&"SET PASSWORD".to_string()));
+        assert!(suggestions.contains(&"DISABLE".to_string()));
+        assert!(suggestions.contains(&"ENABLE".to_string()));
     }
 
     #[test]

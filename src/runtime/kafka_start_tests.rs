@@ -16,7 +16,7 @@ use nervix_models::{
     IngestorInstances, KafkaIngestor, Model, NodeUnitRef, ScheduledDomain,
 };
 
-use super::{entity_swap_restore::EntitySwapJournal, *};
+use super::{entity_swap::DeferredSwapWork, entity_swap_restore::EntitySwapJournal, *};
 use crate::runtime::state_replication::{
     OwnershipHandoffActivation, OwnershipHandoffActivationAuthorization,
 };
@@ -338,12 +338,12 @@ async fn regroup_reinstalls_prepared_offsets(
 
     runtime
         .rebind_reassigned_nodes(
-            &fixture.domain,
             &installed_revision,
             std::slice::from_ref(&unit_ref.entity.node),
             Some(node),
             &BTreeSet::new(),
             &mut EntitySwapJournal::new(None),
+            &mut DeferredSwapWork::default(),
         )
         .await
         .assured("the remaining units can install the regrouped layout");
@@ -552,12 +552,12 @@ async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
     let started = kept.current();
     let swapped = runtime
         .rebind_reassigned_nodes(
-            &fixture.domain,
             &revision,
             std::slice::from_ref(&unit_ref.entity.node),
             Some(node),
             &BTreeSet::new(),
             &mut journal,
+            &mut DeferredSwapWork::default(),
         )
         .await;
     assert!(

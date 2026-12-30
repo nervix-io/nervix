@@ -270,6 +270,24 @@ impl PartitionHoldingsRegistry {
         }
     }
 
+    /// Re-registers a surviving owner's `published` handle for `unit` after a failed successor
+    /// replaced and withdrew it. Does not change the keys-pending gauge, because the surviving
+    /// publication was never dropped.
+    fn restore(&self, unit: DomainNodeUnitRef, published: &Arc<ArcSwap<UnitHoldings>>) {
+        if self
+            .units
+            .get(&unit)
+            .is_some_and(|registered| Arc::ptr_eq(registered.value(), published))
+        {
+            return;
+        }
+        let mut holdings = UnitHoldings::clone(&published.load());
+        holdings.revision = self.next_revision();
+        published.store(StdArc::new(holdings));
+        self.units.insert(unit, published.clone());
+        self.changes.send_replace(());
+    }
+
     /// What each unit of `asked` publishes for `parametrizer` in `epoch`, in `asked`'s order. A unit
     /// that publishes nothing in that epoch on this node is absent.
     fn reading(
@@ -514,6 +532,18 @@ impl UnitHoldingsPublication {
         self.publish(holdings);
     }
 
+    /// Re-registers this publication in the node's holdings registry if a failed successor replaced
+    /// and withdrew it while this owner survived rollback.
+    pub(super) fn restore(&self) {
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
+        runtime
+            .inner
+            .partition_holdings
+            .restore(self.unit.clone(), &self.published);
+    }
+
     /// Counts `keys` claimed into the unit in the node's claimed counter of its parametrizer.
     fn observe_claimed(&self, parametrizer: &ParametrizerName, keys: u64) {
         let Some(runtime) = self.runtime.upgrade() else {
@@ -745,6 +775,11 @@ impl HoldingsTracker {
     /// Whether the unit holds a key outside its partition.
     pub(super) fn holds_misplaced(&self) -> bool {
         !self.misplaced.is_empty()
+    }
+
+    /// Re-registers this tracker's publication after a failed successor was rolled back.
+    pub(super) fn restore_registration(&self) {
+        self.publication.restore();
     }
 
     /// Which start of the unit's part in the transition this is. A key the unit releases carries
