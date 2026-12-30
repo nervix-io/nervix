@@ -76,6 +76,12 @@ pub(super) struct OwnedUnitMetrics {
     pub(super) relay: RelayName,
     pub(super) node: Option<ClusterNodeName>,
     pub(super) unit: RelayMetricsHandle,
+    /// The relay unit's executor, bound to its quiesce scope, which deliveries to remote
+    /// consumers reserve through.
+    pub(super) executor: Executor,
+    /// What deliveries to other nodes' sessions reserve through. It counts for the relay unit too,
+    /// and is admitted as the node's own work is, also while a quiesce holds the unit.
+    pub(super) session_executor: Executor,
 }
 
 /// What a hold keeps back while it has a relay closed on this node.

@@ -127,6 +127,7 @@ async fn refuse_failed_keys(
     branch
         .runtime
         .handle_planned_message_errors(
+            &branch.executor,
             branch.routing_snapshot.as_deref(),
             &branch.domain,
             NodeRef::new(context.node_kind, context.processor.clone()),
@@ -856,6 +857,7 @@ impl RelayProcessorNode {
         branch
             .runtime
             .handle_planned_message_errors(
+                &branch.executor,
                 branch.routing_snapshot.as_deref(),
                 &branch.domain,
                 NodeRef::new(self.kind, self.processor.clone()),
@@ -1287,13 +1289,12 @@ impl RelayProcessorNode {
                                     branch
                                         .runtime
                                         .handle_message_error(
-                                            MessageErrorSourceContext {
-                                                routing: branch.routing_snapshot.as_deref(),
-                                                domain: &branch.domain,
-                                                node_kind: self.kind,
-                                                node: &self.processor,
+                                            MessageErrorSourceContext::in_branch(
+                                                branch,
+                                                self.kind,
+                                                &self.processor,
                                                 execution_now,
-                                            },
+                                            ),
                                             message,
                                             MessageErrorFailure::new(
                                                 Some(ErrorArmsSite::Node),
@@ -1321,13 +1322,12 @@ impl RelayProcessorNode {
                             branch
                                 .runtime
                                 .handle_message_error(
-                                    MessageErrorSourceContext {
-                                        routing: branch.routing_snapshot.as_deref(),
-                                        domain: &branch.domain,
-                                        node_kind: self.kind,
-                                        node: &self.processor,
+                                    MessageErrorSourceContext::in_branch(
+                                        branch,
+                                        self.kind,
+                                        &self.processor,
                                         execution_now,
-                                    },
+                                    ),
                                     message,
                                     MessageErrorFailure::new(
                                         Some(ErrorArmsSite::Node),
@@ -1370,13 +1370,12 @@ impl RelayProcessorNode {
                                     branch
                                         .runtime
                                         .handle_message_error(
-                                            MessageErrorSourceContext {
-                                                routing: branch.routing_snapshot.as_deref(),
-                                                domain: &branch.domain,
-                                                node_kind: self.kind,
-                                                node: &self.processor,
+                                            MessageErrorSourceContext::in_branch(
+                                                branch,
+                                                self.kind,
+                                                &self.processor,
                                                 execution_now,
-                                            },
+                                            ),
                                             admission.message,
                                             // The row is fine, but the window's retention bound
                                             // cannot hold it.
@@ -1968,6 +1967,7 @@ impl RelayProcessorNode {
                                         branch
                                             .runtime
                                             .handle_structured_message_error(MessageErrorHandling {
+                                                executor: &branch.executor,
                                                 routing: branch.routing_snapshot.as_deref(),
                                                 domain: &branch.domain,
                                                 node_kind: self.kind,

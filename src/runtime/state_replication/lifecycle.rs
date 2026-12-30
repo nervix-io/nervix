@@ -382,12 +382,13 @@ impl Runtime {
         };
         let store = store.clone();
         let runtime = self.clone();
+        let executor = self.executor_for_unit(&placement.unit_ref());
         let written = self
             .inner
             .state_snapshot_tasks
             .spawn(&placement.domain, async move {
                 let _saved = runtime
-                    .persist_stopped_branch_state(&state, &store, &())
+                    .persist_stopped_branch_state(&state, &store, &executor, &())
                     .await;
             });
         // The snapshot tasks' owner keeps the write, and nothing here waits for it.

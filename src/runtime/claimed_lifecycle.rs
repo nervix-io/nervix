@@ -306,9 +306,15 @@ async fn store_lifecycle(
         // back with the keys of an earlier lifecycle.
         return LifecycleSaveEnd::Stored { revision };
     };
+    let executor = nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "a key's claim and its forget store their unit's lifecycle once each; the record path \
+         does not invoke it",
+        runtime.executor_for_unit(&placement.unit_ref())
+    );
     let encoded = waits
         .run_until_cancelled_owned(encode_lifecycle(
-            runtime.executor(),
+            &executor,
             placement.checkpoint_lineage.clone(),
             revision,
             branches,

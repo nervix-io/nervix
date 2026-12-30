@@ -729,6 +729,11 @@ impl Runtime {
         let Some(target) = target else {
             return Ok(());
         };
+        // The delivery reached its relay: its body, the rows it decodes into and the watches of
+        // those rows count for the relay from here on. Until now they counted for the node alone.
+        let executor = target.services.executor_for_relay(self.executor());
+        remote.batch_ipc = remote.batch_ipc.counted_for(&executor);
+        let ack_watches = ack_watches.map(|watches| watches.counted_for(&executor));
         let domain_clock = target.services.domain_clock.clone();
         let dispatcher = self.inner.remote_dispatcher.load_full();
         if let Some(dispatcher) = &dispatcher
@@ -742,7 +747,7 @@ impl Runtime {
                 );
         }
         let Some(arrival) = self
-            .decode_arrival(&mut remote, &target, delivery.sender)
+            .decode_arrival(&executor, &mut remote, &target, delivery.sender)
             .await?
         else {
             return Ok(());
@@ -928,6 +933,7 @@ impl Runtime {
     /// the sender withdrew the delivery while waiting to bind the branch's work count.
     async fn decode_arrival(
         &self,
+        executor: &Executor,
         remote: &mut RelayPayload,
         target: &RemoteRelayTarget,
         sender: Sender<'_>,
@@ -936,7 +942,7 @@ impl Runtime {
         let incarnation = remote.branch.map(|branch| branch.incarnation);
         let decoded = trace_relay_admission_step(
             "relay row decode",
-            self.decode_remote_rows(&target.schema, remote),
+            self.decode_remote_rows(executor, &target.schema, remote),
         )
         .await;
         let decoded = match decoded {
@@ -1032,7 +1038,12 @@ impl Runtime {
                 Report::new(RemoteRelayDecodeError::SubscriptionAcks).change_context(not_decoded)
             );
         }
-        let decoded = match self.decode_remote_rows(&schema, &mut remote).await {
+        let executor = services.executor_for_relay(self.executor());
+        remote.batch_ipc = remote.batch_ipc.counted_for(&executor);
+        let decoded = match self
+            .decode_remote_rows(&executor, &schema, &mut remote)
+            .await
+        {
             Ok(decoded) => decoded,
             Err(report) => return Err(report.change_context(not_decoded)),
         };

@@ -136,7 +136,7 @@ impl RuntimeIngestorHost {
         let mut decoded = Vec::new();
         loop {
             nervix_primitives::task::consume_budget().await;
-            let next = decoding.next(&self.runtime, &mut self.collector);
+            let next = decoding.next(&self.runtime, self.handles.executor(), &mut self.collector);
             let Some(event) = retained.run_until_interrupted(&self.shutdown, next).await else {
                 // Dropping returns the payload to the front or removes an abandoned request. In the
                 // latter case the host can continue draining under the same pause decision.

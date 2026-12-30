@@ -136,6 +136,20 @@ pub(super) trait PreparedContent {
     )]
     fn prepared_bytes(&self) -> usize;
 
+    /// The bytes [`Self::written`] copies for one attempt and nobody else counts, which the attempt
+    /// holds beside the retained content. Content the attempt shares copies nothing.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each attempt adds up the lengths of what it copies without allocation or \
+                      synchronization"
+        )
+    )]
+    fn copied_bytes(&self) -> usize {
+        self.prepared_bytes()
+    }
+
     /// Builds the attempt's value for this payload under its attempt-local `index`, retaining
     /// the original content until the role settles it.
     #[cfg_attr(
@@ -237,6 +251,9 @@ pub(super) struct WrittenPayloads<Work> {
     first_members: Vec<MemberPosition>,
     /// This write owns its in-flight contribution through answers, errors and cancellation.
     _in_flight: Option<Work>,
+    /// What the write's records copied from the retained payloads. The copies count until the write
+    /// is answered, because nothing tells the host when a driver gives a record's bytes back.
+    _copied: Option<nervix_execution::HeldBytes>,
 }
 
 impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Content, Work> {
@@ -405,9 +422,15 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
         let mut records = Vec::with_capacity(self.retained.len());
         let mut first_members = Vec::with_capacity(self.retained.len());
         let mut messages = 0_u64;
+        let mut copied = 0_u64;
         for (first_member, payload) in &self.retained {
             records.push(payload.written(records.len()));
             first_members.push(*first_member);
+            copied = copied
+                .checked_add(payload.content.copied_bytes().arch_into())
+                .assured(
+                    "the payloads one write copies are retained in memory, so they fit in u64",
+                );
             messages = messages
                 .checked_add(payload.members.len().arch_into())
                 .assured("one write counts source memberships already retained in memory");
@@ -417,6 +440,7 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
             payloads: WrittenPayloads {
                 first_members,
                 _in_flight: self.in_flight(messages),
+                _copied: self.copied(copied),
             },
         }
     }
@@ -430,8 +454,15 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
             payloads: WrittenPayloads {
                 first_members: vec![*first_member],
                 _in_flight: self.in_flight(payload.members.len().arch_into()),
+                _copied: self.copied(payload.content.copied_bytes().arch_into()),
             },
         })
+    }
+
+    /// Counts the `bytes` an attempt copied from the retained payloads where the payloads count.
+    fn copied(&self, bytes: u64) -> Option<nervix_execution::HeldBytes> {
+        let retained = self.held.as_ref()?;
+        Some(retained.line().hold(bytes))
     }
 
     /// The contribution of an attempt carrying `messages` source rows.
@@ -559,11 +590,13 @@ impl<Work> WrittenPayloads<Work> {
     }
 
     /// A prefix checked and settled while the caller still needs to identify the request that
-    /// ended the write. The original write continues to own its in-flight observation.
+    /// ended the write. The original write continues to own its in-flight observation and to count
+    /// what its records copied.
     pub(super) fn prefix(&self, record: usize) -> Self {
         Self {
             first_members: self.first_members[..record].to_vec(),
             _in_flight: None,
+            _copied: None,
         }
     }
 

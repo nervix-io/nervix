@@ -279,6 +279,7 @@ impl Runtime {
             return Err(error);
         }
         self.retain_assigned_wasm_modules(local_node_id, revision_plan);
+        self.inner.memory_accounts.end_unused();
         // Every domain now runs its part of the revision. Their routes become current here in one
         // step, so a request finds the routes the previous revision left or the ones this revision
         // gives, never some of each.

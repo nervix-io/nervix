@@ -442,4 +442,65 @@ fn what_a_schedule_holds_is_listed_with_its_servers() {
         "the request, the archive's buffer, and a batch in each relay that is written"
     );
     assert_eq!(held.crowded, []);
+    // Nothing writes the relay that the junction reads, so nothing is planned for it.
+    assert_eq!(server_of(&placed, ModelKind::Relay, "incoming"), "node-1");
+    assert_eq!(
+        held.expected_servers(),
+        BTreeMap::from([
+            (server("node-1"), BTreeSet::new()),
+            (server("node-2"), BTreeSet::new()),
+        ]),
+        "a server that runs a unit is expected to answer, whatever is planned there"
+    );
+}
+
+/// No plan names the server that keeps a relay's rows as a replica, and it holds them all the same.
+#[test]
+fn a_schedule_names_the_servers_that_keep_a_replica_in_memory() {
+    let graph = shop_graph(
+        "CREATE RELAY incoming SCHEMA orders UNPARAMETRIZED;
+         CREATE RELAY totals SCHEMA orders UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY \
+         TIMESTAMP;
+         CREATE DEDUPLICATOR first_seen FROM incoming DEDUPLICATE ON SCHEMA order_key INHERIT id
+           MAX TIME 10m UNPARAMETRIZED
+           TO totals INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;",
+    );
+    let servers = ShopServers::with_room(&[Some(64 * MIB), Some(64 * MIB), Some(64 * MIB)]);
+    let totals = node(ModelKind::Relay, "totals");
+    let expected = |replica_count: usize| {
+        let placed = servers.schedule(&graph, replica_count, None, None);
+        let memory = placed_memory(&placed, &servers.live).expect("every size can be read");
+        let unit = placed.placement.of(&totals).single_unit();
+        let owner = unit
+            .execution_node()
+            .expect("the relay has an owner")
+            .clone();
+        let planned = memory
+            .plans
+            .iter()
+            .find(|plan| *plan.node() == totals)
+            .expect("the relay has a plan");
+        assert_eq!(Vec::from_iter(planned.servers()), [&owner]);
+        for replica in memory.replicas.keys() {
+            assert_ne!(*replica, owner, "the owner keeps no replica");
+        }
+        memory.expected_servers()
+    };
+    let without_replicas = expected(0);
+    assert!(without_replicas.values().all(BTreeSet::is_empty));
+
+    // The state of the deduplicator is copied to other servers too, into files.
+    let with_replicas = expected(2);
+    let kept = with_replicas.values().filter(|kept| !kept.is_empty());
+    assert_eq!(
+        Vec::from_iter(kept),
+        [
+            &BTreeSet::from([totals.clone()]),
+            &BTreeSet::from([totals.clone()])
+        ]
+    );
+    assert_eq!(
+        Vec::from_iter(with_replicas.keys()),
+        Vec::from_iter(&servers.live)
+    );
 }

@@ -42,7 +42,7 @@ impl Runtime {
     }
 
     /// The model sessions `target`'s branches have loaded on this node.
-    fn inferencer_session_totals(
+    pub(super) fn inferencer_session_totals(
         &self,
         target: &DomainNodeUnitRef,
     ) -> crate::metrics::InferencerSessionTotals {

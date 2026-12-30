@@ -1191,6 +1191,7 @@ impl Runtime {
         reingestor_drop: &mut ReingestorDrop,
     ) -> ReingestorWorkEnd {
         let ReingestorDispatchContext {
+            executor,
             routing,
             domain,
             reingestor,
@@ -1214,6 +1215,7 @@ impl Runtime {
             let outcome = self
                 .handle_structured_message_error_until_dropped(
                     MessageErrorHandling {
+                        executor,
                         routing: Some(routing),
                         domain,
                         node_kind: ModelKind::Reingestor,
@@ -1595,6 +1597,7 @@ impl Runtime {
             message_errors,
         } = plan;
         self.handle_planned_message_errors_until_dropped(
+            executor,
             routing,
             domain,
             NodeRef::new(ModelKind::Reingestor, reingestor),
@@ -1708,7 +1711,7 @@ impl Runtime {
             let mut task_output_buffers = ReingestorOutputBuffers::new(
                 input.routes.len(),
                 quiesce_counters.clone(),
-                runtime.executor(),
+                &unit_executor,
             );
             let output_flush_context = ReingestorOutputFlushContext {
                 domain: &task_domain,
@@ -1723,8 +1726,7 @@ impl Runtime {
                     receiver,
                     policy,
                     domain_clock.clone(),
-                    runtime
-                        .executor()
+                    unit_executor
                         .held_memory()
                         .line(nervix_models::HeldMemoryHolder::Buffers),
                 ),

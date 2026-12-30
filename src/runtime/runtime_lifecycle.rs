@@ -270,6 +270,7 @@ impl Runtime {
             <nervix_models::EntityGateDeadline as nervix_models::SettingDefinition>::default_value(
                 &(),
             );
+        let memory_accounts = MemoryAccounts::of_node(executor.held_memory());
         Ok(Self {
             inner: StdArc::new(RuntimeInner {
                 data_plane: settings.data_plane,
@@ -423,7 +424,8 @@ impl Runtime {
                 replica_readiness: Default::default(),
                 stop_report_after: settings.data_plane.stop_report_after,
                 temp_dir,
-                metrics: RuntimeMetrics::with_held_memory(executor.held_memory()),
+                metrics: RuntimeMetrics::counting_in(memory_accounts.clone()),
+                memory_accounts,
                 executor,
             }),
         })
@@ -1359,6 +1361,7 @@ impl Runtime {
         for key in quiesce_keys {
             self.inner.node_quiesce_counters.remove(&key);
         }
+        self.inner.memory_accounts.end_unused();
         // What the relays still hold here has no reader left, and is answered now. A delivery that
         // was still on its way to another node is withdrawn, and ends once that node said whether
         // it had taken the batch.

@@ -955,13 +955,12 @@ impl WasmRouteDispatchContext<'_> {
             self.branch
                 .runtime
                 .handle_result_message_error(
-                    MessageErrorSourceContext {
-                        routing: self.branch.routing_snapshot.as_deref(),
-                        domain: &self.branch.domain,
-                        node_kind: self.node_kind,
-                        node: self.processor,
-                        execution_now: self.execution_now,
-                    },
+                    MessageErrorSourceContext::in_branch(
+                        self.branch,
+                        self.node_kind,
+                        self.processor,
+                        self.execution_now,
+                    ),
                     output_route_index,
                     MessageErrorProgramInput {
                         record: input.as_ref(),
@@ -1344,6 +1343,7 @@ pub(super) async fn dispatch_wasm_output_route(
         .branch
         .runtime
         .handle_planned_message_errors(
+            &context.branch.executor,
             context.branch.routing_snapshot.as_deref(),
             &context.branch.domain,
             NodeRef::new(context.node_kind, context.processor.clone()),
@@ -1495,13 +1495,12 @@ pub(super) async fn apply_wasm_sidecar_terminal_decisions(
             branch
                 .runtime
                 .handle_message_error(
-                    MessageErrorSourceContext {
-                        routing: branch.routing_snapshot.as_deref(),
-                        domain: &branch.domain,
+                    MessageErrorSourceContext::in_branch(
+                        branch,
                         node_kind,
-                        node: processor,
+                        processor,
                         execution_now,
-                    },
+                    ),
                     RelayMessage {
                         key: branch.key.clone(),
                         record,

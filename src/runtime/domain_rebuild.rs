@@ -234,13 +234,14 @@ impl Runtime {
             fanout.subscriptions().withdraw();
         }
 
-        let held = self.executor().held_memory();
+        // One fan-out holds the rows of all the relay's partitions on this node.
+        let held = self.unit_memory(&DomainNodeUnitRef::single(key.clone()));
         let fanout = match definition.parametrizer() {
             Some(parametrizer) => {
                 let branches = BranchesOwner::new(self, domain, parametrizer, relay);
-                RelayBoundaryFanout::parametrized(capacity, held, branches)
+                RelayBoundaryFanout::parametrized(capacity, &held, branches)
             }
-            None => RelayBoundaryFanout::unparametrized(capacity, held),
+            None => RelayBoundaryFanout::unparametrized(capacity, &held),
         };
         fanout.subscriptions().declare(definition);
         self.inner.relay_boundary_fanouts.insert(

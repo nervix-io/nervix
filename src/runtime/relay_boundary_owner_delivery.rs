@@ -121,6 +121,7 @@ struct OwnerDeliveryContext<'a> {
     domain: &'a DomainName,
     relay: &'a RelayName,
     part: &'a RelayPart,
+    executor: &'a Executor,
     producer: Option<&'a CancellationToken>,
     departure: Option<&'a Departure>,
     can_defer: bool,
@@ -242,12 +243,20 @@ impl RelayBoundaryServices {
             domain: sending.domain,
             relay: sending.relay,
             part: sending.part,
+            executor: sending.executor,
             producer: sending.producer,
             departure: sending.departure,
             can_defer: true,
         };
         self.deliver_rounds_to_owner(context, sending.batch, Some(way))
             .await
+    }
+
+    /// `executor`, counting for the relay: the delivery of rows the relay itself has, which no
+    /// producer and no owner task here sends, reserves through it. It admits as `executor` does. A
+    /// delivery that needs it resolves it once.
+    pub(in crate::runtime) fn executor_for_relay(&self, executor: &Executor) -> Executor {
+        executor.counting_for(self.fanout.held_messages().memory())
     }
 
     /// Delivers a deferred swap-handoff batch to its unit's current remote owner without adding a
@@ -260,6 +269,7 @@ impl RelayBoundaryServices {
         relay: &RelayName,
         unit: Unit,
         batch: &RelayRecordBatch,
+        executor: &Executor,
     ) -> OwnerDelivery {
         let part = match self.bind_part(&batch.key, None) {
             Ok(part) => part,
@@ -275,6 +285,7 @@ impl RelayBoundaryServices {
             domain,
             relay,
             part: part.part(),
+            executor,
             producer: None,
             departure: None,
             can_defer: false,
@@ -376,7 +387,7 @@ impl RelayBoundaryServices {
             return OwnerRound::Ended(OwnerDelivery::Rerouted(Box::new(batch.clone())));
         }
         let slot = context.part.ingress(&way);
-        let channel = RelayDeliveryChannel::new(&slot, context.producer, dispatcher.executor());
+        let channel = RelayDeliveryChannel::new(&slot, context.producer, context.executor);
         // The delivery keeps its turn on the channel until it ends, so the branch's batches reach
         // their owner in the order in which their senders got here.
         let Some(_turn) = channel
@@ -892,6 +903,7 @@ mod tests {
                 relay: &relay,
                 part: part.part(),
                 batch: &batch,
+                executor: runtime.executor(),
                 producer: None,
                 departure: None,
             },
@@ -903,6 +915,7 @@ mod tests {
             relay: &relay,
             part: part.part(),
             batch: &batch,
+            executor: runtime.executor(),
             producer: None,
             departure: None,
         }));
@@ -917,6 +930,7 @@ mod tests {
             &relay,
             Unit::SINGLE,
             &batch,
+            runtime.executor(),
         ));
         assert!(
             deferred < 2 * delivery,

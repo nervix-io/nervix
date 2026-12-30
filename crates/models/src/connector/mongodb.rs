@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
@@ -172,6 +172,8 @@ pub enum MongoDbConflictAction {
 /// What the connector of a MONGODB COLLECTION holds and how long it waits.
 const MONGODB_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
+        name: BufferName::new("connection_pool"),
+        counting: BufferCounting::Unknown,
         holds: "connections the pool holds",
         bound: BufferBound::Bounded {
             capacity: BufferCapacity::Setting("POOL SIZE MAX"),

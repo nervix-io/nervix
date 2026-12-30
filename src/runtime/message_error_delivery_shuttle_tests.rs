@@ -67,7 +67,7 @@ fn every_record_is_published_once_and_its_row_is_handled() {
             async move {
                 for delivery in [first, second] {
                     runtime
-                        .buffer_message_error_delivery(&plan, &worker, delivery)
+                        .buffer_message_error_delivery(runtime.executor(), &plan, &worker, delivery)
                         .await
                         .assured("the relay accepts every record of the model");
                 }

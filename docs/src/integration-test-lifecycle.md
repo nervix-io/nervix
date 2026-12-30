@@ -1988,11 +1988,12 @@ The harness keeps these boundaries explicit.
   the status path described below is harness-owned, and it is a separate test-only boundary: it
   opens its own session and never redirects, reconnects, or retries by itself, so it adds no second
   client policy.
-- **Node-local inspection.** `DESCRIBE DOMAIN`, and `DESCRIBE INGESTOR` of an ingestor that runs on
-  every live node, are answered from the metric state of the node that receives them, and the node
-  that leads can change between two steps, through a move the scenario requests or an election on
-  a loaded runner. A step that asserts one node's counters therefore sends the command to that node
-  rather than to the leader. The domain and ingestor metrics outlines post their payloads to node-1
+- **Node-local inspection.** The traffic in `DESCRIBE DOMAIN`, and `DESCRIBE INGESTOR` of an ingestor
+  that runs on every live node, come from the metric state of the node that receives the command, and
+  the node that leads can change between two steps, through a move the scenario requests or an election
+  on a loaded runner. A step that asserts one node's counters therefore sends the command to that node
+  rather than to the leader. The memory in `DESCRIBE DOMAIN` covers every server whichever node answers,
+  so its scenarios ask a node that holds nothing itself where the cluster has one. The domain and ingestor metrics outlines post their payloads to node-1
   and describe them on node-1 after moving leadership: on three nodes one example moves it to
   node-1 and another to node-2, so node-1 answers both as the leader and as a follower. A step that
   totals a counter across the cluster sends `DESCRIBE DOMAIN` to every node and keeps, for each

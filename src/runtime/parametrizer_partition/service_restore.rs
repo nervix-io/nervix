@@ -146,6 +146,7 @@ impl Runtime {
                             self.observe_owned_branch_created(
                                 domain,
                                 &owner.subject.parametrizer,
+                                owner.subject.unit,
                                 key,
                             );
                         }

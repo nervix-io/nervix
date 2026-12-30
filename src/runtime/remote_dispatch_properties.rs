@@ -360,7 +360,7 @@ fn bolero_routed_batches_arrive_with_their_rows_branch_and_watermarks() {
                 );
                 let sent_key = exact_key(&named_key(&payload));
                 let decoded = receiver
-                    .decode_remote_rows(&case.schema.compiled, &mut payload)
+                    .decode_remote_rows(receiver.executor(), &case.schema.compiled, &mut payload)
                     .await
                     .assured("a routed payload decodes on the receiver");
                 assert_same_batch(decoded.batch.batch(), case.batch.batch.batch());
@@ -445,7 +445,7 @@ fn a_decoded_body_keeps_its_bytes_and_columns_charged_and_returns_the_rest_of_it
         assert_eq!(executor.data_memory().total_bytes, granted);
 
         let decoded = receiver
-            .decode_remote_rows(&case.schema.compiled, &mut payload)
+            .decode_remote_rows(receiver.executor(), &case.schema.compiled, &mut payload)
             .await
             .assured("a routed payload decodes on the receiver");
 
@@ -591,7 +591,7 @@ async fn check_refusal(
     let metadata = payload.metadata.len();
     let acks = payload.acks.len();
     let refused = receiver
-        .decode_remote_rows(&case.schema.compiled, &mut payload)
+        .decode_remote_rows(receiver.executor(), &case.schema.compiled, &mut payload)
         .await;
     let Err(refused) = refused else {
         panic!("a payload with a {defect:?} defect is refused");

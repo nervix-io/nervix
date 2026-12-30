@@ -597,6 +597,7 @@ impl RuntimeIngestorHostSpec {
             bound,
             RateLimitReporting {
                 runtime: self.runtime.clone(),
+                executor: self.handles.executor().clone(),
                 domain: self.domain.clone(),
                 ingestor: self.ingestor.clone(),
                 routing: self.routing.clone(),
@@ -702,7 +703,7 @@ impl RuntimeIngestorHost {
             spec.metrics.clone(),
             spec.runtime.inner.data_plane.ingest_group_idle_flush(),
         )
-        .held_in(spec.runtime.executor());
+        .held_in(spec.handles.executor());
         let quiesce_observation = spec.quiesce.observation();
         let loop_read = IngestorLoopRead::none_underway(spec.quiesce.clone());
         let subscription_read = IngestorActiveSubscription::none_underway(spec.quiesce.clone());
@@ -716,6 +717,7 @@ impl RuntimeIngestorHost {
                 spec.kind,
             );
         let decode_rejections = DecodeRejections::new(
+            spec.handles.executor().clone(),
             spec.routing.clone(),
             spec.output_routes.metadata.clone(),
             decode_rejections_counter,
@@ -736,7 +738,7 @@ impl RuntimeIngestorHost {
             .fault_injection
             .ingestor_confirmation_delay(&status_key.entity);
         let held_payloads = spec
-            .runtime
+            .handles
             .executor()
             .held_memory()
             .line(nervix_models::HeldMemoryHolder::Ingest);
@@ -811,6 +813,7 @@ impl RuntimeIngestorHost {
                 "only an endpoint ingestor binds request intake, and its unit's entity reads an \
                  endpoint, which registers the unit's request children",
             ),
+            executor: self.handles.executor().clone(),
             graph: Some(EndpointGraphIntake {
                 intake: RequestIntake {
                     context: IngestGroupContext {
@@ -1104,7 +1107,7 @@ impl RuntimeIngestorHost {
                 self.metrics.clone(),
                 self.runtime.inner.data_plane.ingest_group_idle_flush(),
             )
-            .held_in(self.runtime.executor());
+            .held_in(self.handles.executor());
             let payloads = messages
                 .iter()
                 .map(|message| BatchPayload::Lent(message.payload));
@@ -1114,7 +1117,7 @@ impl RuntimeIngestorHost {
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
-                let next = decoding.next(&self.runtime, &mut collector);
+                let next = decoding.next(&self.runtime, self.handles.executor(), &mut collector);
                 let delivery = self
                     .quiesce
                     .run_until_redecided(&mut decided, &mut self.delivery_stop, next)
@@ -1174,7 +1177,8 @@ impl RuntimeIngestorHost {
             let event = match decoded.pop_front() {
                 Some(event) => event,
                 None => {
-                    let next = decoding.next(&self.runtime, &mut collector);
+                    let next =
+                        decoding.next(&self.runtime, self.handles.executor(), &mut collector);
                     match until_stopped(&mut self.delivery_stop, next).await {
                         Some(Ok(event)) => event,
                         Some(Err(refusal)) => {
@@ -1297,7 +1301,8 @@ impl RuntimeIngestorHost {
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
-                let next = decoding.next(&self.runtime, &mut self.collector);
+                let next =
+                    decoding.next(&self.runtime, self.handles.executor(), &mut self.collector);
                 let delivery = self
                     .quiesce
                     .run_until_redecided(&mut decided, &mut self.delivery_stop, next)
@@ -1376,7 +1381,10 @@ impl RuntimeIngestorHost {
             nervix_primitives::task::consume_budget().await;
             let event = match decoded.pop_front() {
                 Some(event) => event,
-                None => match decoding.next(&self.runtime, &mut self.collector).await {
+                None => match decoding
+                    .next(&self.runtime, self.handles.executor(), &mut self.collector)
+                    .await
+                {
                     Ok(event) => event,
                     Err(refusal) => {
                         self.collector.discard_unaccepted();
@@ -1514,7 +1522,8 @@ impl RuntimeIngestorHost {
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
-                let next = decoding.next(&self.runtime, &mut self.collector);
+                let next =
+                    decoding.next(&self.runtime, self.handles.executor(), &mut self.collector);
                 let delivery = self
                     .quiesce
                     .run_until_redecided(&mut decided, &mut self.delivery_stop, next)
@@ -1978,7 +1987,10 @@ impl RuntimeIngestorHost {
             let event = match decoded.pop_front() {
                 Some(event) => event,
                 None => {
-                    match decoding.next(&self.runtime, &mut self.collector).await {
+                    match decoding
+                        .next(&self.runtime, self.handles.executor(), &mut self.collector)
+                        .await
+                    {
                         Ok(event) => event,
                         Err(refusal) => {
                             // Dropping the reply tells the request the intake was interrupted.

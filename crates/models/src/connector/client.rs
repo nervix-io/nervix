@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, WaitBound,
     },
     entity_union::{ALTERED_PAIR_CHECKED, connector_emitters, connector_ingestor_kinds},
     ingestor::AlteredIngestorEntity,
@@ -99,6 +99,8 @@ const CLIENT_ACK_PARALLEL: DeclaredDelivery = DeclaredDelivery {
 /// What the connector of a CLIENT PRODUCER holds and how long it waits.
 const PRODUCER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
+        name: BufferName::new("submitted_batches"),
+        counting: BufferCounting::WithHolder,
         holds: "batches one producer submits ahead of their outcomes",
         bound: BufferBound::Bounded {
             capacity: BufferCapacity::Items {
@@ -118,6 +120,8 @@ const PRODUCER_BOUNDS: DeclaredBounds = DeclaredBounds {
 /// What the connector of a CLIENT CONSUMER holds and how long it waits.
 const CONSUMER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
+        name: BufferName::new("retained_batches"),
+        counting: BufferCounting::WithHolder,
         holds: "batches retained for consumers on a node",
         bound: BufferBound::Bounded {
             capacity: BufferCapacity::Bytes(134217728),

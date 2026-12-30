@@ -282,7 +282,7 @@ Every public method of a handle hands over one service:
 | --- | --- | --- | --- |
 | `status` | `record_transient_error`, `clear_transient_error`, `report_error`. Emitters can also report `record_misconfiguration` and withdraw their status with `clear_connector_error`. | Both | The failure status the entity shows and the error events it reports. A connector publishes beside the host task that drives it, and each withdraws only what it published. A successful read leaves a connector's separate connection failure visible. A connector that recovers withdraws its own status. |
 | `readiness` | `mark_ready`, `mark_unready` | Emitter | The readiness of the exact emitter instance. |
-| `executor` | `executor`, `held_buffer_line` | Both | The node's bounded executor and the line where a connector records the buffers it owns. See [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) and [Bounds and deadlines](#bounds-and-deadlines). |
+| `executor` | `executor`, `held_buffer_line` | Both | The node's bounded executor, through which what the connector reserves counts for its entity, and the line of a buffer the connector measures, which it takes by the buffer's name. See [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) and [Counting what a buffer holds](#counting-what-a-buffer-holds). |
 | `dns` | `dns` | Both | The node's resolver, through which a connector dials every host it names. |
 | `tls_policy` | `tls_policy` | Both | The node's committed outward TLS policy. The handle hands over the node's own publication, so a client built from it follows a later commit as [Live Outward TLS Algorithms](#live-outward-tls-algorithms) describes. |
 | `cancellation` | `cancellation` | Both | A token cancelled once the host has let the instance go, for work a connector started beside its reads or publishes. |
@@ -1428,15 +1428,8 @@ read, which the host makes at a stop, a pause, a quiesce change or the instance'
 read of a Pulsar instance dealt no partition topic is such a wait: no peer can stall it, so no
 deadline bounds it.
 
-The node's held-memory report includes storage the connector itself keeps. A Syslog listener
-counts frame assembly and completed frames waiting for intake. `HTTP REQUEST` and `PROMETHEUS
-QUERY` ingestors count whole response bodies as their storage grows. OTLP emitters count the
-request storage they hold while preparing and sending an export.
-
-The host supplies the accounting handle when the connector opens. Ingestors report under
-`ingest` and emitters under `emitters`. The current owner's count follows its allocation until
-the owner releases the storage or hands it on. Each buffer's capacity and each wait still
-follow the entity's declaration.
+Each buffer also has a name and a mark that says whether the node knows how many bytes it holds, as
+[Counting what a buffer holds](#counting-what-a-buffer-holds) describes.
 
 A connector that reads an answer's body whole reads it into the contract's `BoundedBody`. The
 body takes chunks as they arrive and refuses one that would take it past its bound, which the
@@ -1597,6 +1590,45 @@ bounds the handshake and the request that follow. A connection the Redis command
 in both: its lookup takes at most the node's hook budget, and its answers are all tried at once
 within everything that is left, as [DNS for Redis](#dns-for-redis) describes.
 
+### Counting what a buffer holds
+
+An operator reads how much memory a graph holds in [`DESCRIBE
+DOMAIN`](memory-planning.md#read-what-a-graph-holds) and in the [node's
+metrics](metrics-and-observability.md#measured-memory-of-a-graph). A buffer whose size nobody knows must not
+look like an empty one there. So every `DeclaredBuffer` has a `BufferName` and a `BufferCounting`:
+
+| `BufferCounting` | Who counts the bytes | What an operator sees |
+| --- | --- | --- |
+| `Measured` | The connector, on a line of the buffer's own. | The buffer with its bytes, and zero while it is empty. |
+| `WithHolder` | The host, among everything the ingestor or emitter holds. What the connector reserves through its `executor` counts there too. | The bytes in that sum, and no line for the buffer. |
+| `Unknown` | Nobody. A driver keeps the bytes and does not say how many. | The buffer as not measured, with its declared capacity. Every sum it belongs to reads `at least`. |
+| `SharedListener` | The node's listener, which serves every domain. | Nothing in the domain. |
+| `NoData` | Nobody has to. It keeps connections, positions, receipts or commands, or records on disk. | Nothing. |
+
+The name is a short word such as `receive_queue`. It is a metric label and part of what `DESCRIBE DOMAIN`
+prints, so it names the buffer and never its size, a record or a branch. Declarations of one entity share a
+name, and then the mark too, only where they state one buffer under different settings: a test in
+`nervix-models` holds every entity to that. [Connector Capabilities](connector-capabilities.md) lists the
+name and the mark of each buffer.
+
+A connector takes the line of each buffer it measures once, when it opens, with
+`held_buffer_line(buffer)`. The bytes on it count for the entity, for its domain and in the node's held
+memory, under `ingest` for an ingestor and `emitters` for an emitter. The current owner of the storage
+raises the line with its allocation and holds the bytes until it releases the storage or hands it on. These
+buffers are measured today:
+
+- the frame assembly, the completed frames and the datagrams of a `SYSLOG LISTENER`;
+- the response bodies of `HTTP REQUEST` and `PROMETHEUS QUERY` ingestors, as their storage grows, and those
+  the `HTTP REQUEST` emitter reads for its `ON RESPONSE` arms;
+- the Export requests of the OTLP emitters while they prepare and send them, and the answers they read.
+
+A mark states what the code does, so changing how a buffer is counted changes its mark in the same change.
+`Measured` means that all the buffer holds is counted: a number of messages, a capacity or an estimate is no
+measurement, and a buffer that is counted in part stays `Unknown`. The connector's tests compare the lines
+it opened with its declaration's `measured_buffers`, so an entity can't declare a buffer as measured and
+leave it uncounted, or count one it does not declare. The capacity of a buffer and the end of each wait
+follow the declaration whatever the mark is.
+
 ### Stalled peers
 
 Each deadline key an entity's waits name is a runtime capability, `STALLED PEER <key>`, and the
@@ -1619,8 +1651,11 @@ read but not handled yet when its connection ends.
 
 A change that adds or alters a connector's buffers or network waits checks that:
 
-- every buffer between the transport and the host is declared with its capacity and overflow, and
-  only a buffer already declared unbounded stays so;
+- every buffer between the transport and the host is declared with its name, its capacity, its overflow
+  and [who counts its bytes](#counting-what-a-buffer-holds), and only a buffer already declared unbounded
+  stays so;
+- every buffer the connector fills itself is measured, or marked `Unknown` with its bound, and a test
+  compares the lines the connector opened with its declaration's `measured_buffers`;
 - every network wait is bounded by a declared deadline key, protocol interval key, clause, node
   setting, fixed bound or driver default, and only a wait already declared unbounded stays so;
 - every refusal it declares says whether its sender may retry the request or the request is too
@@ -1678,6 +1713,7 @@ The declaration crosses each boundary once, without becoming runtime graph polic
 | Registry and planner | Reference kinds, exact value and option requirements, legal modes, envelopes and batching; validation produces a typed plan before execution. |
 | Connector host | The validated plan, the declared [host policy](#ingestor-host-policy), metadata, payload facts, bounds and waits; the host owns routing, retry, quiesce, flush and acknowledgements. |
 | Console and inspection | Entity choices, confidential client keys, effective defaults and the canonical or descriptive presentation. |
+| Memory report and metrics | The name, the mark and the capacity of each buffer, so that one nobody measures is [named and not left out](#counting-what-a-buffer-holds). |
 | Manuals and checks | The generated capability matrix, conformance tests and scenario inventory described below. |
 
 Three evidence layers hold this boundary to its declaration. Generated Plexus conformance tests

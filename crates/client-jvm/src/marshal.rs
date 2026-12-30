@@ -172,6 +172,11 @@ codes!(ownership_state_component(host::OwnershipStateComponent) {
 });
 codes!(plan_basis(host::PlanBasis) {Request=1,Maximum=2});
 codes!(memory_room_bound(host::MemoryRoomBound) {Data=1,AvailableRam=2,ControlGroup=3});
+codes!(physical_memory_class(host::PhysicalMemoryClass) {Host=1,Gpu=2});
+codes!(limited_resource(host::LimitedResource) {
+    WindowState=1,CarriedState=2,GuestMemory=3,GuestTables=4,
+});
+codes!(uncounted_reason(host::UncountedReason) {WithoutServer=1,Unanswered=2,NotInstalled=3});
 codes!(event_kind(host::EventKind) {
     Rows=1,DeliveryLost=2,RowsSkipped=3,Ended=4,Interrupted=5,ConsumerOverflow=6,RestorationFailed=7,
 });

@@ -73,6 +73,8 @@ pub(super) struct Sending<'a> {
     pub(super) relay: &'a RelayName,
     pub(super) part: &'a RelayPart,
     pub(super) batch: &'a RelayRecordBatch,
+    /// The executor a delivery to another node encodes and reserves through.
+    pub(super) executor: &'a Executor,
     /// Ends the batch's waits when the producer has a lifetime of its own.
     pub(super) producer: Option<&'a CancellationToken>,
     /// Told when the batch departs, for a producer that takes nothing further until then.

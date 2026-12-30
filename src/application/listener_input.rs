@@ -464,8 +464,8 @@ impl AccountedBody {
         self.bytes.len()
     }
 
-    /// The same body, its charge also shown in the node's line for ingest: a payload an
-    /// endpoint holds before it is decoded, for as long as the body lives.
+    /// The same body, its charge also shown in the line for ingest of what `executor` counts for: a
+    /// payload an endpoint holds before it is decoded, for as long as the body lives.
     fn held_in(self, executor: &Executor) -> Self {
         let line = executor
             .held_memory()

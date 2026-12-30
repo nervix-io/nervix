@@ -95,6 +95,7 @@ typedef struct nx_drop_report nx_drop_report;
 typedef struct nx_stop_report nx_stop_report;
 typedef struct nx_state_change_report nx_state_change_report;
 typedef struct nx_memory_warnings nx_memory_warnings;
+typedef struct nx_domain_memory nx_domain_memory;
 typedef struct nx_cluster_status nx_cluster_status;
 typedef struct nx_sync_report nx_sync_report;
 typedef enum {
@@ -837,6 +838,36 @@ typedef enum nx_memory_room_bound {
     NX_MEMORY_ROOM_BOUND_CONTROL_GROUP = 3
 } nx_memory_room_bound;
 
+/* A class of physical memory. */
+typedef enum nx_physical_memory_class {
+    /* The RAM of a server. */
+    NX_PHYSICAL_MEMORY_CLASS_HOST = 1,
+    /* The memory a GPU has of its own. */
+    NX_PHYSICAL_MEMORY_CLASS_GPU = 2
+} nx_physical_memory_class;
+
+/* What a limit of a graph node applies to. */
+typedef enum nx_limited_resource {
+    /* The state of a window, which MAX STATE SIZE limits. */
+    NX_LIMITED_RESOURCE_WINDOW_STATE = 1,
+    /* The state an inferencer carries from message to message, which its STATE SCHEMA sizes. */
+    NX_LIMITED_RESOURCE_CARRIED_STATE = 2,
+    /* The linear memory of a WASM guest, which MAX MEMORY limits. */
+    NX_LIMITED_RESOURCE_GUEST_MEMORY = 3,
+    /* The tables of a WASM guest, which MAX TABLE ELEMENTS limits. */
+    NX_LIMITED_RESOURCE_GUEST_TABLES = 4
+} nx_limited_resource;
+
+/* Why nobody counted the branches of some partitions. */
+typedef enum nx_uncounted_reason {
+    /* No server runs them. */
+    NX_UNCOUNTED_REASON_WITHOUT_SERVER = 1,
+    /* The server that runs them gave no answer. */
+    NX_UNCOUNTED_REASON_UNANSWERED = 2,
+    /* The server that is to run them has yet to install them. */
+    NX_UNCOUNTED_REASON_NOT_INSTALLED = 3
+} nx_uncounted_reason;
+
 /* ---- Errors ------------------------------------------------------------------------------- */
 
 nx_error_kind nx_error_kind_of(const nx_error *error);
@@ -1284,7 +1315,149 @@ bool nx_memory_warnings_crowded(const nx_memory_warnings *warnings, size_t index
                                 uint32_t *partitions, uint64_t *max_branches);
 void nx_memory_warnings_free(nx_memory_warnings *warnings);
 
-/* ---- Cluster status ----------------------------------------------------------------------- */
+/* ---- Domain memory ------------------------------------------------------------------------ */
+
+/* Retain what a DESCRIBE DOMAIN found the graph to hold on every server, beside what is planned for
+   it, independently of outcome. Every other outcome fails with NX_ERROR_INVALID_ARGUMENT, and so does
+   one whose message says that the plan of the graph could not be calculated. Free with
+   nx_domain_memory_free.
+
+   A figure of what is held is a measured number of bytes. Its at_least is written as true when
+   something it stands for was not measured, so that more can be held. A list a function reads is
+   addressed by the indexes of the lists around it, and every function returns false when one of them
+   is outside its list. The bytes a function writes borrow the memory. */
+nx_error *nx_outcome_domain_memory(const nx_outcome *outcome, nx_domain_memory **out);
+/* What the domain holds on all of its servers together, one figure for each class of memory, the RAM
+   first. */
+size_t nx_domain_memory_total_count(const nx_domain_memory *memory);
+bool nx_domain_memory_total(const nx_domain_memory *memory, size_t index,
+                            nx_physical_memory_class *memory_class, uint64_t *bytes,
+                            bool *at_least);
+/* Every server that runs a part of the graph or holds something for it, in name order. */
+size_t nx_domain_memory_server_count(const nx_domain_memory *memory);
+/* One server's name, and how many of its memories the domain holds something in, its RAM always
+   among them. A server that gave no answer has none. */
+bool nx_domain_memory_server(const nx_domain_memory *memory, size_t index, const uint8_t **server,
+                             size_t *server_len, size_t *memories);
+/* Why a server gave no answer, in words. Returns false for a server that answered. */
+bool nx_domain_memory_server_unavailable(const nx_domain_memory *memory, size_t index,
+                                         const uint8_t **reason, size_t *reason_len);
+/* What the server holds for all of its domains, the limit on what its graphs hold, the room it has
+   for more, what bounds that room, and whether the server read every figure its room depends on.
+   Returns false for a server that gave no answer. */
+bool nx_domain_memory_server_reading(const nx_domain_memory *memory, size_t index,
+                                     uint64_t *held_bytes, uint64_t *data_limit_bytes,
+                                     uint64_t *room_bytes, nx_memory_room_bound *room_bound,
+                                     bool *room_complete);
+/* The path of the control group that bounds that room. Returns false for every other bound. */
+bool nx_domain_memory_server_control_group(const nx_domain_memory *memory, size_t index,
+                                           const uint8_t **path, size_t *path_len);
+/* What the domain holds in one memory of a server, every allocation once however many graph nodes
+   keep it. */
+bool nx_domain_memory_server_memory(const nx_domain_memory *memory, size_t server, size_t index,
+                                    nx_physical_memory_class *memory_class, uint64_t *bytes,
+                                    bool *at_least);
+/* Which GPU that memory belongs to, whether it is the memory of one instance of a divided GPU, and
+   the number of that instance, which is written only for one. Returns false for the RAM. */
+bool nx_domain_memory_server_memory_gpu(const nx_domain_memory *memory, size_t server,
+                                        size_t index, const uint8_t **gpu, size_t *gpu_len,
+                                        bool *is_instance, uint32_t *instance);
+/* Every graph node with a plan, in the order the graph is planned, and then every other one a server
+   holds something for. */
+size_t nx_domain_memory_graph_node_count(const nx_domain_memory *memory);
+/* One graph node's kind as Plexus names it, such as DEDUPLICATOR, its name, and the lengths of the
+   lists of its totals and of its servers. */
+bool nx_domain_memory_graph_node(const nx_domain_memory *memory, size_t index,
+                                 const uint8_t **entity_kind, size_t *entity_kind_len,
+                                 const uint8_t **entity, size_t *entity_len, size_t *totals,
+                                 size_t *servers);
+/* What is planned for all copies the graph node can run, what that figure stands on, and the most
+   those copies can hold by the limits the graph declares. A planned figure is only a lower bound when
+   something it counts has no size limit, and then its at_least is written as true. Returns false for
+   a graph node nothing is planned for. */
+bool nx_domain_memory_graph_node_plan(const nx_domain_memory *memory, size_t index,
+                                      uint64_t *planned_bytes, bool *planned_at_least,
+                                      nx_plan_basis *basis, uint64_t *maximum_bytes,
+                                      bool *maximum_at_least);
+/* The MEMORY REQUEST of each copy of the graph node. Returns false when it declares none. */
+bool nx_domain_memory_graph_node_request(const nx_domain_memory *memory, size_t index,
+                                         uint64_t *bytes);
+/* What the graph node holds on its servers together in one class of memory, the RAM first. */
+bool nx_domain_memory_graph_node_total(const nx_domain_memory *memory, size_t graph_node,
+                                       size_t index, nx_physical_memory_class *memory_class,
+                                       uint64_t *bytes, bool *at_least);
+/* One server that runs a part of the graph node or holds something for it, in name order: its name,
+   whether it answered, and in how many of its memories the graph node holds something. A server that
+   answered with none measured nothing for the graph node. */
+bool nx_domain_memory_graph_node_server(const nx_domain_memory *memory, size_t graph_node,
+                                        size_t index, const uint8_t **server, size_t *server_len,
+                                        bool *answered, size_t *holdings);
+/* What is planned for the part of the graph node that server runs. Returns false when it is to run
+   none, and keeps a replica or only still holds something. */
+bool nx_domain_memory_graph_node_server_planned(const nx_domain_memory *memory, size_t graph_node,
+                                                size_t index, uint64_t *bytes, bool *at_least);
+/* What the graph node holds in one memory of that server: what it alone holds, the messages it holds
+   by reference, which every graph node that holds them shows and the domain counts once, whether it
+   can hold more than these two, and the lengths of the lists of its limits and of its connector's
+   buffers. */
+bool nx_domain_memory_holdings(const nx_domain_memory *memory, size_t graph_node, size_t server,
+                               size_t index, nx_physical_memory_class *memory_class,
+                               uint64_t *own_bytes, uint64_t *shared_bytes, bool *at_least,
+                               size_t *limits, size_t *buffers);
+/* Which GPU that memory belongs to, as nx_domain_memory_server_memory_gpu tells it. */
+bool nx_domain_memory_holdings_gpu(const nx_domain_memory *memory, size_t graph_node, size_t server,
+                                   size_t index, const uint8_t **gpu, size_t *gpu_len,
+                                   bool *is_instance, uint32_t *instance);
+/* One limit of the graph node beside its use: the most one copy may use, how many copies run now,
+   what they use together and what the fullest of them uses. */
+bool nx_domain_memory_holdings_limit(const nx_domain_memory *memory, size_t graph_node,
+                                     size_t server, size_t holdings, size_t index,
+                                     nx_limited_resource *resource, uint64_t *limit_bytes,
+                                     uint64_t *copies, uint64_t *used_bytes,
+                                     uint64_t *fullest_bytes);
+/* One buffer between an external system and the graph node: the connector and its entity as Plexus
+   names them, such as PULSAR and TOPIC, and the buffer's name, such as receive_queue. */
+bool nx_domain_memory_holdings_buffer(const nx_domain_memory *memory, size_t graph_node,
+                                      size_t server, size_t holdings, size_t index,
+                                      const uint8_t **connector, size_t *connector_len,
+                                      const uint8_t **entity, size_t *entity_len,
+                                      const uint8_t **buffer, size_t *buffer_len);
+/* The bytes in that buffer, a part of what the graph node alone holds. Returns false when nobody
+   measures it. */
+bool nx_domain_memory_holdings_buffer_held(const nx_domain_memory *memory, size_t graph_node,
+                                           size_t server, size_t holdings, size_t index,
+                                           uint64_t *bytes);
+/* What bounds a buffer nobody measures, in words. A bound is no measurement, and some count messages
+   rather than bytes. Returns false for a measured buffer. */
+bool nx_domain_memory_holdings_buffer_bounded_by(const nx_domain_memory *memory, size_t graph_node,
+                                                 size_t server, size_t holdings, size_t index,
+                                                 const uint8_t **bounded_by,
+                                                 size_t *bounded_by_len);
+/* The live branches of each parametrizer, in name order. */
+size_t nx_domain_memory_branches_count(const nx_domain_memory *memory);
+/* One parametrizer's name, its MAX BRANCHES, whether the domain runs, how many of its branches live,
+   which is zero while the domain is stopped, and in how many entries partitions follow that nobody
+   counted. While there are any, more branches can live. */
+bool nx_domain_memory_branches(const nx_domain_memory *memory, size_t index,
+                               const uint8_t **parametrizer, size_t *parametrizer_len,
+                               uint64_t *max_branches, bool *running, uint64_t *counted,
+                               size_t *uncounted);
+/* Why nobody counted some partitions of that parametrizer, and how many they are. */
+bool nx_domain_memory_uncounted(const nx_domain_memory *memory, size_t branches, size_t index,
+                                nx_uncounted_reason *reason, uint64_t *partitions);
+/* The server those partitions are on. Returns false when they have none. */
+bool nx_domain_memory_uncounted_server(const nx_domain_memory *memory, size_t branches,
+                                       size_t index, const uint8_t **server, size_t *server_len);
+/* Why that server gave no answer, in words. Returns false for every other reason. */
+bool nx_domain_memory_uncounted_detail(const nx_domain_memory *memory, size_t branches,
+                                       size_t index, const uint8_t **detail, size_t *detail_len);
+/* The parametrizers whose input has more partitions than MAX BRANCHES, as
+   nx_memory_warnings_crowded tells them. */
+size_t nx_domain_memory_crowded_count(const nx_domain_memory *memory);
+bool nx_domain_memory_crowded(const nx_domain_memory *memory, size_t index,
+                              const uint8_t **parametrizer, size_t *parametrizer_len,
+                              uint32_t *partitions, uint64_t *max_branches);
+void nx_domain_memory_free(nx_domain_memory *memory);
 
 /* ---- Cluster status ----------------------------------------------------------------------- */
 

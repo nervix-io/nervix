@@ -1727,7 +1727,7 @@ async fn an_error_route_fails_only_the_messages_whose_records_the_owner_did_not_
             work: None,
         };
         runtime
-            .buffer_message_error_delivery(&route, &worker, delivery)
+            .buffer_message_error_delivery(runtime.executor(), &route, &worker, delivery)
             .await
             .expect("the route takes the record");
     }

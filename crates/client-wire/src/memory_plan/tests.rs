@@ -113,6 +113,7 @@ fn partitioned() -> AssessedNode {
                 PlannedUnitRun {
                     range: PlannedUnitRange::Partitions { first: 0, last: 0 },
                     branches: branches(1001),
+                    partitions: BTreeMap::new(),
                     servers: on("node-1", non_zero(1), 1),
                 },
                 PlannedUnitRun {
@@ -121,6 +122,7 @@ fn partitioned() -> AssessedNode {
                         last: u32::MAX,
                     },
                     branches: branches(1000),
+                    partitions: BTreeMap::new(),
                     servers: BTreeMap::new(),
                 },
             ],
@@ -192,13 +194,15 @@ fn unparametrized() -> AssessedNode {
             runs: vec![PlannedUnitRun {
                 range: PlannedUnitRange::Single,
                 branches: BTreeMap::new(),
+                partitions: BTreeMap::new(),
                 servers: on("node-2", non_zero(1), 1),
             }],
         },
     })
 }
 
-/// An emitter with as many instances as a plan can count.
+/// An emitter with as many instances as a plan can count, each of which gathers the input of as many
+/// partitions.
 fn instanced() -> AssessedNode {
     assessed(NodeMemoryPlanParts {
         node: node(ModelKind::Emitter, "archive"),
@@ -207,7 +211,15 @@ fn instanced() -> AssessedNode {
             parametrizers: BTreeSet::new(),
             outside_branches: true,
         },
-        holdings: Vec::new(),
+        holdings: vec![holding(
+            PlannedHoldingKind::CollectedInput {
+                relay: name("incoming"),
+            },
+            HeldPer::Partition {
+                parametrizer: by_tenant(),
+            },
+            HoldingLimit::Bytes(MIB),
+        )],
         units: PlannedUnits::Scheduled {
             runs: vec![PlannedUnitRun {
                 range: PlannedUnitRange::Instances {
@@ -215,6 +227,7 @@ fn instanced() -> AssessedNode {
                     last: u64::MAX - 1,
                 },
                 branches: BTreeMap::new(),
+                partitions: BTreeMap::from([(by_tenant(), u64::MAX)]),
                 servers: on("node-3", NonZeroU64::MAX, u64::MAX),
             }],
         },
@@ -384,11 +397,14 @@ struct RawPlan<'a> {
     /// How many pieces a holding consists of that counts them.
     pieces: u64,
     single: Option<wire::SingleHoldingKind>,
+    /// How often a unit holds it, by the branches or the partitions of `by_tenant`.
+    per: wire::HeldPer,
     limit: wire::HoldingLimit,
     because: wire::UnlimitedReason,
     missing: Option<wire::MissingLimitReason>,
     range: wire::PlannedUnitRange,
     branches: &'a [&'a str],
+    partitions: &'a [&'a str],
     servers: &'a [RawServer<'a>],
 }
 
@@ -399,11 +415,13 @@ const VALID: RawPlan<'static> = RawPlan {
     holding: wire::PlannedHoldingKind::RelayBatchesHolding,
     pieces: 1,
     single: Some(wire::SingleHoldingKind::Emission),
+    per: wire::HeldPer::HeldPerPartition,
     limit: wire::HoldingLimit::NoDeclaredLimit,
     because: wire::UnlimitedReason::MissingLimit,
     missing: Some(wire::MissingLimitReason::NoLimitToDeclare),
     range: wire::PlannedUnitRange::SingleUnit,
     branches: &["by_region", "by_tenant"],
+    partitions: &["by_region", "by_tenant"],
     servers: &[
         RawServer {
             server: "node-1",
@@ -458,6 +476,25 @@ impl RawPlan<'_> {
         }
     }
 
+    fn per(self, builder: &mut FlatBufferBuilder<'_>) -> WIPOffset<UnionWIPOffset> {
+        let parametrizer = Some(builder.create_string("by_tenant"));
+        match self.per {
+            wire::HeldPer::HeldPerUnit => {
+                wire::HeldPerUnit::create(builder, &wire::HeldPerUnitArgs {}).as_union_value()
+            }
+            wire::HeldPer::HeldPerBranch => {
+                wire::HeldPerBranch::create(builder, &wire::HeldPerBranchArgs { parametrizer })
+                    .as_union_value()
+            }
+            // An undeclared frequency carries the table of a declared one.
+            _ => wire::HeldPerPartition::create(
+                builder,
+                &wire::HeldPerPartitionArgs { parametrizer },
+            )
+            .as_union_value(),
+        }
+    }
+
     fn limit(self, builder: &mut FlatBufferBuilder<'_>) -> WIPOffset<UnionWIPOffset> {
         let because = wire::MissingLimit::create(
             builder,
@@ -489,6 +526,18 @@ impl RawPlan<'_> {
             ));
         }
         let branches = builder.create_vector(&branches);
+        let mut partitions = Vec::new();
+        for parametrizer in self.partitions {
+            let parametrizer = builder.create_string(parametrizer);
+            partitions.push(wire::ReadPartitions::create(
+                builder,
+                &wire::ReadPartitionsArgs {
+                    parametrizer: Some(parametrizer),
+                    partitions: 1,
+                },
+            ));
+        }
+        let partitions = builder.create_vector(&partitions);
         let mut servers = Vec::new();
         for RawServer {
             server,
@@ -514,6 +563,7 @@ impl RawPlan<'_> {
                 range_type: self.range,
                 range: Some(range.as_union_value()),
                 branches: Some(branches),
+                partitions: Some(partitions),
                 servers: Some(servers),
             },
         );
@@ -539,13 +589,15 @@ impl RawPlan<'_> {
         }
         let copies = builder.create_vector(&copies);
         let kind = self.holding(&mut builder);
+        let per = self.per(&mut builder);
         let limit = self.limit(&mut builder);
         let holding = wire::PlannedHolding::create(
             &mut builder,
             &wire::PlannedHoldingArgs {
                 kind_type: self.holding,
                 kind: Some(kind),
-                for_each_branch_of: None,
+                per_type: self.per,
+                per: Some(per),
                 limit_type: self.limit,
                 limit: Some(limit),
             },
@@ -573,7 +625,13 @@ impl RawPlan<'_> {
 
 #[test]
 fn a_plan_that_no_graph_node_can_have_is_refused() {
-    assert!(VALID.decode().is_ok());
+    for per in [
+        wire::HeldPer::HeldPerUnit,
+        wire::HeldPer::HeldPerBranch,
+        wire::HeldPer::HeldPerPartition,
+    ] {
+        assert!(RawPlan { per, ..VALID }.decode().is_ok(), "{per:?}");
+    }
     let server = |server, units, added| RawServer {
         server,
         units,
@@ -649,6 +707,13 @@ fn a_plan_that_no_graph_node_can_have_is_refused() {
         ),
         (
             RawPlan {
+                partitions: &["by_tenant", "by_region"],
+                ..VALID
+            },
+            unordered("PlannedUnitRun.partitions"),
+        ),
+        (
+            RawPlan {
                 servers: &[server("node-1", 1, 1), server("node-1", 1, 0)],
                 ..VALID
             },
@@ -697,6 +762,13 @@ fn a_plan_that_no_graph_node_can_have_is_refused() {
         ),
         (
             RawPlan {
+                per: wire::HeldPer(255),
+                ..VALID
+            },
+            variant("PlannedHolding.per"),
+        ),
+        (
+            RawPlan {
                 limit: wire::HoldingLimit(255),
                 ..VALID
             },
@@ -720,6 +792,14 @@ fn a_plan_that_no_graph_node_can_have_is_refused() {
         (
             RawPlan {
                 branches: &["by_region"],
+                ..VALID
+            },
+            contradiction.clone(),
+        ),
+        // A holding for each partition of a parametrizer whose partitions no unit names.
+        (
+            RawPlan {
+                partitions: &["by_region"],
                 ..VALID
             },
             contradiction.clone(),

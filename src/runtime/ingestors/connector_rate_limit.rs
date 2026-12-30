@@ -99,7 +99,7 @@ impl RuntimeIngestorHost {
         let costs = match &self.allowance {
             Some(allowance) => {
                 let run = ProgramRun {
-                    executor: self.runtime.executor(),
+                    executor: self.handles.executor(),
                     now: actual_utc_now(),
                     ack_timing: self.handles.remote_ack_timing(),
                 };
@@ -139,7 +139,7 @@ impl RuntimeIngestorHost {
         let costs = match &self.allowance {
             Some(allowance) => {
                 let run = ProgramRun {
-                    executor: self.runtime.executor(),
+                    executor: self.handles.executor(),
                     now: actual_utc_now(),
                     ack_timing: self.handles.remote_ack_timing(),
                 };
@@ -188,7 +188,7 @@ impl RuntimeIngestorHost {
         let costs = match &self.allowance {
             Some(allowance) => {
                 let run = ProgramRun {
-                    executor: self.runtime.executor(),
+                    executor: self.handles.executor(),
                     now: actual_utc_now(),
                     ack_timing: self.handles.remote_ack_timing(),
                 };
@@ -254,7 +254,7 @@ impl RuntimeIngestorHost {
         let costs = match &self.allowance {
             Some(allowance) => {
                 let run = ProgramRun {
-                    executor: self.runtime.executor(),
+                    executor: self.handles.executor(),
                     now: actual_utc_now(),
                     ack_timing: self.handles.remote_ack_timing(),
                 };
@@ -340,7 +340,7 @@ impl RuntimeIngestorHost {
         let (consumed, pause_until, rejections) = if self.allowance.is_some() {
             let metadata = metadata_rows(&messages);
             let run = ProgramRun {
-                executor: self.runtime.executor(),
+                executor: self.handles.executor(),
                 now: actual_utc_now(),
                 ack_timing: self.handles.remote_ack_timing(),
             };

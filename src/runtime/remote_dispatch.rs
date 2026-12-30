@@ -1892,6 +1892,7 @@ impl Runtime {
     /// relay's buffer holds no more memory in the node's total than its data.
     pub(super) async fn decode_remote_rows(
         &self,
+        executor: &Executor,
         schema: &CompiledSchema,
         remote: &mut RelayPayload,
     ) -> error_stack::Result<DecodedRemoteRows, RemoteRelayDecodeError> {
@@ -1909,7 +1910,7 @@ impl Runtime {
             None => self.executor().limits().relay_decoded_bytes.as_u64(),
         };
         let batch = schema
-            .decode_arrow_body(self.executor(), &mut remote.batch_ipc, decoded_limit)
+            .decode_arrow_body(executor, &mut remote.batch_ipc, decoded_limit)
             .await
             .change_context(RemoteRelayDecodeError::Body)?;
         remote

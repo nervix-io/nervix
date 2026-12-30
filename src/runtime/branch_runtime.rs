@@ -650,7 +650,6 @@ impl BranchRuntime {
         }
         // A branch that only moved to another partition took the rows of its windows along.
         let removed = self.work.as_ref().is_some_and(BranchWork::is_removed);
-        let executor = self.runtime.executor();
         for (name, processor) in &mut self.processors {
             processor.drop_collected_inputs("processor branch was evicted");
             let resting = processor.resting_window_rows();
@@ -662,7 +661,7 @@ impl BranchRuntime {
                         .observe_dropped_window_rows(&self.domain, name, resting)
                 );
             }
-            if let Err(error) = processor.remove_window_state(executor) {
+            if let Err(error) = processor.remove_window_state(&self.executor) {
                 warn!(
                     domain = self.domain.as_str(),
                     processor = name.as_str(),
@@ -1142,7 +1141,9 @@ impl BranchRuntime {
                     Report::new(RelayRefusal::MissingBranchPart),
                 ));
             };
-            runtime_stream.dispatch_boundary(batch, departure).await?;
+            runtime_stream
+                .dispatch_boundary_with_executor(&self.executor, batch, departure)
+                .await?;
             self.materialize_stream_batch(relay, batch).await;
             self.retry_materialized_waiters(relay).await;
 
@@ -2181,27 +2182,30 @@ impl BranchExecutionRuntime {
             };
             let mut next_branch_deadline =
                 tick_due_entrypoint_branches(&restored_snapshot, &instances).await;
-            let ownership_entity = DomainNodeRef::node_in(
-                domain.clone(),
-                template.owner.node.kind,
-                ModelName::from(&template.owner.node.identifier),
+            let owner = DomainNodeUnitRef::new(
+                DomainNodeRef::node_in(
+                    domain.clone(),
+                    template.owner.node.kind,
+                    ModelName::from(&template.owner.node.identifier),
+                ),
+                template.owner.unit,
             );
             let mut checkpoint_requests_open = true;
+            let memory = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "this task binds the account of what its lanes keep waiting before entering its \
+                 recurring loop",
+                runtime_handle.unit_memory(&owner)
+            );
             let mut lanes = BranchDispatchLanes::new(
-                runtime_handle
-                    .executor()
-                    .held_memory()
-                    .line(nervix_models::HeldMemoryHolder::WaitingForRoom),
+                memory.line(nervix_models::HeldMemoryHolder::WaitingForRoom),
             );
 
             let ownership_freeze = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "this task binds its exact ownership freeze publication before entering its \
                  recurring loop",
-                OwnershipHandoffFreezeWatch::for_unit(
-                    &runtime_handle,
-                    DomainNodeUnitRef::new(ownership_entity, template.owner.unit)
-                )
+                OwnershipHandoffFreezeWatch::for_unit(&runtime_handle, owner)
             );
             loop {
                 nervix_primitives::task::consume_budget().await;

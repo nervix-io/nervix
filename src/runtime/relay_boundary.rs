@@ -1589,6 +1589,19 @@ impl ConcreteRelayRuntime {
         batch: &RelayRecordBatch,
         departure: Option<&Departure>,
     ) -> RelayDispatchResult {
+        let executor = self.runtime.executor().clone();
+        self.dispatch_boundary_with_executor(&executor, batch, departure)
+            .await
+    }
+
+    /// Sends `batch` into the producer's part of the relay through `executor`, and tells
+    /// `departure` once the batch waits here no longer.
+    pub(super) async fn dispatch_boundary_with_executor(
+        &mut self,
+        executor: &Executor,
+        batch: &RelayRecordBatch,
+        departure: Option<&Departure>,
+    ) -> RelayDispatchResult {
         debug_assert_eq!(&self.key, &batch.key);
         if self.delivery_lifetime.is_cancelled() {
             return RelayRejection::refuse(batch, RelayRefusal::ProducerLifetimeEnded);
@@ -1609,6 +1622,7 @@ impl ConcreteRelayRuntime {
                 relay: &self.relay,
                 part: part.part(),
                 batch,
+                executor,
                 producer: Some(&self.delivery_lifetime),
                 departure,
             })
@@ -1663,6 +1677,11 @@ impl Runtime {
             .as_deref()
             .map(RemoteDispatcher::local_node_id)
             .cloned();
+        let executor = self.unit_executor(&self.unit_quiesce_counters(
+            domain,
+            NodeUnitRef::new(NodeRef::new(ModelKind::Relay, relay), unit),
+        ));
+        let session_executor = executor.outside_quiesce();
         let metrics = self.inner.metrics.clone();
         let owned = StdArc::new(OwnedUnitMetrics {
             metrics: metrics.clone(),
@@ -1677,6 +1696,8 @@ impl Runtime {
                 None,
             ),
             node,
+            executor,
+            session_executor,
         });
         owned_unit.begin_ownership(owned.clone());
         Ok(RelayUnitOwner {

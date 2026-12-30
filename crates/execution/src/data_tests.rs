@@ -7,8 +7,9 @@ use nervix_models::HeldMemoryHolder;
 use ubyte::ByteUnit;
 
 use crate::{
-    AdmissionError, CapacityWaits, Charge, CpuPermitCounts, DataExtra, DataKind, DataLimits,
-    ExecutionConfig, Executor, MemoryBudgets, OperationLimits, Reservation, Shortfall,
+    AdmissionError, CapacityWaits, Charge, ChargedBytes, CpuPermitCounts, DataExtra, DataKind,
+    DataLimits, ExecutionConfig, Executor, HeldAccount, HeldMemory, MemoryBudgets, MemoryClass,
+    OperationLimits, Reservation, Shortfall,
 };
 
 const DATA: u64 = 64 * 1024;
@@ -430,6 +431,31 @@ async fn a_quiesce_lets_the_work_it_holds_into_the_quiesce_extra() {
     assert_eq!(executor.data_memory().extra_used(DataExtra::Quiesce), 0);
 }
 
+/// What a unit does beside the work its quiesce holds waits for its turn as the node's own work
+/// does, and still counts for the unit.
+#[nervix_primitives::test]
+async fn work_beside_a_quiesce_stays_out_of_the_quiesce_extra() {
+    let executor = executor();
+    let part = executor.held_memory().open_account();
+    let scope = executor.counting_for(&part).quiesce_scope();
+    let unit = executor.within_quiesce_scope(&scope);
+    let beside = unit.outside_quiesce();
+    let _data = try_take(&executor, DataKind::Source, DATA);
+    let full = try_take(&executor, DataKind::Completion, EXTRA);
+    let _engagement = scope.engage();
+
+    let of_quiesce = try_take(&unit, DataKind::Completion, 100);
+    assert_eq!(account(&part).own_bytes, 100);
+    let mut waiting = std::pin::pin!(beside.reserve(DataKind::Completion, 200));
+    assert_waits(waiting.as_mut(), "work the engaged quiesce does not hold").await;
+    drop(full);
+    let of_node = assert_granted(waiting.as_mut(), "the same work once the node has room").await;
+    assert_eq!(account(&part).own_bytes, 300, "both count for the unit");
+    assert_eq!(executor.data_memory().extra_used(DataExtra::Quiesce), 100);
+    drop((of_quiesce, of_node));
+    assert_eq!(account(&part).own_bytes, 0);
+}
+
 #[nervix_primitives::test]
 async fn a_dropped_waiting_request_lets_the_ones_behind_it_go() {
     let executor = executor();
@@ -544,6 +570,114 @@ async fn a_charge_against_the_total_shows_in_a_line_without_counting_twice() {
     let report = executor.held_memory().report();
     assert_eq!(report.total_bytes, 0);
     assert_eq!(report.bytes_of(HeldMemoryHolder::Deliveries), Some(0));
+}
+
+/// What the account of `memory` counts.
+fn account(memory: &HeldMemory) -> HeldAccount {
+    memory.account().expect("the test handle has an account")
+}
+
+#[nervix_primitives::test]
+async fn a_charge_counts_as_what_its_part_of_the_node_alone_holds() {
+    let executor = executor();
+    let part = executor.held_memory().open_account();
+    let counting = executor.counting_for(&part);
+    let line = counting.held_memory().line(HeldMemoryHolder::Deliveries);
+    let mut charge = try_take(&counting, DataKind::Arriving, 1000).held_as(&line);
+    let own = |own_bytes| HeldAccount {
+        own_bytes,
+        shared_bytes: 0,
+        claimed_bytes: 0,
+    };
+    assert_eq!(account(&part), own(1000));
+    charge.try_grow_to(1500).expect("an empty node has room");
+    assert_eq!(account(&part), own(1500));
+    charge.shrink_to(1200);
+    assert_eq!(account(&part), own(1200));
+    let split = charge.split_off(200).expect("the charge holds more");
+    assert_eq!(account(&part), own(1200), "a split counts nothing twice");
+    drop(split);
+    assert_eq!(account(&part), own(1000));
+    // What the node's own work takes counts for no part.
+    let of_node = try_take(&executor, DataKind::Arriving, 300);
+    assert_eq!(account(&part), own(1000));
+    assert_eq!(executor.data_memory().total_bytes, 1300);
+    let merged = charge.merge(of_node).expect("charges of one kind merge");
+    assert_eq!(
+        account(&part),
+        own(1300),
+        "the charge that goes on keeps all"
+    );
+    assert_eq!(executor.data_memory().total_bytes, 1300);
+    let given_away = merged.counted_for(&executor);
+    assert_eq!(account(&part), own(0));
+    assert_eq!(executor.data_memory().total_bytes, 1300);
+    let taken_back = given_away.counted_for(&counting);
+    assert_eq!(account(&part), own(1300));
+    drop(taken_back);
+    assert_eq!(account(&part), own(0));
+    assert_eq!(executor.data_memory().total_bytes, 0);
+}
+
+/// A delivery's body belongs to the relay it arrived for once that relay is known. Once two holders
+/// share the allocation it stays where the first of them took it, and it is counted once either way.
+#[nervix_primitives::test]
+async fn a_body_moves_to_another_part_only_while_one_holder_has_it() {
+    let executor = executor();
+    let part = executor.held_memory().open_account();
+    let counting = executor.counting_for(&part);
+    let arrived = try_take(&executor, DataKind::Arriving, 100);
+    let body = ChargedBytes::from_owned(vec![7; 100], arrived);
+    assert_eq!(account(&part).own_bytes, 0);
+    let body = body.counted_for(&counting);
+    assert_eq!(account(&part).own_bytes, 100);
+    let window = body.slice(10, 20).expect("the window is inside the body");
+    let body = body.counted_for(&executor);
+    assert_eq!(account(&part).own_bytes, 100, "the window still holds it");
+    assert_eq!(executor.data_memory().total_bytes, 100);
+    drop(body);
+    let window = window.counted_for(&executor);
+    assert_eq!(account(&part).own_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 100);
+    drop(window);
+    assert_eq!(executor.data_memory().total_bytes, 0);
+}
+
+#[nervix_primitives::test]
+async fn a_charge_of_a_class_shows_for_the_part_whose_line_it_shows_in() {
+    let executor = executor();
+    let part = executor.held_memory().open_account();
+    let charge = executor
+        .try_reserve(MemoryClass::Commands, 512)
+        .expect("the class has room")
+        .held_as(&part.line(HeldMemoryHolder::Ingest));
+    assert_eq!(account(&part).own_bytes, 512);
+    assert_eq!(executor.data_memory().total_bytes, 512);
+    drop(charge);
+    assert_eq!(account(&part).own_bytes, 0);
+}
+
+#[nervix_primitives::test]
+async fn the_work_of_a_quiesce_scope_counts_where_the_scope_was_made() {
+    let executor = executor();
+    let part = executor.held_memory().open_account();
+    let scope = executor.counting_for(&part).quiesce_scope();
+    let unit = executor.within_quiesce_scope(&scope);
+    let work = try_take(&unit, DataKind::Completion, 700);
+    assert_eq!(account(&part).own_bytes, 700);
+    let held = unit
+        .held_memory()
+        .line(HeldMemoryHolder::Buffers)
+        .hold_shared(30);
+    assert_eq!(account(&part).shared_bytes, 30);
+    drop((work, held));
+    // Another node's account is no part of this one, so the handle goes on as it was.
+    let elsewhere = HeldMemory::new().open_account();
+    let still_here = unit.counting_for(&elsewhere);
+    let work = try_take(&still_here, DataKind::Completion, 5);
+    assert_eq!(account(&part).own_bytes, 5);
+    assert_eq!(account(&elsewhere).own_bytes, 0);
+    drop(work);
 }
 
 #[nervix_primitives::test]

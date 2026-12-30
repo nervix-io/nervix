@@ -256,9 +256,22 @@ impl ForwardRun {
             }
             Recipients::Sessions(hand_over) => RelayPayloadRoute::SubscriptionFanout(*hand_over),
         };
-        let channel = RelayDeliveryChannel::new(slot, None, self.dispatcher.executor());
-        let timing = self.dispatcher.registry.timing();
         let part = self.part.part();
+        let owned = part.unit().owned_metrics();
+        let fallback_executor;
+        let executor = match (&batch.recipients, owned.as_deref()) {
+            (Recipients::Readers { .. }, Some(owned)) => &owned.executor,
+            (Recipients::Sessions(_), Some(owned)) => &owned.session_executor,
+            (_, None) => {
+                fallback_executor = self
+                    .dispatcher
+                    .executor()
+                    .counting_for(part.unit().relay().held_messages().memory());
+                &fallback_executor
+            }
+        };
+        let channel = RelayDeliveryChannel::new(slot, None, executor);
+        let timing = self.dispatcher.registry.timing();
         let unit = part.unit().unit();
         let branch = payload_branch(records);
         let key = BranchKey::to_remote_key(&records.key);

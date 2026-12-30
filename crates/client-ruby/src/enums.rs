@@ -176,6 +176,24 @@ host_enum! { MemoryRoomBound from MemoryRoomBound {
     ControlGroup = 3 as "CONTROL_GROUP",
 } }
 
+host_enum! { PhysicalMemoryClass from PhysicalMemoryClass {
+    Host = 1 as "HOST",
+    Gpu = 2 as "GPU",
+} }
+
+host_enum! { LimitedResource from LimitedResource {
+    WindowState = 1 as "WINDOW_STATE",
+    CarriedState = 2 as "CARRIED_STATE",
+    GuestMemory = 3 as "GUEST_MEMORY",
+    GuestTables = 4 as "GUEST_TABLES",
+} }
+
+host_enum! { UncountedReason from UncountedReason {
+    WithoutServer = 1 as "WITHOUT_SERVER",
+    Unanswered = 2 as "UNANSWERED",
+    NotInstalled = 3 as "NOT_INSTALLED",
+} }
+
 host_enum! { InspectionRejection from InspectionRejection {
     UnknownEntity = 1 as "UNKNOWN_ENTITY",
     NotMaterialized = 2 as "NOT_MATERIALIZED",
@@ -523,6 +541,9 @@ fn register_reports(module: RModule) -> Result<(), Error> {
     OwnershipStateComponent::register(module)?;
     PlanBasis::register(module)?;
     MemoryRoomBound::register(module)?;
+    PhysicalMemoryClass::register(module)?;
+    LimitedResource::register(module)?;
+    UncountedReason::register(module)?;
     Ok(())
 }
 

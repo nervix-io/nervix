@@ -588,7 +588,7 @@ impl RelayProcessorTemplate {
             .change_context_lazy(context)?;
         let (mut held_copy, continued) =
             HeldRowsCopy::open(publication, held_schemas.clone(), incarnation);
-        let line = super::state_memory::line(runtime.executor());
+        let line = super::state_memory::line(executor);
         let mut output_buffers = Vec::with_capacity(routes.len());
         for _ in routes.iter() {
             output_buffers.push(ReordererOutputBuffer::counted(&line));
@@ -668,8 +668,7 @@ impl RelayProcessorTemplate {
             .replicated_correlator_state(placement)
             .await
             .change_context_lazy(context)?;
-        let mut state =
-            CorrelatorBranchState::counted(&super::state_memory::line(runtime.executor()));
+        let mut state = CorrelatorBranchState::counted(&super::state_memory::line(executor));
         let clock = runtime
             .bind_domain_clock(domain)
             .change_context(ProcessorTemplateError::BindDomainClock)?;
@@ -712,12 +711,15 @@ impl RelayProcessorTemplate {
             own_wasm_generation,
             work,
         } = branch;
-        let held_buffers = runtime
-            .executor()
+        // What the branch opens and keeps counts for its unit.
+        let entity = DomainNodeRef::node_in(domain.clone(), self.kind, self.processor.clone());
+        let memory = runtime.unit_memory(&DomainNodeUnitRef::new(entity, unit));
+        let executor = opening.executor(runtime).counting_for(&memory);
+        let held_buffers = executor
             .held_memory()
             .line(nervix_models::HeldMemoryHolder::Buffers);
         let held_outputs = super::held_batches::HeldBatchLine::of(
-            runtime.executor(),
+            &executor,
             nervix_models::HeldMemoryHolder::Buffers,
         );
         Ok(RelayProcessorNode {
@@ -832,7 +834,7 @@ impl RelayProcessorTemplate {
                             branch: BranchScope::from(key),
                         })?;
                     let restored = replicated_state
-                        .restore_state(plan, input_schema, incarnation, opening.executor(runtime))
+                        .restore_state(plan, input_schema, incarnation, &executor)
                         .await
                         .change_context_lazy(|| ProcessorTemplateError::WindowRestore {
                             processor: self.processor.clone(),
@@ -872,7 +874,7 @@ impl RelayProcessorTemplate {
                             domain,
                             branch,
                             held_schemas,
-                            opening.executor(runtime),
+                            &executor,
                             &mut output_routes.routes,
                         )
                         .await?;
@@ -904,7 +906,7 @@ impl RelayProcessorTemplate {
                             domain,
                             branch,
                             state_layout.as_ref(),
-                            opening.executor(runtime),
+                            &executor,
                         )
                         .await?;
                     let output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
@@ -962,11 +964,7 @@ impl RelayProcessorTemplate {
                                 )
                                 .change_context_lazy(context)?;
                             let publication = runtime
-                                .replicated_inferencer_state(
-                                    placement,
-                                    &state.plan,
-                                    opening.executor(runtime),
-                                )
+                                .replicated_inferencer_state(placement, &state.plan, &executor)
                                 .await
                                 .change_context_lazy(context)?;
                             let snapshot_bytes =
