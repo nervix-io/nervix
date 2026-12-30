@@ -6948,7 +6948,9 @@ leader). The source, the emitter, partition 5's relays and the baseline relay ru
    the claimant's fetch of `beta` from the holder. Once at least 256 KiB has arrived while the copy
    is still in flight, traffic between the leader and the claimant is dropped both ways.
 4. After the 15-second unavailability timeout, the leader takes over partition 5, claims `beta` from
-   the holder at full speed, processes 200 new payments and saves them with `SYNC DURABLE TO OWNER`.
+   the holder at full speed, and processes 200 new payments. The regular snapshot saves them while
+   the claimant stays isolated. A domain-wide `SYNC` also waits for the older branch lists that are
+   still unsettled during this fault.
 5. The link between the leader and the claimant heals while the holder's delay stays in place.
    The claimant returns as partition 5's replica and copies the leader's newer state. Then the delay
    heals so any still-open stale fetch completes.

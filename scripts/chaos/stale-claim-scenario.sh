@@ -68,6 +68,7 @@ stale_claim_link_delay_ms=1200
 stale_claim_link_delay_expected="delay 1.2s"
 stale_claim_fault_lifetime=900
 # Hold after the leader processes the 200 takeover payments so the 1 s snapshot interval persists.
+stale_claim_snapshot_seconds=3
 # Hold after claimant receives the newer replica copy from relaying so it stores and acks it.
 stale_claim_follow_seconds=5
 # Hold after healing the rate cap on holder -> claimant so any still-open stale fetch completes.
@@ -338,9 +339,9 @@ stale_claim_takeover() {
     stale_claim_phase 'process 200 new payments on relaying after takeover'
     local expected=$((stale_claim_initial_payments + stale_claim_takeover_payments))
     stale_claim_send "${case_dir}" takeover "${expected}"
-    stale_claim_cli 'SYNC DURABLE TO OWNER CANCEL AFTER 60s;' \
-        >"${case_dir}/sync-takeover.txt" 2>&1 \
-        || recovery_fail product 'the new owner did not save the takeover payments. See stale-claim/sync-takeover.txt'
+    # Let the new owner publish its regular copy while the claimant is isolated. A domain SYNC
+    # also waits for the older branch lists, which this fault leaves unsettled.
+    sleep "${stale_claim_snapshot_seconds}"
     stale_claim_observe "${case_dir}" after-takeover
 }
 
