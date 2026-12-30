@@ -607,6 +607,18 @@ mod tests {
         }
     }
 
+    /// Runs the shared-pool maintenance test in a fresh diagnostic process of the Deloxide lane.
+    /// The detector starts first, before the async test constructs its runtime or any tracked lock.
+    #[cfg(feature = "deloxide")]
+    #[test]
+    fn diagnostic_shared_pool_maintenance_ends_with_its_last_lease() {
+        let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")
+            .map(nervix_deadlock::EvidenceDirectory::new);
+        nervix_deadlock::DiagnosticRun::start(directory)
+            .assured("the shared pool maintenance diagnostic process starts its detector once");
+        shared_pool_maintenance_ends_with_its_last_lease();
+    }
+
     #[nervix_primitives::test]
     async fn shared_pool_maintenance_ends_with_its_last_lease() {
         let runtime = Runtime::new();
