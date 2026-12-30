@@ -2892,6 +2892,9 @@ mod forced_recovery_moving_branches_tests;
 mod forced_recovery_store_tests;
 
 #[cfg(test)]
+mod connected_pair_fixtures;
+
+#[cfg(test)]
 mod continuing_owner_history_tests;
 
 #[cfg(test)]
