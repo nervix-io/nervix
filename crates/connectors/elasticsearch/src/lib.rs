@@ -264,23 +264,24 @@ impl BulkWriter {
             .map(|field| field.name().to_owned())
             .collect();
         let timestamp_column = if matches!(target, Target::DataStream(_)) {
-            let (position, _) = projection
-                .column_with_name(DATA_STREAM_TIMESTAMP.key)
-                .filter(|(position, field)| {
-                    Some(*position) != id_column
+            match projection.column_with_name(DATA_STREAM_TIMESTAMP.key) {
+                Some((position, field))
+                    if Some(position) != id_column
                         && matches!(
                             field.data_type(),
                             DataType::Timestamp(TimeUnit::Nanosecond, _)
-                        )
-                })
-                .ok_or_else(|| {
-                    Report::new(DocumentError::Timestamp).change_context(
+                        ) =>
+                {
+                    Some(position)
+                }
+                _ => {
+                    return Err(Report::new(DocumentError::Timestamp).change_context(
                         EmitterOpenError::InvalidConfiguration {
                             connector: CONNECTOR,
                         },
-                    )
-                })?;
-            Some(position)
+                    ));
+                }
+            }
         } else {
             None
         };
@@ -607,10 +608,12 @@ impl BulkWriter {
             Some(_) => MAX_INDEX_METADATA_BYTES,
             None => 0,
         };
+        let reply_workspace = reply_bytes
+            .checked_add(metadata_bytes)
+            .assured("the bounded replies together fit in the completion byte count");
         let Some(bytes) = count
             .checked_mul(per_member)
-            .and_then(|bytes| bytes.checked_add(reply_bytes))
-            .and_then(|bytes| bytes.checked_add(metadata_bytes))
+            .and_then(|bytes| bytes.checked_add(reply_workspace))
         else {
             outcome.fail(Report::new(BulkError::Size).change_context(publish_error()));
             return false;

@@ -292,8 +292,15 @@ impl Value<'_> {
     }
 
     fn timestamp<S: Serializer>(&self, nanos: i64, output: S) -> Result<S::Ok, S::Error> {
-        let precision =
-            timestamp_precision(self.encoding, nanos).map_err(|reason| self.refuse(reason))?;
+        let precision = match self.encoding {
+            FieldEncoding::Date if admits_date_millis(nanos) => SecondsFormat::Millis,
+            FieldEncoding::Date => return Err(self.refuse(ValueRefusal::DatePrecision)),
+            FieldEncoding::DateNanos if admits_date_nanos(nanos) => SecondsFormat::Nanos,
+            FieldEncoding::DateNanos => return Err(self.refuse(ValueRefusal::DateRange)),
+            FieldEncoding::Scalar | FieldEncoding::Keyword { .. } => {
+                return Err(self.refuse(ValueRefusal::Unsupported));
+            }
+        };
         let value = DateTime::from_timestamp_nanos(nanos).to_rfc3339_opts(precision, true);
         output.serialize_str(&value)
     }
@@ -313,16 +320,6 @@ impl Value<'_> {
             written?;
         }
         sequence.end()
-    }
-}
-
-fn timestamp_precision(encoding: FieldEncoding, nanos: i64) -> Result<SecondsFormat, ValueRefusal> {
-    match encoding {
-        FieldEncoding::Date if admits_date_millis(nanos) => Ok(SecondsFormat::Millis),
-        FieldEncoding::Date => Err(ValueRefusal::DatePrecision),
-        FieldEncoding::DateNanos if admits_date_nanos(nanos) => Ok(SecondsFormat::Nanos),
-        FieldEncoding::DateNanos => Err(ValueRefusal::DateRange),
-        FieldEncoding::Scalar | FieldEncoding::Keyword { .. } => Err(ValueRefusal::Unsupported),
     }
 }
 

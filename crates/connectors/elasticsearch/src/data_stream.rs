@@ -79,10 +79,10 @@ impl StreamSnapshot {
                 column: error.column(),
             })
         })?;
-        let [candidate]: [Stream; 1] = response
-            .data_streams
-            .try_into()
-            .map_err(|_| Report::new(StreamError::WrongTarget))?;
+        let mut streams = response.data_streams.into_iter();
+        let (Some(candidate), None) = (streams.next(), streams.next()) else {
+            return Err(Report::new(StreamError::WrongTarget));
+        };
         if candidate.name != stream
             || candidate.timestamp_field.name != DATA_STREAM_TIMESTAMP.key
             || candidate.index_mode == Some(IndexMode::Unsupported)
