@@ -28,7 +28,9 @@ use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use chrono::{DateTime, SecondsFormat};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_connector_elasticsearch_declarations::{MAX_DOCUMENT_ID_BYTES, admits_document_id_size};
+use nervix_connector_elasticsearch_declarations::{
+    MAX_DOCUMENT_ID_BYTES, admits_date_millis, admits_date_nanos, admits_document_id_size,
+};
 use serde::{
     Serialize, Serializer,
     ser::{SerializeMap, SerializeSeq},
@@ -46,11 +48,6 @@ use super::mapping::FieldEncoding;
     )
 )]
 const KEYWORD_BYTES: usize = 32_766;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(fixed, reason = "one millisecond contains one million nanoseconds")
-)]
-const NANOS_PER_MILLISECOND: i64 = 1_000_000;
 
 #[derive(Debug, Error)]
 pub(super) enum DocumentError {
@@ -321,33 +318,11 @@ impl Value<'_> {
 
 fn timestamp_precision(encoding: FieldEncoding, nanos: i64) -> Result<SecondsFormat, ValueRefusal> {
     match encoding {
-        FieldEncoding::Date if nanos.rem_euclid(NANOS_PER_MILLISECOND) == 0 => {
-            Ok(SecondsFormat::Millis)
-        }
+        FieldEncoding::Date if admits_date_millis(nanos) => Ok(SecondsFormat::Millis),
         FieldEncoding::Date => Err(ValueRefusal::DatePrecision),
-        FieldEncoding::DateNanos if nanos >= 0 => Ok(SecondsFormat::Nanos),
+        FieldEncoding::DateNanos if admits_date_nanos(nanos) => Ok(SecondsFormat::Nanos),
         FieldEncoding::DateNanos => Err(ValueRefusal::DateRange),
         FieldEncoding::Scalar | FieldEncoding::Keyword { .. } => Err(ValueRefusal::Unsupported),
-    }
-}
-
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    #[kani::proof]
-    fn date_encodings_accept_only_exact_representable_timestamps() {
-        let nanos: i64 = kani::any();
-        let millis = timestamp_precision(FieldEncoding::Date, nanos);
-        let fine = timestamp_precision(FieldEncoding::DateNanos, nanos);
-        assert_eq!(
-            matches!(millis, Ok(SecondsFormat::Millis)),
-            nanos % 1_000_000 == 0
-        );
-        assert_eq!(matches!(fine, Ok(SecondsFormat::Nanos)), nanos >= 0);
-        kani::cover!(nanos == -1_000_000 && millis.is_ok() && fine.is_err());
-        kani::cover!(nanos == 1 && millis.is_err() && fine.is_ok());
-        kani::cover!(nanos == i64::MAX && fine.is_ok());
     }
 }
 

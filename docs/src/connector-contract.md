@@ -5846,6 +5846,11 @@ scheduled, so a capped hint reads shorter there.
   settles without withdrawing a result it already verified. The connector checks the effective
   field mappings before continuing with a changed write index. The connector reserves room for
   this metadata together with the bulk reply through Data Completion Extra.
+  For a `date` field, the encoder checks the nanosecond remainder after division by one million
+  and accepts only zero. For `date_nanos`, it accepts every nonnegative Nervix `DATETIME`. The
+  Elasticsearch timestamp proof checks every possible signed remainder and every signed 64-bit
+  nanosecond count at these decisions. The timestamp property exercises the division and verifies
+  the encoded instant through the production document writer.
   [Elasticsearch emission](./emitters.md#elasticsearch) describes the public behavior.
 - **Snowflake table.** `SNOWFLAKE TABLE` accepts host-projected Arrow batches as a
   [row write emitter](#row-write-emitters). The client declaration owns the verified HTTPS origin,

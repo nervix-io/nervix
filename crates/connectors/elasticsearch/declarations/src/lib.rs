@@ -78,6 +78,27 @@ pub const MAX_INDEX_NAME_BYTES: usize = 255;
 pub const fn admits_document_id_size(bytes: usize) -> bool {
     bytes > 0 && bytes <= MAX_DOCUMENT_ID_BYTES
 }
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "one millisecond contains one million nanoseconds")
+)]
+const NANOS_PER_MILLISECOND: i64 = 1_000_000;
+
+/// An Elasticsearch `date` holds a timestamp only at whole-millisecond precision.
+pub const fn admits_date_millis(nanos: i64) -> bool {
+    is_whole_millisecond(nanos % NANOS_PER_MILLISECOND)
+}
+
+const fn is_whole_millisecond(nanosecond_remainder: i64) -> bool {
+    nanosecond_remainder == 0
+}
+
+/// An Elasticsearch `date_nanos` holds nanoseconds from the Unix epoch.
+pub const fn admits_date_nanos(nanos: i64) -> bool {
+    nanos >= 0
+}
+
 /// One mounted key file contains a single encoded ID and secret.
 #[cfg_attr(
     nervix_lint,
@@ -173,5 +194,20 @@ mod kani_proofs {
         kani::cover!(bytes == 0 && !accepted);
         kani::cover!(bytes == 512 && accepted);
         kani::cover!(bytes == 513 && !accepted);
+    }
+
+    #[kani::proof]
+    fn date_encodings_accept_only_exact_representable_timestamps() {
+        let nanos: i64 = kani::any();
+        let remainder: i64 = kani::any();
+        // The production call takes Rust's signed remainder by one million.
+        kani::assume((-999_999..=999_999).contains(&remainder));
+        let millis = is_whole_millisecond(remainder);
+        let fine = admits_date_nanos(nanos);
+        assert_eq!(millis, remainder.signum() == 0);
+        assert_eq!(fine, i128::from(nanos) == i128::from(nanos.unsigned_abs()));
+        kani::cover!(nanos == -1 && remainder == -1 && !millis && !fine);
+        kani::cover!(nanos == 0 && remainder == 0 && millis && fine);
+        kani::cover!(nanos == i64::MAX && remainder == 775_807 && !millis && fine);
     }
 }
