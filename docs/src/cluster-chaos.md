@@ -5527,8 +5527,8 @@ the answers of its replicas. The readings come one burst (`fixtures/generate-res
 a time:
 
 1. alpha sends three readings. `RELOCATE` places the window and the second source on the owner with
-   their copies on the replica, and everything else on the steady node, and the run holds while the
-   replica fetches them.
+   their copies on the replica and everything else on the steady node. `SYNC IN MEMORY TO 1
+   REPLICAS` confirms that the replica holds the initial window and source position.
 2. Every packet from the leader to the replica is dropped. The replica is killed and starts again
    behind that cut.
 3. alpha sends three more readings, and the owner offers what they changed. The run goes on only when
@@ -5592,8 +5592,8 @@ replica in replica sets) and the remaining follower is the *owner* of the materi
 three nodes stay live in membership during the cut because the leader still reaches both followers:
 
 1. `RELOCATE` places `blocked_latest` on the owner with both other nodes as replicas, and everything
-   else on the leader. `alpha` and `beta` write order `1`, and the run waits until both replicas
-   hold it.
+   else on the leader. `alpha` and `beta` write order `1`. `SYNC IN MEMORY TO 2 REPLICAS` confirms
+   that both replicas hold it before the cut.
 2. A one-way netem cut drops traffic from the owner to the blocked replica while keeping links to
    and from the leader open. The run waits 12 seconds so the owner's existing HTTP/2 connection to
    the blocked replica closes on ping timeout while all three nodes stay live in membership.
@@ -5728,13 +5728,13 @@ The readings come one burst (`fixtures/generate-replaced-state.jq`) at a time:
    owns the partition.
 2. `RELOCATE` puts the graph on its nodes. The four graph nodes move to the second node and then to
    the lost one, because a planned move keeps the node it left as the replica.
-3. Both branches send three readings, and the run holds while the second node follows. It now keeps
-   the lists and copies of before any change.
+3. Both branches send three readings. `SYNC IN MEMORY TO 1 REPLICAS` confirms that the second node
+   holds the lists and copies from before the change.
 4. One transaction adds an optional field to the wire schema and to the schema of the window's
    readings. Both branches send three readings that carry it, so the lost node ran the changed
    window.
-5. Another transaction drops the field from both. Both branches send three readings, and the run
-   holds again while the second node follows.
+5. Another transaction drops the field from both. Both branches send three readings. A second
+   `SYNC IN MEMORY TO 1 REPLICAS` confirms those copies before the states are replaced.
 6. The deduplicator's key changes from the reading's id to its sequence modulo three, the inferencer
    is bound to the second version of its model, which holds the same content, and the guest's state
    is reset for all branches. Both branches send two readings, the source hears that they were
@@ -6117,7 +6117,8 @@ replica puts the copy on the last. `DESCRIBE` must show both before the first re
 
 **The loss.** Every burst holds 40 records for each branch:
 
-1. A first burst gives every branch a count, and five seconds let the replica take it.
+1. A first burst gives every branch a count. `SYNC IN MEMORY TO 1 REPLICAS` confirms that the replica
+   holds the guest state.
 2. The node that holds only the copy is [killed](#process-faults), and stays down for at least 45
    seconds.
 3. Two bursts follow while it is down, each sent to both sources at the same time. The first meets
@@ -6265,8 +6266,7 @@ notifications only when it follows what the reorderer publishes about once a sec
 these steps:
 
 1. Both sources send their bursts at once, and the reorderer holds all 1,000 notifications.
-2. The run holds for ten seconds, many publications long, so the last publication names every
-   notification.
+2. `SYNC IN MEMORY TO 1 REPLICAS` confirms that the replica holds every notification.
 3. node-3 is killed. Right before that, the run checks that the reorderer still holds every
    notification, that none has left, and that the first one is not due for another 15 seconds.
 4. A surviving node takes the reorderer over, and node-3 returns from its own volume after 20
@@ -6941,14 +6941,14 @@ leader). The source, the emitter, partition 5's relays and the baseline relay ru
 
 **The steps.**
 
-1. Partition 1 on the holder sees 6,000 payments for `beta` and snapshots them.
+1. Partition 1 on the holder sees 6,000 payments for `beta`. `SYNC DURABLE TO OWNER` saves them.
 2. The holder is cordoned, `ALTER PARAMETRIZER` grows partitions from 4 to 8, and partition 5 is
    placed on the claimant with its replica on the leader.
 3. The holder's egress toward the claimant is delayed by 1.2 s, and one trigger payment starts
    the claimant's fetch of `beta` from the holder. Once at least 256 KiB has arrived while the copy
    is still in flight, traffic between the leader and the claimant is dropped both ways.
 4. After the 15-second unavailability timeout, the leader takes over partition 5, claims `beta` from
-   the holder at full speed, processes 200 new payments and snapshots them.
+   the holder at full speed, processes 200 new payments and saves them with `SYNC DURABLE TO OWNER`.
 5. The link between the leader and the claimant heals while the holder's delay stays in place.
    The claimant returns as partition 5's replica and copies the leader's newer state. Then the delay
    heals so any still-open stale fetch completes.
@@ -6993,8 +6993,9 @@ Raft quorum and intact cluster membership across both the owner's loss and the l
 - `owner` runs `takeover_dedup` (from `fixtures/interrupted-takeover.plexus` in domain
   `chaos_takeover`) and its colocated relay `takeover_unique`, remembering each of 4,000 payments by
   an 8,192-byte key (~32 MiB total).
-- `replica` receives the full ~32 MiB copy cleanly before any fault, then is cordoned so failover
-  cannot promote it while it keeps its surviving copy.
+- `replica` receives the full ~32 MiB copy cleanly before any fault, and `SYNC DURABLE TO 1 REPLICAS`
+  confirms it is stored. The run then cordons the replica so failover uses its copy without
+  promoting it.
 - `destination` stays cordoned until `replica` holds the full copy, holds no local copy, and is the
   only uncordoned survivor when `owner` dies, so forced recovery must transfer the copy from
   `replica` to `destination`.
@@ -7053,7 +7054,8 @@ three nodes.
 deduplicator starts on the other two nodes (`owner` and `initial_replica`), while the source and
 emitter stay on the leader:
 
-1. One payment for each of the 64 customers arrives and passes once. No further input arrives until
+1. One payment for each of the 64 customers arrives and passes once. `SYNC DURABLE TO OWNER` saves
+   the catalog before the replacement replica has to catch up. No further input arrives until
    after the owner is lost.
 2. SIGKILL takes `initial_replica`. While it is down, `initial_replica` is cordoned and
    `replacement` is uncordoned so `replacement` becomes the new replica of the quiet deduplicator.

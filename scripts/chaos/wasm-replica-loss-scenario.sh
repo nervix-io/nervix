@@ -108,8 +108,9 @@ run_wasm_replica_loss() {
     phase 'wasm replica loss: before'
     replica_loss_produce before
     replica_loss_settle "${case_dir}" before
-    # The deployment publishes state at most a second apart and saves it every second.
-    sleep 5
+    replica_loss_cli 'SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;' \
+        >"${case_dir}/sync-before.txt" 2>&1 \
+        || replica_loss_fail product 'the guest state did not reach the replica. See wasm-replica-loss/sync-before.txt'
     replica_loss_observe "${case_dir}" before
     replica_loss_negative_snapshot "${case_dir}" before
 

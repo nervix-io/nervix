@@ -55,9 +55,7 @@ replaced_state_results_topic=chaos_state_results
 # The graph nodes the run loses, as RELOCATE names them.
 replaced_state_nodes='WINDOW PROCESSOR reverted_window, DEDUPLICATOR rekeyed_deduplicator, INFERENCER rebound_inferencer, WASM PROCESSOR reset_guest'
 replaced_state_outage_seconds=5
-# How long the run lets the second node follow the four, which save their lists of branches and each
-# branch's state every second. No public read shows what a copy holds, so the hold is the scenario's
-# own step, never a product deadline.
+# Allow the ordinary publication of the renewed states before losing their owner.
 replaced_state_follow_seconds=15
 # External bounds, in seconds.
 replaced_state_placement_bound=60
@@ -262,18 +260,24 @@ run_replaced_state() {
     branch_saves_send "${case_dir}" first 2
     replaced_state_place "${case_dir}"
     branch_saves_send "${case_dir}" placed 4
-    replaced_state_let_copy_follow
+    branch_saves_cli 'SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;' \
+        >"${case_dir}/sync-placed.txt" 2>&1 \
+        || recovery_fail product 'the replica did not hold the state before the schema change. See replaced-state/sync-placed.txt'
     replaced_state_observe "${case_dir}" placed
 
     replaced_state_change_schema "${case_dir}" add 'ADD FIELD note STRING OPTIONAL'
     branch_saves_send "${case_dir}" altered 6
     replaced_state_change_schema "${case_dir}" drop 'DROP FIELD note'
     branch_saves_send "${case_dir}" returned 8
-    replaced_state_let_copy_follow
+    branch_saves_cli 'SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;' \
+        >"${case_dir}/sync-returned.txt" 2>&1 \
+        || recovery_fail product 'the replica did not hold the state before replacement. See replaced-state/sync-returned.txt'
     replaced_state_observe "${case_dir}" returned
 
     replaced_state_replace "${case_dir}"
     branch_saves_send "${case_dir}" renewed 8
+    # The replacement must publish the renewed state to its existing replica on its own.
+    # SYNC could make a new offer even when the offer after replacement was lost.
     replaced_state_let_copy_follow
     # A graph node that moved after its change would have offered its state anew on its way.
     replaced_state_await_nodes "${case_dir}" status-renewed.txt

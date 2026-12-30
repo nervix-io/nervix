@@ -92,7 +92,10 @@ Feature: A single server keeps both branches' payment keys after a whole-cluster
       {"branch":{"tenant":"alpha"},"fields":{"total":[1.0,10.0]}}
       {"branch":{"tenant":"beta"},"fields":{"total":[100.0,1000.0]}}
       """
-    When physical time passes for "4s"
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And all server process cluster nodes are killed by SIGKILL
     And all server process cluster nodes restart from their existing databases
     And client "after-restart" is connected to server process node "{{owner}}"

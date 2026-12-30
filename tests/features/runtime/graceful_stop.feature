@@ -985,8 +985,10 @@ Feature: A domain STOP lets the work already inside the domain finish
       [{"tenant":"acme","seq":2},{"tenant":"globex","seq":4},{"tenant":"acme","seq":1},{"tenant":"globex","seq":3}]
       """
     Then within "30s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 4
-    # The reorderer's node has saved a copy of the rows, for the case that the node is lost.
-    When physical time passes for "3s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     # The reorderer holds the rows for up to ten minutes. The stop does not wait for that timer:
     # it cannot save their acknowledgements yet, so it cuts them, and the answer names their holder.
     And these Plexus commands are executed on the leader node

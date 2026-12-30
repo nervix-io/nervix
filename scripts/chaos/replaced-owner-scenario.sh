@@ -176,6 +176,8 @@ replaced_owner_run_ahead() {
         || recovery_fail observation 'the batches of the window could not be read after the ahead step'
     replaced_owner_leads "${before}" "${after}" "${case_dir}/metrics-ahead" \
         || recovery_fail observation "the list of ${replaced_owner_former} does not lead: its window counted ${before} batches before the ahead step and ${after} after it; see ${branch_saves_scenario}/metrics-ahead"
+    # Let the replica follow the window's regular publication while the old branch list stays
+    # unsaved. A whole-domain SYNC would also save and send the branch list.
     replaced_owner_let_replica_follow
 }
 
@@ -255,6 +257,8 @@ run_replaced_owner() {
     replaced_owner_run_ahead "${case_dir}"
 
     replaced_owner_replace "${case_dir}"
+    # The former owner must take the new owner's regular offer even though its own last list
+    # has a higher number. SYNC could supply another offer and hide the refusal under test.
     replaced_owner_let_replica_follow
     branch_saves_observe "${case_dir}" returned
 

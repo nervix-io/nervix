@@ -1487,7 +1487,11 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       {"branch":{"tenant":"acme"},"fields":{"id":7,"tenant":"acme"}}
       """
-    When physical time passes for "1s"
+    # Forced recovery reads the stored copy of the relay from the replica.
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC DURABLE TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     When node "{{failed_state_owner}}" is stopped
     Then node "{{promoted_state_replica}}" eventually observes a stable leader
     And within "20s" node "{{promoted_state_replica}}" eventually reports scheduled "relay" "moving_state" owner equals placeholder "promoted_state_replica"

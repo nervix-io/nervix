@@ -157,9 +157,10 @@ Feature: Large state copies move in bounded chunks
       key={"tenant":"acme"} payload={"note_bytes":1048576,"seq":3,"tenant":"acme"}
       key={"tenant":"acme"} payload={"note_bytes":1048576,"seq":4,"tenant":"acme"}
       """
-    # The owner persists and announces its keys every 100 ms, and its replica catches up within a
-    # second; the copy is twice the owner's restore pool.
-    When physical time passes for "5s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And node "node-2" is stopped
     Then node "{{promoted_replica}}" eventually observes a stable leader
     And within "90s" node "{{promoted_replica}}" eventually reports scheduled "deduplicator" "unique_events" owner equals placeholder "promoted_replica"

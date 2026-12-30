@@ -223,9 +223,11 @@ Feature: A request that failed on the way is sent again when its link returns
       {"seq":1}
       {"seq":2}
       """
-    # The owner publishes what the deduplicator remembers within a second of the last event, so all of
-    # it is published before the replica is there.
-    When physical time passes for "3s"
+    # Save the owner's copy before the replica is assigned and its first request is cut.
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And the link to node "{{owner}}" breaks under each of the next 5 "state copy" requests sent to it
     # The deduplicator stays on its owner. As it has to run together with a relay, it gets a replica
     # as soon as another node takes new units.
@@ -396,7 +398,10 @@ Feature: A request that failed on the way is sent again when its link returns
       """
       {"seq":1}
       """
-    When physical time passes for "2s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And every replica acknowledgement node "{{leader}}" returns to node "{{owner}}" is held before it is sent
     And every replica acknowledgement node "{{stale}}" returns to node "{{owner}}" is held before it is sent
     And these Plexus commands are executed on node "{{leader}}"

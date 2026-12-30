@@ -232,9 +232,11 @@ Feature: A live node that was declared gone hands over the work it holds rows fo
       direction="received"
       relay="handover_input"
       """
-    # Allow the 100ms publication and the replica's one-second catch-up rounds before the loss, as in
-    # processor_partition_recovery.feature, so the next keeper of the list knows the branches.
-    When physical time passes for "4s"
+    # The next keeper of the branch list has to know the branches before the loss.
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO ALL REPLICAS CANCEL AFTER 60s;
+      """
     # The move reaches node-3 at once, but one of its other parts keeps it from making it.
     Given every entity swap in domain "{{domain}}" on node "node-3" fails while replacing junction "delayed_step"
     When application health probes from node "node-1" to node "node-3" fail

@@ -51,7 +51,12 @@ Feature: Real process crash recovery
       """
       {"tenant":"beta","value":100}
       """
-    And physical time passes for "3s"
+    Given client "before-crash" is connected to the server process
+    Then within "60s" client "before-crash" sees window "crash_window" hold 2 rows
+    When these Plexus commands are executed on the server process
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     When the server process receives SIGKILL
     Then the server process is terminated by SIGKILL within "10s" of the last signal
     When the server process is restarted from its existing database
@@ -269,7 +274,12 @@ Feature: Real process crash recovery
       """
       {"postgres_user_id":100,"postgres_action":"unique:beta"}
       """
-    When physical time passes for "3s"
+    Given client "before-crash" is connected to the server process
+    Then within "60s" client "before-crash" sees window "aggregate_readings" hold 2 rows
+    When these Plexus commands are executed on the server process
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And the server process receives SIGKILL
     Then the server process is terminated by SIGKILL within "10s" of the last signal
     When the server process is restarted from its existing database
@@ -526,7 +536,12 @@ Feature: Real process crash recovery
       {"tenant":"beta","kind":"reading","value":10}
       """
     # The processor saves the list of acme's and beta's branches, and each branch's window.
-    And physical time passes for "3s"
+    Given client "before-crash" is connected to server process node "node-1"
+    Then within "60s" client "before-crash" sees window "total_readings" hold 2 rows
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And these Plexus commands are executed on the server process cluster
       """
       ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 1h;
@@ -659,7 +674,12 @@ Feature: Real process crash recovery
       {"tenant":"lambda","value":100}
       """
     # Every branch's window is saved, and so are the lists of the four partitions' branches.
-    And physical time passes for "3s"
+    Given client "before-crash" is connected to server process node "node-1"
+    Then within "60s" client "before-crash" sees window "total_readings" hold 3 rows
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And these Plexus commands are executed on the server process cluster
       """
       ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 1h;
@@ -791,7 +811,12 @@ Feature: Real process crash recovery
       {"tenant":"gamma","value":10}
       """
     # Both windows are saved, and so is the list of partition 1's branches.
-    And physical time passes for "3s"
+    Given client "before-crash" is connected to server process node "node-1"
+    Then within "60s" client "before-crash" sees window "total_readings" hold 2 rows
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And these Plexus commands are executed on the server process cluster
       """
       ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 1h;
@@ -925,7 +950,12 @@ Feature: Real process crash recovery
       {"tenant":"lambda","value":100}
       """
     # Every branch's row and window are saved, and so are the lists of the four partitions' branches.
-    And physical time passes for "3s"
+    Given client "before-crash" is connected to server process node "{{leader}}"
+    Then within "60s" client "before-crash" sees window "total_readings" hold 3 rows
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And these Plexus commands are executed on the server process cluster
       """
       ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 1h;

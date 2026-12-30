@@ -302,7 +302,9 @@ run_blocked_replica() {
     recovery_traffic_startup "${case_dir}"
     blocked_replica_install "${case_dir}"
     blocked_replica_send "${case_dir}" first 0
-    sleep "${blocked_replica_follow_seconds}"
+    blocked_replica_cli 'SYNC IN MEMORY TO 2 REPLICAS CANCEL AFTER 60s;' \
+        >"${case_dir}/sync-first.txt" 2>&1 \
+        || recovery_fail product 'both replicas must hold the initial state before the link is cut. See blocked-replica/sync-first.txt'
     blocked_replica_cut_and_write "${case_dir}"
     blocked_replica_lose "${case_dir}"
     recovery_final_boundary

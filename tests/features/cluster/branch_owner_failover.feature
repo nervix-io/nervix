@@ -47,7 +47,10 @@ Feature: A parametrizer partition keeps its branches when a cluster node is lost
       """
       "seq":1,"tenant":"B"
       """
-    When physical time passes for "3s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And node "<failed>" is stopped
     Then node "<survivor>" eventually observes a stable leader
     And within "60s" node "<survivor>" eventually reports status containing "raft member '<failed>' is marked unavailable"

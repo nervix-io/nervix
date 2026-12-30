@@ -1290,8 +1290,12 @@ Feature: A branch's TTL counts from the moment the branch is drained
       """
       {"tenant":"beta","seq":4}
       """
-    # The reorderer saves what it holds within little more than a second.
-    And physical time passes for "4s"
+    Given client "before-crash" is connected to server process node "node-1"
+    Then within "60s" client "before-crash" sees reorderer "hold" hold 4 rows
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And all server processes receive SIGKILL
     And all server processes restart from their existing databases
     Then within "90s" the observed broker receives payloads keeping the order of each key

@@ -79,9 +79,10 @@ Feature: A returned server takes over with the current list of branches
       """
       kind=window_processor | name=payment_window | owner={{successor}} | replicas={{returning}}
       """
-    # A replica takes the newest copy of a window about a second after its owner formed it. No
-    # public read shows what a replica holds, so this wait leaves a busy host ample time.
-    When physical time passes for "20s"
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And server process node "{{successor}}" receives SIGKILL
     Then server process node "{{successor}}" is terminated by SIGKILL
     And within "60s" the server process cluster reports status with
@@ -228,8 +229,10 @@ Feature: A returned server takes over with the current list of branches
       {"tenant":"alpha","sequence":1}
       """
     Then within "60s" client "reader" sees deduplicator "seen_payments" hold 1 rows
-    # No public read shows what a replica holds, so these waits leave a busy host ample time.
-    When physical time passes for "5s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And application health probes from node "node-1" to node "node-3" fail
     And application health probes from node "node-3" to node "node-1" fail
     And gossip exchanges involving node "node-3" are blocked with a "0s" send delay
@@ -254,7 +257,10 @@ Feature: A returned server takes over with the current list of branches
     And application health probes from node "node-3" to node "node-1" are restored
     Then within "60s" node "node-1" eventually reports status containing "kind=deduplicator name=seen_payments owner=node-2 replicas=node-3"
     And within "60s" node "node-1" eventually reports status containing "kind=relay name=first_payments owner=node-2 replicas=node-3"
-    When physical time passes for "5s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     # From here node-3 keeps the copy it holds, so nothing node-2 does as it stops reaches it.
     And runtime state replicas stop following their owners
     And node "node-2" is stopped
@@ -405,9 +411,10 @@ Feature: A returned server takes over with the current list of branches
       {"tenant":"alpha","sequence":1}
       """
     Then within "60s" client "app" sees reorderer "held_payments" hold 1 rows
-    # A replica takes the newest copy of what a reorderer holds about a second after its owner formed
-    # it. No public read shows what a replica holds, so these waits leave a busy host ample time.
-    When physical time passes for "5s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And application health probes from node "node-1" to node "node-3" fail
     And application health probes from node "node-3" to node "node-1" fail
     And gossip exchanges involving node "node-3" are blocked with a "0s" send delay
@@ -423,7 +430,10 @@ Feature: A returned server takes over with the current list of branches
     And application health probes from node "node-1" to node "node-3" are restored
     And application health probes from node "node-3" to node "node-1" are restored
     Then within "60s" node "node-1" eventually reports status containing "kind=reorderer name=held_payments owner=node-2 replicas=node-3"
-    When physical time passes for "5s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     # From here node-3 keeps the copy it holds, so nothing node-2 does as it stops reaches it.
     And runtime state replicas stop following their owners
     And node "node-2" is stopped

@@ -91,9 +91,10 @@ Feature: A former owner's last list of branches belongs to its own time as owner
       """
       kind=window_processor | name=payment_window | owner={{successor}} | replicas={{owner}}
       """
-    # A replica takes the newest copy of a window about a second after its owner formed it. No
-    # public read shows what a replica holds, so this wait leaves a busy host ample time.
-    When physical time passes for "20s"
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And server process node "{{successor}}" receives SIGKILL
     Then server process node "{{successor}}" is terminated by SIGKILL
     And within "60s" the server process cluster reports status with

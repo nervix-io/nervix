@@ -39,6 +39,9 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
       CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY unique_payments SCHEMA payment PARAMETRIZED BY tenants;
+      CREATE RELAY confirmations SCHEMA payment PARAMETRIZED BY tenants;
+      CREATE RELAY settled_payments SCHEMA payment PARAMETRIZED BY tenants
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY ordered_payments SCHEMA payment PARAMETRIZED BY tenants;
       CREATE RELAY payment_counts SCHEMA tenant_count PARAMETRIZED BY tenants;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY tenants;
@@ -48,6 +51,11 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
       CREATE RELAY unique_readings SCHEMA reading PARAMETRIZED BY tenants;
       CREATE RELAY reading_counts SCHEMA tenant_count PARAMETRIZED BY tenants;
       CREATE VHOST edge sync-crash-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT confirmation_ingress ON edge PATH '/confirmations';
+      CREATE HTTP ENDPOINT INGESTOR confirmations_in FROM confirmation_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
+        TO confirmations INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT payment_ingress ON edge PATH '/payments';
       CREATE HTTP ENDPOINT INGESTOR payments_in FROM payment_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
@@ -61,6 +69,13 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
       CREATE DEDUPLICATOR ledger FROM payments
         DEDUPLICATE ON SCHEMA payment_key INHERIT payment_id
         MAX TIME 24h PARAMETRIZED BY tenants TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
+      CREATE CORRELATOR settle_payments
+        LEFT FROM unique_payments WHERE left.payment_id = 'paid-2'
+        RIGHT FROM confirmations DETACHED
+        CORRELATE BY SCHEMA payment_key LEFT INHERIT payment_id RIGHT INHERIT payment_id
+        MATCH EARLIEST MAX TIME 1h ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY tenants
+        TO settled_payments SET tenant = left.tenant, payment_id = left.payment_id, vector = left.vector
+        FLUSH IMMEDIATE;
       CREATE REORDERER held_payments FROM unique_payments BY SCHEMA payment_key INHERIT payment_id
         MAX TIME 24h PARAMETRIZED BY tenants
         TO ordered_payments INHERIT ALL FLUSH EACH 24h MAX BATCH SIZE 1MiB;
@@ -128,6 +143,8 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
     And the last processor state counts 6 rows in 2 branches
     And within "60s" client "app" sees reorderer "held_payments" hold 6 rows
     And the last processor state counts 6 rows in 2 branches
+    And within "60s" client "app" sees correlator "settle_payments" hold 2 rows
+    And the last processor state counts 2 rows in 2 branches
     And within "60s" client "app" sees inferencer "running" section "state" rows matching
       """
       {"branch":{"tenant":"alpha"},"fields":{"total":[6.0,60.0]}}
@@ -152,10 +169,23 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
     And the last processor state counts <kept> rows in <branches> branches
     And within "60s" client "after-restart" sees reorderer "held_payments" hold <kept> rows
     And the last processor state counts <kept> rows in <branches> branches
+    And within "60s" client "after-restart" sees correlator "settle_payments" hold <branches> rows
+    And the last processor state counts <branches> rows in <branches> branches
     And within "60s" client "after-restart" sees inferencer "running" hold <branches> rows
     And within "60s" client "after-restart" sees relay "payments" hold <branches> materialized rows
     And within "60s" client "after-restart" sees deduplicator "reading_ledger" hold <ledger_readings> rows
     And within "60s" client "after-restart" sees window "reading_window" hold <window_readings> rows
+    # The two confirmations have the same payment ID in different branches. They arrive only after
+    # recovery, and the paid records are never sent again before checking the matches.
+    When server process node "{{entry}}" eventually accepts http payload with host "sync-crash-{{test_id}}.example.com" path "/confirmations"
+      """
+      {"tenant":"beta","payment_id":"paid-2","vector":[0.0,0.0]}
+      """
+    And http payload is posted to server process node "{{entry}}" with host "sync-crash-{{test_id}}.example.com" path "/confirmations"
+      """
+      {"tenant":"alpha","payment_id":"paid-2","vector":[0.0,0.0]}
+      """
+    Then within "60s" client "after-restart" sees relay "settled_payments" hold <branches> materialized rows
     # What came back also goes on from there: the repeated payment is known, and the new ones add to
     # what each tenant had. The guest reports every second payment of a tenant, so it reports the one
     # new payment of beta only where it still knows the three before it.

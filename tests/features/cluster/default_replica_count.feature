@@ -126,7 +126,10 @@ Feature: Default runtime state replica count and under-replicated unit reporting
       | beta   | paid-1     | first   |
     Then batch "initial" completes
     And HTTP receiver "payments" eventually receives at least 2 requests
-    When physical time passes for "2s"
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And server process node "{{owner}}" receives SIGKILL
     Then server process node "{{owner}}" is terminated by SIGKILL
     And within "60s" the server process cluster reports status with

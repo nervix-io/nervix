@@ -4814,10 +4814,12 @@ async fn unreplicated_state_plan(
         "observer",
         format!("the reorderer and the correlator on {owner} hold the rows of acme and beta"),
     );
-    // A changed state reaches its replica once a second, and so does each unit's list of branches.
-    // A junction's branches publish no state, so its list goes out with the lifecycle snapshot
-    // alone, and a unit that already ran on the owner moved nothing there either.
-    sleep(Duration::from_secs(5)).await;
+    // The replica needs the processor records and each unit's list of branches before the crash.
+    command(
+        leader_session,
+        "SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;",
+    )
+    .await?;
     request(faults, Fault::Crash(owner)).await?;
     trace.record("observer", format!("crashed {owner}"));
     let transition = format!("transition_from={owner}");
@@ -4938,8 +4940,11 @@ async fn waiting_records_plan(
         "observer",
         format!("the correlator {kept_apart} holds a request of acme and one of beta"),
     );
-    // A one-second save takes the first requests and names both branches to the replica.
-    sleep(Duration::from_secs(3)).await;
+    command(
+        leader_session,
+        "SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;",
+    )
+    .await?;
     request(faults, Fault::Partition(replica)).await?;
     for tenant in ["acme", "beta"] {
         publish_tenant(leader_session, tenant, 2).await?;

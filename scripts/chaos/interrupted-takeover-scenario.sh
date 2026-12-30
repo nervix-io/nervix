@@ -60,8 +60,6 @@ interrupted_takeover_link_delay_ms=700
 # With NODE_UNAVAILABILITY_TIMEOUT=15s, an idle or cut interconnect link times out in <= 11.25s.
 interrupted_takeover_cut_seconds=15
 interrupted_takeover_fault_lifetime=900
-# Give the replica time to finish persisting its copy before cordoning it and killing the owner.
-interrupted_takeover_follow_seconds=5
 interrupted_takeover_outage_seconds=5
 # External bounds, in seconds.
 interrupted_takeover_budget_bound=60
@@ -346,7 +344,9 @@ interrupted_takeover_replicate() {
             "${case_dir}/metrics-before-replica.txt" "${interrupted_takeover_state_bytes}" \
             "${case_dir}/metrics-replica-copied.txt" \
         || recovery_fail product "${interrupted_takeover_replica} did not receive the whole ~32 MiB copy before failover"
-    sleep "${interrupted_takeover_follow_seconds}"
+    interrupted_takeover_cli 'SYNC DURABLE TO 1 REPLICAS CANCEL AFTER 60s;' \
+        >"${case_dir}/sync-before-loss.txt" 2>&1 \
+        || recovery_fail product 'the replica did not store the seed for forced recovery. See interrupted-takeover/sync-before-loss.txt'
 
     interrupted_takeover_phase 'route failover onto destination and slow replica link'
     interrupted_takeover_cordon "${case_dir}" CORDON "${interrupted_takeover_replica}"
