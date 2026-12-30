@@ -905,3 +905,39 @@ solver = "cadical"
 source = "crates/connectors/elasticsearch/declarations/src/lib.rs"
 timeout_seconds = 45
 witnesses = 3
+
+[[proof]]
+assumptions = "the rows of the last run fit one statement together and a last run without a row needs nothing, the only states a new list of runs and every added row leave; there is a number for the next row, because the caller holds each row it adds in memory; one ended run stands for all of them, because the code only adds to them"
+bound = "every u64 room, every u64 need of memory and of constants of the last run and of the next row, and every usize place of the last run and of one that has ended"
+harness = "runs::kani_proofs::a_row_joins_the_last_run_exactly_while_one_statement_can_carry_both"
+id = "snowflake-write-runs-step"
+invariant = "a row joins the last run exactly when the memory and the constants of all its rows, summed without a wrap, stay within both limits of a statement, and otherwise begins the next run right behind it; a row that passes a limit alone is refused for the limit it passes and changes nothing; the runs that have ended stay as they were, and one statement can always carry the last one"
+package = "nervix-connector-snowflake-writes"
+solver = "cadical"
+source = "crates/connectors/snowflake/writes/src/runs/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "the last run is in a state that the proof of one more row shows any number of rows to leave; one ended run stands for all of them, because the code only adds to them"
+bound = "every u64 room of a new list of runs, and every u64 room and need and every usize place of the last run and of one that has ended"
+harness = "runs::kani_proofs::the_last_run_is_kept_exactly_if_it_has_a_row"
+id = "snowflake-write-runs-end"
+invariant = "a new list of runs begins at the first row with all of its room, and the end of the rows keeps the last run with all of its rows exactly when it has one; with the proof of one more row, the runs of any number of rows cover the carried ones, each once and in order, without a gap, an overlap or an empty run"
+package = "nervix-connector-snowflake-writes"
+solver = "cadical"
+source = "crates/connectors/snowflake/writes/src/runs/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
+assumptions = "rows are in the table only once Snowflake may have taken a request for them, which the emitter notes before it sends one; Snowflake documents that it does not run a statement again under a request ID under which it succeeded, so a repeat gets the first outcome; an earlier request of the write has ended when the next one runs, since the emitter manual names a request overtaken by its repeat as a way to store a row twice"
+bound = "every NonZeroU64 number of rows and every u64 number of rows an answer can state, from every state earlier attempts can leave, for a request that is not taken, appends its rows, is held back by its guard or fails, and an answer that arrives, is lost or states an impossible number"
+harness = "settlement::kani_proofs::a_write_is_settled_only_by_what_proves_its_outcome"
+id = "snowflake-write-settlement"
+invariant = "a write counts as made only when its rows are in the table and as not made only when they are not; an answer about the insert always settles the write, and so does the refusal of the only request made for it"
+package = "nervix-connector-snowflake-writes"
+solver = "cadical"
+source = "crates/connectors/snowflake/writes/src/settlement/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8

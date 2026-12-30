@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Sourced by the scenarios whose clients keep an ingestor busy while statements change its domain,
-# paused-endpoint, kept-connections and kept-records, after recovery-scenario.sh. Owns what they share:
-# the nodes' listeners, the client's ledger and the end of its container, one statement at a time with
-# its record, the restarts of an ingestor in the node logs, and an output at rest.
+# such as paused-endpoint, kept-connections, kept-records, stopped-requests and snowflake-appends,
+# after recovery-scenario.sh. Owns what they share: the nodes' listeners, the client's ledger and the
+# end of its container, one statement at a time with its record, when a STOP began, the restarts of an
+# ingestor in the node logs, and an output at rest.
 
 # The HTTP listener of every node, as an endpoint client addresses them.
 endpoint_statement_targets() {
@@ -62,6 +63,17 @@ endpoint_statement_make() {
         >>"${case_dir}/statements.ndjson"
     printf 'statement %s answered in %sms with exit %s: %s\n' "${number}" "$((answered_ms - requested_ms))" \
         "${status}" "$(tr '\n' ' ' <"${answer}")"
+}
+
+# When the domain began to stop, in epoch milliseconds, as the answer of a STOP in FILE tells it: the
+# CLI names the time the leader recorded the stop it waits for. null when the answer names none.
+endpoint_statement_stopping_ms() {
+    jq -nRc '
+        [inputs
+         | capture("^STOP waits since (?<second>[0-9-]+T[0-9:]+)(\\.(?<fraction>[0-9]+))?\\+00:00 under id ")
+         | (.second + "Z" | fromdateiso8601) * 1000
+           + ("1" + ((.fraction // "") + "000")[0:3] | tonumber) - 1000]
+        | .[0]' "$1"
 }
 
 # True once TOPIC holds at least TAKEN records and has not moved for three observations in a row, five

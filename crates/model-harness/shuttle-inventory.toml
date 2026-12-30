@@ -431,6 +431,7 @@ checks = [
   "runtime::domain_execution::shuttle_tests::shuttle_a_reader_observes_one_complete_typed_routing_revision",
   "runtime::domain_execution::shuttle_tests::shuttle_a_routing_published_between_a_waiters_check_and_its_wait_is_never_missed",
   "runtime::emitter_record_writes::shuttle_tests::shuttle_a_cancelled_attempt_leaves_each_member_to_resolve_once",
+  "runtime::emitter_row_writes::shuttle_tests::shuttle_an_attempt_cut_short_leaves_every_row_to_be_written_once",
   "runtime::emitter_record_writes::shuttle_tests::shuttle_a_misconfigured_destination_retries_the_retained_payload_with_growing_backoff",
   "runtime::emitter_lifecycle::shuttle_tests::shuttle_cancelling_resume_retains_one_owner_until_finish_then_close",
   "runtime::emitter_task::drop_tests::shuttle_checks::shuttle_a_drop_racing_a_batch_the_emitter_prepares_accounts_for_each_record_once",

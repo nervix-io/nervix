@@ -299,6 +299,23 @@ impl EmitterEntityBody for ElasticsearchIndexEmitter {
             ..EmitterValueMappings::values(&self.values)
         }
     }
+
+    /// Elasticsearch keeps a document's ID beside its fields, so only `DOCUMENT ID` writes
+    /// `_id`. A field has a name, and no name holds a NUL.
+    fn check_value_key(&self, key: &str) -> Result<(), ExternalNameError> {
+        if key.is_empty() {
+            return Err(ExternalNameError::Empty);
+        }
+        if key == ELASTICSEARCH_DOCUMENT_ID {
+            return Err(ExternalNameError::Reserved {
+                name: ELASTICSEARCH_DOCUMENT_ID,
+            });
+        }
+        if key.contains('\0') {
+            return Err(ExternalNameError::InvalidChar { ch: '\0' });
+        }
+        Ok(())
+    }
 }
 
 #[derive(
@@ -413,4 +430,51 @@ fn elasticsearch_index_name(text: &str) -> Result<(), ExternalNameError> {
         return Err(ExternalNameError::InvalidChar { ch });
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use meticulous::ResultExt as _;
+
+    use super::*;
+    use crate::{EmitterRetryPolicy, LostInFlightAction, RetryPolicy};
+
+    #[test]
+    fn a_document_field_has_a_name_and_only_document_id_writes_the_id() {
+        let emitter = ElasticsearchIndexEmitter {
+            client: ClientName::try_from("writer").assured("the fixture is a client name"),
+            index: ElasticsearchIndexName::parse("readings").assured("the fixture is an index"),
+            document_id: None,
+            mode: ElasticsearchIndexPublishingMode::Ack {
+                retry_policy: EmitterRetryPolicy {
+                    pacing: RetryPolicy {
+                        backoff: "250ms".to_string(),
+                        max_backoff: "30s".to_string(),
+                    },
+                    give_up_after: None,
+                    lost_in_flight: Some(LostInFlightAction::Fail),
+                },
+            },
+            values: Vec::new(),
+        };
+        for name in ["device", "_ID", "id", "reading.value", "Größe"] {
+            assert_eq!(emitter.check_value_key(name), Ok(()), "{name:?}");
+        }
+        for (name, refusal) in [
+            ("", ExternalNameError::Empty),
+            (
+                "_id",
+                ExternalNameError::Reserved {
+                    name: ELASTICSEARCH_DOCUMENT_ID,
+                },
+            ),
+            ("device\0", ExternalNameError::InvalidChar { ch: '\0' }),
+        ] {
+            assert_eq!(emitter.check_value_key(name), Err(refusal), "{name:?}");
+        }
+    }
 }

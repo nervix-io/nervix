@@ -2,7 +2,8 @@
 //!
 //! Layer: connector declarations.
 //! - **Owns.** Authored client configuration entries and blocks, key names, presence, types,
-//!   confidentiality, file roles, the entities that read each key, exclusion groups, delegated
+//!   confidentiality, file roles, the files a client takes only from its own mount, the entities
+//!   that read each key, exclusion groups, the uses a client is written for one at a time, delegated
 //!   namespaces, the clause that sets a reserved key a statement owns, the other names a driver
 //!   reads for one property and the family of secret keys an operator names.
 //! - **Depends on.** Connector and entity kinds, the shared deadline contract, `host:port`
@@ -550,6 +551,8 @@ pub enum ClientConfigFile {
     Certificate,
     PrivateKey,
     MountedFile,
+    /// One access token on one line, and nothing else, which the connector sends to sign in.
+    AccessToken,
 }
 
 impl ClientConfigFile {
@@ -560,6 +563,7 @@ impl ClientConfigFile {
                 | (Self::Certificate, Self::Certificate)
                 | (Self::PrivateKey, Self::PrivateKey)
                 | (Self::MountedFile, Self::MountedFile)
+                | (Self::AccessToken, Self::AccessToken)
         )
     }
 }
@@ -878,6 +882,9 @@ pub struct ClientConfigKey {
     pub block: ClientConfigBlock,
     pub readers: ClientConfigReaders,
     pub choice: Option<ClientConfigChoice>,
+    /// Whether the file this key names must lie in the resource the client mounts with `MOUNT`, so
+    /// that every node reads the version the client is bound to. Only a file key declares it.
+    pub mounted: bool,
 }
 
 impl ClientConfigKey {
@@ -939,6 +946,7 @@ impl ClientConfigKey {
             && self.confidential == other.confidential
             && self.block.const_eq(other.block)
             && self.readers.const_eq(other.readers)
+            && self.mounted == other.mounted
             && choice_eq
     }
 
@@ -952,6 +960,7 @@ impl ClientConfigKey {
             block: ClientConfigBlock::Global,
             readers: ClientConfigReaders::All,
             choice: None,
+            mounted: false,
         }
     }
 
@@ -997,6 +1006,31 @@ impl ClientConfigKey {
     pub const fn secret(self) -> Self {
         Self {
             confidential: true,
+            ..self
+        }
+    }
+
+    /// Take the file this key names only from the resource the client mounts with `MOUNT`.
+    ///
+    /// ```
+    /// use nervix_connector_declarations::ClientConfigKey;
+    /// const TRUST_ROOT: ClientConfigKey = ClientConfigKey::TLS_CA.from_mount();
+    /// assert!(TRUST_ROOT.mounted);
+    /// ```
+    ///
+    /// A setting that names no file comes from no mount:
+    ///
+    /// ```compile_fail
+    /// use nervix_connector_declarations::ClientConfigKey;
+    /// const TIMEOUT: ClientConfigKey = ClientConfigKey::TIMEOUT.from_mount();
+    /// ```
+    pub const fn from_mount(self) -> Self {
+        assert!(
+            matches!(self.value, ClientConfigValue::File(_)),
+            "only a file comes from a client's mount"
+        );
+        Self {
+            mounted: true,
             ..self
         }
     }
@@ -1233,6 +1267,8 @@ pub struct ClientConfigSchema {
     /// The prefix of the secret keys an operator names on this client, when it declares them.
     secret_key_prefix: Option<&'static str>,
     mutually_exclusive: Option<&'static [&'static str]>,
+    /// The clauses of which a client writes exactly one, when it is written for one use.
+    single_use: Option<&'static [ClientConfigBlock]>,
 }
 
 #[derive(Clone, Copy)]
@@ -1320,6 +1356,22 @@ pub enum ClientConfigSchemaError {
         connector: ConnectorKind,
         block: ClientConfigBlock,
     },
+    #[error("{connector} CLIENT is written for one use: it cannot hold both {first} and {second}")]
+    MixedUses {
+        connector: ConnectorKind,
+        first: ClientConfigBlock,
+        second: ClientConfigBlock,
+    },
+    #[error("{connector} CLIENT is written for one use; add {}", use_list(.uses))]
+    MissingUse {
+        connector: ConnectorKind,
+        uses: &'static [ClientConfigBlock],
+    },
+    #[error("missing required client config key '{key}' in {block}")]
+    MissingUseKey {
+        key: &'static str,
+        block: ClientConfigBlock,
+    },
     #[error("{entity} does not read client config key '{key}' in {block}")]
     KeyNotRead {
         key: &'static str,
@@ -1347,6 +1399,12 @@ pub enum ClientConfigSchemaError {
     DriverPrefix { key: String, prefix: &'static str },
 }
 
+/// The clauses a client is written for one at a time, as its refusal and its reference name them.
+fn use_list(uses: &[ClientConfigBlock]) -> String {
+    let named: Vec<&str> = uses.iter().map(|block| block.keyword()).collect();
+    named.join(" or ")
+}
+
 impl ClientConfigSchema {
     pub const fn const_eq(&self, other: &Self) -> bool {
         if self.keys.len() != other.keys.len()
@@ -1356,6 +1414,7 @@ impl ClientConfigSchema {
             || self.aliases.len() != other.aliases.len()
             || !const_opt_str_eq(self.secret_key_prefix, other.secret_key_prefix)
             || !const_opt_str_slice_eq(self.mutually_exclusive, other.mutually_exclusive)
+            || !Self::same_uses(self.single_use, other.single_use)
         {
             return false;
         }
@@ -1433,6 +1492,7 @@ impl ClientConfigSchema {
             stripped_prefix: None,
             secret_key_prefix: None,
             mutually_exclusive: None,
+            single_use: None,
         }
     }
 
@@ -1498,6 +1558,79 @@ impl ClientConfigSchema {
     /// The declared group from which a client may set at most one key.
     pub const fn mutually_exclusive_keys(self) -> Option<&'static [&'static str]> {
         self.mutually_exclusive
+    }
+
+    /// Declares that a client of this connector is written for one use: it writes exactly one of
+    /// `uses`, with every setting that clause requires. Each use declares a key of its own.
+    ///
+    /// ```
+    /// use nervix_connector_declarations::{
+    ///     ClientConfigBlock as B, ClientConfigKey as K, ClientConfigReaders as R,
+    ///     ClientConfigSchema,
+    /// };
+    /// const SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
+    ///     &[K::TIMEOUT.as_required().in_block(B::Emitter, R::All)], &[], &[],
+    /// ).with_single_use(&[B::Emitter]);
+    /// assert_eq!(SCHEMA.single_use(), Some([B::Emitter].as_slice()));
+    /// ```
+    ///
+    /// The shared settings are no use:
+    ///
+    /// ```compile_fail
+    /// use nervix_connector_declarations::{
+    ///     ClientConfigBlock as B, ClientConfigKey as K, ClientConfigSchema,
+    /// };
+    /// const SCHEMA: ClientConfigSchema = ClientConfigSchema::new(&[K::TIMEOUT], &[], &[])
+    ///     .with_single_use(&[B::Global]);
+    /// ```
+    pub const fn with_single_use(mut self, uses: &'static [ClientConfigBlock]) -> Self {
+        assert!(!uses.is_empty(), "a single-use client has at least one use");
+        let mut index = 0;
+        while index < uses.len() {
+            assert!(
+                !uses[index].const_eq(ClientConfigBlock::Global),
+                "the shared settings are no use of their own"
+            );
+            assert!(
+                Self::declares_in(self.keys, uses[index]),
+                "each use declares a setting"
+            );
+            let mut earlier = 0;
+            while earlier < index {
+                assert!(
+                    !uses[earlier].const_eq(uses[index]),
+                    "each use is named once"
+                );
+                earlier += 1;
+            }
+            index += 1;
+        }
+        self.single_use = Some(uses);
+        self
+    }
+
+    /// The clauses of which a client writes exactly one, when its connector declares it for one
+    /// use.
+    pub const fn single_use(self) -> Option<&'static [ClientConfigBlock]> {
+        self.single_use
+    }
+
+    /// Whether every client of this connector mounts a resource, because a setting it always
+    /// writes names a file that is taken only from there.
+    ///
+    /// ```
+    /// use nervix_connector_declarations::{ClientConfigKey as K, ClientConfigSchema};
+    /// const OPTIONAL: ClientConfigSchema =
+    ///     ClientConfigSchema::new(&[K::TLS_CA.from_mount()], &[], &[]);
+    /// const REQUIRED: ClientConfigSchema =
+    ///     ClientConfigSchema::new(&[K::TLS_CA.from_mount().as_required()], &[], &[]);
+    /// assert!(!OPTIONAL.requires_mount());
+    /// assert!(REQUIRED.requires_mount());
+    /// ```
+    pub fn requires_mount(self) -> bool {
+        self.keys
+            .iter()
+            .any(|key| key.mounted && matches!(key.presence, ClientConfigPresence::Required))
     }
 
     /// Declares the reserved keys a statement sets: `keys`, sorted by key, each one reserved.
@@ -1604,6 +1737,41 @@ impl ClientConfigSchema {
             index += 1;
         }
         false
+    }
+
+    /// Whether `keys` declares a setting written in `block`.
+    const fn declares_in(keys: &[ClientConfigKey], block: ClientConfigBlock) -> bool {
+        let mut index = 0;
+        while index < keys.len() {
+            if keys[index].block.const_eq(block) {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    /// Whether two schemas declare the same uses in the same order.
+    const fn same_uses(
+        left: Option<&[ClientConfigBlock]>,
+        right: Option<&[ClientConfigBlock]>,
+    ) -> bool {
+        let (left, right) = match (left, right) {
+            (None, None) => return true,
+            (Some(left), Some(right)) => (left, right),
+            _ => return false,
+        };
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut index = 0;
+        while index < left.len() {
+            if !left[index].const_eq(right[index]) {
+                return false;
+            }
+            index += 1;
+        }
+        true
     }
 
     /// Whether one of `aliases` refuses `name`.
@@ -1961,6 +2129,57 @@ impl ClientConfigSchema {
             || (block != ClientConfigBlock::Query && !self.namespaces.is_empty())
     }
 
+    /// Holds a client that is written for one use to exactly one use clause, one its connector
+    /// declares, with every setting that use requires.
+    fn validate_single_use(
+        self,
+        connector: ConnectorKind,
+        config: &ClientConfig,
+    ) -> Result<(), Report<ClientConfigSchemaError>> {
+        let Some(uses) = self.single_use else {
+            return Ok(());
+        };
+        let mut chosen: Option<(ClientConfigBlock, &[ClientConfigEntry])> = None;
+        for (block, written) in config.blocks() {
+            if block == ClientConfigBlock::Global {
+                continue;
+            }
+            if !uses.contains(&block) {
+                return Err(Report::new(ClientConfigSchemaError::UnsupportedBlock {
+                    connector,
+                    block,
+                }));
+            }
+            if let Some((first, _)) = chosen {
+                return Err(Report::new(ClientConfigSchemaError::MixedUses {
+                    connector,
+                    first,
+                    second: block,
+                }));
+            }
+            chosen = Some((block, written));
+        }
+        let Some((block, written)) = chosen else {
+            return Err(Report::new(ClientConfigSchemaError::MissingUse {
+                connector,
+                uses,
+            }));
+        };
+        for key in self.keys {
+            let required = key.block == block
+                && key.readers == ClientConfigReaders::All
+                && key.presence == ClientConfigPresence::Required;
+            // A use clause holds at most the few settings its connector declares for it.
+            if required && !written.iter().any(|entry| entry.key == key.name) {
+                return Err(Report::new(ClientConfigSchemaError::MissingUseKey {
+                    key: key.name,
+                    block,
+                }));
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the authored placement and each combination a client can pass to a connector.
     pub fn validate_blocks(
         self,
@@ -1994,7 +2213,7 @@ impl ClientConfigSchema {
                 self.validate(&config.entries_for(block))?;
             }
         }
-        Ok(())
+        self.validate_single_use(connector, config)
     }
 
     /// Checks the written shared and use-specific keys visible to a binding.

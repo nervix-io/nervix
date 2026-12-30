@@ -161,6 +161,12 @@ envelope = "This implementation maps payloads; it declares no additional per-rec
 mirror = "The MongoDB connector writes mapped documents to a collection; MongoDB can create it on the first write. The connector declares no change-stream ingestor."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 
+[entity."SNOWFLAKE TABLE"]
+emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
+envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
+mirror = "The Snowflake connector appends mapped rows to an existing table, one statement of the Snowflake SQL API for each batch. It declares no query or stream ingestor. See [Snowflake emission](emitters.md#snowflake)."
+properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
+
 [entity."ICEBERG TABLE"]
 emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."

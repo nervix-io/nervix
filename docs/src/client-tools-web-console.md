@@ -366,7 +366,9 @@ key selects the block its declaration requires. Nervix validates the settings be
 The [Connector Capabilities](./connector-capabilities.md) tables list where keys belong, which
 entities read them, and what values they accept. Provision external services, topics, buckets,
 tables and other objects before connecting. Redis, Postgres,
-MySQL, and MongoDB clients require explicit minimum and maximum pool sizes. A client may mount an
+MySQL, and MongoDB clients require explicit minimum and maximum pool sizes. Elasticsearch and
+Snowflake clients require a maximum number of requests and a mounted resource. Any other client may
+mount an
 existing resource and a completed version. A WebSocket client may select a configured signaling
 protocol. Switching transports clears transport-specific configuration and signaling choices;
 changing the resource or captured domain invalidates its version selection. `LATEST` remains a

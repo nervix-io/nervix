@@ -42,9 +42,10 @@ use nervix_models::{
     QuiescedIntake, RabbitMqEmitterEntity, RabbitMqIngestorEntity, RedisEmitter,
     RedisEmitterEntity, RedisIngestor, RedisIngestorEntity, RedisPubSubEmitter,
     RedisPubSubIngestMode, RedisPubSubIngestor, RetryPolicy, SchemaName, SentryEmitter,
-    SentryEmitterEntity, SentryEventEmitter, SqsEmitterEntity, SqsIngestorEntity,
-    SyslogEmitterEntity, SyslogIngestorEntity, WebsocketsEndpointIngestor,
-    WebsocketsIngestorEntity, ZeroMqEmitterEntity, ZeroMqIngestorEntity,
+    SentryEmitterEntity, SentryEventEmitter, SnowflakeEmitter, SnowflakeEmitterEntity,
+    SnowflakeTableEmitter, SqsEmitterEntity, SqsIngestorEntity, SyslogEmitterEntity,
+    SyslogIngestorEntity, WebsocketsEndpointIngestor, WebsocketsIngestorEntity,
+    ZeroMqEmitterEntity, ZeroMqIngestorEntity,
 };
 use rstest::rstest;
 use strum::IntoEnumIterator as _;
@@ -127,6 +128,7 @@ fn every_connector_kind_is_spelled_as_plexus_spells_it() {
             "POSTGRES",
             "MYSQL",
             "MONGODB",
+            "SNOWFLAKE",
             "ICEBERG",
             "S3",
             "GCS",
@@ -199,6 +201,7 @@ fn the_emitter_kinds_name_every_pair_once_with_its_phrase() {
             "POSTGRES TABLE",
             "MYSQL TABLE",
             "MONGODB COLLECTION",
+            "SNOWFLAKE TABLE",
             "ICEBERG TABLE",
             "ELASTICSEARCH INDEX",
         ]
@@ -1000,6 +1003,7 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
         | EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table)
         | EmitterEntityKind::MySql(MySqlEmitterEntity::Table)
         | EmitterEntityKind::MongoDb(MongoDbEmitterEntity::Collection)
+        | EmitterEntityKind::Snowflake(SnowflakeEmitterEntity::Table)
         | EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::Index) => request(required),
         EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition) => EmitterDeclaration {
             headers: None,
@@ -1156,6 +1160,7 @@ fn every_client_model_names_the_connector_it_configures_and_no_other_model_does(
             ConnectorKind::AzureBlob,
             ConnectorKind::IcebergRest,
             ConnectorKind::Elasticsearch,
+            ConnectorKind::Snowflake,
         ]
     );
 }
@@ -1389,6 +1394,21 @@ fn direct_value_mappings_cover_all_external_value_sections() {
             collection: named::<nervix_models::MongoDbCollectionName>("events"),
             values: single_value(),
             conflict_action: MongoDbConflictAction::None,
+        })),
+        EmitterEntity::Snowflake(SnowflakeEmitter::Table(SnowflakeTableEmitter {
+            mode: nervix_models::SnowflakeTablePublishingMode::Ack {
+                retry_policy: nervix_models::EmitterRetryPolicy {
+                    pacing: nervix_models::RetryPolicy {
+                        backoff: "250ms".to_string(),
+                        max_backoff: "30s".to_string(),
+                    },
+                    give_up_after: None,
+                    lost_in_flight: None,
+                },
+            },
+            client: client.clone(),
+            table: named("events"),
+            values: single_value(),
         })),
         EmitterEntity::Iceberg(IcebergEmitter::Table(IcebergTableEmitter {
             mode: nervix_models::IcebergTablePublishingMode::Ack {

@@ -10,9 +10,9 @@ use nervix_models::{
     CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
     CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis, CreateClientS3,
-    CreateClientSentry, CreateClientSqs, CreateClientSyslog, CreateClientZeroMq,
-    EmitterBatchLegality, EndpointName, FlushPolicy, OtelLogsEmitter, ProcessorInputs,
-    PrometheusEmitter, PrometheusExpositionEmitter, PrometheusExpositionMetric,
+    CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
+    CreateClientZeroMq, EmitterBatchLegality, EndpointName, FlushPolicy, OtelLogsEmitter,
+    ProcessorInputs, PrometheusEmitter, PrometheusExpositionEmitter, PrometheusExpositionMetric,
     PrometheusMetricKind, PrometheusMetricName, RouteConstruction, SentryEventEmitter,
 };
 use nonzero_ext::nonzero;
@@ -223,6 +223,7 @@ enum EmitterKind {
     Postgres,
     MySql,
     MongoDb,
+    Snowflake,
     IcebergS3,
     IcebergGcs,
     IcebergAzureBlob,
@@ -247,6 +248,7 @@ impl EmitterKind {
             Self::Postgres => "postgres",
             Self::MySql => "mysql",
             Self::MongoDb => "mongodb",
+            Self::Snowflake => "snowflake",
             Self::IcebergS3 | Self::IcebergGcs | Self::IcebergAzureBlob => "iceberg",
         }
     }
@@ -665,6 +667,33 @@ impl EmitterKind {
                 }),
                 catalog_client: None,
             },
+            Self::Snowflake => EmitterCase {
+                connector: EmitterEntity::Snowflake(SnowflakeEmitter::Table(
+                    SnowflakeTableEmitter {
+                        mode: nervix_models::SnowflakeTablePublishingMode::Ack {
+                            retry_policy: nervix_models::EmitterRetryPolicy {
+                                pacing: nervix_models::RetryPolicy {
+                                    backoff: "100ms".to_string(),
+                                    max_backoff: "1s".to_string(),
+                                },
+                                give_up_after: None,
+                                lost_in_flight: None,
+                            },
+                        },
+                        client: client(),
+                        table: named("Orders of \"today\""),
+                        values: vec![value_mapping("id", "input.id")],
+                    },
+                )),
+                client: Model::ClientSnowflake(CreateClientSnowflake {
+                    labels: Default::default(),
+                    max_requests: nonzero!(3u32),
+                    name: client(),
+                    mount: client_mount(),
+                    config: client_config().into(),
+                }),
+                catalog_client: None,
+            },
             Self::IcebergS3 => EmitterCase {
                 connector: iceberg_emitter(),
                 client: Model::ClientS3(CreateClientS3 {
@@ -716,6 +745,7 @@ impl EmitterKind {
 #[case::postgres(EmitterKind::Postgres)]
 #[case::mysql(EmitterKind::MySql)]
 #[case::mongodb(EmitterKind::MongoDb)]
+#[case::snowflake(EmitterKind::Snowflake)]
 #[case::iceberg_s3(EmitterKind::IcebergS3)]
 #[case::iceberg_gcs(EmitterKind::IcebergGcs)]
 #[case::iceberg_azure_blob(EmitterKind::IcebergAzureBlob)]
@@ -742,6 +772,7 @@ fn every_row_emitter_carries_its_lowered_mapping_into_the_start_plan() {
         EmitterKind::Postgres,
         EmitterKind::MySql,
         EmitterKind::MongoDb,
+        EmitterKind::Snowflake,
         EmitterKind::IcebergS3,
     ] {
         let plan = kind
@@ -759,6 +790,9 @@ fn every_row_emitter_carries_its_lowered_mapping_into_the_start_plan() {
             EmitterConnectorPlan::MongoDb(MongoDbEmitterPlan::Collection(connector)) => {
                 &connector.mapping
             }
+            EmitterConnectorPlan::Snowflake(SnowflakeEmitterPlan::Table(connector)) => {
+                &connector.mapping
+            }
             EmitterConnectorPlan::Iceberg(IcebergEmitterPlan::Table(connector)) => {
                 &connector.mapping
             }
@@ -773,6 +807,20 @@ fn every_row_emitter_carries_its_lowered_mapping_into_the_start_plan() {
             kind.label()
         );
     }
+}
+
+#[test]
+fn a_snowflake_plan_keeps_the_exact_table_and_the_request_limit_of_its_client() {
+    let plan = EmitterKind::Snowflake
+        .case()
+        .decide()
+        .expect("the emitter's client is a Snowflake client");
+    let EmitterConnectorPlan::Snowflake(SnowflakeEmitterPlan::Table(table)) = plan.connector else {
+        panic!("a Snowflake table emitter is planned as one");
+    };
+    assert_eq!(table.table.as_str(), "Orders of \"today\"");
+    assert_eq!(table.max_requests, nonzero!(3u32));
+    assert_eq!(table.client.name, named::<ClientName>("upstream"));
 }
 
 #[test]
@@ -921,6 +969,7 @@ fn carries_the_batch_clause_into_the_plan_of_every_emitter() {
         EmitterKind::Postgres,
         EmitterKind::MySql,
         EmitterKind::MongoDb,
+        EmitterKind::Snowflake,
     ] {
         let plan = kind
             .case()

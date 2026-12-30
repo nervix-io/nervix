@@ -18,16 +18,17 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use super::*;
 use crate::{
     CLICKHOUSE_STORE_ENCODINGS, ICEBERG_STORE_ENCODINGS, MONGODB_STORE_ENCODINGS,
-    MYSQL_STORE_ENCODINGS, POSTGRES_STORE_ENCODINGS,
+    MYSQL_STORE_ENCODINGS, POSTGRES_STORE_ENCODINGS, SNOWFLAKE_STORE_ENCODINGS,
 };
 
 /// Every row store's declaration, named by its emitter entity.
-const STORES: [(&str, &StoreEncodings); 5] = [
+const STORES: [(&str, &StoreEncodings); 6] = [
     ("CLICKHOUSE TABLE", &CLICKHOUSE_STORE_ENCODINGS),
     ("ICEBERG TABLE", &ICEBERG_STORE_ENCODINGS),
     ("MONGODB COLLECTION", &MONGODB_STORE_ENCODINGS),
     ("MYSQL TABLE", &MYSQL_STORE_ENCODINGS),
     ("POSTGRES TABLE", &POSTGRES_STORE_ENCODINGS),
+    ("SNOWFLAKE TABLE", &SNOWFLAKE_STORE_ENCODINGS),
 ];
 
 fn scalar_type(scalar: StoreScalar) -> ParseAsType {
@@ -202,6 +203,29 @@ fn each_store_declares_the_values_its_representation_cannot_hold() {
     );
     assert!(refused(&ICEBERG_STORE_ENCODINGS, &unsigned).is_err());
     assert!(refused(&ICEBERG_STORE_ENCODINGS, &unsigned_list).is_err());
+
+    // Snowflake keeps every 64-bit float, instant and integer at every depth, and holds a 32-bit
+    // float only as a 64-bit one, which is another type.
+    for ty in [
+        &float,
+        &floats,
+        &instant,
+        &instants,
+        &unsigned,
+        &unsigned_list,
+    ] {
+        assert_eq!(
+            refused(&SNOWFLAKE_STORE_ENCODINGS, ty),
+            Ok(StorePrecision::Exact),
+            "{ty}"
+        );
+    }
+    for shape in [&[][..], &[false], &[true, false]] {
+        let single = nested(StoreScalar::F32, shape);
+        let reason = refused(&SNOWFLAKE_STORE_ENCODINGS, &single)
+            .expect_err("Snowflake has no 32-bit float");
+        assert!(reason.contains("convert the value to F64"), "{reason}");
+    }
 }
 
 #[cfg(feature = "arrow")]
@@ -239,6 +263,26 @@ fn decimal_type_admission_uses_the_declared_precision_at_every_list_depth() {
                     len: NonZeroU32::new(2).assured("the test array has two elements"),
                 }),
             };
+            for (ty, nested) in [(&scalar, false), (&list, true)] {
+                // A Snowflake NUMBER holds 38 digits, and at most 37 of them after the point.
+                let expected = if precision > 38 {
+                    Some(StoreTypeRefusal::DecimalPrecision {
+                        decimal,
+                        maximum_digits: 38,
+                        nested,
+                    })
+                } else if scale > 37 {
+                    Some(StoreTypeRefusal::DecimalScale {
+                        decimal,
+                        maximum_scale: 37,
+                        nested,
+                    })
+                } else {
+                    None
+                };
+                let actual = SNOWFLAKE_STORE_ENCODINGS.type_refusal(&ty.arrow_data_type());
+                assert_eq!(actual, expected, "{ty} in Snowflake");
+            }
             for (encoding, maximum_digits) in stores {
                 for (ty, nested) in [(&scalar, false), (&list, true)] {
                     let actual = encoding.type_refusal(&ty.arrow_data_type());
@@ -254,6 +298,41 @@ fn decimal_type_admission_uses_the_declared_precision_at_every_list_depth() {
             }
         }
     }
+}
+
+#[cfg(feature = "arrow")]
+#[test]
+fn a_type_that_nests_more_lists_than_its_store_writes_is_refused() {
+    let maximum_levels = crate::SNOWFLAKE_LIST_LEVELS;
+    let mut ty = ParseAsType::I64;
+    for levels in 1..=maximum_levels + 1 {
+        // Both kinds of list count, and a list of lists counts each of them.
+        ty = if levels % 2 == 0 {
+            ParseAsType::Array {
+                element: Box::new(ty),
+                len: NonZeroU32::new(3).assured("the test array has three elements"),
+            }
+        } else {
+            ParseAsType::Vec {
+                element: Box::new(ty),
+            }
+        };
+        let expected = (levels > maximum_levels).then_some(StoreTypeRefusal::ListLevels {
+            levels,
+            maximum_levels,
+        });
+        for (store, encodings) in STORES {
+            let refused = encodings.type_refusal(&ty.arrow_data_type());
+            match encodings.maximum_list_levels() {
+                Some(_) => assert_eq!(refused, expected, "{store}: {levels} levels"),
+                None => assert_eq!(refused, None, "{store}: {levels} levels"),
+            }
+        }
+    }
+    assert_eq!(
+        SNOWFLAKE_STORE_ENCODINGS.maximum_list_levels(),
+        Some(maximum_levels)
+    );
 }
 
 #[test]

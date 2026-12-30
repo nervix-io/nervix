@@ -83,7 +83,7 @@ assignments, each inferencer's state declaration, with its state schema, `INITIA
 values and `SAVE` outputs, and the `INPUTS` bindings that read a state field, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `raft_bf5ac50cfbf8a878_` consensus namespace identifies the current Model layout before decoding.
+The `raft_020dff24ef757d12_` consensus namespace identifies the current Model layout before decoding.
 The endpoint generator covers HTTP, WebSockets with optional signaling, and Prometheus, and the
 emitter generator covers `PROMETHEUS EXPOSITION EMITTER` with `COUNTER`, `GAUGE`, and `HISTOGRAM`
 (explicit `BUCKETS`) families, `LABELS`, and `MAX SERIES`. The Model archive and canonical Plexus properties compare the complete
@@ -94,7 +94,8 @@ that read a body, and the required `ANY` action. The expression generator
 draws each conversion function, and each `JSON_VALUE` and `TRY_JSON_VALUE` read, with and without
 a written result type. Archive and canonical
 properties compare the complete expression, including the presence of that argument. The Model and canonical
-Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
+Plexus properties preserve `MAX REQUESTS` on HTTP, ClickHouse and Snowflake clients, a Snowflake
+table emitter's exact table and column names, and the statement
 properties preserve connector-kinded `ALTER <CONNECTOR> CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
 declared entity that defines a parametrization, the ordered `RATE LIMIT` clauses an
 ingestor body writes, including NATS subjects, Redis pub/sub and WebSocket connections,
@@ -126,7 +127,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_bf5ac50cfbf8a878_` consensus namespace identifies the
+and the `raft_020dff24ef757d12_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -134,7 +135,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_bf5ac50cfbf8a878_` namespace and `ClusterState` encoding 130
+`raft_020dff24ef757d12_` namespace and `ClusterState` encoding 131
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
@@ -327,7 +328,8 @@ defaulted acquire/maintenance intervals, and complete authored-value preservatio
 lifetimes, Postgres pool and statement-deadline keys and MQTT keep-alive and publish admission
 bounds, explicit typed TCP and pool intervals, lifetimes, checkout deadlines and borrow tests,
 MQTT credentials whose password public inspection redacts, and a Pulsar token, which public
-inspection also redacts, beside its paired client certificate and key files. `mqtt-client-config` separately converts every valid MQTT
+inspection also redacts, beside its paired client certificate and key files, and a Snowflake
+client with its origin, its exact names, its mounted token file and its one use. `mqtt-client-config` separately converts every valid MQTT
 client configuration into its typed broker, transport, identity, credentials, keep-alive and
 admission bound. JSON and archive equality preserve every authored block and its entry order.
 The property validates each use with its own block and the shared entries. It also checks that

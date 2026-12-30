@@ -31,9 +31,10 @@ use super::{
     NatsEmitterChange, OptionDeclaration, OtelEmitter, OtelEmitterChange, PostgresEmitter,
     PostgresEmitterChange, PrometheusEmitter, PrometheusEmitterChange, PulsarEmitter,
     PulsarEmitterChange, RabbitMqEmitter, RabbitMqEmitterChange, RedisEmitter, RedisEmitterChange,
-    RuntimeCapability, SentryEmitter, SentryEmitterChange, SqsEmitter, SqsEmitterChange,
-    SyslogEmitter, SyslogEmitterChange, WrittenChoice, ZeroMqEmitter, ZeroMqEmitterChange,
-    entity_union::emitter_destinations,
+    RuntimeCapability, SentryEmitter, SentryEmitterChange, SnowflakeEmitter,
+    SnowflakeEmitterChange, SqsEmitter, SqsEmitterChange, SyslogEmitter, SyslogEmitterChange,
+    WrittenChoice, ZeroMqEmitter, ZeroMqEmitterChange, entity_union::emitter_destinations,
+    external_name::ExternalNameError,
 };
 use crate::{
     AlterEmitterError, ClickHouseTableEmitterMode, ClientEmitterMode, ClientName, ConnectorKind,
@@ -42,8 +43,8 @@ use crate::{
     IcebergTableEmitterMode, KafkaTopicEmitterMode, MongoDbCollectionEmitterMode,
     MqttTopicEmitterMode, MySqlTableEmitterMode, NatsEmitterMode, OtelEmitterMode,
     PostgresTableEmitterMode, PrometheusEmitterMode, PulsarTopicEmitterMode, RabbitMqEmitterMode,
-    RedisPubSubEmitterMode, SchemaName, SentryEventEmitterMode, SqsQueueEmitterMode,
-    SyslogCollectorEmitterMode, ZeroMqPushEmitterMode,
+    RedisPubSubEmitterMode, SchemaName, SentryEventEmitterMode, SnowflakeTableEmitterMode,
+    SqsQueueEmitterMode, SyslogCollectorEmitterMode, ZeroMqPushEmitterMode,
 };
 
 /// One column, attribute or field a direct `VALUES` emitter writes, and the expression that computes
@@ -268,6 +269,8 @@ pub enum EmitterPayloadFormat {
     Parameters,
     #[strum(serialize = "BSON bulk write")]
     Bson,
+    #[strum(serialize = "SQL API statement request")]
+    SnowflakeStatement,
     #[strum(serialize = "Parquet data file")]
     Parquet,
     #[strum(serialize = "Prometheus exposition")]
@@ -470,6 +473,9 @@ impl EmitterEntityCapabilities {
             EmitterEntityKind::MongoDb(entity) => {
                 super::mongodb::emitter_entity_capabilities(entity)
             }
+            EmitterEntityKind::Snowflake(entity) => {
+                super::snowflake::emitter_entity_capabilities(entity)
+            }
             EmitterEntityKind::Iceberg(entity) => {
                 super::iceberg::emitter_entity_capabilities(entity)
             }
@@ -508,6 +514,9 @@ impl EmitterEntityCapabilities {
             }
             EmitterEntityKind::MySql(entity) => super::mysql::emitter_external_answers(entity),
             EmitterEntityKind::MongoDb(entity) => super::mongodb::emitter_external_answers(entity),
+            EmitterEntityKind::Snowflake(entity) => {
+                super::snowflake::emitter_external_answers(entity)
+            }
             EmitterEntityKind::Iceberg(entity) => super::iceberg::emitter_external_answers(entity),
             EmitterEntityKind::Elasticsearch(entity) => {
                 super::elasticsearch::emitter_external_answers(entity)
@@ -542,6 +551,9 @@ impl EmitterEntityCapabilities {
             EmitterEntityKind::Postgres(entity) => super::postgres::emitter_store_encodings(entity),
             EmitterEntityKind::MySql(entity) => super::mysql::emitter_store_encodings(entity),
             EmitterEntityKind::MongoDb(entity) => super::mongodb::emitter_store_encodings(entity),
+            EmitterEntityKind::Snowflake(entity) => {
+                super::snowflake::emitter_store_encodings(entity)
+            }
             EmitterEntityKind::Iceberg(entity) => super::iceberg::emitter_store_encodings(entity),
             EmitterEntityKind::Elasticsearch(entity) => {
                 super::elasticsearch::emitter_store_encodings(entity)
@@ -580,6 +592,9 @@ impl EmitterEntityCapabilities {
             }
             EmitterEntityKind::MySql(entity) => super::mysql::emitter_external_outcomes(entity),
             EmitterEntityKind::MongoDb(entity) => super::mongodb::emitter_external_outcomes(entity),
+            EmitterEntityKind::Snowflake(entity) => {
+                super::snowflake::emitter_external_outcomes(entity)
+            }
             EmitterEntityKind::Iceberg(entity) => super::iceberg::emitter_external_outcomes(entity),
             EmitterEntityKind::Elasticsearch(entity) => {
                 super::elasticsearch::emitter_external_outcomes(entity)
@@ -738,6 +753,16 @@ pub trait EmitterEntityBody: EmitterPublication {
     fn chosen(&self, _option: &str) -> Option<&'static str> {
         None
     }
+
+    /// Whether `key` can name what this body writes a value to, for a destination whose columns or
+    /// fields follow a rule of their own. A body without such a rule takes every key.
+    ///
+    /// # Errors
+    ///
+    /// Fails with what the destination's rule refuses about the key.
+    fn check_value_key(&self, _key: &str) -> Result<(), ExternalNameError> {
+        Ok(())
+    }
 }
 
 emitter_destinations! {
@@ -768,6 +793,7 @@ emitter_destinations! {
         Postgres(PostgresEmitter, PostgresTableEmitterMode, PostgresEmitterChange),
         MySql(MySqlEmitter, MySqlTableEmitterMode, MySqlEmitterChange),
         MongoDb(MongoDbEmitter, MongoDbCollectionEmitterMode, MongoDbEmitterChange),
+        Snowflake(SnowflakeEmitter, SnowflakeTableEmitterMode, SnowflakeEmitterChange),
         Iceberg(IcebergEmitter, IcebergTableEmitterMode, IcebergEmitterChange),
         Elasticsearch(ElasticsearchEmitter, ElasticsearchIndexEmitterMode, ElasticsearchEmitterChange),
     }
@@ -797,6 +823,15 @@ impl EmitterEntity {
     /// The choice this destination's statement makes for the declared option opened by `option`.
     pub fn chosen(&self, option: &str) -> Option<&'static str> {
         self.body().chosen(option)
+    }
+
+    /// Whether `key` can name what this destination writes a mapped value to.
+    ///
+    /// # Errors
+    ///
+    /// Fails with what the destination's rule refuses about the key.
+    pub fn check_value_key(&self, key: &str) -> Result<(), ExternalNameError> {
+        self.body().check_value_key(key)
     }
 
     pub fn mode_change(&self) -> EmitterModeChange {

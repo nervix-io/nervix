@@ -27,6 +27,7 @@ use nervix_test_environment::{
     ContainerMode, DependencyEnvironment, PostgresClients, TeardownFailures,
     configure_process_lifecycle,
     elasticsearch::{Fixture as ElasticsearchFixture, peer::FaultProxy as ElasticsearchFaultProxy},
+    snowflake::SnowflakeService,
 };
 
 use super::runner_observation::observe_off_the_runner;
@@ -214,6 +215,18 @@ impl TestDependencies {
         start_jaeger => "jaeger",
         start_sentry => "sentry",
         start_vault => "vault",
+    }
+
+    /// Starts the suite's local Snowflake service, or gives the running one to another scenario.
+    pub(crate) async fn start_snowflake(&mut self, scope: &str) -> io::Result<SnowflakeService> {
+        let mut environment = suite_dependencies(scope).lock().await;
+        let started = environment.start_snowflake().await;
+        if started.is_err() {
+            environment.reset_dependency("snowflake");
+        } else {
+            self.refresh_from(&environment);
+        }
+        started
     }
 
     /// Share the suite's service and open a fault proxy for this scenario. Testcontainers can

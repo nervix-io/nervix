@@ -3,7 +3,8 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Charging, size limits, validation, and rkyv encoding for typed stream payloads.
-//! - **Depends on.** The execution budget and the interconnect message vocabulary.
+//! - **Depends on.** The execution budget, the interconnect message vocabulary and the shared
+//!   counting writer.
 //! - **Must not know.** HTTP/2 connection lifecycle, peer selection, or runtime graph semantics.
 
 #![cfg_attr(
@@ -19,6 +20,7 @@ use std::num::NonZeroUsize;
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::OptionExt as _;
+use nervix_bounded_write::CountedBytes;
 use nervix_execution::{
     Attempt, BudgetedBuffer, Cancellation, Charge, ChargeReturn, ChargedBytes, CpuForm,
     CpuSemaphore, Executor, Reservation,
@@ -61,8 +63,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0xf9, 0x7d, 0x14, 0xa9, 0x30, 0x65, 0x16, 0x68, 0xe5, 0x8a, 0x1d, 0xac, 0x66, 0x83, 0x36, 0xa7,
-    0xde, 0x96, 0x64, 0xaf, 0xae, 0xa2, 0x26, 0x39, 0xc3, 0x14, 0x2b, 0xac, 0xfb, 0xcb, 0x7e, 0x58,
+    0xd1, 0x6e, 0x1b, 0x3f, 0x2f, 0x6b, 0x8c, 0x1b, 0xbe, 0x88, 0xde, 0x73, 0xdc, 0xcb, 0x8d, 0x07,
+    0x91, 0xa0, 0x93, 0x33, 0xbb, 0x61, 0x74, 0x0b, 0xf1, 0x5a, 0x97, 0x75, 0x87, 0x34, 0xe3, 0x3f,
 ]);
 
 /// A request's place among the requests of its joint stream, by which its answer names it.
@@ -639,25 +641,6 @@ where
 pub(crate) type CountingSerializer<'a, 'b> =
     HighSerializer<IoWriter<&'b mut CountedBytes>, ArenaHandle<'a>, RkyvError>;
 
-/// A writer that keeps nothing of what is written to it and counts its bytes.
-#[derive(Debug, Default)]
-pub(crate) struct CountedBytes(u64);
-
-impl std::io::Write for CountedBytes {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let written: u64 = bytes.len().arch_into();
-        self.0 = self
-            .0
-            .checked_add(written)
-            .ok_or_else(|| std::io::Error::other("a counted message past u64 bytes"))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// The bytes `value` encodes to, counted by writing it through the same serializer every message
 /// is written through into a sink that keeps nothing, so nothing is held but the serializer's own
 /// scratch. Positions and padding come from the serializer itself, so the count is exactly the
@@ -669,7 +652,7 @@ where
     let mut counted = CountedBytes::default();
     rkyv::api::high::to_bytes_in::<_, RkyvError>(value, IoWriter::new(&mut counted))
         .map_err(|error| TransportError::with_cause(Report::new(error), TransportError::Encode))?;
-    Ok(counted.0)
+    Ok(counted.count())
 }
 
 /// Validate and deserialize one body read together with the room its decoding takes, `decoding`

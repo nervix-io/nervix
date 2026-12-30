@@ -20,7 +20,7 @@ use crate::{
     CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
     CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
+    CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateInferencer, CreateLookup,
     CreateSignalingProtocol, CreateVhost, CreateWasmProcessor, Model, RequestedResourceVersion,
     ResourceName, SignalingProtobufConfig, SignalingWireFormat, VhostTlsResource,
@@ -91,6 +91,7 @@ impl_client_resource_versions! {
     CreateClientSqs {};
     CreateClientSyslog {};
     CreateClientClickHouse { max_requests };
+    CreateClientSnowflake { max_requests };
     CreateClientElasticsearch { max_requests };
     CreateClientS3 {};
     CreateClientGcs {};

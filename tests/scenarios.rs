@@ -340,6 +340,7 @@ mod session_leadership;
 mod session_protocol;
 mod session_settings;
 mod session_tls;
+mod snowflake_tables;
 mod standalone_transaction;
 mod start_placement;
 mod state_benchmark;
@@ -775,6 +776,7 @@ struct ScenarioWorld {
     /// The lookups of the scenario's collection, followed from its start marker on.
     mongodb_lookup_log: Option<mongodb_lookup_log::Collector>,
     mongodb_pool: Option<mongodb_pool::Fixture>,
+    snowflake: Option<snowflake_tables::SnowflakeTables>,
     domain: String,
     test_id: String,
     /// The address this scenario's nodes bind a ZeroMQ PULL socket to.
@@ -22825,6 +22827,24 @@ async fn given_the_active_domain_is(world: &mut ScenarioWorld, raw_domain: Strin
 #[given(expr = "the active domain is saved as placeholder {string}")]
 fn given_active_domain_is_saved_as_placeholder(world: &mut ScenarioWorld, placeholder: String) {
     world.placeholders.insert(placeholder, world.domain.clone());
+}
+
+/// Saves text that several statements of a scenario share, with the placeholders in it expanded.
+#[given(expr = "placeholder {string} holds {string}")]
+fn given_placeholder_holds(world: &mut ScenarioWorld, placeholder: String, text: String) {
+    let text = expand_placeholders(world, &text);
+    world.placeholders.insert(placeholder, text);
+}
+
+/// Saves the docstring's lines the same way.
+#[given(expr = "placeholder {string} holds these lines")]
+fn given_placeholder_holds_lines(
+    world: &mut ScenarioWorld,
+    placeholder: String,
+    #[step] step: &cucumber::gherkin::Step,
+) {
+    let text = expand_placeholders(world, docstring(step));
+    world.placeholders.insert(placeholder, text);
 }
 
 /// Saves `count` repetitions of `text` as a placeholder, for a literal longer than a step can spell,
@@ -47277,6 +47297,13 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                     Some(fixture) => fixture.shutdown().await,
                     None => Ok(()),
                 };
+                if let Some(tables) = world.snowflake.take()
+                    && let Err(error) = tables.cleanup().await
+                {
+                    append_cucumber_log_line(&format!(
+                        "scenario teardown failed: Snowflake tables: {error:#}"
+                    ));
+                }
                 let elasticsearch_cleanup = match world.elasticsearch_emission.take() {
                     Some(index) => index.close().await,
                     None => Ok(()),

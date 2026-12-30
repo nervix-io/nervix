@@ -35,7 +35,7 @@ use super::{
     emitter_envelope::BatchEnvelope,
     internal_batch_payloads::{
         AttemptAnswers, InvalidPayloadAnswer, InvalidPayloadDivision, PayloadObservation,
-        PayloadPart, PreparedContent, RetainedPayloads, WrittenPayloads,
+        PayloadPart, PreparedContent, RetainedContent, RetainedPayloads, WrittenPayloads,
     },
     *,
 };
@@ -52,6 +52,22 @@ struct CheckedAnswers {
     /// none, how many records it did not answer for. Nothing says an unanswered record was not
     /// written, so either way the attempt failed in a way the emitter retries.
     unresolved: Option<Report<EmitterRuntimeError>>,
+}
+
+/// The failure of an attempt over `records` records whose answers name one it did not carry, or one
+/// twice.
+pub(super) fn invalid_answer(
+    invalid: InvalidPayloadAnswer,
+    records: usize,
+) -> Report<EmitterRuntimeError> {
+    Report::new(match invalid {
+        InvalidPayloadAnswer::Unknown { record } => {
+            EmitterRuntimeError::UnknownEmitterRecord { record, records }
+        }
+        InvalidPayloadAnswer::Repeated { record } => {
+            EmitterRuntimeError::EmitterRecordAnsweredTwice { record }
+        }
+    })
 }
 
 /// The records of one write a transfer that broke had at least partly written, and the action the
@@ -73,17 +89,7 @@ impl CheckedAnswers {
     ) -> EmitterRuntimeResult<Self> {
         let parts = outcome.into_parts();
         let mut answers = AttemptAnswers::new(records);
-        let report = |problem| {
-            let context = match problem {
-                InvalidPayloadAnswer::Unknown { record } => {
-                    EmitterRuntimeError::UnknownEmitterRecord { record, records }
-                }
-                InvalidPayloadAnswer::Repeated { record } => {
-                    EmitterRuntimeError::EmitterRecordAnsweredTwice { record }
-                }
-            };
-            Report::new(context)
-        };
+        let report = |invalid| invalid_answer(invalid, records);
         for record in &parts.delivered {
             answers.record(record.index()).map_err(report)?;
         }
@@ -224,12 +230,14 @@ pub(super) struct EncodedPayload {
     pub(super) payload: Vec<u8>,
 }
 
-impl PreparedContent for EncodedPayload {
-    type Written = EmitterRecord;
-
+impl RetainedContent for EncodedPayload {
     fn prepared_bytes(&self) -> usize {
         self.payload.len()
     }
+}
+
+impl PreparedContent for EncodedPayload {
+    type Written = EmitterRecord;
 
     #[cfg_attr(
         nervix_lint,
@@ -278,15 +286,17 @@ pub(super) struct PreparedHttpRequest {
     pub(super) body: Option<Vec<u8>>,
 }
 
-impl PreparedContent for PreparedHttpRequest {
-    type Written = EmitterHttpRequest;
-
+impl RetainedContent for PreparedHttpRequest {
     fn prepared_bytes(&self) -> usize {
         match &self.body {
             Some(body) => body.len(),
             None => 0,
         }
     }
+}
+
+impl PreparedContent for PreparedHttpRequest {
+    type Written = EmitterHttpRequest;
 
     #[cfg_attr(
         nervix_lint,
@@ -316,9 +326,7 @@ pub(super) struct RowRequestBody {
     pub(super) members: NonZeroUsize,
 }
 
-impl PreparedContent for RowRequestBody {
-    type Written = EmitterRowRequest;
-
+impl RetainedContent for RowRequestBody {
     fn prepared_bytes(&self) -> usize {
         self.body.len()
     }
@@ -328,6 +336,10 @@ impl PreparedContent for RowRequestBody {
         // declares, until it has sent the body.
         0
     }
+}
+
+impl PreparedContent for RowRequestBody {
+    type Written = EmitterRowRequest;
 
     #[cfg_attr(
         nervix_lint,
@@ -378,72 +390,144 @@ pub(super) struct RowRequestAnswers {
     pub(super) continue_writing: bool,
 }
 
-/// How a row request emitter's preparation of one projected batch broke the contract it is checked
+/// How a connector's preparation of the mapped rows it was handed broke the contract it is checked
 /// against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub(in crate::runtime) enum RowPreparationViolation {
     #[error("it answered for row {row} of batch {batch}, which the write did not hand over")]
     Unselected { batch: usize, row: usize },
-    #[error("it answered twice for row {row}")]
-    AnsweredTwice { row: usize },
-    #[error("it prepared row {row} after a row that follows it")]
-    OutOfOrder { row: usize },
+    #[error("it answered twice for row {row} of batch {batch}")]
+    AnsweredTwice { batch: usize, row: usize },
+    #[error("it prepared row {row} of batch {batch} after a row that follows it")]
+    OutOfOrder { batch: usize, row: usize },
     #[error("it prepared a request that carries no row")]
     EmptyRequest,
     #[error("it left {unanswered} of the {rows} rows it was handed unanswered")]
     Unanswered { unanswered: usize, rows: usize },
 }
 
-/// The rows of one write a row request emitter's preparation has answered for so far.
-struct PreparedRowAnswers<'a> {
+/// One batch of the mapped rows a connector was handed to prepare, and which of them its
+/// preparation has answered for so far.
+struct HandedRows<'a> {
     batch_index: usize,
-    /// The rows the write handed over. A projection selects them in ascending row order, so each is
-    /// found by a binary search.
+    /// The rows handed over. A projection selects them in ascending row order, so each is found by
+    /// a binary search.
     selected_rows: &'a [usize],
     answered: Vec<bool>,
 }
 
-impl PreparedRowAnswers<'_> {
+/// What a connector's preparation has answered for so far, checked against the mapped rows it was
+/// handed.
+#[derive(Default)]
+pub(super) struct PreparedRowAnswers<'a> {
+    /// The batches handed over, in ascending order, so each is found by a binary search.
+    carriers: Vec<HandedRows<'a>>,
+    /// The row the latest request carries last, which the rows of every later one follow.
+    last_carried: Option<EmitterRecordPosition>,
+}
+
+impl<'a> PreparedRowAnswers<'a> {
+    /// Hands over the rows `selected_rows` of batch `batch_index`, which follows every batch
+    /// handed over before it.
+    pub(super) fn hand_over(&mut self, batch_index: usize, selected_rows: &'a [usize]) {
+        self.carriers.push(HandedRows {
+            batch_index,
+            selected_rows,
+            answered: vec![false; selected_rows.len()],
+        });
+    }
+
+    /// Records the rows one prepared request carries: at least one, and each a row that was handed
+    /// over, that nothing else answers for, and that follows the rows of every request before it
+    /// in source order.
+    pub(super) fn carry(&mut self, members: &[EmitterRecordPosition]) -> EmitterRuntimeResult<()> {
+        if members.is_empty() {
+            return Err(self.violation(RowPreparationViolation::EmptyRequest));
+        }
+        for member in members {
+            self.answer(*member)?;
+            if let Some(last_carried) = self.last_carried
+                && *member < last_carried
+            {
+                return Err(self.violation(RowPreparationViolation::OutOfOrder {
+                    batch: member.batch_index,
+                    row: member.row_index,
+                }));
+            }
+            self.last_carried = Some(*member);
+        }
+        Ok(())
+    }
+
+    /// Records the rows the connector refused, each with the message error it gave the row, and
+    /// fails unless the preparation has now answered for every row it was handed.
+    pub(super) fn refuse_and_finish(
+        mut self,
+        rejected: Vec<RejectedEmitterMember<EmitterRecordPosition>>,
+    ) -> EmitterRuntimeResult<Vec<RejectedEmitterRecord>> {
+        let mut checked = Vec::with_capacity(rejected.len());
+        for RejectedEmitterMember { id, error } in rejected {
+            self.answer(id)?;
+            checked.push(RejectedEmitterRecord::member(id, error));
+        }
+        let mut rows = 0_usize;
+        let mut unanswered = 0_usize;
+        for carrier in &self.carriers {
+            for answered in &carrier.answered {
+                rows = rows
+                    .checked_add(1)
+                    .assured("the rows of one preparation are held in memory");
+                if !answered {
+                    unanswered = unanswered
+                        .checked_add(1)
+                        .assured("the rows of one preparation are held in memory");
+                }
+            }
+        }
+        if unanswered > 0 {
+            return Err(self.violation(RowPreparationViolation::Unanswered { unanswered, rows }));
+        }
+        Ok(checked)
+    }
+
     /// Records the one answer the preparation may give for the row at `position`.
     fn answer(&mut self, position: EmitterRecordPosition) -> EmitterRuntimeResult<()> {
-        let unselected = RowPreparationViolation::Unselected {
-            batch: position.batch_index,
-            row: position.row_index,
-        };
-        if position.batch_index != self.batch_index {
+        let EmitterRecordPosition {
+            batch_index: batch,
+            row_index: row,
+        } = position;
+        let unselected = RowPreparationViolation::Unselected { batch, row };
+        let Ok(carrier) = self
+            .carriers
+            .binary_search_by_key(&batch, |carrier| carrier.batch_index)
+        else {
             return Err(self.violation(unselected));
-        }
-        let Ok(slot) = self.selected_rows.binary_search(&position.row_index) else {
+        };
+        let carrier = self
+            .carriers
+            .get_mut(carrier)
+            .verified("a binary search returns an index into the batches it searched");
+        let Ok(slot) = carrier.selected_rows.binary_search(&row) else {
             return Err(self.violation(unselected));
         };
-        let answered = self
+        let answered = carrier
             .answered
             .get_mut(slot)
             .verified("a binary search returns an index into the rows it searched");
         if *answered {
-            return Err(self.violation(RowPreparationViolation::AnsweredTwice {
-                row: position.row_index,
-            }));
+            return Err(self.violation(RowPreparationViolation::AnsweredTwice { batch, row }));
         }
         *answered = true;
         Ok(())
     }
 
-    /// Fails unless the preparation answered for every row the write handed over.
-    fn finish(&self) -> EmitterRuntimeResult<()> {
-        let unanswered = self.answered.iter().filter(|answered| !**answered).count();
-        if unanswered > 0 {
-            return Err(self.violation(RowPreparationViolation::Unanswered {
-                unanswered,
-                rows: self.answered.len(),
-            }));
-        }
-        Ok(())
-    }
-
     fn violation(&self, violation: RowPreparationViolation) -> Report<EmitterRuntimeError> {
+        let first = self
+            .carriers
+            .first()
+            .assured("a preparation is handed the rows of at least one batch");
         Report::new(EmitterRuntimeError::RowPreparation {
-            batch_index: self.batch_index,
+            batch_index: first.batch_index,
             violation,
         })
     }
@@ -475,28 +559,11 @@ impl CheckedPreparation {
         occurred_at: Timestamp,
     ) -> EmitterRuntimeResult<Self> {
         let RowRequestPreparation { requests, rejected } = preparation;
-        let mut answers = PreparedRowAnswers {
-            batch_index,
-            selected_rows,
-            answered: vec![false; selected_rows.len()],
-        };
-        let mut previous_member = None;
+        let mut answers = PreparedRowAnswers::default();
+        answers.hand_over(batch_index, selected_rows);
         let mut checked_requests = Vec::with_capacity(requests.len());
         for PreparedRowRequest { members, body } in requests {
-            if members.is_empty() {
-                return Err(answers.violation(RowPreparationViolation::EmptyRequest));
-            }
-            for member in &members {
-                answers.answer(*member)?;
-                if let Some(previous) = previous_member
-                    && *member < previous
-                {
-                    return Err(answers.violation(RowPreparationViolation::OutOfOrder {
-                        row: member.row_index,
-                    }));
-                }
-                previous_member = Some(*member);
-            }
+            answers.carry(&members)?;
             let carried = NonZeroUsize::new(members.len())
                 .verified("a request without members is refused above");
             checked_requests.push(PreparedPayload {
@@ -508,15 +575,9 @@ impl CheckedPreparation {
                 },
             });
         }
-        let mut checked_rejections = Vec::with_capacity(rejected.len());
-        for RejectedEmitterMember { id, error } in rejected {
-            answers.answer(id)?;
-            checked_rejections.push(RejectedEmitterRecord::member(id, error));
-        }
-        answers.finish()?;
         Ok(Self {
             requests: checked_requests,
-            rejected: checked_rejections,
+            rejected: answers.refuse_and_finish(rejected)?,
         })
     }
 }
@@ -552,7 +613,7 @@ impl PayloadObservation for EmitterWork {
 /// The shared prepared store with the emitter's observation handle.
 pub(super) type PreparedPayloads<Content> = RetainedPayloads<Content, EmitterWork>;
 
-impl<Content: PreparedContent> RetainedPayloads<Content, EmitterWork> {
+impl<Content: RetainedContent> RetainedPayloads<Content, EmitterWork> {
     pub(super) fn observed(metrics: &EmitterInteractionMetrics) -> Self {
         Self::with_observations(metrics.work())
     }
@@ -634,6 +695,26 @@ impl<Content: PreparedContent> RetainedPayloads<Content, EmitterWork> {
         Ok(())
     }
 
+    /// Stops retaining the payload written as `record` and returns its rows to the pending ones.
+    pub(super) fn release_written(
+        &mut self,
+        batches: &mut [EmitterPublishBatch],
+        payloads: &WrittenPayloads<EmitterWork>,
+        record: EmitterRecordId,
+    ) -> EmitterRuntimeResult<PreparedPayload<Content>> {
+        let payload = self.take_answered(payloads, record.index());
+        for member in &payload.members {
+            let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
+                Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+                    "a released payload references missing emitter batch {}",
+                    member.batch_index
+                ))
+            })?;
+            batch.release_prepared(member.row_index)?;
+        }
+        Ok(payload)
+    }
+
     /// Releases a rejected payload and returns its rows to the emitter's message error handling.
     pub(super) fn reject_written(
         &mut self,
@@ -643,17 +724,10 @@ impl<Content: PreparedContent> RetainedPayloads<Content, EmitterWork> {
         rejected: &mut Vec<RejectedEmitterRecord>,
     ) -> EmitterRuntimeResult<()> {
         let RejectedEmitterMember { id, error } = answer;
-        let payload = self.take_answered(payloads, id.index());
+        let payload = self.release_written(batches, payloads, id)?;
         for member in payload.members {
-            let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
-                Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
-                    "emitter rejection references missing emitter batch {}",
-                    member.batch_index
-                ))
-            })?;
-            batch.release_prepared(member.row_index)?;
             let mut member_error = error.clone();
-            member_error.occurred_at = batch.execution_now();
+            member_error.occurred_at = row_execution_time(batches, member)?;
             rejected.push(RejectedEmitterRecord::member(member, member_error));
         }
         Ok(())
@@ -694,17 +768,8 @@ impl<Content: PreparedContent> RetainedPayloads<Content, EmitterWork> {
                     }
                 }
                 LostInFlightAction::Fail => {
-                    let payload = self.take_answered(payloads, record.index());
-                    for member in payload.members {
-                        let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
-                            Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
-                                "a record lost in flight references missing emitter batch {}",
-                                member.batch_index
-                            ))
-                        })?;
-                        batch.release_prepared(member.row_index)?;
-                        rows.push(member);
-                    }
+                    let payload = self.release_written(batches, payloads, record)?;
+                    rows.extend(payload.members);
                 }
             }
         }
@@ -949,29 +1014,7 @@ mod tests {
     use nervix_connector::{EmitterWriteError, UnavailableRowRequest};
 
     use super::*;
-    use crate::runtime::test_fixtures::{emitter_context, input_schema};
-
-    /// One buffered batch whose rows each carry an acknowledgement root of their own, and the
-    /// completions of those roots in row order.
-    fn batch(values: &[i64], execution_now: i64) -> (EmitterPublishBatch, Vec<AckCompletion>) {
-        let mut messages = Vec::with_capacity(values.len());
-        let mut completions = Vec::with_capacity(values.len());
-        for value in values {
-            let (acks, completion) = AckSet::root();
-            messages.push(RelayMessage {
-                key: None,
-                record: test_runtime_row([("value".to_string(), RuntimeValue::I64(*value))]),
-                acks,
-            });
-            completions.push(completion);
-        }
-        let batch = RelayRecordBatch::from_messages(input_schema(), messages)
-            .expect("the test rows match the emitter input schema");
-        (
-            EmitterPublishBatch::from_batch(batch, Timestamp::from_unix_nanos(execution_now)),
-            completions,
-        )
-    }
+    use crate::runtime::test_fixtures::{acknowledged_batch as batch, emitter_context};
 
     fn position(batch_index: usize, row_index: usize) -> EmitterRecordPosition {
         EmitterRecordPosition {
@@ -1830,14 +1873,14 @@ mod tests {
                     ],
                     rejected: Vec::new(),
                 },
-                RowPreparationViolation::AnsweredTwice { row: 1 },
+                RowPreparationViolation::AnsweredTwice { batch: 2, row: 1 },
             ),
             (
                 RowRequestPreparation {
                     requests: vec![row_request(&[0, 1, 3, 4], "first")],
                     rejected: vec![refused(3)],
                 },
-                RowPreparationViolation::AnsweredTwice { row: 3 },
+                RowPreparationViolation::AnsweredTwice { batch: 2, row: 3 },
             ),
             (
                 RowRequestPreparation {
@@ -1847,7 +1890,7 @@ mod tests {
                     ],
                     rejected: Vec::new(),
                 },
-                RowPreparationViolation::OutOfOrder { row: 0 },
+                RowPreparationViolation::OutOfOrder { batch: 2, row: 0 },
             ),
             (
                 RowRequestPreparation {
@@ -1929,14 +1972,13 @@ mod tests {
     }
 
     impl PreparationDefect {
-        /// Spoils a preparation of the rows `selected` selects from batch `batch_index`. A defect
-        /// that names a member or a request leaves a preparation without one as it is.
+        /// Spoils a preparation of the rows `handed` hands over. A defect that names a member or a
+        /// request leaves a preparation without one as it is.
         fn apply(
             &self,
             requests: &mut Vec<PreparedRowRequest>,
             rejected: &mut Vec<RejectedEmitterMember<EmitterRecordPosition>>,
-            batch_index: usize,
-            selected: &[usize],
+            handed: &[HandedBatch],
         ) {
             let members = MemberSlot::all(requests);
             match self {
@@ -1985,18 +2027,20 @@ mod tests {
                     if requests.is_empty() {
                         return;
                     }
+                    let batch = &handed[usize::from(*request) % handed.len()];
                     let position = if *other_batch {
+                        let last = &handed[handed.len() - 1];
                         EmitterRecordPosition {
-                            batch_index: batch_index + 1,
+                            batch_index: last.batch_index + 1,
                             row_index: usize::from(*row % 24),
                         }
                     } else {
                         let mut row = usize::from(*row % 24);
-                        while selected.binary_search(&row).is_ok() {
+                        while batch.rows.contains(&row) {
                             row += 1;
                         }
                         EmitterRecordPosition {
-                            batch_index,
+                            batch_index: batch.batch_index,
                             row_index: row,
                         }
                     };
@@ -2019,8 +2063,36 @@ mod tests {
         }
     }
 
-    /// A generated preparation of the rows `rows` select from batch `batch_index`: a plan that
-    /// sends each selected row in the open request, in a new request, or refuses it, then defects.
+    /// The rows one batch of a run hands over, ascending and distinct as a projection selects them.
+    struct HandedBatch {
+        batch_index: usize,
+        rows: Vec<usize>,
+    }
+
+    impl HandedBatch {
+        fn of(batch_index: usize, rows: &[u8]) -> Self {
+            let rows = rows
+                .iter()
+                .map(|row| usize::from(row % 24))
+                .collect::<BTreeSet<_>>();
+            Self {
+                batch_index,
+                rows: rows.into_iter().collect(),
+            }
+        }
+    }
+
+    /// A batch of a generated run that follows another one.
+    #[derive(Debug, bolero::TypeGenerator)]
+    struct FollowingBatch {
+        /// How many batches lie between this one and the one before it.
+        skipped: u8,
+        #[generator(bolero::generator::produce_with::<Vec<u8>>().len(0_usize..=6))]
+        rows: Vec<u8>,
+    }
+
+    /// A generated preparation of the rows a run of one to three batches hands over: a plan that
+    /// sends each row in the open request, in a new request, or refuses it, then defects.
     #[derive(Debug, bolero::TypeGenerator)]
     struct PreparationCase {
         batch_index: u8,
@@ -2030,112 +2102,107 @@ mod tests {
         plan: Vec<u8>,
         #[generator(bolero::generator::produce_with::<Vec<PreparationDefect>>().len(0_usize..=2))]
         defects: Vec<PreparationDefect>,
+        #[generator(bolero::generator::produce_with::<Vec<FollowingBatch>>().len(0_usize..=2))]
+        following: Vec<FollowingBatch>,
     }
 
     impl PreparationCase {
-        fn batch_index(&self) -> usize {
-            usize::from(self.batch_index % 4)
+        fn handed(&self) -> Vec<HandedBatch> {
+            let mut batch_index = usize::from(self.batch_index % 4);
+            let mut handed = vec![HandedBatch::of(batch_index, &self.rows)];
+            for following in &self.following {
+                batch_index += 1 + usize::from(following.skipped % 3);
+                handed.push(HandedBatch::of(batch_index, &following.rows));
+            }
+            handed
         }
 
-        /// The selected rows, ascending and distinct as a projection selects them.
-        fn selected(&self) -> Vec<usize> {
-            let mut rows = self
-                .rows
-                .iter()
-                .map(|row| usize::from(row % 24))
-                .collect::<Vec<_>>();
-            rows.sort_unstable();
-            rows.dedup();
-            rows
-        }
-
-        fn preparation(&self, selected: &[usize]) -> RowRequestPreparation {
-            let batch_index = self.batch_index();
+        fn preparation(&self, handed: &[HandedBatch]) -> RowRequestPreparation {
             let mut requests: Vec<PreparedRowRequest> = Vec::new();
             let mut rejected = Vec::new();
-            for (index, row) in selected.iter().enumerate() {
-                let position = EmitterRecordPosition {
-                    batch_index,
-                    row_index: *row,
-                };
-                let choice = match self.plan.get(index) {
-                    Some(choice) => choice % 3,
-                    None => 0,
-                };
-                if choice == 2 {
-                    rejected.push(RejectedEmitterMember::invalid(
-                        position,
-                        Timestamp::from_unix_nanos(1),
-                        format!("refused {row}"),
-                        [],
-                    ));
-                    continue;
+            let mut plan = self.plan.iter();
+            for batch in handed {
+                for row in &batch.rows {
+                    let position = EmitterRecordPosition {
+                        batch_index: batch.batch_index,
+                        row_index: *row,
+                    };
+                    let choice = match plan.next() {
+                        Some(choice) => choice % 3,
+                        None => 0,
+                    };
+                    if choice == 2 {
+                        rejected.push(RejectedEmitterMember::invalid(
+                            position,
+                            Timestamp::from_unix_nanos(1),
+                            format!("refused {row}"),
+                            [],
+                        ));
+                        continue;
+                    }
+                    if choice == 0
+                        && let Some(open) = requests.last_mut()
+                    {
+                        open.members.push(position);
+                        continue;
+                    }
+                    let body = format!("request {}", requests.len()).into_bytes();
+                    requests.push(PreparedRowRequest {
+                        members: vec![position],
+                        body,
+                    });
                 }
-                if choice == 0
-                    && let Some(open) = requests.last_mut()
-                {
-                    open.members.push(position);
-                    continue;
-                }
-                let body = format!("request {}", requests.len()).into_bytes();
-                requests.push(PreparedRowRequest {
-                    members: vec![position],
-                    body,
-                });
             }
             for defect in &self.defects {
-                defect.apply(&mut requests, &mut rejected, batch_index, selected);
+                defect.apply(&mut requests, &mut rejected, handed);
             }
             RowRequestPreparation { requests, rejected }
         }
     }
 
-    /// The selected rows a preparation has answered for, in the order the reference reads them.
-    struct AnsweredRows<'a> {
-        batch_index: usize,
-        selected: &'a [usize],
-        answered: Vec<bool>,
-    }
+    /// The rows handed over, each with whether the reference has read an answer for it.
+    struct AnsweredRows(BTreeMap<EmitterRecordPosition, bool>);
 
-    impl<'a> AnsweredRows<'a> {
-        fn new(batch_index: usize, selected: &'a [usize]) -> Self {
-            Self {
-                batch_index,
-                selected,
-                answered: vec![false; selected.len()],
+    impl AnsweredRows {
+        fn new(handed: &[HandedBatch]) -> Self {
+            let mut rows = BTreeMap::new();
+            for batch in handed {
+                for row in &batch.rows {
+                    rows.insert(
+                        EmitterRecordPosition {
+                            batch_index: batch.batch_index,
+                            row_index: *row,
+                        },
+                        false,
+                    );
+                }
             }
+            Self(rows)
         }
 
         /// Answers for the row at `position`, or names how answering for it breaks the contract.
         fn answer(&mut self, position: EmitterRecordPosition) -> Option<RowPreparationViolation> {
-            let unselected = RowPreparationViolation::Unselected {
-                batch: position.batch_index,
-                row: position.row_index,
+            let batch = position.batch_index;
+            let row = position.row_index;
+            let Some(answered) = self.0.get_mut(&position) else {
+                return Some(RowPreparationViolation::Unselected { batch, row });
             };
-            if position.batch_index != self.batch_index {
-                return Some(unselected);
+            if *answered {
+                return Some(RowPreparationViolation::AnsweredTwice { batch, row });
             }
-            let Ok(slot) = self.selected.binary_search(&position.row_index) else {
-                return Some(unselected);
-            };
-            if self.answered[slot] {
-                return Some(RowPreparationViolation::AnsweredTwice {
-                    row: position.row_index,
-                });
-            }
-            self.answered[slot] = true;
+            *answered = true;
             None
         }
 
         /// The violation of leaving selected rows unanswered, when any are.
         fn unanswered(&self) -> Option<RowPreparationViolation> {
-            let unanswered = self.answered.iter().filter(|answered| !**answered).count();
+            let unanswered = self.0.values().filter(|answered| !**answered).count();
             if unanswered == 0 {
                 return None;
             }
             Some(RowPreparationViolation::Unanswered {
                 unanswered,
-                rows: self.selected.len(),
+                rows: self.0.len(),
             })
         }
     }
@@ -2144,10 +2211,9 @@ mod tests {
     /// and then the refusals are read, before the rows left unanswered are counted.
     fn reference_violation(
         preparation: &RowRequestPreparation,
-        batch_index: usize,
-        selected: &[usize],
+        handed: &[HandedBatch],
     ) -> Option<RowPreparationViolation> {
-        let mut answered = AnsweredRows::new(batch_index, selected);
+        let mut answered = AnsweredRows::new(handed);
         let mut previous: Option<EmitterRecordPosition> = None;
         for request in &preparation.requests {
             if request.members.is_empty() {
@@ -2161,6 +2227,7 @@ mod tests {
                     && *member < previous
                 {
                     return Some(RowPreparationViolation::OutOfOrder {
+                        batch: member.batch_index,
                         row: member.row_index,
                     });
                 }
@@ -2175,9 +2242,46 @@ mod tests {
         answered.unanswered()
     }
 
-    /// A row request emitter's preparation is kept, request by request and byte for byte, exactly
-    /// when every selected row is a member of one request or refused, no request is empty and the
-    /// members follow source order; otherwise it fails with the first violation and no retry.
+    /// Checks `preparation` as the host does: that of one batch as a row request emitter's, whose
+    /// requests it keeps as they are, and that of a longer run as a row write emitter's.
+    fn checked_refusals(
+        preparation: RowRequestPreparation,
+        handed: &[HandedBatch],
+    ) -> EmitterRuntimeResult<Vec<RejectedEmitterRecord>> {
+        if let [batch] = handed {
+            let mut requests = Vec::with_capacity(preparation.requests.len());
+            for request in &preparation.requests {
+                requests.push((request.members.clone(), request.body.clone()));
+            }
+            let occurred_at = Timestamp::from_unix_nanos(30);
+            let checked = CheckedPreparation::check(
+                preparation,
+                batch.batch_index,
+                &batch.rows,
+                occurred_at,
+            )?;
+            let mut kept = Vec::with_capacity(checked.requests.len());
+            for request in checked.requests {
+                assert_eq!(request.occurred_at, occurred_at);
+                kept.push((request.members, request.content.body));
+            }
+            assert_eq!(kept, requests);
+            return Ok(checked.rejected);
+        }
+        let mut answers = PreparedRowAnswers::default();
+        for batch in handed {
+            answers.hand_over(batch.batch_index, &batch.rows);
+        }
+        for request in &preparation.requests {
+            answers.carry(&request.members)?;
+        }
+        answers.refuse_and_finish(preparation.rejected)
+    }
+
+    /// A preparation of one batch or of a run of them is kept, request by request and byte for
+    /// byte, exactly when every row handed over is a member of one request or refused, no request is
+    /// empty and the members follow source order; otherwise it fails with the first violation and
+    /// no retry.
     #[test]
     fn bolero_preparations_are_kept_exactly_when_every_row_is_answered_once_in_order() {
         bolero::check!()
@@ -2185,48 +2289,30 @@ mod tests {
             .with_max_len(256)
             .with_type::<PreparationCase>()
             .for_each(|case| {
-                let selected = case.selected();
-                let batch_index = case.batch_index();
-                let preparation = case.preparation(&selected);
-                let expected = reference_violation(&preparation, batch_index, &selected);
-                let requests = preparation
-                    .requests
-                    .iter()
-                    .map(|request| (request.members.clone(), request.body.clone()))
-                    .collect::<Vec<_>>();
+                let handed = case.handed();
+                let preparation = case.preparation(&handed);
+                let expected = reference_violation(&preparation, &handed);
                 let refusals = preparation
                     .rejected
                     .iter()
                     .map(|refusal| (refusal.id, refusal.error.message.clone()))
                     .collect::<Vec<_>>();
-                let occurred_at = Timestamp::from_unix_nanos(30);
-                let checked =
-                    CheckedPreparation::check(preparation, batch_index, &selected, occurred_at);
-                match (checked, expected) {
+                match (checked_refusals(preparation, &handed), expected) {
                     (Ok(checked), None) => {
-                        let kept = checked
-                            .requests
-                            .iter()
-                            .map(|request| (request.members.clone(), request.content.body.clone()))
-                            .collect::<Vec<_>>();
-                        assert_eq!(kept, requests);
-                        for request in &checked.requests {
-                            assert_eq!(request.occurred_at, occurred_at);
-                        }
-                        let mut kept_refusals = Vec::with_capacity(checked.rejected.len());
-                        for refusal in &checked.rejected {
+                        let mut kept = Vec::with_capacity(checked.len());
+                        for refusal in &checked {
                             let error = refusal
                                 .structured_error()
                                 .assured("a refused row keeps the emitter's error");
-                            kept_refusals.push((refusal.position, error.message.clone()));
+                            kept.push((refusal.position, error.message.clone()));
                         }
-                        assert_eq!(kept_refusals, refusals);
+                        assert_eq!(kept, refusals);
                     }
                     (Err(error), Some(violation)) => {
                         assert_eq!(
                             *error.current_context(),
                             EmitterRuntimeError::RowPreparation {
-                                batch_index,
+                                batch_index: handed[0].batch_index,
                                 violation,
                             }
                         );
