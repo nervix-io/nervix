@@ -296,9 +296,9 @@ impl BigQueryTableEmitter {
 
     /// Marks remaining unattempted writes `NotWritten` unless they were already sent ambiguously
     /// on an earlier attempt.
-    fn mark_remaining_not_written<'a>(
+    fn mark_remaining_not_written(
         &self,
-        remaining: impl Iterator<Item = EmitterRowWrite<'a>>,
+        remaining: std::vec::IntoIter<EmitterRowWrite<'_>>,
         outcome: &mut RowWriteOutcome,
     ) {
         for write in remaining {

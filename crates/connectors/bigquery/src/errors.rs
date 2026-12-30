@@ -18,8 +18,6 @@
     )
 )]
 
-use std::collections::BTreeSet;
-
 use googleapis_tonic_google_cloud_bigquery_storage_v1::google::cloud::bigquery::storage::v1::{
     RowError, row_error::RowErrorCode,
 };
@@ -344,14 +342,13 @@ pub(crate) fn validate_row_errors(
     if row_errors.is_empty() {
         return None;
     }
-    let mut seen = BTreeSet::new();
+    let mut seen = vec![false; batch_len];
     let mut validated = Vec::with_capacity(row_errors.len());
     for err in row_errors {
         let index = usize::try_from(err.index).ok()?;
-        if index >= batch_len {
-            return None;
-        }
-        if seen.insert(index) {
+        let slot = seen.get_mut(index)?;
+        if !*slot {
+            *slot = true;
             validated.push(ValidatedRowRejection {
                 index,
                 code: row_error_code(err),
@@ -367,6 +364,8 @@ pub(crate) fn validate_row_errors(
     nervix::layer(harness, reason = "tests BigQuery REST and gRPC error classification")
 )]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
@@ -529,17 +528,17 @@ mod kani_proofs {
             },
         ];
         let result = validate_row_errors(&errors, batch_len);
-        let valid0 = idx0 >= 0 && (idx0 as usize) < batch_len;
-        let valid1 = idx1 >= 0 && (idx1 as usize) < batch_len;
-        if valid0 && valid1 {
-            let parsed = result.expect("in-bounds indices must succeed");
-            if idx0 == idx1 {
+        let parsed0 = usize::try_from(idx0).ok().filter(|&i| i < batch_len);
+        let parsed1 = usize::try_from(idx1).ok().filter(|&i| i < batch_len);
+        if let (Some(u0), Some(u1)) = (parsed0, parsed1) {
+            let parsed = result.as_ref().expect("in-bounds indices must succeed");
+            if u0 == u1 {
                 assert_eq!(parsed.len(), 1);
-                assert_eq!(parsed[0].index, idx0 as usize);
+                assert_eq!(parsed[0].index, u0);
             } else {
                 assert_eq!(parsed.len(), 2);
-                assert_eq!(parsed[0].index, idx0 as usize);
-                assert_eq!(parsed[1].index, idx1 as usize);
+                assert_eq!(parsed[0].index, u0);
+                assert_eq!(parsed[1].index, u1);
             }
         } else {
             assert!(result.is_none());
@@ -554,7 +553,7 @@ mod kani_proofs {
         );
         kani::cover!(idx0 < 0 && result.is_none(), "negative index rejected");
         kani::cover!(
-            idx0 >= 0 && (idx0 as usize) >= batch_len && result.is_none(),
+            parsed0.is_none() && idx0 >= 0 && result.is_none(),
             "out-of-range index rejected"
         );
     }

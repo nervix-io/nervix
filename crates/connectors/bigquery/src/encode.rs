@@ -855,7 +855,10 @@ mod tests {
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::{FirstRequestSizer, encoded_len_varint_u64, length_delimited_field_bytes};
+    use arch_into::ArchInto as _;
+    use prost::encoding;
+
+    use super::FirstRequestSizer;
 
     #[kani::proof]
     fn first_request_sizer_length_arithmetic_is_monotonic_and_overflow_free() {
@@ -863,9 +866,15 @@ mod kani_proofs {
         let row_len_b: usize = kani::any();
         kani::assume(row_len_a <= 20_000_000);
         kani::assume(row_len_b <= 20_000_000);
+        let write_stream_envelope_bytes: u64 = kani::any();
+        let writer_schema_field_bytes: u64 = kani::any();
+        kani::assume(write_stream_envelope_bytes <= 1_024);
+        kani::assume(writer_schema_field_bytes <= 65_536);
+
         let entry_a = FirstRequestSizer::row_entry_bytes(row_len_a);
         let entry_b = FirstRequestSizer::row_entry_bytes(row_len_b);
-        assert!(entry_a > row_len_a as u64);
+        let raw_a: u64 = row_len_a.arch_into();
+        assert!(entry_a > raw_a);
         if row_len_a <= row_len_b {
             assert!(entry_a <= entry_b);
         }
@@ -873,9 +882,17 @@ mod kani_proofs {
             .checked_add(entry_b)
             .expect("bounded row entries fit u64");
         assert!(inner_ab >= entry_a);
-        let proto_rows = length_delimited_field_bytes(1, inner_ab);
-        assert!(proto_rows >= inner_ab);
-        assert!(encoded_len_varint_u64(inner_ab) >= 1);
+
+        let sizer = FirstRequestSizer {
+            write_stream_envelope_bytes,
+            writer_schema_field_bytes,
+        };
+        let total_a = sizer.measure_with_rows_inner_bytes(entry_a);
+        let total_ab = sizer.measure_with_rows_inner_bytes(inner_ab);
+        assert!(total_a > entry_a);
+        assert!(total_ab >= total_a);
+        assert!(encoding::encoded_len_varint(inner_ab) >= 1);
+
         kani::cover!(row_len_a == 0, "empty encoded row");
         kani::cover!(row_len_a == 128, "two-byte varint boundary");
         kani::cover!(row_len_a == 16_384, "three-byte varint boundary");
