@@ -8184,6 +8184,13 @@ tables before the graph is installed.
 **Placement.** On three nodes, `RELOCATE` places both emitters on `node-3` and the relay on
 `node-2`, and the posts reach `node-1` and `node-2`. On one node everything runs on `node-1`.
 
+**The limits.** Before it installs the graph, the run raises `ENTITY_GATE_DEADLINE` and
+`DOMAIN_DRAIN_TIMEOUT` to 120 seconds. A move or another change waits until the records in motion
+are in both tables. Up to sixteen records are in motion, and each `overdue` insert holds the only
+request place for five seconds, so this can take longer than the 30 seconds that both limits have by
+default. A change that reaches its limit fails and changes nothing, and the run would report that as
+`statement-refused`. A `STOP` waits without a limit.
+
 **The client.** `endpoint-client.py posts` runs in the pinned Python image, with sixteen workers. A
 worker posts one record, waits up to ten minutes for the answer, pauses for 50 ms and posts the next
 one. No record is posted twice, so each answer is the endpoint's verdict on its record, and a second
@@ -8273,8 +8280,8 @@ one, not the lines themselves.
 
 **Evidence.** `snowflake-appends/` keeps the following:
 
-- the start of the destination, the graph's installation, and the descriptions of the emitters and
-  the client
+- the start of the destination, the raised limits, the graph's installation, and the descriptions of
+  the emitters and the client
 - the front's ledger of requests in `front.ndjson` and its summary in `writes.json`
 - the client's ledger of posts in `posts.ndjson` and its summary in `answers.json`
 - every planned step in `steps.ndjson`, with the answers of the CLI in `statements/` and the node's
@@ -10092,10 +10099,10 @@ A few soak entries need explanation:
   with an access token and append checked batches to an existing
   table](https://app.clickup.com/t/1k5v1m79dcg), on one node and on three, so an emitter that loses,
   repeats or misreports a record while Snowflake's answers break and its graph changes cannot return
-  unnoticed. They join soak shards 8 and 11 with 12 and 15 minutes. On a developer worker shared with
-  other builds, a run on three nodes against a release image of the emitter took just under twelve
-  minutes, about six of them the verifier self-check, which a suite runs once for every entry. The
-  first runs on the CI worker measure them again.
+  unnoticed. They join soak shards 8 and 11 with 12 and 15 minutes. On a developer worker, runs
+  against a release image of the emitter took under three minutes on one node and under seven on
+  three, without the verifier self-check, which a suite runs once for every entry. The first runs on
+  the CI worker measure them again.
 - **`full-staging-1` and `full-staging-3`.** The chaos reproduction of [Primitives: Decide whether
   the snapshot staging quota, interconnect request subquotas, a peer's incoming queue and the client
   producer budget wait or refuse when full](https://app.clickup.com/t/86bd5y0r2), on one node and on

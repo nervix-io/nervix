@@ -280,6 +280,16 @@ snowflake_appends_placed "${tmp_dir}" nervix-3 || fail 'two emitters that are re
 printf 'emitter\nowner: node-3\nstatus: PENDING\n' >"${tmp_dir}/describe.txt"
 ! snowflake_appends_placed "${tmp_dir}" nervix-3 || fail 'an emitter that is not ready counts as placed'
 
+cli_command() {
+    printf '%s\n' "$1" >>"${tmp_dir}/cluster-statements.txt"
+}
+snowflake_appends_raise_limits "${tmp_dir}"
+[[ "$(<"${tmp_dir}/cluster-statements.txt")" == \
+    'ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 120s, DOMAIN_DRAIN_TIMEOUT = 120s;' ]] \
+    || fail 'a change does not get the time that the records in motion can take'
+((snowflake_appends_statement_bound > ${snowflake_appends_change_limit%s})) \
+    || fail 'the run gives up on a change before the change gives up on the records in motion'
+
 # --- The summary of the inserts ------------------------------------------------------------------
 
 endpoint_statement_read_ledger() {
