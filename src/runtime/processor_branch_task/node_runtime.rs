@@ -158,12 +158,7 @@ impl PreparedUnitRelays {
         inputs: Vec<(RelayName, RelayBranchReaders)>,
         shutdown_rx: &watch::Receiver<bool>,
     ) -> Self {
-        let quiesce_counters = nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "task startup installs and retains the exact node quiesce counters before processing \
-             input",
-            runtime_handle.unit_quiesce_counters(domain, template.owner.clone())
-        );
+        let quiesce_counters = runtime_handle.unit_quiesce_counters(domain, template.owner.clone());
         let question = template.parametrizer.as_ref().map(|parametrizer| {
             Arc::new(BranchQuestion {
                 runtime: runtime_handle.clone(),
@@ -173,11 +168,7 @@ impl PreparedUnitRelays {
                 partition_transition: template.partition_transition.clone(),
             })
         });
-        let relays = Arc::new(nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "a processor unit binds its relays once, as it starts",
-            UnitRelays::new(inputs, quiesce_counters.clone(), question)
-        ));
+        let relays = Arc::new(UnitRelays::new(inputs, quiesce_counters.clone(), question));
         Self {
             quiesce_counters,
             relays,
@@ -186,6 +177,7 @@ impl PreparedUnitRelays {
 }
 
 /// Run one processor unit from `start`.
+#[cfg(test)]
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -1940,9 +1932,14 @@ fn answer_taken_over_check(
     let status = if taken {
         nervix_interconnect::PartitionKeyTakeover::Taken
     } else if moves.is_moving_fingerprint(fingerprint)
-        || view
-            .opening
-            .is_some_and(|opening| opening.matches_fingerprint(fingerprint))
+        || view.opening.is_some_and(|opening| {
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "inspecting the fingerprint of an already-started branch opening is a bounded \
+                 field read",
+                opening.matches_fingerprint(fingerprint)
+            )
+        })
     {
         nervix_interconnect::PartitionKeyTakeover::Claiming
     } else {

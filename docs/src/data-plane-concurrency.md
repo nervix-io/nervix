@@ -6923,21 +6923,18 @@ the same way.
 
 **A batch another node routed here.** An owner on another node goes on routing batches here until
 its node applies the change too. A part that stops in a stage takes none of them any more, and its
-replacement may start only at the end of the swap. So a relay has a routed gate as well. A routed
-batch takes a permit of it, and waits for room at the relay's readers under that permit
-(`RelayBoundaryServices::dispatch_routed_message`). When the gate closes, the batch gives up both,
-so the swap waits for no reader. Once the gate is open again, the batch selects the readers anew. It
-goes to the replacement, also when that one reads in the other mode, or to the former reader when
-the swap failed, and readers that have it already do not get it twice. The node admitted the batch
-before it handed it on, so only the next batch of the same branch from the same node waits behind
-it.
+replacement may start only at the end of the swap. A routed delivery acquires its place in the
+branch's part before taking the relay's gate permits, and releases no gate permit across a wait, so
+closing the hold never deadlocks with a reader or with another node's swap. If the relay's hold is
+closed when the routed batch tries to publish, it keeps its turn and waits until the hold opens
+again, then selects the current local readers (going to the replacement, including across a mode
+change, or back to the former reader if the swap failed) without delivering twice or refusing an
+accepted batch.
 
-One case still refuses. A batch routed into one partition also meets that partition's gate, which
-the first step closes, before the owners here have handed on. It fails its record ACKs instead of
-waiting, because two nodes that swap at once would otherwise wait for each other. Carrying such a
-batch through the hold is the relay channel's work in [Relay Capacity
-02](https://app.clickup.com/t/86bd1z226) and [Graceful Lifecycle
-02](https://app.clickup.com/t/86bd1jrhf).
+A delivery into a relay partition whose owner leaves this node or whose partition count changes is
+handled by the same hold order rather than refused while a swap runs. Only a node that missed a
+partition-count change and still holds a batch whose key belongs to another partition refuses that
+batch, which [Graceful Lifecycle 02](https://app.clickup.com/t/86bd1jrhf) tracks.
 
 **A processor that ends.** A processor could be told to end at once, since it delivers what it holds
 before it does. But a relay further down can be full because a reader takes nothing from it. The
@@ -7019,12 +7016,9 @@ So no two nodes wait for each other with what leaving owners, stopping parts and
 on. A node that missed the change before this one still runs an older schedule, and goes through the
 stages of that one.
 
-One kind of delivery is outside this order. A producer that delivers to the owner of a relay on
-another node keeps its own node's permit until that owner admits the batch, as above. The owner may
-be waiting for its own node's hold of the relay, or for room behind it, while that node waits at a
-fence for a batch of the first one. Then neither fence completes, one of the two swaps fails at the
-gate's deadline and is tried again, and nothing is lost. It ends once a producer waits for its turn
-before it takes a permit, which [Relay Capacity 02](https://app.clickup.com/t/86bd1z226) brings.
+Because every producer and routed delivery waits for its branch turn before taking any gate permit
+and never holds a permit across a wait, two nodes that swap at once no longer wait on each other's
+fences through a waiting producer or routed batch.
 
 A part also asks the owner of its partition about the branch of each batch, and the change can be
 what replaces that owner. The node installs the next owner before it holds or stops anything, so the

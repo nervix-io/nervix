@@ -91,6 +91,7 @@ pub(in crate::runtime) enum RelayHold {
     /// Those, and the batches the relay's owner on another node sends to readers here, because this
     /// node is replacing those readers. Reads of materialized state stay open until a state-read
     /// hold closes them.
+    #[cfg(test)]
     EntriesAndArrivals,
     /// Only batches the relay's owner on another node sends to readers here.
     Arrivals,
@@ -142,6 +143,7 @@ impl RelayGates {
                 deadline,
                 reason,
             )],
+            #[cfg(test)]
             RelayHold::EntriesAndArrivals => {
                 let entries =
                     RelayDispatchGateLease::engage(self.entries.clone(), deadline, reason);

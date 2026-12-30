@@ -184,6 +184,7 @@ enum ReasonFurtherDown {
 }
 
 impl RelayFurtherDown {
+    #[cfg(test)]
     fn new(relay: RelayName, transit: Arc<RelayTransit>, now: Instant) -> Self {
         Self::with_unread(relay, transit, None, now)
     }
@@ -195,7 +196,10 @@ impl RelayFurtherDown {
         now: Instant,
     ) -> Self {
         let standing = transit.standing();
-        let unread_count = unread.as_ref().map_or(0, |count| count.read());
+        let unread_count = match unread.as_ref() {
+            Some(count) => count.read(),
+            None => 0,
+        };
         let waiting = standing.has_batches_waiting() || unread_count > 0;
         Self {
             relay,
@@ -215,7 +219,10 @@ impl RelayFurtherDown {
 
     fn look_again_with(&mut self, now: Instant, unread_moved: bool) {
         let standing = self.transit.standing();
-        let unread_count = self.unread.as_ref().map_or(0, |count| count.read());
+        let unread_count = match self.unread.as_ref() {
+            Some(count) => count.read(),
+            None => 0,
+        };
         if standing.let_a_batch_through_since(self.standing)
             || unread_moved
             || unread_count < self.unread_count

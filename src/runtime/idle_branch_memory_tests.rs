@@ -1,7 +1,7 @@
 //! Allocation bounds and held-memory accounting tests for idle parametrized branches.
 //!
 //! Layer: test harness.
-//! - **Owns.** Verifying over production owners (`RuntimeMetrics`, `RelayOwnerTask`,
+//! - **Owns.** Verifying over production owners (`RuntimeMetrics`, `RelayUnit`/`RelayPart`,
 //!   `PreparedProcessorBranch`/`ProcessorBranchTask`, `ParametrizerPartition`) that an idle
 //!   parametrized branch stays small, counts on `HeldMemoryHolder::Branches` and the node total,
 //!   and releases its held bytes once the branch or domain ends.
@@ -58,8 +58,8 @@ const MAX_IDLE_BRANCH_METRICS_BYTES: u64 = 24 * 1024;
 /// per-branch metric series. Before compact histogram buckets, this allocated ~598 KiB/branch.
 const MAX_FIRST_OBSERVATION_METRICS_BYTES: u64 = 4 * 1024;
 
-/// Upper bound on live allocated bytes per idle branch in one `RelayOwnerTask` (including its
-/// per-branch relay metric series). Before the fix, this cost ~118 KiB/branch.
+/// Upper bound on live allocated bytes per idle branch in one `RelayUnit`/`RelayPart` (including
+/// its per-branch relay metric series). Before the fix, this cost ~118 KiB/branch.
 const MAX_IDLE_RELAY_OWNER_BRANCH_BYTES: u64 = 8 * 1024;
 
 /// Upper bound on live allocated bytes per idle branch in one junction `ProcessorBranchTask`

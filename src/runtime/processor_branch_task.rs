@@ -703,7 +703,9 @@ mod waiting_input;
 pub(super) use branch_inputs::{BranchIntake, ReadingOffer, UnitRelays};
 use branch_inputs::{FoundInput, HandOn, WaitingCut};
 use branch_question::{BatchBranch, BranchQuestion};
-pub(super) use node_runtime::{ProcessorUnitStart, run_processor_unit};
+pub(super) use node_runtime::ProcessorUnitStart;
+#[cfg(test)]
+pub(super) use node_runtime::run_processor_unit;
 pub(super) use prepared_branch::{
     PreparedProcessorBranch, ProcessorBranchLifetime, spawn_processor_branch_task,
 };

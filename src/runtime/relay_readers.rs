@@ -419,6 +419,7 @@ impl UnreadBatches {
         Some((unread.take(), work))
     }
 
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(super) fn poll_take(
         &self,
         cx: &std::task::Context<'_>,
@@ -428,6 +429,7 @@ impl UnreadBatches {
             .map(|unread| unread.map(UnreadBatch::take))
     }
 
+    #[cfg(test)]
     pub(super) fn try_take(&self) -> RelayTryRecv<RelayRecordBatch> {
         match self.0.try_next() {
             Next::Item(unread) => RelayTryRecv::Batch(unread.take()),

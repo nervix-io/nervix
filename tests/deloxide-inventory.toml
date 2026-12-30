@@ -9123,32 +9123,6 @@ workloads = [
 ]
 
 [[owner]]
-gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads reach the partition service's tracked structure lock as relay parts bind, release, visit and end across partition views; Shuttle checks in src/runtime/relay_binding_shuttle_tests.rs also cover concurrent bindings, replacements and teardown."
-path = "src/runtime/parametrizer_partition/relay_parts.rs"
-workloads = [
-  "scenario.processor-partitions-deduplicator",
-  "stress.processor-partitions-deduplicator",
-  "scenario.processor-partitions-window",
-  "stress.processor-partitions-window",
-  "scenario.branch-state-resume",
-  "stress.branch-state-resume",
-  "scenario.inherited-count-agreement",
-  "stress.inherited-count-agreement",
-]
-
-[[owner]]
-gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads reach the partition service's tracked deciding and structure locks when applying branch decisions, full tables and service handovers; each guard stays synchronous and never crosses an await."
-path = "src/runtime/parametrizer_partition/view_decisions.rs"
-workloads = [
-  "scenario.branch-state-resume",
-  "stress.branch-state-resume",
-  "scenario.inherited-count-agreement",
-  "stress.inherited-count-agreement",
-  "scenario.processor-partitions-deduplicator",
-  "stress.processor-partitions-deduplicator",
-]
-
-[[owner]]
 gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed processor workloads reach each branch's tracked latest-input lock as branch tasks record input and units snapshot lifecycle activity; Shuttle checks in src/runtime/processor_branch_activity_shuttle_tests.rs also cover lock ordering with lifecycle revision reads."
 path = "src/runtime/processor_branch_activity.rs"
 workloads = [
