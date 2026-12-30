@@ -1778,6 +1778,7 @@ pub(super) async fn route_row_error(
                 context
                     .runtime
                     .handle_structured_message_error(MessageErrorHandling {
+                        executor: &context.executor,
                         routing: Some(&context.routing.load()),
                         domain: &context.domain,
                         node_kind: ModelKind::Emitter,

@@ -161,6 +161,7 @@ use crate::{
     ConfiguredFaultInjection, cluster,
     emitter_execution_plan::{EmitterExecutionPlan, EmitterOrderingGroupPlan, EmitterRoutePlan},
     emitter_start_plan::*,
+    memory_accounts::MemoryAccounts,
     metrics::{
         BatchMetricsHandle, BranchEvictionReason, ClientIngestorSeries, EmitterAttemptOperation,
         EmitterAttemptOutcome, EmitterFinishOutcome, EmitterInteractionMetrics, EmitterOpenOutcome,
@@ -241,6 +242,7 @@ mod described_copies;
 mod domain_clock;
 mod domain_drain;
 mod domain_execution;
+mod domain_holdings;
 mod domain_rebuild;
 mod domain_rest;
 mod domain_stop;
@@ -454,7 +456,7 @@ mod state_assignment;
 pub(crate) mod state_change;
 mod state_checkpoint_transfer;
 mod state_count;
-pub(crate) mod state_memory;
+mod state_memory;
 mod state_replication;
 mod state_snapshot_exchange;
 mod state_snapshot_transfer;
@@ -1185,6 +1187,7 @@ pub mod subscription_predicate_capability_compile_tests {
 /// What the data plane exposes. Everything else this module and its submodules declare is
 /// `pub(in crate::runtime)` or narrower, so the layers above reach the runtime only through the
 /// names below.
+pub(crate) use domain_holdings::{HeldMemorySample, SampledDomains};
 pub(crate) use entity_gate::{
     DomainAlterGuard, DomainDrainStatus, EmitterPublishingDrainState, EmitterPublishingDrainStatus,
     EntityDrainStatus, EntityGateLease, EntityGateOperationError, HeldEntityDrain, OwnershipHold,

@@ -7299,6 +7299,7 @@ dependencies = [
  "cc",
  "magnus",
  "meticulous",
+ "nervix-arbitrary",
  "nervix-client-core",
  "nervix-client-host",
  "nervix-models",

@@ -1321,8 +1321,7 @@ pub(super) struct EmitterPreparedPayloads {
 impl EmitterPreparedPayloads {
     fn observed(context: &EmitterConnectorContext) -> Self {
         let held = context
-            .runtime
-            .executor()
+            .executor
             .held_memory()
             .line(nervix_models::HeldMemoryHolder::Emitters);
         Self {

@@ -15,6 +15,8 @@ mod broken_transfer;
 mod credential_reload;
 #[path = "whole_nodes_turmoil/delayed_answer.rs"]
 mod delayed_answer;
+#[path = "whole_nodes_turmoil/domain_memory.rs"]
+mod domain_memory;
 #[path = "whole_nodes_turmoil/domain_sync.rs"]
 mod domain_sync;
 #[path = "whole_nodes_turmoil/guest_replica.rs"]
@@ -1187,6 +1189,23 @@ fn whole_nodes_count_every_live_branch_or_name_the_partitions_nobody_counted() {
     });
 }
 
+#[test]
+fn whole_nodes_add_up_what_a_domain_holds_or_name_the_server_they_miss() {
+    Scenario {
+        name: "what a domain holds is added up from current answers or names the server it misses",
+        fault_plan: "hold the link between the node that describes the domain and a server that \
+                     keeps rows for it, release it, crash that server after it answered one \
+                     question that still waits for the leader and before it answers another, and \
+                     restart it with its own files before the leader answers",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::DomainMemory)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -1260,6 +1279,7 @@ enum Check {
     ReplannedCommit,
     MemoryReading,
     BranchCounts,
+    DomainMemory,
 }
 
 impl Check {
@@ -1632,7 +1652,8 @@ impl Fixture {
             | Check::Handover(_)
             | Check::ReplannedCommit
             | Check::MemoryReading
-            | Check::BranchCounts => run.simulate_with_control(setup, move |simulation| {
+            | Check::BranchCounts
+            | Check::DomainMemory => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -2174,6 +2195,16 @@ async fn exercise(
         Check::BranchCounts => {
             let sessions = [&first, &second, &third];
             return branch_counts::branch_count_plan(trace, sessions, &faults, &leader).await;
+        }
+        Check::DomainMemory => {
+            return domain_memory::domain_memory_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
         }
         Check::ClockAttachment(fault) => {
             return clock_attachment_plan(

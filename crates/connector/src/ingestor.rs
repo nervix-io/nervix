@@ -37,7 +37,7 @@ use bytes::Bytes;
 use error_stack::Report;
 use nervix_dns::DnsResolver;
 use nervix_execution::{Executor, HeldLine};
-use nervix_models::{ConnectorOutcome, PositionClass, Timestamp};
+use nervix_models::{BufferName, ConnectorOutcome, PositionClass, Timestamp};
 use nervix_primitives::{
     sync::{Arc, CancellationToken},
     time::Instant,
@@ -1302,8 +1302,16 @@ pub trait IngestorHostServices: crate::ConnectorEventProvider + Send + Sync + 's
     fn report_error(&self, message: String);
     /// The node's bounded executor.
     fn executor(&self) -> Executor;
-    /// The ingest figure that counts buffers owned by this connector while it holds them.
-    fn held_buffer_line(&self) -> Option<HeldLine> {
+    /// The line that counts what the connector holds in `buffer`, or `None` on a host that counts
+    /// nothing.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes the line of each buffer it measures once, when it opens"
+        )
+    )]
+    fn held_buffer_line(&self, _buffer: BufferName) -> Option<HeldLine> {
         None
     }
     /// The node's resolver, or `None` on a node that runs without one.
@@ -1431,13 +1439,16 @@ impl IngestorHost {
         self.inner.services.executor()
     }
 
-    /// Resolve a handle to count the connector's buffers for the lifetime of this instance.
+    /// The line in which the connector counts what `buffer` holds, for the lifetime of this
+    /// instance. The connector takes one for each buffer its entity declares as
+    /// [`Measured`](nervix_models::BufferCounting::Measured), when it opens, so a report shows each
+    /// of them by itself.
     #[cfg_attr(
         nervix_lint,
         nervix::host_service(executor, reason = "reports owned buffers through the node executor")
     )]
-    pub fn held_buffer_line(&self) -> Option<HeldLine> {
-        self.inner.services.held_buffer_line()
+    pub fn held_buffer_line(&self, buffer: BufferName) -> Option<HeldLine> {
+        self.inner.services.held_buffer_line(buffer)
     }
 
     /// The node's resolver, through which a connector dials every host it names.

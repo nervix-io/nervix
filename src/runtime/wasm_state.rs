@@ -283,7 +283,7 @@ impl ReplicatedWasmProcessorState {
         assignment: SharedStateAssignment,
         runtime: &Runtime,
     ) -> Self {
-        let line = state_memory::line(runtime.executor());
+        let line = runtime.state_line(&placement.unit_ref());
         let Self {
             saves,
             latest_save_failed,

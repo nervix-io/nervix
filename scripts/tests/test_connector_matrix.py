@@ -38,7 +38,9 @@ def declarations():
             "answers": {"class": "classified",
                         "meaning": "the outcomes the entity declares classify the answers they name"},
             "bounds": {
-                "buffers": [{"holds": "messages prefetched per partition", "bound": "driver default: queued.min.messages 100000; holds the peer back when full"}],
+                "buffers": [{"name": "prefetch_queue", "counting": "not measured",
+                             "holds": "messages prefetched per partition",
+                             "bound": "driver default: queued.min.messages 100000; holds the peer back when full"}],
                 "waits": [{"wait": "connection setup", "bound": "driver default: socket.connection.setup.timeout.ms, 30 s"}],
                 "driver_limits": ["receive.message.max.bytes 100000000"],
                 "deadline_keys": [],
@@ -329,7 +331,8 @@ class ConnectorMatrixTests(unittest.TestCase):
                       "kafka_topic", "ACK SEQUENTIAL ACK TIMEOUT 5s", "unpooled", "driver",
                       "producer reports", "no AMQP or MQTT",
                       "sasl.password", "driver; best effort", "all driver property names", "Reserved keys: `group.id`",
-                      "messages prefetched per partition: driver default: queued.min.messages 100000",
+                      "`prefetch_queue` (not measured): messages prefetched per partition: driver default: "
+                      "queued.min.messages 100000",
                       "receive.message.max.bytes 100000000", "produce request: `timeout_ms`",
                       "`STALLED PEER timeout_ms`", "holds no buffer between its transport",
                       "no client deadline key bounds a wait",

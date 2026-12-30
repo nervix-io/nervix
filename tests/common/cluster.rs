@@ -334,6 +334,21 @@ fn observability_metric_lines(
         .collect()
 }
 
+/// The values of every sample of one family in a scrape whose labels hold every fragment.
+pub(crate) fn observability_samples(
+    body: &str,
+    metric_name: &str,
+    label_fragments: &[String],
+) -> Vec<f64> {
+    let mut samples = Vec::new();
+    for line in observability_metric_lines(body, metric_name, label_fragments) {
+        let sample = parse_prometheus_sample_value(&line)
+            .unwrap_or_else(|| panic!("the exposition has a sample without a value: {line}"));
+        samples.push(sample);
+    }
+    samples
+}
+
 fn observability_metric_has_value(
     body: &str,
     metric_name: &str,

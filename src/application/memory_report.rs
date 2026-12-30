@@ -1,10 +1,10 @@
-//! The lines a command prints for the memory a graph is planned to hold.
+//! The lines a command prints for the memory a graph is planned to hold and the memory it holds.
 //!
 //! Layer: control plane.
-//! - **Owns.** The text of the warnings a plan raises and of the branches and the memory in use
-//!   that are shown beside a plan, and how a command lays out all of them.
-//! - **Depends on.** The vocabulary's plans, assessments, warnings and memory readings with their
-//!   words, and the counts of live branches.
+//! - **Owns.** The text of the warnings a plan raises, and how a command lays out a plan and what
+//!   was counted and measured beside it.
+//! - **Depends on.** The vocabulary's plans, assessments, warnings and domain memory reports with
+//!   their words.
 //! - **Must not know.** How a graph is planned, where a server's memory was read, who counted a
 //!   branch, or which statement prints the lines.
 
@@ -16,15 +16,12 @@
     )
 )]
 
-use std::{collections::BTreeMap, num::NonZeroU64};
+use std::num::NonZeroU64;
 
 use nervix_models::{
-    AwaitingMemory, ByteSize, ClusterNodeName, DomainName, InspectedNodeMemory, MemoryAssessment,
-    MemoryWarnings, NodeMemoryPlanText, NodeShortfall, PlanBasis, ServerShortfall,
+    AwaitingMemory, DomainMemory, DomainMemoryLine, DomainName, MemoryAssessment, MemoryWarnings,
+    NodeMemoryPlanText, NodeShortfall, PlanBasis, ServerShortfall,
 };
-
-use super::domain_memory::{LiveBranchCount, LiveBranches, Uncounted};
-use crate::registry::PlacedMemory;
 
 /// What an operator is warned about for the memory a change is planned to hold.
 pub(in crate::application) struct MemoryWarningText<'warnings> {
@@ -154,6 +151,11 @@ impl MemoryAssessmentText<'_> {
 /// A node's figure and, indented under it, how that comes about.
 fn plan_lines(plan: NodeMemoryPlanText) -> Vec<String> {
     let NodeMemoryPlanText { figure, details } = plan;
+    figure_with_details(figure, details)
+}
+
+/// A figure and, indented under it, what it is made of.
+fn figure_with_details(figure: String, details: Vec<String>) -> Vec<String> {
     let mut lines = vec![figure];
     for detail in details {
         lines.push(format!("  {detail}"));
@@ -161,99 +163,67 @@ fn plan_lines(plan: NodeMemoryPlanText) -> Vec<String> {
     lines
 }
 
-/// The memory a domain's graph is planned to hold, beside the branches that live in it and what its
-/// servers hold now.
+/// What a domain's graph is planned to hold and, apart from it, what was counted and measured of it.
 pub(in crate::application) struct DomainMemoryText<'memory> {
-    pub(in crate::application) placed: &'memory PlacedMemory,
-    /// In order of the parametrizers' names.
-    pub(in crate::application) branches: &'memory [LiveBranches],
-    /// Every server that runs a part of the graph.
-    pub(in crate::application) servers: &'memory BTreeMap<ClusterNodeName, InspectedNodeMemory>,
+    pub(in crate::application) memory: &'memory DomainMemory,
 }
 
 impl DomainMemoryText<'_> {
-    /// The plan of every graph node and what that comes to on each server. Then, apart from it, what
-    /// was counted and measured for this answer.
+    /// The plan of every graph node and what that comes to on each server. Then what was counted
+    /// and measured for this answer: the live branches, what each graph node holds beside its plan,
+    /// what each server holds, and all of them together. No line for a domain without either.
     pub(in crate::application) fn lines(&self) -> Vec<String> {
-        let mut lines = vec!["memory plan:".to_string()];
-        for plan in &self.placed.plans {
-            for line in plan_lines(plan.text()) {
-                lines.push(format!("  {line}"));
+        let DomainMemory {
+            plans,
+            crowded,
+            branches,
+            servers,
+        } = self.memory;
+        if plans.is_empty() && servers.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        if !plans.is_empty() {
+            lines.push("memory plan:".to_string());
+            for plan in plans {
+                lines.extend(
+                    plan_lines(plan.text())
+                        .iter()
+                        .map(|line| format!("  {line}")),
+                );
             }
-        }
-        for parametrizer in &self.placed.crowded {
-            lines.push(format!("  {parametrizer}"));
-        }
-        for server in self.servers.keys() {
-            let planned = self.placed.planned_on(server);
-            lines.push(format!("  server {server}: planned {planned}"));
+            for parametrizer in crowded {
+                lines.push(format!("  {parametrizer}"));
+            }
+            for (server, planned) in self.memory.planned_on_servers() {
+                lines.push(format!("  server {server}: planned {planned}"));
+            }
         }
         lines.push("memory now:".to_string());
-        for branches in self.branches {
-            lines.extend(Self::live_branch_lines(branches));
+        for branches in branches {
+            lines.extend(Self::line_and_details(branches.text()));
         }
-        for (server, memory) in self.servers {
-            lines.push(format!("  server {server}: {}", Self::now_text(memory)));
+        for node in self.memory.graph_nodes() {
+            lines.extend(Self::line_and_details(node.text()));
         }
+        for (server, memory) in servers {
+            let DomainMemoryLine { figure, details } = memory.text();
+            lines.extend(Self::line_and_details(DomainMemoryLine {
+                figure: format!("server {server}: {figure}"),
+                details,
+            }));
+        }
+        lines.push(format!("  {}", self.memory.total_text()));
         lines
     }
 
-    /// How many branches live under a parametrizer and, under it, the partitions nobody counted.
-    fn live_branch_lines(branches: &LiveBranches) -> Vec<String> {
-        let LiveBranches {
-            parametrizer,
-            max_branches,
-            count,
-        } = branches;
-        let mut uncounted_lines = Vec::new();
-        let live = match count {
-            LiveBranchCount::Stopped => "none while the domain is stopped".to_string(),
-            LiveBranchCount::Running { counted, uncounted } => {
-                for (because, partitions) in uncounted {
-                    uncounted_lines.push(Self::uncounted_line(*partitions, because));
-                }
-                if uncounted.is_empty() {
-                    counted.to_string()
-                } else {
-                    format!("at least {counted}")
-                }
-            }
-        };
-        let mut lines = vec![format!(
-            "  live branches of {parametrizer}: {live}, MAX BRANCHES {max_branches}"
-        )];
-        lines.append(&mut uncounted_lines);
-        lines
-    }
-
-    fn uncounted_line(partitions: NonZeroU64, because: &Uncounted) -> String {
-        let one = partitions == NonZeroU64::MIN;
-        let noun = if one { "partition" } else { "partitions" };
-        match because {
-            Uncounted::WithoutServer => format!("    {partitions} {noun} without a server"),
-            Uncounted::Unanswered { server, reason } => {
-                format!("    {partitions} {noun} on {server} not counted: {reason}")
-            }
-            Uncounted::NotInstalled { server } => {
-                let them = if one { "it" } else { "them" };
-                format!(
-                    "    {partitions} {noun} on {server} not counted: {server} has yet to install \
-                     {them}"
-                )
-            }
-        }
-    }
-
-    /// What a server holds for every domain, and the room it has left.
-    fn now_text(memory: &InspectedNodeMemory) -> String {
-        match memory {
-            InspectedNodeMemory::Reported(reading) => format!(
-                "all domains hold {}, room {}",
-                ByteSize(reading.held.total_bytes).rounded_up(),
-                reading.room()
-            ),
-            InspectedNodeMemory::Unavailable { reason } => format!("not known: {reason}"),
-        }
+    /// One line of the section, with its details indented under it.
+    fn line_and_details(line: DomainMemoryLine) -> Vec<String> {
+        let DomainMemoryLine { figure, details } = line;
+        figure_with_details(figure, details)
+            .into_iter()
+            .map(|line| format!("  {line}"))
+            .collect()
     }
 }
 

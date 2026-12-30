@@ -146,6 +146,21 @@ module RubySuite
           NX::MemoryRoomBound::AVAILABLE_RAM => 2,
           NX::MemoryRoomBound::CONTROL_GROUP => 3,
         },
+        NX::PhysicalMemoryClass => {
+          NX::PhysicalMemoryClass::HOST => 1,
+          NX::PhysicalMemoryClass::GPU => 2,
+        },
+        NX::LimitedResource => {
+          NX::LimitedResource::WINDOW_STATE => 1,
+          NX::LimitedResource::CARRIED_STATE => 2,
+          NX::LimitedResource::GUEST_MEMORY => 3,
+          NX::LimitedResource::GUEST_TABLES => 4,
+        },
+        NX::UncountedReason => {
+          NX::UncountedReason::WITHOUT_SERVER => 1,
+          NX::UncountedReason::UNANSWERED => 2,
+          NX::UncountedReason::NOT_INSTALLED => 3,
+        },
         NX::FailureKind => {
           NX::FailureKind::INVALID_ARGUMENT => 1,
           NX::FailureKind::CONNECT => 2,

@@ -33,6 +33,7 @@ mod tables;
 use std::future::Future;
 
 use arrow_schema::FieldRef;
+use nervix_execution::Executor;
 use nervix_interconnect::state_change::{ConfirmedBranchTables, UnitTaskId};
 use nervix_models::{
     BranchKeyPosition, DeduplicatorName, DomainName, DomainNodeRef, DomainNodeUnitRef,
@@ -624,6 +625,13 @@ impl StateChangeUnit {
         }
     }
 
+    /// The executor that works out what a page does to the unit's state. What it holds and the new
+    /// values count for the unit. It admits the work as the node's own, because the work runs
+    /// outside the unit's admitted work.
+    fn executor(&self) -> Executor {
+        self.runtime.executor_for_unit(&self.unit)
+    }
+
     /// Evaluates `condition` over `rows`, outside the unit's admitted work: it may wait for memory
     /// or for processor time as long as the statement does.
     async fn judge<R: RowsToJudge>(
@@ -632,7 +640,8 @@ impl StateChangeUnit {
         rows: &R,
         stop: &CancellationToken,
     ) -> Result<Judgement, PageCut> {
-        let judged = condition.judge(self.runtime.executor(), rows);
+        let executor = self.executor();
+        let judged = condition.judge(&executor, rows);
         match self.until(judged, stop).await? {
             Ok(judged) => Ok(judged),
             Err(judge::ExecutorClosed) => Err(self.cut(stop).await),

@@ -849,12 +849,14 @@ allocation size. The node keeps counting any input and argument allocations pinn
 until the last reference is released. See [Resident memory](state-inspection.md#resident-memory).
 
 `MAX STATE SIZE <bytes>` caps the live state of each branch. It charges retained Arrow
-input and argument allocations, row handles, branch keys, and the reserved capacity of every
-sketch in every active pane. A row that would exceed the cap, or a row whose aggregate arguments
-fail, is refused before it changes the window. The refusal, with operation `window`, is `LIMIT` for
-a row over the cap and `EVALUATION` for a failed argument, and goes to the window processor's own
-[error arms](#errors-before-the-routes), which read the refused row as `input`; a refusal they do
-not handle is reported and the row is not acknowledged. Sketches require this clause and duration
+input and argument allocations, with room to rebuild them after a restart or a move, row handles,
+branch keys, and the reserved capacity of every sketch in every active pane. `DESCRIBE DOMAIN` shows
+[what the fullest branch takes of the cap](memory-planning.md#read-what-a-graph-holds). A row that
+would exceed the cap, or a row whose aggregate arguments fail, is refused before it changes the
+window. The refusal, with operation `window`, is `LIMIT` for a row over the cap and `EVALUATION` for
+a failed argument, and goes to the window processor's own [error arms](#errors-before-the-routes),
+which read the refused row as `input`; a refusal they do not handle is reported and the row is not
+acknowledged. Sketches require this clause and duration
 `WIDTH` and `STEP`. The parametrizer's required `MAX BRANCHES` bounds live sketch state across all
 its partitions to `MAX STATE SIZE * MAX BRANCHES`, and each partition to `MAX STATE SIZE` times its
 share. An unparametrized window has one state.

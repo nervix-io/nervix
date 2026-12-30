@@ -693,7 +693,10 @@ pub(super) fn spawn_hand_on(
 }
 
 /// Starts the owner of relay `orders`, whose boundary on `runtime` is `services`.
-fn start_owner(runtime: &Runtime, services: &Arc<RelayBoundaryServices>) -> RelayOwnerTask {
+pub(super) fn start_owner(
+    runtime: &Runtime,
+    services: &Arc<RelayBoundaryServices>,
+) -> RelayOwnerTask {
     runtime
         .spawn_relay_owner_task(
             &domain("default"),
@@ -706,7 +709,7 @@ fn start_owner(runtime: &Runtime, services: &Arc<RelayBoundaryServices>) -> Rela
 }
 
 /// Hands `batch` to the relay's owner on its own node, as a producer there does.
-async fn enqueue(services: &RelayBoundaryServices, batch: &RelayRecordBatch) {
+pub(super) async fn enqueue(services: &RelayBoundaryServices, batch: &RelayRecordBatch) {
     timeout(
         HANG_GUARD,
         services.enqueue_owner_batch(batch, Unit::SINGLE),
@@ -718,7 +721,7 @@ async fn enqueue(services: &RelayBoundaryServices, batch: &RelayRecordBatch) {
 
 /// Stops the relay's owner as a planned stop does, which waits for the owner to hand on what it
 /// holds.
-async fn stop_gracefully(owner: RelayOwnerTask) {
+pub(super) async fn stop_gracefully(owner: RelayOwnerTask) {
     let stopped = owner.stop(crate::runtime::TaskStopWait::Finish {
         report_after: HANG_GUARD,
     });
@@ -1898,7 +1901,7 @@ async fn an_error_route_fails_only_the_messages_whose_records_the_owner_did_not_
             work: None,
         };
         runtime
-            .buffer_message_error_delivery(&route, &worker, delivery)
+            .buffer_message_error_delivery(runtime.executor(), &route, &worker, delivery)
             .await
             .expect("the route takes the record");
     }

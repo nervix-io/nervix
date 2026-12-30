@@ -66,6 +66,7 @@ pub(super) use swap_handoff::{
 };
 #[path = "relay_boundary_hand_on.rs"]
 mod hand_on;
+pub(super) use hand_on::SubscribedNodes;
 use hand_on::{RelayOwnerBatchHandOn, RelayOwnerDelivery};
 #[path = "relay_boundary_owner_task.rs"]
 mod owner_task;
@@ -653,6 +654,10 @@ pub(super) struct RelayOwnerBranchState {
     /// The relay unit's executor, bound to its quiesce scope, which the owner's deliveries to the
     /// relay's consumers on other nodes reserve through.
     pub(super) executor: Executor,
+    /// What the owner's deliveries to the sessions of other nodes reserve through. It counts for
+    /// the relay unit too, and is admitted as the node's own work is, also while a quiesce holds the
+    /// unit.
+    pub(super) session_executor: Executor,
 }
 
 /// The branch one batch reaching a relay owner belongs to.
@@ -748,7 +753,7 @@ pub(super) fn test_held_memory() -> nervix_execution::HeldMemory {
 }
 
 impl RelayConsumerFanout {
-    /// A relay's fan-out of `capacity` owner places, whose content counts in `held`, the node's
+    /// A relay's fan-out of `capacity` owner places, whose content counts in `held`, the relay's
     /// held memory.
     pub(super) fn new(capacity: NonZeroUsize, held: &nervix_execution::HeldMemory) -> Self {
         let dispatch_capacity = NonZeroUsize::MIN;
@@ -1195,12 +1200,12 @@ impl RelayBoundaryFanout {
         Some(self.consumers().unit_audiences(unit).dispatch_gate.clone())
     }
     /// A relay's fan-out that delivers each batch as its producer sent it, its content counting in
-    /// `held`, the node's held memory.
+    /// `held`, the relay's held memory.
     pub(super) fn direct(capacity: NonZeroUsize, held: &nervix_execution::HeldMemory) -> Self {
         Self::Direct(Arc::new(RelayConsumerFanout::new(capacity, held)))
     }
 
-    /// A relay's fan-out that collapses its branches, its content counting in `held`, the node's
+    /// A relay's fan-out that collapses its branches, its content counting in `held`, the relay's
     /// held memory.
     pub(super) fn branch_collapse(
         capacity: NonZeroUsize,
@@ -2011,10 +2016,8 @@ impl RelayBoundaryServices {
 
     pub(super) async fn fanout_remote_subscriptions(
         &self,
-        domain: &DomainName,
-        relay: &RelayName,
+        nodes: &SubscribedNodes<'_>,
         unit: Unit,
-        channels: &SubscriptionChannels,
         batch: &RelayRecordBatch,
     ) {
         let Some(dispatcher) = &self.remote_dispatcher else {
@@ -2027,7 +2030,7 @@ impl RelayBoundaryServices {
             .map(|consumer| consumer.node_id.clone())
             .collect::<BTreeSet<_>>();
         dispatcher
-            .dispatch_subscription_fanout(channels, domain, relay, unit, batch, &excluded_nodes)
+            .dispatch_subscription_fanout(nodes, unit, batch, &excluded_nodes)
             .await;
     }
 
@@ -2543,6 +2546,7 @@ impl RelayBoundaryServices {
             orders,
             tenure: &tenure,
             executor: &executor,
+            session_executor: &executor,
         };
         let batch = hand_on::RowsToHandOn::Batch(batch);
         let hand_on = self

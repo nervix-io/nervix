@@ -406,6 +406,9 @@ pub struct CommandOutcome {
     pub inspection: Option<Box<TransactionInspection>>,
     pub entity_labels: Option<Box<nervix_models::EntityLabelsInspection>>,
     pub node_inspection: Option<Box<nervix_models::NodeInspection>>,
+    /// What is planned for the graph a DESCRIBE DOMAIN described and what every server holds for
+    /// it. The message renders it too.
+    pub domain_memory: Option<Box<nervix_models::DomainMemory>>,
     /// A bounded typed read of runtime state.
     pub state: Option<Box<crate::StateInspection>>,
     /// The versions, entries and bindings read by a description of every version of a resource,
@@ -506,6 +509,7 @@ impl CommandOutcome {
                 inspection: reads.inspection,
                 entity_labels: reads.entity_labels,
                 node_inspection: reads.node_inspection,
+                domain_memory: reads.domain_memory,
                 state: reads.state,
                 resource: reads.resource,
                 backup,
@@ -587,6 +591,7 @@ impl CommandOutcome {
             inspection: reads.inspection,
             entity_labels: reads.entity_labels,
             node_inspection: reads.node_inspection,
+            domain_memory: reads.domain_memory,
             state: reads.state,
             resource: reads.resource,
             backup,

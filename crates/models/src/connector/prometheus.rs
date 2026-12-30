@@ -49,8 +49,8 @@ pub use sample::{
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_ingestors,
@@ -181,11 +181,16 @@ const QUERY_INTAKE_BATCH: DeclaredIntakeBatch = DeclaredIntakeBatch {
     unit: "samples",
 };
 
+/// The buffer that holds the answer of one query.
+pub const PROMETHEUS_QUERY_RESPONSE: BufferName = BufferName::new("query_response");
+
 /// What the connector of a PROMETHEUS QUERY holds and how long it waits.
 const PROMETHEUS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
+            name: PROMETHEUS_QUERY_RESPONSE,
+            counting: BufferCounting::Measured,
             holds: "the query response",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("MAX BODY SIZE"),

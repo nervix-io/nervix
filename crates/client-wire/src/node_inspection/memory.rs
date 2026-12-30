@@ -79,7 +79,7 @@ pub(super) fn encode(
     })
 }
 
-fn encode_reading<'fbb>(
+pub(crate) fn encode_reading<'fbb>(
     reading: &NodeMemoryReading,
     encoder: &mut Encoder<'fbb>,
 ) -> Result<WIPOffset<wire::NodeMemoryReading<'fbb>>, Report<WireEncodeError>> {
@@ -225,7 +225,7 @@ pub(super) fn decode(
     }
 }
 
-pub(super) fn decode_reading(
+pub(crate) fn decode_reading(
     decoder: Decoder<'_>,
     reading: wire::NodeMemoryReading<'_>,
 ) -> Result<NodeMemoryReading, Report<WireDecodeError>> {

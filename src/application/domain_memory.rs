@@ -1,14 +1,16 @@
-//! The memory planned for a domain's graph, as `DESCRIBE DOMAIN` and a scrape show it, and beside it
-//! the branches that live in the domain and what its servers hold now.
+//! The memory of a domain's graph, as `DESCRIBE DOMAIN` reports it: what is planned for it, what
+//! every server holds for it now and the branches that live in it. A scrape shows the planned part
+//! for its own server.
 //!
 //! Layer: control plane.
-//! - **Owns.** Planning the graphs of the committed schedule for whoever reads them, asking the
-//!   servers that run a domain how many branches its partitions hold and how much memory they have,
-//!   all at once, and matching each count with the partition the committed schedule names.
+//! - **Owns.** Planning the graphs of the committed schedule for whoever reads them, asking the live
+//!   servers what they hold for a domain and how many branches its partitions there have, all at
+//!   once, matching each count with the partition the committed schedule names, and naming the
+//!   servers that owe an answer.
 //! - **Depends on.** The committed schedule and the plan calculated from it, the live runs of the
 //!   cluster, and the typed requests another server answers.
-//! - **Must not know.** How a plan is calculated, how the owner of a partition counts its branches,
-//!   how the lines read or how a series is encoded.
+//! - **Must not know.** How a plan is calculated, how a server measures what it holds, how the owner
+//!   of a partition counts its branches, how the lines read or how a series is encoded.
 //!
 //! The plan follows from the committed schedule alone. The counts and the memory are read when they
 //! are asked for, and nothing keeps them.
@@ -29,18 +31,24 @@ use std::{
 use error_stack::ResultExt as _;
 use meticulous::OptionExt as _;
 use nervix_consensus::Observer;
-use nervix_interconnect::{CountBranchesRequest, CountBranchesResponse, PartitionBranchCount};
+use nervix_interconnect::{
+    CountBranchesRequest, CountBranchesResponse, DescribeDomainMemoryRequest, PartitionBranchCount,
+};
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeName, ClusterSchedule, CreateParametrizer, DomainName,
-    DomainStatus, InspectedNodeMemory, Model, NodeMemoryPlan, NodePlacement, ParametrizerName,
-    PartitionEpochNumber, ScheduledDomain, Unit,
+    ClusterNodeIdentity, ClusterNodeName, ClusterSchedule, CreateParametrizer, DomainMemory,
+    DomainName, DomainStatus, LiveBranchCount, LiveBranches, Model, NodeMemoryPlan, NodePlacement,
+    ParametrizerName, PartitionEpochNumber, ScheduledDomain, Uncounted, UncountedPartitions, Unit,
 };
 use tracing::warn;
 
-use super::{AppError, memory_report::DomainMemoryText, session_service::SessionServiceImpl};
+use super::{
+    AppError,
+    node_memory::{DOES_NOT_ADD_UP, JOINED_LATER, NOT_LIVE},
+    session_service::SessionServiceImpl,
+};
 use crate::{
     metrics::{DomainMemoryPlans, PlannedMemorySeries},
-    registry::placed_memory,
+    registry::{MemoryPlanningError, PlacedMemory, placed_memory},
 };
 
 /// The memory planned for the units one server runs, in every domain.
@@ -98,44 +106,6 @@ impl ServerMemoryPlans {
     }
 }
 
-/// Why a server that the committed schedule names is not asked.
-const NOT_LIVE: &str = "the node is not live";
-
-/// The branches that live under one parametrizer, beside the most it declares.
-#[derive(Debug, PartialEq, Eq)]
-pub(in crate::application) struct LiveBranches {
-    pub(in crate::application) parametrizer: ParametrizerName,
-    pub(in crate::application) max_branches: NonZeroU64,
-    pub(in crate::application) count: LiveBranchCount,
-}
-
-/// How many branches live under a parametrizer.
-#[derive(Debug, PartialEq, Eq)]
-pub(in crate::application) enum LiveBranchCount {
-    /// No branch runs while the domain is stopped.
-    Stopped,
-    Running {
-        /// The branches of every partition whose owner counted them.
-        counted: u64,
-        /// How many partitions nobody counted, by the reason.
-        uncounted: BTreeMap<Uncounted, NonZeroU64>,
-    },
-}
-
-/// Why nobody counted the branches of a partition.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(in crate::application) enum Uncounted {
-    /// No server runs the partition.
-    WithoutServer,
-    /// The server that runs the partition gave no answer.
-    Unanswered {
-        server: ClusterNodeName,
-        reason: String,
-    },
-    /// The server that runs the partition has yet to install it as the committed schedule has it.
-    NotInstalled { server: ClusterNodeName },
-}
-
 /// A partition as its owner names it.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CountedPartition {
@@ -145,7 +115,7 @@ struct CountedPartition {
 }
 
 /// What a server answered when it was asked for the branches of its partitions.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum BranchCountAnswer {
     Counted(BTreeMap<CountedPartition, u64>),
     /// The request ended without an answer.
@@ -175,9 +145,39 @@ impl BranchCountAnswer {
     }
 }
 
+/// What each run that was asked for its branches answered.
+struct BranchCountAnswers {
+    by_run: BTreeMap<ClusterNodeIdentity, BranchCountAnswer>,
+}
+
+impl BranchCountAnswers {
+    /// The answer of each run in `owners`, the runs that own a partition once every answer is in. A
+    /// run that was not asked has the reason in place of a count. An answer of a run that has ended
+    /// is dropped, because its branches ended with it.
+    fn of_live_runs<'runs>(
+        mut self,
+        owners: impl IntoIterator<Item = &'runs ClusterNodeIdentity>,
+    ) -> BTreeMap<ClusterNodeName, BranchCountAnswer> {
+        let mut shown = BTreeMap::new();
+        for run in owners {
+            let answer = match self.by_run.remove(run) {
+                Some(answer) => answer,
+                None => BranchCountAnswer::Failed {
+                    reason: JOINED_LATER.to_owned(),
+                },
+            };
+            shown.insert(run.node_id().clone(), answer);
+        }
+        shown
+    }
+}
+
 /// The branches of one partition, or why nobody counted them.
-enum PartitionCount {
-    Counted(u64),
+enum PartitionCount<'schedule> {
+    Counted {
+        server: &'schedule ClusterNodeName,
+        branches: u64,
+    },
     Uncounted(Uncounted),
 }
 
@@ -213,34 +213,47 @@ impl<'schedule> ScheduledParametrizer<'schedule> {
         let mut counted = 0_u64;
         let mut uncounted = BTreeMap::new();
         for (unit, scheduled) in &self.placement.units {
-            match self.count_of(*unit, scheduled.execution_node(), answers) {
-                PartitionCount::Counted(branches) => {
-                    counted = counted
-                        .checked_add(branches)
-                        .assured("the servers hold fewer than 2^64 branches in all");
+            let because = match self.count_of(*unit, scheduled.execution_node(), answers) {
+                PartitionCount::Counted { server, branches } => {
+                    if let Some(sum) = counted.checked_add(branches) {
+                        counted = sum;
+                        continue;
+                    }
+                    Uncounted::Unanswered {
+                        server: server.clone(),
+                        reason: DOES_NOT_ADD_UP.to_owned(),
+                    }
                 }
-                PartitionCount::Uncounted(because) => match uncounted.entry(because) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(NonZeroU64::MIN);
-                    }
-                    Entry::Occupied(mut entry) => {
-                        let partitions = entry.get_mut();
-                        *partitions = partitions
-                            .checked_add(1)
-                            .assured("a parametrizer has fewer than 2^32 partitions");
-                    }
-                },
+                PartitionCount::Uncounted(because) => because,
+            };
+            match uncounted.entry(because) {
+                Entry::Vacant(entry) => {
+                    entry.insert(NonZeroU64::MIN);
+                }
+                Entry::Occupied(mut entry) => {
+                    let partitions: &mut NonZeroU64 = entry.get_mut();
+                    *partitions = partitions
+                        .checked_add(1)
+                        .assured("a parametrizer has fewer than 2^32 partitions");
+                }
             }
         }
+        let uncounted = uncounted
+            .into_iter()
+            .map(|(because, partitions)| UncountedPartitions {
+                because,
+                partitions,
+            })
+            .collect();
         LiveBranchCount::Running { counted, uncounted }
     }
 
     fn count_of(
         &self,
         unit: Unit,
-        owner: Option<&ClusterNodeName>,
+        owner: Option<&'schedule ClusterNodeName>,
         answers: &BTreeMap<ClusterNodeName, BranchCountAnswer>,
-    ) -> PartitionCount {
+    ) -> PartitionCount<'schedule> {
         let Some(server) = owner else {
             return PartitionCount::Uncounted(Uncounted::WithoutServer);
         };
@@ -265,7 +278,10 @@ impl<'schedule> ScheduledParametrizer<'schedule> {
             epoch: self.epoch,
         };
         match counted.get(&partition) {
-            Some(branches) => PartitionCount::Counted(*branches),
+            Some(branches) => PartitionCount::Counted {
+                server,
+                branches: *branches,
+            },
             None => PartitionCount::Uncounted(Uncounted::NotInstalled {
                 server: server.clone(),
             }),
@@ -274,35 +290,33 @@ impl<'schedule> ScheduledParametrizer<'schedule> {
 }
 
 impl SessionServiceImpl {
-    /// The `DESCRIBE DOMAIN` lines for the memory of `domain`; none for a domain whose graph holds
-    /// nothing. Only the servers that run a part of the graph are asked, and the wait for each of
-    /// them ends with its answer or with the server.
-    pub(in crate::application) async fn describe_domain_memory(
+    /// The memory of `domain`: what is planned for its graph and what every server holds for it now.
+    ///
+    /// Every live server is asked, because one that runs no part of the graph may still hold
+    /// something for it, such as the rows of a subscriber. The wait for each of them ends with its
+    /// answer or with the server. A server can restart or leave while the others still answer, so
+    /// the live runs are read again after the last answer, and the answers are shown for those.
+    pub(in crate::application) async fn domain_memory(
         &self,
         domain: &DomainName,
-    ) -> Vec<String> {
+    ) -> error_stack::Result<DomainMemory, MemoryPlanningError> {
         let inputs = self.inner.consensus.domain_planning_inputs(domain).await;
-        let Some(scheduled) = inputs.scheduled() else {
-            return Vec::new();
-        };
-        let live = self.member_runs().await.voter_identities();
-        let live_nodes = live
+        let asked = self.member_runs().await.voter_identities();
+        let asked_nodes = asked
             .iter()
             .map(|run| run.node_id().clone())
             .collect::<Vec<_>>();
-        let placed = match placed_memory(scheduled, &live_nodes) {
-            Ok(placed) => placed,
-            // The reply's reporting boundary: the whole chain of contexts, on one line.
-            Err(error) => return vec![format!("memory plan: {error:#}")],
-        };
-        if placed.plans.is_empty() {
-            return Vec::new();
+        let mut placed = PlacedMemory::default();
+        let mut parametrizers = Vec::new();
+        // A domain without a Model has no schedule, and nothing is planned for it.
+        if let Some(scheduled) = inputs.scheduled() {
+            placed = placed_memory(scheduled, &asked_nodes)?;
+            parametrizers = ScheduledParametrizer::all_of(scheduled);
         }
         let running = match inputs.state() {
             Some(state) => state.status != DomainStatus::Stopped,
             None => false,
         };
-        let parametrizers = ScheduledParametrizer::all_of(scheduled);
         let mut owners = BTreeSet::new();
         if running {
             for parametrizer in &parametrizers {
@@ -311,32 +325,22 @@ impl SessionServiceImpl {
                 }
             }
         }
-        let servers = placed.servers();
-        let mut asked_for_memory = BTreeSet::new();
-        let mut asked_for_branches = Vec::new();
-        for run in &live {
-            if servers.contains(run.node_id()) {
-                asked_for_memory.insert(run.clone());
-            }
-            if owners.contains(run.node_id()) {
-                asked_for_branches.push(run);
-            }
-        }
-        let (mut memory, answers) = futures_util::future::join(
-            self.server_memory(&asked_for_memory),
+        let owns_a_partition = |run: &&ClusterNodeIdentity| owners.contains(run.node_id());
+        let asked_for_branches = asked.iter().filter(owns_a_partition).collect();
+        let (held, counts) = futures_util::future::join(
+            self.inner
+                .node_memory
+                .ask_about(domain, asked_nodes, &self.inner.interconnect),
             self.branch_counts(domain, asked_for_branches),
         )
         .await;
-        for server in servers {
-            if !memory.contains_key(server) {
-                let reason = NOT_LIVE.to_owned();
-                memory.insert(server.clone(), InspectedNodeMemory::Unavailable { reason });
-            }
-        }
+        let live = self.member_runs().await.voter_identities();
+        let counts = counts.of_live_runs(live.iter().filter(owns_a_partition));
+        let servers = held.of_live_runs(live, placed.expected_servers());
         let mut branches = Vec::with_capacity(parametrizers.len());
         for parametrizer in &parametrizers {
             let count = if running {
-                parametrizer.count(&answers)
+                parametrizer.count(&counts)
             } else {
                 LiveBranchCount::Stopped
             };
@@ -346,12 +350,17 @@ impl SessionServiceImpl {
                 count,
             });
         }
-        DomainMemoryText {
-            placed: &placed,
-            branches: &branches,
-            servers: &memory,
-        }
-        .lines()
+        let PlacedMemory {
+            plans,
+            crowded,
+            replicas: _,
+        } = placed;
+        Ok(DomainMemory {
+            plans,
+            crowded,
+            branches,
+            servers,
+        })
     }
 
     /// Asks each of `runs` how many branches its partitions of `domain` hold, all at once. A request
@@ -361,13 +370,13 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         runs: Vec<&ClusterNodeIdentity>,
-    ) -> BTreeMap<ClusterNodeName, BranchCountAnswer> {
+    ) -> BranchCountAnswers {
         let local = self.inner.consensus.local_node_id();
         let answers = futures_util::future::join_all(runs.into_iter().map(|run| async move {
             let server = run.node_id();
             if server == local {
                 let counts = self.inner.runtime.owned_branch_counts(domain).await;
-                return (server.clone(), BranchCountAnswer::of(counts));
+                return (run.clone(), BranchCountAnswer::of(counts));
             }
             let request = CountBranchesRequest {
                 domain: domain.clone(),
@@ -379,14 +388,25 @@ impl SessionServiceImpl {
                     reason: format!("{error:#}"),
                 },
             };
-            (server.clone(), answer)
+            (run.clone(), answer)
         }))
         .await;
-        answers.into_iter().collect()
+        BranchCountAnswers {
+            by_run: answers.into_iter().collect(),
+        }
     }
 
-    /// Answers another node how many branches the partitions hold that this one owns.
-    pub(super) fn register_branch_count_handler(&self) -> error_stack::Result<(), AppError> {
+    /// Answers another node what a domain holds on this one, and how many branches the partitions
+    /// have that this one owns.
+    pub(super) fn register_domain_memory_handlers(&self) -> error_stack::Result<(), AppError> {
+        let node_memory = self.inner.node_memory.clone();
+        self.inner
+            .interconnect
+            .register_handler::<DescribeDomainMemoryRequest, _, _>(move |_context, request| {
+                let node_memory = node_memory.clone();
+                async move { node_memory.answer_about(&request.domain).await }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
         let runtime = self.inner.runtime.clone();
         self.inner
             .interconnect

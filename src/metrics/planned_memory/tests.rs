@@ -15,7 +15,7 @@ use nervix_models::{
 use nonzero_ext::nonzero;
 
 use super::*;
-use crate::metrics::{PhysicalMemorySeries, RuntimeMetrics};
+use crate::metrics::{MeasuredMemorySeries, PhysicalMemorySeries, RuntimeMetrics};
 
 const MIB: u64 = 1_048_576;
 
@@ -188,6 +188,12 @@ fn scrape(
         physical_memory: &[],
         reading: &reading,
     };
+    let measured = MeasuredMemorySeries {
+        node: &node,
+        held: &reading.held,
+        states: &BTreeMap::new(),
+        domains: &BTreeMap::new(),
+    };
     let planned = PlannedMemorySeries {
         node: &node,
         domains: vec![DomainMemoryPlans {
@@ -198,7 +204,7 @@ fn scrape(
     };
     let mut series = Vec::new();
     for line in metrics
-        .prometheus_text_with_memory(&physical, &planned)
+        .prometheus_text_with_memory(&physical, &measured, &planned)
         .lines()
     {
         if line.starts_with("nervix_graph_node_") || line.starts_with("nervix_domain_memory_") {

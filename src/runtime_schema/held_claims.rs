@@ -48,6 +48,11 @@ impl HeldArrowPool {
     pub(crate) fn new(memory: HeldMemory) -> Self {
         Self { memory }
     }
+
+    /// The held memory the pool claims in.
+    pub(crate) fn memory(&self) -> &HeldMemory {
+        &self.memory
+    }
 }
 
 impl MemoryPool for HeldArrowPool {
@@ -130,6 +135,21 @@ impl ArrowBackings {
         for buffer in other.0.values() {
             self.include_buffer(buffer);
         }
+    }
+
+    /// [`Self::extend`] by a set that nobody else reads, whose references move here.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        if self.0.is_empty() {
+            self.0 = other.0;
+            return;
+        }
+        for (address, buffer) in other.0 {
+            self.0.entry(address).or_insert(buffer);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// The buffers this holder keeps whose backing is absent from the other set.

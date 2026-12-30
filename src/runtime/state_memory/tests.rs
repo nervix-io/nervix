@@ -89,7 +89,9 @@ fn assert_sample(
         .report()
         .bytes_of(HeldMemoryHolder::State)
         .assured("the report contains the state holder");
-    let (total, graphs) = runtime.state_memory_observations().sample(memory);
+    let state = runtime.inner.state_memory.read();
+    let total = state.report(memory);
+    let graphs = state.by_graph_node();
     assert_eq!(graphs[window].shared_input_bytes, window_bytes);
     assert_eq!(graphs[correlator].shared_input_bytes, correlator_bytes);
     assert_eq!(total.total_bytes, private + physical_backing);
@@ -135,16 +137,14 @@ fn resident_state_counts_a_shared_backing_until_its_last_owner_or_snapshot_relea
         });
         let publisher = StdArc::new(ArcSwapOption::empty());
         let read = publisher.clone();
-        let _correlator =
-            runtime
-                .inner
-                .state_memory
-                .observe(Some(correlator_node.clone()), move |memory| {
-                    let view: Option<StdArc<HeldRowsView>> = read.load_full();
-                    if let Some(view) = view {
-                        view.measure_memory(memory);
-                    }
-                });
+        let _correlator = runtime
+            .unit_state_observations(DomainNodeUnitRef::single(correlator_node.clone()))
+            .observe(StateReading::Waiting, move |memory| {
+                let view: Option<StdArc<HeldRowsView>> = read.load_full();
+                if let Some(view) = view {
+                    view.measure_memory(memory);
+                }
+            });
         let carrier = input(runtime.executor());
         let arguments = Arc::new(
             WindowArgumentColumns::new(&plan, Vec::new(), INPUT_BYTES)
@@ -196,6 +196,23 @@ fn resident_state_counts_a_shared_backing_until_its_last_owner_or_snapshot_relea
             bytes,
             bytes,
         );
+        let window_unit = NodeUnitRef::new(window_node.node.clone(), Unit::SINGLE);
+        let window_state = || {
+            let state = runtime.inner.state_memory.read();
+            state
+                .of_domain(&domain)
+                .and_then(|units| units.get(&window_unit))
+                .assured("the windows are registered")
+                .clone()
+        };
+        assert_eq!(window_state().columns().shared_input_bytes, bytes);
+        let copies = window_state().copies();
+        assert_eq!(copies.copies, 2, "each branch keeps a window of its own");
+        assert!(copies.fullest_bytes >= bytes, "{copies:?}");
+        assert!(
+            copies.bytes >= 2 * bytes,
+            "each window holds the whole input: {copies:?}"
+        );
         let snapshot = keep_snapshot.then(|| windows[0].1.generations.load());
 
         // Clear the window first. The correlator still shows the full backing after both branches
@@ -205,16 +222,66 @@ fn resident_state_counts_a_shared_backing_until_its_last_owner_or_snapshot_relea
             publish_window(owner, state);
         }
         assert_sample(&runtime, &window_node, &correlator_node, 0, bytes, bytes);
+        // What a save still reads counts for the window that made the copy, beside its state.
+        let retained = if keep_snapshot { bytes } else { 0 };
+        assert_eq!(window_state().columns().shared_input_bytes, retained);
+        assert!(window_state().copies().fullest_bytes < bytes);
 
         drop(waiting.take_timed_out(Duration::from_nanos(1), at(1)));
         observe_waiting(&publisher, &mut waiting);
-        let retained = if keep_snapshot { bytes } else { 0 };
         assert_sample(&runtime, &window_node, &correlator_node, 0, 0, retained);
         drop(snapshot);
         assert_sample(&runtime, &window_node, &correlator_node, 0, 0, 0);
         drop(windows);
         assert_eq!(runtime.held_memory_report().total_bytes, 0);
     }
+}
+
+/// A save can outlast the state it copied, by when the graph node may be gone.
+#[test]
+fn a_copy_alone_is_held_without_showing_state_of_its_graph_node() {
+    let runtime = Runtime::new();
+    let domain = DomainName::parse("measure").assured("a fixture domain is valid");
+    let window = DomainNodeRef::node_in(domain.clone(), ModelKind::WindowProcessor, name("recent"));
+    let unit = NodeUnitRef::new(window.node.clone(), Unit::SINGLE);
+    let observations = runtime.unit_state_observations(DomainNodeUnitRef::single(window.clone()));
+    let carrier = input(runtime.executor());
+    let [kept, copied] = [carrier.clone(), carrier];
+    let state = observations.observe(StateReading::Kept, move |memory| {
+        memory.include_input(&kept)
+    });
+    let copy = observations.observe(StateReading::Captured, move |memory| {
+        memory.include_input(&copied)
+    });
+    let bytes: u64 = INPUT_BYTES.arch_into();
+    let backing = ResidentStateMemory {
+        private_bytes: 0,
+        shared_input_bytes: bytes,
+    };
+
+    let both = runtime.inner.state_memory.read();
+    assert_eq!(
+        both.by_graph_node(),
+        BTreeMap::from([(window.clone(), backing)])
+    );
+    drop(state);
+    let copy_alone = runtime.inner.state_memory.read();
+    assert_eq!(copy_alone.by_graph_node(), BTreeMap::new());
+    let units = copy_alone
+        .of_domain(&domain)
+        .assured("the copy is registered");
+    assert!(units[&unit].keeps_columns());
+    assert_eq!(units[&unit].columns(), backing);
+    assert_eq!(units[&unit].copies(), StateCopies::default());
+    drop(copy);
+    assert!(
+        runtime
+            .inner
+            .state_memory
+            .read()
+            .of_domain(&domain)
+            .is_none()
+    );
 }
 
 #[test]
@@ -287,13 +354,7 @@ fn deduplicator_key_and_index_memory_follows_both_branches_and_held_publications
         (state, keys)
     });
     let horizon = Duration::from_nanos(10);
-    let resident = || {
-        runtime
-            .state_memory_observations()
-            .sample(runtime.executor().held_memory())
-            .1[&node]
-            .private_bytes
-    };
+    let resident = || runtime.inner.state_memory.read().by_graph_node()[&node].private_bytes;
     let total = || runtime.held_memory_report().total_bytes;
     for turn in 0..2 {
         for (_, keys) in &mut branches {

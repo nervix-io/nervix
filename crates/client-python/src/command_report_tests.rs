@@ -40,6 +40,7 @@ pub(super) fn completed() -> CommandOutcome {
         stop_report: None,
         state_change: None,
         memory_warnings: None,
+        domain_memory: None,
         cluster_status: None,
         sync_report: None,
         user_inspection: None,
