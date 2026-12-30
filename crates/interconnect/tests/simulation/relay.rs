@@ -6,9 +6,7 @@
 //! - **Depends on.** The transport fixture, production relay APIs, and Turmoil network faults.
 //! - **Must not know.** Runtime graphs, persistent ACK stores, or connector behavior.
 
-use nervix_interconnect::{
-    RelayAdmissionDecision, RelayAdmissionStatus, RelayAsk, RelaySendProgress,
-};
+use nervix_interconnect::{RelayAdmissionDecision, RelayAdmissionStatus, RelaySendProgress};
 use nervix_models::{CoordinationIdentity, RemoteAckOutcome, RemoteAckResolution, Unit};
 use nervix_primitives::{
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
@@ -123,14 +121,6 @@ fn relay_payload(delivery: RelayDelivery, ack_id: u64, sender: &Transport) -> Re
         acks: Vec::new(),
         admission: Some(fixture_registration(ack_id, sender)),
     }
-}
-
-/// The ask with which `sender` hands over the fixture batch of `delivery`.
-async fn relay_ask(sender: &Transport, delivery: RelayDelivery, ack_id: u64) -> RelayAsk {
-    sender
-        .relay_ask(relay_payload(delivery, ack_id, sender))
-        .await
-        .assured("the fixture's request fits relay memory")
 }
 
 fn exercise_relay(case: RelayCase, run: ScenarioRun) -> Result<(), SimulationError> {
