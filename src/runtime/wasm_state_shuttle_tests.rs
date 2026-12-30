@@ -232,19 +232,44 @@ impl OwnedBranch {
 
     /// What this node admits a replica's request for the branch's state as.
     fn admitted_request(&self) -> StateReplicationRequest {
+        self.try_admitted_request()
+            .assured("the node owns the branch in the lifetime it asks for")
+    }
+
+    /// What this node admits a replica's request for the branch's state as, or `None` while the
+    /// branch's route is ending or its lifetime has been replaced (matching production
+    /// `resolve_state_replication_request`).
+    fn try_admitted_request(&self) -> Option<StateReplicationRequest> {
         self.runtime
             .inner
             .state_replication_routing
             .assigned_request(&self.placement, &named(OWNER))
-            .assured("the node owns the branch in the lifetime it asks for")
     }
 
     /// Ask for the state as a replica does that already holds `after`, and check that the answer
     /// is one whole save.
     async fn describe(&self, after: Option<CheckpointRevision>) -> Option<StateSnapshotEnvelope> {
+        self.describe_request(self.admitted_request(), after).await
+    }
+
+    /// Ask for the state through production request admission: a request refused while the route
+    /// is ending answers nothing, just as `StateSync` returns `Rejected`.
+    async fn describe_if_admitted(
+        &self,
+        after: Option<CheckpointRevision>,
+    ) -> Option<StateSnapshotEnvelope> {
+        let admitted = self.try_admitted_request()?;
+        self.describe_request(admitted, after).await
+    }
+
+    async fn describe_request(
+        &self,
+        admitted: StateReplicationRequest,
+        after: Option<CheckpointRevision>,
+    ) -> Option<StateSnapshotEnvelope> {
         let described = self
             .runtime
-            .answer_state_sync_request(self.admitted_request(), after)
+            .answer_state_sync_request(admitted, after)
             .await
             .assured("the state store takes every write of the check")?
             .describe()
@@ -604,8 +629,8 @@ async fn an_evicted_branch_beside_a_replica(branch: OwnedBranch) {
     let replica = spawn({
         let branch = branch.clone();
         async move {
-            branch.describe(None).await;
-            branch.describe(None).await
+            branch.describe_if_admitted(None).await;
+            branch.describe_if_admitted(None).await
         }
     });
     branch.state.end_lifetime();
@@ -637,7 +662,7 @@ async fn an_evicted_branch_beside_a_replica(branch: OwnedBranch) {
         "an evicted branch leaves no retained guest state entry"
     );
     assert!(
-        branch.describe(None).await.is_none(),
+        branch.describe_if_admitted(None).await.is_none(),
         "an evicted branch answers no replica"
     );
 
