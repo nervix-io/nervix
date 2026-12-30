@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 use error_stack::{Report, ResultExt as _};
+use meticulous::OptionExt as _;
 #[cfg(test)]
 use meticulous::ResultExt as _;
 use nervix_branches::BranchLifetime;
@@ -148,12 +149,13 @@ impl SealedGuestSave {
         if timeouts.requests.is_empty() {
             return Self::SEAL_CAPACITY;
         }
-        let requests = timeouts
+        timeouts
             .requests
             .len()
-            .saturating_mul(std::mem::size_of::<ArchivedStoredWasmTimeout>())
-            .saturating_add(std::mem::align_of::<ArchivedStoredWasmTimeout>());
-        Self::SEAL_CAPACITY.saturating_add(requests)
+            .checked_mul(std::mem::size_of::<ArchivedStoredWasmTimeout>())
+            .and_then(|bytes| bytes.checked_add(std::mem::align_of::<ArchivedStoredWasmTimeout>()))
+            .and_then(|bytes| Self::SEAL_CAPACITY.checked_add(bytes))
+            .assured("bounded timeout entries fit inside a seal spare-capacity hint")
     }
 
     /// Seal `guest`, the bytes a guest of the branch of `lifetime` returned, with no pending
