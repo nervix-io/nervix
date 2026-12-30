@@ -2290,9 +2290,13 @@ impl SessionServiceImpl {
             preparation_deadline: handoff.preparation_deadline,
         };
         let mut attempts = BTreeMap::new();
-        let prepared = self
-            .prepare_planned_ownership_moves(&scope, &mut attempts, &handoff.moves)
-            .await;
+        // Erase the preparation future behind `dyn Future + Send` so callers such as
+        // `Application::run` do not fold the full storage-capture async stack into one
+        // `Send` evaluation (which otherwise overflows rustc's default recursion limit).
+        let prepared: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Report<DomainAlterError>>> + Send + '_>,
+        > = Box::pin(self.prepare_planned_ownership_moves(&scope, &mut attempts, &handoff.moves));
+        let prepared = prepared.await;
         handoff.attempts = attempts;
         if let Err(error) = prepared {
             if let (Some(impact), Some(attempt)) = (impact, handoff.gate.impact_attempt()) {
