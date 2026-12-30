@@ -18,12 +18,61 @@
 )]
 
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
+use nervix_interconnect::StateSchema;
 use nervix_primitives::publication::{ArcSwap, ArcSwapOption};
 
 use super::*;
 use crate::runtime::{
     materialized_state::MaterializedRelayStateRead, observability::RuntimeObservationError,
 };
+
+/// Deterministic total order over physical state placements (excluding the mutable
+/// `checkpoint_lineage` handle), so passes over hash-keyed route tables visit states in the
+/// same order across runs.
+pub(super) fn canonical_placement_order(
+    left: &RuntimeStatePlacement,
+    right: &RuntimeStatePlacement,
+) -> std::cmp::Ordering {
+    fn state_order(left: RuntimeState, right: RuntimeState) -> std::cmp::Ordering {
+        u8::from(left.kind())
+            .cmp(&u8::from(right.kind()))
+            .then_with(|| match (left.schema(), right.schema()) {
+                (StateSchema::Independent, StateSchema::Independent) => std::cmp::Ordering::Equal,
+                (StateSchema::Independent, StateSchema::Fingerprinted(_)) => {
+                    std::cmp::Ordering::Less
+                }
+                (StateSchema::Fingerprinted(_), StateSchema::Independent) => {
+                    std::cmp::Ordering::Greater
+                }
+                (StateSchema::Fingerprinted(left), StateSchema::Fingerprinted(right)) => {
+                    left.as_digest().cmp(right.as_digest())
+                }
+            })
+            .then_with(|| match (left, right) {
+                (
+                    RuntimeState::Inferencer { model: left, .. },
+                    RuntimeState::Inferencer { model: right, .. },
+                ) => left.as_digest().cmp(right.as_digest()),
+                (
+                    RuntimeState::WasmProcessor {
+                        generation: left, ..
+                    },
+                    RuntimeState::WasmProcessor {
+                        generation: right, ..
+                    },
+                ) => left.cmp(&right),
+                _ => std::cmp::Ordering::Equal,
+            })
+    }
+
+    left.domain
+        .cmp(&right.domain)
+        .then_with(|| left.kind.as_str().cmp(right.kind.as_str()))
+        .then_with(|| left.identifier.cmp(&right.identifier))
+        .then_with(|| left.unit.cmp(&right.unit))
+        .then_with(|| state_order(left.state, right.state))
+        .then_with(|| BranchKey::canonical_order(&left.branch_key, &right.branch_key))
+}
 
 type Routes = GenericHashMap<
     RuntimeStatePlacement,
@@ -618,7 +667,7 @@ impl StateReplicationRouting {
             })
             .collect::<Vec<_>>();
         matching.sort_unstable_by(|(left, _), (right, _)| {
-            left.placement.canonical_order(&right.placement)
+            canonical_placement_order(&left.placement, &right.placement)
         });
         let mut offers = Vec::new();
         for (route, continuing) in matching {
@@ -1313,7 +1362,9 @@ impl StateReplicationRouting {
                 ended.push(route.clone());
                 false
             });
-            ended.sort_unstable_by(|left, right| left.placement.canonical_order(&right.placement));
+            ended.sort_unstable_by(|left, right| {
+                canonical_placement_order(&left.placement, &right.placement)
+            });
             for route in &ended {
                 route.clear_intake();
             }
@@ -1348,7 +1399,9 @@ impl StateReplicationRouting {
                 ended.push(route.clone());
                 false
             });
-            ended.sort_unstable_by(|left, right| left.placement.canonical_order(&right.placement));
+            ended.sort_unstable_by(|left, right| {
+                canonical_placement_order(&left.placement, &right.placement)
+            });
             for route in &ended {
                 route.clear_intake();
             }
@@ -1399,7 +1452,9 @@ impl StateReplicationRouting {
                 ended.push(route.clone());
                 false
             });
-            ended.sort_unstable_by(|left, right| left.placement.canonical_order(&right.placement));
+            ended.sort_unstable_by(|left, right| {
+                canonical_placement_order(&left.placement, &right.placement)
+            });
             for route in &ended {
                 route.clear_intake();
             }
@@ -1433,7 +1488,9 @@ impl StateReplicationRouting {
                 ended.push(route.clone());
                 false
             });
-            ended.sort_unstable_by(|left, right| left.placement.canonical_order(&right.placement));
+            ended.sort_unstable_by(|left, right| {
+                canonical_placement_order(&left.placement, &right.placement)
+            });
             for route in &ended {
                 route.clear_intake();
             }
@@ -1458,7 +1515,9 @@ impl StateReplicationRouting {
         self.current.rcu(|current| {
             ended.clear();
             ended.extend(current.routes.values().cloned());
-            ended.sort_unstable_by(|left, right| left.placement.canonical_order(&right.placement));
+            ended.sort_unstable_by(|left, right| {
+                canonical_placement_order(&left.placement, &right.placement)
+            });
             for route in &ended {
                 route.clear_intake();
             }
