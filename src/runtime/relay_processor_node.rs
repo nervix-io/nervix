@@ -1397,27 +1397,6 @@ impl RelayProcessorNode {
                             let last_timestamp = run
                                 .last()
                                 .map(|admission| message_timestamp(&admission.message));
-                            // Before a fresh window branch confirms its first row, publish its
-                            // initial empty running copy (persisted promptly) so a crash before
-                            // the first interval snapshot still reports lost rows, while keeping
-                            // untouched branches free of empty publications, disk writes, and
-                            // backup sections.
-                            if state.last_copy == LastWindowCopy::Unpublished
-                                && let Err(error) = publish_window_processor_live_state(
-                                    &self.processor,
-                                    replicated_state,
-                                    state,
-                                    WindowPublication::Running { now: execution_now },
-                                )
-                            {
-                                branch.runtime.handle_internal_processor_error_for_acks(
-                                    &branch.domain,
-                                    self.kind,
-                                    &self.processor,
-                                    [],
-                                    &error,
-                                );
-                            }
                             // Admitting a row acknowledges it, so the state says first that it
                             // holds more than it published.
                             replicated_state.generations.mark_live_dirty();
