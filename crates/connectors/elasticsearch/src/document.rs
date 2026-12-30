@@ -570,8 +570,7 @@ mod tests {
             .with_iterations(128)
             .with_max_len(8)
             .for_each(|bytes: &[u8]| {
-                let mut sample = [0; 8];
-                sample[..bytes.len()].copy_from_slice(bytes);
+                let sample = std::array::from_fn(|offset| bytes.get(offset).copied().unwrap_or(0));
                 let nanos = i64::from_le_bytes(sample);
                 let column = StdArc::new(TimestampNanosecondArray::from(vec![nanos]));
                 let batch = values(vec![("@timestamp", column)]);
