@@ -71,6 +71,7 @@ JSON
   }]}}
 }
 JSON
+        chmod 0755 "${secret_dir}/writer"
         chmod 0644 "${secret_dir}/writer/"*
     )
 }
