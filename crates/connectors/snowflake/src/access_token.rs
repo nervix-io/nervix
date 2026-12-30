@@ -60,6 +60,13 @@ impl fmt::Debug for AccessToken {
 
 impl AccessToken {
     /// The memory reading a token takes.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "reading one byte more than the bound shows that a file is longer"
+        )
+    )]
     pub(crate) const READ_BYTES: usize = MAX_FILE_BYTES + 1;
 
     /// Reads the token from the file at `path`, whose one line may end with a line break. This

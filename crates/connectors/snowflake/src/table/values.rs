@@ -28,7 +28,7 @@ use arrow_array::{
     PrimitiveArray, StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array, cast::AsArray as _, types::DecimalType,
 };
-use arrow_buffer::ArrowNativeType as _;
+use arrow_buffer::{ArrowNativeType as _, NullBuffer};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{SqlDecimalDigits, SqlDecimalRefusal};
 use thiserror::Error;
@@ -36,6 +36,10 @@ use thiserror::Error;
 use crate::{held_bytes::HeldBytes, sql_api::Binding, statement::ColumnType};
 
 /// The digits after the second that a mapped instant has.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "the vocabulary's DATETIME counts nanoseconds")
+)]
 const INSTANT_DIGITS: u8 = 9;
 
 /// Why a value is not written to its column. It never says what the value is.
@@ -133,7 +137,8 @@ impl<'a> ColumnValues<'a> {
 
 /// The values of a column that is no list, or of the innermost elements of one that is.
 pub(super) struct ScalarValues<'a> {
-    array: &'a dyn Array,
+    /// Which rows have no value, where one of them has none.
+    nulls: Option<&'a NullBuffer>,
     typed: TypedValues<'a>,
 }
 
@@ -189,12 +194,17 @@ impl<'a> ScalarValues<'a> {
             }
             ColumnType::Array { .. } => return None,
         };
-        Some(Self { array, typed })
+        Some(Self {
+            nulls: array.nulls(),
+            typed,
+        })
     }
 
     /// The value in `row`, ready to be bound, or nothing where the row has none.
     pub(super) fn value(&self, row: usize) -> Result<Option<Binding<'a>>, ValueRefusal> {
-        if self.array.is_null(row) {
+        if let Some(nulls) = self.nulls
+            && nulls.is_null(row)
+        {
             return Ok(None);
         }
         Ok(Some(match &self.typed {
@@ -366,6 +376,10 @@ impl<'a> Decimals<'a> {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "Arrow computes with a decimal in the width its array has")
+    )]
     fn at_scale<T: DecimalType>(
         values: &PrimitiveArray<T>,
         row: usize,
@@ -483,6 +497,10 @@ impl<'a> ListValues<'a> {
     /// Walks through `item`, a list of the first of `levels`, or an innermost element where none is
     /// left. A mapped list has at most as many levels as the entity declares, so this goes no
     /// deeper than that.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller's closure takes each element of a mapped list")
+    )]
     fn walk_level(
         &self,
         levels: &[ListLevel<'a>],

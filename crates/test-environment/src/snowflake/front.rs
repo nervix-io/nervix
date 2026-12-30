@@ -15,6 +15,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
 };
 
+use error_stack::{Report, ResultExt as _};
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header, request::Parts};
 use http_body_util::{BodyExt as _, Full};
 use hyper::{
@@ -88,12 +89,10 @@ impl SnowflakeOperation {
                         _ => {}
                     }
                 }
-                let keyword = statement
-                    .and_then(|statement| statement.split_whitespace().next())
-                    .unwrap_or_default()
-                    .to_ascii_uppercase();
+                let mut words = statement.unwrap_or_default().split_whitespace();
+                let keyword = words.next().unwrap_or_default();
                 Self::Submit {
-                    keyword,
+                    keyword: keyword.to_ascii_uppercase(),
                     request_id,
                     retry,
                 }
@@ -289,6 +288,26 @@ enum RunningUntil {
     Finished,
 }
 
+/// How the front leaves a request it has dealt with.
+enum Ending {
+    /// The client is sent this answer.
+    Answer(Response<Full<Bytes>>),
+    /// The connection ends without an answer. The service had given this status, if it had the
+    /// request at all.
+    Disconnect(Option<StatusCode>),
+}
+
+impl Ending {
+    /// What becomes of the answer this way.
+    fn answer(&self) -> FrontAnswer {
+        match self {
+            Self::Answer(answer) => FrontAnswer::Sent(answer.status()),
+            Self::Disconnect(Some(status)) => FrontAnswer::Lost(*status),
+            Self::Disconnect(None) => FrontAnswer::Dropped,
+        }
+    }
+}
+
 struct FrontState {
     /// The access tokens a request may sign in with.
     tokens: BTreeSet<String>,
@@ -381,11 +400,9 @@ impl FrontDesk {
     async fn answer(
         &self,
         request: http::Request<Incoming>,
-    ) -> Result<Response<Full<Bytes>>, ConnectionEnded> {
+    ) -> error_stack::Result<Response<Full<Bytes>>, ConnectionEnded> {
         let (parts, body) = request.into_parts();
-        let Ok(body) = body.collect().await else {
-            return Err(ConnectionEnded);
-        };
+        let body = body.collect().await.change_context(ConnectionEnded)?;
         let body = body.to_bytes();
         let statement = match serde_json::from_slice::<SubmittedStatement>(&body) {
             Ok(submitted) => Some(submitted.statement),
@@ -394,24 +411,22 @@ impl FrontDesk {
         let operation = SnowflakeOperation::of(&parts, statement.as_deref());
         let position = self.record(&parts, &body, operation.clone());
 
-        let answer = if !self.accepts(&parts.headers) {
-            Ok(refused_sign_in())
+        let ending = if !self.accepts(&parts.headers) {
+            Ending::Answer(refused_sign_in())
         } else if operation.is_insert() {
             self.insert(&parts, body, position).await
         } else {
-            self.other(&parts, body, &operation, statement.as_deref())
-                .await
-        };
-        let ending = match &answer {
-            Ok(answer) => FrontAnswer::Sent(answer.status()),
-            Err(ending) => *ending,
+            let answer = self
+                .other(&parts, body, &operation, statement.as_deref())
+                .await;
+            Ending::Answer(answer.map(Full::new))
         };
         if let Some(recorded) = self.state.lock().requests.get_mut(position) {
-            recorded.answer = Some(ending);
+            recorded.answer = Some(ending.answer());
         }
-        match answer {
-            Ok(answer) => Ok(answer),
-            Err(_) => Err(ConnectionEnded),
+        match ending {
+            Ending::Answer(answer) => Ok(answer),
+            Ending::Disconnect(_) => Err(Report::new(ConnectionEnded)),
         }
     }
 
@@ -443,24 +458,22 @@ impl FrontDesk {
         self.state.lock().tokens.contains(token)
     }
 
-    /// Answers the insert recorded at `position`, or says how it stays without an answer.
-    async fn insert(
-        &self,
-        parts: &Parts,
-        body: Bytes,
-        position: usize,
-    ) -> Result<Response<Full<Bytes>>, FrontAnswer> {
+    /// Deals with the insert recorded at `position` as the next intervention says.
+    async fn insert(&self, parts: &Parts, body: Bytes, position: usize) -> Ending {
         let intervention = self.state.lock().next_intervention();
         let until = match intervention {
-            None => return Ok(self.append(parts, body, position).await.map(Full::new)),
+            None => {
+                let answer = self.append(parts, body, position).await;
+                return Ending::Answer(answer.map(Full::new));
+            }
             Some(InsertIntervention::LoseAnswer) => {
                 let lost = self.append(parts, body, position).await;
-                return Err(FrontAnswer::Lost(lost.status()));
+                return Ending::Disconnect(Some(lost.status()));
             }
             Some(InsertIntervention::Reply(reply)) => {
                 return match reply.answer().await {
-                    Ok(answer) => Ok(answer),
-                    Err(ConnectionEnded) => Err(FrontAnswer::Dropped),
+                    Some(answer) => Ending::Answer(answer),
+                    None => Ending::Disconnect(None),
                 };
             }
             Some(InsertIntervention::KeepRunning { reads }) => RunningUntil::Read(reads),
@@ -476,7 +489,7 @@ impl FrontDesk {
             };
             self.state.lock().running.insert(handle, running);
         }
-        Ok(answer.map(Full::new))
+        Ending::Answer(answer.map(Full::new))
     }
 
     /// Lets the service carry an insert out, and keeps how many rows it says it appended.
@@ -496,18 +509,17 @@ impl FrontDesk {
         body: Bytes,
         operation: &SnowflakeOperation,
         statement: Option<&str>,
-    ) -> Result<Response<Full<Bytes>>, FrontAnswer> {
+    ) -> Response<Bytes> {
         if let SnowflakeOperation::Read { handle } = operation
             && let Some(running) = self.still_running(handle)
         {
-            return Ok(running.map(Full::new));
+            return running;
         }
         let answer = self.pass_on(parts, self.target(parts), body).await;
-        let answer = match statement.and_then(described_table) {
+        match statement.and_then(described_table) {
             Some(table) => self.with_list_types(table, answer),
             None => answer,
-        };
-        Ok(answer.map(Full::new))
+        }
     }
 
     /// The answer that `handle` still runs, as long as the front has to give it.
@@ -579,11 +591,13 @@ impl FrontDesk {
             let Some(cells) = row.as_array_mut() else {
                 continue;
             };
-            let declared = cells
-                .get(name)
-                .and_then(serde_json::Value::as_str)
-                .and_then(|column| columns.get(column));
-            if let (Some(declared), Some(cell)) = (declared, cells.get_mut(data_type)) {
+            let Some(column) = cells.get(name).and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(declared) = columns.get(column) else {
+                continue;
+            };
+            if let Some(cell) = cells.get_mut(data_type) {
                 *cell = serde_json::Value::String(declared.clone());
             }
         }

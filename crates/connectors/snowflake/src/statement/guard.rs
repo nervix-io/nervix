@@ -71,6 +71,13 @@ pub(crate) struct ColumnFacts {
 }
 
 /// How many columns the answer to [`facts_lookup`] has, which [`FactRow::of`] reads.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "counts the columns the lookup asks for, a column's sizes among them"
+    )
+)]
 pub(crate) const FACT_COLUMNS: usize = 5 + COLUMN_SIZES.len();
 
 /// One row of the answer to [`facts_lookup`]: what it says about the table, and about one of its
@@ -119,10 +126,6 @@ impl FactRow {
     }
 
     /// The integer in a cell that may hold none, or nothing where the cell holds something else.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "a missing integer and a cell that holds none are two answers")
-    )]
     fn optional_integer(cell: Option<&str>) -> Option<Option<i64>> {
         match cell {
             Some(digits) => digits.parse::<i64>().ok().map(Some),
@@ -151,7 +154,7 @@ pub(crate) fn facts_lookup(table: &TableReference) -> BoundStatement<'_> {
                 nodes::column(COLUMN, TABLE_SCHEMA),
                 nodes::column(TABLE, TABLE_SCHEMA),
             ),
-            [nodes::equal(
+            vec![nodes::equal(
                 nodes::column(COLUMN, TABLE_NAME),
                 nodes::column(TABLE, TABLE_NAME),
             )],
@@ -186,7 +189,7 @@ pub(super) fn unchanged<'a>(
         nodes::subquery(same_columns(table, facts, bindings)),
         nodes::integer(facts.columns.len()),
     );
-    nodes::all(same_table, [same_columns])
+    nodes::all(same_table, vec![same_columns])
 }
 
 /// A row while the table is of the same kind and nothing changed its definition.
@@ -199,7 +202,7 @@ fn same_table<'a>(
     bindings.push(Binding::Text(&facts.table_type));
     let same_type = nodes::equal(nodes::column(TABLE, TABLE_TYPE), nodes::placeholder());
     let last_change = optional_integer(facts.last_ddl, bindings);
-    let selection = nodes::all(named, [same_type, nodes::same(last_ddl(), last_change)]);
+    let selection = nodes::all(named, vec![same_type, nodes::same(last_ddl(), last_change)]);
     nodes::select(SelectParts {
         projection: vec![nodes::item(nodes::integer(1))],
         from: nodes::from(
@@ -228,11 +231,14 @@ fn same_columns<'a>(
         expected.push(Parens::with_empty_span(row));
     }
     let mut names = vec![nodes::word(COLUMN_NAME), nodes::word(DATA_TYPE)];
-    let mut sizes = Vec::with_capacity(COLUMN_SIZES.len());
+    let mut same_type = vec![nodes::equal(
+        nodes::column(COLUMN, DATA_TYPE),
+        nodes::column(EXPECTED, DATA_TYPE),
+    )];
     for size in COLUMN_SIZES {
         names.push(nodes::word(size));
         // A column of `VALUES` that holds no number at all has no numeric type of its own.
-        sizes.push(nodes::same(
+        same_type.push(nodes::same(
             nodes::column(COLUMN, size),
             nodes::cast(nodes::column(EXPECTED, size), nodes::whole_number()),
         ));
@@ -242,11 +248,7 @@ fn same_columns<'a>(
             nodes::column(COLUMN, COLUMN_NAME),
             nodes::column(EXPECTED, COLUMN_NAME),
         ),
-        std::iter::once(nodes::equal(
-            nodes::column(COLUMN, DATA_TYPE),
-            nodes::column(EXPECTED, DATA_TYPE),
-        ))
-        .chain(sizes),
+        same_type,
     );
     let expected = nodes::derived(nodes::values(expected), EXPECTED, names);
     let named = is_named(COLUMN, table, bindings);
@@ -271,7 +273,7 @@ fn is_named<'a>(
     bindings.push(Binding::Text(&table.table));
     nodes::all(
         nodes::equal(nodes::column(relation, TABLE_SCHEMA), nodes::placeholder()),
-        [nodes::equal(
+        vec![nodes::equal(
             nodes::column(relation, TABLE_NAME),
             nodes::placeholder(),
         )],

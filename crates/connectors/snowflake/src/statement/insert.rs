@@ -227,6 +227,10 @@ impl<'a> RowInsert<'a> {
     }
 
     /// Adds a row with the value of each column that is no list, in column order.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller hands over the values of one row it holds")
+    )]
     pub(crate) fn push_row(
         &mut self,
         values: impl IntoIterator<Item = Option<Binding<'a>>>,

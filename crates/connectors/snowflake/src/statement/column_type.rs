@@ -149,7 +149,7 @@ impl ColumnType {
         match self {
             Self::Boolean => DataType::Boolean,
             Self::Number { precision, scale } => {
-                Self::sized(NUMBER, [u64::from(*precision), u64::from(*scale)])
+                Self::sized(NUMBER, &[u64::from(*precision), u64::from(*scale)])
             }
             Self::Double => DataType::Float(ExactNumberInfo::None),
             Self::Text { characters } => DataType::Varchar(Some(CharacterLength::IntegerLength {
@@ -157,7 +157,7 @@ impl ColumnType {
                 unit: None,
             })),
             Self::Binary { bytes } => DataType::Binary(Some(*bytes)),
-            Self::Instant { digits } => Self::sized(TIMESTAMP_LTZ, [u64::from(*digits)]),
+            Self::Instant { digits } => Self::sized(TIMESTAMP_LTZ, &[u64::from(*digits)]),
             Self::Array { element, required } => {
                 let element = Box::new(element.data_type());
                 DataType::Array(match required {
@@ -168,8 +168,8 @@ impl ColumnType {
         }
     }
 
-    fn sized(name: &str, sizes: impl IntoIterator<Item = u64>) -> DataType {
-        let mut modifiers = Vec::new();
+    fn sized(name: &str, sizes: &[u64]) -> DataType {
+        let mut modifiers = Vec::with_capacity(sizes.len());
         for size in sizes {
             modifiers.push(TypeModifier::Number(size.to_string(), false));
         }

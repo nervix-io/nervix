@@ -83,11 +83,32 @@ const SHORT_TEXT: usize = 32;
 const READ_BACK_COPIES: usize = 5;
 
 /// A cell of a row, with the text of the placeholder or number in it.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "follows from the type sqlparser has for an expression"
+    )
+)]
 const CELL: usize = size_of::<Expr>() + SHORT_TEXT;
 /// A row of cells, beside the cells.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "follows from the type sqlparser has for a row of VALUES"
+    )
+)]
 const ROW: usize = size_of::<Parens<Vec<Expr>>>();
 /// A bound value, once in the rows it belongs to and once in the whole statement, both of which
 /// grow as they are filled.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a bound value stands in two lists that grow by doubling"
+    )
+)]
 const VALUE: usize = 2 * GROWTH * size_of::<Binding<'static>>();
 
 impl InsertPlan {

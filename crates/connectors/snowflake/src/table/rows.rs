@@ -33,8 +33,16 @@ use crate::{
 };
 
 /// The bytes of `?`, which stands for a bound value in the text of a statement.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "the SQL API puts one question mark for a bound value")
+)]
 const PLACEHOLDER_BYTES: u64 = 1;
 /// The bytes of `NULL`, which stands for a value that is missing.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "the SQL keyword NULL has four letters")
+)]
 const NULL_BYTES: u64 = 4;
 /// Why the sum of what rows add to an insert cannot pass what 64 bits count.
 const COUNTED: &str = "the rows are held in memory, and each byte of them adds a few KiB at most";
@@ -217,6 +225,10 @@ impl<'a> TypedRows<'a> {
     }
 
     /// The insert that writes the rows with the numbers `rows`, in that order.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller numbers rows it holds, by a range or a list")
+    )]
     pub(super) fn insert(
         &self,
         rows: impl ExactSizeIterator<Item = usize>,

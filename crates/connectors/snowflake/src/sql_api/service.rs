@@ -202,6 +202,10 @@ pub(crate) enum StatementQuestion {
 }
 
 /// What is kept of a finished statement's result.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(recurring, reason = "the answer to every write is read through this")
+)]
 pub(crate) trait StatementOutput: Sized + Send + 'static {
     /// Reads the first part of the result.
     fn read(result: &StatementResult<'_>) -> error_stack::Result<Self, AnswerError>;
@@ -424,6 +428,10 @@ impl SqlApi {
     }
 
     /// Reads `answer` with `read`, where the node runs work of that size.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller's function only reads an answer held in memory")
+    )]
     async fn read<T: Send + 'static>(
         &self,
         answer: Answer,
