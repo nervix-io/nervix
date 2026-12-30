@@ -698,12 +698,55 @@ fn compile_repeated_element(
     }
 }
 
+fn compile_numeric_scalar(
+    bq_type: &str,
+    table_field: &TableFieldJson,
+    from_u64: bool,
+) -> Result<Option<ScalarTarget>, Report<TableSchemaError>> {
+    let is_big = match bq_type {
+        "NUMERIC" => false,
+        "BIGNUMERIC" => true,
+        _ => return Ok(None),
+    };
+    let digits = table_field.parse_decimal_digits(is_big)?;
+    Ok(Some(if from_u64 {
+        ScalarTarget::NumericFromU64 { digits }
+    } else {
+        ScalarTarget::NumericFromDecimal { digits }
+    }))
+}
+
+fn compile_fixed_scalar(arrow_type: &DataType, bq_type: &str) -> Option<ScalarTarget> {
+    match arrow_type {
+        DataType::Boolean if matches!(bq_type, "BOOL" | "BOOLEAN") => Some(ScalarTarget::Bool),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+            if matches!(bq_type, "INT64" | "INTEGER") =>
+        {
+            Some(ScalarTarget::Int64)
+        }
+        DataType::Float64 if matches!(bq_type, "FLOAT64" | "FLOAT") => Some(ScalarTarget::Float64),
+        // Never accept civil DATETIME for a Plexus UTC DATETIME/TIMESTAMP value.
+        DataType::Timestamp(_, _) if bq_type == "TIMESTAMP" => Some(ScalarTarget::TimestampMicros),
+        _ => None,
+    }
+}
+
 fn compile_scalar(
     column: &str,
     arrow_type: &DataType,
     table_field: &TableFieldJson,
 ) -> Result<ScalarTarget, Report<TableSchemaError>> {
     let bq_type = table_field.normalized_type();
+    if let Some(target) = compile_fixed_scalar(arrow_type, &bq_type) {
+        return Ok(target);
+    }
+
     let mismatch = || {
         Report::new(TableSchemaError::IncompatibleType {
             column: column.to_owned(),
@@ -717,79 +760,18 @@ fn compile_scalar(
     };
 
     match arrow_type {
-        DataType::Boolean => {
-            if bq_type == "BOOL" || bq_type == "BOOLEAN" {
-                Ok(ScalarTarget::Bool)
-            } else {
-                Err(mismatch())
-            }
+        DataType::UInt64 => {
+            compile_numeric_scalar(&bq_type, table_field, true)?.ok_or_else(mismatch)
         }
-        DataType::Int8
-        | DataType::Int16
-        | DataType::Int32
-        | DataType::Int64
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32 => {
-            if bq_type == "INT64" || bq_type == "INTEGER" {
-                Ok(ScalarTarget::Int64)
-            } else {
-                Err(mismatch())
-            }
+        DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
+            compile_numeric_scalar(&bq_type, table_field, false)?.ok_or_else(mismatch)
         }
-        DataType::UInt64 => match bq_type.as_str() {
-            "NUMERIC" => {
-                let digits = table_field.parse_decimal_digits(false)?;
-                Ok(ScalarTarget::NumericFromU64 { digits })
-            }
-            "BIGNUMERIC" => {
-                let digits = table_field.parse_decimal_digits(true)?;
-                Ok(ScalarTarget::NumericFromU64 { digits })
-            }
-            _ => Err(mismatch()),
-        },
-        DataType::Float64 => {
-            if bq_type == "FLOAT64" || bq_type == "FLOAT" {
-                Ok(ScalarTarget::Float64)
-            } else {
-                Err(mismatch())
-            }
-        }
-        DataType::Utf8 | DataType::LargeUtf8 => {
-            if bq_type == "STRING" {
-                let max_length = table_field.parse_max_length()?;
-                Ok(ScalarTarget::String { max_length })
-            } else {
-                Err(mismatch())
-            }
-        }
-        DataType::Binary | DataType::LargeBinary => {
-            if bq_type == "BYTES" {
-                let max_length = table_field.parse_max_length()?;
-                Ok(ScalarTarget::Bytes { max_length })
-            } else {
-                Err(mismatch())
-            }
-        }
-        DataType::Timestamp(_, _) => {
-            // Never accept civil DATETIME for a Plexus UTC DATETIME/TIMESTAMP value.
-            if bq_type == "TIMESTAMP" {
-                Ok(ScalarTarget::TimestampMicros)
-            } else {
-                Err(mismatch())
-            }
-        }
-        DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => match bq_type.as_str() {
-            "NUMERIC" => {
-                let digits = table_field.parse_decimal_digits(false)?;
-                Ok(ScalarTarget::NumericFromDecimal { digits })
-            }
-            "BIGNUMERIC" => {
-                let digits = table_field.parse_decimal_digits(true)?;
-                Ok(ScalarTarget::NumericFromDecimal { digits })
-            }
-            _ => Err(mismatch()),
-        },
+        DataType::Utf8 | DataType::LargeUtf8 if bq_type == "STRING" => Ok(ScalarTarget::String {
+            max_length: table_field.parse_max_length()?,
+        }),
+        DataType::Binary | DataType::LargeBinary if bq_type == "BYTES" => Ok(ScalarTarget::Bytes {
+            max_length: table_field.parse_max_length()?,
+        }),
         _ => Err(mismatch()),
     }
 }

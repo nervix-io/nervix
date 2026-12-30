@@ -874,48 +874,63 @@ pub(in crate::registry) fn validate_direct_value_mappings(
             }));
         }
         if matches!(emitter.connector.as_ref(), EmitterEntity::BigQuery(_)) {
-            // Check BigQuery's 15 nested RECORD/STRUCT limit for optional/nested lists,
-            // and verify any DECIMAL fits within BIGNUMERIC bounds (<= 38 integer, <= 38 frac).
-            let mut depth = 0usize;
-            let mut ty = &field.data_type;
-            let mut is_top = true;
-            while let arrow_schema::DataType::List(inner)
-            | arrow_schema::DataType::FixedSizeList(inner, _) = ty
-            {
-                if !is_top || field.nullable {
-                    depth += 1;
-                }
-                is_top = false;
-                ty = inner.data_type();
-            }
-            if depth > 15 {
-                return Err(Report::new(RegistryError::InvalidModel {
-                    domain: domain.as_str().to_string(),
-                    identifier: identifier.as_str().to_string(),
-                    reason: format!(
-                        "BIGQUERY TABLE VALUES key '{}' requires {depth} nested RECORD levels, \
-                         exceeding BigQuery's limit of 15",
-                        mapping.mapping.column
-                    ),
-                }));
-            }
-            if let arrow_schema::DataType::Decimal128(precision, scale)
-            | arrow_schema::DataType::Decimal256(precision, scale) = ty
-            {
-                let int_digits = i32::from(*precision) - i32::from(*scale);
-                if *scale < 0 || *scale > 38 || int_digits > 38 {
-                    return Err(Report::new(RegistryError::InvalidModel {
-                        domain: domain.as_str().to_string(),
-                        identifier: identifier.as_str().to_string(),
-                        reason: format!(
-                            "BIGQUERY TABLE VALUES key '{}' decimal precision/scale ({precision}, \
-                             {scale}) exceeds BigQuery BIGNUMERIC bounds (at most 38 integer \
-                             digits and 38 fractional digits)",
-                            mapping.mapping.column
-                        ),
-                    }));
-                }
-            }
+            validate_bigquery_direct_value_field(
+                domain,
+                identifier,
+                &mapping.mapping.column,
+                &field.data_type,
+                field.nullable,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_bigquery_direct_value_field(
+    domain: &DomainName,
+    identifier: &ModelName,
+    column: &str,
+    data_type: &arrow_schema::DataType,
+    nullable: bool,
+) -> Result<(), Report<RegistryError>> {
+    // Check BigQuery's 15 nested RECORD/STRUCT limit for optional/nested lists,
+    // and verify any DECIMAL fits within BIGNUMERIC bounds (<= 38 integer, <= 38 frac).
+    let mut depth = 0usize;
+    let mut ty = data_type;
+    let mut is_top = true;
+    while let arrow_schema::DataType::List(inner)
+    | arrow_schema::DataType::FixedSizeList(inner, _) = ty
+    {
+        if !is_top || nullable {
+            depth += 1;
+        }
+        is_top = false;
+        ty = inner.data_type();
+    }
+    if depth > 15 {
+        return Err(Report::new(RegistryError::InvalidModel {
+            domain: domain.as_str().to_string(),
+            identifier: identifier.as_str().to_string(),
+            reason: format!(
+                "BIGQUERY TABLE VALUES key '{column}' requires {depth} nested RECORD levels, \
+                 exceeding BigQuery's limit of 15"
+            ),
+        }));
+    }
+    if let arrow_schema::DataType::Decimal128(precision, scale)
+    | arrow_schema::DataType::Decimal256(precision, scale) = ty
+    {
+        let int_digits = i32::from(*precision) - i32::from(*scale);
+        if *scale < 0 || *scale > 38 || int_digits > 38 {
+            return Err(Report::new(RegistryError::InvalidModel {
+                domain: domain.as_str().to_string(),
+                identifier: identifier.as_str().to_string(),
+                reason: format!(
+                    "BIGQUERY TABLE VALUES key '{column}' decimal precision/scale ({precision}, \
+                     {scale}) exceeds BigQuery BIGNUMERIC bounds (at most 38 integer digits and \
+                     38 fractional digits)"
+                ),
+            }));
         }
     }
     Ok(())
