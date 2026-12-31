@@ -64,3 +64,19 @@ failed_post="$(jq -c '.[1].status = 503' <<<"${posts}")"
 verdict "${failed_post}" "${search}" | jq -e '(.passed | not) and (.acknowledgement_match | not)' >/dev/null
 late_post="$(jq -c '.[1].started_ms = 40' <<<"${posts}")"
 verdict "${late_post}" "${search}" | jq -e '(.passed | not) and .in_flight_during_move_and_rollover == 0' >/dev/null
+
+# The shared recovery report reads the scenario's progress and the final Kafka source boundary.
+script_dir="${chaos_dir}"
+artifact_dir="${artifacts}"
+case_dir="${artifact_dir}/elasticsearch-rollover"
+mkdir -p "${case_dir}" "${artifact_dir}/results"
+# shellcheck source=../elasticsearch-rollover-scenario.sh
+source "${script_dir}/elasticsearch-rollover-scenario.sh"
+recovery_final_boundary() {
+    input_end=2
+}
+verdict "${posts}" "${search}" >"${case_dir}/verdict.json"
+elasticsearch_rollover_finish "${case_dir}"
+cmp "${case_dir}/verdict.json" "${artifact_dir}/results/elasticsearch-rollover-progress.json"
+cmp "${case_dir}/verdict.json" "${artifact_dir}/results/symptoms.json"
+[[ "${input_end}" -eq 2 ]]

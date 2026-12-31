@@ -76,6 +76,19 @@ JSON
     )
 }
 
+elasticsearch_rollover_finish() {
+    local case_dir="$1"
+    local verdict="${case_dir}/verdict.json"
+    jq -e '.in_flight_during_move_and_rollover > 0' "${verdict}" >/dev/null \
+        || recovery_fail injection 'no producer request overlapped both the move and the rollover'
+    cp "${verdict}" "${artifact_dir}/results/symptoms.json"
+    cp "${verdict}" "${artifact_dir}/results/elasticsearch-rollover-progress.json"
+    if ! jq -e '.passed' "${verdict}" >/dev/null; then
+        recovery_finding "${case_dir}" 'elasticsearch-ledger-mismatch; see elasticsearch-rollover/verdict.json'
+    fi
+    recovery_final_boundary
+}
+
 run_elasticsearch_rollover() {
     local case_dir="${artifact_dir}/elasticsearch-rollover"
     mkdir -p "${case_dir}" "${CHAOS_ENDPOINT_DIR}/control"
@@ -141,11 +154,5 @@ run_elasticsearch_rollover() {
         --slurpfile move "${case_dir}/statements.ndjson" --slurpfile rollover "${case_dir}/rollover.json" \
         --slurpfile search "${case_dir}/documents.json" -f "${script_dir}/verify-elasticsearch-rollover.jq" \
         >"${case_dir}/verdict.json"
-    jq -e '.in_flight_during_move_and_rollover > 0' "${case_dir}/verdict.json" >/dev/null \
-        || recovery_fail injection 'no producer request overlapped both the move and the rollover'
-    cp "${case_dir}/verdict.json" "${artifact_dir}/results/symptoms.json"
-    if ! jq -e '.passed' "${case_dir}/verdict.json" >/dev/null; then
-        recovery_finding "${case_dir}" 'elasticsearch-ledger-mismatch; see elasticsearch-rollover/verdict.json'
-    fi
-    recovery_final_boundary
+    elasticsearch_rollover_finish "${case_dir}"
 }
