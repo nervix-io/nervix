@@ -1,15 +1,17 @@
-//! Tests of what a planned handoff's commit counts on, of how its commit is told in the committed
-//! schedule, and of what its destination checks before it prepares the moved state, before it
-//! confirms a prepared move and before it activates one.
+//! Tests of what a planned handoff's commit counts on, of the nodes a publication checks for it, of
+//! the transitions a planned move's switch writes, of what its destination checks before it
+//! prepares the moved state, before it confirms a prepared move and before it activates one, and of
+//! which recorded move a command's run continues.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** Coverage of the runs a handoff's commit counts on, of the nodes a publication checks
-//!   for its handoff beforehand, of the committed schedule that holds a handoff's move, of what a
-//!   failed schedule write says about the move it commits, of a
+//!   for its handoff beforehand, of the transitions that name a handoff's move, of what a failed
+//!   schedule write says about the move it commits, of a
 //!   destination's refusal to become a new placement destination while its own process incarnation
-//!   is terminating, at preparation and at confirmation, and of its refusal to activate a move
-//!   prepared for an earlier run of itself.
+//!   is terminating, at preparation and at confirmation, of its judging an activation by the
+//!   move's record, whichever of its runs prepared the copy, and of a command's later run, which
+//!   continues the unswitched move it plans alike and ends the ones it left.
 //! - **Depends on.** The ownership handoff control plane and the server test fixture.
 //! - **Must not know.** Connector implementations or runtime execution details.
 
@@ -18,11 +20,15 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, ModelVariant};
+use nervix_client_wire::CommandRequest;
 use nervix_consensus::{
     ConsensusConflict, ConsensusError, ConsensusTransactionError, LeadershipObservation,
     TransactionMutationError,
@@ -30,23 +36,26 @@ use nervix_consensus::{
 use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest as RemoteActivateOwnershipHandoffStateRequest,
     ConfirmOwnershipHandoffStateRequest as RemoteConfirmOwnershipHandoffStateRequest,
+    OwnershipHandoffFailure,
     PrepareOwnershipHandoffStateRequest as RemotePrepareOwnershipHandoffStateRequest,
 };
 use nervix_models::{
-    ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName, ModelKind,
-    ModelName, NodeRef, NodeSchedule, NodeUnitRef, ScheduledDomain, ScheduledUnit,
-    SchemaFingerprint, Unit,
+    ClusterNodeIncarnation, ClusterNodeName, CommandExecutionReference, DomainName, DomainWrites,
+    ModelKind, ModelName, ModelsWrite, MoveId, MoveKind, MoveStep, MoveWrite, NodeRef, NodeRun,
+    NodeSchedule, NodeUnitRef, ScheduledDomain, SchemaFingerprint, Unit, UnitMove,
 };
 use nervix_recovery::Discarded as _;
 
 use super::{
     super::{
         domain_lifecycle::DomainAlterError,
-        test_fixtures::{TestService, build_test_service, named},
+        session_service::SessionServiceImpl,
+        subscription::SessionSubscriptions,
+        test_fixtures::{TestService, build_test_service, named, test_execution_reference},
         transaction::TransactionCommitError,
     },
-    PlannedMoveCommit, departing_ingestor_units, mark_complete_ownership_transitions,
-    ownership_fingerprints, planned_handoff_dependencies, planned_ownership_moves,
+    MoveParts, PlannedMoveCommit, departing_ingestor_units, mark_complete_ownership_transitions,
+    new_move_id, planned_handoff_dependencies, planned_ownership_moves,
 };
 use crate::{registry::PublicationRehearsal, runtime::OwnershipHandoffError};
 
@@ -259,64 +268,43 @@ fn a_publication_counts_on_exactly_the_nodes_its_handoff_needs() {
     }
 }
 
-/// A commit whose answer was lost is told from the committed schedule: what was prepared for a move
-/// is kept only while that schedule holds the move exactly as its own operation planned it.
+/// The transitions a planned move's switch writes name that move, and nothing else does: a copy a
+/// destination prepared activates only through the transition its own move's switch wrote.
 #[test]
-fn a_move_is_found_committed_only_as_its_own_operation_planned_it() {
+fn the_transitions_a_planned_move_writes_name_its_move_alone() {
     let current = instanced_ingestor_domain(&[&["node-1"]]);
     let mut committed = instanced_ingestor_domain(&[&["node-2"]]);
     let moved = planned_ownership_moves(Some(&current), Some(&committed))
         .pop()
         .verified("the fixture moves its one instance");
     let moved_unit = NodeUnitRef::new(moved.entity.clone(), moved.unit);
-    mark_complete_ownership_transitions(Some(&current), &mut committed);
-    let operation = committed
+    mark_complete_ownership_transitions(Some(&current), &mut committed, new_move_id());
+    let transition = committed
         .placement
         .unit(&moved_unit)
         .and_then(|unit| unit.ownership_transition.as_ref())
         .verified("the planned move records its transition")
-        .id
         .clone();
-    let target_of = |scheduled: &ScheduledDomain| {
-        ownership_fingerprints(scheduled)
-            .assured("the fixture domain is encodable")
-            .target(&moved_unit)
-    };
-    let planned_target = target_of(&committed);
-    let holds_move = |scheduled: &ScheduledDomain, operation: &str, target: [u8; 32]| {
-        let fingerprints =
-            ownership_fingerprints(scheduled).assured("the fixture domain is encodable");
-        moved.belongs_to_committed_transition(scheduled, &fingerprints, operation, target)
-    };
-    let changed = |change: &dyn Fn(&mut ScheduledUnit)| {
-        let mut scheduled = committed.clone();
-        let unit = scheduled
-            .placement
-            .unit_mut(&moved_unit)
-            .verified("the fixture places its one instance");
-        change(unit);
-        scheduled
-    };
 
-    assert!(holds_move(&committed, &operation, planned_target));
-    assert!(!holds_move(&committed, "another-operation", planned_target));
-    assert!(!holds_move(&current, &operation, planned_target));
+    let id = MoveId::of_transition(&transition.id)
+        .verified("a planned move's transition is named by its move");
+    assert!(id.names(&transition));
+    assert_eq!(id.transition_id(), transition.id);
 
-    let mut unscheduled = committed.clone();
-    unscheduled.placement.remove_unit(&moved_unit);
-    for another in [
-        changed(&|unit| unit.primary_node = Some(node("node-3"))),
-        changed(&|unit| unit.ownership_transition = None),
-        unscheduled,
+    let another = MoveId::from_u128(id.as_u128().wrapping_add(1));
+    assert!(
+        !another.names(&transition),
+        "another move does not name the transition"
+    );
+    for spelling in [
+        "another-operation".to_string(),
+        transition.id.to_uppercase(),
+        transition.id.replace('-', ""),
     ] {
-        assert!(
-            !holds_move(&another, &operation, planned_target),
-            "the committed unit is not the one the state was prepared for"
-        );
-        let own_target = target_of(&another);
-        assert!(
-            !holds_move(&another, &operation, own_target),
-            "the committed unit does not hold the move"
+        assert_eq!(
+            MoveId::of_transition(&spelling),
+            None,
+            "only the spelling a move writes names it: {spelling}"
         );
     }
 }
@@ -336,8 +324,12 @@ async fn a_terminating_destination_refuses_to_prepare_a_planned_handoff() {
         .await
         .incarnation();
     let request = RemotePrepareOwnershipHandoffStateRequest {
-        coordination: CoordinationIdentity::new(local_node.clone(), 1, 1),
-        operation_id: "terminating-destination".to_string(),
+        step: MoveStep {
+            id: MoveId::from_u128(1),
+            leader: local_node.clone(),
+            term: 1,
+            recorded_at: 1,
+        },
         source: local_node.clone(),
         destination: local_node.clone(),
         source_incarnation: incarnation,
@@ -348,8 +340,6 @@ async fn a_terminating_destination_refuses_to_prepare_a_planned_handoff() {
             ModelKind::Junction,
             ModelName::parse("moved_route").assured("the test entity name is valid"),
         ),
-        base_schedule_fingerprint: [1; 32],
-        target_schedule_fingerprint: [2; 32],
         input: nervix_interconnect::OwnershipHandoffInput::Unit(Vec::new()),
     };
 
@@ -398,8 +388,12 @@ async fn a_destination_that_began_terminating_after_preparation_refuses_to_confi
         .await
         .incarnation();
     let request = RemoteConfirmOwnershipHandoffStateRequest {
-        coordination: CoordinationIdentity::new(local_node.clone(), 1, 1),
-        operation_id: "terminating-destination".to_string(),
+        step: MoveStep {
+            id: MoveId::from_u128(1),
+            leader: local_node.clone(),
+            term: 1,
+            recorded_at: 1,
+        },
         source: local_node.clone(),
         destination: local_node.clone(),
         source_incarnation: incarnation,
@@ -410,13 +404,11 @@ async fn a_destination_that_began_terminating_after_preparation_refuses_to_confi
             ModelName::parse("moved_route").assured("the test entity name is valid"),
         ),
         unit: nervix_models::Unit::SINGLE,
-        base_schedule_fingerprint: [1; 32],
-        target_schedule_fingerprint: [2; 32],
         participant: nervix_interconnect::OwnershipHandoffParticipant::Destination,
     };
 
-    // Before it terminates, the destination goes on to check its preparation and refuses the
-    // confirmation for what the request names: it prepared no such move.
+    // Before it terminates, the destination goes on to check the move and refuses the
+    // confirmation for what the request names: no record holds such a move.
     let Err(before) = service
         .confirm_local_ownership_handoff_state(request.clone())
         .await
@@ -445,12 +437,13 @@ async fn a_destination_that_began_terminating_after_preparation_refuses_to_confi
     std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
 }
 
-/// A preparation that a destination reloads after it restarted names the earlier run of that node,
-/// and so does every activation request that matches it. The destination refuses such a request
-/// before its runtime is asked to activate anything, so a reloaded preparation activates only
-/// through its committed transition, when the node applies the committed schedule.
+/// A copy a destination reloads after it restarted names the earlier run of that node, and so does
+/// every activation request of its move. A request activates nothing: it asks whether the node's
+/// application of the move's switch activated the copy. So the destination judges it by the move's
+/// record, whichever of its runs prepared the copy, and refuses a request only for a move its
+/// record does not hold, never for the run the request names.
 #[nervix_primitives::test]
-async fn a_destination_refuses_to_activate_a_move_prepared_for_an_earlier_run_of_itself() {
+async fn a_destination_judges_an_activation_by_the_moves_record_whichever_run_prepared_it() {
     let TestService {
         service,
         registry,
@@ -469,9 +462,18 @@ async fn a_destination_refuses_to_activate_a_move_prepared_for_an_earlier_run_of
             .checked_sub(1)
             .assured("a run's incarnation counts the nanoseconds since the epoch at its start"),
     );
+    let tenure = service
+        .inner
+        .consensus
+        .current_leader_tenure()
+        .assured("the test service leads its one-node cluster");
     let request = RemoteActivateOwnershipHandoffStateRequest {
-        coordination: CoordinationIdentity::new(local_node.clone(), 1, 1),
-        operation_id: "earlier-run".to_string(),
+        step: MoveStep {
+            id: MoveId::from_u128(1),
+            leader: tenure.leader_id().clone(),
+            term: tenure.term(),
+            recorded_at: 1,
+        },
         source: local_node.clone(),
         destination: local_node.clone(),
         source_incarnation: incarnation,
@@ -482,8 +484,6 @@ async fn a_destination_refuses_to_activate_a_move_prepared_for_an_earlier_run_of
             ModelKind::Junction,
             ModelName::parse("moved_route").assured("the test entity name is valid"),
         ),
-        base_schedule_fingerprint: [1; 32],
-        target_schedule_fingerprint: [2; 32],
         activation_budget: Duration::from_secs(5),
     };
 
@@ -491,19 +491,199 @@ async fn a_destination_refuses_to_activate_a_move_prepared_for_an_earlier_run_of
         .activate_local_ownership_handoff_state(&request)
         .await
     else {
-        panic!("an activation for an earlier run of the destination must be refused");
+        panic!("an activation of a move no record holds must be refused");
     };
-    // The destination's incarnation is the last participant check before the activation waits for
-    // the committed target schedule. No schedule holds the entity here, so a request past that
-    // check would fail as a schedule validation instead.
-    let OwnershipHandoffError::Participant(reason) = refusal.current_context() else {
-        panic!("an earlier run of the destination must be refused as a participant: {refusal:?}");
+    let OwnershipHandoffFailure::Rejected { reason } = refusal else {
+        panic!("a move no record holds must be refused as a participant: {refusal:?}");
     };
     assert!(
-        reason.contains(&format!(
-            "destination node '{local_node}' changed process incarnation"
-        )),
-        "the refusal must name the destination's changed incarnation: {reason}"
+        reason.contains("this node's applied record does not hold"),
+        "the refusal must name the move the record does not hold: {reason}"
+    );
+    assert!(
+        !reason.contains("changed process incarnation"),
+        "the run the request names decides nothing once the move switched: {reason}"
+    );
+
+    drop(service);
+    drop(registry);
+    std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
+}
+
+/// Creates a domain that runs one junction on the test service, and answers the junction's unit.
+async fn run_one_junction(service: &SessionServiceImpl) -> NodeUnitRef {
+    let mut subscriptions = SessionSubscriptions::new();
+    for command in [
+        "CREATE SCHEMA event ( id I64 );",
+        "CREATE RELAY inbound SCHEMA event UNPARAMETRIZED;",
+        "CREATE RELAY outbound SCHEMA event UNPARAMETRIZED;",
+        "CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED TO outbound INHERIT ALL FLUSH \
+         IMMEDIATE;",
+    ] {
+        let result = service
+            .test_command(
+                CommandRequest {
+                    query: command.to_string(),
+                    domain: Some(named("default")),
+                    execution_reference: test_execution_reference(),
+                    expected_transaction_position: None,
+                    expected_preview: None,
+                },
+                &mut subscriptions,
+            )
+            .await;
+        assert!(result.succeeded(), "'{command}' succeeds: {result:?}");
+    }
+    subscriptions.stop_all().await;
+    NodeUnitRef::new(
+        NodeRef::new(ModelKind::Junction, named::<ModelName>("moving_route")),
+        Unit::SINGLE,
+    )
+}
+
+/// The parts of move `id` of `unit` onto `destination`, asked for by the command executing under
+/// `origin`.
+fn junction_move_parts(
+    service: &SessionServiceImpl,
+    id: MoveId,
+    unit: &NodeUnitRef,
+    destination: &str,
+    origin: &CommandExecutionReference,
+) -> MoveParts {
+    let run = |node: ClusterNodeName| NodeRun {
+        node,
+        incarnation: ClusterNodeIncarnation::new(1),
+    };
+    let unit_move = UnitMove {
+        id,
+        kind: MoveKind::Planned,
+        source: run(service.inner.consensus.local_node_id().clone()),
+        destination: Some(run(node(destination))),
+        planned_against: None,
+        origin: Some(origin.clone()),
+    };
+    MoveParts {
+        begun: BTreeMap::from([(unit.clone(), unit_move)]),
+        switched: BTreeMap::new(),
+    }
+}
+
+/// Records the begin of `parts`, which move `id`, and answers the revision that recorded it.
+async fn record_begin(service: &SessionServiceImpl, parts: &MoveParts) -> u64 {
+    let tenure = service
+        .inner
+        .consensus
+        .current_leader_tenure()
+        .assured("the test service leads its one-node cluster");
+    let mut moves = BTreeMap::new();
+    for (unit, unit_move) in &parts.begun {
+        moves.insert(unit.clone(), MoveWrite::Begin(Box::new(unit_move.clone())));
+    }
+    let inputs = service
+        .inner
+        .consensus
+        .domain_planning_inputs(&named("default"))
+        .await;
+    let begin = inputs.move_step_change(DomainWrites {
+        models: ModelsWrite::Keep,
+        units: BTreeMap::new(),
+        moves,
+    });
+    service
+        .inner
+        .consensus
+        .begin_recorded_move(&tenure, begin, None)
+        .await
+        .assured("the test service's leader records the move")
+}
+
+#[nervix_primitives::test]
+async fn a_run_continues_the_unswitched_move_it_plans_alike_and_refuses_one_recorded_otherwise() {
+    let TestService {
+        service,
+        registry,
+        path,
+    } = build_test_service(true).await;
+    let unit = run_one_junction(&service).await;
+    let domain: DomainName = named("default");
+    let origin = test_execution_reference();
+    let id = new_move_id();
+    let parts = junction_move_parts(&service, id, &unit, "node-2", &origin);
+
+    // A move no record holds is begun.
+    let unrecorded = service
+        .recorded_begin_to_continue(&domain, id, &parts)
+        .assured("a move no record holds is not refused");
+    assert_eq!(unrecorded, None);
+
+    // The same move, once recorded, is continued from the revision that began it.
+    let recorded_at = record_begin(&service, &parts).await;
+    let continued = service
+        .recorded_begin_to_continue(&domain, id, &parts)
+        .assured("a move recorded as the run plans it is continued");
+    assert_eq!(continued, Some(recorded_at));
+
+    // A plan that moves the unit elsewhere cannot continue the recorded move.
+    let elsewhere = junction_move_parts(&service, id, &unit, "node-3", &origin);
+    let Err(refusal) = service.recorded_begin_to_continue(&domain, id, &elsewhere) else {
+        panic!("a move recorded otherwise than the run plans it must be refused");
+    };
+    assert!(
+        format!("{refusal:#}").contains("is recorded otherwise than this run plans it"),
+        "the refusal names the recorded move: {refusal:#}"
+    );
+
+    drop(service);
+    drop(registry);
+    std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
+}
+
+#[nervix_primitives::test]
+async fn a_run_ends_the_unswitched_moves_of_its_command_that_hold_its_units_and_no_others() {
+    let TestService {
+        service,
+        registry,
+        path,
+    } = build_test_service(true).await;
+    let unit = run_one_junction(&service).await;
+    let domain: DomainName = named("default");
+    let tenure = service
+        .inner
+        .consensus
+        .current_leader_tenure()
+        .assured("the test service leads its one-node cluster");
+    let origin = test_execution_reference();
+    let left = junction_move_parts(&service, new_move_id(), &unit, "node-2", &origin);
+    record_begin(&service, &left).await;
+    let planned = junction_move_parts(&service, new_move_id(), &unit, "node-3", &origin);
+
+    // Another command's run leaves the move alone.
+    let other = test_execution_reference();
+    service
+        .end_moves_the_command_left(&domain, &tenure, Some(&other), &planned)
+        .await
+        .assured("a run of another command ends nothing");
+    assert!(
+        service
+            .inner
+            .consensus
+            .recorded_moves()
+            .moves
+            .asked_by(&origin)
+    );
+
+    // A later run of the same command that plans the unit otherwise ends the move it left.
+    service
+        .end_moves_the_command_left(&domain, &tenure, Some(&origin), &planned)
+        .await
+        .assured("the command's run ends the move it left");
+    assert!(
+        !service
+            .inner
+            .consensus
+            .recorded_moves()
+            .moves
+            .asked_by(&origin)
     );
 
     drop(service);

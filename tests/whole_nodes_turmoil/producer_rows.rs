@@ -383,17 +383,46 @@ pub(super) async fn exercise_pause_partition(
     }
     assert_eq!(received_seqs, vec![1, 2]);
 
-    // Wait until the producer observes Suspended admission before severing the link between
-    // serving and executing nodes.
+    // Wait until the owning node finishes acknowledging the initial burst (and queues the
+    // NotTaken Rows reply), then fence the shared ordered forwarding link and client session by
+    // opening and closing a probe producer through the serving node so the NotTaken Rows reply is
+    // guaranteed to have reached the client before we sever the link.
     timeout(READY, async {
-        while producer.admission() != nervix_models::ClientProducerAdmission::Suspended {
+        loop {
+            let output = command(owner_client, "DESCRIBE INGESTOR paced_in;").await?;
+            if output.message.contains("outstanding batches: 0")
+                && producer.admission() == nervix_models::ClientProducerAdmission::Suspended
+            {
+                return Ok::<(), io::Error>(());
+            }
             sleep(POLL).await;
         }
     })
     .await
     .map_err(|_| {
-        io::Error::other("the producer never observed suspended admission during PAUSE")
-    })?;
+        io::Error::other("the initial burst never settled into suspended admission during PAUSE")
+    })??;
+    let probe = serving_client
+        .open_ingestor(
+            domain(),
+            "paced_in".parse().assured("a literal ingestor name"),
+            vec![field],
+            ClientProducerLimits {
+                batches: NonZeroU32::MIN,
+                bytes,
+            },
+        )
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    probe
+        .close()
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    assert_eq!(
+        producer.admission(),
+        nervix_models::ClientProducerAdmission::Suspended,
+        "admission must still be suspended when the partition begins"
+    );
 
     trace.record(
         "observer",

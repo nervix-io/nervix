@@ -32,7 +32,7 @@ use super::{
     command_result::CommandResult,
     model_mutation::command_error,
     ownership_handoff::{
-        PlannedMoveCommit, mark_complete_ownership_transitions, planned_move_change,
+        MovePlan, MoveWriter, PlannedMoveCommit, command_origin, planned_move_change,
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
@@ -266,10 +266,25 @@ impl SessionServiceImpl {
         if planned == *current {
             return Ok(StartPlacementMove::Unchanged);
         }
-        mark_complete_ownership_transitions(Some(current), &mut planned);
+        let lease = self.inner.consensus.current_domain_mutation(domain).await;
+        self.mark_move_transitions(
+            domain,
+            Some(current),
+            &mut planned,
+            command_origin(lease.as_ref()),
+        )
+        .await;
         let change = planned_move_change(inputs, &planned);
         let handoff = match self
-            .begin_planned_ownership_handoff(domain, Some(current), Some(&planned))
+            .begin_planned_ownership_handoff(
+                domain,
+                Some(current),
+                Some(&planned),
+                MovePlan {
+                    change: &change,
+                    writer: MoveWriter::Mutation(lease.as_ref()),
+                },
+            )
             .await
         {
             Ok(handoff) => handoff,
@@ -308,7 +323,6 @@ impl SessionServiceImpl {
                 crate::fault_injection::StartPlacementBoundary::Publishing,
             )
             .await;
-        let lease = self.inner.consensus.current_domain_mutation(domain).await;
         if let Err(error) = self
             .change_schedule_of_planned_move(handoff.as_ref(), change, lease.as_ref())
             .await
@@ -333,10 +347,11 @@ impl SessionServiceImpl {
         let activation = self.apply_current_cluster_state().await;
         if let Some(handoff) = handoff {
             match &activation {
-                Ok(()) => self
-                    .finish_planned_ownership_handoff(domain, handoff, None)
-                    .await
-                    .change_context_lazy(moving)?,
+                Ok(()) => {
+                    self.finish_planned_ownership_handoff(domain, handoff, None)
+                        .await
+                        .change_context_lazy(moving)?;
+                }
                 Err(error) => {
                     self.hold_planned_ownership_handoff_until_applied(domain, handoff, error, None);
                 }

@@ -42,7 +42,7 @@ fn seeded_bytes(seed: u64, length: usize) -> Vec<u8> {
 
 /// Every variant and shape of the transaction, commit plan, report and command execution records
 /// [`state_machine`] promises to reach, as [`RecordWalk`] names them.
-const EXPECTED_RECORDS: [&str; 64] = [
+const EXPECTED_RECORDS: [&str; 65] = [
     "ReplicatedTransaction::session",
     "ReplicatedTransaction::command",
     "ReplicatedTransaction::latest_preview",
@@ -68,6 +68,7 @@ const EXPECTED_RECORDS: [&str; 64] = [
     "CommandExecutionRecords::retry_fence",
     "CommandExecutionState::Applying",
     "CommandExecutionState::domain_mutations",
+    "CommandExecutionState::ended_moves",
     "CommandExecutionState::Finished",
     "CommandExecutionState::Expired",
     "CommandExecutionEffect::AlterCluster",
@@ -231,11 +232,15 @@ impl RecordWalk {
             CommandExecutionState::Applying {
                 effect,
                 domain_mutations,
+                ended_moves,
                 ..
             } => {
                 self.see("CommandExecutionState::Applying");
                 if !domain_mutations.is_empty() {
                     self.see("CommandExecutionState::domain_mutations");
+                }
+                if !ended_moves.is_empty() {
+                    self.see("CommandExecutionState::ended_moves");
                 }
                 self.effect(effect);
             }

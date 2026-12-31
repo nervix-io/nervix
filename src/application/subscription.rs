@@ -1388,6 +1388,14 @@ impl SessionServiceImpl {
         refusal: SubscriptionRefusal,
         message: String,
     ) -> Box<RefusedSubscription> {
+        if let Err(error) = self.available_cluster_parameters() {
+            return RefusedSubscription::passing(
+                SubscriptionRefusal::Unavailable,
+                format!("{error:#}"),
+                name,
+                SubscriptionRefusalCause::NodeNotReady,
+            );
+        }
         if !self.inner.runtime_admission.is_admitted() {
             return RefusedSubscription::passing(
                 SubscriptionRefusal::Unavailable,
@@ -1581,6 +1589,14 @@ impl SessionServiceImpl {
         };
 
         let relay = subscription.relay.clone();
+        if let Err(error) = self.available_cluster_parameters() {
+            return Err(RefusedSubscription::passing(
+                SubscriptionRefusal::Unavailable,
+                format!("{error:#}"),
+                &subscription.name,
+                SubscriptionRefusalCause::NodeNotReady,
+            ));
+        }
         let runtime_revision = self.inner.consensus.current_runtime_state().await.revision;
         if let Err(err) = self.wait_for_runtime_revision(runtime_revision).await {
             let message = format!("failed to subscribe to relay '{}': {err:#}", relay.as_str());

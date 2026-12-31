@@ -24,7 +24,7 @@ use futures_util::{
     stream::{self, FuturesUnordered},
 };
 use nervix_interconnect::{
-    ChargedItem, DomainDrainStatusEnvelope, DrainExchange, DrainProgress, DrainQuestion,
+    AskedHold, ChargedItem, DomainDrainStatusEnvelope, DrainExchange, DrainProgress, DrainQuestion,
     DrainStatus, DrainUpdate, DrainWatch, DuplexItems, DuplexReceiver, DuplexResponses,
     DuplexSender, HandlerRegistrationError, InterconnectDuplexRequest as _,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
@@ -846,6 +846,24 @@ struct IncomingExchange {
 }
 
 impl IncomingExchange {
+    /// Whether the peer may ask `watch`: its identity, and that of the hold it asks about, belong to
+    /// the peer's coordinator process, and a question about a recorded move's hold comes from that
+    /// move's leader, as every other request about the hold does.
+    fn may_ask(&self, watch: &DrainWatch) -> bool {
+        if !self.context.authenticates(watch.coordination()) {
+            return false;
+        }
+        match watch.asked_hold() {
+            Some(
+                AskedHold::Operation(GateOperation::Coordination(gate)) | AskedHold::Run(gate),
+            ) => self.context.authenticates(gate),
+            Some(AskedHold::Operation(GateOperation::Move(step))) => {
+                &step.leader == self.context.peer_node_id()
+            }
+            None => true,
+        }
+    }
+
     /// Answers `watch` on this node, reporting its progress to the exchange until the answer.
     fn start_question(&mut self, watch: DrainWatch) {
         let identity = watch.coordination().clone();
@@ -887,10 +905,7 @@ impl IncomingExchange {
                 }
                 item = self.items.next() => match item {
                     Ok(Some(ChargedItem { item: DrainQuestion::Watch(watch), charge }))
-                        if self.context.authenticates(watch.coordination())
-                            && watch
-                                .gate()
-                                .is_none_or(|gate| self.context.authenticates(gate)) =>
+                        if self.may_ask(&watch) =>
                     {
                         drop(charge);
                         if self.cancellation.contains_key(watch.coordination()) {

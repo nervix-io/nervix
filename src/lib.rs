@@ -91,7 +91,7 @@ mod test_allocator;
 pub use fault_injection::{
     BackupCutBoundary, ClockAuthorityProposalProbe, DomainResumeBoundary, FaultInjection,
     ForeignExecutionObservation, HeldDomainQuestion, LinkBreakRequest, ModelPublicationRefusalKind,
-    ObservedOwnershipHandoffReconciliations, OwnershipHandoffReleaseEvent, RelayCapabilityRefusal,
+    ObservedRecordedMoveApplications, OwnershipHandoffReleaseEvent, RelayCapabilityRefusal,
     RemoteAcknowledgementStep, RestoreStagingKind, StandaloneTransactionBoundary,
     StartPlacementBoundary, WasmStateResetRequestError,
 };

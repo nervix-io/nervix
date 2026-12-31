@@ -22,8 +22,9 @@
 use nervix_branches::BranchLifetime;
 use nervix_interconnect::{ReleasedBranch, ReleasedCheckpoint, ReleasedKey};
 use nervix_models::{
-    CheckpointLineage, CoordinationIdentity, EntityGateTargets, ResourceName, WasmProcessorLimits,
-    WasmRejectedStatePolicy, WasmStateGeneration, WasmStateGenerations, WasmStateReset,
+    CheckpointLineage, CoordinationIdentity, EntityGateTargets, GateOperation, ResourceName,
+    WasmProcessorLimits, WasmRejectedStatePolicy, WasmStateGeneration, WasmStateGenerations,
+    WasmStateReset,
 };
 
 use super::*;
@@ -98,7 +99,7 @@ const ONE_HELD: UnitPartitionCounts = UnitPartitionCounts {
 /// from before the preparation until the reset ended.
 struct DrivenReset {
     reset: WasmStateReset,
-    gate: CoordinationIdentity,
+    gate: GateOperation,
 }
 
 /// The generations of guest state in which one schedule runs the two units that the moving keys
@@ -319,7 +320,8 @@ impl CountingUnit {
             .resets
             .checked_add(1)
             .assured("a test begins a few resets");
-        let gate = CoordinationIdentity::new(named("node-1"), 1, self.resets);
+        let gate =
+            GateOperation::Coordination(CoordinationIdentity::new(named("node-1"), 1, self.resets));
         self.unit
             .runtime
             .engage_entity_gate_operation(

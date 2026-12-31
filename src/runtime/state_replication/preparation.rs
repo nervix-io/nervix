@@ -3,7 +3,8 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The exact preparation that may supply one pending runtime-state snapshot.
-//! - **Depends on.** Shared coordination identities and persisted runtime-state entries.
+//! - **Depends on.** Recorded moves, shared coordination identities and persisted runtime-state
+//!   entries.
 //! - **Must not know.** Schedule planning, interconnect transport, or state activation policy.
 
 #![cfg_attr(
@@ -50,15 +51,12 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         stored: &PersistedRuntimeStateEntry,
     ) {
-        let left_by = nervix_models::ClusterNodeName::parse("node-2")
-            .assured("the fixture's node name is valid");
         self.inner.prepared_runtime_state_snapshots.insert(
             placement.clone(),
             PreparedRuntimeStateSnapshot {
-                preparation: RuntimeStatePreparationIdentity::OwnershipHandoff {
-                    coordination: CoordinationIdentity::new(left_by, 1, 1),
-                    operation_id: "move-here".to_string(),
-                },
+                preparation: RuntimeStatePreparationIdentity::OwnershipHandoff(MoveId::from_u128(
+                    1,
+                )),
                 copy: CheckpointMetadata {
                     lineage: placement.checkpoint_lineage.current(),
                     lsm: stored.lsm,
@@ -73,24 +71,15 @@ impl Runtime {
 
 #[derive(Debug)]
 pub(super) enum RuntimeStatePreparationIdentity {
-    OwnershipHandoff {
-        coordination: CoordinationIdentity,
-        operation_id: String,
-    },
+    /// The copy a recorded move prepared.
+    OwnershipHandoff(MoveId),
     ForcedRecovery,
 }
 
 impl RuntimeStatePreparationIdentity {
-    pub(super) fn is_ownership_handoff(
-        &self,
-        coordination: &CoordinationIdentity,
-        operation_id: &str,
-    ) -> bool {
+    pub(super) fn is_ownership_handoff(&self, move_id: MoveId) -> bool {
         match self {
-            Self::OwnershipHandoff {
-                coordination: prepared_coordination,
-                operation_id: prepared_operation_id,
-            } => prepared_coordination == coordination && prepared_operation_id == operation_id,
+            Self::OwnershipHandoff(prepared) => *prepared == move_id,
             Self::ForcedRecovery => false,
         }
     }

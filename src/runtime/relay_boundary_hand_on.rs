@@ -342,7 +342,7 @@ impl RelayBoundaryServices {
             .pause_owner_relay_fanout_if_armed(domain)
             .await;
         fault_injection
-            .pause_owner_relay_partition_fanout_if_armed(domain, relay, unit)
+            .pause_owner_relay_unit_fanout_if_armed(domain, relay, unit)
             .await;
         let permits = loop {
             nervix_primitives::task::consume_budget().await;

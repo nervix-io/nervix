@@ -1028,7 +1028,11 @@ async fn a_key_yet_to_be_taken_over_keeps_no_other_one_in_a_restarted_partition(
     node.save_and_restart_partition(moving.claimant).await;
 
     let former = node.service(moving.holder);
-    let planned_move = CoordinationIdentity::new(named("node-2"), 1, 1);
+    let planned_move = nervix_models::GateOperation::Coordination(CoordinationIdentity::new(
+        named("node-2"),
+        1,
+        1,
+    ));
     former.freeze.insert(planned_move.clone());
     assert!(
         former.freeze.mark_copied(&planned_move),

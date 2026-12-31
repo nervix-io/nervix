@@ -730,9 +730,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_6c789378d325bc86_logs`,
-`raft_6c789378d325bc86_meta`, `raft_6c789378d325bc86_state` and
-`raft_6c789378d325bc86_snapshots`, named by the stored-shape marker `6c789378d325bc86` ([Keyspace
+owns exactly four current keyspaces: `raft_3b35458882d9ef49_logs`,
+`raft_3b35458882d9ef49_meta`, `raft_3b35458882d9ef49_state` and
+`raft_3b35458882d9ef49_snapshots`, named by the stored-shape marker `3b35458882d9ef49` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -784,7 +784,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 133. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 134. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function
@@ -847,7 +847,7 @@ each under a generation that rises with every write of it:
 | Tag | Key | Value |
 |---|---|---|
 | `s` | The domain | The domain's Models: each node's Model, resolved parametrization and schema fingerprint, the hard colocation groups, the partition epochs and the partition topology |
-| `U` | The domain, the node and the unit | Where the unit is: its primary and assigned nodes, its ownership transition, and a WASM processor's guest-state generations, its latest reset and its unparametrized execution's recovery attempt; a branch's own generation and attempt are its partition entry's |
+| `U` | The domain, the node and the unit | Where the unit is: its primary and assigned nodes, its ownership transition, and a WASM processor's guest-state generations, its latest reset and its unparametrized execution's recovery attempt (a branch's own generation and attempt are its partition entry's); and the recorded move the unit takes part in, while one is recorded |
 | `M` | The domain | The MQTT session retirements its ingestor instances owe: each instance unit with the generation of the Models write the debt arose at |
 
 The Models say nothing about where a unit runs, and a Model nothing schedules, such as a schema, has
@@ -885,9 +885,38 @@ conflicts when they changed while the undoing was decided. While the transaction
 an observed partition topology can be written beside the step. What it derived from the step's Models
 goes with them and is observed again.
 
+A unit's record holds the planned move the unit takes part in from the move's begin until its end:
+the move's identity, kind and phase, the runs it moves the unit between, the generation the move was
+planned against and the command that asked for it. A change writes a unit's move apart from where the
+unit is. The record's generation counts the writes of where the unit is, which is what plans read: a
+change that places the unit takes the next generation, once however many parts it writes, and a
+move's begin or end leaves it as it is. A plan read before its move began therefore still holds at
+the move's switch, and a later step of a transaction reads its units at the generations its plan
+gave them:
+
+- **Begin** records the move, preparing, on a unit that takes part in no move, and is refused on one
+  that does.
+- **Switch** records the move switched, only while the unit's record holds it preparing, or for a
+  unit the same change creates while another unit of the domain holds it preparing, as a regrouped
+  reader's new layout. The same change must place the unit on the move's destination under the
+  ownership transition the move's identity names.
+- **End** removes the move, only while the unit's record holds it in the phase the end names, so an
+  end decided while the move prepared never ends one that switched meanwhile. The end records what
+  the move moved, whether it switched and where each unit ended, on the applying execution of the
+  command that asked for the move.
+
+A change that writes a unit's move reads that unit, like a change that writes where it is. The
+requester writes a move's begin and its switch in its own commands, under its domain mutation or,
+for the partition watcher, in its topology update. A transaction's step that moves units switches
+their move in the step's own write: the state machine takes the step as the one its commit plan
+admitted when the step writes exactly the plan's writes and adds nothing but switches. `RecordMoveStep` is the executor's command: it
+ends moves, or records the explicit reset of a switched unit whose destination holds no copy of its
+state, which keeps the unit where its move placed it. It needs no domain mutation, and it applies only
+under the term of the leadership that runs the move.
+
 A node reads the committed records of one revision together: the Models of a domain beside where its
-units run. [Execution Plans](execution-plans.md) are built from that pair, whose two parts stay
-apart.
+units run, and the recorded moves beside them. [Execution Plans](execution-plans.md) are built from
+the Models and where the units run, which stay apart, and never from a move.
 
 ### What A Change Of A Domain Depends On
 

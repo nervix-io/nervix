@@ -23,9 +23,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     BranchKeyFingerprint, ClusterNodeName, DomainName, DomainPlacement, DomainSchedule, Model,
-    ModelName, NodePlacement, NodeRef, NodeUnitRef, ParametrizerName, ParametrizerPartitionEpoch,
-    PlacementGroup, ResolvedParametrization, ScheduledModel, ScheduledNode, ScheduledUnit,
-    SchemaFingerprint, UniquelyKindedModel, Unit, WasmStateGenerations, WasmStateResetScope,
+    ModelName, MoveWrite, NodePlacement, NodeRef, NodeUnitRef, ParametrizerName,
+    ParametrizerPartitionEpoch, PlacementGroup, ResolvedParametrization, ScheduledModel,
+    ScheduledNode, ScheduledUnit, SchemaFingerprint, UniquelyKindedModel, Unit,
+    WasmStateGenerations, WasmStateResetScope,
 };
 
 /// A domain's Models and the placement of its units, as one revision of the cluster holds them.
@@ -464,6 +465,10 @@ pub struct DomainWrites {
     pub models: ModelsWrite,
     #[rkyv(with = rkyv::with::AsVec)]
     pub units: BTreeMap<NodeUnitRef, UnitWrite>,
+    /// What the change writes of the move each unit's record holds: a move it begins, switches or
+    /// ends there. A unit this names none for keeps the move its record holds.
+    #[rkyv(with = rkyv::with::AsVec)]
+    pub moves: BTreeMap<NodeUnitRef, MoveWrite>,
 }
 
 /// What a decision depends on besides the records its change writes.
@@ -522,7 +527,11 @@ impl DomainWrites {
                 }
             }
         }
-        Self { models, units }
+        Self {
+            models,
+            units,
+            moves: BTreeMap::new(),
+        }
     }
 
     /// `before` with these writes made, absent when they leave the domain without Models.
@@ -550,6 +559,32 @@ impl DomainWrites {
 
     /// Whether these writes leave the domain exactly as it is.
     pub fn is_empty(&self) -> bool {
-        matches!(self.models, ModelsWrite::Keep) && self.units.is_empty()
+        matches!(self.models, ModelsWrite::Keep) && self.units.is_empty() && self.moves.is_empty()
+    }
+
+    /// Whether these writes are `planned` with nothing added but switches of recorded moves. A
+    /// step of a transaction is planned before the move that carries its units begins, and the
+    /// step's write is also the move's switch.
+    pub fn switch_moves_beside(&self, planned: &Self) -> bool {
+        if self.models != planned.models || self.units != planned.units {
+            return false;
+        }
+        for (unit, write) in &self.moves {
+            match planned.moves.get(unit) {
+                Some(planned_write) if planned_write == write => {}
+                Some(_) => return false,
+                None => {
+                    if !matches!(write, MoveWrite::Switch(_)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for unit in planned.moves.keys() {
+            if !self.moves.contains_key(unit) {
+                return false;
+            }
+        }
+        true
     }
 }

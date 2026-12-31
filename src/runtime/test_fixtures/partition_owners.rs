@@ -272,7 +272,8 @@ pub(in crate::runtime) struct RestingOwner {
     domain: DomainName,
     /// What the move holds: the partition's unit alone.
     targets: EntityGateTargets,
-    coordination: CoordinationIdentity,
+    /// The step of the move the hold is kept for.
+    held_for: nervix_models::GateOperation,
 }
 
 impl RestingOwner {
@@ -296,9 +297,14 @@ impl RestingOwner {
     ) -> Self {
         let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
         let targets = EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), unit)]);
-        let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
+        let held_for = nervix_models::GateOperation::Move(nervix_models::MoveStep {
+            id: nervix_models::MoveId::from_u128(1),
+            leader: named("node-1"),
+            term: 1,
+            recorded_at: 1,
+        });
         let held = runtime.freeze_drained_ownership_handoff(
-            &coordination,
+            &held_for,
             domain,
             &[],
             &targets,
@@ -309,14 +315,14 @@ impl RestingOwner {
             "no relay feeds a parametrizer, so its hold has nothing to wait for"
         );
         runtime
-            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, unit)
+            .copy_parametrizer_partition_for_move(&held_for, domain, &partition, unit)
             .await
             .expect("the move holds the partition it copies");
         Self {
             runtime: runtime.clone(),
             domain: domain.clone(),
             targets,
-            coordination,
+            held_for,
         }
     }
 
@@ -347,7 +353,7 @@ impl RestingOwner {
             &node.handoff_releases,
             &self.domain,
             &self.targets,
-            &self.coordination,
+            &self.held_for,
         );
     }
 }

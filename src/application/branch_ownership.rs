@@ -39,6 +39,22 @@ impl ApplicationProgressState {
         }
         BranchExchangeRefusal::Operation(failure)
     }
+
+    /// What a follower answers to an owner's branch-table publication that its runtime refused
+    /// with `failure`.
+    ///
+    /// Before this incarnation has prepared its first runtime revision, it runs no graph yet and
+    /// holds no stale in-memory branch view; passing over it keeps healthy owners' activity
+    /// reports from stalling on a restarting node while the owner still sends the complete table
+    /// as soon as this node runs graphs.
+    fn branch_publication_refusal(&self, failure: RemoteOperationFailure) -> BranchExchangeRefusal {
+        if let RemoteOperationFailure::Unavailable { .. } = failure
+            && !self.runs_graphs()
+        {
+            return BranchExchangeRefusal::RunsNoGraph;
+        }
+        BranchExchangeRefusal::Operation(failure)
+    }
 }
 
 impl SessionServiceImpl {
@@ -73,7 +89,8 @@ impl SessionServiceImpl {
                         .await;
                     let progress = &inner.application_progress;
                     BranchPublicationResponse {
-                        result: answer.map_err(|failure| progress.branch_exchange_refusal(failure)),
+                        result: answer
+                            .map_err(|failure| progress.branch_publication_refusal(failure)),
                     }
                 }
             })
@@ -157,6 +174,31 @@ mod tests {
 
         progress.record_runtime_prepared(8, None);
         assert_eq!(progress.branch_exchange_refusal(missing), ask_again);
+    }
+
+    /// A follower that has not prepared its first runtime revision yet holds no graph and no
+    /// branch view, so an owner's table push treats it as running no graph until it prepares a
+    /// revision.
+    #[test]
+    fn a_starting_follower_answers_that_it_runs_no_graph_until_it_prepares_its_first_revision() {
+        let progress = starting_node();
+        let missing = RemoteOperationFailure::unavailable(tenants());
+        assert_eq!(
+            progress.branch_publication_refusal(missing.clone()),
+            BranchExchangeRefusal::RunsNoGraph
+        );
+
+        progress.refuse_graphs(7);
+        assert_eq!(
+            progress.branch_publication_refusal(missing.clone()),
+            BranchExchangeRefusal::RunsNoGraph
+        );
+
+        progress.record_runtime_prepared(8, None);
+        assert_eq!(
+            progress.branch_publication_refusal(missing.clone()),
+            BranchExchangeRefusal::Operation(missing)
+        );
     }
 
     /// A refusal that names something else than a missing partition comes from one the node holds,

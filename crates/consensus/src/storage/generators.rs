@@ -965,20 +965,34 @@ fn write_schedule_again(
                 ModelsWrite::Keep
             };
             let mut units = BTreeMap::new();
+            let mut moves = BTreeMap::new();
             for (unit, placed) in scheduled.placement.units() {
+                // A unit that takes part in no move may begin one, which its record then holds.
+                let unmoved = state
+                    .schedule
+                    .unit(domain, &unit)
+                    .is_some_and(|record| record.moving.is_none());
+                if unmoved && arbitrary.entropy().flag() {
+                    let begun = Box::new(arbitrary.unit_move());
+                    moves.insert(unit.clone(), nervix_models::MoveWrite::Begin(begun));
+                }
                 if arbitrary.entropy().flag() {
                     let placed = Box::new(placed.clone());
                     units.insert(unit, nervix_models::UnitWrite::Place(placed));
                 }
             }
+            let writes = DomainWrites {
+                models,
+                units,
+                moves,
+            };
             state.schedule = state
                 .schedule
-                .after(
-                    domain,
-                    &DomainWrites { models, units },
-                    arbitrary.entropy().any_u64(),
-                )
-                .assured("the same Models schedule the node of every unit they scheduled before");
+                .after(domain, &writes, arbitrary.entropy().any_u64())
+                .assured(
+                    "the same Models schedule the node of every unit they scheduled before, and \
+                     each move begins on a unit that takes part in none",
+                );
         }
         _ => state.schedule_domain(domain, None),
     }
@@ -1374,7 +1388,7 @@ fn delete_user_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
 }
 
 /// An admitted command still applying, holding the mutation leases of up to three domains, each
-/// owned by the command itself.
+/// owned by the command itself, and what up to three moves it asked for left it when they ended.
 fn applying_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
     let mut execution = admitted_execution(arbitrary);
     for _ in 0..arbitrary.entropy().count(RECORDS) {
@@ -1382,6 +1396,10 @@ fn applying_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
         let owner = DomainMutationOwner::command(execution.reference.clone());
         let revision = arbitrary.entropy().any_u64();
         execution.bind_domain_mutation(domain, DomainMutationLease::recorded(owner, revision));
+    }
+    for _ in 0..arbitrary.entropy().count(RECORDS) {
+        let ended = arbitrary.ended_move();
+        execution.record_ended_move(ended);
     }
     execution
 }
@@ -2125,7 +2143,7 @@ enum CommandVariant {
     ChangeDomainSchedule,
     UpdatePartitionTopology,
     ApplyAutomaticDomainSchedule,
-    ReconcileOwnershipHandoffPreparations,
+    RecordMoveStep,
     PutDomain,
     RequestDomainStop,
     WithdrawDomainStopRequest,
@@ -2206,9 +2224,7 @@ impl CommandVariant {
             ConsensusCommand::ApplyAutomaticDomainSchedule { .. } => {
                 Self::ApplyAutomaticDomainSchedule
             }
-            ConsensusCommand::ReconcileOwnershipHandoffPreparations { .. } => {
-                Self::ReconcileOwnershipHandoffPreparations
-            }
+            ConsensusCommand::RecordMoveStep { .. } => Self::RecordMoveStep,
             ConsensusCommand::PutDomain { .. } => Self::PutDomain,
             ConsensusCommand::RequestDomainStop { .. } => Self::RequestDomainStop,
             ConsensusCommand::WithdrawDomainStopRequest { .. } => Self::WithdrawDomainStopRequest,
@@ -2407,13 +2423,11 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
                 change: Box::new(domain_change(arbitrary, domain)),
             }
         }
-        CommandVariant::ReconcileOwnershipHandoffPreparations => {
-            ConsensusCommand::ReconcileOwnershipHandoffPreparations {
-                authority: nervix_models::CoordinationIdentity::new(
-                    arbitrary.rule_name(),
-                    arbitrary.entropy().any_u64(),
-                    arbitrary.entropy().any_u64(),
-                ),
+        CommandVariant::RecordMoveStep => {
+            let domain = arbitrary.rule_name::<DomainName>();
+            ConsensusCommand::RecordMoveStep {
+                tenure: leader_tenure(arbitrary),
+                change: Box::new(domain_change(arbitrary, domain)),
             }
         }
         CommandVariant::PutDomain => {
