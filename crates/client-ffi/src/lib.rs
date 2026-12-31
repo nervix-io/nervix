@@ -161,9 +161,10 @@ pub use command_reports::*;
 pub use domain_memory::*;
 pub use entity_labels::*;
 pub use inspection::{
-    NxInspectionColumnScope, nx_inspection_continuation, nx_inspection_counts, nx_inspection_free,
-    nx_inspection_json, nx_inspection_rejection_detail, nx_inspection_row_frame,
-    nx_inspection_schema, nx_inspection_state_memory, nx_inspection_table,
+    NxInspectionBranchFailureReason, NxInspectionColumnScope, nx_inspection_continuation,
+    nx_inspection_counts, nx_inspection_free, nx_inspection_json, nx_inspection_rejection_detail,
+    nx_inspection_row_frame, nx_inspection_schema, nx_inspection_state_memory, nx_inspection_table,
+    nx_inspection_table_branch_failure, nx_inspection_table_branch_failure_count,
     nx_inspection_table_column, nx_inspection_table_row_frame, nx_inspection_table_schema,
     nx_outcome_inspection,
 };

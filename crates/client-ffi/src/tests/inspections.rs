@@ -4,17 +4,20 @@ use nervix_client_core::wire::{
     CellView, StateInspection, StateInspectionCounts, StateInspectionOrigin, StateInspectionPage,
     StateInspectionRefusal, StateInspectionRejection, StateInspectionResult,
     StateInspectionSection, StateInspectionStage, StateInspectionUnit, StateRowsEncoder,
-    StateTableColumn, StateTableColumnScope, StateTablePage,
+    StateTableBranchFailure, StateTableBranchFailureReason, StateTableColumn,
+    StateTableColumnScope, StateTablePage,
 };
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeIncarnation, DomainNodeRef, FieldName, ModelKind, Unit,
+    BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, DomainNodeRef, FieldName,
+    ModelKind, Unit,
 };
 
 use super::*;
 use crate::{
-    NxInspectionColumnScope, nx_inspection_continuation, nx_inspection_counts, nx_inspection_free,
-    nx_inspection_json, nx_inspection_rejection_detail, nx_inspection_row_frame,
-    nx_inspection_schema, nx_inspection_state_memory, nx_inspection_table,
+    NxInspectionBranchFailureReason, NxInspectionColumnScope, nx_inspection_continuation,
+    nx_inspection_counts, nx_inspection_free, nx_inspection_json, nx_inspection_rejection_detail,
+    nx_inspection_row_frame, nx_inspection_schema, nx_inspection_state_memory, nx_inspection_table,
+    nx_inspection_table_branch_failure, nx_inspection_table_branch_failure_count,
     nx_inspection_table_column, nx_inspection_table_row_frame, nx_inspection_table_schema,
     nx_outcome_inspection,
 };
@@ -74,9 +77,7 @@ fn inspected() -> CommandOutcome {
                     omitted_rows: 0,
                     watermarks: None,
                 }],
-                wasm: None,
             }],
-            wasm_binding: None,
         }),
     }));
     outcome
@@ -239,6 +240,11 @@ fn inspection_state_table_exposes_columns_schema_continuation_and_row_frames() {
             frames: vec![frame],
             rows: 1,
             continuation: Some("cursor-1".to_string()),
+            branch_failures: vec![StateTableBranchFailure::new(
+                Some(BranchKeyFingerprint::new([0x22; 32])),
+                StateTableBranchFailureReason::Trap,
+                "guest trapped",
+            )],
         }),
     }));
     let outcome = Box::into_raw(Box::new(Outcome::new(outcome)));
@@ -321,6 +327,37 @@ fn inspection_state_table_exposes_columns_schema_continuation_and_row_frames() {
                 1,
                 &mut frame_data,
                 &mut frame_len
+            )),
+            FailureKind::InvalidArgument
+        );
+        assert_eq!(nx_inspection_table_branch_failure_count(inspection), 1);
+        let (mut fp_data, mut fp_len) = (ptr::null(), 0);
+        let mut reason = NxInspectionBranchFailureReason::Deadline;
+        let (mut det_data, mut det_len) = (ptr::null(), 0);
+        succeeded(nx_inspection_table_branch_failure(
+            inspection,
+            0,
+            &mut fp_data,
+            &mut fp_len,
+            &mut reason,
+            &mut det_data,
+            &mut det_len,
+        ));
+        assert_eq!(slice::from_raw_parts(fp_data, fp_len), &[0x22; 32]);
+        assert_eq!(reason, NxInspectionBranchFailureReason::Trap);
+        assert_eq!(
+            std::str::from_utf8(slice::from_raw_parts(det_data, det_len)).assured("detail UTF8"),
+            "guest trapped"
+        );
+        assert_eq!(
+            failure_kind(nx_inspection_table_branch_failure(
+                inspection,
+                1,
+                &mut fp_data,
+                &mut fp_len,
+                &mut reason,
+                &mut det_data,
+                &mut det_len
             )),
             FailureKind::InvalidArgument
         );

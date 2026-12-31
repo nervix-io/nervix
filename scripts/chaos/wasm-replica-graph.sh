@@ -194,7 +194,7 @@ replica_loss_on_one_server() {
 replica_loss_observe() {
     local case_dir="$1"
     local label="$2"
-    replica_loss_cli 'SHOW WASM PROCESSOR replica_loss_counter STATE LIMIT 100 FORMAT JSONL;' \
+    replica_loss_cli 'SHOW WASM PROCESSOR replica_loss_counter STATE header LIMIT 100 FORMAT JSON;' \
         >"${case_dir}/state-${label}.txt" 2>&1 || true
 }
 

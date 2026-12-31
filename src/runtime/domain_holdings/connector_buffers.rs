@@ -300,6 +300,13 @@ impl ConnectorReading<'_> {
             } => settings
                 .acknowledgement_amount(additional)
                 .map(|amount| limit(amount, unit, scope)),
+            BufferCapacity::DeliveryMessages { no_ack, .. } => match settings.acknowledgements {
+                Some(amount) => Some(limit(amount, Unit::Messages, Scope::PerOwner)),
+                None => {
+                    self.read_limits(*no_ack, settings, limits);
+                    None
+                }
+            },
             BufferCapacity::ClusterParameter(parameter) => self.cluster_limit(parameter),
             BufferCapacity::NodeSetting("syslog-intake-queue-capacity") => Some(limit(
                 self.runtime

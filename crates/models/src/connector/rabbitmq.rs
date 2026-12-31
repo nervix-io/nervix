@@ -164,14 +164,20 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             owner: crate::BufferOwner::Consumer,
             counting: BufferCounting::Unknown,
             holds: "deliveries the broker sent that the host has not taken, in Lapin's consumer \
-                    queue; broker prefetch bounds it in acknowledged modes, and under NO ACK \
-                    Lapin stops reading the connection once the queue is full and reads again \
+                    queue; broker prefetch also covers deliveries drained on a pause and metadata \
+                    for oversized deliveries still awaiting rejection on that channel. Under NO \
+                    ACK Lapin stops reading the connection once the queue is full and reads again \
                     once half of it is taken",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    "no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; \
-                     ACK PARALLEL MAX otherwise",
-                ),
+                capacity: BufferCapacity::DeliveryMessages {
+                    description: "no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK \
+                                  SEQUENTIAL; ACK PARALLEL MAX otherwise",
+                    no_ack: &BufferCapacity::client(
+                        &nervix_connector_rabbitmq_declarations::NO_ACK_BUFFER_MESSAGES,
+                        crate::BufferLimitUnit::Messages,
+                        crate::BufferLimitScope::PerOwner,
+                    ),
+                },
                 overflow: BufferOverflow::Backpressure,
             },
         },
@@ -181,9 +187,15 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             counting: BufferCounting::Unknown,
             holds: "deliveries gathered for one host read",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    "1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535",
-                ),
+                capacity: BufferCapacity::DeliveryMessages {
+                    description: "1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, \
+                                  at most 65,535",
+                    no_ack: &BufferCapacity::Items {
+                        count: 1,
+                        unit: crate::BufferLimitUnit::Messages,
+                        detail: "delivery",
+                    },
+                },
                 overflow: BufferOverflow::Backpressure,
             },
         },
@@ -205,6 +217,13 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "closing or suspending the consumer: awaiting AMQP Connection.Close-Ok before \
                    shutting down the socket",
+            bound: WaitBound::Key {
+                key: ClientConfigKey::CONNECT_TIMEOUT,
+                omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
+            },
+        },
+        DeclaredWait {
+            wait: "cancelling or reopening the consumer around a RATE LIMIT PAUSE wait",
             bound: WaitBound::Key {
                 key: ClientConfigKey::CONNECT_TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
@@ -390,15 +409,22 @@ impl IngestorDeclaration for RabbitMqQueueIngestor {
             DeclaredDelivery::ACK_PARALLEL,
         ],
         quiesce: &[DeclaredQuiesce::SUSPEND],
-        // An acknowledging consumer is sent at most its prefetch window of unacknowledged messages;
-        // under NO ACK the connection stops being read while Lapin holds one delivery for the host.
+        // In acknowledged modes, excess deliveries are negatively acknowledged with requeue and
+        // the consumer is cancelled until the pause ends; under NO ACK the broker deletes each
+        // delivery when it sends it.
         rate_limit: crate::RateLimitDeclaration::PauseIn {
             pause_modes: &[
                 crate::IngestDeliveryKind::AckSequential,
                 crate::IngestDeliveryKind::AckParallel,
             ],
             pause_refusal: crate::RateLimitPauseRefusal::BrokerDeletesNoAck,
-            returns: crate::RateLimitReturn::BudgetedRead,
+            returns: crate::RateLimitReturn::Return {
+                guarantee: "the consumer is cancelled so the broker stops pushing deliveries, \
+                            every returned delivery and any unread buffered delivery is \
+                            negatively acknowledged with requeue on the channel it arrived on, \
+                            and the channel stays open for already-accepted deliveries and \
+                            heartbeats",
+            },
         },
         locator: Some(LocatorDeclaration {
             keywords: "QUEUE",

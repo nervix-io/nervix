@@ -278,45 +278,74 @@ keeps the saved state after a rejection and reports it under the
 [failure stage](./wasm-processor-guests.md#failure-diagnostics), so return an
 error from `restore` only when the saved state itself is unusable.
 
-## Describing State
+## Declaring And Scanning State Tables
 
-`describe_state` tells an operator's `SHOW WASM PROCESSOR <processor> STATE` what the processor's
-state holds, because the bytes `save_state` returns mean nothing to anyone but the processor.
-Build a `StateDescription` from named sections, each one table of typed rows:
+`state_tables` and `scan_state_table` let an operator inspect a processor's state through the
+unified `SHOW WASM PROCESSOR <processor> STATE <table> [WHERE ...] [LIMIT ...]` statement.
+Because the bytes `save_state` returns are opaque to Nervix, the guest declares the fixed list of
+state tables its module exposes and answers paged scan requests on a scratch instance:
 
 ```rust
-fn describe_state(&self) -> Result<StateDescription, GuestError> {
-    let mut description = StateDescription::new();
-    description.add_section(
+fn state_tables() -> Result<StateTablesDeclaration, GuestError> {
+    let mut declaration = StateTablesDeclaration::new();
+    declaration.add_table(
         "progress",
         vec![ProcessorField {
             name: "processed_rows".to_string(),
             ty: ProcessorType::U64,
             optional: false,
+            sensitive: false,
         }],
-        vec![Arc::new(UInt64Array::from(vec![self.processed_rows]))],
+        false,
+        false,
     )?;
-    Ok(description)
+    Ok(declaration)
+}
+
+fn scan_state_table(
+    &self,
+    request: &StateScanRequest,
+) -> Result<StateScanReply, GuestError> {
+    if request.table != "progress" {
+        return Err(GuestError::application(format!(
+            "unknown state table '{}'",
+            request.table
+        )));
+    }
+    let columns: Vec<ArrayRef> = vec![Arc::new(UInt64Array::from(vec![self.processed_rows]))];
+    StateScanReply::from_columns(
+        "progress",
+        &[ProcessorField {
+            name: "processed_rows".to_string(),
+            ty: ProcessorType::U64,
+            optional: false,
+            sensitive: false,
+        }],
+        columns,
+        None,
+    )
 }
 ```
 
-`add_section` refuses columns that do not match their fields: a column count that differs from the
-field count, a column whose Arrow type is not exactly the one `ProcessorTypeArrow::arrow_data_type`
-states for its field, columns of different lengths, and a null in a field that is not optional.
-Section and field names follow the
-[name rules](./wasm-processor-guests.md#state-description), and the sections are reported in the
-order they are added. The default describes no state.
+The default `Processor::state_tables` declares no tables (the processor still offers the built-in
+read-only `header` table), and the default `Processor::scan_state_table` refuses every table name
+as unknown. Nervix validates `state_tables` on a scratch instance before the statement that
+creates, alters or rebinds the processor commits.
 
-The host calls `describe_state` only on a scratch instance it restored from the branch's newest save
-and discards afterwards, never on the instance that processes input, so describing state
-cannot change, delay or fail the branch, and `GuestContext` is not available. An error is reported
-with its reason in the branch's entry of the inspection, under the `state description`
-[failure stage](./wasm-processor-guests.md#failure-diagnostics), without latching error state.
+The host calls `scan_state_table` only on a scratch instance it restored from the branch's newest
+save in memory and discards afterwards, never on the instance that processes input, so scanning
+state cannot change, delay or fail the branch, and `GuestContext` is not available. An error, trap
+or limit exhaustion during a scan skips only that branch and reports its fingerprint and typed
+failure reason on the `StateTablePage` reply without stopping other branches or latching the live
+instance.
 
-Guest state is always sensitive: an inspection reports each section's name, its fields and their
-types, and its row count, and never a value, whatever the processor reads. A separate permission to
-read guest-state values will come later. [State Inspection](./state-inspection.md#the-guests-description)
-describes the read that carries the description.
+Nervix passes every input field's `sensitive` attribute to the guest in `BranchInit` and redacts
+every state column the guest marks `sensitive: true` in `SHOW WASM PROCESSOR ... STATE` replies
+(while still letting `WHERE` conditions test those columns). A guest's declared table schema is a
+trusted sensitivity boundary: a guest that copies sensitive input into a state column it declares
+as `sensitive: false` discloses that value, and preventing that is the guest author's
+responsibility. See [WASM Processor Guests](./wasm-processor-guests.md#state-tables) and
+[State Inspection](./state-inspection.md).
 
 ## Requesting A New State Lifetime
 

@@ -185,7 +185,7 @@ relocation_answered=false
 
 # Answers the state read with CHECKPOINTS, one for each branch, as the CLI prints them.
 run_cli() {
-    [[ "$1" == "${slow_replica_domain}" && "$2" == "SHOW WASM PROCESSOR ${slow_replica_processor} STATE FORMAT JSONL;" ]] \
+    [[ "$1" == "${slow_replica_domain}" && "$2" == "SHOW WASM PROCESSOR ${slow_replica_processor} STATE header FORMAT JSON;" ]] \
         || return 1
     jq -n --argjson checkpoints "${checkpoints}" '{outcome: "page", continuation: null, counts: {},
         units: [{wasm: {checkpoints: {total: ($checkpoints | length)}, branches: [$checkpoints | to_entries[]

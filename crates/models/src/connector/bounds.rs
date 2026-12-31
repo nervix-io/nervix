@@ -473,6 +473,11 @@ pub enum BufferCapacity {
         scope: BufferLimitScope,
         additional: u64,
     },
+    /// A message limit set by the acknowledgement window or by the unacknowledged mode.
+    DeliveryMessages {
+        description: &'static str,
+        no_ack: &'static BufferCapacity,
+    },
     /// A configured limit applies to a part of the surrounding storage.
     Scoped {
         capacity: &'static BufferCapacity,
@@ -536,6 +541,7 @@ impl BufferCapacity {
             | Self::Series
             | Self::ProducerBatches
             | Self::Acknowledgements { .. }
+            | Self::DeliveryMessages { .. }
             | Self::Within { .. } => None,
             Self::Scoped { capacity, .. } => capacity.node_setting(),
         }
@@ -549,6 +555,10 @@ impl fmt::Display for BufferCapacity {
             Self::Bytes(bytes) => write!(formatter, "at most {bytes} bytes"),
             Self::Setting(setting)
             | Self::ResponseBody(setting)
+            | Self::DeliveryMessages {
+                description: setting,
+                ..
+            }
             | Self::Acknowledgements {
                 description: setting,
                 ..

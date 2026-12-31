@@ -128,27 +128,11 @@ jq -n \
              + (if .error != null then ": " + .error else "" end) end;
     def is_answered: .status == "page" or .status == "table";
 
-    # A page or flat state table agrees with itself: its counts/rows match, every branch is one the
+    # A flat state table agrees with itself: its rows match, every branch is one the
     # graph created, and nothing it selected was left unread.
     def page_failures:
         read_label as $label
-        | if .family == "wasm" then
-            if .status != "page" then ["the \($label) was \(outcome_text)"]
-            else
-              [ (if .unit_count != (.units | length)
-                 then "the \($label) lists \(.units | length) units for a unit count of \(.unit_count)" else empty end),
-                (if (.units | map(.unit) | unique | length) != (.units | length)
-                 then "the \($label) lists an execution unit twice" else empty end),
-                (if ([.units[].counts.rows] | add // 0) != .counts.rows
-                    or ([.units[].counts.branches] | add // 0) != .counts.branches
-                    or ([.units[].counts.bytes] | add // 0) != .counts.bytes
-                 then "the \($label) has counts that differ from the sum of its units" else empty end),
-                (if any(.rows[]; .branch != null and .branch != "alpha" and .branch != "beta")
-                 then "the \($label) reports a branch the graph never created" else empty end),
-                (if .continuation != null or any(.units[].sections[]; .omitted_rows != 0)
-                 then "the \($label) left selected state unread" else empty end) ]
-            end
-          elif .status != "table" then ["the \($label) was \(outcome_text)"]
+        | if .status != "table" then ["the \($label) was \(outcome_text)"]
           else
             [ (if (.rows | length) != .rows_count
                then "the \($label) carries \(.rows | length) rows for a row count of \(.rows_count)" else empty end),
@@ -218,9 +202,9 @@ jq -n \
               then empty else "the \($label) reports no \($what) of \($branch)" end ];
     def guest_failures:
         read_label as $label
-        | ([.units[] | (.wasm.checkpoints // [])[]] | length) as $count
+        | ([.rows[] | select(.section == "header")] | length) as $count
         | [ (if $count != 2 then "the \($label) lists the guest state of \($count) branches instead of both" else empty end),
-            (if any(.units[]; (.wasm.failed // 0) != 0) then "the \($label) reports a failed guest save" else empty end) ];
+            (if any(.rows[]; .section == "header" and .fields.latest_save_failed == true) then "the \($label) reports a failed guest save" else empty end) ];
     # A reorderer section or a correlator side holds all of REQUIRED and nothing outside ALLOWED.
     def held_failures($section; $required; $allowed):
         read_label as $label | pairs($section) as $held
