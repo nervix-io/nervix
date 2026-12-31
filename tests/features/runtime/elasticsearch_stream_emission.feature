@@ -41,7 +41,6 @@ Feature: Elasticsearch data stream emission
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT FAIL
         VALUES { '@timestamp' = PARSE::< DATETIME >(input.at), 'device' = input.device, 'reading' = input.reading }
         BATCH MAX MESSAGES 8 MAX SIZE 512KiB FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
-      CREATE SUBSCRIPTION refused_reading_subscription TO refused_readings;
       START;
       """
     Given client "app" is connected to the leader node
@@ -72,6 +71,7 @@ Feature: Elasticsearch data stream emission
       """
       ALTER ELASTICSEARCH DATA STREAM EMITTER stored
         SET ON ANY ERROR SEND TO refused_readings SET id = input.id, external_code = error.external_code;
+      CREATE SUBSCRIPTION refused_reading_subscription TO refused_readings;
       """
     And producer "measurements" submits batch "duplicate in the first backing index" with rows
       | id  | device | reading | at                             |
