@@ -12,6 +12,8 @@ Feature: A source never waits for room in Data that its own read holds
     And node-1 starts with execution-relay-decoded-bytes = 96KiB
     And node-1 starts with execution-relay-scratch-bytes = 48KiB
     And node-1 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And node-1 starts with public-listener-http1-buffer-bytes = 8KiB
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "big_in_{{test_id}}" exists with 1 partitions
@@ -107,6 +109,8 @@ Feature: A source never waits for room in Data that its own read holds
     And node-1 starts with execution-relay-decoded-bytes = 96KiB
     And node-1 starts with execution-relay-scratch-bytes = 48KiB
     And node-1 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And node-1 starts with public-listener-http1-buffer-bytes = 8KiB
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "poll_small_in_{{test_id}}" exists with 1 partitions
@@ -125,7 +129,7 @@ Feature: A source never waits for room in Data that its own read holds
       CREATE RELAY poll_records SCHEMA padded_event PARAMETRIZED BY branch_part;
       CREATE RELAY small_records SCHEMA summary_event PARAMETRIZED BY branch_part;
       CREATE HTTP CLIENT poll_api CONFIG {
-        'endpoint' = '{{http_receiver.poll_big}}/events', 'timeout_ms' = 30000
+        endpoint = '{{http_receiver.poll_big}}/events', timeout_ms = 30000
       };
       CREATE KAFKA CLIENT poll_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
@@ -194,6 +198,8 @@ Feature: A source never waits for room in Data that its own read holds
     And node-1 starts with execution-relay-decoded-bytes = 96KiB
     And node-1 starts with execution-relay-scratch-bytes = 48KiB
     And node-1 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And node-1 starts with public-listener-http1-buffer-bytes = 8KiB
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "peer_in_1_{{test_id}}" exists with 1 partitions
@@ -294,6 +300,8 @@ Feature: A source never waits for room in Data that its own read holds
     And every node starts with execution-relay-decoded-bytes = 192KiB
     And every node starts with execution-relay-scratch-bytes = 96KiB
     And every node starts with endpoint-http-max-request-body-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And every node starts with public-listener-http1-buffer-bytes = 8KiB
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "parallel_in_{{test_id}}" exists with 1 partitions
@@ -372,6 +380,8 @@ Feature: A source never waits for room in Data that its own read holds
     And node-1 starts with execution-relay-decoded-bytes = 96KiB
     And node-1 starts with execution-relay-scratch-bytes = 48KiB
     And node-1 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And node-1 starts with public-listener-http1-buffer-bytes = 8KiB
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "oversized_in_{{test_id}}" exists with 1 partitions
