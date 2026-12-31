@@ -124,9 +124,10 @@ Feature: The records a correlator holds survive a crash of their only server, an
       """
     Then within "30s" client "before" sees correlator "settle_orders" hold 6 rows
     And within "30s" client "before" sees correlator "remind_orders" hold 2 rows
-    # A branch publishes what it holds once a second, and the server saves it 100 ms later. Nothing
-    # outside the server reports a save, so this waits for many times that long.
-    When physical time passes for "10s"
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And all server process cluster nodes are killed by SIGKILL
     And all server process cluster nodes restart from their existing databases
     And server process node "node-1" eventually accepts http payload with host "correlator-crash-{{test_id}}.example.com" path "/payments"
@@ -253,14 +254,24 @@ Feature: The records a correlator holds survive a crash of their only server, an
       [{"tenant":"beta","order_id":"o-1","item":"desk"}]
       """
     Then within "30s" client "before" sees correlator "settle_orders" hold 2 rows
-    # The order of acme is saved before gamma takes the place of its branch. A late save would only
-    # make this check weaker.
-    When physical time passes for "4s"
+    # Save the order from acme so a stale copy could bring it back after eviction.
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And http payload is posted to server process node "node-1" with host "correlator-crash-{{test_id}}.example.com" path "/orders"
       """
       [{"tenant":"gamma","order_id":"o-1","item":"vase"}]
       """
-    And physical time passes for "10s"
+    Then within "30s" client "before" sees correlator "settle_orders" section "left" rows matching
+      """
+      {"branch":{"tenant":"beta"},"correlation_key":{"order_id":"o-1"},"fields":{"tenant":"beta","order_id":"o-1","item":"desk"}}
+      {"branch":{"tenant":"gamma"},"correlation_key":{"order_id":"o-1"},"fields":{"tenant":"gamma","order_id":"o-1","item":"vase"}}
+      """
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And all server process cluster nodes are killed by SIGKILL
     And all server process cluster nodes restart from their existing databases
     And client "after" is connected to server process node "node-1"
@@ -522,9 +533,11 @@ Feature: The records a correlator holds survive a crash of their only server, an
       [{"tenant":"acme","order_id":"o-9","item":"chair"},{"tenant":"beta","order_id":"o-9","item":"table"}]
       """
     Then within "30s" client "reader" sees correlator "remind_orders" hold 2 rows
-    # Long enough for a copy of the waiting orders to be published, saved and replicated. A late
-    # copy would only make this check weaker.
-    When physical time passes for "3s"
+    # A saved copy has the waiting orders before the change gives them back to the source.
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC <saved_level> CANCEL AFTER 60s;
+      """
     And these Plexus commands are executed on the leader node
       """
       <change>
@@ -565,14 +578,14 @@ Feature: The records a correlator holds survive a crash of their only server, an
     And HTTP receiver "shop" has captured exactly 4 requests
 
     Examples:
-      | cluster_size | replica_count | operation       | change                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-      | 1            | 0             | a graceful STOP | STOP; START;                                                                                                                                                                                                                                                                                                                                                                                                                            |
-      | 3            | 1             | a graceful STOP | STOP; START;                                                                                                                                                                                                                                                                                                                                                                                                                            |
-      | 3            | 1             | a move          | RELOCATE CORRELATOR settle_orders ONTO NODE node-2 IGNORE PREFERENCES; RELOCATE CORRELATOR remind_orders ONTO NODE node-2 IGNORE PREFERENCES;                                                                                                                                                                                                                                                                                           |
-      | 1            | 0             | a replacement   | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM payments CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH EARLIEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount FLUSH IMMEDIATE; COMMIT; |
-      | 3            | 1             | a replacement   | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM payments CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH EARLIEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount FLUSH IMMEDIATE; COMMIT; |
-      | 1            | 0             | a redefinition  | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM cancellations CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH LATEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = 0 FLUSH IMMEDIATE; COMMIT;         |
-      | 3            | 1             | a redefinition  | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM cancellations CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH LATEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = 0 FLUSH IMMEDIATE; COMMIT;         |
+      | cluster_size | replica_count | saved_level             | operation       | change                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+      | 1            | 0             | DURABLE TO OWNER        | a graceful STOP | STOP; START;                                                                                                                                                                                                                                                                                                                                                                                                                            |
+      | 3            | 1             | IN MEMORY TO 1 REPLICAS | a graceful STOP | STOP; START;                                                                                                                                                                                                                                                                                                                                                                                                                            |
+      | 3            | 1             | IN MEMORY TO 1 REPLICAS | a move          | RELOCATE CORRELATOR settle_orders ONTO NODE node-2 IGNORE PREFERENCES; RELOCATE CORRELATOR remind_orders ONTO NODE node-2 IGNORE PREFERENCES;                                                                                                                                                                                                                                                                                           |
+      | 1            | 0             | DURABLE TO OWNER        | a replacement   | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM payments CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH EARLIEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount FLUSH IMMEDIATE; COMMIT; |
+      | 3            | 1             | IN MEMORY TO 1 REPLICAS | a replacement   | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM payments CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH EARLIEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount FLUSH IMMEDIATE; COMMIT; |
+      | 1            | 0             | DURABLE TO OWNER        | a redefinition  | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM cancellations CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH LATEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = 0 FLUSH IMMEDIATE; COMMIT;         |
+      | 3            | 1             | IN MEMORY TO 1 REPLICAS | a redefinition  | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM cancellations CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH LATEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = 0 FLUSH IMMEDIATE; COMMIT;         |
 
   # A new partition count waits until no correlator holds an order, so both orders reach their
   # timeout before the count changes. Under two partitions both tenants lie in partition 1, so their

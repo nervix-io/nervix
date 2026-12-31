@@ -857,7 +857,8 @@ its own input waits for, and the time at which a holder releases a branch, which
 is at rest.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
-`PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
+`PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. Elasticsearch data stream
+emitters carry a typed stream name and their statement changes on this same control plane. The current
 `WIRE_CONTRACT` fingerprint identifies the replicated changes of a domain's schedule, each with
 [what it depends on and the Models and unit records it
 writes](./consensus-storage-and-replication.md#domain-schedule-records), and that archived Model
@@ -1650,12 +1651,12 @@ is answered, the leader waits for the unit again and an owner no longer counts t
 The registered `unit-sync-wire` property sends both questions of a `SYNC`, with every reading and
 answer, through the exchange's production codec and requires each to arrive complete. It covers the
 only unit of an entity, a partition and an instance, owned by one node under a history or run by
-every server, copies on disk and in memory for any count of replicas, revisions of every replicated
-state except a correlator's records, with and without a cursor into the branch catalog, every wait
-at zero, generated and full-width counts of confirmed replicas, and the refusals a node can answer
-with. `unit-sync-wire-malformed` damages the same messages and requires a typed decode refusal or a
-complete stable re-encoding, with every memory reservation released. See [Property Testing And
-Fuzzing](./property-testing-and-fuzzing.md) for their domains.
+every server, copies on disk and in memory for any count of replicas, and revisions of all ten
+replicated states including correlator records, with and without a cursor into the branch catalog.
+It covers every wait and refusal along with zero, generated and full-width counts of confirmed
+replicas. `unit-sync-wire-malformed` damages the same messages and requires a typed decode refusal
+or a complete stable re-encoding, with every memory reservation released. See [Property Testing
+And Fuzzing](./property-testing-and-fuzzing.md) for their domains.
 
 ## Liveness And Deadlines
 

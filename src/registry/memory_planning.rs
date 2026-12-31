@@ -697,6 +697,7 @@ impl<'graph> GraphDeclarations<'graph> {
             | Model::ClientIcebergRest(_)
             | Model::ClientHttp(_)
             | Model::ClientClickHouse(_)
+            | Model::ClientBigQuery(_)
             | Model::ClientElasticsearch(_)
             | Model::ClientRedis(_)
             | Model::ClientPostgres(_)

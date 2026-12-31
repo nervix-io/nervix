@@ -156,7 +156,9 @@ impl<'a> ConfiguredQuery<'a> {
             | ChoiceTarget::EmitterOtelTracesReference
             | ChoiceTarget::EmitterOtelMetricsReference
             | ChoiceTarget::EmitterClickHouseTableReference
+            | ChoiceTarget::EmitterBigQueryTableReference
             | ChoiceTarget::EmitterElasticsearchIndexReference
+            | ChoiceTarget::EmitterElasticsearchDataStreamReference
             | ChoiceTarget::EmitterPostgresTableReference
             | ChoiceTarget::EmitterMySqlTableReference
             | ChoiceTarget::EmitterMongoDbCollectionReference

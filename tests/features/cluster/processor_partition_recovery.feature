@@ -62,9 +62,10 @@ Feature: Partitioned processor recovery and handoff
 
   Scenario: Losing one processor partition owner preserves both units state and sibling progress
     # Deduplicator state is published periodically rather than on its output acknowledgement.
-    # Allow the 100ms publication and the replica's one-second catch-up rounds before owner loss,
-    # as in branch_replica_catch_up.feature; planned handoff below captures its own final state.
-    When physical time passes for "3s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And node "{{moving_owner}}" is stopped
     Then within "90s" node "{{leader}}" eventually reports deduplicator "distinct_events" partitions moved from node "{{moving_owner}}" and all other owners unchanged from placeholder prefix "owner_before"
     When http payload is posted to node "{{leader}}" with host "partition-recovery-{{test_id}}.example.com" path "/events"

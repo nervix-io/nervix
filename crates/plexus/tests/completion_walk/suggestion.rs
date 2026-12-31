@@ -77,8 +77,10 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("jaq_program", "'.'"),
     // External names follow their own system's rules and are quoted, so each filler satisfies the
     // rule of its kind.
+    ("bigquery_table", "'nx_table'"),
     ("clickhouse_table", "'nx_table'"),
     ("elasticsearch_index", "'nx_index'"),
+    ("elasticsearch_data_stream", "'nx_stream'"),
     ("iceberg_table", "'nx_table'"),
     ("iceberg_namespace", "'Analytics.Events'"),
     ("mongodb_collection", "'nx_collection'"),

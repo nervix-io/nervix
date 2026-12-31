@@ -69,7 +69,8 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> EMITTER <name>
 The declared pairs are `CLIENT CONSUMER`, `HTTP REQUEST`, `KAFKA TOPIC`, `PULSAR TOPIC`,
 `RABBITMQ QUEUE`, `RABBITMQ EXCHANGE`, `REDIS PUBSUB`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM`, `ZEROMQ PUSH`, `SQS QUEUE`,
 `SENTRY EVENT`, `SYSLOG COLLECTOR`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`,
-`PROMETHEUS EXPOSITION`, `CLICKHOUSE TABLE`, `ELASTICSEARCH INDEX`, `POSTGRES TABLE`, `MYSQL TABLE`,
+`PROMETHEUS EXPOSITION`, `CLICKHOUSE TABLE`, `BIGQUERY TABLE`, `ELASTICSEARCH INDEX`, `ELASTICSEARCH DATA STREAM`,
+`POSTGRES TABLE`, `MYSQL TABLE`,
 `MONGODB COLLECTION`, `SNOWFLAKE TABLE` and `ICEBERG TABLE`.
 A client consumer uses `TO SCHEMA <schema> MODE ACK ...`, with native output in place of a codec.
 All other destinations name a configured client. An Iceberg destination names its storage client;
@@ -483,7 +484,7 @@ whether they are sent again, counted as delivered or failed.
 | SQS | `ACK` | Successful per-record or per-entry service response |
 | Sentry | `ACK` | A `2xx` answer to the event's one-event envelope |
 | OTEL | `ACK` | Successful OTLP Export response; `partial_success` is acknowledged with a warning |
-| Elasticsearch INDEX | `ACK` with a required `ON LOST IN FLIGHT` action | One checked Elasticsearch Bulk create result for each document. |
+| Elasticsearch INDEX, DATA STREAM | `ACK` with a required `ON LOST IN FLIGHT` action | One checked Elasticsearch Bulk create result for each document. |
 | ClickHouse TABLE | `ACK` with a required `ON LOST IN FLIGHT` action | A successful insert result. If an upload starts and the result is lost, the declared action settles that insert's rows. |
 | Postgres, MySQL | `ACK` | Successful insert/write result |
 | MongoDB | `ACK` | The server's answer that it applied the document, from a successful write or from a failed one, such as a write whose write concern the deployment could not satisfy |
@@ -534,7 +535,7 @@ mode and keeps the rest of it.
 | RabbitMQ QUEUE and EXCHANGE | `MODE NO ACK` | The messages written before the channel was lost or the round-trip answer missed its deadline, including a message whose write had started |
 | Syslog COLLECTOR | `MODE NO ACK` over a `tcp` or `tls` client | The frames of one write on one connection, a partly written frame included |
 | NATS SUBJECT | `MODE NO ACK` over Core NATS | The records one write handed to the client before it lost its connection or timed out without completing its flush |
-| Elasticsearch INDEX | `MODE ACK` over HTTPS | Documents handed to the HTTP upload whose corresponding create result is unknown |
+| Elasticsearch INDEX, DATA STREAM | `MODE ACK` over HTTPS | Documents handed to the HTTP upload whose corresponding create result is unknown |
 | ClickHouse TABLE | `MODE ACK` over HTTP or HTTPS | The rows of one insert that started uploading before its connection broke or its reply timed out |
 
 Every other emitter takes no `ON LOST IN FLIGHT`.
@@ -1816,7 +1817,7 @@ Each emitter that writes transport headers declares a
 | `NATS STREAM` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | `SQS QUEUE` | `last_wins`, exact names; STRING as String; U8, I8, U16, I16, U32, I32, U64, I64 as Number; BYTES as Binary | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included; a value's exact type decides the type it travels as |
 
-`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `PROMETHEUS EXPOSITION`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `SNOWFLAKE TABLE`, `ICEBERG TABLE`, `ELASTICSEARCH INDEX` refuse `write_header`: their records write no headers of their own.
+`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `PROMETHEUS EXPOSITION`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `BIGQUERY TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `SNOWFLAKE TABLE`, `ICEBERG TABLE`, `ELASTICSEARCH INDEX`, `ELASTICSEARCH DATA STREAM` refuse `write_header`: their records write no headers of their own.
 <!-- connector-matrix:emit-headers:end -->
 
 Where an emitter keeps one value per name, a second `write_header` whose name is a string literal equal,
@@ -4380,6 +4381,129 @@ The insert names every mapped column, so ClickHouse refuses a missing `VALUES` c
 `INSERT` grant on the table lets it read the description. A missing table shows as
 `misconfigured: table '<name>' does not exist`, and the emitter writes once the operator creates it.
 
+### BigQuery
+
+<!-- connector-matrix:emit-bigquery-table:start -->
+```plexus,ignore
+CREATE BIGQUERY TABLE EMITTER <name>
+  FROM <relay>
+  TO <client> TABLE 'Readings'
+    MODE <mode>
+    VALUES { '<field>' = <expression>, ... }
+  <construction>
+  BATCH MAX MESSAGES <count> MAX SIZE <bytes>
+  FLUSH IMMEDIATE;
+```
+
+Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
+
+| Capability | Declaration |
+| --- | --- |
+| Reference | BIGQUERY client |
+| Locator and validation rule | TABLE 'Readings' (bigquery_table) |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |
+| Options in statement order | No entity-specific options. |
+| Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |
+| Connector events | None declared. |
+| Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
+| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| BATCH | required |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
+| Batch transformation required | no |
+| Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
+| PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | BigQuery gRPC status, Google REST error reason or Storage Write row error code: canonical Google reason, gRPC status name or Storage Write row error code; for example `FIELDS_ERROR` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | `text containing FIELDS_ERROR`: record rejection<br>`text containing ROW_ERROR_CODE_UNSPECIFIED`: record rejection<br>`text containing INVALID_VALUE`: record rejection<br>`text containing PAYLOAD_TOO_LARGE`: record rejection<br>`text containing UNAUTHENTICATED`: misconfigured<br>`text containing PERMISSION_DENIED`: misconfigured<br>`text containing NOT_FOUND`: misconfigured<br>`text containing FAILED_PRECONDITION`: misconfigured<br>`text containing SCHEMA_MISMATCH`: misconfigured<br>`text containing authError`: misconfigured<br>`text containing accessDenied`: misconfigured<br>`text containing forbidden`: misconfigured<br>`text containing billingNotEnabled`: misconfigured<br>`text containing notFound`: misconfigured<br>`text containing RESOURCE_EXHAUSTED`: transient<br>`text containing UNAVAILABLE`: transient<br>`text containing DEADLINE_EXCEEDED`: transient<br>`text containing ABORTED`: transient<br>`text containing INTERNAL`: transient<br>`text containing rateLimitExceeded`: transient<br>`text containing userRateLimitExceeded`: transient<br>`text containing quotaExceeded`: transient<br>`text containing backendError`: transient<br>`text containing internalError`: transient |
+| Buffers | `append_request` (measured by itself): one Storage Write API AppendRows request while it is encoded and sent: the serialized proto2 rows, at most the smaller of BATCH MAX SIZE and 20 MB: set by the smaller of BATCH MAX SIZE and 20 MB; when full, holds back what fills it<br>`grpc_response` (not measured): a decoded Storage Write API AppendRowsResponse, bounded by the gRPC client's max decoding message size: at most 4194304 bytes; when full, fails the publish for the host to retry<br>`table_metadata` (not measured): a REST tables.get metadata response read while verifying the destination table: at most 4194304 bytes; when full, fails the publish for the host to retry |
+| Network waits | a client place under the required MAX REQUESTS ceiling: unbounded<br>DNS resolution, TCP connect and TLS handshake for REST and gRPC endpoints: `connect_timeout_ms`; required<br>one Storage Write API AppendRows attempt or tables.get metadata verification: `timeout_ms`; required |
+| Driver limits | None declared. |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
+| VALUES held at the top level | `BOOL`: BOOL; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: INT64; every value<br>`U64`: NUMERIC (scale-zero decimal digits, no floating-point step); every value<br>`I64`: INT64; every value<br>`F32`: refused when the statement is created: BigQuery has no 32-bit float column; cast explicitly to F64<br>`F64`: FLOAT64; exact finite values, subnormals and infinities; negative zero and NaN are refused<br>`STRING`: STRING; every value<br>`BYTES`: BYTES; every value<br>`DATETIME`: TIMESTAMP; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BigQuery column holds a DURATION losslessly<br>`DECIMAL`: NUMERIC or BIGNUMERIC (checked against column precision and scale); values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |
+| VALUES held in a list (BigQuery REPEATED field (or STRUCT&lt;items ARRAY&lt;...&gt;&gt; for optional and nested lists)) | `BOOL`: BOOL; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: INT64; every value<br>`U64`: NUMERIC (scale-zero decimal digits, no floating-point step); every value<br>`I64`: INT64; every value<br>`F32`: refused when the statement is created: BigQuery has no 32-bit float column; cast explicitly to F64<br>`F64`: FLOAT64; exact finite values, subnormals and infinities; negative zero and NaN are refused<br>`STRING`: STRING; every value<br>`BYTES`: BYTES; every value<br>`DATETIME`: TIMESTAMP; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BigQuery column holds a DURATION losslessly<br>`DECIMAL`: NUMERIC or BIGNUMERIC (checked against column precision and scale); values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |
+
+See the [BIGQUERY TABLE capability and mirror reference](connector-capabilities.md#bigquery-table-emit).
+<!-- connector-matrix:emit-bigquery-table:end -->
+
+```plexus
+CREATE BIGQUERY CLIENT readings_writer MAX REQUESTS 4
+  MOUNT writer_identity VERSION 1
+  CONFIG {
+    endpoint = 'https://bigquery.googleapis.com',
+    project = 'nervix-test',
+    dataset = 'lab',
+    token_file = '{{ writer_identity }}/access-token',
+    connect_timeout_ms = 5000
+  }
+  EMITTER {
+    write_endpoint = 'https://bigquerystorage.googleapis.com',
+    timeout_ms = 30000
+  };
+
+CREATE BIGQUERY TABLE EMITTER archive_readings
+  FROM readings
+  ATTACHED
+  TO readings_writer TABLE 'Readings'
+    MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
+    VALUES {
+      'device_id' = input.device_id,
+      'temperature' = input.temperature
+    }
+  BATCH MAX MESSAGES 1000 MAX SIZE 512KiB
+  FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+```
+
+BigQuery clients always require `MAX REQUESTS <positive count>` and an `EMITTER` block with
+`write_endpoint` and `timeout_ms`. Common `CONFIG` keys are `endpoint` (HTTPS origin of the
+BigQuery REST API), `project`, `dataset`, `connect_timeout_ms`, the confidential mounted
+`token_file` carrying an OAuth access token, and an optional mounted `tls_ca_file` for a private
+trust root. Both `endpoint` and `write_endpoint` must be HTTPS origins with no userinfo, path,
+query or fragment; Nervix never follows redirects or `selfLink` URLs with credentials. Renew an
+access token by uploading a new resource version and running `REBIND RESOURCE`; a pending append
+finishes once across rotation and never falls back to another identity.
+
+The emitter writes only through the Storage Write API `_default` stream
+(`projects/{project}/datasets/{dataset}/tables/{table}/streams/_default`) using direct Arrow-to-proto2
+encoding with a self-contained `DescriptorProto`, regional `x-goog-request-params` routing
+metadata, node DNS resolution, and verified HTTP/2 TLS under the node's outward TLS policy. On
+resume, reconnect, schema mismatch, or after a confirmed response carrying `updated_schema`, the
+emitter performs a read-only `tables.get` check (`bigquery.tables.get`) verifying the table kind,
+case-insensitive column names, modes, lengths, decimal precision/scale, nested `RECORD`/`STRUCT`
+depth (at most 15 levels), and omission rules for unmapped columns. Appends require
+`bigquery.tables.updateData` on the target table.
+
+Every append respects both `BATCH` limits and the Storage Write API's strict less-than-20-MB
+(`19,999,999` byte) protobuf bound, counting the complete first `AppendRowsRequest` (including
+`write_stream`, `writer_schema`, tags, nested lengths and row envelopes) so any reconnect can repeat
+it intact. A singleton exceeding `MAX SIZE` is rejected as an `encode` `limit` error before send; a
+singleton within `MAX SIZE` exceeding `19,999,999` bytes is rejected as a `publish`
+`destination_limit` error before send.
+
+Mapped `VALUES` follow BigQuery's exact type and list contract:
+
+- `BOOL`, `STRING`, `BYTES`, and `F64` map to `BOOL`, `STRING`, `BYTES`, and `FLOAT64`. `F32` and
+  `DURATION` are refused at `CREATE` and `ALTER`. On `F64`, `-0.0` and `NaN` are refused per row;
+  exact finite values, subnormals, `+0.0`, and `±inf` are preserved.
+- `DATETIME` maps to microsecond `TIMESTAMP` (sub-microsecond values are refused per row; civil
+  BigQuery `DATETIME` is rejected as incompatible).
+- Signed integers and unsigned integers through `U32` map to `INT64`. `U64` maps to scale-zero
+  `NUMERIC` via exact base-ten protobuf string encoding with no floating-point step. `DECIMAL`
+  maps to `NUMERIC` or `BIGNUMERIC` with zero rounding or truncation.
+- A required `VEC<T>` or `ARRAY<T, n>` maps to a `REPEATED` column (with exact fixed length `n`
+  checked per row). Because GoogleSQL cannot directly nest arrays or distinguish a null array from
+  an empty one, an optional top-level list and every list nested inside another list map to a
+  `STRUCT<items ARRAY<...>>` (`NULL` record means absent; present record with zero items means
+  present and empty). Every list element is required at every depth.
+
+BigQuery accepts or rejects each `AppendRows` request as a whole. On a structured rejection with
+valid `row_errors` proving zero rows were accepted, Nervix rejects only the identified rows with
+their Google error code in `error.external_code` and reoffers unaffected rows in order as a new
+write. Malformed indices, service errors, or schema failures never manufacture rejected rows. When
+a reply is lost after send, Nervix preserves the exact write membership and evaluated Arrow columns,
+counts the unresolved rows in `nervix_emitter_records_unanswered_total`, and retries that exact
+write unchanged before any newly arriving row; because `_default` streams have no deduplication
+token, retrying an uncertain write can store a duplicate copy.
+
 For ClickHouse, Postgres, and MySQL, a failed multi-row insert is classified first as record-specific
 or infrastructure-wide. Failures that leave rows pending retry with backpressure. A record-specific
 failure is isolated by re-executing the insert one record at a time so healthy rows land and only
@@ -4506,6 +4630,87 @@ breaks, verified results still settle and only offered documents with unknown re
 configured loss action. `RESEND` can repeat an applied document with a server-generated ID.
 `ASSUME DELIVERED` can leave an unapplied document missing. `FAIL` reports the uncertainty for
 that record.
+
+#### Elasticsearch data streams
+
+Name an existing data stream to send readings to its current write index. Elasticsearch can roll
+over to a new index while Nervix is writing. The emitter continues using the same stream name
+and checks each document's answer against the stream's backing indices.
+
+<!-- connector-matrix:emit-elasticsearch-data-stream:start -->
+```plexus,ignore
+CREATE ELASTICSEARCH DATA STREAM EMITTER <name>
+  FROM <relay>
+  TO <client> DATA STREAM 'device-events' PROVISIONED
+  [DOCUMENT ID input.event_id]
+    MODE <mode>
+    ON LOST IN FLIGHT <action>
+    VALUES { '<field>' = <expression>, ... }
+  <construction>
+  BATCH MAX MESSAGES <count> MAX SIZE <bytes>
+  FLUSH IMMEDIATE;
+```
+
+Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
+
+| Capability | Declaration |
+| --- | --- |
+| Reference | ELASTICSEARCH client |
+| Locator and validation rule | DATA STREAM 'device-events' (elasticsearch_data_stream) |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND |
+| Options in statement order | `PROVISIONED` (required keyword); required<br>`DOCUMENT ID input.event_id` (required STRING expression); optional; omitted when unset |
+| Headers | Not offered: The emitter uses the named client's mounted credential. Field mappings contain document data. |
+| Connector events | `elasticsearch_create_with_shard_shortfall` |
+| Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
+| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| BATCH | required |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
+| Batch transformation required | no |
+| Envelope | Not offered: DOCUMENT ID supplies create metadata separately from document VALUES. |
+| PROPERTIES keys and exact types | Not offered: Document fields belong in VALUES, including the required DATETIME @timestamp. |
+| External code (`error.external_code`) | Elasticsearch error type: the structured error type identifier; for example `version_conflict_engine_exception` |
+| ON LOST IN FLIGHT | Required in `MODE ACK`, refused elsewhere; the transfer unit is Elasticsearch documents the HTTP client took for upload and the bulk reply did not settle; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
+| External outcomes | `text containing version_conflict_engine_exception`: record rejection<br>`text containing content_too_long_exception`: record rejection<br>`text containing request_entity_too_large_exception`: record rejection<br>`text containing document_parsing_exception`: record rejection<br>`text containing mapper_parsing_exception`: record rejection<br>`text containing invalid_index_name_exception`: misconfigured<br>`text containing index_not_found_exception`: misconfigured<br>`text containing resource_not_found_exception`: misconfigured<br>`text containing security_exception`: misconfigured<br>`text containing cluster_block_exception`: misconfigured<br>`text containing strict_dynamic_mapping_exception`: misconfigured<br>`text containing es_rejected_execution_exception`: transient<br>`text containing too_many_requests_exception`: transient<br>`text containing circuit_breaking_exception`: transient<br>`text containing unavailable_shards_exception`: transient |
+| Buffers | `bulk_request` (counted with the rest its ingestor or emitter holds): one encoded bulk request and its document positions: set by BATCH MAX SIZE and BATCH MAX MESSAGES; when exceeded, refuses the request as too large; the same request sent again is refused again<br>`bulk_reply` (counted with the rest its ingestor or emitter holds): one bulk reply and its checked item results: at most 16777216 bytes; when full, fails the publish for the host to retry<br>`index_metadata` (counted with the rest its ingestor or emitter holds): one index metadata reply: at most 4194304 bytes; when full, fails the publish for the host to retry<br>`stream_metadata` (counted with the rest its ingestor or emitter holds): one data stream metadata reply, also while checking a bulk reply across rollover: at most 4194304 bytes; when full, fails the publish for the host to retry |
+| Network waits | a place on the named client: unbounded<br>name resolution, connection and TLS negotiation: `connect_timeout_ms`; required<br>the entire metadata or bulk request through the last response byte: `timeout_ms`; required |
+| Driver limits | A request holds only as many documents as can fit their verified answers into the 16 MiB reply limit. |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
+| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`: short; every value<br>`I8`: byte; every value<br>`U16`: integer; every value<br>`I16`: short; every value<br>`U32`: long; every value<br>`I32`: integer; every value<br>`U64`: unsigned_long; every value<br>`I64`: long; every value<br>`F32`: finite float; every value<br>`F64`: finite double; every value<br>`STRING`: keyword or text with stored source; every value<br>`BYTES`: binary as standard padded base64; every value<br>`DATETIME`: date_nanos or a whole-millisecond date; every value<br>`DURATION`: refused when the statement is created: Elasticsearch has no exact DURATION field<br>`DECIMAL`: refused when the statement is created: Elasticsearch has no exact DECIMAL field |
+| VALUES held in a list (Elasticsearch stored JSON arrays) | `BOOL`: boolean; every value<br>`U8`: short; every value<br>`I8`: byte; every value<br>`U16`: integer; every value<br>`I16`: short; every value<br>`U32`: long; every value<br>`I32`: integer; every value<br>`U64`: unsigned_long; every value<br>`I64`: long; every value<br>`F32`: finite float; every value<br>`F64`: finite double; every value<br>`STRING`: keyword or text with stored source; every value<br>`BYTES`: binary as standard padded base64; every value<br>`DATETIME`: date_nanos or a whole-millisecond date; every value<br>`DURATION`: refused when the statement is created: Elasticsearch has no exact DURATION field<br>`DECIMAL`: refused when the statement is created: Elasticsearch has no exact DECIMAL field |
+
+See the [ELASTICSEARCH DATA STREAM capability and mirror reference](connector-capabilities.md#elasticsearch-data-stream-emit).
+<!-- connector-matrix:emit-elasticsearch-data-stream:end -->
+
+```plexus
+CREATE ELASTICSEARCH DATA STREAM EMITTER save_events
+  FROM readings
+  TO readings_writer DATA STREAM 'device-events' PROVISIONED
+    DOCUMENT ID input.event_id
+    MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT FAIL
+    VALUES { '@timestamp' = input.observed_at, 'value' = input.value }
+  BATCH MAX MESSAGES 500 MAX SIZE 512KiB
+  FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+```
+
+Provision one standard data stream with a matching template and stored `_source`. Give the
+writer only `view_index_metadata` and `create_doc` on that stream. Nervix checks the current
+write index and the declared field mappings using that identity. The emitter requires one exact,
+non-null `DATETIME` expression for `'@timestamp'` in `VALUES`. A `date` mapping holds whole
+milliseconds. A `date_nanos` mapping holds nanoseconds from the Unix epoch within the Plexus
+timestamp range. A reading outside its mapping's domain is rejected separately.
+[Elasticsearch data streams](https://www.elastic.co/docs/manage-data/data-store/data-streams)
+
+Nervix submits bulk creates to the stream name. When a reply names a backing index it has not
+verified, it checks the stream metadata once for that reply. A change in the write index triggers
+a check of its effective mappings before further writes. Keep the mapping contract stable while
+the graph runs. Drain before making incompatible template or destination changes. Elasticsearch
+can roll over between a metadata check and the write itself.
+
+Within one backing index, reusing a supplied ID produces a document conflict. The same ID can
+appear in two backing indices after rollover. With `ON LOST IN FLIGHT RESEND`, a write that
+succeeded before rollover can be written again to the new index if its reply was lost. The option
+applies only to transmitted writes that Nervix could not confirm. A confirmed write stays confirmed
+across rollover and retention.
 
 ### Snowflake
 
@@ -5609,7 +5814,7 @@ positive whole-byte size syntax as `BATCH MAX SIZE`.
 The four Iceberg client schemas distinguish Nervix-owned options from driver properties.
 Nervix validates declared addresses, booleans and deadlines at `CREATE CLIENT`; for example,
 `path_style_access = 'yes'` and `no_auth = 'yes'` are refused. A Boolean option means the value
-it states: `'no_auth' = false` keeps the GCS client's authentication, and only `true` makes it send
+it states: `no_auth = false` keeps the GCS client's authentication, and only `true` makes it send
 unsigned requests without loading credentials. Unknown unprefixed keys are
 refused rather than treated as driver settings. The generated
 [client key tables](./connector-capabilities.md#s3-client) list the current keys and file roles.

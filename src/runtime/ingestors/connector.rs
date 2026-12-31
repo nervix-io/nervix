@@ -1113,7 +1113,8 @@ impl RuntimeIngestorHost {
                 .map(|message| BatchPayload::Lent(message.payload));
             let mut decoding =
                 BatchDecoding::new(&self.codec, payloads, row_bound, self.refused_bytes())
-                    .with_value_limit(self.intake.value_limit);
+                    .with_value_limit(self.intake.value_limit)
+                    .held_in(self.held_payloads.clone());
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
@@ -1297,7 +1298,8 @@ impl RuntimeIngestorHost {
                 .map(|message| BatchPayload::Lent(message.payload));
             let mut decoding =
                 BatchDecoding::new(&self.codec, payloads, row_bound, self.refused_bytes())
-                    .with_value_limit(self.intake.value_limit);
+                    .with_value_limit(self.intake.value_limit)
+                    .held_in(self.held_payloads.clone());
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
@@ -1308,6 +1310,15 @@ impl RuntimeIngestorHost {
                     .run_until_redecided(&mut decided, &mut self.delivery_stop, next)
                     .await;
                 match delivery {
+                    LiveDeliveryEnd::Completed(Ok(DecodeEvent::GroupFull))
+                        if !decoded
+                            .iter()
+                            .any(|event| matches!(event, DecodeEvent::Run { .. })) =>
+                    {
+                        // Earlier batches still occupy the open group; flush them before this
+                        // batch waits for room in Data so it remains redecidable while waiting.
+                        self.flush().await?;
+                    }
                     LiveDeliveryEnd::Completed(Ok(event)) => {
                         let starts = decoding.in_motion_after(&event);
                         decoded.push(event);
@@ -1502,7 +1513,12 @@ impl RuntimeIngestorHost {
                 }
             };
             payload = match self.quiesce.intake_under(&decided, payload, false) {
-                IngestorQuiesceIntake::Dispatch(payload) => payload,
+                IngestorQuiesceIntake::Dispatch(mut payload) => {
+                    // Release any pre-admission hold (e.g. from retain_arriving) before
+                    // BatchDecoding admits the payload into Data, so it never waits for itself.
+                    payload.release_count();
+                    payload
+                }
                 IngestorQuiesceIntake::Buffered
                 | IngestorQuiesceIntake::Dropped
                 | IngestorQuiesceIntake::Rejected => return Ok(false),
@@ -1518,7 +1534,8 @@ impl RuntimeIngestorHost {
                 row_bound,
                 self.refused_bytes(),
             )
-            .with_value_limit(self.intake.value_limit);
+            .with_value_limit(self.intake.value_limit)
+            .held_in(self.held_payloads.clone());
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
@@ -1529,6 +1546,13 @@ impl RuntimeIngestorHost {
                     .run_until_redecided(&mut decided, &mut self.delivery_stop, next)
                     .await;
                 match delivery {
+                    LiveDeliveryEnd::Completed(Ok(DecodeEvent::GroupFull))
+                        if !decoded
+                            .iter()
+                            .any(|event| matches!(event, DecodeEvent::Run { .. })) =>
+                    {
+                        self.flush().await?;
+                    }
                     LiveDeliveryEnd::Completed(Ok(event)) => {
                         let starts = decoding.in_motion_after(&event);
                         decoded.push(event);
@@ -1661,10 +1685,6 @@ impl IngestorLoopServices for RuntimeIngestorHost {
 
     fn record_read_payloads(&self, payloads: usize, bytes: u64) {
         self.interactions.reads.payloads(payloads, bytes);
-    }
-
-    fn hold_read_payloads(&self, bytes: u64) -> Option<nervix_execution::HeldBytes> {
-        Some(self.held_payloads.hold(bytes))
     }
 
     async fn intake_unacknowledged(

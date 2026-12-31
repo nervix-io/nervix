@@ -2901,3 +2901,6 @@ async fn an_open_ingest_group_reports_what_its_builder_holds_until_it_closes() {
 
 #[path = "entrypoint_owner_history_tests.rs"]
 mod owner_history;
+
+#[path = "ingest_decoding_data_admission_tests.rs"]
+mod data_admission;

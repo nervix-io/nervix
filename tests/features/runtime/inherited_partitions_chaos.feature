@@ -154,9 +154,10 @@ Feature: Inherited partition growth with an unavailable state owner
       SHOW CLUSTER STATUS;
       """
     Then the owner of every partition of deduplicator "distinct_events" is saved with placeholder prefix "state_owner"
-    # Partition 7 holds alpha. Lose that exact owner after its replica catches up, including
-    # leadership loss when that owner is the leader.
-    When physical time passes for "3s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And node "{{state_owner_7}}" is stopped
     And Kafka topic "growing_input_{{test_id}}" partition count is changed to 16
     And Kafka message is published to topic "growing_input_{{test_id}}" partition 13

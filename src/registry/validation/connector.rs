@@ -397,6 +397,7 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
         | EmitterEntity::Sentry(_)
         | EmitterEntity::Iceberg(_)
         | EmitterEntity::ClickHouse(_)
+        | EmitterEntity::BigQuery(_)
         | EmitterEntity::Elasticsearch(_)
         | EmitterEntity::Postgres(_)
         | EmitterEntity::MySql(_)
@@ -624,9 +625,9 @@ fn validate_emitter_value_keys(
     identifier: &ModelName,
     emitter: &CreateEmitter,
 ) -> error_stack::Result<(), RegistryError> {
-    if emitter.connector.mapped_value_types().is_none() {
+    let Some(types) = emitter.connector.mapped_value_types() else {
         return Ok(());
-    }
+    };
     let mappings = emitter.connector.value_mappings();
     let invalid = |issue| {
         Report::new(RegistryError::InvalidConnectorDeclaration {
@@ -642,6 +643,7 @@ fn validate_emitter_value_keys(
         return Err(invalid(ConnectorDeclarationIssue::EmptyValues));
     }
     let mut keys = HashSet::default();
+    let mut bigquery_lower_keys = HashSet::default();
     for mapping in mappings.values {
         if let Err(reason) = emitter.connector.check_value_key(&mapping.column) {
             return Err(invalid(ConnectorDeclarationIssue::ValueKey {
@@ -650,9 +652,23 @@ fn validate_emitter_value_keys(
                 reason,
             }));
         }
-        if !keys.insert(&mapping.column) {
+        if matches!(emitter.connector.as_ref(), EmitterEntity::BigQuery(_))
+            && !bigquery_lower_keys.insert(mapping.column.to_ascii_lowercase())
+        {
             return Err(invalid(ConnectorDeclarationIssue::DuplicateValue {
                 key: mapping.column.clone(),
+            }));
+        }
+        if !keys.insert(mapping.column.as_str()) {
+            return Err(invalid(ConnectorDeclarationIssue::DuplicateValue {
+                key: mapping.column.clone(),
+            }));
+        }
+    }
+    for required in types.required_document_values() {
+        if !keys.contains(required.key) {
+            return Err(invalid(ConnectorDeclarationIssue::MissingRequiredValue {
+                key: required.key,
             }));
         }
     }
@@ -775,7 +791,7 @@ pub(in crate::registry) fn validate_direct_value_mappings(
             })?;
         let store = match types {
             nervix_models::MappedValueTypes::Columns(encodings) => Some(encodings),
-            nervix_models::MappedValueTypes::Document(encodings)
+            nervix_models::MappedValueTypes::Document { encodings, .. }
                 if mapping.section == nervix_models::MappedValueSection::Values =>
             {
                 Some(encodings)
@@ -840,6 +856,17 @@ pub(in crate::registry) fn validate_direct_value_mappings(
                 actual: field.data_type.clone(),
             }));
         }
+        if field.nullable && mapping.section == nervix_models::MappedValueSection::Values {
+            let required = types.required_document_values();
+            if let Some(field) = required
+                .iter()
+                .find(|field| field.key == mapping.mapping.column)
+            {
+                return Err(invalid(ConnectorDeclarationIssue::NullableDocumentValue {
+                    key: field.key,
+                }));
+            }
+        }
         if mapping.section == nervix_models::MappedValueSection::DocumentId {
             if field.nullable {
                 return Err(invalid(
@@ -862,6 +889,65 @@ pub(in crate::registry) fn validate_direct_value_mappings(
                 emitter: identifier.clone(),
                 connector: emitter.connector.transport_label(),
                 target: mapping.mapping.column.clone(),
+            }));
+        }
+        if matches!(emitter.connector.as_ref(), EmitterEntity::BigQuery(_)) {
+            validate_bigquery_direct_value_field(
+                domain,
+                identifier,
+                &mapping.mapping.column,
+                &field.data_type,
+                field.nullable,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_bigquery_direct_value_field(
+    domain: &DomainName,
+    identifier: &ModelName,
+    column: &str,
+    data_type: &arrow_schema::DataType,
+    nullable: bool,
+) -> Result<(), Report<RegistryError>> {
+    // Check BigQuery's 15 nested RECORD/STRUCT limit for optional/nested lists,
+    // and verify any DECIMAL fits within BIGNUMERIC bounds (<= 38 integer, <= 38 frac).
+    let mut depth = 0usize;
+    let mut ty = data_type;
+    let mut is_top = true;
+    while let arrow_schema::DataType::List(inner)
+    | arrow_schema::DataType::FixedSizeList(inner, _) = ty
+    {
+        if !is_top || nullable {
+            depth += 1;
+        }
+        is_top = false;
+        ty = inner.data_type();
+    }
+    if depth > 15 {
+        return Err(Report::new(RegistryError::InvalidModel {
+            domain: domain.as_str().to_string(),
+            identifier: identifier.as_str().to_string(),
+            reason: format!(
+                "BIGQUERY TABLE VALUES key '{column}' requires {depth} nested RECORD levels, \
+                 exceeding BigQuery's limit of 15"
+            ),
+        }));
+    }
+    if let arrow_schema::DataType::Decimal128(precision, scale)
+    | arrow_schema::DataType::Decimal256(precision, scale) = ty
+    {
+        let int_digits = i32::from(*precision) - i32::from(*scale);
+        if *scale < 0 || *scale > 38 || int_digits > 38 {
+            return Err(Report::new(RegistryError::InvalidModel {
+                domain: domain.as_str().to_string(),
+                identifier: identifier.as_str().to_string(),
+                reason: format!(
+                    "BIGQUERY TABLE VALUES key '{column}' decimal precision/scale ({precision}, \
+                     {scale}) exceeds BigQuery BIGNUMERIC bounds (at most 38 integer digits and \
+                     38 fractional digits)"
+                ),
             }));
         }
     }

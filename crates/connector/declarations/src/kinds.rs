@@ -68,6 +68,8 @@ pub enum ConnectorKind {
     Otel,
     #[strum(serialize = "CLICKHOUSE")]
     ClickHouse,
+    #[strum(serialize = "BIGQUERY")]
+    BigQuery,
     Postgres,
     #[strum(serialize = "MYSQL")]
     MySql,
@@ -123,6 +125,7 @@ impl ConnectorKind {
                 | (Self::Sentry, Self::Sentry)
                 | (Self::Otel, Self::Otel)
                 | (Self::ClickHouse, Self::ClickHouse)
+                | (Self::BigQuery, Self::BigQuery)
                 | (Self::Postgres, Self::Postgres)
                 | (Self::MySql, Self::MySql)
                 | (Self::MongoDb, Self::MongoDb)
@@ -639,10 +642,19 @@ emitter_entity_enum! {
 }
 
 emitter_entity_enum! {
+    connector BigQuery = "BIGQUERY";
+    /// The entities a BigQuery emitter writes.
+    pub enum BigQueryEmitterEntity {
+        Table = "TABLE";
+    }
+}
+
+emitter_entity_enum! {
     connector Elasticsearch = "ELASTICSEARCH";
     /// The entities an Elasticsearch emitter writes.
     pub enum ElasticsearchEmitterEntity {
         Index = "INDEX";
+        DataStream = "DATA STREAM";
     }
 }
 
@@ -717,6 +729,7 @@ pub enum EmitterEntityKind {
     Prometheus(PrometheusEmitterEntity),
     Otel(OtelEmitterEntity),
     ClickHouse(ClickHouseEmitterEntity),
+    BigQuery(BigQueryEmitterEntity),
     Postgres(PostgresEmitterEntity),
     MySql(MySqlEmitterEntity),
     MongoDb(MongoDbEmitterEntity),
@@ -762,6 +775,12 @@ impl EmitterEntityKind {
                     .map(Self::ClickHouse),
             )
             .chain(
+                BigQueryEmitterEntity::ALL
+                    .iter()
+                    .copied()
+                    .map(Self::BigQuery),
+            )
+            .chain(
                 PostgresEmitterEntity::ALL
                     .iter()
                     .copied()
@@ -802,6 +821,7 @@ impl EmitterEntityKind {
             Self::Prometheus(entity) => entity.connector(),
             Self::Otel(entity) => entity.connector(),
             Self::ClickHouse(entity) => entity.connector(),
+            Self::BigQuery(entity) => entity.connector(),
             Self::Postgres(entity) => entity.connector(),
             Self::MySql(entity) => entity.connector(),
             Self::MongoDb(entity) => entity.connector(),
@@ -829,6 +849,7 @@ impl EmitterEntityKind {
             Self::Prometheus(entity) => entity.keyword(),
             Self::Otel(entity) => entity.keyword(),
             Self::ClickHouse(entity) => entity.keyword(),
+            Self::BigQuery(entity) => entity.keyword(),
             Self::Postgres(entity) => entity.keyword(),
             Self::MySql(entity) => entity.keyword(),
             Self::MongoDb(entity) => entity.keyword(),
@@ -856,6 +877,7 @@ impl EmitterEntityKind {
             Self::Prometheus(entity) => entity.phrase(),
             Self::Otel(entity) => entity.phrase(),
             Self::ClickHouse(entity) => entity.phrase(),
+            Self::BigQuery(entity) => entity.phrase(),
             Self::Postgres(entity) => entity.phrase(),
             Self::MySql(entity) => entity.phrase(),
             Self::MongoDb(entity) => entity.phrase(),

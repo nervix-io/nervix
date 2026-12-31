@@ -153,7 +153,10 @@ Feature: The rows a reorderer holds survive the loss of its server
       [{"tenant":"acme","sequence":3},{"tenant":"beta","sequence":6},{"tenant":"acme","sequence":1},{"tenant":"beta","sequence":4},{"tenant":"acme","sequence":2},{"tenant":"beta","sequence":5}]
       """
     Then within "30s" client "reader" sees reorderer "held_notifications" hold 6 rows
-    When physical time passes for "5s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     # From here the replica keeps the copy it holds, so nothing the owner does as it stops reaches it.
     And runtime state replicas stop following their owners
     And node "node-3" is stopped
@@ -268,6 +271,8 @@ Feature: The rows a reorderer holds survive the loss of its server
       """
     Given client "reader" is connected to node "{{replica}}" with cluster seeds
     Then within "30s" client "reader" sees reorderer "held_notifications" hold 6 rows
+    # Let the reorderer's regular copies reach the replica while the injected fault holds its
+    # older branch list. A whole-domain SYNC would also ask the replica to take the newer list.
     When physical time passes for "5s"
     And runtime state replicas stop following their owners
     And node "{{owner}}" is stopped
@@ -359,7 +364,10 @@ Feature: The rows a reorderer holds survive the loss of its server
       {"tenant":"acme","sequence":1}
       """
     Then within "30s" client "reader" sees reorderer "held_notifications" hold 4 rows
-    When physical time passes for "5s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     # From here the replica keeps the copy it holds, with the rows of acme and of beta.
     And runtime state replicas stop following their owners
     # A third branch evicts beta, the one used least recently.
@@ -430,7 +438,12 @@ Feature: The rows a reorderer holds survive the loss of its server
       """
       {"tenant":"acme","sequence":3}
       """
-    And physical time passes for "3s"
+    Given client "before-crash" is connected to server process node "node-1"
+    Then within "60s" client "before-crash" sees reorderer "held_notifications" hold 2 rows
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     # beta takes the place of gamma, the less recently active branch, which ends with the row it held
     # and had saved.
     And http payload is posted to server process node "node-1" with host "held-crashed-{{test_id}}.example.com" path "/notifications"
@@ -453,7 +466,11 @@ Feature: The rows a reorderer holds survive the loss of its server
       """
       {"tenant":"beta","sequence":5}
       """
-    And physical time passes for "3s"
+    Then within "60s" client "before-crash" sees reorderer "held_notifications" hold 6 rows
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     When all server processes receive SIGKILL
     And all server processes restart from their existing databases
     Then within "90s" the observed broker receives payloads keeping the order of each key
@@ -535,8 +552,10 @@ Feature: The rows a reorderer holds survive the loss of its server
       [{"tenant":"acme","sequence":3},{"tenant":"beta","sequence":6},{"tenant":"acme","sequence":1},{"tenant":"beta","sequence":4},{"tenant":"acme","sequence":2},{"tenant":"beta","sequence":5}]
       """
     Then within "30s" client "reader" sees reorderer "held_notifications" hold 6 rows
-    # The owner has saved these rows and the replica holds them before the operation begins.
-    When physical time passes for "3s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And these Plexus commands are executed on the leader node
       """
       <statements>
@@ -607,8 +626,11 @@ Feature: The rows a reorderer holds survive the loss of its server
       [{"tenant":"acme","sequence":3},{"tenant":"beta","sequence":6},{"tenant":"acme","sequence":1},{"tenant":"beta","sequence":4},{"tenant":"acme","sequence":2},{"tenant":"beta","sequence":5}]
       """
     Then within "30s" client "reader" sees reorderer "held_notifications" hold 6 rows
-    # The backup reads what the reorderer's node has saved, and by then that holds these rows.
-    When physical time passes for "3s"
+    # The backup reads what the reorderer's node has saved.
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}} --without-pause" from node "{{leader}}" into "held.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
@@ -723,9 +745,11 @@ Feature: The rows a reorderer holds survive the loss of its server
       {"tenant":"beta","sequence":5}
       """
     Then within "30s" client "reader" sees reorderer "held_notifications" hold 6 rows
-    # The reorderer's node has saved these rows. A publish that never completes then keeps a stop from
-    # ending by itself.
-    When physical time passes for "5s"
+    # Save the rows before the blocked publish keeps the stop from ending on its own.
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And http payload is posted to node "node-1" with host "held-enforced-{{test_id}}.example.com" path "/calls"
       """
       {"tenant":"acme","sequence":0}

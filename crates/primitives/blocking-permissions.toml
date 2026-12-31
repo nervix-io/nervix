@@ -54,6 +54,13 @@ path = "crates/connectors/elasticsearch/src/upload.rs"
 reason = "The sender races the caller closing the production upload boundary under Shuttle's scheduler. It runs only inside the bounded model."
 
 [[permission]]
+bound = "Each Shuttle execution starts one modeled operator that publishes one rollover flag. The model joins it before the execution ends."
+items = ["thread::spawn"]
+owner = "The Elasticsearch rollover settlement model."
+path = "crates/connectors/elasticsearch/src/response.rs"
+reason = "The operator changes the simulated write index while the model checks the production bulk reply decoder under Shuttle's scheduler."
+
+[[permission]]
 bound = "Three diagnostic contenders per disposable test process, each completing two synchronous keyed transactions and joined before state restoration and test completion."
 items = ["thread::spawn"]
 owner = "The rate-limit keyed-store diagnostic workload."
