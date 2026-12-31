@@ -592,27 +592,30 @@ async fn a_replica_says_nothing_of_a_copy_that_its_own_later_rows_replace() {
     relay.shut_down().await;
 }
 
-/// A replica that is asked again for rows it confirmed says so again, and that costs it no write.
-/// Only a task that has just started forces them to disk once: its server can have found them in its
-/// store after a restart, and the run before can have ended before anything forced them there.
+/// A replica's task forces the rows it confirms to disk once. The round that brings them does so,
+/// and when the task is asked for the same rows again, it confirms them again without a write. Only
+/// a task that has just started and finds the rows in its store forces them once more: its server
+/// can have restarted, and the run before can have ended before anything forced them there.
 #[nervix_primitives::test]
-async fn a_replica_forces_rows_it_already_has_to_its_disk_once() {
+async fn a_replicas_task_forces_the_rows_it_confirms_to_disk_once() {
     let mut relay = CopiedRelay::placed().await;
     let taken = relay.take_row(10).await;
     relay.until_offered(taken).await;
+    let before = relay.replica_store().synchronizations();
     // The task makes one round for this row and then waits, so the next one is the test's own.
     forget_earlier_wakeups(relay.copy.read().replication());
     relay.start_copying();
     assert_eq!(relay.next_confirmation().await, taken);
-    let forced = relay.replica_store().synchronizations();
+    let brought = relay.replica_store().synchronizations();
+    assert_eq!(brought, before + 1);
 
     relay.copy.read().replication().announced();
     assert_eq!(relay.next_confirmation().await, taken);
     relay.stop_copying().await;
-    assert_eq!(relay.replica_store().synchronizations(), forced);
+    assert_eq!(relay.replica_store().synchronizations(), brought);
 
     assert_eq!(relay.make_a_round(None).await, Some(taken));
-    assert_eq!(relay.replica_store().synchronizations(), forced + 1);
+    assert_eq!(relay.replica_store().synchronizations(), brought + 1);
     relay.shut_down().await;
 }
 
