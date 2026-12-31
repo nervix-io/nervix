@@ -101,9 +101,10 @@ Feature: A failover names every state no replica keeps
     # never comes.
     Then within "30s" client "reader" sees reorderer "held_notifications" hold 4 rows
     And within "30s" client "reader" sees correlator "settle_notifications" hold 4 rows
-    # The replicas hold a copy of the reorderer's rows and the correlator's records before the owner
-    # is lost.
-    When physical time passes for "5s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And runtime state replicas stop following their owners
     And node "node-3" is stopped
     Then node "node-1" eventually observes a stable leader

@@ -12,8 +12,8 @@ use std::num::NonZeroUsize;
 use meticulous::OptionExt as _;
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::{
-    ChoiceRequirement, ClickHouseEmitterEntity, ClientConfigReaders, ClientDeclaration,
-    ClientEmitterEntity, ClientIngestorEntity, ClientPooling, ConnectorKind,
+    BigQueryEmitterEntity, ChoiceRequirement, ClickHouseEmitterEntity, ClientConfigReaders,
+    ClientDeclaration, ClientEmitterEntity, ClientIngestorEntity, ClientPooling, ConnectorKind,
     ElasticsearchEmitterEntity, ElasticsearchIndexName, EmitterBatchLegality, EmitterBody,
     EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind, EmitterPublishingModeKind,
     EmitterReferenceKind, EndpointType, EnvelopeClauseKind, ExternalName, HttpEmitterEntity,
@@ -360,6 +360,9 @@ fn emitter_surface(kind: EmitterEntityKind) -> EmitterSurface {
         ),
         EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table) => {
             located(ConnectorKind::ClickHouse, "TABLE", "clickhouse_table", &[])
+        }
+        EmitterEntityKind::BigQuery(BigQueryEmitterEntity::Table) => {
+            located(ConnectorKind::BigQuery, "TABLE", "bigquery_table", &[])
         }
         EmitterEntityKind::Postgres(PostgresEmitterEntity::Table) => {
             located(ConnectorKind::Postgres, "TABLE", "postgres_table", conflict)

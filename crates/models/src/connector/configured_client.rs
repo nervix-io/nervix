@@ -143,6 +143,7 @@ impl<Version> Model<Version> {
                 match self {
                     Self::ClientHttp(client) => client.max_requests = Some(*maximum),
                     Self::ClientClickHouse(client) => client.max_requests = Some(*maximum),
+                    Self::ClientBigQuery(client) => client.max_requests = *maximum,
                     Self::ClientSnowflake(client) => client.max_requests = *maximum,
                     Self::ClientElasticsearch(client) => client.max_requests = *maximum,
                     _ => {
@@ -162,6 +163,7 @@ impl<Version> Model<Version> {
         match self {
             Self::ClientHttp(client) => client.max_requests,
             Self::ClientClickHouse(client) => client.max_requests,
+            Self::ClientBigQuery(client) => Some(client.max_requests),
             Self::ClientSnowflake(client) => Some(client.max_requests),
             Self::ClientElasticsearch(client) => Some(client.max_requests),
             _ => None,
@@ -366,6 +368,7 @@ impl ClientDeclaration {
             ConnectorKind::Sentry => Some(<crate::CreateClientSentry>::DECLARATION),
             ConnectorKind::Otel => Some(<crate::CreateClientOtel>::DECLARATION),
             ConnectorKind::ClickHouse => Some(<crate::CreateClientClickHouse>::DECLARATION),
+            ConnectorKind::BigQuery => Some(<crate::CreateClientBigQuery>::DECLARATION),
             ConnectorKind::Elasticsearch => Some(<crate::CreateClientElasticsearch>::DECLARATION),
             ConnectorKind::Postgres => Some(<crate::CreateClientPostgres>::DECLARATION),
             ConnectorKind::MySql => Some(<crate::CreateClientMySql>::DECLARATION),
@@ -463,6 +466,16 @@ macro_rules! configured_client {
             @unpooled $(#[$meta])* $Connector, $Client => $Config,
             [max_requests: Option<::std::num::NonZeroU32>],
             &[$crate::connector::configured_client::MAX_REQUESTS_OPTION]
+        );
+    };
+    (
+        $(#[$meta:meta])*
+        $Connector:ident: required_request_limit, $Client:ident => $Config:ident
+    ) => {
+        $crate::connector::configured_client::configured_client!(
+            @unpooled $(#[$meta])* $Connector, $Client => $Config,
+            [max_requests: ::std::num::NonZeroU32],
+            &[$crate::connector::configured_client::REQUIRED_MAX_REQUESTS_OPTION]
         );
     };
     (
@@ -671,12 +684,12 @@ mod tests {
 
         use super::{AlterClient, AlterClientOperation, ClientConfig, ClientDeclaration};
         use crate::{
-            ClientName, ConnectorKind, CreateClientClickHouse, CreateClientElasticsearch,
-            CreateClientHttp, CreateClientSnowflake, Model,
+            ClientName, ConnectorKind, CreateClientBigQuery, CreateClientClickHouse,
+            CreateClientElasticsearch, CreateClientHttp, CreateClientSnowflake, Model,
         };
 
         let name = ClientName::try_from("limited").assured("valid client name");
-        let models: [Model<u64>; 4] = [
+        let models: [Model<u64>; 5] = [
             Model::ClientHttp(CreateClientHttp {
                 labels: Default::default(),
                 name: name.clone(),
@@ -688,6 +701,13 @@ mod tests {
                 labels: Default::default(),
                 name: name.clone(),
                 max_requests: Some(nonzero!(1u32)),
+                mount: None,
+                config: ClientConfig::default(),
+            }),
+            Model::ClientBigQuery(CreateClientBigQuery {
+                labels: Default::default(),
+                name: name.clone(),
+                max_requests: nonzero!(4u32),
                 mount: None,
                 config: ClientConfig::default(),
             }),

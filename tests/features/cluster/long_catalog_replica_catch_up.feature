@@ -51,9 +51,12 @@ Feature: A new replica copies every branch of a quiet graph node across multiple
     Then within "60s" node "{{owner}}" eventually reports scheduled "deduplicator" "unique_events" owner equals placeholder "owner"
     And within "60s" node "{{owner}}" eventually reports scheduled "deduplicator" "unique_events" with "replicas={{initial_replica}}"
     When 64 http payloads with distinct tenants and sequence 1 are acknowledged by node "{{owner}}" with host "long-catalog-{{test_id}}.example.com" path "/events"
-    # Let the owner's 1-second publication interval persist and catalog every branch before the
-    # graph goes quiet and the initial replica is lost.
-    And physical time passes for "3s"
+    # Save the owner's branch catalog before the graph goes quiet. The replacement replica
+    # must still catch up on its own after the initial replica is lost.
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And these Plexus commands are executed on the leader node
       """
       UNCORDON NODE {{replacement}};

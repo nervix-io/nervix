@@ -339,6 +339,8 @@ stale_claim_takeover() {
     stale_claim_phase 'process 200 new payments on relaying after takeover'
     local expected=$((stale_claim_initial_payments + stale_claim_takeover_payments))
     stale_claim_send "${case_dir}" takeover "${expected}"
+    # Let the new owner publish its regular copy while the claimant is isolated. A domain SYNC
+    # also waits for the older branch lists, which this fault leaves unsettled.
     sleep "${stale_claim_snapshot_seconds}"
     stale_claim_observe "${case_dir}" after-takeover
 }
@@ -488,7 +490,9 @@ run_stale_claim() {
     stale_claim_negative_snapshot "${case_dir}" before
     stale_claim_phase 'initial 6,000 payments on partition 1'
     stale_claim_send "${case_dir}" first "${stale_claim_initial_payments}"
-    sleep "${stale_claim_snapshot_seconds}"
+    stale_claim_cli 'SYNC DURABLE TO OWNER CANCEL AFTER 60s;' \
+        >"${case_dir}/sync-first.txt" 2>&1 \
+        || recovery_fail product 'the first owner did not save the initial payments. See stale-claim/sync-first.txt'
     stale_claim_observe "${case_dir}" first
 
     stale_claim_grow "${case_dir}"
