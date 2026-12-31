@@ -22,29 +22,30 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ChoiceRequirement, ClickHouseEmitter, ClickHouseEmitterChange, ClientEmitter,
-    ClientEmitterChange, DeclaredBounds, ElasticsearchEmitter, ElasticsearchEmitterChange,
-    EnvelopeClauseKind, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
-    HeaderModel, HttpEmitter, HttpEmitterChange, IcebergEmitter, IcebergEmitterChange,
-    KafkaEmitter, KafkaEmitterChange, LocatorDeclaration, MongoDbEmitter, MongoDbEmitterChange,
-    MqttEmitter, MqttEmitterChange, MySqlEmitter, MySqlEmitterChange, NatsEmitter,
-    NatsEmitterChange, OptionDeclaration, OtelEmitter, OtelEmitterChange, PostgresEmitter,
-    PostgresEmitterChange, PrometheusEmitter, PrometheusEmitterChange, PulsarEmitter,
-    PulsarEmitterChange, RabbitMqEmitter, RabbitMqEmitterChange, RedisEmitter, RedisEmitterChange,
-    RuntimeCapability, SentryEmitter, SentryEmitterChange, SnowflakeEmitter,
-    SnowflakeEmitterChange, SqsEmitter, SqsEmitterChange, SyslogEmitter, SyslogEmitterChange,
-    WrittenChoice, ZeroMqEmitter, ZeroMqEmitterChange, entity_union::emitter_destinations,
-    external_name::ExternalNameError,
+    BigQueryEmitter, BigQueryEmitterChange, ChoiceRequirement, ClickHouseEmitter,
+    ClickHouseEmitterChange, ClientEmitter, ClientEmitterChange, DeclaredBounds,
+    ElasticsearchEmitter, ElasticsearchEmitterChange, EnvelopeClauseKind, ExternalAnswers,
+    ExternalCodeDeclaration, ExternalOutcomeDeclaration, HeaderModel, HttpEmitter,
+    HttpEmitterChange, IcebergEmitter, IcebergEmitterChange, KafkaEmitter, KafkaEmitterChange,
+    LocatorDeclaration, MongoDbEmitter, MongoDbEmitterChange, MqttEmitter, MqttEmitterChange,
+    MySqlEmitter, MySqlEmitterChange, NatsEmitter, NatsEmitterChange, OptionDeclaration,
+    OtelEmitter, OtelEmitterChange, PostgresEmitter, PostgresEmitterChange, PrometheusEmitter,
+    PrometheusEmitterChange, PulsarEmitter, PulsarEmitterChange, RabbitMqEmitter,
+    RabbitMqEmitterChange, RedisEmitter, RedisEmitterChange, RuntimeCapability, SentryEmitter,
+    SentryEmitterChange, SnowflakeEmitter, SnowflakeEmitterChange, SqsEmitter, SqsEmitterChange,
+    SyslogEmitter, SyslogEmitterChange, WrittenChoice, ZeroMqEmitter, ZeroMqEmitterChange,
+    entity_union::emitter_destinations, external_name::ExternalNameError,
 };
 use crate::{
-    AlterEmitterError, ClickHouseTableEmitterMode, ClientEmitterMode, ClientName, ConnectorKind,
-    ElasticsearchIndexEmitterMode, EmitterBatchLegality, EmitterEntityKind, EmitterPublishing,
-    EmitterPublishingModeKind, EndpointName, EndpointType, Expression, HttpRequestEmitterMode,
-    IcebergTableEmitterMode, KafkaTopicEmitterMode, MongoDbCollectionEmitterMode,
-    MqttTopicEmitterMode, MySqlTableEmitterMode, NatsEmitterMode, OtelEmitterMode,
-    PostgresTableEmitterMode, PrometheusEmitterMode, PulsarTopicEmitterMode, RabbitMqEmitterMode,
-    RedisPubSubEmitterMode, SchemaName, SentryEventEmitterMode, SnowflakeTableEmitterMode,
-    SqsQueueEmitterMode, SyslogCollectorEmitterMode, ZeroMqPushEmitterMode,
+    AlterEmitterError, BigQueryTableEmitterMode, ClickHouseTableEmitterMode, ClientEmitterMode,
+    ClientName, ConnectorKind, ElasticsearchIndexEmitterMode, EmitterBatchLegality,
+    EmitterEntityKind, EmitterPublishing, EmitterPublishingModeKind, EndpointName, EndpointType,
+    Expression, HttpRequestEmitterMode, IcebergTableEmitterMode, KafkaTopicEmitterMode,
+    MongoDbCollectionEmitterMode, MqttTopicEmitterMode, MySqlTableEmitterMode, NatsEmitterMode,
+    OtelEmitterMode, PostgresTableEmitterMode, PrometheusEmitterMode, PulsarTopicEmitterMode,
+    RabbitMqEmitterMode, RedisPubSubEmitterMode, SchemaName, SentryEventEmitterMode,
+    SnowflakeTableEmitterMode, SqsQueueEmitterMode, SyslogCollectorEmitterMode,
+    ZeroMqPushEmitterMode,
 };
 
 /// One column, attribute or field a direct `VALUES` emitter writes, and the expression that computes
@@ -275,6 +276,8 @@ pub enum EmitterPayloadFormat {
     Parquet,
     #[strum(serialize = "Prometheus exposition")]
     PrometheusExposition,
+    #[strum(serialize = "BigQuery Storage Write proto2 rows")]
+    BigQueryProtoRows,
     #[strum(serialize = "Elasticsearch bulk create JSON lines")]
     ElasticsearchBulk,
 }
@@ -479,6 +482,9 @@ impl EmitterEntityCapabilities {
             EmitterEntityKind::Iceberg(entity) => {
                 super::iceberg::emitter_entity_capabilities(entity)
             }
+            EmitterEntityKind::BigQuery(entity) => {
+                super::bigquery::emitter_entity_capabilities(entity)
+            }
             EmitterEntityKind::Elasticsearch(entity) => {
                 super::elasticsearch::emitter_entity_capabilities(entity)
             }
@@ -518,6 +524,9 @@ impl EmitterEntityCapabilities {
                 super::snowflake::emitter_external_answers(entity)
             }
             EmitterEntityKind::Iceberg(entity) => super::iceberg::emitter_external_answers(entity),
+            EmitterEntityKind::BigQuery(entity) => {
+                super::bigquery::emitter_external_answers(entity)
+            }
             EmitterEntityKind::Elasticsearch(entity) => {
                 super::elasticsearch::emitter_external_answers(entity)
             }
@@ -555,6 +564,7 @@ impl EmitterEntityCapabilities {
                 super::snowflake::emitter_store_encodings(entity)
             }
             EmitterEntityKind::Iceberg(entity) => super::iceberg::emitter_store_encodings(entity),
+            EmitterEntityKind::BigQuery(entity) => super::bigquery::emitter_store_encodings(entity),
             EmitterEntityKind::Elasticsearch(entity) => {
                 super::elasticsearch::emitter_store_encodings(entity)
             }
@@ -596,6 +606,9 @@ impl EmitterEntityCapabilities {
                 super::snowflake::emitter_external_outcomes(entity)
             }
             EmitterEntityKind::Iceberg(entity) => super::iceberg::emitter_external_outcomes(entity),
+            EmitterEntityKind::BigQuery(entity) => {
+                super::bigquery::emitter_external_outcomes(entity)
+            }
             EmitterEntityKind::Elasticsearch(entity) => {
                 super::elasticsearch::emitter_external_outcomes(entity)
             }
@@ -795,6 +808,7 @@ emitter_destinations! {
         MongoDb(MongoDbEmitter, MongoDbCollectionEmitterMode, MongoDbEmitterChange),
         Snowflake(SnowflakeEmitter, SnowflakeTableEmitterMode, SnowflakeEmitterChange),
         Iceberg(IcebergEmitter, IcebergTableEmitterMode, IcebergEmitterChange),
+        BigQuery(BigQueryEmitter, BigQueryTableEmitterMode, BigQueryEmitterChange),
         Elasticsearch(ElasticsearchEmitter, ElasticsearchIndexEmitterMode, ElasticsearchEmitterChange),
     }
 }

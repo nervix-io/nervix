@@ -272,8 +272,12 @@ Feature: Deduplicator state replication
       "tenant":"acme" | "visit":1
       "tenant":"beta" | "visit":1
       """
-    # The replica's next round copies both branches' keys before acme is evicted.
-    When physical time passes for "5s"
+    # Save both branches on the replica before acme is evicted.
+    Given client "checkpoint" is connected to the leader node
+    When client "checkpoint" executes these Plexus commands
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And http payload is posted to node "{{promoted_replica}}" with host "evicted-failover-{{test_id}}.example.com" path "/visits"
       """
       {"tenant":"beta","user_id":10,"visit":2}
@@ -290,7 +294,10 @@ Feature: Deduplicator state replication
       """
       DESCRIBE RELAY visits WHERE (tenant = 'acme');
       """
-    When physical time passes for "5s"
+    When client "checkpoint" executes these Plexus commands
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And node "{{failed_owner}}" is stopped
     Then node "{{promoted_replica}}" eventually observes a stable leader
     And within "60s" node "{{promoted_replica}}" eventually reports scheduled "deduplicator" "remember_users" owner equals placeholder "promoted_replica"
