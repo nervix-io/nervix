@@ -348,6 +348,7 @@ Feature: Nervix shows what a graph holds beside what was planned for it
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
+      CREATE PLACEMENT first_server DOMAIN WIDE PREFER NODES WHERE node.name = 'node-1';
       CREATE SCHEMA orders ( tenant STRING, seq I64, body STRING );
       CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( tenant string, seq integer, body string );
       CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA orders;
@@ -361,7 +362,6 @@ Feature: Nervix shows what a graph holds beside what was planned for it
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE;
-      CREATE PLACEMENT first_server FOR incoming REQUIRE NODES WHERE node.name = 'node-1';
       START;
       """
     When http payload is posted to node "node-1" with host "replica-{{test_id}}.example.com" path "/orders"
