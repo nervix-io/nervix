@@ -932,12 +932,14 @@ Feature: Changing a running parametrizer's partition count
     And 192 Kafka messages with distinct tenants and sequence 1 are published evenly to the 4 partitions of topic "repartition_row_input_{{test_id}}"
     Then within "60s" the observed broker receives every generated payload exactly once
 
-  # A junction keeps nothing of a key that a replica could copy. Its replicas have only the list of its
-  # keys. An old partition counts a key that moved until its replica has a list without the key, and
-  # the regular save of that list is an hour away here. So the change ends in time only if the old
-  # partition has its replica told of the list that it saves as soon as the key has moved.
-  Scenario: A count change ends long before the next regular save when the keys only pass a junction
+  # An old partition counts a key that moved until its replica has a list of branches without the key.
+  # The regular save of that list is an hour away here, and a node offers its replicas each change at
+  # once. So the offer that the end of the key's branch asks for goes out before the list without the
+  # key is saved, and names the list from before. The change ends in time only if the old partition
+  # has its replica told of the new list too, once that one is saved.
+  Scenario: A count change ends long before the next regular save when the end of a moved key's branch is offered at once
     Given runtime replication is configured with replica count 1 and snapshot interval "1h"
+    And every node starts with runtime-state-publication-interval = 10ms
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -952,34 +954,36 @@ Feature: Changing a running parametrizer's partition count
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
-      CREATE RELAY accepted SCHEMA event PARAMETRIZED BY by_tenant;
-      CREATE VHOST edge repartition-junction-{{test_id}}.example.com;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge repartition-saved-list-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE JUNCTION positive FROM events FILTER WHERE input.seq > 0 PARAMETRIZED BY by_tenant
-        TO accepted INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SCHEMA distinct_events_key ( seq I64 );
+      CREATE DEDUPLICATOR distinct_events FROM events
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 30m PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed on node "node-1"
       """
-      CREATE SUBSCRIPTION accepted_seen TO accepted;
+      CREATE SUBSCRIPTION unique_seen TO unique_events;
       """
-    And http payload is posted to node "node-1" with host "repartition-junction-{{test_id}}.example.com" path "/events"
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","seq":1}
       """
-    And http payload is posted to node "node-1" with host "repartition-junction-{{test_id}}.example.com" path "/events"
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"lambda","seq":1}
       """
-    And http payload is posted to node "node-1" with host "repartition-junction-{{test_id}}.example.com" path "/events"
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"xi","seq":1}
       """
-    And http payload is posted to node "node-1" with host "repartition-junction-{{test_id}}.example.com" path "/events"
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"kappa","seq":1}
       """
@@ -995,19 +999,19 @@ Feature: Changing a running parametrizer's partition count
       """
       ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
       """
-    And http payload is posted to node "node-1" with host "repartition-junction-{{test_id}}.example.com" path "/events"
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","seq":2}
       """
-    And http payload is posted to node "node-1" with host "repartition-junction-{{test_id}}.example.com" path "/events"
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"lambda","seq":2}
       """
-    And http payload is posted to node "node-1" with host "repartition-junction-{{test_id}}.example.com" path "/events"
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"xi","seq":2}
       """
-    And http payload is posted to node "node-1" with host "repartition-junction-{{test_id}}.example.com" path "/events"
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"kappa","seq":2}
       """

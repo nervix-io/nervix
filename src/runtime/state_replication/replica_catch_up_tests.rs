@@ -84,8 +84,6 @@ struct CaughtUpReplica {
     checkpoints: ReplicaBranchCheckpoints,
     branches: Vec<Option<BranchKey>>,
     states: Vec<Arc<ReplicatedDeduplicatorState>>,
-    /// The state of each branch that the replica copies, or none where it copies the lifecycle alone.
-    branch_states: Option<RuntimeStateKind>,
     /// The owner's and the replica's state directories, kept for as long as their stores.
     _directories: [tempfile::TempDir; 2],
 }
@@ -161,7 +159,6 @@ impl CaughtUpReplica {
             checkpoints: ReplicaBranchCheckpoints::default(),
             branches,
             states,
-            branch_states: Some(RuntimeStateKind::Deduplicator),
             _directories: directories,
         }
     }
@@ -184,7 +181,7 @@ impl CaughtUpReplica {
                 &self.branch_lru,
                 &self.lifecycle,
                 &mut self.checkpoints,
-                self.branch_states,
+                Some(RuntimeStateKind::Deduplicator),
                 round,
             )
             .await;
@@ -354,30 +351,26 @@ async fn an_offer_of_the_entitys_changes_asks_only_for_what_the_replica_lacks() 
 
 /// An owner can store the lifecycle without a branch only after it offered the branch's end. Its
 /// next offer then names a newer lifecycle, and changes among the branches that the replica knows
-/// already. The replica fetches the lifecycle and reads no catalog. So does the replica of an entity
-/// whose branches keep no state for it to copy, as those of a junction.
+/// already. The replica fetches the lifecycle and reads no catalog.
 #[nervix_primitives::test]
 async fn an_offer_of_a_newer_lifecycle_alone_fetches_it_and_reads_no_catalog() {
-    for branch_states in [Some(RuntimeStateKind::Deduplicator), None] {
-        let mut replica = CaughtUpReplica::new(2);
-        replica.branch_states = branch_states;
-        replica.round().await;
-        replica
-            .owner
-            .runtime
-            .persist_branch_lru_snapshot(
-                replica.branch_lru.clone(),
-                branch_lifecycle_snapshot(LIFECYCLE + 1, &replica.branches[..1]),
-            )
-            .expect("the owner stores its lifecycle");
-        replica.offer_owner_changes();
-        assert_eq!(
-            replica.offered_round().await,
-            vec![OwnerRequest::Lifecycle {
-                after_lsm: Some(LIFECYCLE),
-            }]
-        );
-    }
+    let mut replica = CaughtUpReplica::new(2);
+    replica.round().await;
+    replica
+        .owner
+        .runtime
+        .persist_branch_lru_snapshot(
+            replica.branch_lru.clone(),
+            branch_lifecycle_snapshot(LIFECYCLE + 1, &replica.branches[..1]),
+        )
+        .expect("the owner stores its lifecycle");
+    replica.offer_owner_changes();
+    assert_eq!(
+        replica.offered_round().await,
+        vec![OwnerRequest::Lifecycle {
+            after_lsm: Some(LIFECYCLE),
+        }]
+    );
 }
 
 /// An offer the owner made before it saved for a sync can reach the replica together with that

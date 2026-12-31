@@ -361,9 +361,9 @@ impl Runtime {
     /// Have a unit's replicas offered `lifecycle`, which a save beside the unit's loop just stored for
     /// them, with the next offer of what changed among the unit's branches. `placement` places it.
     ///
-    /// Such an offer reaches a replica of any unit. Where the unit's branches keep no state for
-    /// replicas to copy, nothing else makes these offers, so the first stored lifecycle starts the
-    /// task that does.
+    /// The first branch that publishes state here starts the task that makes these offers. A unit that
+    /// restarted after its last key had moved away runs no branch, and a claimant whose forget got no
+    /// answer asks it again. So the first lifecycle stored for the replicas starts that task too.
     pub(in crate::runtime) fn offer_stored_lifecycle(
         &self,
         placement: &RuntimeStatePlacement,

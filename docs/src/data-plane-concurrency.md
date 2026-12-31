@@ -3734,20 +3734,21 @@ every change of its catalog and by each save of a lifecycle that [a forget which
 claim](#confirming-a-forget) waits for. It offers each replica that takes the entity's offers the
 newest lifecycle revision for the replicas and how far the catalog reached, at most once every
 publication interval, and only when one of the two is new since the last offer that a replica took.
-An entity whose branches do not change holds no timer. The branches of a junction keep no state to
-catalog, so its task starts with the first save that wakes it. A round that such an offer alone
-starts asks the owner for the lifecycle only when this replica holds an older one, and reads the
-catalog only when its cursor is behind the one offered, so an offer of nothing new costs one
-message. A round that a sync wants asks for both whatever was offered, because an offer made before
-the owner saved for the sync can arrive together with it and names nothing of what was saved. The
-task reads what
-this node holds of a branch's state once, from its own copy, and keeps that current itself. A reset
-starts a new state of the branch, whose revisions begin again at one. The task has recorded nothing
-of that state yet, so it reads this node's copy of it first, and never takes a revision of the ended
-state for one of the new state. A round in which no branch changed therefore sends two requests to
-the owner, reaches no shared map for any branch on either node, and does no work per branch, however
-many branches the entity has. The branches that changed are fetched and installed at most 16 at a
-time.
+An entity whose branches do not change holds no timer. The task starts with the first branch that
+publishes state on the node. A unit that restarted after its last key had moved away runs no branch,
+so its task starts with the first save that wakes it.
+
+A round that such an offer alone starts asks the owner for the lifecycle only when this replica
+holds an older one, and reads the catalog only when its cursor is behind the one offered, so an
+offer of nothing new costs one message. A round that a sync wants asks for both whatever was
+offered, because an offer made before the owner saved for the sync can arrive together with it and
+names nothing of what was saved. The replica's task reads what this node holds of a branch's state
+once, from its own copy, and keeps that current itself. A reset starts a new state of the branch,
+whose revisions begin again at one. The task has recorded nothing of that state yet, so it reads
+this node's copy of it first, and never takes a revision of the ended state for one of the new
+state. A round in which no branch changed therefore sends two requests to the owner, reaches no
+shared map for any branch on either node, and does no work per branch, however many branches the
+entity has. The branches that changed are fetched and installed at most 16 at a time.
 
 The owner's announcements of the entity's lifecycle and branch checkpoints are left with the
 entity's lifecycle handle on the replica, the newest one of each, under a short lock that belongs to
@@ -6373,8 +6374,9 @@ the claimant asks that key's former holder to forget it.
   branches](#replica-catch-up). Nothing else would tell them in time. The end of the key's branch
   wakes that task too, but the task offers it with the lifecycle of that moment, and that can be the
   one from before the save. When an older record went on first, the branch even ended long before the
-  claim settled. A junction's branches have nothing to offer at all. The forgets that settle within
-  one publication interval share an offer, so each replica copies one lifecycle for all of them.
+  claim settled. And a unit that restarted meanwhile can have no branch left. The forgets that settle
+  within one publication interval share an offer, so each replica copies one lifecycle for all of
+  them.
 
   The unit decides as the save starts whether its replicas may have the lifecycle, because that one
   leaves out every key dropped until then. While they may not, the removal waits for the next save
@@ -6433,8 +6435,8 @@ repeated requests with the saves they wait for and with the holder's own interva
 `shuttle_a_list_stored_beside_the_end_of_its_branch_is_offered_with_it` races the lifecycle a save
 stored, and its wake-up, with the end of the key's branch over the loop that makes the offers. The
 owner tests of the save check that it wakes that loop, and only once the store keeps the lifecycle.
-In the scenario `A count change ends long before the next regular save when the keys only pass a
-junction`, a unit saves on its own once an hour.
+In the scenario `A count change ends long before the next regular save when the end of a moved key's
+branch is offered at once`, a unit saves on its own once an hour, and 10 ms lie between two offers.
 `shuttle_a_planned_move_captures_no_row_whose_forget_its_materialized_holder_confirms` races a
 forget of several rows with the drain, the freeze and the capture of a planned move. A move of the
 claimant raises the question from the other side, and [A planned move of a claimant takes no key

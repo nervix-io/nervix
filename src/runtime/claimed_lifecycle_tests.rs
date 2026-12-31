@@ -627,13 +627,13 @@ async fn a_save_asks_for_an_offer_of_its_lifecycle_for_a_settled_forget_alone() 
     );
 }
 
-/// The branches of a junction keep no state that replicas copy, so no branch of such a unit starts
-/// the task that offers its changes. The unit's replicas keep its lifecycle all the same, and a
-/// settled forget waits for them. So the first save that has to be offered starts that task, and
-/// the next one goes with its next offer. The unit still counts as one whose branches have nothing
-/// to copy.
+/// A unit that restarted after its last key had moved away runs no branch, so none has started the
+/// task that offers its changes. A claimant whose forget got no answer asks such a unit again, and
+/// the answer waits for the unit's replicas. So the first save that has to be offered starts that
+/// task, and the next one goes with its next offer. The unit still counts as one of which no branch
+/// published state here.
 #[nervix_primitives::test]
-async fn a_replica_is_offered_the_saves_of_a_unit_whose_branches_keep_no_state() {
+async fn a_replica_is_offered_the_saves_of_a_unit_that_runs_no_branch() {
     let directory = tempfile::tempdir().expect("the state directory opens");
     let unit = SavingUnit::new(Executor::default(), Some(&directory));
     let [local, copying] = ["node-1", "node-2"].map(named::<ClusterNodeName>);
