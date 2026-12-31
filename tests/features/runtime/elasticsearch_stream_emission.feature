@@ -6,6 +6,7 @@ Feature: Elasticsearch data stream emission
     Given an Elasticsearch data stream and its scoped writer resource are ready
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
 
+  # Spaces in Plexus type arguments keep Cucumber from treating them as example names.
   Scenario Outline: Elasticsearch data stream follows rollover while a batch is in progress
     Given the Elasticsearch stream write index has an unassigned replica
     And a <cluster_size> node nervix cluster is started
@@ -38,7 +39,7 @@ Feature: Elasticsearch data stream emission
       CREATE ELASTICSEARCH DATA STREAM EMITTER stored FROM readings ATTACHED
         TO writer DATA STREAM '{{es_stream}}' PROVISIONED DOCUMENT ID input.id
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT FAIL
-        VALUES { '@timestamp' = PARSE::<DATETIME>(input.at), 'device' = input.device, 'reading' = input.reading }
+        VALUES { '@timestamp' = PARSE::< DATETIME >(input.at), 'device' = input.device, 'reading' = input.reading }
         BATCH MAX MESSAGES 8 MAX SIZE 512KiB FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION refused_reading_subscription TO refused_readings;
       START;
@@ -65,7 +66,7 @@ Feature: Elasticsearch data stream emission
       ALTER ELASTICSEARCH DATA STREAM EMITTER stored
         SET TO writer DATA STREAM '{{es_stream}}' PROVISIONED DOCUMENT ID input.id
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT FAIL
-        VALUES { '@timestamp' = TRY_PARSE::<DATETIME>(input.at) };
+        VALUES { '@timestamp' = TRY_PARSE::< DATETIME >(input.at) };
       """
     And these Plexus commands are executed on the leader node
       """
@@ -154,7 +155,7 @@ Feature: Elasticsearch data stream emission
       CREATE ELASTICSEARCH DATA STREAM EMITTER stored FROM readings ATTACHED
         TO writer DATA STREAM '{{es_stream}}' PROVISIONED DOCUMENT ID input.id
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT FAIL
-        VALUES { '@timestamp' = PARSE::<DATETIME>(input.at), 'device' = input.device, 'reading' = input.reading }
+        VALUES { '@timestamp' = PARSE::< DATETIME >(input.at), 'device' = input.device, 'reading' = input.reading }
         BATCH MAX MESSAGES 8 MAX SIZE 512KiB FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
       START;
       """
@@ -209,7 +210,7 @@ Feature: Elasticsearch data stream emission
       CREATE ELASTICSEARCH DATA STREAM EMITTER stored FROM readings ATTACHED
         TO writer DATA STREAM '{{es_stream}}' PROVISIONED DOCUMENT ID input.id
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT <action>
-        VALUES { '@timestamp' = PARSE::<DATETIME>(input.at), 'device' = input.device, 'reading' = input.reading }
+        VALUES { '@timestamp' = PARSE::< DATETIME >(input.at), 'device' = input.device, 'reading' = input.reading }
         BATCH MAX MESSAGES 8 MAX SIZE 512KiB FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
       START;
       """
@@ -274,7 +275,7 @@ Feature: Elasticsearch data stream emission
       CREATE ELASTICSEARCH DATA STREAM EMITTER stored FROM readings
         TO writer DATA STREAM '{{es_stream}}' PROVISIONED
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT FAIL
-        VALUES { '@timestamp' = PARSE::<DATETIME>('2026-12-27T18:00:00.123456789Z'), 'device' = input.device, 'reading' = input.reading }
+        VALUES { '@timestamp' = PARSE::< DATETIME >('2026-12-27T18:00:00.123456789Z'), 'device' = input.device, 'reading' = input.reading }
         BATCH MAX MESSAGES 2 MAX SIZE 512KiB FLUSH IMMEDIATE;
       START;
       """
@@ -316,7 +317,7 @@ Feature: Elasticsearch data stream emission
       CREATE ELASTICSEARCH DATA STREAM EMITTER stored FROM readings ATTACHED
         TO writer DATA STREAM '{{es_stream}}' PROVISIONED DOCUMENT ID input.id
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP AFTER 0s ON LOST IN FLIGHT FAIL
-        VALUES { '@timestamp' = PARSE::<DATETIME>('2026-12-27T18:00:00.123456789Z'), 'device' = input.device, 'reading' = input.reading }
+        VALUES { '@timestamp' = PARSE::< DATETIME >('2026-12-27T18:00:00.123456789Z'), 'device' = input.device, 'reading' = input.reading }
         BATCH MAX MESSAGES 2 MAX SIZE 512KiB FLUSH IMMEDIATE;
       START;
       """
