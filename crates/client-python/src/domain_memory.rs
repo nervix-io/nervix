@@ -33,6 +33,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<GraphNodeHoldings>()?;
     module.add_class::<LimitedUse>()?;
     module.add_class::<ConnectorBuffer>()?;
+    module.add_class::<ConnectorBufferLimit>()?;
     module.add_class::<LiveBranches>()?;
     module.add_class::<UncountedPartitions>()
 }
@@ -524,6 +525,68 @@ impl ConnectorBuffer {
     #[getter]
     fn bounded_by(&self) -> PyResult<Option<&str>> {
         crate::errors::guarded_value(None, || self.buffer.bounded_by())
+    }
+
+    #[getter]
+    fn accounting(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.buffer.accounting())
+    }
+
+    #[getter]
+    fn declared_bound(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.buffer.declared_bound())
+    }
+
+    #[getter]
+    fn owner(&self) -> PyResult<String> {
+        crate::errors::guarded_value(None, || self.buffer.owners().kind().to_string())
+    }
+
+    #[getter]
+    fn owner_count(&self) -> PyResult<Option<u64>> {
+        crate::errors::guarded_value(None, || self.buffer.owners().count())
+    }
+
+    #[getter]
+    fn shared_client(&self) -> PyResult<Option<&str>> {
+        crate::errors::guarded_value(None, || {
+            self.buffer.owners().client().map(|name| name.as_str())
+        })
+    }
+
+    #[getter]
+    fn limits(&self) -> PyResult<Vec<ConnectorBufferLimit>> {
+        crate::errors::guarded_value(None, || {
+            self.buffer
+                .limits()
+                .iter()
+                .map(|limit| ConnectorBufferLimit { limit: *limit })
+                .collect()
+        })
+    }
+}
+
+/// A connector buffer's configured limit in its declared unit and scope.
+#[pyclass(frozen, module = "nervix_client")]
+pub(crate) struct ConnectorBufferLimit {
+    limit: host::ConnectorBufferLimit,
+}
+
+#[pymethods]
+impl ConnectorBufferLimit {
+    #[getter]
+    fn amount(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.limit.amount)
+    }
+
+    #[getter]
+    fn unit(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.limit.unit.as_ref())
+    }
+
+    #[getter]
+    fn scope(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.limit.scope.as_ref())
     }
 }
 

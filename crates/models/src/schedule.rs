@@ -26,10 +26,11 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CreateWasmProcessor, DomainName, DomainNodeRef, IngestorName, Model, ModelKind, ModelName,
-    NodePlacement, NodeRef, OwnershipStateComponent, ParametrizerName, ParametrizerPartitionEpoch,
-    PartitionEpochNumber, PartitionTransition, ResolvedParametrization, ScheduledDomain,
-    SchemaFingerprint, SourcePartitionObservation, UniquelyKindedModel, Unit,
+    CreateWasmProcessor, DomainName, DomainNodeRef, FieldName, IngestorName, Model, ModelKind,
+    ModelName, NodePlacement, NodeRef, OwnershipStateComponent, ParametrizerName,
+    ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition, ResolvedParametrization,
+    ScheduledDomain, SchemaField, SchemaFingerprint, SourcePartitionObservation,
+    UniquelyKindedModel, Unit,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -365,6 +366,17 @@ pub struct PlacementGroup {
     pub members: Vec<NodeUnitRef>,
 }
 
+/// One state table declared by a WASM processor's bound module version.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct WasmStateTableSchema {
+    pub name: FieldName,
+    pub columns: Vec<SchemaField>,
+    pub allows_delete: bool,
+    pub allows_update: bool,
+}
+
 /// One logical runtime node of a domain schedule: its configuration and what the registry resolved
 /// for it. The units it runs as are its [`NodePlacement`].
 ///
@@ -383,6 +395,9 @@ pub struct ScheduledNode {
     /// it. Every scheduled node carries one; the runtime keys each of the node's schema-bound states
     /// by it.
     pub schema_fingerprint: SchemaFingerprint,
+    /// State tables declared by a WASM processor's bound module version (validated before commit).
+    /// Always empty for other node kinds and for WASM modules that declare no tables.
+    pub wasm_state_tables: Vec<WasmStateTableSchema>,
 }
 
 impl ScheduledNode {
@@ -394,7 +409,15 @@ impl ScheduledNode {
             config: Box::new(config),
             resolved_parametrization: None,
             schema_fingerprint,
+            wasm_state_tables: Vec::new(),
         }
+    }
+
+    /// The state tables validated from this WASM processor's bound module version.
+    #[must_use]
+    pub fn with_wasm_state_tables(mut self, tables: Vec<WasmStateTableSchema>) -> Self {
+        self.wasm_state_tables = tables;
+        self
     }
 
     /// The complete parametrization the registry resolved for this node.
@@ -411,6 +434,7 @@ impl ScheduledNode {
     pub fn has_same_definition_as(&self, other: &Self) -> bool {
         if self.schema_fingerprint != other.schema_fingerprint
             || self.resolved_parametrization != other.resolved_parametrization
+            || self.wasm_state_tables != other.wasm_state_tables
         {
             return false;
         }

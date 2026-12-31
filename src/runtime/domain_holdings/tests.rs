@@ -164,7 +164,7 @@ fn unmeasured(holdings: &NodeHoldings) -> Vec<&str> {
     holdings
         .buffers
         .iter()
-        .filter(|buffer| matches!(buffer.measurement, BufferMeasurement::Unknown { .. }))
+        .filter(|buffer| matches!(buffer.measurement, BufferMeasurement::Unknown))
         .map(|buffer| buffer.buffer.as_str())
         .collect()
 }
@@ -200,6 +200,55 @@ fn an_unmeasured_queue_leaves_the_subtotal_of_its_domain_partial() {
     for buffer in &ingestor.buffers {
         assert_eq!(buffer.connector, "PULSAR");
         assert_eq!(buffer.entity, "TOPIC");
+    }
+}
+
+#[test]
+fn rabbitmq_buffer_limits_follow_the_active_delivery_mode() {
+    use nervix_models::{BufferLimit, BufferLimitScope, BufferLimitUnit};
+
+    let runtime = Runtime::new();
+    let orders = domain("orders");
+    let sources = [
+        "CREATE RABBITMQ CLIENT broker CONFIG { addr = 'amqp://127.0.0.1:5672/%2f' } INGESTOR { \
+         max_message_size = 1048576, no_ack_buffer_messages = 12 }",
+        "CREATE RABBITMQ CLIENT default_broker CONFIG { addr = 'amqp://127.0.0.1:5672/%2f' } \
+         INGESTOR { max_message_size = 1048576 }",
+        "CREATE RABBITMQ QUEUE INGESTOR auto_in FROM broker QUEUE 'automatic' MODE NO ACK ON \
+         QUIESCE SUSPEND DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED FLUSH \
+         IMMEDIATE",
+        "CREATE RABBITMQ QUEUE INGESTOR default_in FROM default_broker QUEUE 'default' MODE NO \
+         ACK ON QUIESCE SUSPEND DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED \
+         FLUSH IMMEDIATE",
+        "CREATE RABBITMQ QUEUE INGESTOR ack_in FROM broker QUEUE 'acknowledged' MODE ACK PARALLEL \
+         MAX 4 BATCH TIMEOUT 1s ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 200ms ON QUIESCE \
+         SUSPEND DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE",
+    ];
+    install(
+        &runtime,
+        &orders,
+        run_here(&[&GRAPH[..], &sources[..]].concat()),
+    );
+    let holdings = reading(&runtime, &orders).assured("the domain runs on the node");
+    for (name, queue, read) in [("auto_in", 12, 1), ("default_in", 8, 1), ("ack_in", 4, 4)] {
+        let ingestor = held_by(&holdings, ModelKind::Ingestor, name)
+            .assured("the ingestor is scheduled on the node");
+        for (name, amount) in [("receive_queue", queue), ("gathered_deliveries", read)] {
+            let buffer = ingestor
+                .buffers
+                .iter()
+                .find(|buffer| buffer.buffer == name)
+                .assured("the declaration names this buffer");
+            assert_eq!(buffer.measurement, BufferMeasurement::Unknown);
+            assert_eq!(
+                buffer.limits,
+                [BufferLimit {
+                    amount,
+                    unit: BufferLimitUnit::Messages,
+                    scope: BufferLimitScope::PerOwner,
+                }]
+            );
+        }
     }
 }
 
@@ -305,7 +354,7 @@ fn a_measured_buffer_shows_zero_while_it_is_empty_and_joins_the_subtotal_as_it_f
             .iter()
             .find(|buffer| buffer.buffer == "frame_assembly")
             .assured("the listener declares the buffer it assembles frames in");
-        (assembly.measurement.clone(), ingestor.own_bytes)
+        (assembly.measurement, ingestor.own_bytes)
     };
 
     let empty = reading(&runtime, &orders).assured("the domain runs on the node");

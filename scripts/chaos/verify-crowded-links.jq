@@ -4,9 +4,10 @@
 # completed. One that got another answer, or none, is lost to the client that sent it, and a symptom.
 #
 # The verdict also says how the client pressed. A run can judge the product only if the crowded
-# server's memory was full in at least half of the observations made during the press, and if a
-# confirmation and a submission made during it waited for their answers across a heartbeat of their
-# link ($heartbeat_ms), or never got them.
+# server's Data memory was crowded in at least half of the observations made during the press,
+# confirmations were sent during it (they run on Transfer and are designed to keep moving while
+# arriving batches wait), and a forwarded submission made during it waited for its answer across a
+# heartbeat of its link ($heartbeat_ms), or never got one.
 def sent($kind): [$ledger[] | select(.kind == $kind)];
 def lost($name; $kind; $right):
     [sent($kind)[] | select(.answer != $right)] as $lost
@@ -25,11 +26,13 @@ def lost($name; $kind; $right):
          longest_ms: (map(.waited_ms) | max // 0)};
   [$ledger[] | select(.kind == "memory" and .phase == "pressing")] as $memory
 | {started_ms: $pressed.started_ms, released_ms: $pressed.released_ms,
-   memory: {capacity: ($memory[0].capacity // 0), observations: ($memory | length),
-            full: ($memory | map(select(.reserved == .capacity)) | length)},
+   memory: {data_limit: ($memory[0].data_limit // 0), observations: ($memory | length),
+            full: ($memory | map(select(.waiting > 0 or .held >= .data_limit)) | length),
+            waits: (($memory | map(.waits // 0) | max) // 0),
+            refused: (($memory | map(.refused // 0) | max) // 0)},
    confirmations: waited("confirmation"), submissions: waited("submission")}
 | .exercised = (.memory.observations > 0 and .memory.full * 2 >= .memory.observations
-                and .confirmations.longest_ms >= $heartbeat_ms and .submissions.longest_ms >= $heartbeat_ms)
+                and .confirmations.sent > 0 and .submissions.longest_ms >= $heartbeat_ms)
 | . as $press
 | [lost("lost-confirmations"; "confirmation"; "confirmed"),
    lost("lost-submissions"; "submission"; "completed"),

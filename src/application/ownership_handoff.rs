@@ -279,6 +279,14 @@ pub(in crate::application) enum AssignmentRelocation {
     Failure,
 }
 
+/// Eligible destination nodes for a relocation and whether the node being left may stay as a
+/// replica under winning `REQUIRE` rules.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::application) struct RelocationTargets<'a> {
+    pub(in crate::application) nodes: &'a BTreeSet<ClusterNodeName>,
+    pub(in crate::application) former_owner_admitted: bool,
+}
+
 impl AssignmentRelocation {
     pub(in crate::application) fn preferred_target(
         self,
@@ -325,7 +333,7 @@ impl AssignmentRelocation {
         target: &ClusterNodeName,
         unavailable_node_id: &ClusterNodeName,
         live_nodes: &BTreeSet<ClusterNodeName>,
-        target_nodes: &BTreeSet<ClusterNodeName>,
+        targets: RelocationTargets<'_>,
         assignment_slots: usize,
         ordered_candidates: impl IntoIterator<Item = &'a ClusterNodeName>,
     ) -> Vec<ClusterNodeName> {
@@ -333,7 +341,8 @@ impl AssignmentRelocation {
         let former_owner_differs_from_target = unavailable_node_id != target;
         let retain_former_owner = self.retains_former_owner_as_replica()
             && former_owner_is_live
-            && former_owner_differs_from_target;
+            && former_owner_differs_from_target
+            && targets.former_owner_admitted;
 
         let mut assigned_nodes = vec![target.clone()];
         if retain_former_owner {
@@ -341,7 +350,7 @@ impl AssignmentRelocation {
         }
 
         for candidate in ordered_candidates {
-            let candidate_is_target_eligible = target_nodes.contains(candidate);
+            let candidate_is_target_eligible = targets.nodes.contains(candidate);
             let candidate_is_retained_former_owner =
                 retain_former_owner && candidate == unavailable_node_id;
             let candidate_is_eligible =
@@ -978,12 +987,17 @@ pub(in crate::application) fn prefer_former_owners_as_replicas(
     current: Option<&ScheduledDomain>,
     planned: &mut ScheduledDomain,
     live_nodes: &[ClusterNodeName],
+    targets: &super::scheduling::UnitTargets,
 ) {
     let Some(current) = current else {
         return;
     };
     let live_nodes = live_nodes.iter().collect::<BTreeSet<_>>();
-    for (identity, planned_placement) in planned.placement.nodes_mut() {
+    let ScheduledDomain {
+        schedule,
+        placement,
+    } = planned;
+    for (identity, planned_placement) in placement.nodes_mut() {
         let current_placement = current.placement.of(identity);
         for (unit_id, planned_unit) in &mut planned_placement.units {
             let Some(current_unit) = current_placement.unit(*unit_id) else {
@@ -996,9 +1010,11 @@ pub(in crate::application) fn prefer_former_owners_as_replicas(
                 continue;
             };
             let replica_slots = planned_unit.assigned_nodes.len();
+            let member = NodeUnitRef::new(identity.clone(), *unit_id);
             if former_owner == &destination
                 || replica_slots < 2
                 || !live_nodes.contains(former_owner)
+                || !targets.admits_member_replica(&schedule.placement_groups, &member, former_owner)
             {
                 continue;
             }

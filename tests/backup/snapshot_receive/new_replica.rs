@@ -35,7 +35,7 @@ async fn replica_holds_both_branches(
         .assured("the step names a kind of processor as the cluster status does");
     let file = archive_path(world, &file);
     let lifecycles = lifecycles_of(archived_domain(world, file).await);
-    let archived = ArchivedBranches::of_both(&lifecycles, owner_kind, &entity)
+    let archived = ArchivedBranches::of_both(&lifecycles, owner_kind, &entity, None)
         .expect("the archive names both branches, in the lifetimes their partition lists");
     let cluster = world.cluster();
     cluster

@@ -87,16 +87,14 @@ done
 acked_messages=$((${many_rows_records[acked]} / many_rows_payload))
 grep -Eq "INGESTOR many_rows_acked [^;]* MODE ACK PARALLEL MAX ${acked_messages} BATCH TIMEOUT 1m " <<<"${graph_words}" \
     || fail "the acknowledged source does not wait for the ${acked_messages} messages of its burst in one read"
-# The first two bursts have too many rows, not too many bytes: each is below the size of a batch that
-# the small server sends or takes at once, a sixth of its delivery memory. The lists are above it, and
-# a half of them is below it.
-at_once_bytes=$((many_rows_most_memory / 6))
+# The first two bursts have too many rows, not too many bytes: each is below the encoded/decoded
+# relay operation limit of the small server. The lists are above it, and a half of them is below it.
 for source in acked unacked; do
-    ((${burst_bytes[${source}]} < at_once_bytes)) \
+    ((${burst_bytes[${source}]} < many_rows_encoded_limit)) \
         || fail "the ${source} burst takes ${burst_bytes[${source}]} bytes, so the batch itself is too large before its rows are too many"
 done
-((${burst_bytes[lists]} > at_once_bytes && ${burst_bytes[lists]} / 2 < at_once_bytes)) \
-    || fail "the lists take ${burst_bytes[lists]} bytes, where the small server has to take them in halves of at most ${at_once_bytes}"
+((${burst_bytes[lists]} > many_rows_decoded_limit && ${burst_bytes[lists]} / 2 < many_rows_decoded_limit)) \
+    || fail "the lists take ${burst_bytes[lists]} bytes, where the small server has to take them in halves of at most ${many_rows_decoded_limit}"
 
 # The generator is checked, and the ledgers below are judged, over short bursts of different lengths,
 # whose last payload is half full.
@@ -116,8 +114,67 @@ cat "${tmp_dir}/accepted-acked.ndjson" "${tmp_dir}/accepted-unacked.ndjson" \
 
 # --- The graph and its placement ------------------------------------------------------------------
 
-grep -Fq 'NERVIX_NODE_MEMORY_LIMIT: 1GiB' "${chaos_dir}/compose.small-node.yaml" \
-    || fail 'the deployment does not make node-3 small'
+grep -Fq 'write_small_data_settings 3 64MiB 11MiB 11MiB 5MiB 4MiB 64KiB' "${chaos_dir}/run-baseline.sh" \
+    || fail 'the deployment does not size node-3 Data to 64 MiB through node-launch.sh'
+# Captured verbatim from nervix-3 after a passing many-rows run (c8693d5600d6).
+cat >"${tmp_dir}/small-metrics.txt" <<'EOF'
+# HELP nervix_data_limit_bytes Data: the limit on the node's total for every request without an extra.
+# TYPE nervix_data_limit_bytes gauge
+nervix_data_limit_bytes 67108864
+# HELP nervix_data_requests_waiting Requests of one kind waiting for room in the node's total now, holding nothing.
+# TYPE nervix_data_requests_waiting gauge
+nervix_data_requests_waiting{kind="arriving"} 0
+nervix_data_requests_waiting{kind="completion"} 0
+nervix_data_requests_waiting{kind="emitting"} 0
+nervix_data_requests_waiting{kind="quiesce"} 0
+nervix_data_requests_waiting{kind="source"} 0
+nervix_data_requests_waiting{kind="transfer"} 0
+# HELP nervix_data_waits_total Requests of one kind granted room in the node's total after waiting for it.
+# TYPE nervix_data_waits_total counter
+nervix_data_waits_total{kind="arriving"} 9
+nervix_data_waits_total{kind="completion"} 0
+nervix_data_waits_total{kind="emitting"} 0
+nervix_data_waits_total{kind="quiesce"} 0
+nervix_data_waits_total{kind="source"} 0
+nervix_data_waits_total{kind="transfer"} 0
+# HELP nervix_held_memory_bytes Bytes this node's graphs hold, in motion and at rest, with every buffer that batches share counted once.
+# TYPE nervix_held_memory_bytes gauge
+nervix_held_memory_bytes 880
+# HELP nervix_interconnect_relay_grant_refusals_total Relay grants refused, by direction and reason: inbound grants this node refused its peers, and outbound refusals its peers answered this node's deliveries with.
+# TYPE nervix_interconnect_relay_grant_refusals_total counter
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="admission_active"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="channel_busy"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="channel_unopened"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="content_conflict"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="foreign_registrar"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="memory"} 5
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="missing_admission"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="out_of_order"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="queue_item"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="receive_bounds"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="row_descriptions"} 3
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="sender_epoch"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="terminal_outcome"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="admission_active"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="channel_busy"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="channel_unopened"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="content_conflict"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="foreign_registrar"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="memory"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="missing_admission"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="out_of_order"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="queue_item"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="receive_bounds"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="row_descriptions"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="sender_epoch"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="terminal_outcome"} 0
+EOF
+small_mem="$(many_rows_memory "${tmp_dir}/small-metrics.txt")"
+jq -e '. == {data_limit: 67108864, held: 880, waiting: 0, waits: 9, source_waiting: 0, source_waits: 0, refused: 5}' \
+    <<<"${small_mem}" >/dev/null || fail "the small server memory is misread as ${small_mem}"
+many_rows_small "${small_mem}" || fail 'a server with 64 MiB Data does not count as small'
+! many_rows_small '{"data_limit": 201326592}' || fail 'a server with 192 MiB Data counts as small'
+! many_rows_small '{"data_limit": 0}' || fail 'a server with no Data limit counts as small'
 planned_node() {
     many_rows_plan | awk -v kind="$1" -v name="$2" '$1 == kind && $2 == name { print $3 }'
 }
@@ -217,6 +274,10 @@ halved() {
 # --- When the output has settled -------------------------------------------------------------------
 
 topic_end_offset() { printf '%s\n' "${settled_end}"; }
+capture_metrics() {
+    mkdir -p "${artifact_dir}/public"
+    cp "${tmp_dir}/small-metrics.txt" "${artifact_dir}/public/metrics-$1.txt"
+}
 epoch_ms() { printf '1000\n'; }
 sleep() { :; }
 # Observes the output ends given in turn, and reports whether the last observation settled it.
@@ -232,12 +293,12 @@ settled_after() {
     return "${settled}"
 }
 settled_after 4500 4500 4500 || fail 'a complete output that stands still has not settled'
-jq -e -s 'length == 3 and all(.[]; .output_end == 4500)' "${case_dir}/settle.ndjson" >/dev/null \
+jq -e -s 'length == 3 and all(.[]; .output_end == 4500 and .small_node.data_limit == 67108864)' "${case_dir}/settle.ndjson" >/dev/null \
     || fail 'the observations of the output are not kept'
 ! settled_after 4500 4500 || fail 'two observations settle the output'
 ! settled_after 4499 4499 4499 || fail 'an output with a record missing has settled'
 ! settled_after 4500 4500 4501 || fail 'an output that still grows has settled'
-unset -f topic_end_offset epoch_ms sleep
+unset -f topic_end_offset capture_metrics epoch_ms sleep
 
 # --- The verdict ---------------------------------------------------------------------------------
 

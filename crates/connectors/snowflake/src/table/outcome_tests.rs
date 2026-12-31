@@ -252,6 +252,12 @@ fn every_end() -> Vec<End> {
             Open,
         ),
         (
+            Err(Report::new(RequestError::NotSigned)),
+            Evidence::NotTaken,
+            NotWritten,
+            Open,
+        ),
+        (
             Err(no_outcome(refused(401, codes(Some("390303"), None)))),
             Evidence::NotTaken,
             NotWritten,

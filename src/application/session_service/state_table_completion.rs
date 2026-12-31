@@ -96,7 +96,35 @@ impl CompletionSnapshot<'_> {
                     _ => None,
                 }
             }
+            StateTableTarget::Processor(StateInspectedProcessor::WasmProcessor(name)) => match self
+                .models
+                .get(&NodeRef::new(ModelKind::WasmProcessor, name))?
+            {
+                Model::WasmProcessor(node) => node.parametrized_by.parametrizer(),
+                _ => None,
+            },
         }
+    }
+
+    /// Guest-declared state table names for `SHOW WASM PROCESSOR <name> STATE <cursor>`.
+    pub(super) fn wasm_state_table_candidates(
+        &self,
+        processor: &nervix_models::WasmProcessorName,
+        prefix: &str,
+    ) -> Vec<String> {
+        let Some(scheduled) = self.scheduled else {
+            return Vec::new();
+        };
+        let node_ref = NodeRef::new(ModelKind::WasmProcessor, processor);
+        let Some(node) = scheduled.node(&node_ref) else {
+            return Vec::new();
+        };
+        node.node
+            .wasm_state_tables
+            .iter()
+            .filter(|table| table.name.as_str().starts_with(prefix))
+            .map(|table| table.name.to_string())
+            .collect()
     }
 
     /// State columns for a `SHOW … STATE <table> WHERE state.<column>` target.
@@ -138,6 +166,9 @@ impl CompletionSnapshot<'_> {
             }
             StateTableTarget::Processor(StateInspectedProcessor::Inferencer(name)) => {
                 self.inferencer_column_names(name, table)
+            }
+            StateTableTarget::Processor(StateInspectedProcessor::WasmProcessor(name)) => {
+                self.wasm_processor_column_names(name, table)
             }
         }
     }
@@ -323,6 +354,26 @@ impl CompletionSnapshot<'_> {
             }
             _ => None,
         }
+    }
+
+    fn wasm_processor_column_names(
+        &self,
+        name: &nervix_models::WasmProcessorName,
+        table: &FieldName,
+    ) -> Option<Vec<String>> {
+        if table.as_str() == ProcessorStateSection::Header.name() {
+            return Some(field_name_strings(
+                &ProcessorStateSection::wasm_header_fields(),
+            ));
+        }
+        let node_ref = NodeRef::new(ModelKind::WasmProcessor, name);
+        let node = self.scheduled?.node(&node_ref)?;
+        let declared = node
+            .node
+            .wasm_state_tables
+            .iter()
+            .find(|candidate| candidate.name == *table)?;
+        Some(field_name_strings(&declared.columns))
     }
 
     fn window_aggregate_argument_count(

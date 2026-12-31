@@ -225,7 +225,8 @@ pub struct DeclaredIntakeBatch {
     /// The most messages it holds.
     pub messages: u64,
     /// What one message is, as the matrix counts them.
-    pub unit: &'static str,
+    pub unit: crate::BufferLimitUnit,
+    pub unit_text: &'static str,
 }
 
 impl DeclaredIntakeBatch {
@@ -234,12 +235,14 @@ impl DeclaredIntakeBatch {
     pub const fn buffer(self) -> DeclaredBuffer {
         DeclaredBuffer {
             name: BufferName::new("intake_batch"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::WithHolder,
             holds: self.holds,
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: self.messages,
                     unit: self.unit,
+                    detail: self.unit_text,
                 },
                 overflow: BufferOverflow::Backpressure,
             },

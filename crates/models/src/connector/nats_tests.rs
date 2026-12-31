@@ -348,11 +348,20 @@ fn subject_ingestion_declares_the_drivers_read_ahead_and_unkeyed_waits() {
         buffers,
         vec![
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_nats_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerFrame
+                ),
                 overflow: BufferOverflow::StopClient,
             },
             BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("65,536 messages"),
+                capacity: BufferCapacity::driver(
+                    "65,536 messages",
+                    65_536,
+                    crate::BufferLimitUnit::Messages,
+                    crate::BufferLimitScope::PerOwner
+                ),
                 overflow: BufferOverflow::DropUncounted,
             },
         ]
@@ -379,14 +388,23 @@ fn subject_emission_bounds_a_core_write_by_its_client_timeout() {
     assert_eq!(
         emit.bounds.buffers[0].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
+            capacity: BufferCapacity::client(
+                &nervix_connector_nats_declarations::MAX_MESSAGE_SIZE,
+                crate::BufferLimitUnit::Bytes,
+                crate::BufferLimitScope::PerFrame
+            ),
             overflow: BufferOverflow::StopClient,
         }
     );
     assert_eq!(
         emit.bounds.buffers[1].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Driver("2048 commands"),
+            capacity: BufferCapacity::driver(
+                "2048 commands",
+                2048,
+                crate::BufferLimitUnit::Commands,
+                crate::BufferLimitScope::PerOwner
+            ),
             overflow: BufferOverflow::Backpressure,
         }
     );
@@ -419,14 +437,23 @@ fn stream_emission_bounds_pub_ack_answers_by_its_window() {
     assert_eq!(
         emit.bounds.buffers[0].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
+            capacity: BufferCapacity::client(
+                &nervix_connector_nats_declarations::MAX_MESSAGE_SIZE,
+                crate::BufferLimitUnit::Bytes,
+                crate::BufferLimitScope::PerFrame
+            ),
             overflow: BufferOverflow::StopClient,
         }
     );
     assert_eq!(
         emit.bounds.buffers[2].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
+            capacity: BufferCapacity::Acknowledgements {
+                description: "ACK PARALLEL MAX, 1 under ACK SEQUENTIAL",
+                unit: crate::BufferLimitUnit::Receipts,
+                scope: crate::BufferLimitScope::PerOwner,
+                additional: 0
+            },
             overflow: BufferOverflow::Backpressure,
         }
     );
@@ -1033,17 +1060,28 @@ fn stream_ingestion_declares_the_pull_window_and_release_waits() {
         buffers,
         vec![
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_nats_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerFrame
+                ),
                 overflow: BufferOverflow::StopClient,
             },
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(NATS_MAX_PULL_BYTES_KEY),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_nats_declarations::MAX_PULL_BYTES,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerRequest
+                ),
                 overflow: BufferOverflow::Backpressure,
             },
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    "ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL"
-                ),
+                capacity: BufferCapacity::Acknowledgements {
+                    description: "ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL",
+                    unit: crate::BufferLimitUnit::Messages,
+                    scope: crate::BufferLimitScope::PerRequest,
+                    additional: 2
+                },
                 overflow: BufferOverflow::Backpressure,
             },
         ]

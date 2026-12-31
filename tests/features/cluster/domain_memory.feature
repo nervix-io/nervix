@@ -108,10 +108,12 @@ Feature: Nervix shows what a graph holds beside what was planned for it
       | 1            | node-1 | node-1       | node-1        | nervix_domain_memory_measured_bytes{domain="{{domain}}"} < nervix_graph_node_shared_memory_bytes{domain="{{domain}}",kind="window_processor",node="first_hold"} + nervix_graph_node_shared_memory_bytes{domain="{{domain}}",kind="window_processor",node="second_hold"} |
       | 3            | node-3 | node-2       | node-3        | nervix_graph_node_shared_memory_bytes{domain="{{domain}}",kind="window_processor",node="second_hold"} absent                                                                                                                                                            |
 
-  # The Pulsar client keeps received messages in queues of its own and does not say how large they are.
+  # Each Pulsar topic partition has its own receive queue. The driver exposes its message count
+  # limit and keeps the number of bytes held private.
   # Once the ingestor is gone nothing is left unmeasured, and the partial figure goes with it.
   Scenario Outline: A graph that reads from Pulsar shows what it holds and names the queue nobody can measure on <cluster_size> nodes
     Given Pulsar is running
+    And Pulsar topic "measured_{{test_id}}" exists with 2 partitions
     And a repeated text placeholder "filler" of 16384 bytes is prepared
     And the production sticky scheduler is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -138,11 +140,11 @@ Feature: Nervix shows what a graph holds beside what was planned for it
       RELOCATE RELAY incoming ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE WINDOW PROCESSOR held ONTO NODE node-1 IGNORE PREFERENCES;
       """
-    When Pulsar message is published to topic "measured_{{test_id}}"
+    When Pulsar message is published to topic "measured_{{test_id}}-partition-0"
       """
       {"tenant":"acme","seq":1,"body":"{{filler}}"}
       """
-    And Pulsar message is published to topic "measured_{{test_id}}"
+    And Pulsar message is published to topic "measured_{{test_id}}-partition-1"
       """
       {"tenant":"beta","seq":2,"body":"{{filler}}"}
       """
@@ -151,6 +153,10 @@ Feature: Nervix shows what a graph holds beside what was planned for it
       nervix_ingestor_buffer_measurement_state{domain="{{domain}}",physical_node_id="node-1",ingestor="orders_in",connector="PULSAR",entity="TOPIC",buffer="receive_queue",memory_class="host",state="unknown"} = 1
       nervix_ingestor_buffer_measurement_state{domain="{{domain}}",ingestor="orders_in",buffer="receive_queue",state="measured"} absent
       nervix_ingestor_buffer_measured_bytes{domain="{{domain}}",ingestor="orders_in",buffer="receive_queue"} absent
+      nervix_ingestor_buffer_limit{domain="{{domain}}",physical_node_id="node-1",ingestor="orders_in",connector="PULSAR",entity="TOPIC",buffer="receive_queue",unit="messages",scope="per_owner"} = 1000
+      nervix_ingestor_buffer_owners{domain="{{domain}}",physical_node_id="node-1",ingestor="orders_in",buffer="receive_queue",owner="topic_partition_consumer"} = 2
+      nervix_ingestor_buffer_limit{domain="{{domain}}",ingestor="orders_in",buffer="receive_queue",unit="bytes"} absent
+      nervix_ingestor_buffer_limit{domain="{{domain}}",ingestor="orders_in",buffer="receive_frame",unit="bytes",scope="per_frame"} = 5253120
       nervix_graph_node_shared_memory_bytes{domain="{{domain}}",kind="window_processor",node="held"} in 32768..98304
       nervix_domain_memory_measured_bytes{domain="{{domain}}",physical_node_id="node-1",memory_class="host",coverage="partial"} + retained_channel_watermarks = nervix_held_memory_bytes
       nervix_domain_memory_measured_bytes{domain="{{domain}}",coverage="complete"} absent
@@ -165,7 +171,23 @@ Feature: Nervix shows what a graph holds beside what was planned for it
       """
     And the last command output contains
       """
+      1000 messages per topic-partition consumer
+      """
+    And the last command output contains
+      """
+      2 topic-partition consumers
+      """
+    And the last command output contains
+      """
       this domain holds at least
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      DESCRIBE INGESTOR orders_in;
+      """
+    Then the last command output contains
+      """
+      PULSAR TOPIC receive_queue: not measured, 1000 messages per topic-partition consumer, 2 topic-partition consumers
       """
     When these Plexus commands are executed on the leader node
       """
@@ -212,6 +234,8 @@ Feature: Nervix shows what a graph holds beside what was planned for it
       """
       nervix_ingestor_buffer_measurement_state{domain="{{domain}}",ingestor="intake",connector="SYSLOG",entity="LISTENER",buffer="frame_assembly",memory_class="host",state="measured"} = 1
       nervix_ingestor_buffer_measured_bytes{domain="{{domain}}",ingestor="intake",connector="SYSLOG",entity="LISTENER",buffer="frame_assembly",memory_class="host"} = 0
+      nervix_ingestor_buffer_limit{domain="{{domain}}",ingestor="intake",buffer="frame_assembly",unit="bytes",scope="per_message"} = 512
+      nervix_ingestor_buffer_limit{domain="{{domain}}",ingestor="intake",buffer="connections",unit="connections",scope="per_owner"} = 64
       nervix_ingestor_buffer_measurement_state{domain="{{domain}}",state="unknown"} absent
       nervix_domain_memory_measured_bytes{domain="{{domain}}",memory_class="host",coverage="complete"} + retained_channel_watermarks = nervix_held_memory_bytes
       nervix_domain_memory_measured_bytes{domain="{{domain}}",coverage="partial"} absent
@@ -232,6 +256,7 @@ Feature: Nervix shows what a graph holds beside what was planned for it
     And node "{{owner}}" eventually samples in one scrape
       """
       nervix_ingestor_buffer_measured_bytes{domain="{{domain}}",ingestor="intake",buffer="frame_assembly"} in 1..4096
+      nervix_ingestor_buffer_limit{domain="{{domain}}",ingestor="intake",buffer="frame_assembly",unit="bytes",scope="per_message"} = 512
       nervix_domain_memory_measured_bytes{domain="{{domain}}",memory_class="host",coverage="complete"} + retained_channel_watermarks = nervix_held_memory_bytes
       """
     When the Syslog sender writes the rest of the split frame
@@ -348,6 +373,7 @@ Feature: Nervix shows what a graph holds beside what was planned for it
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
+      CREATE PLACEMENT first_server DOMAIN WIDE PREFER NODES WHERE node.name = 'node-1';
       CREATE SCHEMA orders ( tenant STRING, seq I64, body STRING );
       CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( tenant string, seq integer, body string );
       CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA orders;
@@ -361,7 +387,6 @@ Feature: Nervix shows what a graph holds beside what was planned for it
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE;
-      CREATE PLACEMENT first_server FOR incoming REQUIRE NODES WHERE node.name = 'node-1';
       START;
       """
     When http payload is posted to node "node-1" with host "replica-{{test_id}}.example.com" path "/orders"

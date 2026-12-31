@@ -233,6 +233,7 @@ impl Processor {
         PartitionTransitionRequest::Forget {
             subject: self.subject(),
             keys: vec![key],
+            confirmation: crate::PartitionForgetConfirmation::Replicated,
         }
     }
 

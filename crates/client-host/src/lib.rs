@@ -111,6 +111,7 @@ pub use memory_warnings::{
     AwaitingMemory, CrowdedParametrizer, MemoryRoom, MemoryRoomBound, MemoryWarnings,
     NodeShortfall, PlanBasis, PlannedMemory, ServerShortfall,
 };
+pub use nervix_models::BufferLimit as ConnectorBufferLimit;
 pub use notice::{Notice, NoticeKind, NoticeLevel};
 pub use outcome::{Disposition, Outcome, RestoreSummary, UploadFailure};
 pub use producer::{Admission, Producer};
@@ -130,6 +131,6 @@ pub use suggestions::{CompletionKind, CompletionStatus, Suggestions};
 mod tests;
 
 pub use inspection::{
-    Inspection, InspectionColumnScope, InspectionFrame, InspectionRejection, InspectionStage,
-    InspectionUnitKind,
+    Inspection, InspectionBranchFailureReason, InspectionColumnScope, InspectionFrame,
+    InspectionRejection, InspectionStage, InspectionUnitKind,
 };

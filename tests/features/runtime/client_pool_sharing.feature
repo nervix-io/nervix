@@ -51,6 +51,24 @@ Feature: Shared database client pools
       """
       {"user_id":1,"action":"OPEN"}
       """
+    And within "30s" DESCRIBE DOMAIN on node "node-1" contains
+      """
+      POSTGRES TABLE connection_pool: not measured, 2 connections per client pool, shared client postgres_shared
+      """
+    And node "node-1" eventually samples in one scrape
+      """
+      nervix_connector_pool_owners{domain="{{domain}}",physical_node_id="node-1",client="postgres_shared",connector="POSTGRES"} = 1
+      nervix_connector_pool_limit{domain="{{domain}}",physical_node_id="node-1",client="postgres_shared",connector="POSTGRES",unit="connections",scope="per_owner"} = 2
+      nervix_emitter_buffer_limit{domain="{{domain}}",connector="POSTGRES",buffer="connection_pool"} absent
+      """
+    When these Plexus commands are executed
+      """
+      DESCRIBE EMITTER writer_one;
+      """
+    Then the last command output contains
+      """
+      POSTGRES TABLE connection_pool: not measured, 2 connections per client pool, shared client postgres_shared, 1 client pool
+      """
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
       """
       {"user_id":2,"action":"OPEN"}

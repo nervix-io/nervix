@@ -131,6 +131,7 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("frame_buffers"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "Lapin's receive and send buffers, each starting at 64 KiB and grown to hold \
                     one frame, up to the negotiated frame_max; frame_max is the smaller of the \
@@ -143,41 +144,58 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("delivery_assembly"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "the body of one delivery Lapin assembles frame by frame; a delivery whose \
                     content header announces a larger body is read past without being held, one \
                     frame at a time, then rejected without requeue in an acknowledged mode and \
                     reported as a LIMIT failure",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    nervix_connector_rabbitmq_declarations::MAX_MESSAGE_SIZE.name,
+                capacity: BufferCapacity::client(
+                    &nervix_connector_rabbitmq_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerMessage,
                 ),
                 overflow: BufferOverflow::DropAndCount,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("receive_queue"),
+            owner: crate::BufferOwner::Consumer,
             counting: BufferCounting::Unknown,
             holds: "deliveries the broker sent that the host has not taken, in Lapin's consumer \
-                    queue; broker prefetch bounds it in acknowledged modes, and under NO ACK \
-                    Lapin stops reading the connection once the queue is full and reads again \
+                    queue; broker prefetch also covers deliveries drained on a pause and metadata \
+                    for oversized deliveries still awaiting rejection on that channel. Under NO \
+                    ACK Lapin stops reading the connection once the queue is full and reads again \
                     once half of it is taken",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    "no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; \
-                     ACK PARALLEL MAX otherwise",
-                ),
+                capacity: BufferCapacity::DeliveryMessages {
+                    description: "no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK \
+                                  SEQUENTIAL; ACK PARALLEL MAX otherwise",
+                    no_ack: &BufferCapacity::client(
+                        &nervix_connector_rabbitmq_declarations::NO_ACK_BUFFER_MESSAGES,
+                        crate::BufferLimitUnit::Messages,
+                        crate::BufferLimitScope::PerOwner,
+                    ),
+                },
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("gathered_deliveries"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "deliveries gathered for one host read",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    "1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535",
-                ),
+                capacity: BufferCapacity::DeliveryMessages {
+                    description: "1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, \
+                                  at most 65,535",
+                    no_ack: &BufferCapacity::Items {
+                        count: 1,
+                        unit: crate::BufferLimitUnit::Messages,
+                        detail: "delivery",
+                    },
+                },
                 overflow: BufferOverflow::Backpressure,
             },
         },
@@ -199,6 +217,13 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "closing or suspending the consumer: awaiting AMQP Connection.Close-Ok before \
                    shutting down the socket",
+            bound: WaitBound::Key {
+                key: ClientConfigKey::CONNECT_TIMEOUT,
+                omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
+            },
+        },
+        DeclaredWait {
+            wait: "cancelling or reopening the consumer around a RATE LIMIT PAUSE wait",
             bound: WaitBound::Key {
                 key: ClientConfigKey::CONNECT_TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
@@ -230,6 +255,7 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 const RABBITMQ_EMITTER_BUFFERS: &[DeclaredBuffer] = &[
     DeclaredBuffer {
         name: BufferName::new("frame_buffers"),
+        owner: crate::BufferOwner::Connection,
         counting: BufferCounting::Unknown,
         holds: "Lapin's receive and send buffers, each starting at 64 KiB and grown to hold one \
                 frame, up to the negotiated frame_max; frame_max is the smaller of the URI's \
@@ -242,6 +268,7 @@ const RABBITMQ_EMITTER_BUFFERS: &[DeclaredBuffer] = &[
     },
     DeclaredBuffer {
         name: BufferName::new("send_queue"),
+        owner: crate::BufferOwner::Connection,
         counting: BufferCounting::Unknown,
         holds: "the frames of each publish Lapin queues for the connection, its whole payload",
         bound: BufferBound::Bounded {
@@ -251,15 +278,22 @@ const RABBITMQ_EMITTER_BUFFERS: &[DeclaredBuffer] = &[
     },
     DeclaredBuffer {
         name: BufferName::new("unconfirmed_publishes"),
+        owner: crate::BufferOwner::Connection,
         counting: BufferCounting::Unknown,
         holds: "publishes awaiting confirmation",
         bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
+            capacity: BufferCapacity::Acknowledgements {
+                description: "ACK PARALLEL MAX, 1 under ACK SEQUENTIAL",
+                unit: crate::BufferLimitUnit::Messages,
+                scope: crate::BufferLimitScope::PerOwner,
+                additional: 0,
+            },
             overflow: BufferOverflow::Backpressure,
         },
     },
     DeclaredBuffer {
         name: BufferName::new("returned_messages"),
+        owner: crate::BufferOwner::Operation,
         counting: BufferCounting::Unknown,
         holds: "messages the broker returns unrouted under MANDATORY, until the write that \
                 published them reads them",
@@ -375,15 +409,22 @@ impl IngestorDeclaration for RabbitMqQueueIngestor {
             DeclaredDelivery::ACK_PARALLEL,
         ],
         quiesce: &[DeclaredQuiesce::SUSPEND],
-        // An acknowledging consumer is sent at most its prefetch window of unacknowledged messages;
-        // under NO ACK the connection stops being read while Lapin holds one delivery for the host.
+        // In acknowledged modes, excess deliveries are negatively acknowledged with requeue and
+        // the consumer is cancelled until the pause ends; under NO ACK the broker deletes each
+        // delivery when it sends it.
         rate_limit: crate::RateLimitDeclaration::PauseIn {
             pause_modes: &[
                 crate::IngestDeliveryKind::AckSequential,
                 crate::IngestDeliveryKind::AckParallel,
             ],
             pause_refusal: crate::RateLimitPauseRefusal::BrokerDeletesNoAck,
-            returns: crate::RateLimitReturn::BudgetedRead,
+            returns: crate::RateLimitReturn::Return {
+                guarantee: "the consumer is cancelled so the broker stops pushing deliveries, \
+                            every returned delivery and any unread buffered delivery is \
+                            negatively acknowledged with requeue on the channel it arrived on, \
+                            and the channel stays open for already-accepted deliveries and \
+                            heartbeats",
+            },
         },
         locator: Some(LocatorDeclaration {
             keywords: "QUEUE",

@@ -22,6 +22,7 @@ struct QueueState {
     // Management statistics are absent until the broker publishes the queue's first sample.
     // Absence is pending observation; it never stands for an empty queue.
     messages: Option<usize>,
+    messages_ready: Option<usize>,
     messages_unacknowledged: Option<usize>,
     consumer_details: Option<Vec<ConsumerState>>,
 }
@@ -36,6 +37,7 @@ struct ConsumerState {
 pub(crate) enum QueueExpectation {
     Consumer { ack_required: bool, prefetch: u16 },
     Unacknowledged(usize),
+    ReadyAndUnacknowledged { ready: usize, unacknowledged: usize },
     Outstanding(usize),
 }
 
@@ -53,6 +55,13 @@ impl QueueExpectation {
                     })
             }),
             Self::Unacknowledged(expected) => state.messages_unacknowledged == Some(*expected),
+            Self::ReadyAndUnacknowledged {
+                ready,
+                unacknowledged,
+            } => {
+                state.messages_ready == Some(*ready)
+                    && state.messages_unacknowledged == Some(*unacknowledged)
+            }
             Self::Outstanding(expected) => state.messages == Some(*expected),
         }
     }

@@ -290,30 +290,46 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
     assert_eq!(
         declaration.bounds.buffers[1].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("max_message_size"),
+            capacity: BufferCapacity::client(
+                &nervix_connector_rabbitmq_declarations::MAX_MESSAGE_SIZE,
+                crate::BufferLimitUnit::Bytes,
+                crate::BufferLimitScope::PerMessage
+            ),
             overflow: BufferOverflow::DropAndCount,
         }
+    );
+    const NO_ACK_LIMIT: BufferCapacity = BufferCapacity::client(
+        &nervix_connector_rabbitmq_declarations::NO_ACK_BUFFER_MESSAGES,
+        crate::BufferLimitUnit::Messages,
+        crate::BufferLimitScope::PerOwner,
     );
     assert_eq!(
         declaration.bounds.buffers[2].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting(
-                "no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; ACK \
-                 PARALLEL MAX otherwise"
-            ),
+            capacity: BufferCapacity::DeliveryMessages {
+                description: "no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK \
+                              SEQUENTIAL; ACK PARALLEL MAX otherwise",
+                no_ack: &NO_ACK_LIMIT,
+            },
             overflow: BufferOverflow::Backpressure,
         }
     );
     assert_eq!(
         declaration.bounds.buffers[3].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting(
-                "1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535",
-            ),
+            capacity: BufferCapacity::DeliveryMessages {
+                description: "1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at \
+                              most 65,535",
+                no_ack: &BufferCapacity::Items {
+                    count: 1,
+                    unit: crate::BufferLimitUnit::Messages,
+                    detail: "delivery",
+                },
+            },
             overflow: BufferOverflow::Backpressure,
         }
     );
-    assert_eq!(declaration.bounds.waits.len(), 4);
+    assert_eq!(declaration.bounds.waits.len(), 5);
     assert_eq!(
         declaration.bounds.waits[0].bound,
         WaitBound::Clause("BATCH TIMEOUT")
@@ -334,6 +350,13 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
     );
     assert_eq!(
         declaration.bounds.waits[3].bound,
+        WaitBound::Key {
+            key: ClientConfigKey::CONNECT_TIMEOUT,
+            omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
+        }
+    );
+    assert_eq!(
+        declaration.bounds.waits[4].bound,
         WaitBound::Driver("twice the negotiated heartbeat")
     );
     assert_eq!(
@@ -445,7 +468,12 @@ fn assert_emitter_buffers(bounds: DeclaredBounds) {
     assert_eq!(
         bounds.buffers[2].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
+            capacity: BufferCapacity::Acknowledgements {
+                description: "ACK PARALLEL MAX, 1 under ACK SEQUENTIAL",
+                unit: crate::BufferLimitUnit::Messages,
+                scope: crate::BufferLimitScope::PerOwner,
+                additional: 0
+            },
             overflow: BufferOverflow::Backpressure,
         }
     );

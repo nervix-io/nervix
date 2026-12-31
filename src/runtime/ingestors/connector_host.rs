@@ -236,6 +236,18 @@ impl IngestorHostServices for RuntimeIngestorConnectorServices {
         Some(counted.line(HeldMemoryHolder::Ingest))
     }
 
+    fn topic_partition_consumers(&self) -> Option<nervix_connector::BufferOwnerTally> {
+        let status = self.status();
+        let observation = &status.topic_partition_consumers;
+        if let Some(tally) = observation.get() {
+            return Some(tally.clone());
+        }
+        observation
+            .set(nervix_connector::BufferOwnerTally::default())
+            .discarded("a racing connector already published the tally for this unit");
+        observation.get().cloned()
+    }
+
     fn dns(&self) -> Option<DnsResolver> {
         self.runtime.dns().cloned()
     }

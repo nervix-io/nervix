@@ -1428,6 +1428,14 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "RATE LIMIT PAUSE RETURN"
+entity = "RABBITMQ QUEUE INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A RabbitMQ ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every message once" },
+  { feature = "tests/features/runtime/ingestor_rate_limit.feature", scenario = "A RabbitMQ ingestor honors a measured bytes PAUSE clause without losing or throttling messages" },
+]
+
+[[capability]]
 capability = "metadata.app_id"
 entity = "RABBITMQ QUEUE INGESTOR"
 scenarios = [

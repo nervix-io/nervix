@@ -279,7 +279,13 @@ fn every_pulsar_connection_reads_a_frame_only_within_its_clients_own_limit() {
         assert_eq!(
             frame.bound,
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(PULSAR_MAX_MESSAGE_SIZE_KEY),
+                capacity: BufferCapacity::ClientLimit {
+                    key: &nervix_connector_pulsar_declarations::MAX_MESSAGE_SIZE,
+                    unit: crate::BufferLimitUnit::Bytes,
+                    driver_default: None,
+                    scope: crate::BufferLimitScope::PerFrame,
+                    overhead: 10 * 1024,
+                },
                 overflow: BufferOverflow::StopClient,
             }
         );

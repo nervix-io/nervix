@@ -31,6 +31,7 @@ mod materialized;
 mod page;
 mod progress;
 mod restored;
+mod wasm;
 
 #[cfg(test)]
 mod cost_tests;
@@ -177,8 +178,16 @@ impl Runtime {
                     self.read_held_table(executor, read, processor, *section, &branches, progress)
                         .await
                 }
+                (ModelKind::WasmProcessor, ProcessorStateSection::Header) => {
+                    self.read_wasm_header_table(executor, read, processor, &branches, progress)
+                        .await
+                }
                 _ => Err(Report::new(ProcessorStatePageError::NoSuchTable)),
             },
+            StateTableRef::WasmTable { processor, table } => {
+                self.read_wasm_guest_table(executor, read, processor, table, &branches, progress)
+                    .await
+            }
         }
     }
 }

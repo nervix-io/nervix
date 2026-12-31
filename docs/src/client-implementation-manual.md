@@ -1539,7 +1539,7 @@ each suite holds only the fatal kind and its exception class.
 | Reading cluster nodes: memory room and physical memory | The corpus frame `server_command_nodes.nxsm`, whose readings the same four readers print with their run, time, limits and control groups, each figure as a value or its reason, beside a node without a reading, and whose records they print with GPUs that have memory of their own, are divided into partitions and use the server's RAM; `the_projection_lists_each_physical_memory_of_a_server_once` and `bolero_node_inspection_preserves_every_committed_and_observed_fact` in `nervix-client-wire`; every host suite's cluster test that a node's server lists `host` first and that its reading names a run and a room, which the Python and Ruby suites hold to the run of the node's record and to what Data leaves |
 | [Reading a state change report](#reading-a-state-change-report) | The corpus frames `server_command_state_change.nxsm`, `server_command_state_change_applied.nxsm`, `server_command_state_change_full_list.nxsm` and `server_command_state_change_unparametrized.nxsm`, whose partitions, counts, causes and failed branches the Rust, Go, Node.js and Bun readers print; `bolero_state_change_reports_keep_every_partition_count_and_failed_branch` in `nervix-client-wire` and the refusals of its malformed forms; `bolero_state_change_views_preserve_complete_reports` in `nervix-client-host`; every host suite's cluster test of a change in which one branch failed, one that `CANCEL AFTER 0s` cancelled, one that applied and an update whose `SET` list failed on one record, on one and three nodes; `A delete that is called off half way reports what it finished and leaves exactly the rest across <cluster_size> nodes` in `state_table_changes.feature`, whose CLI run exits with status 1 and prints both partitions, and `The web console shows what a delete did in each partition across <cluster_size> nodes` there; `A record its SET list fails on stays as it is and is reported while the others change, across <cluster_size> nodes` in `state_table_updates.feature`; `a_state_change_that_stopped_part_way_fails_the_run_and_shows_every_partition` in the CLI and `a_state_change_that_stopped_part_way_shows_every_partition` in the web console, which render an outcome with such a report and claim no missing cause |
 | [Reading memory warnings](#reading-memory-warnings) | The corpus frame `server_command_memory_warnings.nxsm`, whose servers, rooms, graph nodes and parametrizers the Rust, Go, Node.js and Bun readers print, and `server_command_restore.nxsm`, which carries the warnings of one restored domain; `bolero_memory_plans_and_warnings_keep_every_part` in `nervix-client-wire` and the refusals of malformed plans; `bolero_memory_warning_views_show_every_warning` in `nervix-client-host`; every host suite's cluster test of a relay whose request fits no server and of an ingestor whose topic has not reported its partitions, on one and three nodes; `memory_planning.feature` for the same warnings in the text of the command |
-| [Reading a domain's memory](#reading-a-domains-memory) | The corpus frame `server_command_domain_memory.nxsm`, whose plans, parametrizers, servers, memories, graph nodes, limits and buffers the Rust, Go, Node.js and Bun readers print; `client-wire-domain-memory`, the property that keeps every part of a generated report, and `client-wire-domain-memory-malformed`, which holds the refusals to altered ones; `bolero_domain_memory_views_show_the_whole_report` in `nervix-client-host`, with its counterparts that read the same facts back through the C ABI, Python and Java, and the embedded Ruby test; every host suite's cluster test of a window that asks for memory and limits its state, a reorderer that keeps two rows and an emitter with a buffer nobody measures, on one and three nodes; `domain_memory.feature` for the same report in the text of the command and in Prometheus, with a server that goes away and comes back |
+| [Reading a domain's memory](#reading-a-domains-memory) | The corpus frame `server_command_domain_memory.nxsm`, whose plans, parametrizers, servers, memories, graph nodes and limits the Rust, Go, Node.js and Bun readers print, along with each connector buffer's accounting state, owner, optional owner count, shared client and configured limits with units and scopes; `client-wire-domain-memory`, the property that keeps every part of a generated report, and `client-wire-domain-memory-malformed`, which holds the refusals to altered ones; `bolero_domain_memory_views_show_the_whole_report` in `nervix-client-host`, with its counterparts that read the same facts back through the C ABI, Python and Java, and the embedded Ruby test; every host suite's cluster test of a window that asks for memory and limits its state, a reorderer that keeps two rows and an emitter with a buffer nobody measures, on one and three nodes; `domain_memory.feature` for the same report in the text of the command and in Prometheus, with a server that goes away and comes back |
 | C-10, E-3, D-5: a statement that changes state rows whose answer was lost | `a_delete_of_state_rows_whose_answer_was_lost_runs_again`, `an_update_of_state_rows_whose_answer_was_lost_is_not_sent_again`, `an_update_of_state_rows_whose_answer_leaves_it_unknown_is_not_sent_again` and `an_update_of_state_rows_that_no_session_took_is_sent_on_the_next_one` in `nervix-client-core`, against scripted gRPC sessions; `an_update_the_server_may_have_received_is_reported_and_not_sent_again`, `an_update_whose_answer_leaves_it_unknown_is_reported_and_not_sent_again`, `an_update_the_server_never_received_waits_for_the_next_connection` and `an_update_answered_against_the_session_contract_is_reported_and_not_sent_again` in the web console; `a_state_change_whose_answer_was_lost_is_told_to_look_and_not_to_recover` in the CLI |
 
 The [client representation properties](https://github.com/nervix-io/nervix/blob/main/tests/client-representation-coverage.md)
@@ -1960,30 +1960,12 @@ identity and followed by the one terminal outcome. Its report prints each part w
 so a reader that drops a part, files one under another request, or takes one for the answer does
 not reproduce it.
 
-A `SHOW WASM PROCESSOR ... STATE` read sends `WasmStateRecord` replies before the terminal
-command outcome. Clients MUST keep the request open through those records and apply them in order.
-Each branch belongs to the preceding unit and has a continuation that can be saved as soon as the
-record arrives. A completed read supplies complete counts and may be folded into the typed page.
-On an interruption, keep the records the reader received. Once a streaming caller has received a
-record, it uses the continuation to resume rather than automatically replaying the command.
-
-Clients MUST decode the read's `WasmStateBinding` and every unit's `WasmUnitStateFacts` into typed values:
-the default generation, the latest reset with its request reference, scope union, phase, reason,
-generation and readiness, the complete entry, checkpoint and recovery-outcome counts, the unit's
-newest published, persisted and replica revisions, and every returned branch entry in order with its
-optional fingerprint, checkpoint, recovery and guest-state description. A checkpoint holds its
-generation, its optional published and persisted revisions, every assigned replica in schedule order
-with the revision it reported, if any, and whether the latest save failed. An absent revision means
-that nothing reached that copy yet; clients MUST NOT show it as zero. A description holds the
-restored generation and optional revision, and either the sections with their
-names, fields and row counts or the failed render's stage and diagnostic. Guest state is always
-sensitive: clients MUST present every guest section field as withheld and MUST NOT expect a value.
-Clients MUST refuse a zero generation or revision, an unordered or stateless entry, more returned
-entries than the complete count, a description beside no checkpoint, a guest section field that is
-not sensitive, and undeclared enum values or union members, as for every other table. An
-absent fingerprint is the unparametrized execution, never an empty or zero fingerprint. Resume a WASM
-continuation with the same domain, processor and selector; a refused resume starts a new read, and
-entries of the abandoned sequence are not combined with the new one.
+A `SHOW WASM PROCESSOR ... STATE <table>` read uses the same flat `StateTablePage` reply on
+`CommandOutcome` as every other `SHOW ... STATE` statement. Clients MUST also decode the optional
+`branch_failures` vector on `StateTablePage` into typed values (optional 32-byte
+`branch_fingerprint`, typed `StateTableBranchFailureReason`, and optional non-empty `detail`),
+refusing unknown enum values and empty `detail` strings. An absent `branch_fingerprint` identifies
+the unparametrized execution, never an empty or zero fingerprint.
 
 Inferencer inspections use that same contract. Clients preserve the `header` table's metadata and
 the `state` table, one row per branch with one column per state schema field, typed as the schema

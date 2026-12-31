@@ -33,6 +33,7 @@ table ProcessorField {
   name:string (required);
   type:ProcessorType (required);
   optional:bool;
+  sensitive:bool;
 }
 
 table ProcessorSchema {
@@ -106,16 +107,31 @@ table GuestSnapshot {
   application_state:[ubyte] (required);
 }
 
-// One section of a guest's state description: the schema names the section and its columns, and
-// the Arrow IPC stream holds exactly one batch of rows in exactly those types.
-table StateSection {
+// One state table a guest declares: its schema names the table and its columns (with type,
+// nullability and sensitivity), and its flags say which change statements the table accepts.
+table StateTableDeclaration {
   schema:ProcessorSchema (required);
-  arrow_ipc_batch:[ubyte] (required);
+  allows_delete:bool;
+  allows_update:bool;
 }
 
-// What a guest describes of its state for a state inspection, in the guest's order of sections.
-table StateDescription {
-  sections:[StateSection] (required);
+// The state tables a guest module declares, fixed for a module version.
+table StateTablesDeclaration {
+  tables:[StateTableDeclaration] (required);
+}
+
+// One bounded scan step the host asks a guest for on a scratch instance.
+table StateScanRequest {
+  table_name:string (required);
+  position:[ubyte];
+  max_rows:uint;
+}
+
+// One Arrow IPC batch of rows from a guest state table, with the guest's opaque next position or
+// absent when the scan reached the end of the table.
+table StateScanReply {
+  arrow_ipc_batch:[ubyte] (required);
+  next_position:[ubyte];
 }
 
 union MessagePayload {
@@ -123,7 +139,9 @@ union MessagePayload {
   InputEnvelope,
   OutputEnvelope,
   GuestSnapshot,
-  StateDescription
+  StateTablesDeclaration,
+  StateScanRequest,
+  StateScanReply
 }
 
 table Message {

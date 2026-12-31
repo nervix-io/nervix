@@ -422,6 +422,7 @@ const ICEBERG_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("staged_records"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::NoData,
             holds: "records staged on disk until a commit",
             bound: BufferBound::Bounded {
@@ -431,6 +432,7 @@ const ICEBERG_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("data_file_writer"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "rows a commit has read back from disk, laid out as the table's columns and \
                     encoded into the row group of the data file being written",

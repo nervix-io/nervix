@@ -5,7 +5,9 @@ tokens and control files are the ones the scenario makes: snowflake-appends-self
 scenario's own function and names their directory in CHAOS_SNOWFLAKE_DIR.
 """
 
+import base64
 import gzip
+import hashlib
 import http.client
 import http.server
 import json
@@ -146,7 +148,10 @@ class Front:
              "--certificate", str(IDENTITY / "front.pem"), "--key", str(IDENTITY / "front-key.pem"),
              "--service-host", "127.0.0.1", "--service-port", str(service_port),
              "--database", "CHAOS", "--schema", "APPENDS", "--table", "Readings", "--table", "Archive",
-             "--tokens", str(IDENTITY / "tokens"), "--control", str(control)],
+             "--tokens", str(IDENTITY / "tokens"),
+             "--public-keys", str(IDENTITY / "keys"),
+             "--subject", "CHAOS-APPENDS.CHAOS_WRITER",
+             "--control", str(control)],
             stdout=subprocess.PIPE, text=True)
         self.port = json.loads(self.process.stdout.readline())["port"]
         self.lines = []
@@ -177,8 +182,9 @@ class Front:
 class Connection:
     """A node's way to the front: it trusts the run's CA alone and asks for the front by its name."""
 
-    def __init__(self, front, presented):
+    def __init__(self, front, presented, token_type="PROGRAMMATIC_ACCESS_TOKEN"):
         self.presented = presented
+        self.token_type = token_type
         context = ssl.create_default_context(cafile=str(IDENTITY / "ca.pem"))
         # Newer releases of Python check this strictly by default, the run's own image among them.
         context.verify_flags |= ssl.VERIFY_X509_STRICT
@@ -192,13 +198,37 @@ class Connection:
             method, path, body=None if body is None else json.dumps(body),
             headers={"Authorization": f"Bearer {self.presented}", "Accept": "application/json",
                      "Accept-Encoding": "gzip", "Content-Type": "application/json",
-                     "X-Snowflake-Authorization-Token-Type": "PROGRAMMATIC_ACCESS_TOKEN",
+                     "X-Snowflake-Authorization-Token-Type": self.token_type,
                      "User-Agent": "nervix/self-test", "X-Not-For-The-Service": "1"})
         response = self.connection.getresponse()
         return response.status, response.headers, response.read()
 
     def close(self):
         self.connection.close()
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def sign_rs256_jwt(key_name: str, *, subject="CHAOS-APPENDS.CHAOS_WRITER", alg="RS256",
+                   iat=None, exp=None, tamper_sig=False) -> str:
+    now = int(time.time())
+    iat = now if iat is None else iat
+    exp = iat + 60 if exp is None else exp
+    spki = (IDENTITY / "keys" / f"{key_name}.spki.der").read_bytes()
+    fp = base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii")
+    header = b64url(json.dumps({"alg": alg, "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+    payload = b64url(json.dumps({"iss": f"{subject}.SHA256:{fp}", "sub": subject,
+                                 "iat": iat, "exp": exp}, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{header}.{payload}".encode("ascii")
+    sig = subprocess.check_output(
+        ["openssl", "dgst", "-sha256", "-sign", str(IDENTITY / "keys" / f"{key_name}.p8")],
+        input=signing_input,
+    )
+    if tamper_sig:
+        sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
+    return f"{header}.{payload}.{b64url(sig)}"
 
 
 def insert(table="Readings"):
@@ -235,8 +265,8 @@ class FrontTest(unittest.TestCase):
         self.front = Front(self.service.server_port, self.control)
         self.addCleanup(self.front.stop)
 
-    def connect(self, presented=None):
-        connection = Connection(self.front, presented or token("first"))
+    def connect(self, presented=None, token_type="PROGRAMMATIC_ACCESS_TOKEN"):
+        connection = Connection(self.front, presented or token("first"), token_type=token_type)
         self.addCleanup(connection.close)
         return connection
 
@@ -363,6 +393,38 @@ class FrontTest(unittest.TestCase):
             self.assertEqual((line["token"], line["status"], line["appended_rows"]), (name, 401, None))
         self.assertEqual(self.service.requests, [])
         self.assertEqual(self.submit(connection=self.connect(token("second")))[1][0], 202)
+
+    def test_keypair_jwt_verifies_rs256_signatures_rotation_and_rejects_bad_tokens(self):
+        jwt_first = sign_rs256_jwt("first")
+        jwt_second = sign_rs256_jwt("second")
+        self.assertEqual(self.submit(connection=self.connect(jwt_first, "KEYPAIR_JWT"))[1][0], 202)
+        self.assertEqual(self.submit(connection=self.connect(jwt_second, "KEYPAIR_JWT"))[1][0], 202)
+        # Revoke first key: first is now refused with 390144, second still works.
+        accepted = self.control / "accepted-tokens.next"
+        accepted.write_text("second\n", encoding="ascii")
+        accepted.replace(self.control / "accepted-tokens")
+        status, _, body = self.submit(connection=self.connect(jwt_first, "KEYPAIR_JWT"))[1]
+        self.assertEqual((status, json.loads(body)["code"]), (401, "390144"))
+        # Tampered signature, expired token, wrong algorithm, wrong subject all fail with 390144.
+        now = int(time.time())
+        for bad_jwt in (
+            sign_rs256_jwt("second", tamper_sig=True),
+            sign_rs256_jwt("second", iat=now - 120, exp=now - 60),
+            sign_rs256_jwt("second", alg="HS256"),
+            sign_rs256_jwt("second", subject="OTHER.USER"),
+        ):
+            status, _, body = self.submit(connection=self.connect(bad_jwt, "KEYPAIR_JWT"))[1]
+            self.assertEqual((status, json.loads(body)["code"]), (401, "390144"))
+        self.assertEqual(self.submit(connection=self.connect(jwt_second, "KEYPAIR_JWT"))[1][0], 202)
+        lines = self.front.ledger(8)
+        self.assertEqual([(line["token"], line["status"]) for line in lines],
+                         [("first", 202), ("second", 202), ("first", 401),
+                          (None, 401), (None, 401), (None, 401), (None, 401), ("second", 202)])
+        # Neither JWT strings nor private key lines ever reach the ledger.
+        ledger_text = "".join(self.front.lines)
+        self.assertNotIn(jwt_first, ledger_text)
+        self.assertNotIn(jwt_second, ledger_text)
+        self.assertNotIn("BEGIN PRIVATE KEY", ledger_text)
 
     def test_a_slow_insert_runs_for_two_seconds_after_the_service_applied_it(self):
         (self.control / "slow-inserts").touch()

@@ -48,6 +48,23 @@ func hostTimeoutAfterNanos(delayNanos int64) int64
 //go:wasmimport env nervix_request_state_reset
 func hostRequestStateReset() int32
 
+// Nervix calls only the nervix_* exports and never calls TinyGo's _initialize reactor entry point.
+// Linking to runtime.wasmEntryReactor initializes TinyGo's heapStart/heapEnd/heapptr and package
+// initializers once before the first heap allocation, preventing the first allocation from landing
+// at address 0 (which Go treats as a nil pointer).
+//
+//go:linkname wasmEntryReactor _initialize
+func wasmEntryReactor()
+
+var runtimeInitialized bool
+
+func ensureRuntimeInitialized() {
+	if !runtimeInitialized {
+		runtimeInitialized = true
+		wasmEntryReactor()
+	}
+}
+
 var fixedBuffer [maxGuestBufferBytes]byte
 var buffer []byte
 var initMetadata []byte
@@ -149,6 +166,7 @@ func nervixClearGlobalError() int32 {
 
 //export nervix_alloc
 func nervixAlloc(size int32) int32 {
+	ensureRuntimeInitialized()
 	if size < 0 {
 		return errInvalidSize
 	}
@@ -342,17 +360,47 @@ func nervixResetState() int32 {
 	return success
 }
 
-// nervix_describe_state describes this guest's state for an operator's state inspection. The
-// sketch describes no state, which the ABI reports as a zero size with nothing written; a guest
-// that describes its state writes a StateDescription message into the buffer and returns its
-// size, as the Rust SDK's Processor::describe_state does.
+// nervix_state_tables declares the state tables this guest exposes for inspection.
+// The declaration is fixed per module version and read on a scratch instance before a statement
+// referencing the module commits.
 //
-//export nervix_describe_state
-func nervixDescribeState() int32 {
+//export nervix_state_tables
+func nervixStateTables() int32 {
+	ensureRuntimeInitialized()
+	encoded := encodeProgressStateTablesDeclaration()
+	buffer = append(buffer[:0], encoded...)
+	return int32(len(buffer))
+}
+
+// nervix_scan_state_table scans rows of one declared state table on a scratch instance restored
+// from the branch's newest saved state in memory.
+//
+//export nervix_scan_state_table
+func nervixScanStateTable(ptr int32, size int32) int32 {
 	if !initialized {
 		return errNotInitialized
 	}
-	return 0
+	data, code := readBufferRange(ptr, size)
+	if code != success {
+		return code
+	}
+	request, ok := decodeStateScanRequest(data)
+	if !ok {
+		setGlobalError("invalid state scan request")
+		return errEnvelope
+	}
+	if request.Table != "progress" {
+		setGlobalError("state table '" + request.Table + "' is not declared by this processor")
+		return errEnvelope
+	}
+	var values []uint64
+	if !request.HasPosition && request.MaxRows > 0 {
+		values = []uint64{processedRows}
+	}
+	batch := tinyipc.EncodeUint64Column("processed_rows", values)
+	encoded := encodeStateScanReply(batch, nil)
+	buffer = append(buffer[:0], encoded...)
+	return int32(len(buffer))
 }
 
 func setGlobalError(reason string) {
