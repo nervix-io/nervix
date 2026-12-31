@@ -214,6 +214,8 @@ pub(crate) enum ConnectorDeclarationIssue {
     DuplicateLabel { key: String },
     #[error("VALUES requires key '{key}'")]
     MissingRequiredValue { key: &'static str },
+    #[error("VALUES key '{key}' requires an expression that cannot produce null")]
+    NullableDocumentValue { key: &'static str },
     #[error("Prometheus metric HELP must not be empty")]
     EmptyPrometheusHelp,
     #[error("invalid Prometheus label name '{key}'")]
