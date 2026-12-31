@@ -6103,10 +6103,10 @@ paced offers publish the lifecycle to the replicas on their own cadence. A repli
 between gets it, because the replicas take the claimed key's state only once a lifecycle names the
 key. The wait for the replicas, which begins after the save, marks the claimed branch in the unit's
 [catalog](#replica-catch-up), and the offer of that change has the replicas ask within one
-publication interval. No such change follows a forget that settles a claim, so a save for one [asks
-for that offer itself](#confirming-a-forget). A snapshot, an offer or a [save on
-request](#saves-on-request) that stores a lifecycle naming the key settles its claim just as well. A
-running WASM reset holds the save back, as it does the snapshots.
+publication interval. After a save for a forget that settles a claim, no such change is sure to
+follow, so that save [asks for the offer itself](#confirming-a-forget). A snapshot, an offer or a
+[save on request](#saves-on-request) that stores a lifecycle naming the key settles its claim just
+as well. A running WASM reset holds the save back, as it does the snapshots.
 
 A later history of the same owner can begin while the save waits for its place. The lifecycle the
 node holds goes on into that history, and the one the save brings follows it there. Left in the
@@ -6326,7 +6326,7 @@ the claimant asks that key's former holder to forget it.
   The unit decides as the save starts whether its replicas may have the lifecycle, because that one
   leaves out every key dropped until then. While they may not, the removal waits for the next save
   that they may have, as it does when its own save failed. A key whose branch ended in the unit for
-  good keeps no other removal back: no claimant asks to have that key forgotten. A lifecycle that is
+  good, and which no claimant asked it to forget, keeps no other removal back. A lifecycle that is
   too large for a save beside the loop waits for the periodic snapshot in its own time when only
   forgets wait for it.
 - **A materialized relay's** checkpoint writer stores the records when it is asked to. For a forget

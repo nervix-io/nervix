@@ -1170,9 +1170,9 @@ impl HoldingsTracker {
     /// confirm that revision or a newer one.
     ///
     /// Any other key that is gone by now ended here for good, and leaves with the next
-    /// [`Self::retain`]. No claimant asks this unit to forget such a key. So if its removal waited
-    /// like that of a forgotten one, nothing would ever let the replicas hear of either before the
-    /// unit's next regular save.
+    /// [`Self::retain`]. No claimant has asked this unit to forget it. If its removal waited like
+    /// that of a forgotten key, only such a request would let the replicas hear of either before the
+    /// unit's next regular save, and none may ever come.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the owner names the keys of one forget, and its predicate \
@@ -2347,9 +2347,9 @@ mod tests {
     }
 
     /// A branch can end for good and its unit look for such branches only later. A key forgotten
-    /// in between is told to the replicas on its own terms: nobody ever asks the unit to forget the
-    /// other key, so waiting for that would keep the forgotten one from the replicas as well. The
-    /// key that ended leaves with the unit's next look.
+    /// in between is told to the replicas on its own terms: nobody may ever ask the unit to forget
+    /// the other key, and waiting for that would keep the forgotten one from the replicas as well.
+    /// The key that ended leaves with the unit's next look.
     #[test]
     fn a_branch_that_ended_for_good_holds_no_forgotten_key_back_from_the_replicas() {
         let runtime = Runtime::new();

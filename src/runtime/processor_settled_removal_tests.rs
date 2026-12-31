@@ -19,9 +19,9 @@
 
 use nervix_interconnect::{
     BranchCheckpointCursor, ControlEnvelope, Envelope, IncomingEnvelopes,
-    PartitionForgetConfirmation, Transport,
+    PartitionForgetConfirmation, ReplicaReadiness, StateReplicaReadiness, Transport,
 };
-use nervix_models::ClusterNodeName;
+use nervix_models::{ClusterNodeIncarnation, ClusterNodeName};
 
 use super::{
     super::replica_confirmation::{HISTORY, LOCAL},
@@ -29,11 +29,17 @@ use super::{
 };
 use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
-    runtime::test_fixtures::{attach_loopback_cluster_over, connect_transports},
+    runtime::{
+        ReadinessSwitch,
+        test_fixtures::{attach_loopback_cluster_over, connect_transports},
+    },
 };
 
 /// The node that keeps a copy of the holder's state.
 const REPLICA: &str = "node-2";
+
+/// The run of that node, which it names with each word about whether it takes offers.
+const REPLICA_RUN: ClusterNodeIncarnation = ClusterNodeIncarnation::new(1);
 
 /// What the holder's node tells the replica's about the holder's branches.
 #[derive(Debug)]
@@ -161,6 +167,56 @@ impl ReplicatedHolder {
         .expect("the replica's node is offered the list the holder saved for a settled forget")
     }
 
+    /// Waits until the holder's node stored a list later than `earlier`, and returns its revision.
+    async fn stores_a_list_after(&self, earlier: Option<u64>) -> u64 {
+        let unit = &self.holder.unit;
+        timeout(WAIT, async {
+            loop {
+                if let Some(stored) = unit.stored_revision()
+                    && Some(stored) > earlier
+                {
+                    return stored;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the holder's node stores the list that a forget waits for")
+    }
+
+    /// The replica's node takes no offers of the holder's branches for now.
+    fn replica_takes_no_offers(&self) {
+        let unit = &self.holder.unit;
+        let lifecycle = unit
+            .runtime
+            .branch_lifecycle(&unit.lifecycle_placement())
+            .expect("the running holder has a list");
+        let said = ReadinessSwitch {
+            incarnation: REPLICA_RUN,
+            counter: 1,
+        };
+        let replica = named::<ClusterNodeName>(REPLICA);
+        lifecycle
+            .replication()
+            .replica_not_ready(&replica, said, || Some(REPLICA_RUN));
+        let replicas = BTreeSet::from([replica]);
+        assert!(lifecycle.replication().ready_replicas(&replicas).is_empty());
+    }
+
+    /// The replica's node tells the holder's that it takes them again.
+    fn replica_takes_offers_again(&self) {
+        let unit = &self.holder.unit;
+        unit.runtime.handle_state_replica_readiness(
+            &named::<ClusterNodeName>(REPLICA),
+            StateReplicaReadiness {
+                placement: unit.lifecycle_placement().to_remote(),
+                readiness: ReplicaReadiness::Ready,
+                incarnation: REPLICA_RUN,
+                counter: 2,
+            },
+        );
+    }
+
     /// The replica answers that it stored the holder's list of `revision`.
     fn replica_stored_list(&self, revision: u64) {
         let unit = &self.holder.unit;
@@ -273,6 +329,34 @@ async fn a_replica_hears_of_a_removal_that_settles_long_after_the_branch_ended()
     nodes.stop().await;
 }
 
+/// A replica can take no offers for a while. The save for a settled forget has nobody to tell then,
+/// and the forget waits for as long as the replica does. Once it takes offers again, the holder's
+/// node offers it the list which that save stored. The holder saves nothing more for it.
+#[nervix_primitives::test]
+async fn a_replica_that_took_no_offers_hears_of_a_settled_removal_once_it_takes_them_again() {
+    let mut nodes = ReplicatedHolder::start().await;
+    let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
+    let before = nodes.holder.unit.stored_revision();
+
+    nodes.replica_takes_no_offers();
+    let forgotten = nodes.holder.forget(&[&beta]);
+    let removal = nodes.stores_a_list_after(before).await;
+    assert_eq!(nodes.holder.unit.stored(), named_branches(&[&zeta, &gamma]));
+    assert!(!forgotten.is_finished());
+    assert_eq!(nodes.holder.unit.counts(), holding(2));
+
+    nodes.replica_takes_offers_again();
+    assert_eq!(nodes.hears_of_a_list_after(before).await, removal);
+    nodes.replica_stored_list(removal);
+    assert_eq!(
+        answer_of(forgotten).await,
+        Ok(PartitionTransitionAnswer::Forgotten)
+    );
+    assert_eq!(nodes.holder.unit.stored_revision(), Some(removal));
+    assert_eq!(nodes.holder.unit.counts(), holding(1));
+    nodes.stop().await;
+}
+
 /// One list names every branch, so a settled removal is withheld while another key's claimant may
 /// lack a replica that has the key. The replicas are offered both removals once that key's claim
 /// has settled too.
@@ -332,7 +416,7 @@ async fn a_settled_removal_is_withheld_with_a_key_given_up_before_its_save_start
 
 /// A branch that the holder has outside its partition can end for good, for example because it
 /// expired, while a forget waits for its save. The holder looks for such branches only once nothing
-/// waits, and no claimant ever asks it to forget their keys. So another removal that settles in
+/// waits, and no claimant has asked it to forget their keys. So another removal that settles in
 /// between does not wait for them, and the replicas are offered the list that leaves out all of
 /// these keys.
 #[nervix_primitives::test]
