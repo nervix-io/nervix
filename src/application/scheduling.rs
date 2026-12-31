@@ -282,10 +282,22 @@ impl SessionServiceImpl {
                     return command_error(format!("cannot resolve domain '{domain}': {error:#}"));
                 }
             };
+            let schedulable_set = cluster_nodes.iter().cloned().collect::<BTreeSet<_>>();
+            let targets =
+                match UnitTargets::of_graph(&graph, &domain, planning.records(), schedulable_set) {
+                    Ok(targets) => targets,
+                    Err(error) => {
+                        return command_error(format!(
+                            "cannot judge node rules for domain '{}': {error:#}",
+                            domain.as_str()
+                        ));
+                    }
+                };
             Self::merge_existing_schedule_data(
                 &mut schedule,
                 inputs.scheduled(),
                 preservable_nodes,
+                &targets,
             );
             let change = inputs.placement_change(Some(&schedule));
             if let Err(error) = self.validate_domain_reads(&change.reads) {

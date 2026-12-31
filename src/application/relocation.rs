@@ -556,6 +556,13 @@ impl SessionServiceImpl {
                 planning.records(),
             )
             .change_context(RelocationError::Graph)?;
+        let targets = super::scheduling::UnitTargets::of_graph(
+            &graph,
+            domain,
+            planning.records(),
+            schedulable_nodes.clone(),
+        )
+        .change_context(RelocationError::Graph)?;
         let planned = (!moved.is_empty()).then(|| {
             planned_relocation_schedule(
                 current,
@@ -564,8 +571,8 @@ impl SessionServiceImpl {
                 &moved,
                 usize::try_from(self.cluster_parameters().replica_count())
                     .assured("the committed count fits a supported target"),
-                &schedulable_nodes,
                 &live_nodes,
+                &targets,
             )
         });
         if let Some(planned) = &planned {
@@ -767,9 +774,10 @@ fn planned_relocation_schedule(
     destination: &ClusterNodeName,
     moved: &[NodeUnitRef],
     replica_count: usize,
-    schedulable_nodes: &BTreeSet<ClusterNodeName>,
     live_nodes: &BTreeSet<ClusterNodeName>,
+    targets: &super::scheduling::UnitTargets,
 ) -> ScheduledDomain {
+    let schedulable_nodes = targets.schedulable();
     let mut planned = current.clone();
     let ScheduledDomain {
         schedule,
@@ -793,13 +801,21 @@ fn planned_relocation_schedule(
         let mut candidates = Vec::new();
         if let Some(former_owner) = unit.execution_node()
             && schedulable_nodes.contains(former_owner)
+            && targets.admits_member_replica(&schedule.placement_groups, member, former_owner)
         {
             candidates.push(former_owner.clone());
         }
         candidates.extend(
             unit.replica_nodes()
                 .into_iter()
-                .filter(|replica| live_nodes.contains(*replica))
+                .filter(|replica| {
+                    live_nodes.contains(*replica)
+                        && targets.admits_member_replica(
+                            &schedule.placement_groups,
+                            member,
+                            replica,
+                        )
+                })
                 .cloned(),
         );
         if let Some(desired) = desired.placement.unit(member) {
@@ -807,7 +823,14 @@ fn planned_relocation_schedule(
                 desired
                     .assigned_nodes
                     .iter()
-                    .filter(|node| schedulable_nodes.contains(*node))
+                    .filter(|node| {
+                        schedulable_nodes.contains(*node)
+                            && targets.admits_member_replica(
+                                &schedule.placement_groups,
+                                member,
+                                node,
+                            )
+                    })
                     .cloned(),
             );
         }
@@ -1165,7 +1188,9 @@ mod tests {
             std::slice::from_ref(&moved),
             1,
             &live(&["node-1", "node-2", "node-3"]),
-            &live(&["node-1", "node-2", "node-3"]),
+            &crate::application::scheduling::UnitTargets::unconstrained(live(&[
+                "node-1", "node-2", "node-3",
+            ])),
         );
         let sibling = NodeUnitRef::new(moved.node.clone(), Unit::partition(1));
         assert_eq!(
@@ -1203,7 +1228,9 @@ mod tests {
             &[NodeUnitRef::new(member("route"), Unit::SINGLE)],
             1,
             &live(&["node-1", "node-2", "node-3"]),
-            &live(&["node-1", "node-2", "node-3"]),
+            &crate::application::scheduling::UnitTargets::unconstrained(live(&[
+                "node-1", "node-2", "node-3",
+            ])),
         );
         let node = planned.placement.of(&member("route"));
         assert_eq!(
@@ -1227,7 +1254,9 @@ mod tests {
             &[NodeUnitRef::new(member("route"), Unit::SINGLE)],
             0,
             &live(&["node-1", "node-2"]),
-            &live(&["node-1", "node-2"]),
+            &crate::application::scheduling::UnitTargets::unconstrained(live(&[
+                "node-1", "node-2",
+            ])),
         );
         let node = planned.placement.of(&member("route"));
         assert_eq!(node.single_unit().assigned_nodes, vec![node_name("node-2")]);

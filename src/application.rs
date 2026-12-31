@@ -1651,12 +1651,40 @@ impl Application {
                             {
                                 continue;
                             }
+                            let targets = match service_for_reconcile
+                                .committed_graph(&scheduled.schedule)
+                            {
+                                Ok(graph) => match crate::application::scheduling::UnitTargets::of_graph(
+                                    &graph,
+                                    domain,
+                                    &scheduling_records,
+                                    schedulable_node_set.clone(),
+                                ) {
+                                    Ok(targets) => targets,
+                                    Err(error) => {
+                                        warn!(
+                                            domain = domain.as_str(),
+                                            error = %format_args!("{error:#}"),
+                                            "failed to judge the domain's node rules"
+                                        );
+                                        continue;
+                                    }
+                                },
+                                Err(error) => {
+                                    warn!(
+                                        domain = domain.as_str(),
+                                        error = %format_args!("{error:#}"),
+                                        "failed to build the graph from committed Models"
+                                    );
+                                    continue;
+                                }
+                            };
                             let mut failover_schedule = scheduled.clone();
                             let failover_moves = SessionServiceImpl::failover_unavailable_scheduled_nodes(
                                 &mut failover_schedule,
                                 None,
                                 &live_voter_set,
-                                &crate::application::scheduling::UnitTargets::unconstrained(schedulable_node_set.clone()),
+                                &targets,
                             );
                             if failover_moves.is_empty() {
                                 continue;
@@ -1773,6 +1801,7 @@ impl Application {
                                     &mut schedule,
                                     Some(&failover_existing),
                                     &live_voters,
+                                    &targets,
                                 );
                                 if current == &schedule {
                                     continue;

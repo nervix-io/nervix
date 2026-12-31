@@ -28,7 +28,7 @@ use nervix_models::{ClusterNodeName, DomainName, NodeUnitRef, ScheduledDomain};
 use super::{
     super::{
         describe_output::format_placement_unit_nodes,
-        ownership_handoff::{AssignmentRelocation, DrainMove},
+        ownership_handoff::{AssignmentRelocation, DrainMove, RelocationTargets},
     },
     DrainUnmovedUnits, MovableUnit, SessionServiceImpl, UnitTargets,
 };
@@ -196,7 +196,10 @@ impl SessionServiceImpl {
                 group,
                 node_id,
                 live_nodes,
-                &group_targets,
+                RelocationTargets {
+                    nodes: &group_targets,
+                    former_owner_admitted: targets.admits_group_replica(&group.members, node_id),
+                },
                 AssignmentRelocation::Planned,
             ) {
                 return Some(NextDrainStep::Move(drain_move));
@@ -282,7 +285,10 @@ impl SessionServiceImpl {
                     desired_unit,
                     node_id,
                     live_nodes,
-                    unit_targets,
+                    RelocationTargets {
+                        nodes: unit_targets,
+                        former_owner_admitted: targets.admits_replica(&identity, node_id),
+                    },
                     AssignmentRelocation::Planned,
                 ) {
                     return Some(NextDrainStep::Move(drain_move));

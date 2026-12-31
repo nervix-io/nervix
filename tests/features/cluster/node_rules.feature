@@ -722,3 +722,73 @@ Feature: Node rules
       """
       CREATE PLACEMENT eu_required DOMAIN WIDE REQUIRE NODES WHERE tag('zone') IN ('eu', 'uk');
       """
+
+  # Adding a REQUIRE rule drops any live replica on a disallowed server, a replica server that
+  # restarts without the required tag loses its copy, and losing the sole admitted owner keeps the
+  # unit waiting instead of promoting a disallowed server.
+  Scenario: A REQUIRE rule drops disallowed live replicas and never promotes one when the owner stops
+    Given node-2 starts with node-tags = zone=eu
+    And node-3 starts with node-tags = zone=eu
+    And the production sticky scheduler is configured
+    And runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And a 3 node nervix cluster is started
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA payment ( tenant STRING, payment_id STRING );
+      CREATE SCHEMA payment_key ( payment_id STRING );
+      CREATE WIRE JSON SCHEMA payment_wire MODE STRICT ( tenant string, payment_id string );
+      CREATE WIRE JSON CODEC payment_codec FROM WIRE SCHEMA payment_wire TO SCHEMA payment;
+      CREATE RELAY raw_payments SCHEMA payment UNPARAMETRIZED;
+      CREATE RELAY unique_payments SCHEMA payment UNPARAMETRIZED;
+      CREATE VHOST edge require-replica-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/payments';
+      CREATE HTTP ENDPOINT INGESTOR payments_in
+        FROM ingress MODE ACK MAX 1 ACK TIMEOUT 30s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING payment_codec
+        TO raw_payments INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR ledger FROM raw_payments
+        DEDUPLICATE ON SCHEMA payment_key INHERIT payment_id MAX TIME 10m
+        UNPARAMETRIZED
+        TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "10s" node "node-1" eventually reports scheduled "deduplicator" "ledger" owner "node-1"
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE DEDUPLICATOR ledger ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then within "10s" node "node-1" eventually reports scheduled "deduplicator" "ledger" owner "node-2"
+    And within "10s" node "node-1" eventually reports scheduled "deduplicator" "ledger" with "replicas=node-1"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE PLACEMENT eu_only FOR ledger REQUIRE NODES WHERE tag('zone') = 'eu';
+      """
+    Then within "10s" node "node-1" eventually reports scheduled "deduplicator" "ledger" owner "node-2"
+    And within "10s" node "node-1" eventually reports scheduled "deduplicator" "ledger" with "replicas=-"
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-3;
+      """
+    Then within "30s" node "node-1" eventually reports scheduled "deduplicator" "ledger" with "replicas=node-3"
+    When node "node-3" is stopped
+    Given node-3 starts with node-tags = zone=us
+    When node "node-3" is started
+    Then within "30s" node "node-1" eventually reports scheduled "deduplicator" "ledger" owner "node-2"
+    And within "30s" node "node-1" eventually reports scheduled "deduplicator" "ledger" with "replicas=-"
+    When node "node-2" is stopped
+    Then within "30s" node "node-1" eventually reports scheduled "deduplicator" "ledger" with "waiting_for=eu_only"
+    And within "10s" node "node-1" eventually reports scheduled "deduplicator" "ledger" owner "node-2"
+    And within "10s" node "node-1" eventually reports scheduled "deduplicator" "ledger" with "replicas=-"
+    When node "node-2" is started
+    Then within "30s" node "node-1" eventually reports scheduled "deduplicator" "ledger" owner "node-2"
+    And within "30s" node "node-1" eventually reports scheduled "deduplicator" "ledger" with "replicas=-"
