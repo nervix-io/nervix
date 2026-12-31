@@ -37,6 +37,7 @@ pub(in crate::application) struct UnitTargets {
 
 impl UnitTargets {
     /// Targets for a schedule no node rule constrains.
+    #[cfg(test)]
     pub(in crate::application) fn unconstrained(schedulable: BTreeSet<ClusterNodeName>) -> Self {
         Self {
             schedulable,
