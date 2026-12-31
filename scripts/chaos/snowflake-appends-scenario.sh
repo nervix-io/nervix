@@ -129,7 +129,7 @@ snowflake_appends_relocation() {
 # uploads are readable for other users, and the runner removes the directory when the run ends.
 snowflake_appends_make_identity() (
     umask 077
-    mkdir -p "${CHAOS_SNOWFLAKE_DIR}"/{tokens,control,version-1,version-2} || exit
+    mkdir -p "${CHAOS_SNOWFLAKE_DIR}"/{tokens,keys,control,version-1,version-2} || exit
     cd "${CHAOS_SNOWFLAKE_DIR}" || exit
     # The client of the tables checks certificates strictly, so the CA says what it may sign.
     openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Nervix chaos Snowflake CA' \
@@ -142,8 +142,14 @@ snowflake_appends_make_identity() (
     rm -f ca-key.pem front.csr ca.srl || exit
     openssl rand -hex 24 >tokens/first || exit
     openssl rand -hex 24 >tokens/second || exit
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out keys/first.p8 || exit
+    openssl pkey -in keys/first.p8 -pubout -outform DER -out keys/first.spki.der || exit
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out keys/second.p8 || exit
+    openssl pkey -in keys/second.p8 -pubout -outform DER -out keys/second.spki.der || exit
     cp tokens/first version-1/pat || exit
     cp tokens/second version-2/pat || exit
+    cp keys/first.p8 version-1/writer.p8 || exit
+    cp keys/second.p8 version-2/writer.p8 || exit
     cp ca.pem version-1/ca.pem || exit
     cp ca.pem version-2/ca.pem || exit
     chmod -R a+rX version-1 version-2 || exit
@@ -583,8 +589,13 @@ snowflake_appends_timed() {
 snowflake_appends_count_tokens() {
     local case_dir="$1"
     local patterns="${CHAOS_SNOWFLAKE_DIR}/token-patterns"
-    cat "${CHAOS_SNOWFLAKE_DIR}/tokens/first" "${CHAOS_SNOWFLAKE_DIR}/tokens/second" >"${patterns}" || return 1
-    [[ "$(grep -c . "${patterns}")" -eq 2 ]] || return 1
+    {
+        cat "${CHAOS_SNOWFLAKE_DIR}/tokens/first" "${CHAOS_SNOWFLAKE_DIR}/tokens/second"
+        sed -n '2p' "${CHAOS_SNOWFLAKE_DIR}/keys/first.p8"
+        sed -n '2p' "${CHAOS_SNOWFLAKE_DIR}/keys/second.p8"
+        printf 'BEGIN PRIVATE KEY\n'
+    } >"${patterns}" || return 1
+    [[ "$(grep -c . "${patterns}")" -eq 5 ]] || return 1
     : >"${case_dir}/tokens.ndjson"
     local host container_id lines
     for host in "${node_hosts[@]}"; do

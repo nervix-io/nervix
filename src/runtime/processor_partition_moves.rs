@@ -39,9 +39,9 @@ use meticulous::OptionExt as _;
 use nervix_branches::{ClaimOrigin, inherited_copy_standing};
 use nervix_execution::CapacityWaits;
 use nervix_interconnect::{
-    PartitionClaimOutcome, PartitionClaimSubject, PartitionKeyTakeover, PartitionReleaseTime,
-    ReleasedBranch, ReleasedCheckpoint, ReleasedKey, RemoteOperationFailure,
-    RemoteOperationSubject,
+    PartitionClaimOutcome, PartitionClaimSubject, PartitionForgetConfirmation,
+    PartitionKeyTakeover, PartitionReleaseTime, ReleasedBranch, ReleasedCheckpoint, ReleasedKey,
+    RemoteOperationFailure, RemoteOperationSubject,
 };
 use nervix_models::{
     BranchKeyFingerprint, DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind,
@@ -59,10 +59,9 @@ use super::{
     RuntimeState, RuntimeStateKind, RuntimeStatePlacement, WindowRecoveries,
     branch_listing::{ListConfirmation, ListedLifetime, UnitBranchLists},
     branch_lru_state::{BranchLifecycle as _, BranchLruSnapshotError},
-    branch_runtime::branch_lru_placement,
     capacity_attempt::CapacityAttempt,
     claimed_key_forgets::ClaimedKeyForgets,
-    claimed_lifecycle::{ClaimedLifecycle, ClaimedLifecycleSave, LifecycleSaveEnd},
+    claimed_lifecycle::ClaimedLifecycle,
     lost_owners::LOST_OWNER_REFUSAL,
     parametrizer_partition::{PartitionClaimStep, copy_home::HeldCopy},
     partition_claims::{
@@ -81,6 +80,7 @@ use super::{
 
 mod checkpoint_transfer;
 mod key_handover;
+mod lifecycle_saves;
 mod offered_claims;
 mod takeover_check;
 use checkpoint_transfer::{ProcessorKeyClaim, describe_released_checkpoints, forget_branch};
@@ -301,14 +301,17 @@ pub(super) enum HolderStep {
     },
     /// Drop the key and its state. The holder answers with the wait for a stored lifecycle that no
     /// longer names the key, and whoever asked confirms the forget only once that wait ended.
-    Forget(HolderReply<StoredRevision>),
+    Forget {
+        confirmation: PartitionForgetConfirmation,
+        reply: HolderReply<StoredRevision>,
+    },
 }
 
 impl HolderStep {
     fn kind(&self) -> PartitionClaimStep {
         match self {
             Self::Release { .. } => PartitionClaimStep::Release,
-            Self::Forget(_) => PartitionClaimStep::Forget,
+            Self::Forget { confirmation, .. } => PartitionClaimStep::Forget(*confirmation),
         }
     }
 }
@@ -318,7 +321,7 @@ impl HolderKeyRequest {
     fn refuse(self, failure: RemoteOperationFailure) {
         match self.step {
             HolderStep::Release { reply, .. } => reply.answer(Err(failure)),
-            HolderStep::Forget(reply) => reply.answer(Err(failure)),
+            HolderStep::Forget { reply, .. } => reply.answer(Err(failure)),
         }
     }
 }
@@ -737,8 +740,8 @@ impl ProcessorPartitionMoves {
     }
 
     /// Notes that this unit's lifecycle of `revision` is stored, whatever stored it, which settles
-    /// every installed claim it names and confirms every forget of a key it no longer names. A key
-    /// leaves the published holdings here too, before its forget is confirmed.
+    /// every installed claim it names. A forgotten key leaves the published holdings only after
+    /// its assigned replicas confirm the saved lifecycle that no longer names it.
     pub(super) fn observe_stored_lifecycle(
         &mut self,
         runtime: &Runtime,
@@ -746,13 +749,14 @@ impl ProcessorPartitionMoves {
         revision: u64,
         parts: &ProcessorParts,
     ) {
+        self.holdings.observe_stored(revision);
         if self.lifecycle.take_unawaited_covered_by(revision) {
             self.settle_unawaited(runtime, domain, parts);
         }
         if !self.lifecycle.is_awaited() {
             return;
         }
-        let mut left = self.holdings.observe_stored(revision);
+        let mut left = false;
         if self.lifecycle.is_covered_by(revision) {
             left |= self
                 .holdings
@@ -775,77 +779,32 @@ impl ProcessorPartitionMoves {
 
     /// The wait for a stored lifecycle of the branches `parts` hold now, which no longer names
     /// one that a claimant took over.
-    fn await_forgotten(&mut self, parts: &mut ProcessorParts) -> StoredRevision {
-        self.lifecycle.await_forget(Self::next_lifecycle(parts))
+    fn await_forgotten(
+        &mut self,
+        parts: &mut ProcessorParts,
+        key: &Option<BranchKey>,
+        confirmation: PartitionForgetConfirmation,
+    ) -> StoredRevision {
+        let revision = Self::next_lifecycle(parts);
+        self.holdings
+            .leave_once_replicated(revision, |key| parts.contains_key(&Some(key.clone())));
+        if confirmation == PartitionForgetConfirmation::Replicated
+            && let Some(key) = key
+        {
+            self.holdings
+                .allow_removal_offer(std::iter::once(key.fingerprint()));
+        }
+        let offer = confirmation == PartitionForgetConfirmation::Replicated
+            && self.holdings.may_offer_removals(true);
+        self.lifecycle.await_forget(revision, offer)
     }
 
-    /// Starts storing the lifecycle `parts` form as `save`, when a claim was installed or a key
-    /// forgotten since the last save started and none runs. One save covers all of them that came
-    /// before it starts, and the keys forgotten by then leave the published holdings once it ends.
-    pub(super) fn store_owed_lifecycle(
-        &mut self,
-        save: &mut ClaimedLifecycleSave,
-        context: &ProcessorRuntimeContext,
-        template: &BranchTemplate,
-        parts: &ProcessorParts,
-    ) {
-        if save.runs() {
-            return;
+    /// A holder's replicas confirmed the saved lifecycle without its forgotten keys. The holder
+    /// may now stop publishing those keys as pending in this partition transition.
+    pub(super) fn confirm_forgotten(&mut self, revision: u64) {
+        if self.holdings.observe_replicated(revision) {
+            self.publish();
         }
-        let Some(reach) = self.lifecycle.take_due_save() else {
-            return;
-        };
-        let runtime = &context.runtime_handle;
-        match branch_lru_placement(runtime, &context.domain, template) {
-            Ok(placement) => {
-                let revision = parts.version();
-                let branches = parts.snapshot_entries();
-                let transition = Some(parts.stored_transition(self.transition.epoch));
-                save.start(runtime, placement, revision, branches, transition, reach);
-                self.holdings
-                    .leave_once_stored(revision, |key| parts.contains_key(&Some(key.clone())));
-            }
-            Err(error) => {
-                let error = error.change_context(BranchLruSnapshotError::Unplaced);
-                self.report_failed_save(&context.domain, &error);
-            }
-        }
-    }
-
-    /// Takes the end of the save [`Self::store_owed_lifecycle`] started, or nothing when the
-    /// runtime ended it as it shut down. Returns whether the unit's own snapshot is due now, because
-    /// a claim waits for a lifecycle that is too large for a save beside the unit's loop. Where only
-    /// forgets wait for one, they wait until the snapshot falls due: it tells the unit's replicas
-    /// that the forgotten keys are gone, which is no sooner than they are to hear of it.
-    ///
-    /// A failed save is reported and not repeated: its claims and forgets wait for the unit's next
-    /// snapshot, or for whatever else stores the lifecycle before it.
-    pub(super) fn lifecycle_saved(
-        &mut self,
-        runtime: &Runtime,
-        domain: &DomainName,
-        saved: Option<LifecycleSaveEnd>,
-        parts: &ProcessorParts,
-    ) -> bool {
-        match saved {
-            Some(LifecycleSaveEnd::Stored { revision }) => {
-                self.observe_stored_lifecycle(runtime, domain, revision, parts);
-            }
-            Some(LifecycleSaveEnd::Failed(error)) => self.report_failed_save(domain, &error),
-            Some(LifecycleSaveEnd::Oversized(error)) => {
-                debug!(
-                    domain = domain.as_str(),
-                    processor = self.entity.identifier.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "the branch lifecycle that keys moved into or out of is too large for a save \
-                     of its own; the unit's snapshot stores it"
-                );
-                return self.lifecycle.awaits_claim();
-            }
-            // The unit ends, and its own end decides what its claims and forgets do.
-            Some(LifecycleSaveEnd::Withdrawn) | None => {}
-        }
-        false
     }
 
     fn report_failed_save(&self, domain: &DomainName, error: &Report<BranchLruSnapshotError>) {
@@ -2414,7 +2373,7 @@ pub(super) fn begin_holder_step(
     // work only until its own step runs.
     let _work = match &request.step {
         HolderStep::Release { .. } => None,
-        HolderStep::Forget(_) => {
+        HolderStep::Forget { .. } => {
             let Some(work) = moves.forgets.begin() else {
                 request.refuse(RemoteOperationFailure::not_ready(subject()));
                 return HolderStepStart::Answered;
@@ -2437,7 +2396,7 @@ pub(super) fn begin_holder_step(
         return behind_running_step(request, subject());
     }
     let Some(slot) = parts.get(&request.key) else {
-        return nothing_to_take(moves, parts, request.step);
+        return nothing_to_take(moves, parts, &request.key, request.step);
     };
     let stays = match slot.as_ref() {
         ProcessorBranchSlot::Changing { .. } => false,
@@ -2455,7 +2414,7 @@ pub(super) fn begin_holder_step(
         }
     };
     if stays {
-        return nothing_to_take(moves, parts, request.step);
+        return nothing_to_take(moves, parts, &request.key, request.step);
     }
     match slot.as_ref() {
         ProcessorBranchSlot::Live(_) | ProcessorBranchSlot::Changing { .. }
@@ -2474,7 +2433,10 @@ pub(super) fn begin_holder_step(
                         &request.key,
                     )));
                 }
-                HolderStep::Forget(reply) => {
+                HolderStep::Forget {
+                    confirmation,
+                    reply,
+                } => {
                     parts.remove(&request.key);
                     context.runtime_handle.observe_branch_removed(
                         &context.domain,
@@ -2488,7 +2450,7 @@ pub(super) fn begin_holder_step(
                         &request.key,
                         released.wasm_generation,
                     );
-                    reply.answer(Ok(moves.await_forgotten(parts)));
+                    reply.answer(Ok(moves.await_forgotten(parts, &request.key, confirmation)));
                 }
             }
             HolderStepStart::Answered
@@ -2503,7 +2465,7 @@ pub(super) fn begin_holder_step(
                     time: PartitionReleaseTime::WorkFinished,
                     ..
                 }
-                | HolderStep::Forget(_) => steps.takes_branch_step(),
+                | HolderStep::Forget { .. } => steps.takes_branch_step(),
             };
             if !takes_step {
                 return behind_running_step(request, subject());
@@ -2530,7 +2492,10 @@ pub(super) fn begin_holder_step(
                         PartitionReleaseTime::AtRest => steps.start_release_at_rest(release),
                     }
                 }
-                HolderStep::Forget(response) => {
+                HolderStep::Forget {
+                    confirmation,
+                    reply: response,
+                } => {
                     context.runtime_handle.observe_branch_removed(
                         &context.domain,
                         template.parametrizer.as_ref(),
@@ -2539,7 +2504,11 @@ pub(super) fn begin_holder_step(
                     );
                     steps.start_branch_step(StepReach::Branches, async move {
                         forget_branch(&context, &template, &branch).await;
-                        StepDone::Forgotten(Forgotten { branch, response })
+                        StepDone::Forgotten(Forgotten {
+                            branch,
+                            confirmation,
+                            response,
+                        })
                     });
                 }
             }
@@ -2553,11 +2522,15 @@ pub(super) fn begin_holder_step(
 fn nothing_to_take(
     moves: &mut ProcessorPartitionMoves,
     parts: &mut ProcessorParts,
+    key: &Option<BranchKey>,
     step: HolderStep,
 ) -> HolderStepStart {
     match step {
         HolderStep::Release { reply, .. } => reply.answer(Ok(PartitionClaimOutcome::NotHeld)),
-        HolderStep::Forget(reply) => reply.answer(Ok(moves.await_forgotten(parts))),
+        HolderStep::Forget {
+            confirmation,
+            reply,
+        } => reply.answer(Ok(moves.await_forgotten(parts, key, confirmation))),
     }
     HolderStepStart::Answered
 }
@@ -2581,7 +2554,7 @@ fn behind_running_step(
             time: PartitionReleaseTime::WorkFinished,
             ..
         }
-        | HolderStep::Forget(_) => HolderStepStart::Waits(request),
+        | HolderStep::Forget { .. } => HolderStepStart::Waits(request),
     }
 }
 
@@ -2664,7 +2637,11 @@ pub(super) fn finish_forget(
     moves: Option<&mut ProcessorPartitionMoves>,
     forgotten: Forgotten,
 ) {
-    let Forgotten { branch, response } = forgotten;
+    let Forgotten {
+        branch,
+        confirmation,
+        response,
+    } = forgotten;
     parts.remove(&branch.key);
     context.runtime_handle.retire_moved_branch_state(
         &context.domain,
@@ -2673,7 +2650,7 @@ pub(super) fn finish_forget(
         branch.slot.wasm_generation(),
     );
     let answer = match moves {
-        Some(moves) => Ok(moves.await_forgotten(parts)),
+        Some(moves) => Ok(moves.await_forgotten(parts, &branch.key, confirmation)),
         None => Err(RemoteOperationFailure::not_ready(
             RemoteOperationSubject::entity(
                 &context.domain,

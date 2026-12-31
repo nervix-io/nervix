@@ -330,6 +330,32 @@ impl RepartitionedUnit {
     /// through `commands`.
     fn run_beside(&self, unit: Unit, commands: mpsc::Sender<ProcessorNodeCommand>) {
         let node = self.fixture.template.owner.node.clone();
+        let unit_ref = DomainNodeUnitRef::new(node.clone().in_domain(&self.domain), unit);
+        let assigned = self
+            .runtime
+            .inner
+            .state_replication_routing
+            .assignment_for_unit(&unit_ref);
+        let has_owners = match assigned {
+            Some(slot) => slot
+                .load_full()
+                .is_some_and(|assignment| assignment.checkpoint_owners.is_some()),
+            None => false,
+        };
+        if !has_owners {
+            let local = named::<ClusterNodeName>("node-1");
+            self.runtime.publish_unit_state_assignment(
+                unit_ref,
+                unit_state_assignment(
+                    Some(CheckpointOwners {
+                        primary: Some(local.clone()),
+                        executors: BTreeSet::from([local]),
+                        replicas: BTreeSet::new(),
+                    }),
+                    nervix_models::CheckpointLineage::new(0),
+                ),
+            );
+        }
         self.runtime
             .inner
             .executions
@@ -1767,7 +1793,10 @@ async fn a_frozen_holder_gives_a_key_away_and_forgets_it_only_once_its_freeze_en
         "{released:?}"
     );
     let forgotten = unit
-        .answer_claimant(&processor, &beta, HolderStep::Forget)
+        .answer_claimant(&processor, &beta, |reply| HolderStep::Forget {
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
+            reply,
+        })
         .await;
     assert!(
         matches!(forgotten, Err(RemoteOperationFailure::NotReady { .. })),
@@ -1783,7 +1812,10 @@ async fn a_frozen_holder_gives_a_key_away_and_forgets_it_only_once_its_freeze_en
         .expect("the unit publishes its holdings again once its freeze ended")
         .expect("the node keeps the registry of its units' holdings");
     let forgotten = unit
-        .answer_claimant(&processor, &beta, HolderStep::Forget)
+        .answer_claimant(&processor, &beta, |reply| HolderStep::Forget {
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
+            reply,
+        })
         .await;
     assert!(forgotten.is_ok(), "the unit takes the forget it refused");
     let left = processor

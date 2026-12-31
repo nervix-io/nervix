@@ -600,6 +600,23 @@ impl PlannedMove {
         Ok(incarnation)
     }
 
+    /// Runs the maintenance completion that these tests do not install as a background task.
+    async fn finish_claimed_key_forgets(&self, unit: Unit) {
+        let service = self.partition(unit).service;
+        let clock = self
+            .runtime
+            .domain_clock_lifecycle(&domain("default"))
+            .expect("the test domain has a clock");
+        timeout(WAIT, async {
+            self.runtime.claim_moved_keys(&service, &clock).await;
+            self.runtime
+                .finish_queued_partition_forgets_for_test(&service, &clock)
+                .await;
+        })
+        .await
+        .expect("the former partition confirms its saved removal");
+    }
+
     /// Reports a record of the branch `incarnation` of `key`, as an entry point does before it lets
     /// the record in.
     async fn report(
@@ -1914,6 +1931,7 @@ async fn a_partition_takes_no_key_over_once_its_registry_was_copied_for_a_move()
         "a claimed key keeps its branch"
     );
     assert!(Registry::of(&claimant).await.names(&moved.key));
+    planned.finish_claimed_key_forgets(moved.claimant).await;
     assert!(!Registry::of(&holder).await.names(&moved.key));
 }
 
@@ -1997,6 +2015,7 @@ async fn a_key_waits_while_the_partition_that_holds_it_moves() {
         "a claimed key keeps its branch"
     );
     assert!(Registry::of(&claimant).await.names(&moved.key));
+    planned.finish_claimed_key_forgets(moved.claimant).await;
     assert!(!Registry::of(&holder).await.names(&moved.key));
 }
 
@@ -2320,6 +2339,7 @@ async fn a_key_is_taken_over_while_its_node_still_builds_the_domain() {
         held.incarnation_of(&moved.key),
         "a claimed key keeps its branch"
     );
+    planned.finish_claimed_key_forgets(moved.claimant).await;
     assert!(!Registry::of(&holder).await.names(&moved.key));
 }
 
@@ -2408,7 +2428,14 @@ async fn a_partition_forgets_no_key_once_its_registry_was_copied_for_a_move() {
         .expect("the partition releases the key before the move");
     let copied = planned.copy().await;
 
-    let answered = planned.claim(&moved, PartitionClaimStep::Forget).await;
+    let answered = planned
+        .claim(
+            &moved,
+            PartitionClaimStep::Forget(
+                nervix_interconnect::PartitionForgetConfirmation::Replicated,
+            ),
+        )
+        .await;
     assert_eq!(
         Registry::of(&holder).await,
         copied,
@@ -2420,7 +2447,14 @@ async fn a_partition_forgets_no_key_once_its_registry_was_copied_for_a_move() {
     );
 
     planned.give_up().await;
-    let forgotten = planned.claim(&moved, PartitionClaimStep::Forget).await;
+    let forgotten = planned
+        .claim(
+            &moved,
+            PartitionClaimStep::Forget(
+                nervix_interconnect::PartitionForgetConfirmation::Replicated,
+            ),
+        )
+        .await;
     assert!(
         matches!(forgotten, Ok(PartitionTransitionAnswer::Forgotten)),
         "the owner that stays forgets the key: {forgotten:?}"

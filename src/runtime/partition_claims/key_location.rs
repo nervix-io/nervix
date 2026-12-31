@@ -391,7 +391,7 @@ impl Runtime {
                 }));
             };
             for listed in shard.keys {
-                let key = BranchKey::from_remote_key(listed.key).change_context_lazy(|| {
+                let key = BranchKey::from_remote_key(listed.key.key).change_context_lazy(|| {
                     PartitionClaimError::CatalogKey {
                         entity: entity.clone(),
                         unit: holder,
@@ -403,7 +403,11 @@ impl Runtime {
                         unit: holder,
                     }));
                 };
-                catalog.insert(listed.fingerprint, CatalogedKey { key, holder });
+                catalog.insert_with_status(
+                    listed.key.fingerprint,
+                    CatalogedKey { key, holder },
+                    listed.status,
+                );
             }
             match shard.next {
                 Some(next) => after = Some(next),

@@ -13,7 +13,9 @@
 )]
 
 use meticulous::ResultExt as _;
-use nervix_connector_snowflake_declarations::SNOWFLAKE_NAME_FORM;
+use nervix_connector_snowflake_declarations::{
+    SNOWFLAKE_ACCOUNT_FORM, SNOWFLAKE_NAME_FORM, SNOWFLAKE_USER_FORM,
+};
 
 use super::*;
 use crate::{EmitterRetryPolicy, RetryPolicy};
@@ -21,7 +23,7 @@ use crate::{EmitterRetryPolicy, RetryPolicy};
 /// The settings that each name one object of the account.
 const NAME_SETTINGS: [&str; 4] = ["database", "role", "schema", "warehouse"];
 
-/// Every setting the client of a table emitter needs, as its connector reads them.
+/// Every setting the client of a table emitter needs, as its connector reads them (token mode).
 fn complete_client() -> Vec<ClientConfigEntry> {
     let settings = [
         ("endpoint", "https://example-test.snowflakecomputing.com"),
@@ -41,6 +43,25 @@ fn complete_client() -> Vec<ClientConfigEntry> {
             value: value.to_string(),
         });
     }
+    entries
+}
+
+/// Every setting a key-pair Snowflake client needs.
+fn complete_key_pair_client() -> Vec<ClientConfigEntry> {
+    let mut entries = complete_client();
+    entries.retain(|entry| entry.key != "token_file");
+    entries.push(ClientConfigEntry {
+        key: "account".to_string(),
+        value: "EXAMPLE-TEST".to_string(),
+    });
+    entries.push(ClientConfigEntry {
+        key: "user".to_string(),
+        value: "DEVICE_WRITER".to_string(),
+    });
+    entries.push(ClientConfigEntry {
+        key: "private_key_file".to_string(),
+        value: "/mount/writer_identity/writer.p8".to_string(),
+    });
     entries
 }
 
@@ -77,6 +98,8 @@ fn table_emitter() -> SnowflakeTableEmitter {
 fn a_complete_client_is_accepted_with_and_without_its_own_trust_root() {
     validate_snowflake_client_config(&complete_client())
         .assured("the client names every setting it needs");
+    validate_snowflake_client_config(&complete_key_pair_client())
+        .assured("the key-pair client names every setting it needs");
     validate_snowflake_client_config(&client_with("tls_ca_file", "/mount/writer_identity/ca.pem"))
         .assured("a client may bring the trust root of a private endpoint");
 }
@@ -89,7 +112,6 @@ fn a_client_without_a_required_setting_is_refused_by_that_setting() {
         "schema",
         "warehouse",
         "role",
-        "token_file",
         "connect_timeout_ms",
         "status_interval_ms",
     ] {
@@ -102,11 +124,73 @@ fn a_client_without_a_required_setting_is_refused_by_that_setting() {
             &ClientConfigSchemaError::MissingRequired { key }
         );
     }
+
+    let mut without_credential = complete_client();
+    without_credential.retain(|entry| entry.key != "token_file");
+    let report = validate_snowflake_client_config(&without_credential)
+        .expect_err("a client without any credential choice is refused");
+    assert!(matches!(
+        report.current_context(),
+        ClientConfigSchemaError::MissingKeyGroup { .. }
+    ));
+}
+
+#[test]
+fn a_client_requires_exactly_one_complete_credential_choice() {
+    // Mixing token_file with any key-pair key is refused.
+    for (extra_key, extra_val) in [
+        ("account", "EXAMPLE-TEST"),
+        ("user", "DEVICE_WRITER"),
+        ("private_key_file", "/mount/writer_identity/writer.p8"),
+    ] {
+        let mut mixed = complete_client();
+        mixed.push(ClientConfigEntry {
+            key: extra_key.to_string(),
+            value: extra_val.to_string(),
+        });
+        let report = validate_snowflake_client_config(&mixed)
+            .expect_err("mixing token_file with key-pair settings must be refused");
+        assert!(
+            matches!(
+                report.current_context(),
+                ClientConfigSchemaError::MutuallyExclusive { .. }
+            ),
+            "{extra_key}: {report:#}"
+        );
+    }
+
+    // Mixing all four keys is refused.
+    let mut all_four = complete_key_pair_client();
+    all_four.push(ClientConfigEntry {
+        key: "token_file".to_string(),
+        value: "/mount/writer_identity/pat".to_string(),
+    });
+    assert!(matches!(
+        validate_snowflake_client_config(&all_four)
+            .expect_err("all four credential keys must be refused")
+            .current_context(),
+        ClientConfigSchemaError::MutuallyExclusive { .. }
+    ));
+
+    // Omitting any key from the key-pair triple is refused with RequiresKey.
+    for omitted in ["account", "user", "private_key_file"] {
+        let mut partial = complete_key_pair_client();
+        partial.retain(|entry| entry.key != omitted);
+        let report = validate_snowflake_client_config(&partial)
+            .expect_err("incomplete key-pair credential triple must be refused");
+        assert!(
+            matches!(
+                report.current_context(),
+                ClientConfigSchemaError::RequiresKey { required, .. } if *required == omitted
+            ),
+            "omitting {omitted}: {report:#}"
+        );
+    }
 }
 
 #[test]
 fn a_client_takes_only_the_settings_its_connector_declares() {
-    for key in ["token", "password", "insecure", "proxy_url", "account"] {
+    for key in ["token", "password", "insecure", "proxy_url", "passphrase"] {
         let report = validate_snowflake_client_config(&client_with(key, "value"))
             .expect_err("a setting nobody reads is refused");
         assert_eq!(
@@ -116,6 +200,151 @@ fn a_client_takes_only_the_settings_its_connector_declares() {
             }
         );
     }
+}
+
+#[test]
+fn snowflake_account_and_user_identifiers_normalize_and_reject_ambiguous_forms() {
+    for (raw, expected) in [
+        ("example-test", "EXAMPLE-TEST"),
+        ("example.test", "EXAMPLE-TEST"),
+        ("ORG_1.ACCT_2", "ORG_1-ACCT_2"),
+        ("xy12345", "XY12345"),
+    ] {
+        assert_eq!(
+            normalize_snowflake_account(raw).expect("valid account"),
+            expected,
+            "{raw}"
+        );
+    }
+    for invalid in [
+        "",
+        "https://example-test.snowflakecomputing.com",
+        "example-test.snowflakecomputing.com",
+        "xy12345.us-east-1",
+        "xy12345.us-east-1.aws",
+        "myacct.global",
+        "myacct.aws",
+        "myacct.azure",
+        "myacct.gcp",
+        "a.b.c",
+        "a-b-c",
+        "a.b-c",
+        "-leading",
+        "trailing-",
+        ".leading",
+        "trailing.",
+        "org acct",
+        "org/acct",
+        "org\"acct",
+        "éxample-test",
+        "org\n-acct",
+    ] {
+        let err = normalize_snowflake_account(invalid).expect_err("invalid account");
+        let mut entries = complete_key_pair_client();
+        entries.retain(|e| e.key != "account");
+        entries.push(ClientConfigEntry {
+            key: "account".to_string(),
+            value: invalid.to_string(),
+        });
+        let report = validate_snowflake_client_config(&entries).expect_err("invalid account");
+        assert_eq!(
+            report.current_context(),
+            &ClientConfigSchemaError::InvalidValue {
+                key: "account".to_string(),
+                expected: SNOWFLAKE_ACCOUNT_FORM,
+            },
+            "{invalid:?}: {err}"
+        );
+    }
+
+    for (raw, expected) in [
+        ("device_writer", "DEVICE_WRITER"),
+        ("SVC-WRITER$01", "SVC-WRITER$01"),
+        ("_service_user", "_SERVICE_USER"),
+    ] {
+        assert_eq!(
+            normalize_snowflake_user(raw).expect("valid user"),
+            expected,
+            "{raw}"
+        );
+    }
+    for invalid in [
+        "",
+        "user.name",
+        "user@example.com",
+        "user name",
+        "\"QUOTED\"",
+        "user:role",
+        "-dash-start",
+        "$dollar-start",
+        "usér",
+        "user\n",
+    ] {
+        let err = normalize_snowflake_user(invalid).expect_err("invalid user");
+        let mut entries = complete_key_pair_client();
+        entries.retain(|e| e.key != "user");
+        entries.push(ClientConfigEntry {
+            key: "user".to_string(),
+            value: invalid.to_string(),
+        });
+        let report = validate_snowflake_client_config(&entries).expect_err("invalid user");
+        assert_eq!(
+            report.current_context(),
+            &ClientConfigSchemaError::InvalidValue {
+                key: "user".to_string(),
+                expected: SNOWFLAKE_USER_FORM,
+            },
+            "{invalid:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn bolero_snowflake_account_and_user_normalization_are_idempotent_and_unambiguous() {
+    use nervix_arbitrary::Entropy;
+
+    const ACCOUNT_PIECES: [&str; 12] = [
+        "a", "Z", "0", "_", "-", ".", ".aws", ".global", " ", "/", "\"", "é",
+    ];
+    const USER_PIECES: [&str; 11] = ["a", "Z", "0", "_", "-", "$", ".", "@", " ", "\"", "é"];
+
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(64)
+        .for_each(|bytes: &[u8]| {
+            let mut entropy = Entropy::new(bytes);
+            let mut account = String::new();
+            for _ in 0..entropy.boundary_biased(0..=10) {
+                account.push_str(entropy.pick(ACCOUNT_PIECES));
+            }
+            if let Ok(normalized) = normalize_snowflake_account(&account) {
+                assert!(!normalized.is_empty());
+                assert!(normalized.len() <= 255);
+                assert!(normalized.is_ascii());
+                assert!(!normalized.contains('.'));
+                assert_eq!(normalized, normalized.to_ascii_uppercase());
+                assert_eq!(
+                    normalize_snowflake_account(&normalized).expect("idempotent"),
+                    normalized
+                );
+            }
+
+            let mut user = String::new();
+            for _ in 0..entropy.boundary_biased(0..=10) {
+                user.push_str(entropy.pick(USER_PIECES));
+            }
+            if let Ok(normalized) = normalize_snowflake_user(&user) {
+                assert!(!normalized.is_empty());
+                assert!(normalized.len() <= 255);
+                assert!(normalized.is_ascii());
+                assert!(!normalized.contains('.'));
+                assert_eq!(normalized, normalized.to_ascii_uppercase());
+                assert_eq!(
+                    normalize_snowflake_user(&normalized).expect("idempotent"),
+                    normalized
+                );
+            }
+        });
 }
 
 #[test]

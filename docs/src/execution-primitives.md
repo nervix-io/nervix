@@ -597,9 +597,13 @@ back another accepted kind, and while any accepted work waits, nothing without a
 
 Input is admitted once, as new work from a source, at the point where it waits holding nothing:
 before an endpoint reads a request's body, before a client producer's credit is granted, and, for
-an ingestor, when it decodes what it read, which holds the ingestor back from reading more. Work
-that then follows on input whose room is already held, the decoding of a request's body or of a
-credited batch, is accepted work, so it never waits behind sources while that room is held.
+an ingestor, when it decodes each payload it read, which holds the ingestor back from reading more.
+Raw payloads read from a broker or poll do not enter `HeldMemory` before decoding admits them; while
+decoding holds an open ingest group with rows already decoded, it flushes that group before waiting
+on Data, so a source never waits for room held by its own read or its own decoded rows. Work that
+then follows on input whose room is already held—the decoding of an endpoint request's body, of a
+credited client producer batch, or of a payload replayed from a pause buffer—is accepted work
+(`Completion`), and a pause-buffer replay does not reserve its already-held raw bytes a second time.
 
 A reservation keeps how many of its bytes its extra let it take past Data, and gives exactly those
 back to that extra when it ends or narrows. Whenever memory frees and the extras' use adds up to more
