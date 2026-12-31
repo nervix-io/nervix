@@ -613,18 +613,22 @@ impl Runtime {
                 }
                 // EOF ends transport ownership: what is left is this node's own work.
                 drop(body);
-                copy.finish().await.map_err(|error| {
-                    let failure = match error.current_context() {
-                        CopyReceiveError::Truncated { .. } | CopyReceiveError::DigestMismatch => {
-                            MaterializedSnapshotExchangeError::Verify {
-                                target: target_node_id.clone(),
-                                placement: placement.clone(),
+                match copy.finish().await {
+                    Ok(received) => Ok(received),
+                    Err(error) => {
+                        let failure = match error.current_context() {
+                            CopyReceiveError::Truncated { .. }
+                            | CopyReceiveError::DigestMismatch => {
+                                MaterializedSnapshotExchangeError::Verify {
+                                    target: target_node_id.clone(),
+                                    placement: placement.clone(),
+                                }
                             }
-                        }
-                        CopyReceiveError::Storage => store_refused(),
-                    };
-                    error.change_context(failure)
-                })
+                            CopyReceiveError::Storage => store_refused(),
+                        };
+                        Err(error.change_context(failure))
+                    }
+                }
             })
             .await
     }

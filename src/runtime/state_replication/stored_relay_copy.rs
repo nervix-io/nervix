@@ -150,18 +150,25 @@ impl Runtime {
         lineage: CheckpointLineage,
         source: SealedSource<'_>,
     ) -> error_stack::Result<RestoredMaterializedSnapshot, RuntimePersistenceError> {
-        let opened = RestoredMaterializedSnapshot::open_relay(executor, schema, source).await;
-        let mut restored = opened.map_err(|error| {
-            // A refusal of the work that reads the snapshot judged nothing about its bytes.
-            let failure = match error.current_context() {
-                MaterializedSnapshotError::Admission => RuntimePersistenceError::StorageAdmission,
-                MaterializedSnapshotError::Execution => RuntimePersistenceError::StorageExecution,
-                _ => RuntimePersistenceError::DecodeState,
-            };
-            error.change_context(failure)
-        })?;
-        restored.lineage = lineage;
-        Ok(restored)
+        match RestoredMaterializedSnapshot::open_relay(executor, schema, source).await {
+            Ok(mut restored) => {
+                restored.lineage = lineage;
+                Ok(restored)
+            }
+            Err(error) => {
+                // A refusal of the work that reads the snapshot judged nothing about its bytes.
+                let failure = match error.current_context() {
+                    MaterializedSnapshotError::Admission => {
+                        RuntimePersistenceError::StorageAdmission
+                    }
+                    MaterializedSnapshotError::Execution => {
+                        RuntimePersistenceError::StorageExecution
+                    }
+                    _ => RuntimePersistenceError::DecodeState,
+                };
+                Err(error.change_context(failure))
+            }
+        }
     }
 
     /// One round of a relay's replica: store what `owner` holds of the rows beyond this node's
