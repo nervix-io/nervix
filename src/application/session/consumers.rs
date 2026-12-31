@@ -450,6 +450,14 @@ impl SessionConsumers {
         true
     }
 
+    pub(super) fn close_all(&self) {
+        let handles = std::mem::take(&mut self.state.lock().open);
+        for handle in handles.into_values() {
+            handle.closed.store(true, Ordering::Release);
+            handle.responder.close();
+        }
+    }
+
     pub(super) async fn read(&self, request: ReadEmitterBatchRequest) -> ReadEmitterBatchOutcome {
         let Some(handle) = self.handle(request.consumer) else {
             return ReadEmitterBatchOutcome {

@@ -42,11 +42,16 @@ manage Nervix clusters in any namespace.
 
 ## Create The Initial User Secret
 
-After bootstrap, rotate an existing cluster account with `ALTER USER … SET PASSWORD` or suspend and
-re-enable another account with `ALTER USER … DISABLE` and `ALTER USER … ENABLE`. Update the
+After bootstrap, rotate an existing cluster account with `ALTER USER … SET PASSWORD`, suspend or
+re-enable another account with `ALTER USER … DISABLE` and `ALTER USER … ENABLE`, or permanently
+retire any account (including the initial account, once another enabled login exists) with
+`DELETE USER <name>`. Update the
 deployments that use the account and open fresh client sessions. Each server ends the account's
-earlier sessions when it applies a password change or suspension. Keeping a bootstrap secret on the
-deployment does not change an existing user's password or re-enable a disabled account on restart.
+earlier sessions when it applies a password change, suspension, or deletion. Initial user
+provisioning is a single cluster decision: once bootstrap succeeds, keeping or changing the
+bootstrap secret on a deployment never recreates a deleted initial user, adds a different account,
+or resets an existing account on restart or pod recovery. If initial pod startup is interrupted
+before bootstrap commits, retrying the bootstrap pod with the secret completes initialization.
 
 Create a namespace and a Secret containing the initial password for the `default` user. Use a
 password file that contains the exact password without a trailing newline, and do not commit that

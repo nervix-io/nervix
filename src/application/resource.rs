@@ -1801,7 +1801,7 @@ mod tests {
         ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CreateResource,
         CreateStatement, DescribeResource, DomainName, ResourceName, ResourceUpload,
         ResourceUploadIdentity, ResourceUploads, ResourceVersion, ResourceVersionCounter,
-        ResourceVersionStatus, Timestamp, UserName,
+        ResourceVersionStatus, Timestamp,
     };
     use nervix_plexus::client_statement::local_path_fragment;
     use nervix_recovery::Reported as _;
@@ -1981,7 +1981,7 @@ mod tests {
         identity: &str,
     ) -> ResourceUploadKey {
         ResourceUploadKey::new(
-            UserName::parse("default").assured("the test owner is an identifier-shaped literal"),
+            nervix_models::UserAccountId::FIRST,
             domain.clone(),
             ResourceName::parse(identifier)
                 .assured("the test resource name is an identifier-shaped literal"),
@@ -2587,8 +2587,10 @@ mod tests {
             .await
             .assured("the test upload is admitted by the single-node leader");
         probe.storage_fault().fail_next(
-            "publish-resource-upload:default.deferred_archive@1:default:deferred-upload"
-                .to_string(),
+            format!(
+                "publish-resource-upload:default.deferred_archive@1:{}:deferred-upload",
+                key.owner
+            ),
             StorageBoundary::BeforeCommit,
         );
         let execution_guard = recovery_execution(&service, &key).await;

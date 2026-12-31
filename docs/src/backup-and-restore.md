@@ -476,14 +476,19 @@ UUID and key. Recovering a licensed installation requires an administrative tran
 cluster.
 
 - **Users.** Each archived user, with its access status (`enabled` or `disabled`), exact labels, and
-  complete credential. `ON EXISTING USER SKIP` keeps existing accounts untouched on the destination
-  and creates only absent archived users with their archived status. `ON EXISTING USER REPLACE`
-  imports the archived access status, labels, and credential without restoring any session, ending
-  active sessions for replaced accounts. Before mutating any user, restore planning (dry run and
-  apply) and consensus apply validate the complete candidate set: `REPLACE` rejects any archive that
-  would disable the initiating account (even if another account stays enabled) or leave zero enabled
-  accounts. An enabled credential-only self-replacement remains allowed and ends the initiating
-  session under the password-change session rule. A domain archive has no effect on accounts.
+  complete credential. A fresh cluster backup captures only the users present in the live directory
+  when the backup runs; previously deleted accounts are absent, while older archives retain whatever
+  users existed when they were written. `ON EXISTING USER SKIP` keeps existing accounts untouched on
+  the destination and creates only absent archived users with their archived status and a fresh
+  immutable account identity. `ON EXISTING USER REPLACE` updates an existing destination account
+  under its own destination account identity—importing the archived access status, labels, and
+  credential without restoring any session or importing authority over work from the source
+  cluster—and ends active sessions for replaced accounts. Before mutating any user, restore planning
+  (dry run and apply) and consensus apply validate the complete candidate set: `REPLACE` rejects any
+  archive that would disable the initiating account (even if another account stays enabled) or leave
+  zero enabled accounts. An enabled credential-only self-replacement remains allowed and ends the
+  initiating session under the password-change session rule. A domain archive has no effect on
+  accounts.
 - **Domains.** Each restored domain is initially created stopped, with its archived pace, labels,
   start generation and latest start point. Named placement rules are restored with the Models.
   Complete publication releases its installation

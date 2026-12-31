@@ -2516,9 +2516,13 @@ before opening the database or binding listeners.
 credentials. The setting defaults to 210,000 and accepts 1,000 through 1,000,000: AWS-LC's FIPS
 module approves PBKDF2 from 1,000 iterations, and every build keeps to its bounds.
 `--user-password-pbkdf2-iterations` (`NERVIX_USER_PASSWORD_PBKDF2_ITERATIONS`) seeds it only at first bootstrap. The
-default user's `--initial-user-password` must be inside the
+initial user's `--initial-user-name` and `--initial-user-password` (`NERVIX_INITIAL_USER_PASSWORD`)
+initialize an uninitialized cluster user directory in one replicated cluster decision. The password
+must be inside the
 [password profile](cryptography.md#the-password-profile), at least 15 characters and at most 128
-bytes, or the node refuses to start.
+bytes, or the node refuses to start. Once the directory is initialized, restarting any node,
+joining a node, installing a snapshot, or changing startup settings never recreates a deleted
+initial account, adds another user, or resets an existing password or access state.
 The value is cluster policy, because every node must honor the same creation promise.
 The next `CREATE USER` or `ALTER USER … SET PASSWORD` uses the cost that its admission captures.
 Changing the policy preserves existing credentials and the evidence kept by already admitted
@@ -2526,7 +2530,9 @@ commands. `ALTER USER … SET PASSWORD` replaces only the named account's creden
 keeps its access status, labels and work, and each server ends earlier sign-ins when it applies the
 change. `ALTER USER <name> DISABLE` and `ALTER USER <name> ENABLE` change only the account's access
 status; disabling ends the account's sessions on each server that applies the change, and enabling
-requires a fresh sign-in.
+requires a fresh sign-in. `DELETE USER <name>` permanently removes the account, credential, and
+labels together and ends its active sessions; each account is identified internally by a monotonic
+immutable account identity so recreating a login name never inherits the former account's work.
 Verification uses a persisted common work count that never falls below any cost the cluster has
 admitted, preserving equal work for enabled, disabled and unknown names across changes, restart and
 restore.

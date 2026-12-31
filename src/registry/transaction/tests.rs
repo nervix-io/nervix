@@ -11,7 +11,7 @@ use nervix_models::{
     DropModel, FieldName, ImpactEdgeKind, ImpactPlanningBasis, Model, ModelKind,
     NodeParametrization, ParseAsType, RelayName, ResetWasmState, ResourceId, ResourceName,
     ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
-    RouteParametrization, SchemaField, StateBranchField, StateBranchSelection, Statement, UserName,
+    RouteParametrization, SchemaField, StateBranchField, StateBranchSelection, Statement,
     VhostTlsResource,
 };
 use nonzero_ext::nonzero;
@@ -1761,8 +1761,7 @@ pub(super) fn fixture_uploads(
         };
         records.push(ResourceUpload {
             key: ResourceUploadKey::new(
-                UserName::parse("default")
-                    .assured("the fixture owner is an identifier-shaped literal"),
+                nervix_models::UserAccountId::FIRST,
                 domain.clone(),
                 named(resource),
                 ResourceUploadIdentity::parse(format!("upload-{version}"))

@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{CommandExecutionReference, CredentialRevision, UserName};
+use nervix_models::{CommandExecutionReference, CredentialRevision, UserAccountId, UserName};
 use nervix_primitives::sync::{
     StdArc, StdWeak,
     blocking::{Mutex, RwLock},
@@ -33,6 +33,7 @@ pub struct CredentialRevocation {
 }
 
 struct CredentialSession {
+    account_id: UserAccountId,
     name: UserName,
     revision: CredentialRevision,
     ended: watch::Sender<Option<CredentialRevocation>>,
@@ -46,6 +47,7 @@ impl std::fmt::Debug for UserAuthentication {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("UserAuthentication")
+            .field("account_id", &self.account_id())
             .field("user", self.user())
             .field("revision", &self.revision())
             .finish_non_exhaustive()
@@ -53,6 +55,10 @@ impl std::fmt::Debug for UserAuthentication {
 }
 
 impl UserAuthentication {
+    pub fn account_id(&self) -> UserAccountId {
+        self.0.account_id
+    }
+
     pub fn user(&self) -> &UserName {
         &self.0.name
     }
@@ -92,17 +98,18 @@ impl UserAuthentication {
 /// reference so an account with no active calls keeps neither the notification nor its buffer.
 #[derive(Default)]
 pub(super) struct CredentialSessions {
-    users: Mutex<BTreeMap<UserName, StdWeak<CredentialSession>>>,
+    users: Mutex<BTreeMap<UserAccountId, StdWeak<CredentialSession>>>,
 }
 
 impl StoreInner {
     pub(super) fn authenticate_current_credential(
         &self,
+        account_id: UserAccountId,
         name: UserName,
         revision: CredentialRevision,
     ) -> Option<UserAuthentication> {
         self.credential_sessions
-            .bind(&self.state_machine, name, revision)
+            .bind(&self.state_machine, account_id, name, revision)
     }
 }
 
@@ -110,24 +117,29 @@ impl CredentialSessions {
     fn bind(
         &self,
         applied: &RwLock<StateMachineData>,
+        account_id: UserAccountId,
         name: UserName,
         revision: CredentialRevision,
     ) -> Option<UserAuthentication> {
         let state = applied.read();
         let user = state.users.get(&name)?;
-        if user.record.status != nervix_models::UserAccessStatus::Enabled
+        if user.account_id != account_id
+            || user.record.status != nervix_models::UserAccessStatus::Enabled
             || !user.credential_revision.matches(Some(revision))
         {
             return None;
         }
-        // Register while retaining the same applied-state read used to verify the revision. The
-        // publication writer updates this map before releasing its write lock.
+        // Register while retaining the same applied-state read used to verify the identity and
+        // revision. The publication writer updates this map before releasing its write lock.
         let mut users = self.users.lock();
-        let slot = users.entry(name.clone()).or_default();
-        if let Some(session) = slot.upgrade() {
+        let slot = users.entry(account_id).or_default();
+        if let Some(session) = slot.upgrade()
+            && session.revision.matches(Some(revision))
+        {
             return Some(UserAuthentication(session));
         }
         let session = StdArc::new(CredentialSession {
+            account_id,
             name,
             revision,
             ended: watch::channel(None).0,
@@ -141,28 +153,40 @@ impl CredentialSessions {
             return;
         }
         let mut users = self.users.lock();
-        for name in state.users.changed_keys(&preceding.users) {
-            let user = state.users.get(name);
-            let Some(session) = users.get(name).and_then(StdWeak::upgrade) else {
-                users.remove(name);
+        let mut revoked = Vec::new();
+        for (&account_id, slot) in users.iter() {
+            let Some(session) = slot.upgrade() else {
+                revoked.push((account_id, None));
                 continue;
             };
+            let user = state.users.get(&session.name);
             if user.is_some_and(|user| {
-                user.record.status == nervix_models::UserAccessStatus::Enabled
+                user.account_id == account_id
+                    && user.record.status == nervix_models::UserAccessStatus::Enabled
                     && user.credential_revision.matches(Some(session.revision))
             }) {
                 continue;
             }
-            users.remove(name);
-            let command = match user.and_then(|user| user.credential_change.as_ref()) {
-                Some(change) if change.replaced.matches(Some(session.revision)) => {
-                    Some(change.reference.clone())
+            let command = match user {
+                Some(user) if user.account_id == account_id => {
+                    match user.credential_change.as_ref() {
+                        Some(change) if change.replaced.matches(Some(session.revision)) => {
+                            Some(change.reference.clone())
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             };
-            session
-                .ended
-                .send_replace(Some(CredentialRevocation { command }));
+            revoked.push((account_id, Some((session, command))));
+        }
+        for (account_id, ending) in revoked {
+            users.remove(&account_id);
+            if let Some((session, command)) = ending {
+                session
+                    .ended
+                    .send_replace(Some(CredentialRevocation { command }));
+            }
         }
     }
 }
@@ -197,7 +221,9 @@ mod shuttle_tests {
     }
 
     fn password_change(
+        actor: UserAccountId,
         name: &UserName,
+        expected_target: Option<UserAccountId>,
         reference: CommandExecutionReference,
         authenticated_at: CredentialRevision,
         seed: u8,
@@ -207,12 +233,13 @@ mod shuttle_tests {
             .assured("the model uses valid credential records");
         let execution = CommandExecution::applying(
             reference,
-            name.clone(),
+            actor,
             None,
             [seed; 32],
             at,
             CommandExecutionEffect::SetUserPassword {
                 name: name.clone(),
+                expected_target,
                 password_credential: credential,
                 authenticated_at,
             },
@@ -255,16 +282,18 @@ mod shuttle_tests {
                 last_applied_log_id: Some(log_id(original)),
                 ..StateMachineData::default()
             };
-            state.install_user(UserRecord {
-                name: name.clone(),
-                password_credential: password,
-                labels: EntityLabels::default(),
-                status: nervix_models::UserAccessStatus::Enabled,
-            });
+            let account_id = state
+                .install_new_user(UserRecord {
+                    name: name.clone(),
+                    password_credential: password,
+                    labels: EntityLabels::default(),
+                    status: nervix_models::UserAccessStatus::Enabled,
+                })
+                .assured("installing the initial account succeeds");
             let applied = Arc::new(RwLock::new(state));
             let sessions = Arc::new(CredentialSessions::default());
             let established = sessions
-                .bind(&applied, name.clone(), original)
+                .bind(&applied, account_id, name.clone(), original)
                 .assured("the first sign-in sees the installed credential");
             let waiting = thread::spawn({
                 let established = established.clone();
@@ -291,8 +320,16 @@ mod shuttle_tests {
             let writer = thread::spawn({
                 let applied = applied.clone();
                 let sessions = sessions.clone();
-                let change = password_change(&name, first.clone(), original, 2);
-                let later = password_change(&name, second, replacement, 3);
+                let change = password_change(
+                    account_id,
+                    &name,
+                    Some(account_id),
+                    first.clone(),
+                    original,
+                    2,
+                );
+                let later =
+                    password_change(account_id, &name, Some(account_id), second, replacement, 3);
                 move || {
                     publish_entry(&applied, &sessions, replacement, &change);
                     publish_entry(&applied, &sessions, current, &later);
@@ -308,7 +345,7 @@ mod shuttle_tests {
                 let applied = applied.clone();
                 let sessions = sessions.clone();
                 let name = name.clone();
-                move || sessions.bind(&applied, name, original)
+                move || sessions.bind(&applied, account_id, name, original)
             });
             cancellation.cancel();
             writer
@@ -327,10 +364,14 @@ mod shuttle_tests {
                 assert!(competing_call.while_current(|| ()).is_none());
             }
             assert!(established.while_current(|| ()).is_none());
-            assert!(sessions.bind(&applied, name.clone(), original).is_none());
             assert!(
                 sessions
-                    .bind(&applied, name, current)
+                    .bind(&applied, account_id, name.clone(), original)
+                    .is_none()
+            );
+            assert!(
+                sessions
+                    .bind(&applied, account_id, name, current)
                     .and_then(|new| new.while_current(|| ()))
                     .is_some()
             );
@@ -338,8 +379,9 @@ mod shuttle_tests {
     }
 
     fn access_change(
-        actor: &UserName,
+        actor: UserAccountId,
         target: &UserName,
+        expected_target: Option<UserAccountId>,
         status: nervix_models::UserAccessStatus,
         reference: CommandExecutionReference,
         authenticated_at: CredentialRevision,
@@ -348,13 +390,72 @@ mod shuttle_tests {
         let at = Timestamp::from_unix_nanos(1_700_000_000_000_000_000);
         let execution = CommandExecution::applying(
             reference,
-            actor.clone(),
+            actor,
             None,
             [seed; 32],
             at,
             CommandExecutionEffect::SetUserAccess {
                 name: target.clone(),
+                expected_target,
                 status,
+                authenticated_at,
+            },
+        );
+        ConsensusCommand::AdmitCommandExecution {
+            execution: Box::new(execution),
+            mutation_domains: BTreeSet::new(),
+            policy: CommandExecutionAdmissionPolicy::at(at, Duration::from_secs(60), 8),
+        }
+    }
+
+    fn delete_user_command(
+        actor: UserAccountId,
+        target: &UserName,
+        expected_target: Option<UserAccountId>,
+        reference: CommandExecutionReference,
+        authenticated_at: CredentialRevision,
+        seed: u8,
+    ) -> ConsensusCommand {
+        let at = Timestamp::from_unix_nanos(1_700_000_000_000_000_000);
+        let execution = CommandExecution::applying(
+            reference,
+            actor,
+            None,
+            [seed; 32],
+            at,
+            CommandExecutionEffect::DeleteUser {
+                name: target.clone(),
+                expected_target,
+                authenticated_at,
+            },
+        );
+        ConsensusCommand::AdmitCommandExecution {
+            execution: Box::new(execution),
+            mutation_domains: BTreeSet::new(),
+            policy: CommandExecutionAdmissionPolicy::at(at, Duration::from_secs(60), 8),
+        }
+    }
+
+    fn create_user_command(
+        actor: UserAccountId,
+        target: &UserName,
+        password: PasswordCredential,
+        reference: CommandExecutionReference,
+        authenticated_at: CredentialRevision,
+        seed: u8,
+    ) -> ConsensusCommand {
+        let at = Timestamp::from_unix_nanos(1_700_000_000_000_000_000);
+        let execution = CommandExecution::applying(
+            reference,
+            actor,
+            None,
+            [seed; 32],
+            at,
+            CommandExecutionEffect::CreateUser {
+                if_not_exists: false,
+                name: target.clone(),
+                password_credential: password,
+                labels: EntityLabels::default(),
                 authenticated_at,
             },
         );
@@ -377,33 +478,46 @@ mod shuttle_tests {
                 last_applied_log_id: Some(log_id(initial)),
                 ..StateMachineData::default()
             };
-            for name in [&alice, &bob] {
-                state.install_user(UserRecord {
-                    name: name.clone(),
+            let alice_id = state
+                .install_new_user(UserRecord {
+                    name: alice.clone(),
                     password_credential: password.clone(),
                     labels: EntityLabels::default(),
                     status: nervix_models::UserAccessStatus::Enabled,
-                });
-            }
+                })
+                .assured("alice installs");
+            let bob_id = state
+                .install_new_user(UserRecord {
+                    name: bob.clone(),
+                    password_credential: password,
+                    labels: EntityLabels::default(),
+                    status: nervix_models::UserAccessStatus::Enabled,
+                })
+                .assured("bob installs");
             let applied = Arc::new(RwLock::new(state));
             let sessions = Arc::new(CredentialSessions::default());
             let next_rev = Arc::new(Mutex::new(11_u64));
             let alice_session = sessions
-                .bind(&applied, alice.clone(), initial)
+                .bind(&applied, alice_id, alice.clone(), initial)
                 .assured("alice signed in");
             let bob_session = sessions
-                .bind(&applied, bob.clone(), initial)
+                .bind(&applied, bob_id, bob.clone(), initial)
                 .assured("bob signed in");
 
-            let run_disable = |actor: UserName, target: UserName, ref_hex: &str, seed: u8| {
+            let run_disable = |actor: UserAccountId,
+                               target: UserName,
+                               target_id: UserAccountId,
+                               ref_hex: &str,
+                               seed: u8| {
                 let applied = applied.clone();
                 let sessions = sessions.clone();
                 let next_rev = next_rev.clone();
                 let reference =
                     CommandExecutionReference::parse(ref_hex).assured("valid execution reference");
                 let cmd = access_change(
-                    &actor,
+                    actor,
                     &target,
+                    Some(target_id),
                     nervix_models::UserAccessStatus::Disabled,
                     reference,
                     initial,
@@ -424,14 +538,16 @@ mod shuttle_tests {
             };
 
             let t_alice = run_disable(
-                alice.clone(),
+                alice_id,
                 bob.clone(),
+                bob_id,
                 "018bcfe5-6800-7000-8000-000000000101",
                 1,
             );
             let t_bob = run_disable(
-                bob.clone(),
+                bob_id,
                 alice.clone(),
+                alice_id,
                 "018bcfe5-6800-7000-8000-000000000102",
                 2,
             );
@@ -487,6 +603,119 @@ mod shuttle_tests {
     }
 
     #[test]
+    fn shuttle_concurrent_delete_and_disable_always_leave_one_enabled_user() {
+        nervix_model_harness::shuttle::check_interleavings(|| {
+            let alice = UserName::parse("alice").assured("valid user name");
+            let bob = UserName::parse("bob").assured("valid user name");
+            let initial = CredentialRevision::at_revision(10);
+            let password =
+                PasswordCredential::from_parts(1000, [1; 16], [1; 64]).assured("valid credential");
+            let mut state = StateMachineData {
+                last_applied_log_id: Some(log_id(initial)),
+                ..StateMachineData::default()
+            };
+            let alice_id = state
+                .install_new_user(UserRecord {
+                    name: alice.clone(),
+                    password_credential: password.clone(),
+                    labels: EntityLabels::default(),
+                    status: nervix_models::UserAccessStatus::Enabled,
+                })
+                .assured("alice installs");
+            let bob_id = state
+                .install_new_user(UserRecord {
+                    name: bob.clone(),
+                    password_credential: password,
+                    labels: EntityLabels::default(),
+                    status: nervix_models::UserAccessStatus::Enabled,
+                })
+                .assured("bob installs");
+            let applied = Arc::new(RwLock::new(state));
+            let sessions = Arc::new(CredentialSessions::default());
+            let next_rev = Arc::new(Mutex::new(11_u64));
+            let alice_session = sessions
+                .bind(&applied, alice_id, alice.clone(), initial)
+                .assured("alice signed in");
+            let bob_session = sessions
+                .bind(&applied, bob_id, bob.clone(), initial)
+                .assured("bob signed in");
+
+            let run_cmd = |cmd: ConsensusCommand| {
+                let applied = applied.clone();
+                let sessions = sessions.clone();
+                let next_rev = next_rev.clone();
+                thread::spawn(move || {
+                    let mut state = applied.write();
+                    let preceding = state.clone();
+                    let mut rev_guard = next_rev.lock();
+                    let rev = *rev_guard;
+                    *rev_guard += 1;
+                    drop(rev_guard);
+                    state.last_applied_log_id = Some(log_id(CredentialRevision::at_revision(rev)));
+                    let result = apply_consensus_command(&mut state, &cmd);
+                    sessions.publish(&state, &preceding);
+                    result.response
+                })
+            };
+
+            let delete_bob = delete_user_command(
+                alice_id,
+                &bob,
+                Some(bob_id),
+                CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000301")
+                    .assured("valid ref"),
+                initial,
+                1,
+            );
+            let disable_alice = access_change(
+                bob_id,
+                &alice,
+                Some(alice_id),
+                nervix_models::UserAccessStatus::Disabled,
+                CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000302")
+                    .assured("valid ref"),
+                initial,
+                2,
+            );
+
+            let t_alice = run_cmd(delete_bob);
+            let t_bob = run_cmd(disable_alice);
+            let r_alice = t_alice.join().assured("alice delete finished");
+            let r_bob = t_bob.join().assured("bob disable finished");
+
+            let final_state = applied.read();
+            let enabled_count = final_state
+                .users
+                .values()
+                .filter(|user| user.record.status == nervix_models::UserAccessStatus::Enabled)
+                .count();
+            assert_eq!(enabled_count, 1, "at least one enabled user remains");
+            if r_alice == ConsensusResponse::Applied {
+                assert!(matches!(
+                    r_bob,
+                    ConsensusResponse::Conflict(
+                        crate::ConsensusConflict::UserAccessAuthenticationSuperseded
+                    )
+                ));
+                assert!(!final_state.users.contains_key(&bob));
+                assert!(alice_session.while_current(|| ()).is_some());
+                assert!(bob_session.while_current(|| ()).is_none());
+            } else {
+                assert_eq!(r_bob, ConsensusResponse::Applied);
+                assert!(matches!(
+                    r_alice,
+                    ConsensusResponse::Conflict(
+                        crate::ConsensusConflict::UserAccessAuthenticationSuperseded
+                    )
+                ));
+                assert!(final_state.users.contains_key(&bob));
+                assert!(bob_session.while_current(|| ()).is_some());
+                assert!(alice_session.while_current(|| ()).is_none());
+            }
+        });
+    }
+
+    #[test]
     fn shuttle_skipped_disable_and_reenable_revokes_earlier_session_and_rejects_stale_bind() {
         nervix_model_harness::shuttle::check_interleavings(|| {
             let admin = UserName::parse("admin").assured("valid user name");
@@ -499,14 +728,22 @@ mod shuttle_tests {
                 last_applied_log_id: Some(log_id(original)),
                 ..StateMachineData::default()
             };
-            for name in [&admin, &sam] {
-                initial_state.install_user(UserRecord {
-                    name: name.clone(),
+            let admin_id = initial_state
+                .install_new_user(UserRecord {
+                    name: admin.clone(),
                     password_credential: password.clone(),
                     labels: EntityLabels::default(),
                     status: nervix_models::UserAccessStatus::Enabled,
-                });
-            }
+                })
+                .assured("admin installs");
+            let sam_id = initial_state
+                .install_new_user(UserRecord {
+                    name: sam.clone(),
+                    password_credential: password,
+                    labels: EntityLabels::default(),
+                    status: nervix_models::UserAccessStatus::Enabled,
+                })
+                .assured("sam installs");
             // Prepare a snapshot state that disabled sam at rev 11 and re-enabled sam at rev 12.
             let mut snapshot_state = initial_state.clone();
             snapshot_state.last_applied_log_id = Some(log_id(CredentialRevision::at_revision(11)));
@@ -520,8 +757,9 @@ mod shuttle_tests {
                 apply_consensus_command(
                     &mut snapshot_state,
                     &access_change(
-                        &admin,
+                        admin_id,
                         &sam,
+                        Some(sam_id),
                         nervix_models::UserAccessStatus::Disabled,
                         disable_ref,
                         original,
@@ -536,8 +774,9 @@ mod shuttle_tests {
                 apply_consensus_command(
                     &mut snapshot_state,
                     &access_change(
-                        &admin,
+                        admin_id,
                         &sam,
+                        Some(sam_id),
                         nervix_models::UserAccessStatus::Enabled,
                         enable_ref,
                         original,
@@ -551,7 +790,7 @@ mod shuttle_tests {
             let applied = Arc::new(RwLock::new(initial_state));
             let sessions = Arc::new(CredentialSessions::default());
             let held = sessions
-                .bind(&applied, sam.clone(), original)
+                .bind(&applied, sam_id, sam.clone(), original)
                 .assured("sam signed in before snapshot");
             let waiter = thread::spawn({
                 let held = held.clone();
@@ -576,7 +815,7 @@ mod shuttle_tests {
                 let applied = applied.clone();
                 let sessions = sessions.clone();
                 let sam = sam.clone();
-                move || sessions.bind(&applied, sam, original)
+                move || sessions.bind(&applied, sam_id, sam, original)
             });
 
             installer.join().assured("snapshot published");
@@ -587,12 +826,188 @@ mod shuttle_tests {
                 assert!(bound.while_current(|| ()).is_none());
             }
             assert!(held.while_current(|| ()).is_none());
-            assert!(sessions.bind(&applied, sam.clone(), original).is_none());
             assert!(
                 sessions
-                    .bind(&applied, sam, reenabled)
+                    .bind(&applied, sam_id, sam.clone(), original)
+                    .is_none()
+            );
+            assert!(
+                sessions
+                    .bind(&applied, sam_id, sam, reenabled)
                     .and_then(|fresh| fresh.while_current(|| ()))
                     .is_some()
+            );
+        });
+    }
+
+    #[test]
+    fn shuttle_delete_and_recreate_revokes_former_account_session_and_rejects_stale_label_edit() {
+        nervix_model_harness::shuttle::check_interleavings(|| {
+            let admin = UserName::parse("admin").assured("valid user name");
+            let sam = UserName::parse("sam").assured("valid user name");
+            let original = CredentialRevision::at_revision(10);
+            let recreated = CredentialRevision::at_revision(12);
+            let password =
+                PasswordCredential::from_parts(1000, [5; 16], [5; 64]).assured("valid credential");
+            let mut initial_state = StateMachineData {
+                last_applied_log_id: Some(log_id(original)),
+                parameters: Some(nervix_models::ClusterParameterRecord {
+                    revision: std::num::NonZeroU64::MIN,
+                    values: nervix_models::ClusterParameterValues::default(),
+                }),
+                ..StateMachineData::default()
+            };
+            let admin_id = initial_state
+                .install_new_user(UserRecord {
+                    name: admin.clone(),
+                    password_credential: password.clone(),
+                    labels: EntityLabels::default(),
+                    status: nervix_models::UserAccessStatus::Enabled,
+                })
+                .assured("admin installs");
+            let sam_old_id = initial_state
+                .install_new_user(UserRecord {
+                    name: sam.clone(),
+                    password_credential: password.clone(),
+                    labels: EntityLabels::default(),
+                    status: nervix_models::UserAccessStatus::Enabled,
+                })
+                .assured("old sam installs");
+            // Admit a label edit bound to old Sam before delete+recreate happens.
+            let label_ref =
+                CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000401")
+                    .assured("valid ref");
+            let at = Timestamp::from_unix_nanos(1_700_000_000_000_000_000);
+            let admit_labels = ConsensusCommand::AdmitCommandExecution {
+                execution: Box::new(CommandExecution::applying(
+                    label_ref.clone(),
+                    admin_id,
+                    None,
+                    [41; 32],
+                    at,
+                    CommandExecutionEffect::EditAdministrativeLabels {
+                        target: nervix_models::AdministrativeLabelTarget::User(sam.clone()),
+                        target_account: Some(sam_old_id),
+                        authenticated_at: Some(original),
+                        mutation: serde_json::from_value(
+                            serde_json::json!({"team": {"set": "former"}}),
+                        )
+                        .assured("valid label mutation"),
+                        outcome: None,
+                    },
+                )),
+                mutation_domains: BTreeSet::new(),
+                policy: CommandExecutionAdmissionPolicy::at(at, Duration::from_secs(60), 8),
+            };
+            assert_eq!(
+                apply_consensus_command(&mut initial_state, &admit_labels).response,
+                ConsensusResponse::Applied
+            );
+
+            // Snapshot deletes old Sam at rev 11 and creates new Sam with the same password at rev 12.
+            let mut snapshot_state = initial_state.clone();
+            snapshot_state.last_applied_log_id = Some(log_id(CredentialRevision::at_revision(11)));
+            assert_eq!(
+                apply_consensus_command(
+                    &mut snapshot_state,
+                    &delete_user_command(
+                        admin_id,
+                        &sam,
+                        Some(sam_old_id),
+                        CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000402")
+                            .assured("valid ref"),
+                        original,
+                        1,
+                    ),
+                )
+                .response,
+                ConsensusResponse::Applied
+            );
+            snapshot_state.last_applied_log_id = Some(log_id(recreated));
+            assert_eq!(
+                apply_consensus_command(
+                    &mut snapshot_state,
+                    &create_user_command(
+                        admin_id,
+                        &sam,
+                        password,
+                        CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000403")
+                            .assured("valid ref"),
+                        original,
+                        2,
+                    ),
+                )
+                .response,
+                ConsensusResponse::Applied
+            );
+            let sam_new_id = snapshot_state
+                .users
+                .get(&sam)
+                .assured("new sam exists")
+                .account_id;
+            assert_ne!(sam_new_id, sam_old_id);
+
+            let applied = Arc::new(RwLock::new(initial_state));
+            let sessions = Arc::new(CredentialSessions::default());
+            let held_old = sessions
+                .bind(&applied, sam_old_id, sam.clone(), original)
+                .assured("old sam signed in");
+            let installer = thread::spawn({
+                let applied = applied.clone();
+                let sessions = sessions.clone();
+                move || {
+                    let mut state = applied.write();
+                    let preceding = std::mem::replace(&mut *state, snapshot_state);
+                    sessions.publish(&state, &preceding);
+                }
+            });
+            let racing_bind = thread::spawn({
+                let applied = applied.clone();
+                let sessions = sessions.clone();
+                let sam = sam.clone();
+                move || sessions.bind(&applied, sam_old_id, sam, original)
+            });
+
+            installer.join().assured("snapshot installed");
+            if let Some(bound) = racing_bind.join().assured("racing bind finished") {
+                assert!(bound.revocation().is_some());
+                assert!(bound.while_current(|| ()).is_none());
+            }
+            assert!(held_old.while_current(|| ()).is_none());
+            assert!(
+                sessions
+                    .bind(&applied, sam_old_id, sam.clone(), recreated)
+                    .is_none(),
+                "old account identity cannot bind to replacement account revision"
+            );
+            assert!(
+                sessions
+                    .bind(&applied, sam_new_id, sam.clone(), recreated)
+                    .and_then(|fresh| fresh.while_current(|| ()))
+                    .is_some()
+            );
+
+            // Executing the pending label edit bound to old Sam must not mutate new Sam.
+            let mut state = applied.write();
+            let apply_labels = apply_consensus_command(
+                &mut state,
+                &ConsensusCommand::EditAdministrativeLabels {
+                    reference: label_ref,
+                },
+            );
+            assert!(matches!(
+                apply_labels.response,
+                ConsensusResponse::Conflict(crate::ConsensusConflict::EntityLabels { .. })
+            ));
+            assert!(
+                state
+                    .users
+                    .get(&sam)
+                    .assured("new sam exists")
+                    .record
+                    .labels
+                    .is_empty(),
+                "replacement account kept empty labels"
             );
         });
     }

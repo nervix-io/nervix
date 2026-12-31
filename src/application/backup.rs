@@ -486,7 +486,7 @@ impl SessionServiceImpl {
         execution: &CommandExecution,
         backup: &Backup,
     ) -> error_stack::Result<BackupArchiveSummary, BackupError> {
-        let Some(owner) = execution.owner().cloned() else {
+        let Some(owner) = execution.owner() else {
             return Err(Report::new(BackupError::MissingOwner));
         };
         let retained_until = self.backup_retained_until(execution)?;
@@ -918,7 +918,6 @@ impl SessionServiceImpl {
         );
         let owner = execution
             .owner()
-            .cloned()
             .ok_or_else(|| Report::new(BackupError::MissingOwner))?;
         let digest = execution
             .request_digest()
@@ -938,7 +937,7 @@ impl SessionServiceImpl {
             progress: &progress,
             deadline,
         }
-        .acquire_lease(&execution.reference, &owner, digest)
+        .acquire_lease(&execution.reference, owner, digest)
         .await?;
         let Some(mutation) = acquired.domain_mutation(domain).cloned() else {
             return Err(Report::new(BackupError::CaptureDomain {

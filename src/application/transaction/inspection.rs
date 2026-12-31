@@ -26,7 +26,7 @@ use nervix_models::{
     ActualExecutionStepImpact, ClusterNodeName, ExecutionStepImpactReport, TransactionImpactReport,
     TransactionInspection, TransactionInspectionRejection, TransactionInspectionRequest,
     TransactionInspectionTarget, TransactionLifecycle, TransactionOperationNumber,
-    TransactionOperationRange, TransactionPosition, TransactionStatus, UserName,
+    TransactionOperationRange, TransactionPosition, TransactionStatus, UserAccountId, UserName,
 };
 use thiserror::Error;
 use tracing::debug;
@@ -41,6 +41,7 @@ use crate::application::{session_service::SessionServiceImpl, subscription::Sess
 /// change a binding, a domain or a subscription on its way through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InspectingSession<'a> {
+    pub owner: UserAccountId,
     pub user: &'a UserName,
     /// The transaction bound to the session, which [`TransactionInspectionTarget::Attached`]
     /// reads.
@@ -50,6 +51,7 @@ pub struct InspectingSession<'a> {
 impl<'a> From<&'a SessionSubscriptions> for InspectingSession<'a> {
     fn from(subscriptions: &'a SessionSubscriptions) -> Self {
         Self {
+            owner: subscriptions.account_id,
             user: &subscriptions.user,
             attached_transaction: subscriptions.transaction_id(),
         }
@@ -149,7 +151,7 @@ impl SessionServiceImpl {
                 format!("transaction '{transaction_id}' is unknown"),
             );
         };
-        if &transaction.owner != session.user {
+        if transaction.owner != session.owner {
             return TransactionInspectionOutcome::rejected(
                 TransactionInspectionRejection::NotOwner,
                 format!("transaction '{transaction_id}' belongs to another user"),

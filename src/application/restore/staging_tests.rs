@@ -193,7 +193,7 @@ impl RestoringNode {
                 .assured("the fixture credential uses the password work floor");
             service
                 .consensus
-                .create_user(UserRecord {
+                .initialize_user_directory(UserRecord {
                     name,
                     password_credential,
                     labels: EntityLabels::default(),
@@ -232,12 +232,17 @@ impl RestoringNode {
     fn authentication(&self) -> UserAuthentication {
         let consensus = &self.service().inner.consensus;
         let name = user();
-        let revision = consensus
+        let input = consensus
             .authentication_input(Some(&name))
-            .and_then(|input| input.revision())
+            .assured("the fixture installed the test user");
+        let account_id = input
+            .account_id()
+            .assured("the fixture installed the test user account");
+        let revision = input
+            .revision()
             .assured("the fixture installed the test user");
         consensus
-            .authenticate_current_credential(name, revision)
+            .authenticate_current_credential(account_id, name, revision)
             .assured("the fixture credential is current")
     }
 
