@@ -272,6 +272,18 @@ single_client_emitter_plan! {
 }
 
 single_client_emitter_plan! {
+    /// A BigQuery emitter: the table it appends into through the Storage Write API `_default`
+    /// stream, the mapping of each column, its required `MAX REQUESTS` ceiling and its `BATCH`
+    /// bounds.
+    BigQueryTableEmitterPlan {
+        max_requests: std::num::NonZeroU32,
+        table: nervix_models::BigQueryTableName,
+        mapping: MappedValuesPlan,
+        batch: EmitterBatchPolicy,
+    }
+}
+
+single_client_emitter_plan! {
     /// One provisioned Elasticsearch index and its projected create documents.
     ElasticsearchIndexEmitterPlan {
         max_requests: std::num::NonZeroU32,
