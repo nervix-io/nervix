@@ -198,7 +198,7 @@ async fn restore_processor_wasm_state_reset_branches(
             incarnation,
             restored_at,
             claimed_in,
-            ProcessorBranchSlot::Live(task),
+            ProcessorBranchSlot::Live(Box::new(task)),
         );
     }
     Ok(())
@@ -1072,7 +1072,7 @@ impl ProcessorWasmStateResetContext<'_> {
                 &key,
                 incarnation,
                 execution_now,
-                ProcessorBranchSlot::Live(task),
+                ProcessorBranchSlot::Live(Box::new(task)),
             );
             // The branch runs, so nothing of the guest it replaces is needed any more.
             current.unstarted.pop_front();

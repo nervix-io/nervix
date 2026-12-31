@@ -677,7 +677,7 @@ impl BuiltBranches {
                 built.lifetime.incarnation,
                 built.lifetime.last_ingestion,
                 built.lifetime.claimed_in,
-                ProcessorBranchSlot::Live(task),
+                ProcessorBranchSlot::Live(Box::new(task)),
             );
         }
         let processor = ModelName::from(&template.owner.node.identifier);

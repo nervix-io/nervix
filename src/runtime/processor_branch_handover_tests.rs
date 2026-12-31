@@ -190,9 +190,9 @@ impl OpenWindowFixture {
         )
         .await
         .assured("the node has the window its branch restores");
-        Arc::new(ProcessorBranchSlot::Live(
+        Arc::new(ProcessorBranchSlot::Live(Box::new(
             branch.start(VecDeque::new(), None),
-        ))
+        )))
     }
 }
 

@@ -631,7 +631,7 @@ impl RepartitionedUnit {
                 branch,
                 Timestamp::from_unix_nanos(1_000),
                 *incarnation,
-                ProcessorBranchSlot::Live(task),
+                ProcessorBranchSlot::Live(Box::new(task)),
             );
         }
         parts

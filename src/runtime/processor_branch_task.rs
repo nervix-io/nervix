@@ -1504,7 +1504,7 @@ impl FirstBatch {
             &key,
             incarnation,
             accepted_at,
-            ProcessorBranchSlot::Live(task),
+            ProcessorBranchSlot::Live(Box::new(task)),
         );
         // The branch creation transition registers its one metric identity.
         if template.parametrizer.is_none() {

@@ -282,13 +282,13 @@ async fn a_removed_branch_holds_its_input_while_it_stops_and_its_sibling_takes_i
         alpha.clone(),
         long_ago(),
         1,
-        ProcessorBranchSlot::Live(alpha_task),
+        ProcessorBranchSlot::Live(Box::new(alpha_task)),
     );
     instances.restored(
         beta.clone(),
         just_now(),
         2,
-        ProcessorBranchSlot::Live(beta_task),
+        ProcessorBranchSlot::Live(Box::new(beta_task)),
     );
     let mut steps = UnitSteps::new();
 
@@ -415,7 +415,12 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
         may_end,
     } = held_branch();
     let mut instances = ProcessorParts::new(&runtime, &domain, &template);
-    instances.restored(acme.clone(), just_now(), 1, ProcessorBranchSlot::Live(task));
+    instances.restored(
+        acme.clone(),
+        just_now(),
+        1,
+        ProcessorBranchSlot::Live(Box::new(task)),
+    );
     let mut steps = UnitSteps::new();
     // No owner runs here that could answer the unit, so its node's own table tells it the lifetime
     // of a batch, as it tells a unit that is stopping.
@@ -546,7 +551,12 @@ async fn a_removed_branch_that_no_list_named_is_told_to_send_nothing() {
     listed.task.continued_copy = Some(ContinuedCopy::window());
     unlisted.task.continued_copy = Some(ContinuedCopy::window());
     for (key, task) in [(&acme, listed.task), (&globex, unlisted.task)] {
-        instances.restored(key.clone(), just_now(), 1, ProcessorBranchSlot::Live(task));
+        instances.restored(
+            key.clone(),
+            just_now(),
+            1,
+            ProcessorBranchSlot::Live(Box::new(task)),
+        );
     }
     let confirmation = ListConfirmation::without_restored_branches();
     let lists = UnitBranchLists::new(&runtime, &domain, &by_tenant, None, &confirmation);
@@ -838,7 +848,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         running.clone(),
         just_now(),
         3,
-        ProcessorBranchSlot::Live(running_branch.task),
+        ProcessorBranchSlot::Live(Box::new(running_branch.task)),
     );
     let mut steps = UnitSteps::new();
 
@@ -992,7 +1002,7 @@ async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
         running.clone(),
         just_now(),
         1,
-        ProcessorBranchSlot::Live(task),
+        ProcessorBranchSlot::Live(Box::new(task)),
     );
     let mut steps = UnitSteps::new();
 
@@ -1088,7 +1098,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             Some(inherited_tenant_key(name, 1, origin)),
             just_now(),
             incarnation,
-            ProcessorBranchSlot::Live(held_branch().task),
+            ProcessorBranchSlot::Live(Box::new(held_branch().task)),
         );
     }
     let mut moves = holder.moves_of(&mut instances);
@@ -1236,7 +1246,7 @@ async fn a_forget_leaves_the_branch_its_own_partition_keeps_before_a_record_of_i
         Some(restored),
         just_now(),
         1,
-        ProcessorBranchSlot::Live(held_branch().task),
+        ProcessorBranchSlot::Live(Box::new(held_branch().task)),
     );
     let mut moves = holder.moves_of(&mut instances);
 
@@ -1300,7 +1310,7 @@ async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
             Some(inherited_tenant_key(name, 1, before)),
             just_now(),
             1,
-            ProcessorBranchSlot::Live(branch.task),
+            ProcessorBranchSlot::Live(Box::new(branch.task)),
         );
         if name == "kept" {
             kept_branch = Some(branch.told_to_stop);
@@ -1390,7 +1400,7 @@ async fn input_that_waits_runs_first_in_a_branch_a_claimant_did_not_get() {
         Some(restored),
         just_now(),
         1,
-        ProcessorBranchSlot::Live(held_branch().task),
+        ProcessorBranchSlot::Live(Box::new(held_branch().task)),
     );
     let mut moves = holder.moves_of(&mut instances);
     let branch = Some(kept.clone());
@@ -1483,13 +1493,13 @@ mod shuttle_checks {
                     alpha.clone(),
                     long_ago(),
                     1,
-                    ProcessorBranchSlot::Live(alpha_task),
+                    ProcessorBranchSlot::Live(Box::new(alpha_task)),
                 );
                 instances.restored(
                     beta.clone(),
                     just_now(),
                     2,
-                    ProcessorBranchSlot::Live(beta_task),
+                    ProcessorBranchSlot::Live(Box::new(beta_task)),
                 );
                 let mut steps = UnitSteps::new();
                 begin_owner_removals(
@@ -1622,7 +1632,12 @@ mod shuttle_checks {
         } = held_branch();
         // The unit follows the partition installed above, whose table names acme's lifetime.
         let mut instances = ProcessorParts::new(&runtime, &domain, &template);
-        instances.restored(acme.clone(), just_now(), 1, ProcessorBranchSlot::Live(task));
+        instances.restored(
+            acme.clone(),
+            just_now(),
+            1,
+            ProcessorBranchSlot::Live(Box::new(task)),
+        );
 
         let (stopping, stop) = watch::channel(false);
         let teardown = nervix_primitives::task::spawn({

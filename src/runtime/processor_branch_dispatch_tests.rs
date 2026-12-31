@@ -125,7 +125,7 @@ async fn processor_input_for_a_branch_task_that_stopped_fails_as_an_internal_err
         None,
         Timestamp::from_unix_nanos(1_000_000_000),
         1,
-        ProcessorBranchSlot::Live(ProcessorBranchTask {
+        ProcessorBranchSlot::Live(Box::new(ProcessorBranchTask {
             input: input_tx,
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
@@ -136,7 +136,7 @@ async fn processor_input_for_a_branch_task_that_stopped_fails_as_an_internal_err
             rest_tx: None,
             claim_rest: None,
             claimed_copy: None,
-        }),
+        })),
     );
 
     let (message, outcome) =

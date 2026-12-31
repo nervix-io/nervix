@@ -342,9 +342,7 @@ impl BranchCourse {
             result = self.unit.changed(), if unit_open => {
                 if result.is_err() {
                     self.is_published = false;
-                    if self.branch_rests.is_none() {
-                        return None;
-                    }
+                    self.branch_rests.as_ref()?;
                     return Some(self.latest);
                 }
                 let unit_course = UnitCourse::observe(&mut self.unit);

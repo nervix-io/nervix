@@ -104,7 +104,7 @@ impl PlayedSupervisor {
             Some(key.clone()),
             Timestamp::from_unix_nanos(1),
             incarnation,
-            ProcessorBranchSlot::Live(task),
+            ProcessorBranchSlot::Live(Box::new(task)),
         );
         received
     }

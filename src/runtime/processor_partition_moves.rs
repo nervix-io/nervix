@@ -102,7 +102,7 @@ mod claim_fetch_tests;
 /// claiming the branch's key.
 pub(in crate::runtime) enum ProcessorBranchSlot {
     /// The key's branch runs here.
-    Live(ProcessorBranchTask),
+    Live(Box<ProcessorBranchTask>),
     /// The key's branch stopped and its state was released to the unit the current partition count
     /// places it in. The state stays here, and the key in this unit's lifecycle, until that unit
     /// installed it and asks this one to forget it. The forget is confirmed once a stored lifecycle
@@ -2135,7 +2135,7 @@ fn install_built_branch(
         incarnation,
         last_activity,
         claimed_in,
-        ProcessorBranchSlot::Live(task),
+        ProcessorBranchSlot::Live(Box::new(task)),
     );
     if parts.version() < incarnation {
         parts.set_version(incarnation);
