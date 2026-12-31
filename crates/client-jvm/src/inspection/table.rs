@@ -7,7 +7,7 @@
 
 use jni::{
     Env,
-    objects::{JClass, JString},
+    objects::{JByteArray, JClass, JString},
     sys::{jboolean, jint, jlong},
 };
 use nervix_client_host::{Failure, FailureKind};
@@ -217,6 +217,103 @@ fn inspection_table_frame<'local>(
     )
 }
 
+fn require_branch_failure(
+    inspection: &nervix_client_host::Inspection,
+    index: jint,
+) -> Result<&nervix_client_core::wire::StateTableBranchFailure, Error> {
+    let index = marshal::size(index, "branch_failure")?;
+    require_table(inspection)?
+        .branch_failures
+        .get(index)
+        .ok_or_else(|| {
+            Error::from(Failure::new(
+                FailureKind::InvalidArgument,
+                "the state table has no branch failure at that index",
+            ))
+        })
+}
+
+native!(inspection_table_branch_failures_len(handle: long) -> int);
+fn inspection_table_branch_failures_len<'local>(
+    _env: &mut Env<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> Result<jint, Error> {
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let inspection = value!(handle).inspection()?;
+            marshal::count(require_table(inspection)?.branch_failures.len())
+        },
+    )
+}
+
+native!(inspection_table_branch_failure_fingerprint(handle: long, failure: int) -> [byte]);
+fn inspection_table_branch_failure_fingerprint<'local>(
+    env: &mut Env<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    failure: jint,
+) -> Result<JByteArray<'local>, Error> {
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let inspection = value!(handle).inspection()?;
+            match require_branch_failure(inspection, failure)?.branch_fingerprint {
+                Some(fp) => Ok(env.byte_array_from_slice(fp.fingerprint())?),
+                None => Ok(JByteArray::null()),
+            }
+        },
+    )
+}
+
+native!(inspection_table_branch_failure_reason(handle: long, failure: int) -> int);
+fn inspection_table_branch_failure_reason<'local>(
+    _env: &mut Env<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    failure: jint,
+) -> Result<jint, Error> {
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let inspection = value!(handle).inspection()?;
+            Ok(marshal::inspection_branch_failure_reason(
+                require_branch_failure(inspection, failure)?.reason,
+            ))
+        },
+    )
+}
+
+native!(inspection_table_branch_failure_detail(handle: long, failure: int) -> JString);
+fn inspection_table_branch_failure_detail<'local>(
+    env: &mut Env<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    failure: jint,
+) -> Result<JString<'local>, Error> {
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let inspection = value!(handle).inspection()?;
+            marshal::string(
+                env,
+                require_branch_failure(inspection, failure)?
+                    .detail
+                    .as_deref(),
+            )
+        },
+    )
+}
+
 #[cfg(all(test, feature = "jvm-tests"))]
 pub(super) const METHODS: &[jni::NativeMethod] = &[
     inspection_has_table::METHOD,
@@ -229,4 +326,8 @@ pub(super) const METHODS: &[jni::NativeMethod] = &[
     inspection_table_schema::METHOD,
     inspection_table_frames_len::METHOD,
     inspection_table_frame::METHOD,
+    inspection_table_branch_failures_len::METHOD,
+    inspection_table_branch_failure_fingerprint::METHOD,
+    inspection_table_branch_failure_reason::METHOD,
+    inspection_table_branch_failure_detail::METHOD,
 ];

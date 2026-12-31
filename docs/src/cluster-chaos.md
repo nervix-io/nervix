@@ -1722,7 +1722,7 @@ The deployment keeps one state replica, so every guest save stages on an owner a
 The run prepares the restore in order:
 
 1. It starts the load, publishes one record for each of the three branches to
-   `chaos_padded_input`, and waits until `SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSONL`
+   `chaos_padded_input`, and waits until `SHOW WASM PROCESSOR chaos_padded STATE header FORMAT JSON`
    lists every branch on one page, with its newest save on its owner's disk and on its replica.
 2. It takes a quiesced backup under the load and verifies it offline, as in
    [Backup Under Load](#backup-under-load). The archive must also hold a 2 MiB guest save of every
@@ -2711,7 +2711,7 @@ the Kafka consumers in place.
    of each partition hold the state on their disks. One node keeps no replica, so there it calls
    `SYNC DURABLE TO OWNER`.
 5. The guest's own page has to agree with that answer.
-   `SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL` has to list both branches on one page, each
+   `SHOW WASM PROCESSOR chaos_counter STATE header FORMAT JSON` has to list both branches on one page, each
    with its newest save on its owner's disk and on every assigned replica. The outputs have to be
    unchanged still.
 

@@ -113,6 +113,36 @@ impl Runtime {
         recoveries
     }
 
+    /// The recovery attempt spent by `key`'s branch of `processor` in `unit`, as this node's view
+    /// of that unit's partition records it. `None` when the view records none.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "a WASM header table read looks up one branch's recorded recovery attempt"
+        )
+    )]
+    pub(in crate::runtime) fn current_branch_wasm_recovery(
+        &self,
+        domain: &DomainName,
+        processor: &ModelName,
+        unit: Unit,
+        key: &BranchKey,
+    ) -> Option<nervix_models::WasmRecoveryInspection> {
+        let parametrizer = self.wasm_processor_parametrizer(domain, processor)?;
+        let service = self.installed_branch_partition(domain, &parametrizer, unit)?;
+        let view = service.view.load();
+        let entry = view.entry(key)?;
+        let wasm_state = entry.wasm.of(processor)?;
+        let attempt = wasm_state.recovery.attempt()?;
+        Some(nervix_models::WasmRecoveryInspection {
+            generation: attempt.generation(),
+            rejection: attempt.rejection(),
+            request: attempt.request().clone(),
+            outcome: attempt.outcome(),
+        })
+    }
+
     /// The generation `processor`'s guest state started of its own in the current lifetime of
     /// `key`'s branch, as this node's view of the branch's partition records it. `None` when the
     /// view holds no such record.

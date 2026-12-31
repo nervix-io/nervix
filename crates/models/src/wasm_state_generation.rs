@@ -1335,13 +1335,11 @@ mod tests {
                     branch: Some(branch(1)),
                     checkpoint: Some(checkpoints[1].state.clone()),
                     recovery: None,
-                    description: None,
                 },
                 WasmBranchStateInspection {
                     branch: Some(branch(2)),
                     checkpoint: Some(checkpoints[2].state.clone()),
                     recovery: None,
-                    description: None,
                 },
             ]
         );
@@ -1396,7 +1394,6 @@ mod tests {
                     request,
                     outcome: WasmStateRecoveryOutcome::Failed,
                 }),
-                description: None,
             }]
         );
     }

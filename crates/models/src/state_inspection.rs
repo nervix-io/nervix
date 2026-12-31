@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, FieldName, ModelKind, NodeRef,
-    RelayName, SchemaField, StateTable,
+    RelayName, SchemaField, StateTable, WasmProcessorName,
 };
 
 /// The word that names the scope of a reorderer's ordering key fields: a statement reads them as
@@ -173,6 +173,73 @@ impl StateInspectionRefusal {
 impl From<StateInspectionRejection> for StateInspectionRefusal {
     fn from(reason: StateInspectionRejection) -> Self {
         Self::new(reason)
+    }
+}
+
+/// Why one branch's state could not be read during a state-table scan while other branches
+/// succeeded.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+    strum::AsRefStr,
+)]
+#[strum(serialize_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "per-branch guest scan failures surface as fixed typed reasons on a state table \
+                  reply; internal causes stay in the sanitized diagnostic"
+    )
+)]
+pub enum StateTableBranchFailureReason {
+    ModuleCompilation,
+    Instantiation,
+    Initialization,
+    StateRestore,
+    Trap,
+    LimitExceeded,
+    InvalidReply,
+    GuestRefused,
+    Deadline,
+}
+
+/// One branch whose state could not be read while scanning a state table; healthy branches still
+/// appear in the reply's rows.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct StateTableBranchFailure {
+    /// Opaque fingerprint of the failed branch, or `None` for an unparametrized processor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_fingerprint: Option<BranchKeyFingerprint>,
+    pub reason: StateTableBranchFailureReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl StateTableBranchFailure {
+    pub fn new(
+        branch_fingerprint: Option<BranchKeyFingerprint>,
+        reason: StateTableBranchFailureReason,
+        detail: impl Into<String>,
+    ) -> Self {
+        let detail = detail.into();
+        Self {
+            branch_fingerprint,
+            reason,
+            detail: (!detail.is_empty()).then_some(detail),
+        }
     }
 }
 
@@ -523,16 +590,38 @@ impl ProcessorStateSection {
             }
         }
     }
+    /// The fixed, non-sensitive lifetime and publication facts a WASM processor's built-in
+    /// `header` table publishes, one row per branch.
+    pub fn wasm_header_fields() -> Vec<crate::SchemaField> {
+        use crate::ParseAsType;
+        vec![
+            metadata_field("branch_fingerprint", ParseAsType::String, true),
+            metadata_field("generation", ParseAsType::U64, false),
+            metadata_field("published_revision", ParseAsType::U64, true),
+            metadata_field("persisted_revision", ParseAsType::U64, true),
+            metadata_field("confirmed_replicas", ParseAsType::U64, false),
+            metadata_field("replica_count", ParseAsType::U64, false),
+            metadata_field("latest_save_failed", ParseAsType::Bool, false),
+            metadata_field("state_bytes", ParseAsType::U64, false),
+            metadata_field("recovery_generation", ParseAsType::U64, true),
+            metadata_field("recovery_rejection", ParseAsType::String, true),
+            metadata_field("recovery_outcome", ParseAsType::String, true),
+        ]
+    }
 }
 
-/// The state table one read returns: the records of a materialized relay, or one section of what a
-/// stateful processor keeps.
+/// The state table one read returns: the records of a materialized relay, one section of what a
+/// stateful processor keeps, or one guest-declared state table of a WASM processor.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum StateTableRef {
     Relay(RelayName),
     Processor {
         processor: NodeRef,
         section: ProcessorStateSection,
+    },
+    WasmTable {
+        processor: WasmProcessorName,
+        table: FieldName,
     },
 }
 
@@ -542,20 +631,29 @@ impl StateTableRef {
         match self {
             Self::Relay(relay) => NodeRef::new(ModelKind::Relay, relay.clone()),
             Self::Processor { processor, .. } => processor.clone(),
+            Self::WasmTable { processor, .. } => {
+                NodeRef::new(ModelKind::WasmProcessor, processor.clone())
+            }
         }
     }
 
-    /// Which of the graph node's tables this is.
-    pub fn table(&self) -> StateTable {
+    /// Which of the graph node's static built-in tables this is, or `None` for a guest-declared
+    /// WASM table.
+    pub fn table(&self) -> Option<StateTable> {
         match self {
-            Self::Relay(_) => StateTable::Record,
-            Self::Processor { section, .. } => StateTable::Section(*section),
+            Self::Relay(_) => Some(StateTable::Record),
+            Self::Processor { section, .. } => Some(StateTable::Section(*section)),
+            Self::WasmTable { .. } => None,
         }
     }
 
     /// The name a statement gives the table.
-    pub fn name(&self) -> &'static str {
-        self.table().name()
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Relay(_) => StateTable::Record.name(),
+            Self::Processor { section, .. } => section.name(),
+            Self::WasmTable { table, .. } => table.as_str(),
+        }
     }
 }
 

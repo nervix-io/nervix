@@ -91,6 +91,14 @@ pub(crate) struct Script {
     /// Whether the stand-in ends the connection without a close once it delivered them, as a lost
     /// network does.
     pub(crate) hang_up_after_deliveries: bool,
+    /// How the stand-in answers `Basic.Cancel`.
+    pub(crate) cancel: Step,
+    /// The bodies the stand-in delivers when a client opens a second or later consumer on the same
+    /// connection, continuing the channel's delivery tags.
+    pub(crate) reopen_deliveries: &'static [&'static [u8]],
+    /// When set, the stand-in ends the connection without a close once it has received this many
+    /// `Basic.Nack` frames, simulating a broker outage during a pause.
+    pub(crate) hang_up_after_nacks: Option<usize>,
     /// How the stand-in answers `Connection.Close`.
     pub(crate) close: Step,
     /// Whether the stand-in waits for [`StandInBroker::release_close_ok`] before answering
@@ -109,6 +117,9 @@ impl Script {
         unrouted_key: None,
         deliveries: &[],
         hang_up_after_deliveries: false,
+        cancel: Step::Accept,
+        reopen_deliveries: &[],
+        hang_up_after_nacks: None,
         close: Step::Accept,
         hold_close_ok: false,
     };
@@ -149,6 +160,15 @@ impl Script {
     }
 }
 
+/// Ordered AMQP consumer/settlement methods observed by the stand-in broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ServedEvent {
+    Consume,
+    Cancel,
+    Ack { delivery_tag: u64 },
+    Nack { delivery_tag: u64, requeue: bool },
+}
+
 /// What a stand-in broker served its client, over every connection it scripted.
 #[derive(Debug, Default)]
 pub(crate) struct Served {
@@ -157,6 +177,10 @@ pub(crate) struct Served {
     pub(crate) took: Vec<Vec<u8>>,
     /// How many times the client asked for a `basic.qos`.
     pub(crate) qos_requests: usize,
+    /// How many times the client started a consumer via `basic.consume`.
+    pub(crate) consume_requests: usize,
+    /// The consumer tags the client cancelled via `basic.cancel`, in order.
+    pub(crate) cancel_requests: Vec<ShortString>,
     /// The acknowledgements the client wrote for its deliveries, in the order it wrote them.
     pub(crate) acknowledged: Vec<basic::Ack>,
     /// The negative acknowledgements the client wrote for its deliveries, in the order it wrote
@@ -166,18 +190,26 @@ pub(crate) struct Served {
     pub(crate) refused: Vec<basic::Reject>,
     /// How many times the client asked for `Connection.Close`.
     pub(crate) close_requests: usize,
+    /// Ordered consumer lifecycle and settlement methods received from the client.
+    pub(crate) events: Vec<ServedEvent>,
 }
 
 impl Served {
     fn add(&mut self, connection: Self) {
         self.took.extend(connection.took);
+        self.cancel_requests.extend(connection.cancel_requests);
         self.acknowledged.extend(connection.acknowledged);
         self.rejected.extend(connection.rejected);
         self.refused.extend(connection.refused);
+        self.events.extend(connection.events);
         self.qos_requests = self
             .qos_requests
             .checked_add(connection.qos_requests)
             .assured("a check asks for far fewer than usize::MAX round trips");
+        self.consume_requests = self
+            .consume_requests
+            .checked_add(connection.consume_requests)
+            .assured("a check asks for far fewer than usize::MAX consume requests");
         self.close_requests = self
             .close_requests
             .checked_add(connection.close_requests)
@@ -223,6 +255,7 @@ impl StandInBroker {
                         close_received: close_received.clone(),
                         release_close_ok: release_close_ok.clone(),
                         closing: BTreeSet::new(),
+                        next_delivery_tag: 0,
                         publication: None,
                         served: Served::default(),
                     };
@@ -325,6 +358,8 @@ struct ServedConnection {
     /// The channels the stand-in closed whose client has not confirmed the close yet: a broker
     /// discards what a client writes on them meanwhile.
     closing: BTreeSet<u16>,
+    /// Last delivery tag emitted on this connection, continuing across reopened consumers.
+    next_delivery_tag: u64,
     publication: Option<Publication>,
     served: Served,
 }
@@ -448,6 +483,13 @@ impl ServedConnection {
                     .await
             }
             AMQPClass::Basic(basic::AMQPMethod::Consume(consume)) => {
+                let first_consume = self.served.consume_requests == 0;
+                self.served.consume_requests = self
+                    .served
+                    .consume_requests
+                    .checked_add(1)
+                    .assured("a check asks for far fewer than usize::MAX consume requests");
+                self.served.events.push(ServedEvent::Consume);
                 let started = AMQPClass::Basic(basic::AMQPMethod::ConsumeOk(basic::ConsumeOk {
                     consumer_tag: consume.consumer_tag.clone(),
                 }));
@@ -456,29 +498,52 @@ impl ServedConnection {
                     .step(self.script.consume, Closes::Channel, channel, started)
                     .await;
                 if consuming {
-                    self.deliver(channel, &consume).await;
-                    if self.script.hang_up_after_deliveries {
+                    let bodies = if first_consume {
+                        self.script.deliveries
+                    } else {
+                        self.script.reopen_deliveries
+                    };
+                    self.deliver(channel, &consume, bodies).await;
+                    if first_consume && self.script.hang_up_after_deliveries {
                         return Serving::HungUp;
                     }
                 }
                 serving
             }
             AMQPClass::Basic(basic::AMQPMethod::Cancel(cancel)) => {
-                if !cancel.nowait {
-                    let cancelled =
-                        AMQPClass::Basic(basic::AMQPMethod::CancelOk(basic::CancelOk {
-                            consumer_tag: cancel.consumer_tag,
-                        }));
-                    self.send(channel, cancelled).await;
+                self.served
+                    .cancel_requests
+                    .push(cancel.consumer_tag.clone());
+                self.served.events.push(ServedEvent::Cancel);
+                if cancel.nowait {
+                    return Serving::Continues;
                 }
-                Serving::Continues
+                let cancelled = AMQPClass::Basic(basic::AMQPMethod::CancelOk(basic::CancelOk {
+                    consumer_tag: cancel.consumer_tag,
+                }));
+                self.step(self.script.cancel, Closes::Channel, channel, cancelled)
+                    .await
             }
             AMQPClass::Basic(basic::AMQPMethod::Ack(acknowledged)) => {
+                self.served.events.push(ServedEvent::Ack {
+                    delivery_tag: acknowledged.delivery_tag,
+                });
                 self.served.acknowledged.push(acknowledged);
                 Serving::Continues
             }
             AMQPClass::Basic(basic::AMQPMethod::Nack(rejected)) => {
+                self.served.events.push(ServedEvent::Nack {
+                    delivery_tag: rejected.delivery_tag,
+                    requeue: rejected.requeue,
+                });
                 self.served.rejected.push(rejected);
+                if self
+                    .script
+                    .hang_up_after_nacks
+                    .is_some_and(|limit| self.served.rejected.len() >= limit)
+                {
+                    return Serving::HungUp;
+                }
                 Serving::Continues
             }
             AMQPClass::Basic(basic::AMQPMethod::Reject(refused)) => {
@@ -559,17 +624,17 @@ impl ServedConnection {
         self.closing.insert(channel);
     }
 
-    /// Delivers the script's bodies to the consumer `consume` started on `channel`, each with a
-    /// content header that carries no property.
-    async fn deliver(&mut self, channel: u16, consume: &basic::Consume) {
-        let mut delivery_tag: u64 = 0;
-        for body in self.script.deliveries {
-            delivery_tag = delivery_tag
+    /// Delivers `bodies` to the consumer `consume` started on `channel`, each with a content header
+    /// that carries no property.
+    async fn deliver(&mut self, channel: u16, consume: &basic::Consume, bodies: &[&[u8]]) {
+        for body in bodies {
+            self.next_delivery_tag = self
+                .next_delivery_tag
                 .checked_add(1)
                 .assured("a check delivers far fewer than u64::MAX messages");
             let delivered = basic::Deliver {
                 consumer_tag: consume.consumer_tag.clone(),
-                delivery_tag,
+                delivery_tag: self.next_delivery_tag,
                 redelivered: false,
                 exchange: "".into(),
                 routing_key: consume.queue.clone(),
