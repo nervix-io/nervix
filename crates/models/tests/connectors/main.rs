@@ -204,6 +204,7 @@ fn the_emitter_kinds_name_every_pair_once_with_its_phrase() {
             "SNOWFLAKE TABLE",
             "ICEBERG TABLE",
             "ELASTICSEARCH INDEX",
+            "ELASTICSEARCH DATA STREAM",
         ]
     );
     assert_names_each_once(&phrases);
