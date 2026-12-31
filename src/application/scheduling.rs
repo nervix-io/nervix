@@ -52,9 +52,12 @@ use crate::{registry::ActiveGraph, runtime::OwnershipHandoffError};
 
 mod assignment;
 mod domains_elsewhere;
+mod drain_selection;
 mod settings;
 mod shutdown_drain_types;
-pub(in crate::application) use assignment::UnitTargets;
+mod unit_targets;
+use assignment::MovableUnit;
+use drain_selection::{DrainLedger, DrainStepInputs};
 pub use settings::{ReplicaCount, SchedulingSettings};
 pub(in crate::application) use shutdown_drain_types::ShutdownSave;
 use shutdown_drain_types::{
@@ -63,6 +66,7 @@ use shutdown_drain_types::{
     ShutdownLeaderRequests, ShutdownMoveBudget, ShutdownOwnershipMove, ShutdownReleaseAnswer,
     ShutdownReleaseQuorum,
 };
+pub(in crate::application) use unit_targets::UnitTargets;
 
 /// The least time a stopping node waits for the release of the cordon its own drain set. It is what
 /// the release has when the move of the node's work used the whole drain timeout, so a drain that
@@ -699,12 +703,6 @@ impl SessionServiceImpl {
                 };
 
                 let mut next = current_domain.clone();
-                let excluded = failed_units
-                    .iter()
-                    .filter_map(|(failed_domain, label)| {
-                        (failed_domain == &domain).then_some(label.clone())
-                    })
-                    .collect::<BTreeSet<_>>();
                 let targets = match UnitTargets::of_graph(
                     &graph,
                     &domain,
@@ -722,14 +720,21 @@ impl SessionServiceImpl {
                         break;
                     }
                 };
-                let Some(drain_move) = Self::move_next_scheduled_node_for_drain_excluding(
-                    &mut next,
-                    &desired,
-                    &node_id,
-                    &live_voter_set,
-                    &targets,
-                    &excluded,
-                ) else {
+                let step_inputs = DrainStepInputs {
+                    domain: &domain,
+                    desired: &desired,
+                    node_id: &node_id,
+                    live_voters: &live_voter_set,
+                    targets: &targets,
+                };
+                let mut ledger = DrainLedger {
+                    failed_units: &mut failed_units,
+                    unmoved,
+                    outcomes: &mut outcomes,
+                };
+                let Some(drain_move) =
+                    Self::next_movable_drain_step(&mut next, &step_inputs, &mut ledger)
+                else {
                     continue;
                 };
                 let unit_key = (domain.clone(), drain_move.label.clone());
