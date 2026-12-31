@@ -187,14 +187,42 @@ pub(super) enum ProcessorBranchCommand {
 /// `WasmProcessor`) during a partition transition.
 pub(super) struct BranchMoveRestSender {
     sender: watch::Sender<super::unit_course::BranchMoveRest>,
-    prompt_handover: nervix_primitives::sync::atomic::AtomicBool,
+    prompt_handover: nervix_primitives::sync::atomic::AtomicU8,
 }
 
 impl BranchMoveRestSender {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "zero encodes no prompt handover started since own partition last held the \
+                      branch"
+        )
+    )]
+    const IDLE: u8 = 0;
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "one encodes a prompt handover task currently locating or handing off the \
+                      moved branch"
+        )
+    )]
+    const IN_FLIGHT: u8 = 1;
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "two encodes a completed prompt handover so dead or expired branches are \
+                      removed instead of looping"
+        )
+    )]
+    const CHECKED: u8 = 2;
+
     pub(super) fn new(sender: watch::Sender<super::unit_course::BranchMoveRest>) -> Self {
         Self {
             sender,
-            prompt_handover: nervix_primitives::sync::atomic::AtomicBool::new(false),
+            prompt_handover: nervix_primitives::sync::atomic::AtomicU8::new(Self::IDLE),
         }
     }
 }
@@ -249,6 +277,12 @@ impl ProcessorBranchTask {
             super::unit_course::BranchMoveRest::Active
         };
         if let Some(rest) = &self.rest_tx {
+            if !resting {
+                rest.prompt_handover.store(
+                    BranchMoveRestSender::IDLE,
+                    nervix_primitives::sync::atomic::Ordering::Relaxed,
+                );
+            }
             rest.sender.send_if_modified(|current| {
                 let changed = *current != target;
                 *current = target;
@@ -260,8 +294,10 @@ impl ProcessorBranchTask {
     /// Ends the per-branch transition rest watch once the partition transition has retired.
     pub(super) fn retire_transition_rest(&self) {
         if let Some(rest) = &self.rest_tx {
-            rest.prompt_handover
-                .store(false, nervix_primitives::sync::atomic::Ordering::Relaxed);
+            rest.prompt_handover.store(
+                BranchMoveRestSender::IDLE,
+                nervix_primitives::sync::atomic::Ordering::Relaxed,
+            );
             rest.sender.send_if_modified(|current| {
                 let changed = *current != super::unit_course::BranchMoveRest::Retired;
                 *current = super::unit_course::BranchMoveRest::Retired;
@@ -270,16 +306,21 @@ impl ProcessorBranchTask {
         }
     }
 
-    /// Attempts to claim the branch's single in-flight prompt-handover slot. Returns `true` if
-    /// this caller should start a prompt handover task, or `false` if one is already running or
-    /// the branch has no transition rest state.
+    /// Attempts to claim the branch's single prompt-handover slot from `IDLE`. Returns `true` if
+    /// this caller should start a prompt handover task, or `false` if one is already running,
+    /// already finished without moving the branch, or the branch has no transition rest state.
     pub(super) fn try_begin_prompt_handover(&self) -> bool {
         let Some(rest) = &self.rest_tx else {
             return false;
         };
-        !rest
-            .prompt_handover
-            .swap(true, nervix_primitives::sync::atomic::Ordering::Relaxed)
+        rest.prompt_handover
+            .compare_exchange(
+                BranchMoveRestSender::IDLE,
+                BranchMoveRestSender::IN_FLIGHT,
+                nervix_primitives::sync::atomic::Ordering::Relaxed,
+                nervix_primitives::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
     }
 
     /// Whether a prompt handover task for this moved timed branch is currently running.
@@ -287,14 +328,23 @@ impl ProcessorBranchTask {
         self.rest_tx.as_ref().is_some_and(|rest| {
             rest.prompt_handover
                 .load(nervix_primitives::sync::atomic::Ordering::Relaxed)
+                == BranchMoveRestSender::IN_FLIGHT
         })
     }
 
-    /// Clears this branch's in-flight prompt-handover marker once its handover task ends.
+    /// Marks this branch's prompt-handover task as finished (`CHECKED`) so an unplaced or expired
+    /// branch is not held alive by an infinite re-triggering loop.
     pub(super) fn end_prompt_handover(&self) {
-        if let Some(rest) = &self.rest_tx {
-            rest.prompt_handover
-                .store(false, nervix_primitives::sync::atomic::Ordering::Relaxed);
+        if let Some(rest) = &self.rest_tx
+            && rest
+                .prompt_handover
+                .load(nervix_primitives::sync::atomic::Ordering::Relaxed)
+                == BranchMoveRestSender::IN_FLIGHT
+        {
+            rest.prompt_handover.store(
+                BranchMoveRestSender::CHECKED,
+                nervix_primitives::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
     /// Whether a restore continued the branch from a copy, and no list of branches is known to have
@@ -1858,6 +1908,7 @@ pub(super) async fn run_processor_branch_task(
                 && course.has_move_rest()
                 && branch.owner.node.kind.starts_results_in_time()
                 && let Some(transition) = partition_transition.as_ref()
+                && transition.needs_key_lookup()
                 && let Some(key) = branch.key.as_ref()
                 && !confirm_own_partition_before_timer(
                     &runtime_handle,

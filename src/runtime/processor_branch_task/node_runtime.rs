@@ -20,6 +20,7 @@ use crate::runtime::{
     branch_lru_state::BranchLruSnapshotError,
     branch_runtime::{handoff_branch_lru_snapshot, save_branch_list},
     lifecycle_offers::LifecycleOffers,
+    parametrizer_partition::copy_home::HeldCopy,
     partition_key_offers::PartitionKeyOffers,
 };
 
@@ -284,6 +285,9 @@ fn sync_moved_timed_branches(
     let Some(transition) = template.partition_transition.as_ref() else {
         return;
     };
+    if !transition.needs_key_lookup() {
+        return;
+    }
     let read = parts.read();
     let node = parts.node();
     for held in read.held(node) {
@@ -299,7 +303,23 @@ fn sync_moved_timed_branches(
             Some(true) => branch.set_resting(false),
             Some(false) => {
                 branch.set_resting(true);
-                if let Some(moves) = moves.as_deref_mut()
+                let may_be_elsewhere = context.runtime_handle.own_partition_is_giving_away(
+                    &context.domain,
+                    transition,
+                    key,
+                    held.incarnation,
+                ) || context
+                    .runtime_handle
+                    .copy_home(
+                        &context.domain,
+                        transition,
+                        key,
+                        HeldCopy::Branch(held.incarnation),
+                    )
+                    .may_be_elsewhere()
+                    || context.runtime_handle.has_remote_dispatcher();
+                if may_be_elsewhere
+                    && let Some(moves) = moves.as_deref_mut()
                     && branch.try_begin_prompt_handover()
                 {
                     moves.prompt_handover_timed_branch(context, key.clone(), held.incarnation);
@@ -621,6 +641,10 @@ pub(in crate::runtime) async fn run_processor_unit(
                         if begun.may_owe_forgets()
                             || restored.has_resting_misplaced
                             || (template.owner.node.kind.starts_results_in_time()
+                                && template
+                                    .partition_transition
+                                    .as_ref()
+                                    .is_some_and(|transition| transition.needs_key_lookup())
                                 && begun.holds_misplaced())
                         {
                             owner_removal_due = true;
@@ -744,10 +768,18 @@ pub(in crate::runtime) async fn run_processor_unit(
                         ListedLifetime::Unnamed => {}
                     }
                     // While a claim waits for its stored lifecycle, none of its key's input ran
-                    // yet, and ending its branch would lose the state it brought.
+                    // yet, and ending its branch would lose the state it brought. Likewise, while a
+                    // prompt handover for a moved timed branch is actively refreshing follower
+                    // tables and handing off to its new partition, keep the branch alive until the
+                    // handover settles; an explicit replacement (`HeldInput::Replacing`) still
+                    // stops the old incarnation directly.
                     if moves
                         .as_ref()
                         .is_some_and(|moves| moves.holds_input_of(&key))
+                        || held
+                            .slot
+                            .live()
+                            .is_some_and(ProcessorBranchTask::has_prompt_handover)
                     {
                         return None;
                     }
@@ -1175,7 +1207,10 @@ pub(in crate::runtime) async fn run_processor_unit(
                     || !confirmation.is_settled()
                     || parts.has_undecided()
                     || (template.owner.node.kind.starts_results_in_time()
-                        && template.partition_transition.is_some())
+                        && template
+                            .partition_transition
+                            .as_ref()
+                            .is_some_and(|transition| transition.needs_key_lookup()))
                     || moves
                         .as_ref()
                         .is_some_and(ProcessorPartitionMoves::may_owe_forgets);

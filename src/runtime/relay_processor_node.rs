@@ -2288,6 +2288,7 @@ impl RelayProcessorNode {
                     ack_map,
                     result_roots,
                     state_reset,
+                    failed_timeout_revision,
                     ..
                 } => {
                     if !matches!(state_reset, WasmGuestStateResetFence::Open) {
@@ -2381,6 +2382,13 @@ impl RelayProcessorNode {
                         }
                         .complete(timeout_result, instance, ack_map)
                         .await;
+                        if instance.is_none() {
+                            // A failed timeout callback discarded the live guest instance; avoid
+                            // re-instantiating and re-firing the same saved timeout in a tight
+                            // loop until a newer saved state revision replaces it.
+                            *failed_timeout_revision = replicated_state.held_revision();
+                            break;
+                        }
                     }
                 }
             }

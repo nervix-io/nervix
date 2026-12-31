@@ -804,6 +804,12 @@ impl Runtime {
             == TableWord::GivenAway(incarnation)
     }
 
+    /// Whether this runtime has an interconnect dispatcher for remote peers (false in single-node
+    /// or in-process tests where every partition's branch table lives locally).
+    pub(in crate::runtime) fn has_remote_dispatcher(&self) -> bool {
+        self.inner.remote_dispatcher.load_full().is_some()
+    }
+
     /// Refreshes this unit's own partition branch table from its owner (read-only, never reporting
     /// activity) before firing a due timer during a partition transition.
     pub(in crate::runtime) async fn refresh_own_partition_table(

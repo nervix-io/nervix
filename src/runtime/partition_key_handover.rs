@@ -254,7 +254,7 @@ impl KeyHandover {
                     self.runtime.until_table_is_read_again().await;
                 }
                 CopyHome::Elsewhere(used) => {
-                    refreshed_others = false;
+                    refreshed_others = true;
                     let KeyHandovers { domain, entity, .. } = self.unit.as_ref();
                     let owners = || self.runtime.partition_unit_owners(domain, entity, |_| true);
                     let flow = nervix_primitives::select! {

@@ -5729,26 +5729,31 @@ neither emit a timed result into a partition that no longer names the key nor wa
 branch expiration scan or `TTL` before the branch moves:
 
 1. **The moved timed branch rests immediately.** Whenever a timed processor unit
-   (`ModelKind::starts_results_in_time()`, i.e. `WindowProcessor` or `WasmProcessor`) in a partition
-   transition sees that its own partition's table no longer holds a live branch's incarnation
-   non-draining (`GivenAway`, `Nothing`, or a different incarnation), the unit supervisor sets the
-   branch's per-branch rest signal on `BranchCourse`. While resting on a running unit, the branch's
-   effective course is `UnitCourse::HandedOver`: its timers stop, it emits no due results, and
-   during `ProcessorBranchStopMode::Handoff` (when the new unit claims it) its finalizing flush
-   leaves due window results and host-scheduled WASM timeouts intact inside the transferred state.
-   For a WASM processor, host-scheduled timeouts (`nervix_timeout_after_nanos`) are persisted in
-   the branch's saved state envelope so the new unit schedules and fires them on the domain clock
-   without waiting for another customer record.
+   (`ModelKind::starts_results_in_time()`, i.e. `WindowProcessor` or `WasmProcessor`) in an
+   inherited partition transition sees that its own partition's table no longer holds a live
+   branch's incarnation non-draining (`GivenAway`, `Nothing`, or a different incarnation), the unit
+   supervisor sets the branch's per-branch rest signal on `BranchCourse`. While resting on a running
+   unit, the branch's effective course is `UnitCourse::HandedOver`: its timers stop, it emits no due
+   results, and during `ProcessorBranchStopMode::Handoff` (when the new unit claims it) its
+   finalizing flush leaves due window results and host-scheduled WASM timeouts intact inside the
+   transferred state. For a WASM processor, host-scheduled timeouts (`nervix_timeout_after_nanos`)
+   are persisted in the branch's saved state envelope so the new unit schedules and fires them on
+   the domain clock without waiting for another customer record.
 2. **Pre-timer read-only check closes cross-node table lag.** Right before firing a due window or
-   WASM timer during a partition transition, the branch task refreshes its own partition's branch
-   table read-only (`refresh_branch_partition_view`, never `report_branch_activity`). If its own
-   partition already gave the incarnation away, the branch rests locally and does not emit.
+   WASM timer during an inherited partition transition, the branch task refreshes its own
+   partition's branch table read-only (`refresh_branch_partition_view`, never
+   `report_branch_activity`). If its own partition already gave the incarnation away, the branch
+   rests locally and does not emit.
 3. **Prompt handover without waiting for an expiration scan.** As soon as the unit supervisor rests
-   a moved timed branch, it starts a deduplicated prompt handover (`KeyHandover::hand_over_moved_branch`)
-   that waits through any in-flight `GivenAway` drain, refreshes peer tables once if cached follower
-   views still appear empty, and sends `PartitionKeyDemandRequest` to the new partition's unit so
-   the new unit claims and resumes the branch immediately. Non-timed processors (`Deduplicator`,
-   materialized `Relay`) keep ordinary record- and scan-driven handover.
+   a moved timed branch in an inherited transition, it starts at most one prompt handover
+   (`KeyHandover::hand_over_moved_branch`) when the branch is being given away, placed elsewhere,
+   or could sit behind a stale follower table view. That task waits through any in-flight
+   `GivenAway` drain, refreshes peer tables once if cached follower views still appear empty, and
+   sends `PartitionKeyDemandRequest` to the new partition's unit so the new unit claims and resumes
+   the branch immediately. Once the prompt handover finishes without moving the branch (for example
+   because the branch expired everywhere), it marks the branch checked so normal stale-branch
+   removal ends it cleanly. Non-timed processors (`Deduplicator`, materialized `Relay`) keep
+   ordinary record- and scan-driven handover.
 4. **In-flight former-origin results are still followed.** If a timed branch legitimately emitted a
    result right before its partition gave the key away, that batch still carries the former epoch's
    origin when it reaches a downstream processor unit. When `follow_owner` finds that the former
