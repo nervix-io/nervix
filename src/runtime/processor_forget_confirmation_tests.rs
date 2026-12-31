@@ -347,7 +347,7 @@ async fn forgets_share_the_save_that_starts_after_them_and_a_later_one_waits_for
     holder.saved().await;
     assert_eq!(unit.stored(), named_branches(&[&gamma]));
     assert_eq!(unit.counts(), holding(3));
-    holder.moves.confirm_forgotten(holder.instances.version());
+    holder.moves.confirm_forgotten(holder.parts.version());
     assert_eq!(unit.counts(), holding(0));
     assert_eq!(later.now_or_never(), Some(true));
     holder.store_owed();
@@ -514,7 +514,7 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
         "the holder's local save leaves no copy for a new claim"
     );
     assert_eq!(unit.counts(), holding(1));
-    holder.moves.confirm_forgotten(holder.instances.version());
+    holder.moves.confirm_forgotten(holder.parts.version());
     assert!(!unit.is_found_to_hold(&given_away).await);
     assert_eq!(unit.counts(), holding(0));
     assert_eq!(unit.stored(), named_branches(&[&kept]));

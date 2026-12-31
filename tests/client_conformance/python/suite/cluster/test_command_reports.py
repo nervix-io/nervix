@@ -192,10 +192,10 @@ def test_memory_warnings_say_what_a_change_needs_that_its_servers_lack(
                 awaiting.planned.at_least,
                 awaiting.basis,
             )
-        # The relay keeps one batch in each partition, and their number is not known.
+        # The relay keeps one batch in each branch, up to 3,000 branches.
         assert pending == {
             ("INGESTOR", "orders_in"): (6000 << 20, False, nx.PlanBasis.REQUEST),
-            ("RELAY", "orders"): (1 << 20, True, nx.PlanBasis.MAXIMUM),
+            ("RELAY", "orders"): (3000 << 20, False, nx.PlanBasis.MAXIMUM),
         }
 
 

@@ -153,12 +153,12 @@ public final class CommandReportTests {
                 assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
                 warnings = outcome.memoryWarnings();
             }
-            // The relay keeps one batch in each partition, and their number is not known.
+            // The relay keeps one batch in each branch, up to 3,000 branches.
             assertEquals(new Nervix.MemoryWarnings(
                 List.of(),
                 List.of(
                     new Nervix.AwaitingMemory("INGESTOR", "orders_in", new Nervix.PlannedMemory(6000L << 20, false), Nervix.PlanBasis.REQUEST),
-                    new Nervix.AwaitingMemory("RELAY", "orders", new Nervix.PlannedMemory(1L << 20, true), Nervix.PlanBasis.MAXIMUM)
+                    new Nervix.AwaitingMemory("RELAY", "orders", new Nervix.PlannedMemory(3000L << 20, false), Nervix.PlanBasis.MAXIMUM)
                 ),
                 List.of()
             ), warnings);

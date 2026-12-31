@@ -114,10 +114,10 @@ module RubySuite
           flunk "#{crowded.parametrizer}: #{crowded.partitions} partitions, #{crowded.max_branches} branches"
         end
 
-        # The relay keeps one batch in each partition, and their number is not known.
+        # The relay keeps one batch in each branch, up to 3,000 branches.
         expected = {
           %w[INGESTOR orders_in] => [6000 * (2**20), false, NX::PlanBasis::REQUEST],
-          %w[RELAY orders] => [2**20, true, NX::PlanBasis::MAXIMUM]
+          %w[RELAY orders] => [3000 * (2**20), false, NX::PlanBasis::MAXIMUM]
         }
         assert_equal expected, memory_pending_before_a_broker_answers(owner)
       ensure

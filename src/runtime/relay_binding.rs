@@ -354,12 +354,11 @@ impl UnitBranches {
                     visit(&partition, part);
                 }
             });
-            match visited {
-                Ok(()) => return,
-                // The service was replaced after it was read here. The one that replaced it is
-                // installed before the replaced one says so, and holds the parts by then.
-                Err(Superseded) => {}
-            }
+            // The service was replaced after it was read here. The one that replaced it is
+            // installed before the replaced one says so, and holds the parts by then.
+            let Err(Superseded) = visited else {
+                return;
+            };
         }
     }
 
