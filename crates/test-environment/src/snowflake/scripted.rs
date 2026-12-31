@@ -25,7 +25,11 @@ use hyper::{body::Bytes, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use nervix_primitives::{
     net::TcpListener,
-    sync::{Arc, StdArc, blocking::Mutex},
+    sync::{
+        Arc, StdArc,
+        atomic::{AtomicU64, Ordering},
+        blocking::Mutex,
+    },
     task::{AbortOnDropHandle, consume_budget, spawn},
 };
 use nervix_recovery::Discarded as _;
@@ -33,13 +37,23 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_rustls::TlsAcceptor;
 
+use super::front::{VerifiedKeyPairJwt, verify_keypair_jwt_at};
+
 /// The header that names the kind of credential a request carries.
 const TOKEN_TYPE: &str = "x-snowflake-authorization-token-type";
+
+/// Independent JWT verification configuration for [`ScriptedSnowflakeServer`].
+#[derive(Clone)]
+struct ScriptedJwtVerifier {
+    public_keys: Arc<BTreeMap<(String, String), Vec<u8>>>,
+    now_secs: Arc<AtomicU64>,
+}
 
 /// A captured incoming HTTP request received by a Snowflake peer of this crate.
 ///
 /// The `Authorization` header value is recorded only as presence (`has_authorization`), never as a
-/// plaintext secret.
+/// plaintext secret. When key-pair verification is enabled, the verified public JWT claims are
+/// recorded in `verified_jwt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedRequest {
     pub method: String,
@@ -50,11 +64,21 @@ pub struct CapturedRequest {
     pub token_type: Option<String>,
     /// How the client named itself, if it did.
     pub user_agent: Option<String>,
+    /// Verified `KEYPAIR_JWT` claims when the peer checks signatures.
+    pub verified_jwt: Option<VerifiedKeyPairJwt>,
     pub body: Vec<u8>,
 }
 
 impl CapturedRequest {
     pub(super) fn of(parts: &Parts, body: Vec<u8>) -> Self {
+        Self::of_with_jwt(parts, body, None)
+    }
+
+    pub(super) fn of_with_jwt(
+        parts: &Parts,
+        body: Vec<u8>,
+        verified_jwt: Option<VerifiedKeyPairJwt>,
+    ) -> Self {
         let named = |name: &str| {
             let value = parts.headers.get(name)?;
             Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
@@ -66,6 +90,7 @@ impl CapturedRequest {
             has_authorization: parts.headers.contains_key(http::header::AUTHORIZATION),
             token_type: named(TOKEN_TYPE),
             user_agent: named(http::header::USER_AGENT.as_str()),
+            verified_jwt,
             body,
         }
     }
@@ -167,6 +192,38 @@ pub struct ScriptedSnowflakeServer {
 impl ScriptedSnowflakeServer {
     /// Start a scripted HTTPS peer with a generated test CA that serves `replies` in FIFO order.
     pub async fn start(replies: Vec<ScriptedReply>) -> io::Result<Self> {
+        Self::start_inner(replies, None).await
+    }
+
+    /// Start a scripted HTTPS peer that independently verifies `KEYPAIR_JWT` signatures and
+    /// expiry against `now_secs` before serving each queued reply, refusing invalid or expired
+    /// JWTs with HTTP 401 (`390144`).
+    pub async fn start_verifying_keypair(
+        replies: Vec<ScriptedReply>,
+        account: &str,
+        user: &str,
+        fingerprint_b64: &str,
+        spki_der: Vec<u8>,
+        now_secs: Arc<AtomicU64>,
+    ) -> io::Result<Self> {
+        let mut public_keys = BTreeMap::new();
+        let subject = format!(
+            "{}.{}",
+            account.to_ascii_uppercase(),
+            user.to_ascii_uppercase()
+        );
+        public_keys.insert((subject, fingerprint_b64.to_owned()), spki_der);
+        let verifier = ScriptedJwtVerifier {
+            public_keys: Arc::new(public_keys),
+            now_secs,
+        };
+        Self::start_inner(replies, Some(verifier)).await
+    }
+
+    async fn start_inner(
+        replies: Vec<ScriptedReply>,
+        verifier: Option<ScriptedJwtVerifier>,
+    ) -> io::Result<Self> {
         let (ca_pem, server_config) = generate_scripted_tls()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
@@ -184,8 +241,9 @@ impl ScriptedSnowflakeServer {
                 let acceptor = acceptor.clone();
                 let queue = queue.clone();
                 let captured = captured_for_server.clone();
+                let verifier = verifier.clone();
                 spawn(async move {
-                    serve_scripted_connection(acceptor, stream, queue, captured).await;
+                    serve_scripted_connection(acceptor, stream, queue, captured, verifier).await;
                 });
             }
         });
@@ -258,6 +316,7 @@ async fn serve_scripted_connection(
     stream: nervix_primitives::net::TcpStream,
     queue: Arc<Mutex<VecDeque<ScriptedReply>>>,
     captured: Arc<Mutex<Vec<CapturedRequest>>>,
+    verifier: Option<ScriptedJwtVerifier>,
 ) {
     let Ok(mut tls_stream) = acceptor.accept(stream).await else {
         return;
@@ -321,13 +380,53 @@ async fn serve_scripted_connection(
         service_fn(move |request: http::Request<hyper::body::Incoming>| {
             let queue = queue.clone();
             let captured = captured.clone();
+            let verifier = verifier.clone();
             async move {
                 let (parts, body) = request.into_parts();
                 let bytes = match body.collect().await {
                     Ok(collected) => collected.to_bytes().to_vec(),
                     Err(_) => Vec::new(),
                 };
-                captured.lock().push(CapturedRequest::of(&parts, bytes));
+                let verified_jwt = if let Some(verifier) = &verifier {
+                    let token_type = match parts.headers.get(TOKEN_TYPE) {
+                        Some(value) => value.to_str().ok(),
+                        None => None,
+                    };
+                    let bearer = match parts.headers.get(http::header::AUTHORIZATION) {
+                        Some(value) => match value.to_str() {
+                            Ok(text) => text.strip_prefix("Bearer "),
+                            Err(_) => None,
+                        },
+                        None => None,
+                    };
+                    let verified = match (token_type, bearer) {
+                        (Some("KEYPAIR_JWT"), Some(jwt)) => verify_keypair_jwt_at(
+                            jwt,
+                            &verifier.public_keys,
+                            verifier.now_secs.load(Ordering::Relaxed),
+                        ),
+                        _ => None,
+                    };
+                    if verified.is_none() {
+                        captured
+                            .lock()
+                            .push(CapturedRequest::of_with_jwt(&parts, bytes, None));
+                        let refusal = ScriptedReply::json(
+                            StatusCode::UNAUTHORIZED,
+                            serde_json::json!({
+                                "code": "390144",
+                                "message": "JWT token is invalid.",
+                            }),
+                        );
+                        return Ok(build_http_response(refusal));
+                    }
+                    verified
+                } else {
+                    None
+                };
+                captured
+                    .lock()
+                    .push(CapturedRequest::of_with_jwt(&parts, bytes, verified_jwt));
                 let reply = queue.lock().pop_front().unwrap_or_else(|| {
                     ScriptedReply::json(
                         StatusCode::INTERNAL_SERVER_ERROR,

@@ -75,6 +75,10 @@ services:
       - Archive
       - --tokens
       - /opt/chaos/snowflake/tokens
+      - --public-keys
+      - /opt/chaos/snowflake/keys
+      - --subject
+      - CHAOS-APPENDS.CHAOS_WRITER
       - --control
       - /opt/chaos/snowflake/control
     labels:

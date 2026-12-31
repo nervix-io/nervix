@@ -45,7 +45,7 @@ impl AppendedRows {
             Err(unanswered) => unanswered,
         };
         match unanswered.current_context() {
-            RequestError::NotSent => Evidence::NotTaken,
+            RequestError::NotSent | RequestError::NotSigned => Evidence::NotTaken,
             RequestError::NoOutcome => match unanswered.downcast_ref::<AnswerError>() {
                 Some(AnswerError::Refused { .. }) => Evidence::NotTaken,
                 // A server or a proxy before it refuses a body for its size without taking it.
