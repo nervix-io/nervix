@@ -42,7 +42,7 @@ use crate::{
     AssignmentTargetScope, AvroType, Backup, BackupCapture, BackupResources, BackupScope,
     BinaryOperator, CborType, ClientConfigEntry, ClientIngestMode, ClientResourceMount,
     CodecEncodingRule, CodecJaqTransformations, CodecName, CodecWireFormat,
-    CorrelationTimeoutAction, CreateClientAzureBlob, CreateClientClickHouse,
+    CorrelationTimeoutAction, CreateClientAzureBlob, CreateClientBigQuery, CreateClientClickHouse,
     CreateClientElasticsearch, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
     CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
     CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
@@ -1467,6 +1467,7 @@ impl<Version: Display> Model<Version> {
             Self::ClientWebsockets(client) => client.to_canonical_plexus(),
             Self::ClientSyslog(client) => client.to_canonical_plexus(),
             Self::ClientClickHouse(client) => client.to_canonical_plexus(),
+            Self::ClientBigQuery(client) => client.to_canonical_plexus(),
             Self::ClientElasticsearch(client) => client.to_canonical_plexus(),
             Self::ClientPostgres(client) => client.to_canonical_plexus(),
             Self::ClientMySql(client) => client.to_canonical_plexus(),
@@ -1907,6 +1908,7 @@ impl_standard_client_canonical! {
     CreateClientIcebergRest => unpooled;
     CreateClientSyslog => unpooled;
     CreateClientClickHouse => request_limit;
+    CreateClientBigQuery => required_request_limit;
     CreateClientSnowflake => required_request_limit;
     CreateClientElasticsearch => required_request_limit;
     CreateClientRedis => pooled;

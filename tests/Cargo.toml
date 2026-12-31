@@ -97,6 +97,7 @@ flatbuffers = { workspace = true }
 flate2 = { workspace = true }
 futures-util = { workspace = true }
 globwalk = { workspace = true }
+googleapis-tonic-google-cloud-bigquery-storage-v1 = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
@@ -170,6 +171,7 @@ ort = { workspace = true, features = [
 playwright-rs = { workspace = true }
 # The scripted OTLP receiver encodes gRPC status details with the same Prost API as the connector.
 prost = { workspace = true }
+prost-types = { workspace = true }
 pulsar = { workspace = true }
 pulsar-prost = { workspace = true }
 rcgen = { workspace = true }
@@ -203,6 +205,7 @@ tokio-tungstenite = { workspace = true, features = ["__rustls-tls", "connect"] }
 tokio-util = { workspace = true, features = ["codec"] }
 toml = { workspace = true }
 tonic = { workspace = true }
+tonic-prost = { workspace = true }
 tonic-types = { workspace = true }
 tower-service = { workspace = true }
 tracing = { workspace = true }

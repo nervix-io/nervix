@@ -11,7 +11,8 @@ use crate::{
     AlterEmitterOperation, AlterGenerator, AlterGeneratorOperation, AlterHostProcessorOperation,
     AlterJunction, AlterProcessorOperation, AlterReingestor, AlterRelay, AlterRelayOperation,
     AlterReorderer, AlterReordererOperation, AlterWasmProcessor, AlterWindowProcessor,
-    ModelChangeAspect, entity_labels::tests::generated_model_in,
+    BatchMessageLimit, EmitterBatchLegality, EmitterBatchPolicy, ModelChangeAspect,
+    entity_labels::tests::generated_model_in,
 };
 
 fn request(bytes: NonZeroU64) -> MemoryRequest {
@@ -27,6 +28,21 @@ fn models_that_take_a_request() -> Vec<Model> {
             continue;
         };
         *written = None;
+        if let Model::Emitter(emitter) = &mut model {
+            // An alteration re-checks the batching contract, which is not what these tests cover,
+            // so normalize the emitter's batch clause to one its destination accepts.
+            emitter.batch = match emitter.connector.batch_legality() {
+                EmitterBatchLegality::Required { .. } => Some(EmitterBatchPolicy {
+                    max_messages: BatchMessageLimit::try_from(10u32)
+                        .expect("ten messages fit in the batch limit"),
+                    max_size: "1KiB"
+                        .parse()
+                        .expect("one kibibyte is a whole number of bytes"),
+                }),
+                EmitterBatchLegality::Optional { .. }
+                | EmitterBatchLegality::Unavailable { .. } => None,
+            };
+        }
         models.push(model);
     }
     models
