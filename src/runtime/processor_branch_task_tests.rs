@@ -377,6 +377,7 @@ async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
         continued_copy: None,
         wasm_generation: None,
         claimed: None,
+        rest_tx: None,
         claim_rest: None,
         claimed_copy: None,
     };
@@ -430,6 +431,7 @@ async fn waiting_branch_task_for_test(
             continued_copy: None,
             wasm_generation: None,
             claimed: None,
+            rest_tx: None,
             claim_rest: None,
             claimed_copy: None,
         },
@@ -556,7 +558,12 @@ mod accepted_work_shuttle {
                     let key = string_branch_key("tenant", "acme");
                     let mut parts = ProcessorParts::over_test_partition(&runtime, &domain, &owner);
                     let at = Timestamp::from_unix_nanos(0);
-                    parts.restored(key.clone(), at, 1, ProcessorBranchSlot::Live(entry));
+                    parts.restored(
+                        key.clone(),
+                        at,
+                        1,
+                        ProcessorBranchSlot::Live(Box::new(entry)),
+                    );
                     let ending = nervix_primitives::task::spawn(async move {
                         match end {
                             End::EnforcedStop => drop(parts),
@@ -962,7 +969,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
         None,
         Timestamp::from_unix_nanos(1),
         1,
-        ProcessorBranchSlot::Live(ProcessorBranchTask {
+        ProcessorBranchSlot::Live(Box::new(ProcessorBranchTask {
             input: input_tx,
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
@@ -970,9 +977,10 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             continued_copy: None,
             wasm_generation: None,
             claimed: None,
+            rest_tx: None,
             claim_rest: None,
             claimed_copy: None,
-        }),
+        })),
     );
 
     dispatch_processor_node_input(
@@ -1044,7 +1052,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
         None,
         stale,
         1,
-        ProcessorBranchSlot::Live(ProcessorBranchTask {
+        ProcessorBranchSlot::Live(Box::new(ProcessorBranchTask {
             input: input_tx,
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
@@ -1052,9 +1060,10 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             continued_copy: None,
             wasm_generation: None,
             claimed: None,
+            rest_tx: None,
             claim_rest: None,
             claimed_copy: None,
-        }),
+        })),
     );
     let domain_clock = runtime
         .bind_domain_clock(&domain)
@@ -1495,6 +1504,7 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
             task: None,
             requests: Some(request_rx),
         },
+        None,
     ));
 
     inputs
@@ -1624,6 +1634,7 @@ async fn run_junction_branch(
         },
         counters,
         snapshot,
+        None,
     )
     .await;
 }

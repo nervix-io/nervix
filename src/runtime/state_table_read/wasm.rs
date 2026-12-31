@@ -502,8 +502,10 @@ impl StateTableSource for WasmHeaderTable {
                 };
                 let bytes = match observed.newest.as_ref() {
                     Some(save) => match save.saved_guest_bytes() {
-                        Some(restorable) => u64::try_from(restorable.bytes.len())
-                            .assured("a guest save in memory fits u64"),
+                        Some(restorable) => restorable_bytes_len(
+                            restorable.bytes,
+                            "a guest save in memory fits u64",
+                        ),
                         None => 0,
                     },
                     None => 0,
@@ -746,6 +748,13 @@ struct WasmScanJob {
     revision: Option<u64>,
 }
 
+fn restorable_bytes_len(bytes: Option<&[u8]>, message: &'static str) -> u64 {
+    match bytes {
+        Some(bytes) => u64::try_from(bytes.len()).assured(message),
+        None => 0,
+    }
+}
+
 async fn scan_one_branch(
     executor: &Executor,
     ctx: BranchScanContext<'_>,
@@ -760,7 +769,7 @@ async fn scan_one_branch(
         Some(save) => match save.saved_guest_bytes() {
             Some(restorable) => (
                 Some(restorable.revision),
-                u64::try_from(restorable.bytes.len()).assured("saved state in memory fits u64"),
+                restorable_bytes_len(restorable.bytes, "saved state in memory fits u64"),
             ),
             None => (None, 1_u64),
         },
@@ -999,7 +1008,8 @@ impl WasmScanJob {
             .await
             .map_err(|failure| classify_guest_failure(&self.module, failure, self.revision))?;
         if let Some(restored) = restored
-            && let Err(failure) = guest.load_state_in_context(restored.bytes, context).await
+            && let Some(bytes) = restored.bytes
+            && let Err(failure) = guest.load_state_in_context(bytes, context).await
         {
             drop(guest);
             return Err(classify_restore_failure(

@@ -273,7 +273,7 @@ async fn a_quiesced_cut_waits_for_a_guest_that_is_saving() {
         save.revision, 2,
         "the archive holds the save the cut waited for"
     );
-    assert_eq!(save.payload, [7]);
+    assert_eq!(save.payload, &[7]);
     runtime.shutdown().await;
 }
 
