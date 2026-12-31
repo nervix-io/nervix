@@ -85,6 +85,7 @@ impl EmitterConnectorStarter {
             EmitterConnectorPlan::ClickHouse(ClickHouseEmitterPlan::Table(plan)) => plan,
             EmitterConnectorPlan::BigQuery(BigQueryEmitterPlan::Table(plan)) => plan,
             EmitterConnectorPlan::Elasticsearch(ElasticsearchEmitterPlan::Index(plan)) => plan,
+            EmitterConnectorPlan::Elasticsearch(ElasticsearchEmitterPlan::DataStream(plan)) => plan,
             EmitterConnectorPlan::Postgres(PostgresEmitterPlan::Table(plan)) => plan,
             EmitterConnectorPlan::MySql(MySqlEmitterPlan::Table(plan)) => plan,
             EmitterConnectorPlan::MongoDb(MongoDbEmitterPlan::Collection(plan)) => plan,

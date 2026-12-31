@@ -28,7 +28,9 @@ use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use chrono::{DateTime, SecondsFormat};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_connector_elasticsearch_declarations::{MAX_DOCUMENT_ID_BYTES, admits_document_id_size};
+use nervix_connector_elasticsearch_declarations::{
+    MAX_DOCUMENT_ID_BYTES, admits_date_millis, admits_date_nanos, admits_document_id_size,
+};
 use serde::{
     Serialize, Serializer,
     ser::{SerializeMap, SerializeSeq},
@@ -46,16 +48,13 @@ use super::mapping::FieldEncoding;
     )
 )]
 const KEYWORD_BYTES: usize = 32_766;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(fixed, reason = "one millisecond contains one million nanoseconds")
-)]
-const NANOS_PER_MILLISECOND: i64 = 1_000_000;
 
 #[derive(Debug, Error)]
 pub(super) enum DocumentError {
     #[error("DOCUMENT ID must contain between 1 and {MAX_DOCUMENT_ID_BYTES} UTF-8 bytes")]
     Id,
+    #[error("an Elasticsearch data stream requires a non-null DATETIME @timestamp")]
+    Timestamp,
     #[error("Elasticsearch field '{field}' at list path {path:?}: {reason}")]
     Field {
         field: String,
@@ -97,6 +96,7 @@ pub(super) struct Document<'a> {
     pub(super) fields: &'a [String],
     pub(super) encodings: &'a [FieldEncoding],
     pub(super) id_column: Option<usize>,
+    pub(super) timestamp_column: Option<usize>,
 }
 
 impl<'a> Document<'a> {
@@ -129,6 +129,12 @@ impl<'a> Document<'a> {
         id: Option<&str>,
         output: impl io::Write,
     ) -> error_stack::Result<(), DocumentError> {
+        if self
+            .timestamp_column
+            .is_some_and(|index| self.batch.column(index).is_null(self.row))
+        {
+            return Err(Report::new(DocumentError::Timestamp));
+        }
         let mut lines = JsonLinesWriter::new(output);
         lines
             .write(&Action {
@@ -287,11 +293,9 @@ impl Value<'_> {
 
     fn timestamp<S: Serializer>(&self, nanos: i64, output: S) -> Result<S::Ok, S::Error> {
         let precision = match self.encoding {
-            FieldEncoding::Date if nanos.rem_euclid(NANOS_PER_MILLISECOND) == 0 => {
-                SecondsFormat::Millis
-            }
+            FieldEncoding::Date if admits_date_millis(nanos) => SecondsFormat::Millis,
             FieldEncoding::Date => return Err(self.refuse(ValueRefusal::DatePrecision)),
-            FieldEncoding::DateNanos if nanos >= 0 => SecondsFormat::Nanos,
+            FieldEncoding::DateNanos if admits_date_nanos(nanos) => SecondsFormat::Nanos,
             FieldEncoding::DateNanos => return Err(self.refuse(ValueRefusal::DateRange)),
             FieldEncoding::Scalar | FieldEncoding::Keyword { .. } => {
                 return Err(self.refuse(ValueRefusal::Unsupported));
@@ -353,6 +357,7 @@ mod tests {
             fields,
             encodings,
             id_column,
+            timestamp_column: None,
         }
     }
 
@@ -529,6 +534,44 @@ mod tests {
         }
         let numeric = values(vec![("_id", StdArc::new(Int16Array::from(vec![16])))]);
         assert!(document(&numeric, 0, &[], &[], Some(0)).id().is_err());
+    }
+
+    #[test]
+    fn bolero_timestamp_writes_the_exact_instant_or_refuses_the_row() {
+        bolero::check!()
+            .with_iterations(128)
+            .with_max_len(8)
+            .for_each(|bytes: &[u8]| {
+                let sample = std::array::from_fn(|offset| bytes.get(offset).copied().unwrap_or(0));
+                let nanos = i64::from_le_bytes(sample);
+                let column = StdArc::new(TimestampNanosecondArray::from(vec![nanos]));
+                let batch = values(vec![("@timestamp", column)]);
+                let fields = ["@timestamp".to_owned()];
+                for (encoding, accepted) in [
+                    (FieldEncoding::Date, nanos % 1_000_000 == 0),
+                    (FieldEncoding::DateNanos, nanos >= 0),
+                ] {
+                    let encodings = [encoding];
+                    let mut encoded = Vec::new();
+                    let written =
+                        document(&batch, 0, &fields, &encodings, None).write(None, &mut encoded);
+                    assert_eq!(written.is_ok(), accepted);
+                    if written.is_ok() {
+                        let source = encoded
+                            .splitn(2, |byte| *byte == b'\n')
+                            .nth(1)
+                            .assured("the action ends on its own line");
+                        let source: serde_json::Value =
+                            serde_json::from_slice(source).expect("the source is JSON");
+                        let timestamp = source["@timestamp"]
+                            .as_str()
+                            .expect("the timestamp is text");
+                        let decoded = DateTime::parse_from_rfc3339(timestamp)
+                            .expect("the instant is RFC 3339");
+                        assert_eq!(decoded.timestamp_nanos_opt(), Some(nanos));
+                    }
+                }
+            });
     }
 
     #[test]

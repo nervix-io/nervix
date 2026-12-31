@@ -1,0 +1,1 @@
+{"data_streams":[{"name":"readings","timestamp_field":{"name":"@timestamp"},"index_mode":"time_series","indices":[{"index_name":".new"}]}]}
