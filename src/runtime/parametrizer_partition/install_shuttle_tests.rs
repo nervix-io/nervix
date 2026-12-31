@@ -17,7 +17,7 @@
 )]
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_model_harness::shuttle::check_interleavings;
+use nervix_model_harness::shuttle::{check_interleavings, check_pct, check_random};
 
 use super::super::{
     tests::{at, clock_at, subject, tenant},
@@ -210,5 +210,15 @@ fn a_look_racing_a_schedule_that_brings_a_key_back() {
 
 #[test]
 fn shuttle_a_key_that_a_schedule_brings_back_is_forgotten_whenever_its_partition_looks() {
-    check_interleavings(a_look_racing_a_schedule_that_brings_a_key_back);
+    const SCHEDULES: usize = 1_000;
+    const PCT_DEPTH: usize = 3;
+
+    // Installing the replacement holder starts its maintenance task. Its fair select requests
+    // modeled random data, which a depth-first search cannot supply.
+    check_random(a_look_racing_a_schedule_that_brings_a_key_back, SCHEDULES);
+    check_pct(
+        a_look_racing_a_schedule_that_brings_a_key_back,
+        SCHEDULES,
+        PCT_DEPTH,
+    );
 }
