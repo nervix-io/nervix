@@ -96,8 +96,10 @@ impl SessionUnderTest {
         let task = nervix_primitives::task::spawn(async move {
             service
                 .run_session(
-                    nervix_models::UserAccountId::FIRST,
-                    named::<UserName>("default"),
+                    SessionSubscriptions::for_user(
+                        nervix_models::UserAccountId::FIRST,
+                        named::<UserName>("default"),
+                    ),
                     SessionTransport::Grpc,
                     limits,
                     UnboundedReceiverStream::new(inbound_rx),

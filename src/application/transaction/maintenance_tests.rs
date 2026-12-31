@@ -20,7 +20,7 @@ use nervix_consensus::{
     ConsensusTestProbe, ReplicatedTransaction, StorageBoundary, TransactionActivity,
     TransactionState,
 };
-use nervix_models::{DomainName, Timestamp, UserName};
+use nervix_models::{DomainName, Timestamp};
 use nervix_recovery::Discarded as _;
 
 use super::{

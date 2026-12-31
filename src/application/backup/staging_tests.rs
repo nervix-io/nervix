@@ -16,7 +16,7 @@ use std::io::Write as _;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{CommandExecutionEffect, Consensus};
-use nervix_models::{Statement, UserName};
+use nervix_models::Statement;
 use nervix_primitives::{sync::Arc, time::timeout};
 use nervix_recovery::Discarded as _;
 

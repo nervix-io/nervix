@@ -544,8 +544,7 @@ impl SessionServiceImpl {
                             execution.reference.clone(),
                             execution
                                 .owner()
-                                .verified("drain executes only an applying durable command")
-                                .clone(),
+                                .verified("drain executes only an applying durable command"),
                             execution
                                 .request_digest()
                                 .verified("drain executes only an applying durable command"),

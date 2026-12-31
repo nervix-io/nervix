@@ -84,7 +84,7 @@ use nervix_consensus::CredentialRevocation;
 use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, MemoryClass};
 use nervix_models::{
     CommandExecutionReference, CreateSubscription, DeleteSubscription, DomainName,
-    TransactionInspectionRequest, UserName,
+    TransactionInspectionRequest,
 };
 use nervix_plexus::{
     client_statement::{ClientStatement, ParsedClientStatement},
@@ -925,8 +925,7 @@ impl SessionServiceImpl {
     /// once, so its transport ends the call right after the ending rather than when this returns.
     pub(in crate::application) async fn run_session<S>(
         &self,
-        account_id: nervix_models::UserAccountId,
-        user: UserName,
+        subscriptions: SessionSubscriptions,
         transport: SessionTransport,
         limits: SessionLimits,
         mut inbound: S,
@@ -942,7 +941,6 @@ impl SessionServiceImpl {
             .fault_injection()
             .session_acceptance_observer_on(self.inner.consensus.local_node_id());
         let _served = self.inner.traffic.serve_session(transport);
-        let subscriptions = SessionSubscriptions::for_user(account_id, user);
         let (selection, _) = watch::channel(None);
         let shared = Arc::new(SessionShared {
             service: self.clone(),

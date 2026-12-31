@@ -1972,10 +1972,12 @@ mod tests {
 
         // Case 2: deleted initiating actor is refused, and replacing the only enabled user
         // without an actor is refused with LastEnabledUser without mutating.
-        let mut state = StateMachineData::default();
-        state.next_user_account_id = UserAccountId::FIRST
-            .next()
-            .assured("account id 2 is available");
+        let mut state = StateMachineData {
+            next_user_account_id: UserAccountId::FIRST
+                .next()
+                .assured("account id 2 is available"),
+            ..StateMachineData::default()
+        };
         state
             .install_new_user(credentials("bob", 2))
             .assured("fixture user install succeeds");

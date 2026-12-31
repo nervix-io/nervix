@@ -1744,7 +1744,7 @@ mod tests {
         let mut transaction = ReplicatedTransaction::open(
             "transaction-1".to_string(),
             domain.clone(),
-            owner.clone(),
+            owner,
             activity(1),
         );
         transaction
@@ -1975,12 +1975,8 @@ mod tests {
             )
             .assured("the last applying step completes the commit");
 
-        let mut reverted = ReplicatedTransaction::open(
-            "reverted".to_string(),
-            domain.clone(),
-            owner.clone(),
-            activity(1),
-        );
+        let mut reverted =
+            ReplicatedTransaction::open("reverted".to_string(), domain.clone(), owner, activity(1));
         reverted
             .queue(owner, &domain, activity(2), 2, accepted.clone(), limits)
             .assured("the first test statement is within every admission limit");
@@ -2079,12 +2075,8 @@ mod tests {
         ));
 
         let owner = test_owner();
-        let mut empty = ReplicatedTransaction::open(
-            "empty".to_string(),
-            test_domain(),
-            owner.clone(),
-            activity(1),
-        );
+        let mut empty =
+            ReplicatedTransaction::open("empty".to_string(), test_domain(), owner, activity(1));
         empty
             .start_commit(
                 owner,
@@ -2111,12 +2103,8 @@ mod tests {
     #[test]
     fn open_activity_uses_an_inclusive_durable_deadline() {
         let owner = test_owner();
-        let mut transaction = ReplicatedTransaction::open(
-            "deadline".to_string(),
-            test_domain(),
-            owner.clone(),
-            activity(1),
-        );
+        let mut transaction =
+            ReplicatedTransaction::open("deadline".to_string(), test_domain(), owner, activity(1));
 
         transaction
             .touch(owner, activity(11), 7)
@@ -2133,12 +2121,8 @@ mod tests {
     #[test]
     fn renewal_wins_over_an_older_sweep_without_moving_backward() {
         let owner = test_owner();
-        let mut transaction = ReplicatedTransaction::open(
-            "renewed".to_string(),
-            test_domain(),
-            owner.clone(),
-            activity(1),
-        );
+        let mut transaction =
+            ReplicatedTransaction::open("renewed".to_string(), test_domain(), owner, activity(1));
         transaction
             .touch(owner, activity(5), 2)
             .assured("activity before the original deadline renews the transaction");
@@ -2182,7 +2166,7 @@ mod tests {
         let mut transaction = ReplicatedTransaction::open(
             "expired-mutation".to_string(),
             domain.clone(),
-            owner.clone(),
+            owner,
             activity(1),
         );
         let statement = TransactionStatement::test_admitted(TransactionStatementRequest {
@@ -2227,7 +2211,7 @@ mod tests {
         let mut transaction = ReplicatedTransaction::open(
             "committing".to_string(),
             test_domain(),
-            owner.clone(),
+            owner,
             activity(1),
         );
         transaction
@@ -2266,12 +2250,8 @@ mod tests {
             statement: Statement::ShowTransactions(ShowTransactions),
         };
         let statement = TransactionStatement::test_admitted(request);
-        let mut open = ReplicatedTransaction::open(
-            "limited".to_string(),
-            domain.clone(),
-            owner.clone(),
-            activity(1),
-        );
+        let mut open =
+            ReplicatedTransaction::open("limited".to_string(), domain.clone(), owner, activity(1));
 
         let limits = TransactionQueueLimits {
             max_statements: 1,

@@ -231,8 +231,9 @@ impl StreamingService<VerifiedFrame<ClientFrame>> for Exchange {
             service.inner.service_tasks.spawn(async move {
                 session_service
                     .run_session(
-                        account_id,
-                        user,
+                        crate::application::subscription::SessionSubscriptions::for_user(
+                            account_id, user,
+                        ),
                         SessionTransport::Grpc,
                         limits,
                         inbound,

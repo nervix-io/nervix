@@ -12922,7 +12922,7 @@ mod tests {
 
         let reference = command_reference(1);
         let owner = UserAccountId::FIRST;
-        let original = execution(&reference, owner.clone(), domain("tenant"), None, [7; 32]);
+        let original = execution(&reference, owner, domain("tenant"), None, [7; 32]);
         let mut state = StateMachineData::default();
 
         for admitted in [original.clone(), original.clone()] {
@@ -12938,20 +12938,14 @@ mod tests {
         }
         assert_eq!(state.command_executions.len(), 1);
 
-        let conflicting = execution(&reference, owner.clone(), domain("tenant"), None, [8; 32]);
+        let conflicting = execution(&reference, owner, domain("tenant"), None, [8; 32]);
         assert_identity_conflict(
             &mut state,
             conflicting,
             CommandExecutionRequestConflict::Content,
         );
 
-        let conflicting = execution(
-            &reference,
-            owner.clone(),
-            domain("other_tenant"),
-            None,
-            [7; 32],
-        );
+        let conflicting = execution(&reference, owner, domain("other_tenant"), None, [7; 32]);
         assert_identity_conflict(
             &mut state,
             conflicting,
@@ -12975,7 +12969,7 @@ mod tests {
 
         let conflicting = execution(
             &reference,
-            owner.clone(),
+            owner,
             domain("tenant"),
             Some(TransactionPosition::new(1)),
             [7; 32],
@@ -13006,7 +13000,7 @@ mod tests {
                 &mut state,
                 &ConsensusCommand::FinishCommandExecution {
                     reference: reference.clone(),
-                    owner: owner.clone(),
+                    owner,
                     request_digest: [7; 32],
                     at: Timestamp::from_unix_nanos(1_700_000_011_000_000_000),
                     result: Box::new(terminal),
@@ -13223,7 +13217,7 @@ mod tests {
             &mut state,
             &ConsensusCommand::AcquireCommandDomainMutation {
                 reference: dynamic.reference,
-                owner: owner.clone(),
+                owner,
                 request_digest: [3; 32],
                 domain: tenant.clone(),
             },
@@ -13265,7 +13259,7 @@ mod tests {
             &mut state,
             &ConsensusCommand::FinishCommandExecution {
                 reference: first.reference.clone(),
-                owner: owner.clone(),
+                owner,
                 request_digest: [1; 32],
                 at: Timestamp::from_unix_nanos(2),
                 result: Box::new(CommandExecutionResult {
@@ -13348,7 +13342,7 @@ mod tests {
         assert_eq!(admitted.response, ConsensusResponse::Applied);
         let release = ConsensusCommand::ReleaseCommandDomainMutation {
             reference: execution.reference.clone(),
-            owner: owner.clone(),
+            owner,
             request_digest: [9; 32],
             domain: first_domain.clone(),
         };
@@ -13388,7 +13382,7 @@ mod tests {
         let mut transaction = ReplicatedTransaction::open(
             "tx-append".to_string(),
             domain_id.clone(),
-            owner.clone(),
+            owner,
             transaction_activity(1),
         );
         let limits = TransactionQueueLimits {
@@ -13504,7 +13498,7 @@ mod tests {
         let mut transaction = ReplicatedTransaction::open(
             "retained".to_string(),
             domain("tenant"),
-            owner.clone(),
+            owner,
             transaction_activity(1),
         );
         transaction
@@ -13602,7 +13596,7 @@ mod tests {
                 transaction: Box::new(ReplicatedTransaction::open(
                     "tx-1".to_string(),
                     domain_id.clone(),
-                    owner.clone(),
+                    owner,
                     transaction_activity(1),
                 )),
                 max_open_transactions: 4,
@@ -13612,7 +13606,7 @@ mod tests {
             state,
             &ConsensusCommand::QueueTransactionStatement {
                 id: "tx-1".to_string(),
-                owner: owner.clone(),
+                owner,
                 domain: domain_id.clone(),
                 activity: transaction_activity(2),
                 statement: Box::new(TransactionStatement::test_admitted(
@@ -14108,7 +14102,7 @@ mod tests {
         let transaction = ReplicatedTransaction::open(
             "tx-preview".to_string(),
             domain_id.clone(),
-            owner.clone(),
+            owner,
             transaction_activity(1),
         );
         apply_consensus_command(
@@ -14127,7 +14121,7 @@ mod tests {
         };
         let command = ConsensusCommand::QueueTransactionStatement {
             id: "tx-preview".to_string(),
-            owner: owner.clone(),
+            owner,
             domain: domain_id.clone(),
             activity: transaction_activity(2),
             statement: Box::new(TransactionStatement::admitted(
@@ -14213,7 +14207,7 @@ mod tests {
             &mut state,
             &ConsensusCommand::StartTransactionCommit {
                 id: "tx-preview".to_string(),
-                owner: owner.clone(),
+                owner,
                 activity: transaction_activity(3),
                 expected_preview: preview.clone(),
                 report: Box::new(fresh_report.clone()),
@@ -14270,7 +14264,7 @@ mod tests {
             &mut state,
             &ConsensusCommand::StartTransactionCommit {
                 id: "tx-preview".to_string(),
-                owner: owner.clone(),
+                owner,
                 activity: transaction_activity(4),
                 expected_preview: fresh_preview.clone(),
                 report: Box::new(fresh_report.clone()),
@@ -14307,7 +14301,7 @@ mod tests {
             &mut state,
             &ConsensusCommand::StartTransactionCommit {
                 id: "tx-preview".to_string(),
-                owner: owner.clone(),
+                owner,
                 activity: transaction_activity(5),
                 expected_preview: incomplete.identity().clone(),
                 report: Box::new(incomplete),
@@ -14384,7 +14378,7 @@ mod tests {
                 transaction: Box::new(ReplicatedTransaction::open(
                     "tx-incomplete".to_string(),
                     domain_id.clone(),
-                    owner.clone(),
+                    owner,
                     transaction_activity(1),
                 )),
                 max_open_transactions: 4,
@@ -14397,7 +14391,7 @@ mod tests {
             &mut state,
             &ConsensusCommand::QueueTransactionStatement {
                 id: "tx-incomplete".to_string(),
-                owner: owner.clone(),
+                owner,
                 domain: domain_id.clone(),
                 activity: transaction_activity(2),
                 statement: Box::new(TransactionStatement::test_admitted(
@@ -14440,7 +14434,7 @@ mod tests {
         let stale_failure = ConsensusCommand::FailTransactionCommitAdmission {
             failure: Box::new(TransactionCommitAdmissionFailure {
                 id: "tx-incomplete".to_string(),
-                owner: owner.clone(),
+                owner,
                 activity: transaction_activity(3),
                 expected_preview: queued_preview.clone(),
                 report: incomplete.clone(),
@@ -14543,7 +14537,7 @@ mod tests {
         let transaction = ReplicatedTransaction::open(
             "tx-1".to_string(),
             domain_id.clone(),
-            owner.clone(),
+            owner,
             transaction_activity(1),
         );
         apply_consensus_command(
@@ -14566,7 +14560,7 @@ mod tests {
                 &mut state,
                 &ConsensusCommand::QueueTransactionStatement {
                     id: "tx-1".to_string(),
-                    owner: owner.clone(),
+                    owner,
                     domain: domain_id.clone(),
                     activity: transaction_activity(
                         i64::try_from(at)

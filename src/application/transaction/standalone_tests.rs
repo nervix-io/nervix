@@ -285,8 +285,7 @@ async fn a_coordinator_recovers_the_command_another_coordinator_committed(
     assert_eq!(applied_transaction_id, transaction_id);
     let owner = execution
         .owner()
-        .verified("an applying execution retains its owner")
-        .clone();
+        .verified("an applying execution retains its owner");
     let statement = TransactionStatementRequest {
         request_reference: reference.clone(),
         expected_position: 0,
@@ -296,7 +295,7 @@ async fn a_coordinator_recovers_the_command_another_coordinator_committed(
     let successor = if orphan_before_commit {
         let command = StandaloneCommand {
             transaction_id: &transaction_id,
-            owner: &owner,
+            owner,
             domain: &domain,
             request: &statement,
             mutation: execution.domain_mutation(&domain),

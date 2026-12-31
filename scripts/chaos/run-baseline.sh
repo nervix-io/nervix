@@ -2127,8 +2127,12 @@ run_cli() {
     if [[ -n "${domain}" ]]; then
         domain_args=(--domain "${domain}")
     fi
+    local user_args=()
+    if [[ -n "${cli_username:-}" ]]; then
+        user_args=(--username "${cli_username}")
+    fi
     local client=(nervix-cli --server "http://${cli_host}:47391" "${domain_args[@]}"
-        --username "${cli_username:-default}" --password "${cli_password:-${CHAOS_PASSWORD}}"
+        "${user_args[@]}" --password "${cli_password:-${CHAOS_PASSWORD}}"
         --command "${command_text}")
     local transcripts=("${cli_output}")
     if [[ -n "${stderr_file}" ]]; then

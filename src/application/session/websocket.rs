@@ -232,8 +232,7 @@ impl SessionServiceImpl {
         ));
         let write_ready = self.inner.leadership.follow_write_readiness();
         self.run_session(
-            account_id,
-            user,
+            crate::application::subscription::SessionSubscriptions::for_user(account_id, user),
             SessionTransport::Console,
             limits,
             inbound,

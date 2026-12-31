@@ -819,7 +819,7 @@ mod shuttle_tests {
         let mut downloads = Vec::new();
         for _ in 0..2 {
             let lease = registry
-                .open(&reference(), &owner(), now())
+                .open(&reference(), owner(), now())
                 .unwrap_or_else(|refusal| panic!("the archive opens: {refusal:?}"));
             let bytes = bytes.clone();
             let collected = collected.clone();
