@@ -427,8 +427,9 @@ restore_require_equal() {
     fi
 }
 
-# Takes the quiesced backup the restores restore, verifies it offline with its guest saves of
-# GUEST_BYTES each, and records it in CASE_DIR/archive.
+# Takes the quiesced backup the restores restore, verifies it offline with the GUEST_BYTES every
+# padded branch saved, and records it in CASE_DIR/archive. The server keeps the branch's lifetime and
+# pending timers with those bytes, so a stored save is somewhat larger.
 restore_take_archive() {
     local case_dir="$1"
     local guest_bytes="$2"
@@ -443,9 +444,9 @@ restore_take_archive() {
     backup_verify_archive "${archive_dir}" "${archive_dir}/domain.nvxb" "${archive_dir}/description.json" 9
     jq -e --argjson branches "${#restore_branches[@]}" --argjson bytes "${guest_bytes}" '
         [.domains[0].runtime_state[] | select(.kind == "wasm_processor" and .entity == "chaos_padded")]
-        | length == $branches and all(.[]; .guest.bytes == $bytes)
+        | length == $branches and all(.[]; .guest.bytes >= $bytes)
     ' "${archive_dir}/description.json" >/dev/null \
-        || restore_fail product "the archive does not hold a ${guest_bytes}-byte guest save of every padded branch"
+        || restore_fail product "the archive does not hold the ${guest_bytes} bytes every padded branch saved"
 }
 
 run_restore_volume() {

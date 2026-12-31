@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # Self-test of the restore-fault and restore-volume scenarios: their option checks, the padded guest
-# generator's bounds, the sampler's records and the staging verdicts read from them, and every
-# outcome the restore verdict assigns to a restore's report. Restoring, comparing and injecting
-# faults need a cluster and are not exercised here.
+# generator's bounds, the sampler's records and the staging verdicts read from them, every outcome the
+# restore verdict assigns to a restore's report, the wait for the padded guest's saves and the archive
+# that has to hold them. Restoring, comparing and injecting faults need a cluster and are not
+# exercised here.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -252,5 +253,26 @@ if restore_guest_saves_copied "${padded_evidence}"; then
 fi
 padded_status=0
 check_unreadable_header_tables "${padded_answer}" restore_guest_saves_copied "${padded_evidence}"
+
+# The archive the restores restore. The server keeps a branch's lifetime and pending timers with the
+# bytes its guest saved, so a stored save is larger than those.
+wait_for() { :; }
+backup_archive_domain() { :; }
+backup_require_quiesced_report() { :; }
+# Stands in for the description of an archive with stored saves of the sizes in padded_stored.
+backup_verify_archive() {
+    jq -nc '{domains: [{runtime_state: [{kind: "branch_lifecycle"},
+        ($ARGS.positional[] | {kind: "wasm_processor", entity: "chaos_padded", guest: {bytes: tonumber}})]}]}' \
+        --args "${padded_stored[@]}" >"$3"
+}
+padded_stored=(2097192 2097192 2097192)
+restore_take_archive "${tmp_dir}/padded-archive" 2097152 \
+    || fail 'an archive with all the bytes every padded branch saved was refused'
+for refused in '2097192 2097151 2097192' '2097192 2097192'; do
+    read -ra padded_stored <<<"${refused}"
+    if restore_take_archive "${tmp_dir}/padded-archive" 2097152 2>/dev/null; then
+        fail "an archive with stored saves of ${refused} bytes was accepted"
+    fi
+done
 
 printf 'restore self-test passed\n'
