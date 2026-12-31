@@ -287,7 +287,7 @@ impl DeduplicatorUnit {
             key.clone(),
             resumed_at,
             incarnation,
-            ProcessorBranchSlot::Live(prepared.start(VecDeque::new(), None)),
+            ProcessorBranchSlot::Live(Box::new(prepared.start(VecDeque::new(), None))),
         );
     }
 

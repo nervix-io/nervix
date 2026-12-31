@@ -398,6 +398,7 @@ impl ModelBranch {
             continued_copy: None,
             wasm_generation: None,
             claimed: None,
+            rest_tx: None,
             claim_rest: None,
             claimed_copy: None,
         });

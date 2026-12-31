@@ -318,6 +318,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/late-switch.plexus`, `fixtures/generate-late-switch.jq` | The graph and payments of [late-switch](#late-switch): an HTTP endpoint ingestor (`MODE NO ACK`, `ON QUIESCE BUFFER`) feeding a deduplicator under a parametrizer of four partitions and a Kafka emitter, with unique 1-based payment sequences per customer sent during the late switch and then repeated to verify that no branch was forgotten |
 | `fixtures/failed-swap.plexus`, `verify-failed-swap.jq` | The graph and verdict of [failed-swap](#failed-swap): an HTTP endpoint ingestor (`MODE NO ACK`, `ON QUIESCE BUFFER`) feeding a 3-message window processor under a parametrizer shrunk from eight partitions to four and a `DETACHED` Kafka emitter, verifying that every moving branch completes its window after the claimant server's first swap fails and retries |
 | `fixtures/grown-topic.plexus`, `fixtures/generate-grown-topic.jq`, `fixtures/generate-twice-grown-topic.jq` | The [grown-topic](#grown-topic) and [twice-grown-topic](#twice-grown-topic) domains' graph and orders: a parametrizer whose partitions follow a Kafka topic, a junction where a short order waits and a long one passes, a deduplicator that remembers every order of each customer, a row for each customer, and placed rounds of orders from 64 customers across one or two topic growths |
+| `fixtures/grown-topic-timers.plexus`, `fixtures/generate-grown-topic-timers.jq` | The [grown-topic-timers](#grown-topic-timers) domain's graph and its orders: a parametrizer whose partitions follow a Kafka topic, a junction holding short orders back, a 30-second window processor, a downstream deduplicator, and two rounds of orders from 64 customers |
 | `fixtures/grown-timers.plexus`, `fixtures/generate-grown-timers.jq` | The [grown-timers](#grown-timers) domain's graph and its orders: a parametrizer whose partitions follow a Kafka topic, a first deduplicator and a 40-second time window whose closing total passes a second deduplicator and writes a materialized row, and two rounds of orders from 64 customers (one before growth and one after the windows close) |
 | `fixtures/generate-restarted-partition.jq`, `verify-restarted-partition.jq`, `restarted-partition-scenario.sh` | The [restarted-partition](#restarted-partition) scenario: reuses `fixtures/grown-topic.plexus` on domain `chaos_restarted_partition` with 64 customers and 4 quiet anchors across a topic growth, a rolling restart of every node, older orders in the former partitions, repeated orders in the new partitions, and transition retirement |
 | `fixtures/reset-moving-keys.plexus` | The graph of [reset-moving-keys](#reset-moving-keys): a WASM processor that counts the readings of each customer under a parametrizer of four partitions, fed by an acknowledged and an unacknowledged Kafka source, and a relay beside it for greetings of the same customers |
@@ -7620,6 +7621,32 @@ round 2 in `waiting.txt` and at the end in `ended.txt`, how long the window took
 accepted and delivered orders with their partitions, and the counter evidence. `just
 test-chaos-grown-topic` checks the option rules, the record generator, the placed bursts, the
 descriptions and the verdict without Docker.
+
+### Grown Topic Timers
+
+```bash
+just chaos run grown-topic-timers --image nervix:al2023
+just chaos run grown-topic-timers --image nervix:al2023 --nodes 1
+just chaos run grown-topic-timers --image <image of the base revision> \
+    --expect-failure lost-window-totals
+```
+
+This is the chaos reproduction of [Branch Ownership
+27](https://app.clickup.com/t/1k5v1m79bcc): a window processor holds open 30-second windows for 64
+customers when a Kafka topic grows from 4 to 8 partitions, and a short waiting order moves half of
+the customers (`placed_first: "newer"`) to their new partitions before their windows close, with no
+further customer orders sent.
+
+**The graph.** `fixtures/grown-topic-timers.plexus` runs in domain `chaos_grown_timers`. It reuses
+`compose.grown-topic.yaml` (`NERVIX_RUNTIME_BRANCH_EXPIRATION_SCAN=60s`, twice the 30-second window
+width), puts a 512-byte junction in front of a 30-second `WINDOW PROCESSOR`, feeds its totals into a
+downstream `DEDUPLICATOR`, and emits with `PARTITION FROM BRANCH` to an 8-partition output topic.
+
+**The verdict** (`verify-grown-topic-timers.jq`) is strict: every one of the 64 customers' exact
+window totals must arrive once from its expected partition before the 60-second expiration scan
+(`lost-window-totals`, `late-window-totals`, `misplaced-records`, `records-stalled`,
+`change-not-ended`, plus all strict delivery symptoms), and the partition-count change must end.
+`just test-chaos-grown-topic-timers` checks the option rules, generator, and verdict without Docker.
 
 ### Twice Grown Topic
 

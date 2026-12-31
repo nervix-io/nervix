@@ -96,6 +96,7 @@ impl PlayedSupervisor {
             continued_copy: None,
             claimed: None,
             wasm_generation: None,
+            rest_tx: None,
             claim_rest: None,
             claimed_copy: None,
         };
@@ -103,7 +104,7 @@ impl PlayedSupervisor {
             Some(key.clone()),
             Timestamp::from_unix_nanos(1),
             incarnation,
-            ProcessorBranchSlot::Live(task),
+            ProcessorBranchSlot::Live(Box::new(task)),
         );
         received
     }

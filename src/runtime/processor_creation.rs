@@ -149,9 +149,9 @@ impl FollowedDecisions {
                 }
             };
             guard.finish(NodePart::Processor(ProcessorBranchPart {
-                slot: Arc::new(ProcessorBranchSlot::Live(
+                slot: Arc::new(ProcessorBranchSlot::Live(Box::new(
                     prepared.start(std::collections::VecDeque::new(), None),
-                )),
+                ))),
                 key: branch.clone(),
                 last_activity: created_at,
                 claimed_in: None,
