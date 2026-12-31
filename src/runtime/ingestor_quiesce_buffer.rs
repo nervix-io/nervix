@@ -174,6 +174,12 @@ impl BufferedIngestPayload {
         self.count = Some(count);
         self
     }
+
+    /// Ends any pre-admission held-memory count attached to this payload before it waits for
+    /// room in Data, so the source holds nothing of Data while it waits.
+    pub(in crate::runtime) fn release_count(&mut self) {
+        self.count = None;
+    }
 }
 
 impl IngestorQuiesceBuffer {

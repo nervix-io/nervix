@@ -95,14 +95,10 @@ impl RuntimeIngestorHost {
             dropped_header_values,
             observed_at,
         } = poll;
-        // Messages read whole count, undecoded, from now on, and each intake batch takes its
-        // messages' count with it. An answer read as it arrives counts what it holds as it reads it.
-        let mut held = self.held_payloads.hold(0);
         if let IngestorPollAnswer::Messages(messages) = &answer {
             let bytes =
                 raw_payload_bytes(messages.iter().map(|message| message.payload.as_slice()));
             self.interactions.reads.payloads(messages.len(), bytes);
-            held.resize(bytes);
         }
         if dropped_header_values > 0 {
             self.interactions
@@ -140,7 +136,7 @@ impl RuntimeIngestorHost {
             }
         };
         let batches = PollIntakeBatches::new(messages, intake_batch, observed_at);
-        let entered = self.intake_poll_batches(batches, held).await;
+        let entered = self.intake_poll_batches(batches).await;
         self.collector.count_until_flushed(in_hand);
         Ok(PollIntake {
             entered: entered?,
@@ -148,12 +144,11 @@ impl RuntimeIngestorHost {
         })
     }
 
-    /// Takes in the messages of one poll batch by batch, whose bytes `held` counts, and answers
-    /// whether any message entered an ingest group.
+    /// Takes in the messages of one poll batch by batch and answers whether any message entered an
+    /// ingest group.
     async fn intake_poll_batches(
         &mut self,
         batches: PollIntakeBatches,
-        mut held: nervix_execution::HeldBytes,
     ) -> IngestorIntakeResult<bool> {
         let mut entered = false;
         for payload in batches {
@@ -161,12 +156,6 @@ impl RuntimeIngestorHost {
             if entered {
                 self.flush().await?;
             }
-            // The batch takes its messages' count off the poll's hold, which counted every message
-            // once, and carries it wherever it goes: its delivery ends it once its rows are
-            // decoded, a drop policy ends it with the batch, and the pause buffer that retains the
-            // batch takes it over. So the messages count once at every moment of the hand-over.
-            let taken: u64 = payload.byte_len().arch_into();
-            let payload = payload.counted_by(held.split_off(taken));
             // A paced ingestor's transport needs no service between polls.
             if self.intake_unacknowledged_payload(payload, None).await? {
                 entered = true;
