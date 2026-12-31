@@ -32,7 +32,8 @@ use nervix_primitives::{
 use super::{
     DomainOffsetPosition, RuntimeStateKind,
     connected_pair_fixtures::{
-        ConnectedPair, PATIENCE, materialized_relay_schedule, parse_model, relay_unit,
+        ConnectedPair, PATIENCE, forget_earlier_wakeups, materialized_relay_schedule, parse_model,
+        relay_unit,
     },
 };
 use crate::{
@@ -404,6 +405,16 @@ async fn a_continuing_owner_offers_materialized_relay_rows_again_in_the_later_hi
     );
     let installer = replica_assignment.installer.assured("replica installs");
 
+    // Apply and sync one initial row at (FIRST_HISTORY, 1); an empty relay (lsm 0) sends no ack.
+    // The replica's task takes the row in the round it starts with. The row is not offered, because
+    // an offer would have the task make another round, which could take the next row as well.
+    let initial_row = test_runtime_row([("value".to_string(), RuntimeValue::I64(10))])
+        .with_ingested_at_watermarks(Timestamp::from_unix_nanos(1));
+    pair.owner_runtime
+        .apply_materialized_stream_records(&mut originator, &None, [initial_row])
+        .await
+        .assured("apply initial relay row");
+    forget_earlier_wakeups(installer.read().replication());
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let replica_task = pair
         .replica_runtime
@@ -413,19 +424,6 @@ async fn a_continuing_owner_offers_materialized_relay_rows_again_in_the_later_hi
             UnitCopies::default(),
         )
         .assured("replica relay poll task starts");
-
-    // Apply and sync one initial row at (FIRST_HISTORY, 1); an empty relay (lsm 0) sends no ack.
-    let initial_row = test_runtime_row([("value".to_string(), RuntimeValue::I64(10))])
-        .with_ingested_at_watermarks(Timestamp::from_unix_nanos(1));
-    pair.owner_runtime
-        .apply_materialized_stream_records(&mut originator, &None, [initial_row])
-        .await
-        .assured("apply initial relay row");
-    pair.owner_runtime.announce_checkpoint(
-        originator.read().placement(),
-        originator.read().replication(),
-        originator.read().current_lsm(),
-    );
     timeout(PATIENCE, async {
         while originator
             .read()

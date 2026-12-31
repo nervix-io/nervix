@@ -19,7 +19,9 @@ use std::{
 };
 
 use fjall::Database;
+use futures_util::FutureExt as _;
 use meticulous::ResultExt as _;
+use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_interconnect::{
     ControlEnvelope, DescribeKafkaOffsets, Envelope, FetchStateCheckpoint, IncomingEnvelopes,
     RemoteOperationFailure, RemoteOperationSubject, ReplicaReadiness, StateCheckpointAvailable,
@@ -39,6 +41,7 @@ use nervix_primitives::{
     task::JoinHandle,
     time::{sleep, timeout},
 };
+use nervix_recovery::NoReceiver as _;
 use tempfile::TempDir;
 
 use super::{
@@ -76,6 +79,8 @@ pub(super) struct ConnectedPair {
     replica_transport: Transport,
     pub(super) drop_acks_before: Arc<AtomicU64>,
     pub(super) drop_offers_before: Arc<AtomicU64>,
+    /// Every offer that reached the replica's node, the ones a test keeps from the replica
+    /// included. The replica knows of any other one before a test reads it here.
     pub(super) observed_offers: mpsc::UnboundedReceiver<StateCheckpointAvailable>,
     pumps: Vec<JoinHandle<()>>,
     _owner_dir: TempDir,
@@ -295,13 +300,14 @@ impl ConnectedPair {
                 if let Envelope::Control(ControlEnvelope::StateCheckpointAvailable(offer)) =
                     msg.envelope
                 {
-                    let _ = offer_tx.send(offer.clone());
-                    if offer.checkpoint.revision().lineage.raft_index()
-                        < drop_offers_before.load(Ordering::SeqCst)
-                    {
-                        continue;
+                    let dropped = offer.checkpoint.revision().lineage.raft_index()
+                        < drop_offers_before.load(Ordering::SeqCst);
+                    if !dropped {
+                        runtime.handle_state_checkpoint_available(&msg.peer_node_id, offer.clone());
                     }
-                    runtime.handle_state_checkpoint_available(&msg.peer_node_id, offer);
+                    offer_tx
+                        .send(offer)
+                        .means_shutdown("the test that reads what the owner offered");
                 }
             }
         })
@@ -405,6 +411,14 @@ impl ConnectedPair {
             .await;
         self.owner_transport.shutdown(test_teardown_ceiling()).await;
     }
+}
+
+/// Takes away whatever would wake a replica's task again right after the round it starts with: the
+/// publication of its copy, and each offer that came before the task. That first round asks for all
+/// that the owner has, so it covers them. Another one could take a row that a test gives the owner
+/// only later.
+pub(super) fn forget_earlier_wakeups(replication: &CheckpointReplication) {
+    replication.next_announcement().now_or_never();
 }
 
 pub(super) fn parse_model(source: &str) -> Model {
