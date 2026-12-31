@@ -932,6 +932,98 @@ Feature: Changing a running parametrizer's partition count
     And 192 Kafka messages with distinct tenants and sequence 1 are published evenly to the 4 partitions of topic "repartition_row_input_{{test_id}}"
     Then within "60s" the observed broker receives every generated payload exactly once
 
+  # An old partition counts a key that moved until its replica has a list of branches without the key.
+  # The regular save of that list is an hour away here, and a node offers its replicas each change at
+  # once. So the offer that the end of the key's branch asks for goes out before the list without the
+  # key is saved, and names the list from before. The change ends in time only if the old partition
+  # has its replica told of the new list too, once that one is saved.
+  Scenario: A count change ends long before the next regular save when the end of a moved key's branch is offered at once
+    Given runtime replication is configured with replica count 1 and snapshot interval "1h"
+    And every node starts with runtime-state-publication-interval = 10ms
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge repartition-saved-list-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SCHEMA distinct_events_key ( seq I64 );
+      CREATE DEDUPLICATOR distinct_events FROM events
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 30m PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION unique_seen TO unique_events;
+      """
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"xi","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"kappa","seq":1}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"beta" | "seq":1
+      "tenant":"lambda" | "seq":1
+      "tenant":"xi" | "seq":1
+      "tenant":"kappa" | "seq":1
+      """
+    # Each of the four keys moves to a partition of its own, 4 to 7, with its next record.
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"xi","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "repartition-saved-list-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"kappa","seq":2}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"beta" | "seq":2
+      "tenant":"lambda" | "seq":2
+      "tenant":"xi" | "seq":2
+      "tenant":"kappa" | "seq":2
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+
   Scenario Outline: A moved key that never reappears expires in its old partition and the epoch retires
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -1616,6 +1708,101 @@ Feature: Changing a running parametrizer's partition count
       "tenant":"kappa" | "seq":3
       """
     And the relay subscription does not receive a payload within "2s"
+
+  # With four partitions beta, zeta and upsilon lie in partition 1, and eight place them in partition
+  # 5. Partition 1 drops their rows once partition 5 has saved them and its replica said that it has
+  # them. Then the server of partition 5 is lost for good, and the replica goes on from what is on
+  # its disk. Its own regular save is an hour away, so the rows are there only if it stored them
+  # before it said that it has them. The three send nothing after the change, so no new record can
+  # hide a row that is gone.
+  Scenario: Every materialized row that moved to a new partition is still there when the partition's only owner is lost for good
+    Given runtime replication is configured with replica count 1 and snapshot interval "1h"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually observes a stable leader
+    And node "node-1" eventually reports interconnect to "node-2" as "connected"
+    And node "node-1" eventually reports interconnect to "node-3" as "connected"
+    And node "node-2" eventually reports interconnect to "node-3" as "connected"
+    When leadership is transferred to node "node-1"
+    # node-1 runs every partition of the first count and stays up.
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge repartition-row-loss-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TIMESTAMP NOW
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "repartition-row-loss-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "repartition-row-loss-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"zeta","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "repartition-row-loss-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"upsilon","seq":3}
+      """
+    Then within "30s" node "node-1" eventually reports materialized state for relay "events" containing
+      """
+      {"branch":{"tenant":"beta"},"fields":{"seq":1,"tenant":"beta"}}
+      {"branch":{"tenant":"zeta"},"fields":{"seq":2,"tenant":"zeta"}}
+      {"branch":{"tenant":"upsilon"},"fields":{"seq":3,"tenant":"upsilon"}}
+      """
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      CORDON NODE node-1;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    # Partition 5 takes the rows over without a record. Partition 1 keeps its copies until then.
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
+      """
+      relay events partition 5: held=0 claiming=0 waiting=0 claimed=3
+      """
+    # The owners save now instead of in an hour, and offer what they saved to their replicas.
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC DURABLE TO OWNER;
+      """
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the owner of every partition of relay "events" in the last cluster status is saved with placeholder prefix "owner_after_change"
+    When node "{{owner_after_change_5}}" is stopped
+    Then within "90s" node "node-1" eventually reports no partition of relay "events" owned by node "{{owner_after_change_5}}"
+    And within "60s" node "node-1" eventually reports materialized state for relay "events" containing
+      """
+      {"branch":{"tenant":"beta"},"fields":{"seq":1,"tenant":"beta"}}
+      {"branch":{"tenant":"zeta"},"fields":{"seq":2,"tenant":"zeta"}}
+      {"branch":{"tenant":"upsilon"},"fields":{"seq":3,"tenant":"upsilon"}}
+      """
 
   # With four partitions beta, zeta and upsilon lie in partition 1, and eight place them in partition
   # 5. No replica takes any copy here. So once the three branches moved, the server that runs

@@ -826,6 +826,39 @@ fn a_save_counts_for_the_rows_it_was_made_of() {
     );
 }
 
+/// A replica stores the copy its owner sent while the relay's checkpoint writer may still save
+/// what this node held before. The store keeps the newer copy whichever ends last, and so does
+/// what counts as stored: a number of an ended history is no reason to take it back.
+#[test]
+fn a_save_that_ends_late_takes_no_newer_one_back() {
+    let state = Arc::new(ReplicatedMaterializedRelayState::new(
+        1,
+        test_placement("tenant_state"),
+        timestamped_row(1).arrow_schema(),
+    ));
+    let persistence = ReplicatedMaterializedRelayState::bind(
+        &state,
+        StateReplicationRoles::owned_by(None),
+        None,
+        2,
+    )
+    .persistence;
+    let copied = CheckpointRevision::new(CheckpointLineage::new(9), 2);
+    persistence.record_persisted(copied, copied.lineage);
+
+    for late in [
+        CheckpointRevision::new(CheckpointLineage::new(3), 7),
+        CheckpointRevision::new(CheckpointLineage::new(9), 1),
+    ] {
+        persistence.record_persisted(late, late.lineage);
+        assert_eq!(persistence.last_persisted_revision(), copied);
+    }
+
+    let next = CheckpointRevision::new(CheckpointLineage::new(9), 3);
+    persistence.record_persisted(next, next.lineage);
+    assert_eq!(persistence.last_persisted_revision(), next);
+}
+
 /// The writer saves ahead of its interval only for a revision that nothing has saved, and one
 /// such save serves everything asked for before it.
 #[nervix_primitives::test]
@@ -1174,6 +1207,37 @@ mod shuttle_checks {
     #[test]
     fn shuttle_an_originator_update_proceeds_while_the_assignment_barrier_is_held() {
         check_interleavings(originator_update_under_a_held_barrier);
+    }
+
+    /// The task of a replica stores what the relay's owner sent while the relay's checkpoint
+    /// writer ends a save of what this node held in an ended history. The replica names what
+    /// counts as stored to the owner, so the late save must never take it back.
+    #[test]
+    fn shuttle_a_save_that_ends_beside_a_newer_one_never_takes_it_back() {
+        check_interleavings(|| {
+            let state = Arc::new(ReplicatedMaterializedRelayState::new(
+                1,
+                test_placement("state"),
+                timestamped_row(1).arrow_schema(),
+            ));
+            let persistence = ReplicatedMaterializedRelayState::bind(
+                &state,
+                StateReplicationRoles::owned_by(None),
+                None,
+                2,
+            )
+            .persistence;
+            let held_before = CheckpointRevision::new(CheckpointLineage::new(3), 7);
+            let copied = CheckpointRevision::new(CheckpointLineage::new(9), 2);
+            let writer = thread::spawn({
+                let persistence = persistence.clone();
+                move || persistence.record_persisted(held_before, held_before.lineage)
+            });
+            persistence.record_persisted(copied, copied.lineage);
+            assert_eq!(persistence.last_persisted_revision(), copied);
+            writer.join().assured("the checkpoint writer finishes");
+            assert_eq!(persistence.last_persisted_revision(), copied);
+        });
     }
 
     #[test]

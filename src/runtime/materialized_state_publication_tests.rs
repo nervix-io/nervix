@@ -22,7 +22,7 @@ use crate::{
         materialized_snapshot::{LaidOutGeneration, SealedSource},
         snapshot_staging::{SnapshotStaging, StagedSnapshotWriter},
     },
-    runtime_schema::{RuntimeRecordMetadata, RuntimeValue, compile_schema},
+    runtime_schema::{RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeValue, compile_schema},
 };
 
 fn placement() -> RuntimeStatePlacement {
@@ -50,6 +50,11 @@ fn key(tenant: &str) -> Option<BranchKey> {
 }
 
 fn row(value: i64, low: i64, high: i64) -> RuntimeRow {
+    row_of(&columns([value]), 0, low, high)
+}
+
+/// The columns of one batch with a row for each of `values`. Every third row has no note.
+fn columns(values: impl IntoIterator<Item = i64>) -> Arc<RuntimeRecordBatch> {
     let schema = compile_schema(&CreateSchema {
         labels: Default::default(),
         name: SchemaName::parse("profiles").assured("valid fixture schema"),
@@ -67,27 +72,37 @@ fn row(value: i64, low: i64, high: i64) -> RuntimeRow {
         })
         .collect(),
     });
-    let mut fields = vec![
-        ("value".to_string(), RuntimeValue::I64(value)),
-        ("enabled".to_string(), RuntimeValue::Bool(value % 2 == 0)),
-    ];
-    if value % 3 != 0 {
-        fields.push((
-            "note".to_string(),
-            RuntimeValue::String(format!("row-{value}")),
-        ));
-    }
-    schema
-        .batch_from_test_rows([fields])
-        .assured("valid typed fixture columns")
-        .runtime_row(
-            0,
-            RuntimeRecordMetadata::from_ingested_at_watermarks(
-                Timestamp::from_unix_nanos(low),
-                Timestamp::from_unix_nanos(high),
-            ),
-        )
-        .assured("one fixture row exists")
+    let rows = values.into_iter().map(|value| {
+        let mut fields = vec![
+            ("value".to_string(), RuntimeValue::I64(value)),
+            ("enabled".to_string(), RuntimeValue::Bool(value % 2 == 0)),
+        ];
+        if value % 3 != 0 {
+            fields.push((
+                "note".to_string(),
+                RuntimeValue::String(format!("row-{value}")),
+            ));
+        }
+        fields
+    });
+    Arc::new(
+        schema
+            .batch_from_test_rows(rows)
+            .assured("valid typed fixture columns"),
+    )
+}
+
+/// Row `index` of `columns`, ingested between `low` and `high`.
+fn row_of(columns: &Arc<RuntimeRecordBatch>, index: usize, low: i64, high: i64) -> RuntimeRow {
+    RuntimeRow::new(
+        columns.clone(),
+        index,
+        RuntimeRecordMetadata::from_ingested_at_watermarks(
+            Timestamp::from_unix_nanos(low),
+            Timestamp::from_unix_nanos(high),
+        ),
+    )
+    .assured("the fixture has this row")
 }
 
 fn owner(state: &Arc<ReplicatedMaterializedRelayState>) -> MaterializedRelayStateOriginator {
@@ -765,6 +780,13 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
             } else {
                 vec![None]
             };
+            // Records that arrived together share the columns of their batch, and a record that
+            // arrived alone has its own.
+            let count = i64::try_from(bytes.len()).assured("bounded input");
+            let arrived_together = bytes
+                .first()
+                .is_some_and(|byte| byte & 2 == 0)
+                .then(|| columns(0..count));
             let mut expected = HashMap::<Option<BranchKey>, RuntimeRow>::default();
             let mut revision = 0;
             let mut branch_generation = 0;
@@ -774,11 +796,15 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                 match byte % 5 {
                     0 | 1 => {
                         let watermark = i64::from(byte / 16) - 8;
-                        let record = row(
-                            i64::try_from(index).assured("bounded input"),
-                            watermark - i64::from(byte % 2),
-                            watermark,
-                        );
+                        let low = watermark - i64::from(byte % 2);
+                        let record = match &arrived_together {
+                            Some(columns) => row_of(columns, index, low, watermark),
+                            None => row(
+                                i64::try_from(index).assured("bounded input"),
+                                low,
+                                watermark,
+                            ),
+                        };
                         let changes = expected.get(branch).is_none_or(|previous| {
                             (
                                 record.metadata().ingested_at_high_watermark(),
@@ -857,6 +883,7 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                     measured, sealed.descriptor,
                     "a generation is the same bytes each time it is encoded"
                 );
+                let sent = sealed.descriptor;
                 let restored = runtime
                     .block_on(async {
                         RestoredMaterializedSnapshot::open_relay(
@@ -889,6 +916,17 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                 let recovered_owner = owner(&recovered);
                 assert_eq!(recovered_owner.read().current_lsm(), captured.revision());
                 assert_records(recovered_owner.read().capture().records(), &expected);
+                let saved_by_the_receiver = runtime
+                    .block_on(async {
+                        LaidOutGeneration::of(recovered_owner.read().capture(), &executor)?
+                            .measure(&executor)
+                            .await
+                    })
+                    .assured("a generation that came as a copy is measured");
+                assert_eq!(
+                    saved_by_the_receiver, sent,
+                    "every node that keeps the rows of one revision saves the same bytes"
+                );
             }
         });
 }

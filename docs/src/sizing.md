@@ -419,9 +419,11 @@ interconnect). Each stateful graph node ran on `node-1` with its replica on `nod
 of sustained HTTP intake after warming every branch, with `RUNTIME_STATE_SNAPSHOT_INTERVAL = 1s` so
 steady-state per-second rates could be measured directly. Network bytes are `node-2`'s received
 interface traffic (`eth0`, where the `0`-replica column is Raft and gossip baseline traffic);
-replica disk writes are `node-2`'s `nervix-server` process `wchar` write rate (for the materialized
-relay, physical block writeback `write_bytes` was also `3.15 MiB/s`); and replica memory is
-`node-2`'s resident set (`VmRSS`) and `nervix_jemalloc_allocated_bytes` at the end of the window.
+replica disk writes are `node-2`'s `nervix-server` process `wchar` write rate (that of the
+materialized relay comes from a later run of the same workload on a host with 6 cores / 12 threads,
+where the replica received as much as here and physical block writeback `write_bytes` was also `1.3
+MiB/s`); and replica memory is `node-2`'s resident set (`VmRSS`) and
+`nervix_jemalloc_allocated_bytes` at the end of the window.
 
 | Workload (1s snapshot interval) | Replicas | Replica network RX | Replica disk writes | Replica memory (`VmRSS` / allocated) |
 | --- | --- | --- | --- | --- |
@@ -432,7 +434,7 @@ relay, physical block writeback `write_bytes` was also `3.15 MiB/s`); and replic
 | WASM processor (`branch-counter.wat`, 1,000 branches, 4.0k–4.2k msg/s) | 0 | 10.9 KiB/s | 0.1 KiB/s | 123.6 MiB / 48.3 MiB |
 | WASM processor (`branch-counter.wat`, 1,000 branches, 4.0k–4.2k msg/s) | 1 | 1.12 MiB/s (+1.10 MiB/s) | 712.2 KiB/s | 177.7 MiB / 81.3 MiB (+54.1 MiB RSS) |
 | Materialized relay (`LAST BY TIMESTAMP`, 5,000 branches, 4.7k–6.3k msg/s) | 0 | 10.9 KiB/s | 0.1 KiB/s | 120.6 MiB / 47.2 MiB (0 B held `state`) |
-| Materialized relay (`LAST BY TIMESTAMP`, 5,000 branches, 4.7k–6.3k msg/s) | 1 | 1.44 MiB/s (+1.43 MiB/s) | 3.45 MiB/s | 189.5 MiB / 89.2 MiB (+68.9 MiB RSS; 2.23 MiB held `state`) |
+| Materialized relay (`LAST BY TIMESTAMP`, 5,000 branches, 4.7k–6.3k msg/s) | 1 | 1.44 MiB/s (+1.43 MiB/s) | 1.3 MiB/s | 189.5 MiB / 89.2 MiB (+68.9 MiB RSS; 2.23 MiB held `state`) |
 
 The copies of deduplicators, windows and WASM processors follow
 [`--runtime-state-publication-interval`](node-settings.md#data-plane-runtime-policy-and-capacity), 1

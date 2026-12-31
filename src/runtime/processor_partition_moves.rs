@@ -739,10 +739,23 @@ impl ProcessorPartitionMoves {
         )
     }
 
+    /// Notes that this unit's lifecycle of `revision` is stored and that its replicas are offered
+    /// it, as every save of the unit's own loop has them offered what it stored.
+    pub(super) fn observe_offered_lifecycle(
+        &mut self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        revision: u64,
+        parts: &ProcessorParts,
+    ) {
+        self.lifecycle.observe_offered(revision);
+        self.observe_stored_lifecycle(runtime, domain, revision, parts);
+    }
+
     /// Notes that this unit's lifecycle of `revision` is stored, whatever stored it, which settles
     /// every installed claim it names. A forgotten key leaves the published holdings only after
     /// its assigned replicas confirm the saved lifecycle that no longer names it.
-    pub(super) fn observe_stored_lifecycle(
+    fn observe_stored_lifecycle(
         &mut self,
         runtime: &Runtime,
         domain: &DomainName,
@@ -778,7 +791,8 @@ impl ProcessorPartitionMoves {
     }
 
     /// The wait for a stored lifecycle of the branches `parts` hold now, which no longer names
-    /// one that a claimant took over.
+    /// `key`, one that a claimant took over. A forget that settles the key's claim waits for the
+    /// unit's replicas as well, so they may hear of its removal.
     fn await_forgotten(
         &mut self,
         parts: &mut ProcessorParts,
@@ -786,17 +800,18 @@ impl ProcessorPartitionMoves {
         confirmation: PartitionForgetConfirmation,
     ) -> StoredRevision {
         let revision = Self::next_lifecycle(parts);
-        self.holdings
-            .leave_once_replicated(revision, |key| parts.contains_key(&Some(key.clone())));
-        if confirmation == PartitionForgetConfirmation::Replicated
-            && let Some(key) = key
-        {
+        let settled = confirmation == PartitionForgetConfirmation::Replicated;
+        if let Some(key) = key {
+            let forgotten = std::iter::once(key.fingerprint());
             self.holdings
-                .allow_removal_offer(std::iter::once(key.fingerprint()));
+                .leave_once_replicated(revision, forgotten.clone(), |key| {
+                    parts.contains_key(&Some(key.clone()))
+                });
+            if settled {
+                self.holdings.allow_removal_offer(forgotten);
+            }
         }
-        let offer = confirmation == PartitionForgetConfirmation::Replicated
-            && self.holdings.may_offer_removals(true);
-        self.lifecycle.await_forget(revision, offer)
+        self.lifecycle.await_forget(revision, settled)
     }
 
     /// A holder's replicas confirmed the saved lifecycle without its forgotten keys. The holder
@@ -1993,9 +2008,11 @@ impl ProcessorPartitionMoves {
     }
 
     /// Drops from the published holdings every key this unit no longer holds because it expired or
-    /// evicted it. While something waits for a stored lifecycle, a key that is gone may be a
-    /// forgotten one, which a crash would bring back, so every key stays published until
-    /// [`Self::observe_stored_lifecycle`] drops it.
+    /// evicted it. That looks at every key the unit holds outside its partition, and each step a
+    /// claimant asks for ends with it. So while something waits for a stored lifecycle, this leaves
+    /// it to [`Self::observe_stored_lifecycle`], which looks once for all of them when the newest is
+    /// stored. A forgotten key has left before, and stays published apart from these until the
+    /// unit's replicas confirm its removal.
     pub(super) fn retain_held(&mut self, parts: &ProcessorParts) {
         if self.lifecycle.is_awaited() {
             return;

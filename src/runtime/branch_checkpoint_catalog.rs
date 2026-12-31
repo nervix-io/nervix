@@ -58,8 +58,9 @@ struct CatalogShared {
     /// Replaced whole, so a reader keeps the catalog it loaded without holding anything, and a
     /// change never waits for a reader.
     published: ArcSwap<CatalogState>,
-    /// Signals every change of the catalog to the task that offers the entity's changed branches
-    /// to its replicas. One that arrives while that task is busy is kept as its permit.
+    /// Signals every change of the catalog, and what else the owner offers its replicas together with
+    /// these changes, to the task that makes these offers. A signal that arrives while that task is
+    /// busy is kept as its permit.
     changed: Notify,
 }
 
@@ -472,10 +473,17 @@ impl BranchCheckpointCatalog {
         }
     }
 
-    /// Signals every change of the catalog. A waiter registers for the next signal before it
-    /// reads the catalog, so a change in between is not missed.
+    /// Signals every change of the catalog, and what [`Self::signal_news`] reports. A waiter
+    /// registers for the next signal before it reads the catalog, so a change in between is not
+    /// missed.
     pub(super) fn changed(&self) -> &Notify {
         &self.shared.changed
+    }
+
+    /// Signals as a change of the catalog does, although the catalog has not changed: its owner has
+    /// other news that goes to the replicas in the same offer.
+    pub(super) fn signal_news(&self) {
+        self.shared.changed.notify_one();
     }
 }
 
