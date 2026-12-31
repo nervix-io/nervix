@@ -192,6 +192,104 @@ impl JsonNumberDecodingBenchmark {
     }
 }
 
+/// Decodes schemaful `(tenant STRING, value I64)` JSON payloads through
+/// [`super::ingest_group::PendingIngestGroup`] into either one full group or many single-row groups.
+pub struct SchemafulIngestGroupDecodingBenchmark {
+    codec: nervix_primitives::sync::Arc<CompiledCodec>,
+    payloads: Vec<Vec<u8>>,
+}
+
+impl SchemafulIngestGroupDecodingBenchmark {
+    pub fn new(total_rows: usize) -> Self {
+        let schema = benchmark_schema();
+        let wire = CreateJsonWireSchema {
+            labels: Default::default(),
+            name: identifier("ingest_group_json"),
+            strictness: WireSchemaStrictness::Strict,
+            fields: vec![
+                WireSchemaField {
+                    name: identifier("tenant"),
+                    ty: JsonType::String,
+                    optional: false,
+                },
+                WireSchemaField {
+                    name: identifier("value"),
+                    ty: JsonType::Integer,
+                    optional: false,
+                },
+            ],
+        };
+        let codec = compile_codec(
+            &CreateCodec {
+                labels: Default::default(),
+                name: identifier("ingest_group_codec"),
+                wire_format: CodecWireFormat::Json {
+                    wire_schema: wire.name.clone(),
+                },
+                schema: identifier("admitted_work_benchmark"),
+                encoding_rules: Vec::new(),
+            },
+            schema,
+            ResolvedCodecWireFormat::Json((&wire).into()),
+        )
+        .assured("the schemaful ingest group benchmark codec compiles");
+        let payloads = (0..total_rows)
+            .map(|seq| {
+                format!(r#"{{"tenant":"tenant-{:04}","value":{seq}}}"#, seq % 64).into_bytes()
+            })
+            .collect();
+        Self { codec, payloads }
+    }
+
+    /// Decodes all payloads into groups of `group_rows` messages, closing each group into rows.
+    pub fn decode_groups(&self, group_rows: usize) -> usize {
+        let projection = super::IngestMetadataProjection::none();
+        let mut total = 0_usize;
+        let mut pending = super::ingest_group::PendingIngestGroup::new(projection.clone());
+        let metadata = nervix_connector::NoIngestMetadata(0);
+        let ingested_at = Timestamp::from_unix_nanos(1);
+        for payload in &self.payloads {
+            pending
+                .decode_schemaful(&self.codec, payload)
+                .assured("each benchmark payload fits the schema");
+            pending
+                .accept_runs(
+                    vec![super::IngestRun {
+                        metadata: nervix_connector::IngestMetadataRow::headers(
+                            &nervix_connector::NoIngestHeaders,
+                            &metadata,
+                        ),
+                        acks: AckSet::empty(),
+                        messages: 1,
+                    }],
+                    ingested_at,
+                )
+                .assured("each decoded benchmark row is accepted");
+            if pending.len() >= group_rows {
+                let closed = std::mem::replace(
+                    &mut pending,
+                    super::ingest_group::PendingIngestGroup::new(projection.clone()),
+                );
+                let rows = closed
+                    .into_rows()
+                    .assured("every accepted benchmark group closes into rows");
+                total = total
+                    .checked_add(rows.len())
+                    .assured("benchmark row counts fit in usize");
+            }
+        }
+        if !pending.is_empty() {
+            let rows = pending
+                .into_rows()
+                .assured("trailing benchmark group closes into rows");
+            total = total
+                .checked_add(rows.len())
+                .assured("benchmark row counts fit in usize");
+        }
+        total
+    }
+}
+
 /// `rows` rows spread evenly over `branches` tenants, one relay batch per tenant, in tenant order.
 fn tenant_batches(
     schema: &nervix_primitives::sync::Arc<CompiledSchema>,
@@ -724,7 +822,6 @@ impl JaqDecodingBenchmark {
             );
             let mut collector = super::IngestRouteCollector::new(
                 super::IngestMetadataProjection::none(),
-                self.row_bound,
                 metrics,
                 nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
             );
