@@ -63,9 +63,6 @@ const HELD: Duration = Duration::from_secs(2);
 /// the server that gave it: many times over what the simulated links take.
 const ARRIVAL: Duration = Duration::from_secs(1);
 
-/// How long the windows have to save the rows they keep, which they do once a second.
-const SAVED: Duration = Duration::from_secs(3);
-
 /// The two servers that hold rows of the domain.
 struct Holders {
     /// Runs every graph node but one.
@@ -362,7 +359,7 @@ pub(super) async fn domain_memory_plan(
     observer.record(format!(
         "{asked} added up the rows on {leader} and on {far}"
     ));
-    sleep(SAVED).await;
+    command(leader_session, "SYNC DURABLE TO OWNER;").await?;
     observer.wait_for_a_held_answer().await?;
     observer.lose_the_far_server(former).await
 }

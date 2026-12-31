@@ -20,23 +20,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nervix_models::{
-    ClusterNodeName, CommittedNodeRecord, DomainName, NodeRef, NodeUnitRef, PlacementName,
+    ClusterNodeName, CommittedNodeRecord, DomainName, NodeRef, NodeUnitRef, PlacementGroup,
+    PlacementName,
 };
 
 /// The cluster nodes a unit may move to on a failover or a drain: every schedulable node, narrowed
-/// for each runtime node a node rule constrains to the ones its winning requirements admit.
+/// for each runtime node a node rule constrains to the ones its winning requirements admit,
+/// together with all nodes (including cordoned ones) whose records satisfy those requirements for
+/// retaining existing replicas.
 pub(in crate::application) struct UnitTargets {
     schedulable: BTreeSet<ClusterNodeName>,
     constrained: BTreeMap<NodeRef, BTreeSet<ClusterNodeName>>,
+    admitted: BTreeMap<NodeRef, BTreeSet<ClusterNodeName>>,
     requirement_rules: BTreeMap<NodeRef, Vec<PlacementName>>,
 }
 
 impl UnitTargets {
     /// Targets for a schedule no node rule constrains.
+    #[cfg(test)]
     pub(in crate::application) fn unconstrained(schedulable: BTreeSet<ClusterNodeName>) -> Self {
         Self {
             schedulable,
             constrained: BTreeMap::new(),
+            admitted: BTreeMap::new(),
             requirement_rules: BTreeMap::new(),
         }
     }
@@ -48,11 +54,22 @@ impl UnitTargets {
         records: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
         schedulable: BTreeSet<ClusterNodeName>,
     ) -> error_stack::Result<Self, crate::registry::RegistryError> {
-        let constrained = graph.node_rule_targets(domain, records, &schedulable)?;
+        let admitted = graph.node_rule_admitted(domain, records)?;
+        let mut constrained = BTreeMap::new();
+        for (node, nodes) in &admitted {
+            let mut eligible = BTreeSet::new();
+            for candidate in nodes {
+                if schedulable.contains(candidate) {
+                    eligible.insert(candidate.clone());
+                }
+            }
+            constrained.insert(node.clone(), eligible);
+        }
         let requirement_rules = graph.node_rule_requirements();
         Ok(Self {
             schedulable,
             constrained,
+            admitted,
             requirement_rules,
         })
     }
@@ -63,9 +80,11 @@ impl UnitTargets {
         constrained: BTreeMap<NodeRef, BTreeSet<ClusterNodeName>>,
         requirement_rules: BTreeMap<NodeRef, Vec<PlacementName>>,
     ) -> Self {
+        let admitted = constrained.clone();
         Self {
             schedulable,
             constrained,
+            admitted,
             requirement_rules,
         }
     }
@@ -93,6 +112,83 @@ impl UnitTargets {
             targets.retain(|node| admitted.contains(node));
         }
         targets
+    }
+
+    /// Whether `candidate` satisfies every winning `REQUIRE` rule of `node`.
+    pub(in crate::application) fn admits_replica(
+        &self,
+        node: &NodeRef,
+        candidate: &ClusterNodeName,
+    ) -> bool {
+        match self.admitted.get(node) {
+            Some(admitted) => admitted.contains(candidate),
+            None => true,
+        }
+    }
+
+    /// Whether `candidate` satisfies every winning `REQUIRE` rule of every member in `members`.
+    pub(in crate::application) fn admits_group_replica(
+        &self,
+        members: &[NodeUnitRef],
+        candidate: &ClusterNodeName,
+    ) -> bool {
+        members
+            .iter()
+            .all(|member| self.admits_replica(&member.node, candidate))
+    }
+
+    /// Whether `candidate` satisfies every winning `REQUIRE` rule applicable to `member`,
+    /// including every sibling in its hard colocation group if it belongs to one.
+    pub(in crate::application) fn admits_member_replica(
+        &self,
+        placement_groups: &[PlacementGroup],
+        member: &NodeUnitRef,
+        candidate: &ClusterNodeName,
+    ) -> bool {
+        for group in placement_groups {
+            if group.members.contains(member) {
+                return self.admits_group_replica(&group.members, candidate);
+            }
+        }
+        self.admits_replica(&member.node, candidate)
+    }
+
+    /// Keeps `primary` and any replica that is either offline or admitted by `node`'s winning
+    /// `REQUIRE` rules, dropping live replicas on forbidden servers.
+    pub(super) fn retain_unit_replicas(
+        &self,
+        node: &NodeRef,
+        primary: Option<&ClusterNodeName>,
+        assigned_nodes: Vec<ClusterNodeName>,
+        live_node_ids: &BTreeSet<ClusterNodeName>,
+    ) -> Vec<ClusterNodeName> {
+        assigned_nodes
+            .into_iter()
+            .filter(|node_id| {
+                primary == Some(node_id)
+                    || !live_node_ids.contains(node_id)
+                    || self.admits_replica(node, node_id)
+            })
+            .collect()
+    }
+
+    /// Keeps `primary` and any replica that is either offline or admitted by every member's
+    /// winning `REQUIRE` rules, dropping live replicas on forbidden servers.
+    pub(super) fn retain_group_replicas(
+        &self,
+        members: &[NodeUnitRef],
+        primary: Option<&ClusterNodeName>,
+        assigned_nodes: Vec<ClusterNodeName>,
+        live_node_ids: &BTreeSet<ClusterNodeName>,
+    ) -> Vec<ClusterNodeName> {
+        assigned_nodes
+            .into_iter()
+            .filter(|node_id| {
+                primary == Some(node_id)
+                    || !live_node_ids.contains(node_id)
+                    || self.admits_group_replica(members, node_id)
+            })
+            .collect()
     }
 
     /// Why a single runtime node has no replacement node to move to.

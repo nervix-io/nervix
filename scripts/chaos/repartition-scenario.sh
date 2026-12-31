@@ -534,7 +534,7 @@ repartition_milestone() {
           acknowledged: (if $partitioning == "inherited" then "the counted output held one row for each source record" else "committed by the consumer group" end),
           outputs: $outputs[0],
           sync: {level: $sync_level, answered_after_ms: $sync_ms},
-          wasm_saves: [$saves[0].units[].wasm | {checkpoints, branches: [.branches[].checkpoint]}],
+          wasm_saves: $saves[0],
           materialized_profiles: $profiles[0],
           evidence: ["milestone/state-acknowledged.txt", "milestone/outputs.json",
                      "milestone/profiles.txt", "milestone/sync.txt", "milestone/wasm-saves.txt",

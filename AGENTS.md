@@ -94,11 +94,10 @@ Each layer may name only layers inside it, from innermost outward.
    including `nervix-primitives` for all [execution-sensitive primitives](#execution-sensitive-primitives).
 2. **Connector declarations.** The driver-free declaration contract
    (`nervix-connector-declarations`) and each connector's driver-free declaration crate under
-   `crates/connectors/<name>/declarations`, which declare client `CONFIG` keys, driver
-   pass-through, emitter `PROPERTIES` names and closed `VALUES` names through one
-   `ConnectorDeclarations` interface. Vocabulary, language, engines, decisions, data plane,
-   control plane and edges may name connector declarations; connector driver implementations stay
-   in engines and infrastructure and are named only by the server.
+   `crates/connectors/<name>/declarations`. Vocabulary, language, engines, decisions, data plane,
+   control plane and edges may name these crates. Connector driver implementations stay in engines
+   and infrastructure and are named only by the server. The [Connector crates](#connector-crates)
+   section defines what each declaration owns.
 3. **Vocabulary.** Models, names, timestamps, branch keys and node references.
 4. **Language.** Plexus lexing, parsing, completion and lowering to Models. Only the language
    crate, formatter, client tools and session adapter name the parser. Other layers consume Models
@@ -139,11 +138,15 @@ ownership. State the target contract and name any contradiction and the layer it
   Prohibit ad hoc word parsers and duplicate statement-local grammar.
 - Define keywords and type literals as shared case-insensitive tokens. Original spelling may
   survive for diagnostics. Prohibit undeclared words and grammar-local string matches.
-  Compose multi-word logical keywords as single parsing and completion units. Exception: names
-  Nervix defines inside option blocks (client `CONFIG`/`INGESTOR`/`EMITTER`/`QUERY`, protobuf
-  `CONFIG`, emitter `PROPERTIES`, closed `VALUES`) are still
-  declared tokens, but match and complete in lower case only, in their exact declared spelling;
-  other letter cases are syntax errors at the word.
+  Compose multi-word logical keywords as single parsing and completion units.
+- In client `CONFIG`, `INGESTOR`, `EMITTER` and `QUERY`, protobuf `CONFIG`, emitter `PROPERTIES`
+  and closed emitter `VALUES`, match and complete Nervix-defined Plexus-word names as shared
+  lexer tokens in their exact lower-case spelling without quotes. Diagnose an invalid name at the
+  name itself. Use quoted strings for permitted external or operator-defined names, such as Kafka
+  driver properties, HTTP `secret.<name>` names and Iceberg's `oauth2-server-uri`. A new setting,
+  block or closed set of names ships with its declaration, the shared lexer tokens for unquoted
+  names, parse and completion conformance tests, and its manual.
+  [Names inside option blocks](docs/src/architecture.md#names-inside-option-blocks)
 - Use underscore grammar labels (`field_name`, `string_literal`) and space-separated,
   human-readable completion labels for composed keyword phrases.
 - Compose each `CREATE` head from shared tokens and vocabulary as one kind phrase that selects
@@ -351,15 +354,16 @@ checklists.
   and exposes its connector's `ConnectorDeclarations::DEFINED_NAMES` alongside pooled clients and
   partition inspectors; the composition root asserts plan-to-implementation kinds and declaration
   identity at compile time.
-- Every connector declares the names it defines — client `CONFIG` keys, driver pass-through,
-  emitter `PROPERTIES` names and closed `VALUES` names — once in its driver-free declaration crate
-  through `ConnectorDeclarations` (`ConnectorDefinedNames`), stating empty kinds explicitly (`&[]`).
+- Every connector declares its client keys and driver pass-through, emitter `PROPERTIES` names and
+  closed `VALUES` names once in its driver-free declaration crate through `ConnectorDeclarations`
+  (`ConnectorDefinedNames`), stating empty kinds explicitly (`&[]`). The declaration supplies
+  each key's owner and written form. The parser and Models reuse that declaration.
   Every remaining connector and entity fact a statement can name lives in its vocabulary
   declaration: reference kind, external locator and name rule, ordered options and required
   choices, delivery and publishing modes, quiesce, header model, typed metadata, envelope clauses,
-  batching, transfers that can break partway, bounds and waits. Grammar, Models, registry,
-  planning, completion, console, CLI and documentation consume those declarations; the host
-  executes their typed projection in the plan. No reader keeps a second case table or default, and
+  batching, transfers that can break partway, bounds and waits. Registry, planning, completion,
+  console, CLI and documentation also consume the declarations. The host executes their typed
+  projection in the plan. No reader keeps a second case table or default, and
   the registry names no connector driver crate
   ([Entity declarations](docs/src/connector-contract.md#entity-declarations) owns the checklist).
 - Plexus writes only the modes each entity declares, with `MODE NO ACK`, `MODE ACK SEQUENTIAL`,
@@ -883,7 +887,11 @@ own contract.
   Equality](docs/src/filter-map-functions.md#comparison-and-equality)
 - Sensitivity may be promoted but never downgraded implicitly. External emission of a sensitive
   value requires explicit leakage, including codec payloads, direct `VALUES`, inherited fields and
-  written headers.
+  written headers. A WASM guest's declared state-table schema is a trusted sensitivity boundary:
+  Nervix passes each input field's sensitivity to the guest at initialization and redacts the state
+  columns the guest declares as sensitive when answering `SHOW WASM PROCESSOR ... STATE`, while
+  preventing a guest from copying sensitive input into a column it declares as non-sensitive is the
+  guest author's responsibility.
 - Multiple ordinary inputs to one processor reference the same declared schema Model, and they
   share the exact parametrizer or are all unparametrized. Correlators apply the same rule
   independently to the left and right sides.
@@ -1320,10 +1328,11 @@ apply throughout the transition.
   readable through the one typed `StateInspection` envelope by the entity's
   `SHOW <kind> <name> [MATERIALIZED] STATE` statement. Each unit's owner answers from its published
   generation or a copy of what its branch task held at the end of its last batch, selects and
-  bounds the page before it crosses the interconnect, redacts it exactly as a subscription would,
-  never carries a guest-state value, and fences its continuation to the cut it read. A read never
-  changes the state it reads, refreshes an expiry, emits, or holds up the work that changes the
-  state, and never waits for that work.
+  bounds the page before it crosses the interconnect, redacts it exactly as a subscription would
+  (and for a WASM guest's declared tables, redacts every column the guest declares as sensitive),
+  and fences its continuation to the cut it read. A read never changes the state it reads,
+  refreshes an expiry, emits, or holds up the work that changes the state, and never waits for that
+  work.
 - A new kind of runtime state, and a new section, count or bound of an inspected kind, joins the
   envelope, its entity's `DESCRIBE` counts and every client in the change that adds it, by
   [Adding A Readable State](docs/src/state-inspection.md#adding-a-readable-state). [State

@@ -11,8 +11,8 @@ use magnus::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::wire::{
-    StateInspectionCounts, StateInspectionSection, StateInspectionUnit, StateTableColumn,
-    StateTablePage,
+    StateInspectionCounts, StateInspectionSection, StateInspectionUnit, StateTableBranchFailure,
+    StateTableColumn, StateTablePage,
 };
 use nervix_client_host as host;
 use nervix_primitives::sync::Arc;
@@ -325,6 +325,50 @@ impl InspectionTable {
             Ok(frames)
         })
     }
+    fn branch_failures(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
+            ruby.ary_from_iter(self.data().branch_failures.iter().enumerate().map(
+                |(failure, _)| InspectionBranchFailure {
+                    owner: self.owner.clone(),
+                    failure,
+                },
+            ))
+        })
+    }
+}
+
+#[derive(DataTypeFunctions, TypedData)]
+#[magnus(class = "Nervix::Client::InspectionBranchFailure", free_immediately)]
+struct InspectionBranchFailure {
+    owner: Arc<host::Inspection>,
+    failure: usize,
+}
+
+impl InspectionBranchFailure {
+    fn data(&self) -> &StateTableBranchFailure {
+        self.owner
+            .table_branch_failures()
+            .get(self.failure)
+            .assured("the view enumerated this immutable state table's branch failures")
+    }
+    fn branch_fingerprint(&self) -> Result<Option<RString>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.data().branch_fingerprint.map(|fp| {
+                Ruby::get()
+                    .assured("a native Ruby accessor holds the GVL")
+                    .str_from_slice(fp.fingerprint())
+            })
+        })
+    }
+    fn reason(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || {
+            enums::InspectionBranchFailureReason::code(self.data().reason)
+        })
+    }
+    fn detail(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || self.data().detail.as_deref())
+    }
 }
 
 #[derive(DataTypeFunctions, TypedData)]
@@ -361,6 +405,7 @@ pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
     InspectionSection::register(ruby, module)?;
     InspectionTable::register(ruby, module)?;
     InspectionColumn::register(ruby, module)?;
+    InspectionBranchFailure::register(ruby, module)?;
     InspectionFrame::register(ruby, module)
 }
 
@@ -459,6 +504,23 @@ impl InspectionTable {
         table.define_method("columns", method!(InspectionTable::columns, 0))?;
         table.define_method("schema", method!(InspectionTable::schema, 0))?;
         table.define_method("frames", method!(InspectionTable::frames, 0))?;
+        table.define_method(
+            "branch_failures",
+            method!(InspectionTable::branch_failures, 0),
+        )?;
+        Ok(())
+    }
+}
+
+impl InspectionBranchFailure {
+    fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
+        let failure = crate::class(ruby, module, "InspectionBranchFailure")?;
+        failure.define_method(
+            "branch_fingerprint",
+            method!(InspectionBranchFailure::branch_fingerprint, 0),
+        )?;
+        failure.define_method("reason", method!(InspectionBranchFailure::reason, 0))?;
+        failure.define_method("detail", method!(InspectionBranchFailure::detail, 0))?;
         Ok(())
     }
 }
