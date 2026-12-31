@@ -1463,3 +1463,192 @@ Feature: Configuration backup into a public archive
     When the session backs up the cluster on node "{{leader}}" without downloading its archive
     And the backup's archive is downloaded from node "{{leader}}" without credentials
     Then the download is refused as unauthenticated
+
+  Scenario Outline: A backup restores clients, a protobuf codec, and PROPERTIES and VALUES emitters in keyword form
+    Given a <cluster_size> node nervix cluster is started
+    And node "node-1" has resource directory "proto_dir" containing
+      """
+      {
+        "notification.proto": "syntax = \"proto3\";\npackage nervix.test;\n\nmessage Notification {\n  uint32 user_id = 1;\n  string payload = 2;\n}\n"
+      }
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE proto_bundle;
+      UPLOAD RESOURCE proto_bundle VERSION '{{proto_dir}}';
+      CREATE SCHEMA event (
+        event_ts DATETIME,
+        level STRING,
+        message_id STRING,
+        payload STRING,
+        count I64
+      );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
+        event_ts string,
+        level string,
+        message_id string,
+        payload string,
+        count integer
+      );
+      CREATE WIRE JSON CODEC event_codec
+        FROM WIRE SCHEMA event_wire
+        TO SCHEMA event
+        ENCODE event_ts AS RFC3339;
+      CREATE PROTOBUF CODEC proto_codec
+        USING RESOURCE proto_bundle VERSION 1
+        CONFIG { file = 'notification.proto', include = '.' }
+        MESSAGE 'nervix.test.Notification'
+        TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '{event_ts: "2026-01-01T00:00:00Z", level: "info", message_id: "1", payload: .payload, count: .user_id}';
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE HTTP CLIENT api_client CONFIG {
+        endpoint = 'http://127.0.0.1:8080',
+        timeout_ms = 5000
+      };
+      ALTER HTTP CLIENT api_client SET CONFIG {
+        timeout_ms = 9000
+      };
+      CREATE S3 CLIENT lake_client CONFIG {
+        endpoint = 'http://127.0.0.1:9000',
+        region = 'us-east-1',
+        path_style_access = true,
+        's3.sse.type' = 'kms'
+      };
+      CREATE RABBITMQ CLIENT rmq_broker
+        CONFIG { addr = 'amqp://127.0.0.1:5672', connect_timeout_ms = 2000 }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE MQTT CLIENT mqtt_broker CONFIG {
+        addr = 'mqtt://127.0.0.1:1883',
+        client_id = 'backup-client',
+        keep_alive_ms = 5000
+      };
+      CREATE OTEL CLIENT otel_main CONFIG {
+        endpoint = 'http://127.0.0.1:4317',
+        protocol = 'grpc',
+        timeout_ms = 5000
+      };
+      CREATE RABBITMQ QUEUE EMITTER rmq_out FROM events
+        TO rmq_broker QUEUE 'orders'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 50ms MAX 1s
+        ENCODE USING event_codec
+        PROPERTIES { content_type = 'application/json', message_id = input.message_id }
+        INHERIT ALL FLUSH IMMEDIATE;
+      CREATE MQTT TOPIC EMITTER mqtt_out FROM events
+        TO mqtt_broker TOPIC 'orders/events'
+        QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 50ms MAX 1s
+        ENCODE USING event_codec
+        PROPERTIES { content_type = 'application/json', response_topic = 'replies/orders' }
+        INHERIT ALL FLUSH IMMEDIATE;
+      CREATE OTEL LOGS EMITTER otel_out FROM events
+        TO otel_main
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
+        VALUES { time = input.event_ts, severity_text = input.level, body = input.payload }
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE VHOST metrics_host backup-kw-{{test_id}}.example.com;
+      CREATE PROMETHEUS ENDPOINT metrics_ep ON metrics_host PATH '/metrics';
+      CREATE PROMETHEUS EXPOSITION EMITTER prom_out FROM events
+        TO metrics_ep
+        METRIC 'orders_total' HELP 'Completed orders' COUNTER
+        MAX SERIES 100
+        VALUES { value = input.count }
+        FLUSH IMMEDIATE;
+      """
+    Then the current leader node is saved as placeholder "leader"
+    When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "keyword-settings.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    Given the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored-"
+    Then the current leader node is saved as placeholder "leader"
+    When the CLI restores "domain {{domain}} --as {{domain}}_copy" from "keyword-settings.nvxb" on node "{{leader}}" reporting JSON
+    Then the CLI restore succeeded, restoring domain "{{domain}}_copy" with 1 resource versions and 16 models
+    Given the active domain is "{{domain}}_copy"
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT api_client;
+      """
+    Then the last command output contains
+      """
+      endpoint = 'http://127.0.0.1:8080'
+      """
+    And the last command output contains
+      """
+      timeout_ms = '9000'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT lake_client;
+      """
+    Then the last command output contains
+      """
+      region = 'us-east-1'
+      """
+    And the last command output contains
+      """
+      's3.sse.type' = '********'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT rmq_broker;
+      """
+    Then the last command output contains
+      """
+      connect_timeout_ms = '2000'
+      """
+    And the last command output contains
+      """
+      max_message_size = '1048576'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CODEC proto_codec;
+      """
+    Then the last command output contains
+      """
+      file = 'notification.proto'
+      """
+    And the last command output contains
+      """
+      include = '.'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE EMITTER rmq_out;
+      """
+    Then the last command output contains
+      """
+      content_type = 'application/json'
+      """
+    And the last command output contains
+      """
+      message_id = input.message_id
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE EMITTER mqtt_out;
+      """
+    Then the last command output contains
+      """
+      response_topic = 'replies/orders'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE EMITTER otel_out;
+      """
+    Then the last command output contains
+      """
+      severity_text = input.level
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE EMITTER prom_out;
+      """
+    Then the last command output contains
+      """
+      value = input.count
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
