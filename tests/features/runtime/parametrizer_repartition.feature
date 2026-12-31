@@ -1365,9 +1365,10 @@ Feature: Changing a running parametrizer's partition count
       "tenant":"xi" | "seq":1
       "tenant":"kappa" | "seq":1
       """
-    # The deduplicator publishes its keys periodically. Allow the 100ms publication and the
-    # replica's one-second catch-up rounds before the change, as in branch_replica_catch_up.feature.
-    When physical time passes for "3s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And these Plexus commands are executed on node "{{leader}}"
       """
       ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
@@ -1543,9 +1544,10 @@ Feature: Changing a running parametrizer's partition count
       """
     # Every partition the keys left has forgotten them: only the claimant and its replicas know them.
     And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{leader}}" reports no partition transition
-    # The deduplicator publishes its keys periodically. Allow the one-second publication and the
-    # replica's one-second catch-up rounds before the loss, as in branch_replica_catch_up.feature.
-    When physical time passes for "4s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And these Plexus commands are executed through the client on node "{{leader}}"
       """
       SHOW CLUSTER STATUS;

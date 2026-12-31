@@ -387,6 +387,8 @@ interrupted_copy_await_copy() {
     wait_for 'a whole copy on the replica' "${interrupted_copy_whole_bound}" \
         interrupted_copy_received_since "${case_dir}/metrics-last-cut.txt" \
         "${interrupted_copy_state_bytes}" "${case_dir}/metrics-copied.txt" || whole=false
+    # Let the regular fetch finish storing the copy after the byte count is observed.
+    # Asking with SYNC could start a new fetch and hide an abandoned retry.
     sleep "${interrupted_copy_follow_seconds}"
     interrupted_copy_scrape "${case_dir}/metrics-copied.txt" \
         || recovery_fail observation "the metrics of ${interrupted_copy_replica} could not be read after the last cut"
