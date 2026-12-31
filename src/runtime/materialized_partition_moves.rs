@@ -1502,11 +1502,13 @@ impl MaterializedPartitionMoves {
         let deleted = self.delete_rows(runtime, state, claimant, &keys).await;
         drop(work);
         let revision = state.read().current_lsm();
+        let forgotten = keys.iter().map(|key| key.fingerprint);
         self.holdings
-            .leave_once_replicated(revision, |key| state.read().holds_row(&Some(key.clone())));
+            .leave_once_replicated(revision, forgotten.clone(), |key| {
+                state.read().holds_row(&Some(key.clone()))
+            });
         if confirmation == nervix_interconnect::PartitionForgetConfirmation::Replicated {
-            self.holdings
-                .allow_removal_offer(keys.iter().map(|key| key.fingerprint));
+            self.holdings.allow_removal_offer(forgotten);
         }
         let stored = self.stored.wait_for(revision);
         if self.holdings.may_offer_removals(

@@ -1,10 +1,11 @@
-//! What a holder's node tells the holder's replicas once a claim of one of its keys has settled.
+//! What a holder's node offers the holder's replicas once a claim of one of its keys has settled.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Tests of the word a node sends of the list it saved for a settled forget: that every
-//!   replica hears of that list before the unit's next regular snapshot, that the replica's answer
-//!   is what ends the forget, and which saves beside the unit's loop send no word of their own.
+//! - **Owns.** Tests of the list that a holder saves for a settled forget: that every replica is
+//!   offered it before the unit's next regular snapshot, that the replica's answer is what ends the
+//!   forget, and which other key that the list leaves out keeps it from the replicas, and which one
+//!   does not.
 //! - **Depends on.** The running and the driven holder of the forget tests, the state assignments a
 //!   node publishes, the confirmations it takes from replicas, and the interconnect's receiving
 //!   end, which stands for the replica's node.
@@ -34,17 +35,13 @@ use crate::{
 /// The node that keeps a copy of the holder's state.
 const REPLICA: &str = "node-2";
 
-/// What the holder's node tells the replica's about the holder's list.
+/// What the holder's node tells the replica's about the holder's branches.
 #[derive(Debug)]
-enum Word {
-    /// That the list of this revision is there to be copied.
-    List(u64),
-    /// How far the changes among the holder's branches had come, and the list to go by with them,
-    /// or none while the replicas were told of no list.
-    Changes {
-        reached: BranchCheckpointCursor,
-        list: Option<u64>,
-    },
+struct Word {
+    /// The list to go by, or none while the replicas were offered no list.
+    list: Option<u64>,
+    /// How far the changes among the branches had come, unless the word is about the list alone.
+    reached: Option<BranchCheckpointCursor>,
 }
 
 /// The running holder, and the node that keeps a copy of its state and hears over a real connection
@@ -76,7 +73,7 @@ impl ReplicatedHolder {
         }
     }
 
-    /// The next word the replica's node hears about the holder's list.
+    /// The next word the replica's node hears about the holder's branches.
     async fn next_word(&mut self) -> Word {
         let list = self.holder.unit.lifecycle_placement().to_remote();
         loop {
@@ -90,15 +87,18 @@ impl ReplicatedHolder {
                 Envelope::Control(ControlEnvelope::BranchCheckpointsChanged(changed))
                     if changed.lifecycle == list =>
                 {
-                    return Word::Changes {
-                        reached: changed.catalog,
+                    return Word {
                         list: changed.lifecycle_lsm,
+                        reached: Some(changed.catalog),
                     };
                 }
                 Envelope::Control(ControlEnvelope::StateCheckpointAvailable(offer))
                     if offer.placement == list =>
                 {
-                    return Word::List(offer.checkpoint.lsm());
+                    return Word {
+                        list: Some(offer.checkpoint.lsm()),
+                        reached: None,
+                    };
                 }
                 _ => {}
             }
@@ -107,8 +107,13 @@ impl ReplicatedHolder {
 
     /// Waits until the replica's node was told that the branch of `key` ended here, and returns the
     /// list it was told to go by then.
+    ///
+    /// Two changes close together can leave the holder's node with another offer to make, one
+    /// interval later. The test waits for that long as well. Whatever the replica's node hears
+    /// afterwards then has a reason of its own, and tells something of the save that made it.
     async fn hears_that_the_branch_ended(&mut self, key: &BranchKey) -> Option<u64> {
         let unit = &self.holder.unit;
+        let interval = *unit.runtime.inner.state_publication_interval.value();
         let lifecycle = unit
             .runtime
             .branch_lifecycle(&unit.lifecycle_placement())
@@ -123,30 +128,29 @@ impl ReplicatedHolder {
         .await
         .expect("the holder drops the state of a branch it forgot");
         let ended = branches.cursor();
-        timeout(WAIT, async {
+        let list = timeout(WAIT, async {
             loop {
-                if let Word::Changes { reached, list } = self.next_word().await
+                let word = self.next_word().await;
+                if let Some(reached) = word.reached
                     && reached.epoch == ended.epoch
                     && reached.sequence >= ended.sequence
                 {
-                    return list;
+                    return word.list;
                 }
             }
         })
         .await
-        .expect("the replica's node is told what changed among the holder's branches")
+        .expect("the replica's node is told what changed among the holder's branches");
+        sleep(interval).await;
+        list
     }
 
-    /// Waits until the replica's node is told of a list later than `earlier`, and returns its
+    /// Waits until the replica's node is offered a list later than `earlier`, and returns its
     /// revision.
-    ///
-    /// Only word of the list itself counts. Word of what changed among the branches names a list
-    /// too, but no branch has to change once a list is saved. Where such word follows all the same,
-    /// that is because two changes came close together.
     async fn hears_of_a_list_after(&mut self, earlier: Option<u64>) -> u64 {
         timeout(WAIT, async {
             loop {
-                if let Word::List(list) = self.next_word().await
+                if let Some(list) = self.next_word().await.list
                     && Some(list) > earlier
                 {
                     return list;
@@ -154,7 +158,7 @@ impl ReplicatedHolder {
             }
         })
         .await
-        .expect("the replica's node is told of the list the holder saved for a settled forget")
+        .expect("the replica's node is offered the list the holder saved for a settled forget")
     }
 
     /// The replica answers that it stored the holder's list of `revision`.
@@ -178,22 +182,22 @@ impl DrivenClaims<'_> {
         self.saved().await;
     }
 
-    /// The newest list the unit's node told the unit's replicas of on its own account. A list a
-    /// replica gets only when it asks for one is not among them.
-    fn told_list(&self) -> Option<u64> {
-        self.unit
+    /// The list that the next offer of the unit's changes names to the unit's replicas, if they may
+    /// have one.
+    fn offered_list(&self) -> Option<u64> {
+        let lifecycle = self
+            .unit
             .runtime
             .branch_lifecycle(&self.unit.lifecycle_placement())
-            .expect("the unit saved a list")
-            .replication()
-            .newest_offered()
+            .expect("the unit saved a list");
+        Some(lifecycle.changed_branches().lifecycle?.lsm)
     }
 }
 
 /// The replicas hear at once that a branch of the holder ended, together with the list to go by. The
 /// list without the branch may be ready only after that, and then a replica that has the list
 /// before asks for nothing. The forget waits for the replica all the same. So the holder's node
-/// tells it of the new list once that is stored, long before the unit's next regular snapshot.
+/// makes its next offer once the new list is stored, long before the unit's next regular snapshot.
 #[nervix_primitives::test]
 async fn a_replica_hears_of_a_removal_whose_list_is_saved_after_the_branch_ended() {
     let mut nodes = ReplicatedHolder::start().await;
@@ -230,9 +234,9 @@ async fn a_replica_hears_of_a_removal_whose_list_is_saved_after_the_branch_ended
 }
 
 /// An older record that waits at the holder goes on once the holder's own node stored a list
-/// without the key. So the holder drops the key before the claim settles, and tells its replicas
-/// nothing of that list. None of its branches changes when the claim settles later, so nothing but
-/// the list saved then tells the replicas that the key is gone.
+/// without the key. So the holder drops the key before the claim settles, and keeps that list from
+/// its replicas. None of its branches changes when the claim settles later, so nothing but the
+/// list saved then gives the holder's node a reason to tell the replicas that the key is gone.
 #[nervix_primitives::test]
 async fn a_replica_hears_of_a_removal_that_settles_long_after_the_branch_ended() {
     let mut nodes = ReplicatedHolder::start().await;
@@ -270,10 +274,10 @@ async fn a_replica_hears_of_a_removal_that_settles_long_after_the_branch_ended()
 }
 
 /// One list names every branch, so a settled removal is withheld while another key's claimant may
-/// lack a replica that has the key. The replicas are told of both removals once that key's claim
+/// lack a replica that has the key. The replicas are offered both removals once that key's claim
 /// has settled too.
 #[nervix_primitives::test]
-async fn a_withheld_removal_is_told_once_the_other_keys_claim_settles() {
+async fn a_withheld_removal_is_offered_once_the_other_keys_claim_settles() {
     let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
     let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
     let restored = [(&beta, 1), (&zeta, 2), (&gamma, 4)];
@@ -283,25 +287,25 @@ async fn a_withheld_removal_is_told_once_the_other_keys_claim_settles() {
         .forget_with_confirmation(&beta, PartitionForgetConfirmation::Stored)
         .await;
     holder.save_owed().await;
-    assert_eq!(holder.told_list(), None, "only this node needs the list");
+    assert_eq!(holder.offered_list(), None, "only this node needs the list");
 
     holder.forget(&zeta).await;
     holder.save_owed().await;
     assert_eq!(unit.stored(), named_branches(&[&gamma]));
     assert_eq!(
-        holder.told_list(),
+        holder.offered_list(),
         None,
         "the list lacks a key whose claimant may have no replica with it"
     );
 
     holder.forget(&beta).await;
     holder.save_owed().await;
-    assert_eq!(holder.told_list(), Some(holder.instances.version()));
+    assert_eq!(holder.offered_list(), Some(holder.instances.version()));
 }
 
 /// The save made for a settled removal starts once the one before it has ended. The unit can give up
 /// another key until then, whose claimant may lack a replica that has the key, and the same list
-/// leaves out both. So the replicas are told of neither until that key's claim has settled too.
+/// leaves out both. So the replicas are offered neither until that key's claim has settled too.
 #[nervix_primitives::test]
 async fn a_settled_removal_is_withheld_with_a_key_given_up_before_its_save_starts() {
     let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
@@ -316,21 +320,47 @@ async fn a_settled_removal_is_withheld_with_a_key_given_up_before_its_save_start
     holder.save_owed().await;
     assert_eq!(unit.stored(), named_branches(&[&gamma]));
     assert_eq!(
-        holder.told_list(),
+        holder.offered_list(),
         None,
         "the list lacks a key whose claimant may have no replica with it"
     );
 
     holder.forget(&beta).await;
     holder.save_owed().await;
-    assert_eq!(holder.told_list(), Some(holder.instances.version()));
+    assert_eq!(holder.offered_list(), Some(holder.instances.version()));
+}
+
+/// A branch that the holder has outside its partition can end for good, for example because it
+/// expired, while a forget waits for its save. The holder looks for such branches only once nothing
+/// waits, and no claimant ever asks it to forget their keys. So another removal that settles in
+/// between does not wait for them, and the replicas are offered the list that leaves out all of
+/// these keys.
+#[nervix_primitives::test]
+async fn a_branch_that_ended_for_good_withholds_no_settled_removal() {
+    let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
+    let [beta, zeta, upsilon, gamma] = ["beta", "zeta", "upsilon", "gamma"].map(tenant);
+    let restored = [(&beta, 1), (&zeta, 2), (&upsilon, 3), (&gamma, 4)];
+    let mut holder = DrivenClaims::begin(&unit, unit.restored_branches(&restored).await);
+
+    holder.forget(&beta).await;
+    assert!(holder.instances.remove(&Some(zeta)).is_some());
+    holder.moves.retain_held(&holder.instances);
+    assert_eq!(unit.counts(), holding(3));
+
+    holder.forget(&upsilon).await;
+    holder.save_owed().await;
+    assert_eq!(unit.stored(), named_branches(&[&gamma]));
+    assert_eq!(holder.offered_list(), Some(holder.instances.version()));
+    assert_eq!(unit.counts(), holding(2));
+    holder.moves.confirm_forgotten(holder.instances.version());
+    assert_eq!(unit.counts(), holding(0));
 }
 
 /// A settled removal whose own save failed waits for whichever save comes next. Where another
-/// forget asks for that one, the replicas are told of the removal with it, although the other
-/// forget alone would tell them nothing.
+/// forget asks for that one, the replicas are offered the removal with it, although the other
+/// forget alone would leave them as they are.
 #[nervix_primitives::test]
-async fn a_removal_whose_save_failed_is_told_with_the_save_of_a_later_forget() {
+async fn a_removal_whose_save_failed_is_offered_with_the_save_of_a_later_forget() {
     let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
     let [beta, gamma] = ["beta", "gamma"].map(tenant);
     let restored = unit.restored_branches(&[(&beta, 1), (&gamma, 4)]).await;
@@ -354,21 +384,5 @@ async fn a_removal_whose_save_failed_is_told_with_the_save_of_a_later_forget() {
         .await;
     holder.save_owed().await;
     assert_eq!(unit.stored(), named_branches(&[&gamma]));
-    assert_eq!(holder.told_list(), Some(holder.instances.version()));
-}
-
-/// A claim that installed its key has every replica of its unit asked for the key's state as soon
-/// as the list that names the key is stored, and a replica that asks gets that list. So the save
-/// itself sends no word, and a unit that claims many keys tells its replicas nothing twice.
-#[nervix_primitives::test]
-async fn a_list_saved_for_an_installed_claim_sends_no_word_of_its_own() {
-    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let mut claims = DrivenClaims::begin(&unit, unit.parts());
-    let beta = tenant("beta");
-    assert!(claims.admit(&beta, 20).is_none());
-    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
-    claims.install(&beta, 4).await;
-    claims.save_owed().await;
-    assert_eq!(unit.stored(), named_branches(&[&beta]));
-    assert_eq!(claims.told_list(), None);
+    assert_eq!(holder.offered_list(), Some(holder.instances.version()));
 }

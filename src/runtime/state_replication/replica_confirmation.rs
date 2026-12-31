@@ -423,7 +423,7 @@ impl UnitReplicas<'_> {
         let Some(Beside { branch, lifecycle }) = self.lifecycle_beside(taken) else {
             return BranchCopy::Missing;
         };
-        if !lifecycle.offers_changed_branches() {
+        if !lifecycle.publishes_branch_states() {
             return BranchCopy::Stateless;
         }
         let Some(StartingCopy { state, revision }) = lifecycle.catalog().starting_copy(&branch)

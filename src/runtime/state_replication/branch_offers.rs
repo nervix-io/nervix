@@ -18,7 +18,8 @@ use nervix_primitives::sync::blocking::Mutex;
 
 use super::*;
 use crate::runtime::{
-    branch_checkpoint_catalog::BranchCheckpointCatalog, remote_dispatch::RemoteDispatchError,
+    branch_checkpoint_catalog::BranchCheckpointCatalog, branch_lifecycle_state::ChangedBranches,
+    remote_dispatch::RemoteDispatchError,
     state_replication::checkpoint_announcement::wait_until_unassigned,
 };
 
@@ -276,9 +277,76 @@ async fn report_first_replica(
     }
 }
 
+/// What the task that offers an entity's changes reads, and whom it tells.
+struct ChangeOfferHooks<Changes, Offer> {
+    /// Reads what the entity's owner has to tell its replicas now, or nothing where this node holds
+    /// no lifecycle of the entity.
+    changes: Changes,
+    /// Offers that to every replica that takes the entity's offers, and returns whether one does.
+    offer: Offer,
+}
+
+/// Offers an entity's changes to its replicas whenever `catalog` signals that there may be some, at
+/// most once every `interval`, until `ended`.
+///
+/// A signal can come although the last offer named everything there is. Of two changes close
+/// together, the second one's signal stays behind the offer that names both. The save of a lifecycle
+/// signals it once the store keeps it, and an offer may have named it while the save still wrote. A
+/// signal without news sends the replicas nothing, and keeps no later change waiting.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the caller supplies the synchronous read of the entity's changes and the \
+                  synchronous hand-over of an offer to each replica's own worker"
+    )
+)]
+async fn offer_changes_until_ended<Changes, Offer>(
+    catalog: &BranchCheckpointCatalog,
+    ended: &CancellationToken,
+    interval: Duration,
+    mut hooks: ChangeOfferHooks<Changes, Offer>,
+) where
+    Changes: FnMut() -> Option<ChangedBranches>,
+    Offer: FnMut() -> bool,
+{
+    // What a replica was offered last.
+    let mut offered: Option<ChangedBranches> = None;
+    // The earliest moment the task offers the entity's changes again.
+    let mut publication_spacing: Option<Instant> = None;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        nervix_primitives::select! {
+            biased;
+            () = ended.cancelled() => return,
+            () = catalog.changed().notified() => {}
+        }
+        if let Some(spacing) = publication_spacing {
+            nervix_primitives::select! {
+                biased;
+                () = ended.cancelled() => return,
+                () = nervix_primitives::declare_timer!(
+                    pacing,
+                    "an entity offers its changed branches to its replicas at most once every \
+                     runtime-state-publication-interval",
+                    sleep_until(spacing)
+                ) => {}
+            }
+        }
+        let changes = (hooks.changes)();
+        if changes.is_some() && changes == offered {
+            continue;
+        }
+        publication_spacing = Some(Instant::now() + interval);
+        if (hooks.offer)() {
+            offered = changes;
+        }
+    }
+}
+
 impl Runtime {
-    /// Start, once for each entity whose branch `branch` places a state of, the task that offers
-    /// what changed among the entity's branches, as the owner starts a branch's snapshot task.
+    /// Note that the branches of an entity publish state on this node, and start, once for each
+    /// entity, the task that offers its replicas what changed among them. The owner calls this as it
+    /// starts the snapshot task of the branch state that `branch` places.
     pub(super) fn start_changed_branch_offers(&self, branch: &RuntimeStatePlacement) {
         let Some(entity) = branch.branch_lifecycle() else {
             return;
@@ -286,11 +354,37 @@ impl Runtime {
         let Some(lifecycle) = self.branch_lifecycle(&entity) else {
             return;
         };
+        lifecycle.note_published_branch_state();
+        self.start_offers_of_changes(entity, &lifecycle);
+    }
+
+    /// Have a unit's replicas offered `lifecycle`, which a save beside the unit's loop just stored for
+    /// them, with the next offer of what changed among the unit's branches. `placement` places it.
+    ///
+    /// Such an offer reaches a replica of any unit. Where the unit's branches keep no state for
+    /// replicas to copy, nothing else makes these offers, so the first stored lifecycle starts the
+    /// task that does.
+    pub(in crate::runtime) fn offer_stored_lifecycle(
+        &self,
+        placement: &RuntimeStatePlacement,
+        lifecycle: &ReplicatedBranchLifecycle,
+    ) {
+        self.start_offers_of_changes(placement.clone(), lifecycle);
+        lifecycle.catalog().signal_news();
+    }
+
+    /// Start, unless it started before, the task that offers an entity's changes to its replicas.
+    /// `lifecycle` is the entity's branch lifecycle, which `placement` places.
+    fn start_offers_of_changes(
+        &self,
+        placement: RuntimeStatePlacement,
+        lifecycle: &ReplicatedBranchLifecycle,
+    ) {
         if !lifecycle.claim_changed_branch_offers() {
             return;
         }
         self.spawn_changed_branch_offers(
-            entity,
+            placement,
             lifecycle.catalog().clone(),
             lifecycle.offers_ended(),
         );
@@ -301,11 +395,12 @@ impl Runtime {
     /// the lifecycle this node holds for it.
     ///
     /// The task wakes on every change of `catalog`, the catalog of the branch checkpoints this
-    /// node's branch states of the entity publish, and offers each replica that takes the entity's
-    /// offers the newest lifecycle and how far the catalog reached, at most once every publication
-    /// interval. A replica that already holds both asks for nothing. An entity whose branches do
-    /// not change holds no timer.
-    pub(super) fn spawn_changed_branch_offers(
+    /// node's branch states of the entity publish, and when a save beside the unit's loop stored a
+    /// lifecycle for the entity's replicas. It offers each replica that takes the entity's offers the
+    /// newest lifecycle for them and how far the catalog reached, at most once every publication
+    /// interval and only when one of the two is news. A replica that already holds both asks for
+    /// nothing. An entity whose branches do not change holds no timer.
+    fn spawn_changed_branch_offers(
         &self,
         placement: RuntimeStatePlacement,
         catalog: BranchCheckpointCatalog,
@@ -319,60 +414,44 @@ impl Runtime {
         );
         let runtime = self.clone();
         drop(self.inner.state_replication_tasks.spawn(async move {
-            // The earliest moment the task offers the entity's changes again.
-            let mut publication_spacing: Option<Instant> = None;
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                nervix_primitives::select! {
-                    biased;
-                    () = ended.cancelled() => return,
-                    () = catalog.changed().notified() => {}
-                }
-                if let Some(spacing) = publication_spacing {
-                    nervix_primitives::select! {
-                        biased;
-                        () = ended.cancelled() => return,
-                        () = nervix_primitives::declare_timer!(
-                            pacing,
-                            "an entity offers its changed branches to its replicas at most once \
-                             every runtime-state-publication-interval",
-                            sleep_until(spacing)
-                        ) => {}
-                    }
-                }
-                publication_spacing =
-                    Some(Instant::now() + *runtime.inner.state_publication_interval.value());
-                runtime.offer_changed_branches(&placement, &catalog);
-            }
+            // The routing table finds the lifecycle for each pass. The task must not hold it: the
+            // lifecycle's end is what ends the task.
+            offer_changes_until_ended(
+                &catalog,
+                &ended,
+                *runtime.inner.state_publication_interval.value(),
+                ChangeOfferHooks {
+                    changes: || Some(runtime.branch_lifecycle(&placement)?.changed_branches()),
+                    offer: || runtime.offer_changed_branches(&placement),
+                },
+            )
+            .await;
         }));
     }
 
     /// Offer what changed among the branches of the entity `placement` places to every replica
-    /// that takes the entity's offers, while this node owns the entity. Each replica runs on at
-    /// most one task, reading the newest lifecycle and catalog cursor right before sending.
-    fn offer_changed_branches(
-        &self,
-        placement: &RuntimeStatePlacement,
-        _catalog: &BranchCheckpointCatalog,
-    ) {
+    /// that takes the entity's offers, while this node owns the entity, and return whether one
+    /// does. Each replica runs on at most one task, reading the newest lifecycle and catalog cursor
+    /// right before sending.
+    fn offer_changed_branches(&self, placement: &RuntimeStatePlacement) -> bool {
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return;
+            return false;
         };
         let Some(route) = self.inner.state_replication_routing.resolve(placement) else {
-            return;
+            return false;
         };
         let Some(replicas) = route.owned_replicas(dispatcher.local_node_id()) else {
-            return;
+            return false;
         };
         let Some(state) = route.state() else {
-            return;
+            return false;
         };
         let ReplicatedState::BranchLru(lifecycle) = state.as_ref() else {
-            return;
+            return false;
         };
         let ready = lifecycle.replication().ready_replicas(&replicas);
         if ready.is_empty() {
-            return;
+            return false;
         }
         trace!(
             domain = placement.domain.as_str(),
@@ -384,6 +463,7 @@ impl Runtime {
         for replica in ready {
             self.enqueue_changed_branches(route.clone(), replica, lifecycle);
         }
+        true
     }
 
     /// Offer what changed among the branches of the entity `placement` places to `replica` alone,
@@ -405,16 +485,16 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         lifecycle: &ReplicatedBranchLifecycle,
     ) -> nervix_interconnect::BranchCheckpointsChanged {
-        let offered = lifecycle.offered();
-        let lifecycle_lineage = match offered.as_ref() {
-            Some(offered) => offered.revision().lineage,
+        let changed = lifecycle.changed_branches();
+        let lifecycle_lineage = match changed.lifecycle {
+            Some(offered) => offered.lineage,
             None => placement.checkpoint_lineage.current(),
         };
         nervix_interconnect::BranchCheckpointsChanged {
             lifecycle: placement.to_remote(),
-            lifecycle_lsm: offered.as_ref().map(|offered| offered.lsm()),
+            lifecycle_lsm: changed.lifecycle.map(|offered| offered.lsm),
             lifecycle_lineage,
-            catalog: lifecycle.catalog().cursor(),
+            catalog: changed.catalog,
         }
     }
 
@@ -562,7 +642,7 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
     ) -> LifecycleAudience {
         let publishes = match self.branch_lifecycle(placement) {
-            Some(lifecycle) => lifecycle.offers_changed_branches(),
+            Some(lifecycle) => lifecycle.publishes_branch_states(),
             None => false,
         };
         if !publishes {
@@ -631,6 +711,10 @@ impl Runtime {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "branch_offers_tests.rs"]
+mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "branch_offers_shuttle_tests.rs"]

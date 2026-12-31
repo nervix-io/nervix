@@ -84,6 +84,8 @@ struct CaughtUpReplica {
     checkpoints: ReplicaBranchCheckpoints,
     branches: Vec<Option<BranchKey>>,
     states: Vec<Arc<ReplicatedDeduplicatorState>>,
+    /// The state of each branch that the replica copies, or none where it copies the lifecycle alone.
+    branch_states: Option<RuntimeStateKind>,
     /// The owner's and the replica's state directories, kept for as long as their stores.
     _directories: [tempfile::TempDir; 2],
 }
@@ -159,6 +161,7 @@ impl CaughtUpReplica {
             checkpoints: ReplicaBranchCheckpoints::default(),
             branches,
             states,
+            branch_states: Some(RuntimeStateKind::Deduplicator),
             _directories: directories,
         }
     }
@@ -181,7 +184,7 @@ impl CaughtUpReplica {
                 &self.branch_lru,
                 &self.lifecycle,
                 &mut self.checkpoints,
-                Some(RuntimeStateKind::Deduplicator),
+                self.branch_states,
                 round,
             )
             .await;
@@ -226,10 +229,7 @@ impl CaughtUpReplica {
             .runtime
             .branch_lifecycle(&self.branch_lru)
             .expect("the owner keeps the entity's lifecycle");
-        ChangedBranches {
-            lifecycle: owner.offered().map(|offered| offered.revision()),
-            catalog: owner.catalog().cursor(),
-        }
+        owner.changed_branches()
     }
 
     /// Leave `offered`, which the owner offered of the entity's changes, with the replica's
@@ -350,6 +350,37 @@ async fn an_offer_of_the_entitys_changes_asks_only_for_what_the_replica_lacks() 
         "an offer of a newer catalog reads it and fetches the branch that changed, and asks for \
          no lifecycle the replica holds"
     );
+}
+
+/// An owner can store the lifecycle without a branch only after it offered the branch's end. Its
+/// next offer then names a newer lifecycle, and changes among the branches that the replica knows
+/// already. The replica fetches the lifecycle and reads no catalog. So does the replica of an entity
+/// whose branches keep no state for it to copy, as those of a junction.
+#[nervix_primitives::test]
+async fn an_offer_of_a_newer_lifecycle_alone_fetches_it_and_reads_no_catalog() {
+    for branch_states in [Some(RuntimeStateKind::Deduplicator), None] {
+        let mut replica = CaughtUpReplica::new(2);
+        replica.branch_states = branch_states;
+        replica.round().await;
+        replica
+            .owner
+            .runtime
+            .persist_branch_lru_snapshot(
+                replica.branch_lru.clone(),
+                branch_lifecycle_snapshot(LIFECYCLE + 1, &replica.branches[..1]),
+            )
+            .expect("the owner stores its lifecycle");
+        replica.offer_owner_changes();
+        assert_eq!(
+            replica.offered_round().await,
+            vec![OwnerRequest::Lifecycle {
+                after_lsm: Some(LIFECYCLE),
+            }]
+        );
+        let held = replica.lifecycle.latest();
+        let held = held.expect("the replica installed the lifecycle it fetched");
+        assert_eq!(held.revision(), rev(LIFECYCLE + 1));
+    }
 }
 
 /// An offer the owner made before it saved for a sync can reach the replica together with that
@@ -1162,10 +1193,8 @@ impl UnheardReplica {
             .runtime
             .branch_lifecycle(&list)
             .expect("the owner keeps the entity's lifecycle");
-        assert!(
-            lifecycle.claim_changed_branch_offers(),
-            "no branch runs here that makes the offers, so the test does"
-        );
+        // No branch runs here, so the test says what one would, and makes the owner's offers.
+        lifecycle.note_published_branch_state();
         Self {
             owner,
             replica,

@@ -4,33 +4,44 @@
 //!
 //! - **Owns.** Focused tests of which stored revision ends a claim's wait, of which claims and
 //!   forgets the unit owes a save and whom that save reaches, and of what one save stores, waits
-//!   for, tells the unit's replicas and leaves behind as its unit ends, or as the unit's owner
+//!   for, has the unit's replicas offered and leaves behind as its unit ends, or as the unit's owner
 //!   history goes on.
 //! - **Depends on.** The production accounting and save, the runtime's executor and state store in
-//!   a temporary directory.
-//! - **Must not know.** How a key's state moves between units, or when a unit's own lifecycle
-//!   snapshots and offers fall due.
+//!   a temporary directory, and the interconnect's receiving end, which stands for a replica's
+//!   node.
+//! - **Must not know.** How a key's state moves between units, when a unit's own lifecycle
+//!   snapshots and offers fall due, or what a replica does with an offer.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use futures_util::FutureExt as _;
+use nervix_interconnect::{ControlEnvelope, Envelope};
 use nervix_models::{
-    BranchWasmStates, CheckpointLineage, CheckpointRevision, ModelKind, ModelName, Timestamp, Unit,
+    BranchWasmStates, CheckpointLineage, CheckpointRevision, ClusterNodeName, ModelKind, ModelName,
+    SchemaFingerprint, Timestamp, Unit,
 };
-use nervix_primitives::time::{sleep, timeout};
+use nervix_primitives::{
+    sync::Arc,
+    time::{sleep, timeout},
+};
 
 use super::*;
-use crate::runtime::{
-    RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
-    branch_lru_state::{decode_branch_lru_snapshot, encode_branch_lru_snapshot},
-    test_fixtures::{
-        domain, install_unpaced_test_domain, named, publish_state_identity, small_quiesce_executor,
-        string_branch_key,
+use crate::{
+    application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
+    runtime::{
+        CheckpointOwners, RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
+        ScheduledStateAssignment, ScheduledStateIdentity,
+        branch_lifecycle_state::ReplicatedBranchLifecycle,
+        branch_lru_state::{decode_branch_lru_snapshot, encode_branch_lru_snapshot},
+        test_fixtures::{
+            attach_loopback_cluster_over, connect_transports, domain, install_unpaced_test_domain,
+            named, publish_state_identity, small_quiesce_executor, string_branch_key,
+        },
     },
 };
 
@@ -121,12 +132,15 @@ impl SavingUnit {
         Some(SavedLifecycle::of(&answered))
     }
 
-    /// The newest lifecycle the unit's node told the unit's replicas of without being asked.
-    fn told(&self) -> Option<u64> {
-        self.runtime
-            .branch_lifecycle(&self.placement)?
-            .replication()
-            .newest_offered()
+    /// The lifecycle of the unit, whose changes the test offers instead of a task of the node. So
+    /// what asks that task for an offer stays there for [`asks_for_an_offer`] to find.
+    fn offered_by_the_test(&self) -> Arc<ReplicatedBranchLifecycle> {
+        let lifecycle = self.runtime.replicated_branch_lifecycle(&self.placement);
+        assert!(
+            lifecycle.claim_changed_branch_offers(),
+            "neither a branch of the unit nor a save started that task before"
+        );
+        lifecycle
     }
 
     /// Runs one save of `lifecycle_of(count)` at `revision`, which the unit owes as `due` says.
@@ -143,11 +157,27 @@ impl SavingUnit {
         let end = timeout(WAIT, save.until_ended())
             .await
             .expect("the save ends");
-        assert!(
-            matches!(end, Some(LifecycleSaveEnd::Stored { revision: stored }) if stored == revision),
-            "the save stored its lifecycle, found {end:?}"
-        );
+        let Some(LifecycleSaveEnd::Stored {
+            revision: stored,
+            offered,
+        }) = end
+        else {
+            panic!("the save stores its lifecycle, found {end:?}");
+        };
+        assert_eq!(stored, revision);
+        assert_eq!(offered, due == DueSave::Offered);
     }
+}
+
+/// Whether something asked for the next offer of the changes of the unit whose lifecycle this is,
+/// since this was asked last.
+fn asks_for_an_offer(lifecycle: &ReplicatedBranchLifecycle) -> bool {
+    lifecycle
+        .catalog()
+        .changed()
+        .notified()
+        .now_or_never()
+        .is_some()
 }
 
 /// Takes the free room of `executor`'s bulk class until the save started afterwards waits for its
@@ -342,7 +372,7 @@ fn a_unit_starts_one_save_for_its_claims_and_another_only_for_a_later_claim() {
 }
 
 /// The unit's replicas go on from a save when a claim waits for one or a settled forget needs to
-/// remove a stale copy, and only for the settled forget are they told of it. An older input's forget
+/// remove a stale copy, and only for the settled forget are they offered it. An older input's forget
 /// only stores the lifecycle on this node.
 #[test]
 fn a_save_reaches_the_replicas_for_a_claim_or_a_settled_forget() {
@@ -380,45 +410,90 @@ fn a_save_reaches_the_replicas_for_a_claim_or_a_settled_forget() {
     assert_eq!(fourth.reached().now_or_never(), Some(true));
 
     let settled = lifecycle.await_forget(8, true);
-    assert_eq!(due_save(&mut lifecycle), Some(DueSave::Announced));
+    assert_eq!(due_save(&mut lifecycle), Some(DueSave::Offered));
+    lifecycle.observe_offered(8);
     lifecycle.observe_stored(8);
     assert_eq!(settled.reached().now_or_never(), Some(true));
 
-    let already_absent = lifecycle.await_forget(9, true);
-    lifecycle.observe_stored(9);
-    assert_eq!(already_absent.reached().now_or_never(), Some(true));
+    let shared = lifecycle.await_claim(9);
+    let settled = lifecycle.await_forget(10, true);
     assert_eq!(
         due_save(&mut lifecycle),
-        Some(DueSave::Announced),
-        "a local save does not cancel the offer that clears an assigned replica"
-    );
-
-    let shared = lifecycle.await_claim(10);
-    let settled = lifecycle.await_forget(11, true);
-    assert_eq!(
-        due_save(&mut lifecycle),
-        Some(DueSave::Announced),
+        Some(DueSave::Offered),
         "a claim that shares the save does not keep it from the replicas"
     );
-    lifecycle.observe_stored(11);
+    lifecycle.observe_offered(10);
+    lifecycle.observe_stored(10);
     for wait in [shared, settled] {
         assert_eq!(wait.reached().now_or_never(), Some(true));
     }
 }
 
-/// One lifecycle leaves out every key the unit gave up. So the unit's replicas are not told of the
-/// one saved for a settled forget while it leaves out a key they have to keep as well. That is
-/// asked as the save starts, whatever was given up when the forget came.
+/// The holder's replicas have to lose a key whose claim settled, whatever becomes of the save made
+/// for that. When it fails, the removal goes with the next save, although that one was asked for by
+/// a forget that alone would leave the replicas as they are. Once they are offered a lifecycle
+/// without the key, such a forget is this node's own matter again.
 #[test]
-fn a_settled_forget_tells_the_replicas_nothing_while_they_have_to_keep_another_key() {
+fn a_settled_removal_goes_with_the_next_save_until_one_is_offered() {
     let mut lifecycle = ClaimedLifecycle::new();
     let settled = lifecycle.await_forget(3, true);
-    let mut asked_for_a_settled_forget = None;
+    assert_eq!(due_save(&mut lifecycle), Some(DueSave::Offered));
+    // That save fails.
+    let older = lifecycle.await_forget(4, false);
+    assert_eq!(due_save(&mut lifecycle), Some(DueSave::Offered));
+    lifecycle.observe_offered(4);
+    lifecycle.observe_stored(4);
+    for wait in [settled, older] {
+        assert_eq!(wait.reached().now_or_never(), Some(true));
+    }
+    assert_eq!(due_save(&mut lifecycle), None);
+
+    let older = lifecycle.await_forget(5, false);
+    assert_eq!(due_save(&mut lifecycle), Some(DueSave::ForNode));
+    lifecycle.observe_stored(5);
+    assert_eq!(older.reached().now_or_never(), Some(true));
+
+    // The replicas are offered a lifecycle that still names the key of the forget which came since.
+    let settled = lifecycle.await_forget(7, true);
+    lifecycle.observe_offered(6);
+    lifecycle.observe_stored(6);
+    assert_eq!(settled.reached().now_or_never(), None);
+    assert_eq!(due_save(&mut lifecycle), Some(DueSave::Offered));
+}
+
+/// Every save of the unit's own loop has the replicas offered what it stored. One that comes before
+/// the save for a settled forget starts leaves nothing to do, so the same lifecycle is not written
+/// twice.
+#[test]
+fn a_settled_forget_whose_lifecycle_the_unit_saved_and_offered_itself_asks_for_no_save() {
+    let mut lifecycle = ClaimedLifecycle::new();
+    let settled = lifecycle.await_forget(8, true);
+    lifecycle.observe_offered(8);
+    lifecycle.observe_stored(8);
+    assert_eq!(settled.reached().now_or_never(), Some(true));
+    assert_eq!(due_save(&mut lifecycle), None);
+
+    let older = lifecycle.await_forget(9, false);
+    assert_eq!(due_save(&mut lifecycle), Some(DueSave::ForNode));
+    lifecycle.observe_stored(9);
+    assert_eq!(older.reached().now_or_never(), Some(true));
+}
+
+/// One lifecycle leaves out every key the unit gave up. So the unit's replicas are not offered the
+/// one saved for a settled forget while it leaves out a key they have to keep as well. That is
+/// asked as the save starts, whatever was given up when the forget came. The removal waits for the
+/// next save that may be offered, and asks for none itself: the store keeps the same lifecycle
+/// already.
+#[test]
+fn a_settled_removal_waits_while_the_replicas_have_to_keep_another_key() {
+    let mut lifecycle = ClaimedLifecycle::new();
+    let settled = lifecycle.await_forget(3, true);
+    let mut asked_for_a_settled_removal = None;
     let due = lifecycle.take_due_save(|settled| {
-        asked_for_a_settled_forget = Some(settled);
+        asked_for_a_settled_removal = Some(settled);
         false
     });
-    assert_eq!(asked_for_a_settled_forget, Some(true));
+    assert_eq!(asked_for_a_settled_removal, Some(true));
     assert_eq!(due, Some(DueSave::ForNode));
 
     let claim = lifecycle.await_claim(4);
@@ -431,6 +506,13 @@ fn a_settled_forget_tells_the_replicas_nothing_while_they_have_to_keep_another_k
     for wait in [settled, claim] {
         assert_eq!(wait.reached().now_or_never(), Some(true));
     }
+    assert_eq!(due_save(&mut lifecycle), None);
+
+    let older = lifecycle.await_forget(5, false);
+    assert_eq!(due_save(&mut lifecycle), Some(DueSave::Offered));
+    lifecycle.observe_offered(5);
+    lifecycle.observe_stored(5);
+    assert_eq!(older.reached().now_or_never(), Some(true));
 }
 
 /// The claims of a unit end with its moves, so a claim still waiting then learns that no stored
@@ -470,7 +552,13 @@ async fn a_save_leaves_the_same_lifecycle_in_the_store_and_in_the_nodes_memory()
         .await
         .expect("the save ends");
     assert!(
-        matches!(end, Some(LifecycleSaveEnd::Stored { revision: 7 })),
+        matches!(
+            end,
+            Some(LifecycleSaveEnd::Stored {
+                revision: 7,
+                offered: false
+            })
+        ),
         "the save stored its lifecycle, found {end:?}"
     );
     assert!(!save.runs(), "the next save may start");
@@ -514,24 +602,84 @@ async fn a_save_for_forgets_alone_leaves_the_replicas_with_the_lifecycle_before_
 }
 
 /// A forget that settles a claim waits until the unit's replicas confirm the lifecycle saved for it,
-/// so the save tells them of that lifecycle. A save for a claim or for an older record's forget
-/// tells them nothing.
+/// so the save asks for their next offer once the store keeps that lifecycle. A save for a claim or
+/// for an older record's forget asks for none. An installed claim has every replica ask for its
+/// key's state by itself, and for a lifecycle that names the key with it.
 #[nervix_primitives::test]
-async fn a_save_tells_the_replicas_of_its_lifecycle_for_a_settled_forget_alone() {
+async fn a_save_asks_for_an_offer_of_its_lifecycle_for_a_settled_forget_alone() {
     let directory = tempfile::tempdir().expect("the state directory opens");
     let unit = SavingUnit::new(Executor::default(), Some(&directory));
+    let lifecycle = unit.offered_by_the_test();
+    let to_offer = || lifecycle.changed_branches().lifecycle;
     unit.save(6, 3, DueSave::ForReplicas).await;
-    assert_eq!(unit.told(), None);
+    assert!(!asks_for_an_offer(&lifecycle));
     unit.save(7, 2, DueSave::ForNode).await;
-    assert_eq!(unit.told(), None);
+    assert!(!asks_for_an_offer(&lifecycle));
+    assert_eq!(to_offer(), Some(CheckpointRevision::new(FIRST_HISTORY, 6)));
 
-    unit.save(8, 2, DueSave::Announced).await;
-    assert_eq!(unit.told(), Some(8));
+    unit.save(8, 2, DueSave::Offered).await;
+    assert!(asks_for_an_offer(&lifecycle));
+    assert_eq!(to_offer(), Some(CheckpointRevision::new(FIRST_HISTORY, 8)));
     assert_eq!(
         unit.answer_after(Some(6)).await,
         SavedLifecycle::expected(8, 2),
-        "a replica that was told gets the lifecycle it was told of"
+        "a replica that is offered the lifecycle gets it"
     );
+}
+
+/// The branches of a junction keep no state that replicas copy, so no branch of such a unit starts
+/// the task that offers its changes. The unit's replicas keep its lifecycle all the same, and a
+/// settled forget waits for them. So the first save that has to be offered starts that task, and
+/// the next one goes with its next offer. The unit still counts as one whose branches have nothing
+/// to copy.
+#[nervix_primitives::test]
+async fn a_replica_is_offered_the_saves_of_a_unit_whose_branches_keep_no_state() {
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let unit = SavingUnit::new(Executor::default(), Some(&directory));
+    let [local, copying] = ["node-1", "node-2"].map(named::<ClusterNodeName>);
+    let authority = TestCertificateAuthority::generate();
+    let transport = authority.interconnect("test", &local).await;
+    let (replica, mut told) = authority.receiving_interconnect("test", &copying).await;
+    connect_transports(&transport, &replica);
+    transport.replace_live_nodes(&BTreeSet::from([local.clone(), copying.clone()]));
+    attach_loopback_cluster_over(&unit.runtime, &local, transport.clone()).await;
+    unit.runtime.publish_unit_state_assignment(
+        unit.placement.unit_ref(),
+        ScheduledStateAssignment {
+            checkpoint_lineage: FIRST_HISTORY,
+            identity: ScheduledStateIdentity {
+                inferencer_model: None,
+                schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+                wasm_state_generations: None,
+            },
+            checkpoint_owners: Some(CheckpointOwners {
+                primary: Some(local.clone()),
+                executors: BTreeSet::from([local]),
+                replicas: BTreeSet::from([copying]),
+            }),
+        },
+    );
+
+    unit.save(6, 3, DueSave::ForReplicas).await;
+    unit.save(7, 2, DueSave::ForNode).await;
+    for (revision, count) in [(8, 2), (9, 1)] {
+        unit.save(revision, count, DueSave::Offered).await;
+        let received = timeout(WAIT, told.recv())
+            .await
+            .expect("the replica's node is offered the lifecycle a settled forget waits for")
+            .expect("the replica's node listens as long as the test runs");
+        let envelope = received.envelope;
+        let Envelope::Control(ControlEnvelope::BranchCheckpointsChanged(changed)) = envelope else {
+            panic!("the unit's node tells its replica nothing else, found {envelope:?}");
+        };
+        assert_eq!(changed.lifecycle, unit.placement.to_remote());
+        assert_eq!(changed.lifecycle_lineage, FIRST_HISTORY);
+        assert_eq!(changed.lifecycle_lsm, Some(revision));
+    }
+    let lifecycle = unit.runtime.replicated_branch_lifecycle(&unit.placement);
+    assert!(!lifecycle.publishes_branch_states());
+    replica.shutdown(test_teardown_ceiling()).await;
+    transport.shutdown(test_teardown_ceiling()).await;
 }
 
 /// A node that has told the unit's replicas of no lifecycle since its process started answers them
@@ -589,7 +737,10 @@ async fn a_save_never_replaces_a_newer_lifecycle_and_settles_its_claims_all_the_
             .await
             .expect("the save ends");
         assert!(
-            matches!(end, Some(LifecycleSaveEnd::Stored { revision: stored }) if stored == revision),
+            matches!(
+                end,
+                Some(LifecycleSaveEnd::Stored { revision: stored, .. }) if stored == revision
+            ),
             "the store holds the lifecycle or a newer one, found {end:?}"
         );
     }
@@ -669,7 +820,7 @@ async fn a_save_that_waits_while_a_later_owner_history_begins_ends_up_in_it() {
         .await
         .expect("the save ends");
     assert!(
-        matches!(end, Some(LifecycleSaveEnd::Stored { revision: 7 })),
+        matches!(end, Some(LifecycleSaveEnd::Stored { revision: 7, .. })),
         "the save stored its lifecycle, found {end:?}"
     );
     let expected = SavedLifecycle::expected_in(LATER_HISTORY, 7, 2);
@@ -692,6 +843,7 @@ async fn a_save_settles_nothing_when_the_store_keeps_another_owners_lifecycle() 
         .persist_captured_snapshot(&unit.placement, &stored_lifecycle(LATER_HISTORY, 12, 1))
         .expect("the later owner's lifecycle is stored");
 
+    let lifecycle = unit.offered_by_the_test();
     let mut save = ClaimedLifecycleSave::default();
     save.start(
         &unit.runtime,
@@ -699,7 +851,7 @@ async fn a_save_settles_nothing_when_the_store_keeps_another_owners_lifecycle() 
         7,
         lifecycle_of(2),
         None,
-        DueSave::Announced,
+        DueSave::Offered,
     );
     let end = timeout(WAIT, save.until_ended())
         .await
@@ -718,10 +870,9 @@ async fn a_save_settles_nothing_when_the_store_keeps_another_owners_lifecycle() 
         unit.stored(),
         SavedLifecycle::expected_in(LATER_HISTORY, 12, 1)
     );
-    assert_eq!(
-        unit.told(),
-        None,
-        "the replicas are told of no lifecycle that the store does not keep"
+    assert!(
+        !asks_for_an_offer(&lifecycle),
+        "a save that failed has the replicas offered nothing"
     );
 }
 
@@ -778,7 +929,13 @@ async fn a_node_without_a_state_store_settles_its_claims_at_once() {
         .await
         .expect("the save ends");
     assert!(
-        matches!(end, Some(LifecycleSaveEnd::Stored { revision: 7 })),
+        matches!(
+            end,
+            Some(LifecycleSaveEnd::Stored {
+                revision: 7,
+                offered: false
+            })
+        ),
         "nothing is missing on such a node, found {end:?}"
     );
 }

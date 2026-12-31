@@ -3814,7 +3814,9 @@ start of its next round and fetches or acknowledges each announced revision then
 offers `BranchCheckpointsChanged`, the revision of the lifecycle it tells its replicas of and how
 far its catalog of the entity's branch checkpoints reached, to each replica that takes the entity's
 offers, at most once every `--runtime-state-publication-interval` while the entity's branches
-change or it begins to wait for its replicas to have one, keeping at most one in-flight offer and
+change, it begins to wait for its replicas to have one, or it saves a lifecycle that they have to
+confirm before [a moved key's claim is
+settled](./data-plane-concurrency.md#confirming-a-forget), keeping at most one in-flight offer and
 at most one return-wait per `(entity, replica)` so repeated publications coalesce onto the newest
 offer and end when the replica leaves the schedule or the lifecycle ends; a round it alone starts
 asks for the lifecycle or reads the catalog only when the replica

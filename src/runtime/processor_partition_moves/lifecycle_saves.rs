@@ -36,9 +36,9 @@ impl ProcessorPartitionMoves {
     /// Starts storing the lifecycle `parts` form as `save`, when a claim was installed or a key
     /// forgotten since the last save started and none runs. One save covers all of them that came
     /// before it starts. Forgotten keys leave the published holdings after the assigned replicas
-    /// confirm the saved lifecycle. So while a settled removal waits for them, they are told of
-    /// whichever save comes next, also when the one that was made for it failed, unless that save
-    /// leaves out a key whose claimant may still lack a replica with it.
+    /// confirm the saved lifecycle. So while a settled removal has yet to be offered to them, they
+    /// are offered whichever save comes next, also when the one that was made for it failed, unless
+    /// that save leaves out a key whose claimant may still lack a replica with it.
     pub(in crate::runtime) fn store_owed_lifecycle(
         &mut self,
         save: &mut ClaimedLifecycleSave,
@@ -74,8 +74,8 @@ impl ProcessorPartitionMoves {
     /// Takes the end of the save [`Self::store_owed_lifecycle`] started, or nothing when the
     /// runtime ended it as it shut down. Returns whether the unit's own snapshot is due now, because
     /// a claim waits for a lifecycle that is too large for a save beside the unit's loop. A
-    /// settled forget normally offers its saved removal at once; if this save is too large, the
-    /// unit's regular snapshot offers it instead.
+    /// settled forget normally has its saved removal offered with the next paced offer of the unit's
+    /// changed branches; if this save is too large, the unit's regular snapshot offers it instead.
     ///
     /// A failed save is reported and not repeated: its claims and forgets wait for the unit's next
     /// snapshot, or for whatever else stores the lifecycle before it.
@@ -87,8 +87,12 @@ impl ProcessorPartitionMoves {
         parts: &ProcessorParts,
     ) -> bool {
         match saved {
-            Some(LifecycleSaveEnd::Stored { revision }) => {
-                self.observe_stored_lifecycle(runtime, domain, revision, parts);
+            Some(LifecycleSaveEnd::Stored { revision, offered }) => {
+                if offered {
+                    self.observe_offered_lifecycle(runtime, domain, revision, parts);
+                } else {
+                    self.observe_stored_lifecycle(runtime, domain, revision, parts);
+                }
             }
             Some(LifecycleSaveEnd::Failed(error)) => self.report_failed_save(domain, &error),
             Some(LifecycleSaveEnd::Oversized(error)) => {
