@@ -428,12 +428,12 @@ pub(super) enum LifecycleReach {
 /// The lifecycles this node holds for one entity.
 ///
 /// Both are the same one, unless the node's own run of a unit has just saved a lifecycle only
-/// because another unit asked it to forget keys. The store needs that lifecycle at once, since a
-/// crash brings the forgotten keys back until it has it. The replicas do not: the unit that took
-/// the keys over asks only once every replica it has holds them too, so what this unit's replicas
-/// keep a little longer costs nothing but its room. They are told of the lifecycle with the unit's
-/// next regular save, as they are of every other branch that ended, and this node keeps the one
-/// before for them until then.
+/// because an older record waited until the unit had forgotten its key. The store needs that
+/// lifecycle at once, since a crash brings the forgotten key back until it has it. The replicas do
+/// not: the unit that took the key over asked before its own replicas had the key, so if its node
+/// is lost, this unit's replicas are the only ones left with it. They are told of the lifecycle once
+/// the claim of the key has settled, or with the unit's next regular save, and this node keeps the
+/// one before for them until then.
 #[derive(Debug)]
 pub(super) struct HeldLifecycles {
     /// The newest one, which a unit started again in this process goes on from.

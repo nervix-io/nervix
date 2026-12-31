@@ -690,10 +690,13 @@ Feature: Parametrizers inherit their external producers' partitions
   # it wrote before still lie in external partition 1, ahead of another key's. No replica takes any
   # copy here, so partition 1 keeps its copy of acme's branch although partition 2 has the branch. A
   # record of acme that partition 1 still gets must not wait for a replica: the topic's one reader
-  # hands over one record after another, so every record behind it would wait as well.
-  Scenario: A record a grown topic's former partition still has of a moved key passes although no replica has the key
+  # hands over one record after another, so every record behind it would wait as well. Partition 1
+  # drops its copy for that record. The change still has to wait until the replicas of both partitions
+  # know where the branch is, and it ends once they take copies. No regular save helps it, because the
+  # next one is an hour away.
+  Scenario: A record a grown topic's former partition still has of a moved key passes although no replica has the key, and the change ends once the replicas take copies
     Given Kafka is running
-    And runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And runtime replication is configured with replica count 1 and snapshot interval "1h"
     And runtime state replicas skip their first synchronization
     And runtime state replicas decline every offer
     And the production sticky scheduler is configured
@@ -776,6 +779,8 @@ Feature: Parametrizers inherit their external producers' partitions
       "tenant":"acme" | "seq":3
       "tenant":"beta" | "seq":1
       """
+    When runtime state replicas take offers again
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" reports no partition transition
 
   Scenario Outline: A growing Kafka topology moves a saved relay row with no new write on <cluster_size> nodes
     Given Kafka is running

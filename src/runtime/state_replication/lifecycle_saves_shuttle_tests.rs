@@ -4,7 +4,8 @@
 //! Layer: test harness.
 //! - **Owns.** The ordering invariants of a save, of an offer and of a later history of the same
 //!   owner: the node ends up holding the saved lifecycle in the later history and offering it
-//!   there, an offer made there finds the unit's assignment in it, and the store keeps the saved
+//!   there, also where the save runs beside the unit's loop for a forget that waits for the
+//!   replicas, an offer made there finds the unit's assignment in it, and the store keeps the saved
 //!   lifecycle whatever a replica's question has it keep at the same time. A restore that waits for
 //!   a lifecycle is woken by a save only once it can read what was saved.
 //! - **Depends on.** The production save, the production installation of owner histories and the
@@ -30,7 +31,7 @@ use crate::{
     registry::PlannedClusterRevision,
     runtime::{
         RuntimeStateKind,
-        branch_lifecycle_state::LifecycleReach,
+        claimed_lifecycle::DueSave,
         test_fixtures::{domain, install_unpaced_test_domain, named, scheduled_single_partition},
     },
 };
@@ -152,6 +153,31 @@ impl OwnedUnit {
         self.runtime.inner.state_replication_tasks.close();
         self.runtime.inner.state_replication_tasks.wait().await;
     }
+
+    /// Asserts that the node holds lifecycle [`SAVED`] in the later history, and offers it there to
+    /// a replica that takes offers.
+    fn assert_offered_in_the_later_history(&self) {
+        let lifecycle = self.lifecycle();
+        let held = lifecycle
+            .latest()
+            .expect("the node holds the lifecycle its unit saved");
+        assert_eq!(
+            held.revision(),
+            CheckpointRevision::new(LATER_HISTORY, SAVED),
+            "the node holds the saved lifecycle in the later history"
+        );
+        let replica = named::<ClusterNodeName>(REPLICA);
+        let mut announcer = lifecycle
+            .replication()
+            .offer_again(&replica)
+            .expect("the node offered the saved lifecycle in the later history");
+        assert_eq!(announcer.replica(), &replica);
+        assert_eq!(announcer.lineage(), Some(LATER_HISTORY));
+        assert_eq!(
+            announcer.next(|| true),
+            AnnouncerStep::Offer { revision: SAVED }
+        );
+    }
 }
 
 /// What the node holds of the unit as the later history begins.
@@ -182,27 +208,7 @@ fn a_lifecycle_saved_as_a_later_owner_history_begins(held_before: HeldBefore) {
             .await
             .assured("a model task panic fails the whole execution");
         unit.end_announcers().await;
-
-        let lifecycle = unit.lifecycle();
-        let held = lifecycle
-            .latest()
-            .expect("the node holds the lifecycle its unit saved");
-        assert_eq!(
-            held.revision(),
-            CheckpointRevision::new(LATER_HISTORY, SAVED),
-            "the node holds the saved lifecycle in the later history"
-        );
-        let replica = named::<ClusterNodeName>(REPLICA);
-        let mut announcer = lifecycle
-            .replication()
-            .offer_again(&replica)
-            .expect("the node offered the saved lifecycle in the later history");
-        assert_eq!(announcer.replica(), &replica);
-        assert_eq!(announcer.lineage(), Some(LATER_HISTORY));
-        assert_eq!(
-            announcer.next(|| true),
-            AnnouncerStep::Offer { revision: SAVED }
-        );
+        unit.assert_offered_in_the_later_history();
     });
 }
 
@@ -318,12 +324,17 @@ impl LifecycleStore for ModelStore {
 enum StoringSave {
     /// The unit's loop saves its branches as they are now.
     OfTheLoop,
-    /// A save beside the loop, which holds the lifecycle before it stores it.
-    BesideTheLoop,
+    /// A save beside the loop, which holds the lifecycle before it stores it, and tells the
+    /// replicas of it afterwards where a forget waits for them.
+    BesideTheLoop(DueSave),
 }
 
 impl StoringSave {
-    const ALL: [Self; 2] = [Self::OfTheLoop, Self::BesideTheLoop];
+    const ALL: [Self; 3] = [
+        Self::OfTheLoop,
+        Self::BesideTheLoop(DueSave::ForNode),
+        Self::BesideTheLoop(DueSave::Announced),
+    ];
 
     /// Saves lifecycle [`SAVED`] of `unit` in `store`.
     fn store(
@@ -338,14 +349,19 @@ impl StoringSave {
                 unit.runtime
                     .save_branch_lru_snapshot(Some(store), placement.clone(), formed)
             }
-            Self::BesideTheLoop => {
+            Self::BesideTheLoop(due) => {
                 let lifecycle = unit.lifecycle();
                 let saved = StdArc::new(BranchLifecycleCheckpoint::new(formed));
-                lifecycle.install_own(&saved, &placement.checkpoint_lineage, LifecycleReach::Node);
+                lifecycle.install_own(&saved, &placement.checkpoint_lineage, due.reach());
                 let written = store
                     .keep(placement, saved.snapshot())
                     .change_context(BranchLruSnapshotError::Persist { lsm: SAVED })?;
-                settle_stored_lifecycle(store, placement, &lifecycle, saved.revision(), written)
+                settle_stored_lifecycle(store, placement, &lifecycle, saved.revision(), written)?;
+                if due == DueSave::Announced {
+                    unit.runtime
+                        .announce_checkpoint(placement, lifecycle.replication(), SAVED);
+                }
+                Ok(())
             }
         }
     }
@@ -418,6 +434,44 @@ fn a_lifecycle_stored_as_a_later_owner_history_begins(save: StoringSave) {
             ),
         }
     });
+}
+
+/// A forget that settles a claim is confirmed once the unit's replicas have the lifecycle that a
+/// save beside the loop stored for it, in the history the unit is in by then. An offer ends with the
+/// history it was made in. So whichever comes first, the save's word to the replicas or the later
+/// history, the lifecycle has to be on offer in the later one. Otherwise no replica would hear of it
+/// before the unit's next regular save, and the forget would wait for that long.
+fn a_lifecycle_announced_beside_the_loop_as_a_later_owner_history_begins() {
+    shuttle::future::block_on(async {
+        let unit = OwnedUnit::new();
+        let store = Arc::new(ModelStore::default());
+        unit.runtime
+            .save_branch_lru_snapshot(
+                Some(&*store),
+                unit.placement.clone(),
+                unit.formed(SAVED - 1),
+            )
+            .expect("nothing stands in the way of the unit's first save");
+        let saving = nervix_primitives::task::spawn({
+            let unit = unit.clone();
+            let store = Arc::clone(&store);
+            async move {
+                StoringSave::BesideTheLoop(DueSave::Announced)
+                    .store(&unit, &store)
+                    .expect("no other owner's lifecycle stands in the way of the save");
+            }
+        });
+        unit.begin_later_history();
+        saving.await.assured(MODEL_TASK_JOINS);
+        unit.end_announcers().await;
+        unit.assert_offered_in_the_later_history();
+    });
+}
+
+#[test]
+fn shuttle_a_lifecycle_announced_beside_the_loop_as_a_later_owner_history_begins_is_offered_in_it()
+{
+    check_interleavings(a_lifecycle_announced_beside_the_loop_as_a_later_owner_history_begins);
 }
 
 #[test]

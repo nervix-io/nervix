@@ -31,9 +31,9 @@ use super::{
 };
 use crate::runtime::{
     branch_checkpoint_catalog::BranchCheckpointCatalog,
-    branch_lifecycle_state::{ChangedBranches, LifecycleReach},
+    branch_lifecycle_state::ChangedBranches,
     branch_lru_state::decode_branch_lru_snapshot,
-    claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
+    claimed_lifecycle::{ClaimedLifecycleSave, DueSave, LifecycleSaveEnd},
     state_replication::tasks::FollowedEntity,
 };
 
@@ -855,9 +855,10 @@ async fn an_announced_branch_is_fetched_while_the_catalog_cannot_be_read() {
 }
 
 /// A replica drops its copy of a branch with the first lifecycle that no longer names it. A unit
-/// that gave the branch's key away stores such a lifecycle before it confirms the forget, and tells
-/// its replicas of it with its next regular save, as of every other branch that ended. A replica
-/// that asks before gets the lifecycle from before the forget, and keeps its copy.
+/// that forgets the branch's key so that an older record can go on stores such a lifecycle before it
+/// confirms the forget. Until the claim of the key settles, only its next regular save tells its
+/// replicas of it, as of every other branch that ended. A replica that asks before gets the
+/// lifecycle from before the forget, and keeps its copy.
 #[nervix_primitives::test]
 async fn a_replica_keeps_its_copy_of_a_forgotten_branch_until_the_owners_next_regular_save() {
     let replica = CaughtUpReplica::new(2);
@@ -871,7 +872,7 @@ async fn a_replica_keeps_its_copy_of_a_forgotten_branch_until_the_owners_next_re
         without_forgotten.lsm,
         decode_branch_lru_snapshot(&without_forgotten.payload).expect("the lifecycle decodes"),
         None,
-        LifecycleReach::Node,
+        DueSave::ForNode,
     );
     let saved = save.until_ended().await;
     assert!(

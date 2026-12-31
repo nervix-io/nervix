@@ -5,11 +5,11 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The waits of a unit's claims and forgets for a stored lifecycle, whether the unit
-//!   owes them a save, whether that save is one the unit's replicas go on from too, and the one save
-//!   of the lifecycle that runs beside the unit's loop for them.
+//!   owes them a save, what the unit's replicas learn of that save, and the one save of the
+//!   lifecycle that runs beside the unit's loop for them.
 //! - **Depends on.** The wait for a stored revision, a unit's branch keys and lifetimes, its owner
-//!   history, the lifecycle's measured encoding, the lifecycle this node holds in memory, the
-//!   bounded executor and the state store.
+//!   history, the lifecycle's measured encoding, the lifecycle this node holds in memory and its
+//!   offers to the unit's replicas, the bounded executor and the state store.
 //! - **Must not know.** How a key's state moves between units, what a claim or a forget does once
 //!   its lifecycle is stored, when the unit's own lifecycle snapshots and offers fall due, or
 //!   Plexus text.
@@ -165,16 +165,44 @@ impl ClaimedLifecycle {
     }
 
     /// The save the unit starts now, because a claim or a forget began to wait since the last one
-    /// started, and who goes on from it. The caller starts it, for all of them.
-    pub(super) fn take_due_save(&mut self) -> Option<LifecycleReach> {
+    /// started. The caller starts it, for all of them.
+    pub(super) fn take_due_save(&mut self) -> Option<DueSave> {
         if !std::mem::take(&mut self.save_due) {
             return None;
         }
-        let offer_due = std::mem::take(&mut self.offer_due);
-        if self.awaits_claim() || offer_due {
-            return Some(LifecycleReach::Replicas);
+        if std::mem::take(&mut self.offer_due) {
+            return Some(DueSave::Announced);
         }
-        Some(LifecycleReach::Node)
+        if self.awaits_claim() {
+            return Some(DueSave::ForReplicas);
+        }
+        Some(DueSave::ForNode)
+    }
+}
+
+/// A save that a unit owes its claims and forgets, by what the unit's replicas learn of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DueSave {
+    /// Nothing, because only forgets that let an older record go on wait for it. The replicas may be
+    /// the only ones left with the key if the claimant's node is lost, so they stay with the
+    /// lifecycle before.
+    ForNode,
+    /// A replica that asks gets it, because a claim waits for it. The claim then has every replica
+    /// ask for the state of its key.
+    ForReplicas,
+    /// Every replica is told of it once it is stored, because a forget waits until none of them has
+    /// its key any more. The key's branch can have ended long before the claim settled, so nothing
+    /// else tells them in time.
+    Announced,
+}
+
+impl DueSave {
+    /// Who goes on from the saved lifecycle.
+    pub(super) fn reach(self) -> LifecycleReach {
+        match self {
+            Self::ForNode => LifecycleReach::Node,
+            Self::ForReplicas | Self::Announced => LifecycleReach::Replicas,
+        }
     }
 }
 
@@ -183,10 +211,10 @@ impl ClaimedLifecycle {
 ///
 /// It stores the lifecycle, which is what they wait for, and first makes it the lifecycle this node
 /// holds in memory: a unit restarted in the same process continues from that one, and one older
-/// than the store's would keep the store from taking the unit's next lifecycles. It announces
-/// nothing to the unit's replicas: the unit's periodic snapshot and its paced offers do, on their
-/// own cadence. Until then a replica that asks gets the lifecycle this node held for the replicas
-/// before, unless a claim or settled forget requires an immediate offer.
+/// than the store's would keep the store from taking the unit's next lifecycles. What the unit's
+/// replicas learn of it is up to the [`DueSave`]. Only a forget that waits for them has the save
+/// tell them itself. The unit's periodic snapshot and its paced offers tell them of any other, on
+/// their own cadence.
 #[derive(Default)]
 pub(super) struct ClaimedLifecycleSave {
     running: Option<RunningSave>,
@@ -230,8 +258,8 @@ impl ClaimedLifecycleSave {
     }
 
     /// Starts storing `branches`, the lifecycle of `revision` that the unit has, under `placement`,
-    /// with what `transition` says about the partition transition the unit takes part in, for
-    /// whoever `reach` names to go on from. The caller starts one save at a time.
+    /// with what `transition` says about the partition transition the unit takes part in. `due` says
+    /// what the unit's replicas learn of it. The caller starts one save at a time.
     pub(super) fn start(
         &mut self,
         runtime: &Runtime,
@@ -239,7 +267,7 @@ impl ClaimedLifecycleSave {
         revision: u64,
         branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
         transition: Option<StoredTransition>,
-        reach: LifecycleReach,
+        due: DueSave,
     ) {
         debug_assert!(self.running.is_none(), "one save of a lifecycle at a time");
         let waits = CancellationToken::new();
@@ -249,7 +277,7 @@ impl ClaimedLifecycleSave {
             revision,
             branches,
             transition,
-            reach,
+            due,
             waits.clone(),
         );
         self.running = Some(RunningSave {
@@ -280,8 +308,9 @@ impl ClaimedLifecycleSave {
 }
 
 /// Stores `branches` as the lifecycle that the unit of `placement` has at `revision`, with what
-/// `transition` says about the partition transition the unit takes part in, for whoever `reach`
-/// names to go on from, until `waits` ends it before it has begun to write.
+/// `transition` says about the partition transition the unit takes part in, until `waits` ends it
+/// before it has begun to write. `due` says what the unit's replicas learn of it. They are told
+/// nothing before the store keeps it.
 ///
 /// The node holds the lifecycle in memory before the store does. A task ended while it waits for
 /// the store never learns that the write completed, and a unit restored in this process reads the
@@ -303,7 +332,7 @@ async fn store_lifecycle(
     revision: u64,
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
     transition: Option<StoredTransition>,
-    reach: LifecycleReach,
+    due: DueSave,
     waits: CancellationToken,
 ) -> LifecycleSaveEnd {
     let Some(store) = runtime.inner.state_store.as_deref() else {
@@ -341,7 +370,7 @@ async fn store_lifecycle(
          does not invoke it",
         runtime.replicated_branch_lifecycle(&placement)
     );
-    lifecycle.install_own(&held, &placement.checkpoint_lineage, reach);
+    lifecycle.install_own(&held, &placement.checkpoint_lineage, due.reach());
     let written = store
         .persist_owned_snapshot(&placement, snapshot, charge)
         .await
@@ -353,7 +382,12 @@ async fn store_lifecycle(
         Err(error) => Err(error),
     };
     match stored {
-        Ok(()) => LifecycleSaveEnd::Stored { revision },
+        Ok(()) => {
+            if due == DueSave::Announced {
+                runtime.announce_checkpoint(&placement, lifecycle.replication(), revision);
+            }
+            LifecycleSaveEnd::Stored { revision }
+        }
         Err(error) => LifecycleSaveEnd::Failed(error),
     }
 }

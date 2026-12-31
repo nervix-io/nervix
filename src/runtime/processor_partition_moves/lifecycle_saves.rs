@@ -27,7 +27,7 @@ use super::{
         BranchTemplate, ProcessorParts, ProcessorRuntimeContext, Runtime,
         branch_lru_state::{BranchLifecycle as _, BranchLruSnapshotError},
         branch_runtime::branch_lru_placement,
-        claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
+        claimed_lifecycle::{ClaimedLifecycleSave, DueSave, LifecycleSaveEnd},
     },
     ProcessorPartitionMoves,
 };
@@ -36,7 +36,8 @@ impl ProcessorPartitionMoves {
     /// Starts storing the lifecycle `parts` form as `save`, when a claim was installed or a key
     /// forgotten since the last save started and none runs. One save covers all of them that came
     /// before it starts. Forgotten keys leave the published holdings after the assigned replicas
-    /// confirm the saved lifecycle.
+    /// confirm the saved lifecycle. So while a settled removal waits for them, they are told of
+    /// whichever save comes next, also when the one that was made for it failed.
     pub(in crate::runtime) fn store_owed_lifecycle(
         &mut self,
         save: &mut ClaimedLifecycleSave,
@@ -47,11 +48,11 @@ impl ProcessorPartitionMoves {
         if save.runs() {
             return;
         }
-        let Some(mut mode) = self.lifecycle.take_due_save() else {
+        let Some(mut due) = self.lifecycle.take_due_save() else {
             return;
         };
         if self.holdings.may_offer_removals(false) {
-            mode = super::super::branch_lifecycle_state::LifecycleReach::Replicas;
+            due = DueSave::Announced;
         }
         let runtime = &context.runtime_handle;
         match branch_lru_placement(runtime, &context.domain, template) {
@@ -59,7 +60,7 @@ impl ProcessorPartitionMoves {
                 let revision = parts.version();
                 let branches = parts.snapshot_entries();
                 let transition = Some(parts.stored_transition(self.transition.epoch));
-                save.start(runtime, placement, revision, branches, transition, mode);
+                save.start(runtime, placement, revision, branches, transition, due);
             }
             Err(error) => {
                 let error = error.change_context(BranchLruSnapshotError::Unplaced);
