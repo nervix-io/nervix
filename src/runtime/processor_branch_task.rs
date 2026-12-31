@@ -59,6 +59,7 @@ use super::{
         branch::BranchStateChange,
         lookup::{BranchLookup, UnitBranches},
     },
+    state_replication::HeldBy,
     *,
 };
 
@@ -341,6 +342,13 @@ pub(super) enum ProcessorNodeCommand {
     /// A claimant asks this unit, which may hold a key outside its partition, to release or
     /// forget it.
     PartitionKey(HolderKeyRequest),
+    /// A forget's saved removal reached this unit's replicas; release its pending publication.
+    PartitionForgetReplicated {
+        epoch: PartitionEpochNumber,
+        revision: u64,
+        held: HeldBy,
+        response: oneshot::Sender<bool>,
+    },
     /// A claim task this unit started reports its progress.
     PartitionClaim(ClaimProgress),
     /// The holder of a key that belongs to this unit now offers it, because the key is in use and

@@ -1351,6 +1351,7 @@ impl RelayNode {
                 claimant: subject.claimant,
                 step: RowHolderStep::Forget {
                     keys: vec![PartitionCatalogKey::from(&key)],
+                    confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
                     reply,
                 },
             })

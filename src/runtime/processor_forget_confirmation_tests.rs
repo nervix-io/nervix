@@ -98,6 +98,18 @@ impl DrivenClaims<'_> {
     /// Takes a claimant's forget of `key` as the unit's loop does when the unit holds the key, and
     /// returns the wait the unit answers with.
     async fn forget(&mut self, key: &BranchKey) -> StoredRevision {
+        self.forget_with_confirmation(
+            key,
+            nervix_interconnect::PartitionForgetConfirmation::Replicated,
+        )
+        .await
+    }
+
+    async fn forget_with_confirmation(
+        &mut self,
+        key: &BranchKey,
+        confirmation: nervix_interconnect::PartitionForgetConfirmation,
+    ) -> StoredRevision {
         let clock = self
             .unit
             .runtime
@@ -116,7 +128,10 @@ impl DrivenClaims<'_> {
                 epoch: self.unit.transition.epoch,
                 claimant: CLAIMANT,
                 key: Some(key.clone()),
-                step: HolderStep::Forget(reply),
+                step: HolderStep::Forget {
+                    confirmation,
+                    reply,
+                },
             },
         );
         if let HolderStepStart::Started = started {
@@ -228,6 +243,18 @@ impl Holder {
 
     /// Asks the holder to forget `keys` in one request.
     fn forget(&self, keys: &[&BranchKey]) -> JoinHandle<HolderAnswer> {
+        self.forget_with_confirmation(
+            keys,
+            nervix_interconnect::PartitionForgetConfirmation::Replicated,
+        )
+    }
+
+    /// Asks for a local save while older input waits, or a replica-confirmed settlement.
+    fn forget_with_confirmation(
+        &self,
+        keys: &[&BranchKey],
+        confirmation: nervix_interconnect::PartitionForgetConfirmation,
+    ) -> JoinHandle<HolderAnswer> {
         let mut named = Vec::with_capacity(keys.len());
         for key in keys {
             named.push(PartitionCatalogKey::from(*key));
@@ -235,6 +262,7 @@ impl Holder {
         self.ask(PartitionTransitionRequest::Forget {
             subject: self.unit.subject(),
             keys: named,
+            confirmation,
         })
     }
 
@@ -286,8 +314,8 @@ async fn answer_of(request: JoinHandle<HolderAnswer>) -> HolderAnswer {
 }
 
 /// The keys forgotten before a save starts share it. One forgotten while it runs waits for the
-/// next, which starts once the first has ended. A key stays published as held until the save that
-/// leaves it out has ended.
+/// next, which starts once the first has ended. A key stays published as held until the replicas
+/// confirm a saved lifecycle that leaves it out.
 #[nervix_primitives::test]
 async fn forgets_share_the_save_that_starts_after_them_and_a_later_one_waits_for_the_next() {
     let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
@@ -309,7 +337,7 @@ async fn forgets_share_the_save_that_starts_after_them_and_a_later_one_waits_for
 
     holder.saved().await;
     assert_eq!(unit.stored(), named_branches(&[&upsilon, &gamma]));
-    assert_eq!(unit.counts(), holding(1));
+    assert_eq!(unit.counts(), holding(3));
     for forgotten in [first, second] {
         assert_eq!(forgotten.reached().now_or_never(), Some(true));
     }
@@ -323,6 +351,8 @@ async fn forgets_share_the_save_that_starts_after_them_and_a_later_one_waits_for
     holder.store_owed();
     holder.saved().await;
     assert_eq!(unit.stored(), named_branches(&[&gamma]));
+    assert_eq!(unit.counts(), holding(3));
+    holder.moves.confirm_forgotten(holder.instances.version());
     assert_eq!(unit.counts(), holding(0));
     assert_eq!(later.now_or_never(), Some(true));
     holder.store_owed();
@@ -367,6 +397,8 @@ async fn a_forget_whose_save_failed_waits_for_the_units_own_snapshot() {
     .expect("the unit's own snapshot stores the list");
     holder.observe_stored(persisted);
     assert_eq!(unit.stored(), named_branches(&[&gamma]));
+    assert_eq!(unit.counts(), holding(1));
+    holder.moves.confirm_forgotten(persisted);
     assert_eq!(unit.counts(), holding(0));
     assert_eq!(forgotten.now_or_never(), Some(true));
 }
@@ -481,8 +513,11 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
     assert_eq!(stored.reached().now_or_never(), Some(true));
     assert!(
         !unit.is_found_to_hold(&given_away).await,
-        "the holder has stored that the key is gone"
+        "the holder's local save leaves no copy for a new claim"
     );
+    assert_eq!(unit.counts(), holding(1));
+    holder.moves.confirm_forgotten(holder.instances.version());
+    assert!(!unit.is_found_to_hold(&given_away).await);
     assert_eq!(unit.counts(), holding(0));
     assert_eq!(unit.stored(), named_branches(&[&kept]));
 }

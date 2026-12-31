@@ -176,6 +176,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/crypto/src/__fuzz__/rsa_tests__bolero_rsa_pkcs8_pem_refuses_malformed_inputs_without_panicking/corpus"
+domain_version = 1
+features = []
+id = "crypto-rsa-pkcs8-malformed"
+invariant = "Arbitrary byte inputs are refused as unencrypted PKCS#8 PEM RSA keys with a secret-free typed error and no panic."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-crypto"
+random_iterations = 256
+source = "crates/crypto/src/rsa_tests.rs"
+test = "rsa_tests::bolero_rsa_pkcs8_pem_refuses_malformed_inputs_without_panicking"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/crypto/src/__fuzz__/rsa_tests__bolero_rsa_spki_fingerprint_and_rs256_jwt_bind_every_claim/corpus"
+domain_version = 1
+features = []
+id = "crypto-rsa-spki-rs256-claims"
+invariant = "DER SubjectPublicKeyInfo SHA-256 matches nervix_crypto::digest::sha256, and every RS256 JWT signed by an RSA-2048 key verifies against its SPKI DER and returns the exact iss, sub, iat and exp claims."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-crypto"
+random_iterations = 64
+source = "crates/crypto/src/rsa_tests.rs"
+test = "rsa_tests::bolero_rsa_spki_fingerprint_and_rs256_jwt_bind_every_claim"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/__fuzz__/property_tests__bolero_selector_encoding_is_lossless_and_canonical/corpus"
 domain_version = 1
 features = []
@@ -2127,10 +2157,10 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/partition_transition__properties__bolero_partition_transition_messages_round_trip/corpus"
-domain_version = 12
+domain_version = 14
 features = []
 id = "partition-transition-wire"
-invariant = "Every current partition claim request and answer retains its complete value through its declared class's production wire codec, sent to a partition's owner, to the holder of a processor's or a relay's state, and as a processor's claim or forget on the stream its kind shares: a locate answer with origin and same-epoch standing (Retained, Begun, Claimed), a release, a forget of several keys and its confirmation, catalog pages with and without a cursor, holdings, released rows and branches with their checkpoints and the start of the holding unit that released them, catalog keys with their fields, holdings with each unit's held, claiming, waiting and claimed counts, the question whether a partition has the key another one gave it and both its answers, a release of a key that was given to another partition, a refusal, a refusal whose holding unit is moving to another node, the offer of a key with each of its ends, the demand for a key with its answers, and the held question about holding units with what it knows of each and its answer, empty or naming a changed unit."
+invariant = "Every current partition claim request and answer retains its complete value through its declared class's production wire codec, sent to a partition's owner, to the holder of a processor's or a relay's state, and as a processor's claim or forget on the stream its kind shares: a locate answer with origin and same-epoch standing (Retained, Begun, Claimed), a release, a forget of several keys with either local or replica confirmation, catalog pages with and without a cursor and with both claimable keys and keys awaiting replica removal, holdings, released rows and branches with their checkpoints and the start of the holding unit that released them, catalog keys with their fields, holdings with each unit's held, claiming, waiting and claimed counts, the question whether a partition has the key another one gave it and both its answers, a release of a key that was given to another partition, a refusal, a refusal whose holding unit is moving to another node, the offer of a key with each of its ends, the demand for a key with its answers, and the held question about holding units with what it knows of each and its answer, empty or naming a changed unit."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -9142,4 +9172,49 @@ package = "nervix-server"
 random_iterations = 256
 source = "src/runtime/emitter_connectors/plan_properties.rs"
 test = "runtime::emitter_connectors::plan_properties::bolero_bigquery_table_emitter_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/models/src/connector/snowflake/__fuzz__/connector__snowflake__tests__bolero_snowflake_account_and_user_normalization_are_idempotent_and_unambiguous/corpus"
+domain_version = 1
+features = []
+id = "snowflake-account-user-normalization"
+invariant = "Every admitted Snowflake account and user identifier normalizes to an uppercase ASCII identifier without periods, within 255 characters, and normalizes idempotently."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-models"
+random_iterations = 256
+source = "crates/models/src/connector/snowflake/tests.rs"
+test = "connector::snowflake::tests::bolero_snowflake_account_and_user_normalization_are_idempotent_and_unambiguous"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/snowflake/src/__fuzz__/key_pair__tests__bolero_key_pair_from_pem_rejects_arbitrary_non_key_bytes_without_panic/corpus"
+domain_version = 1
+features = []
+id = "snowflake-keypair-malformed-pem"
+invariant = "Arbitrary non-key bytes are rejected by Snowflake key-pair loading without panicking."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-connector-snowflake"
+random_iterations = 256
+source = "crates/connectors/snowflake/src/key_pair.rs"
+test = "key_pair::tests::bolero_key_pair_from_pem_rejects_arbitrary_non_key_bytes_without_panic"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/snowflake/src/__fuzz__/key_pair__tests__bolero_snowflake_claim_window_is_bounded_within_one_hour_for_valid_timestamps/corpus"
+domain_version = 1
+features = []
+id = "snowflake-keypair-claim-window"
+invariant = "Snowflake key-pair JWT claim windows reject pre-epoch timestamps and bound every valid window strictly within Snowflake's 3600-second ceiling."
+manifest = "Cargo.toml"
+max_input_bytes = 16
+package = "nervix-connector-snowflake"
+random_iterations = 256
+source = "crates/connectors/snowflake/src/key_pair.rs"
+test = "key_pair::tests::bolero_snowflake_claim_window_is_bounded_within_one_hour_for_valid_timestamps"
 test_target = "lib"

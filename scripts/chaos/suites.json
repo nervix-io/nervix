@@ -17,6 +17,13 @@
           "run": ["repartition", "--fault", "holder-crash"]
         },
         {
+          "id": "repartition-holder-crash-after-claim",
+          "shard": 1,
+          "budget_minutes": 20,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["repartition", "--fault", "holder-crash-after-claim"]
+        },
+        {
           "id": "baseline-3",
           "shard": 1,
           "budget_minutes": 4,

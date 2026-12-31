@@ -356,6 +356,8 @@ class InventoryTests(unittest.TestCase):
             "crypto-aes256-gcm-random-nonce",
             "crypto-aes256-key-wrap",
             "crypto-kbkdf-hmac",
+            "crypto-rsa-pkcs8-malformed",
+            "crypto-rsa-spki-rs256-claims",
             "storage-keys-selector-encoding",
             "storage-keys-document-limits",
             "storage-keys-replacement-classes",
@@ -748,6 +750,9 @@ class InventoryTests(unittest.TestCase):
             "snowflake-malformed-answers",
             "snowflake-error-outcomes",
             "snowflake-access-tokens",
+            "snowflake-account-user-normalization",
+            "snowflake-keypair-malformed-pem",
+            "snowflake-keypair-claim-window",
             "snowflake-table-emitter-plan",
         })
         self.assertEqual({target.package for target in inventory.targets}, {
@@ -864,7 +869,7 @@ class InventoryTests(unittest.TestCase):
             "backup-runtime-state-records": 39,
             "backup-streamed-state-records": 36,
             "consensus-raft-records-malformed": 166,
-            "partition-transition-wire": 12,
+            "partition-transition-wire": 14,
             "branch-ownership-wire": 9,
             "relay-wire-messages": 51,
             "relay-wire-messages-malformed": 51,

@@ -1583,6 +1583,16 @@ fn bolero_schema_checked_client_entries_round_trip() {
                 );
                 selected_exclusive = Some(keys[index]);
             }
+            let mut selected_group = None;
+            if let Some(groups) = schema.required_key_groups() {
+                let index =
+                    arbitrary
+                        .entropy()
+                        .index(NonZeroUsize::new(groups.len()).assured(
+                            "a declared required key group set names at least two groups",
+                        ));
+                selected_group = Some(groups[index]);
+            }
             let mut selected_use = None;
             if let Some(uses) = schema.single_use() {
                 let index = arbitrary.entropy().index(
@@ -1595,6 +1605,12 @@ fn bolero_schema_checked_client_entries_round_trip() {
                 if let Some(keys) = schema.mutually_exclusive_keys()
                     && keys.binary_search(&key.name).is_ok()
                     && selected_exclusive != Some(key.name)
+                {
+                    continue;
+                }
+                if let Some(groups) = schema.required_key_groups()
+                    && groups.iter().any(|group| group.contains(&key.name))
+                    && !selected_group.is_some_and(|group| group.contains(&key.name))
                 {
                     continue;
                 }

@@ -17,6 +17,16 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
 };
 
+use aws_lc_rs::{
+    digest::{SHA256, digest as sha256_digest},
+    encoding::{AsDer as _, Pkcs8V1Der, PublicKeyX509Der},
+    rsa::{KeyPair as RsaKeyPair, KeySize as RsaKeySize},
+    signature::{KeyPair as _, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey},
+};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD as BASE64_URL},
+};
 use error_stack::{Report, ResultExt as _};
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header, request::Parts};
 use http_body_util::{BodyExt as _, Full};
@@ -136,6 +146,67 @@ pub enum FrontAnswer {
     Dropped,
 }
 
+/// A disposable synthetic RSA-2048 key pair generated for local Snowflake key-pair tests.
+#[derive(Clone)]
+pub struct SyntheticRsaKeyPair {
+    pub private_key_pem: String,
+    pub spki_der: Vec<u8>,
+    pub fingerprint: String,
+}
+
+impl fmt::Debug for SyntheticRsaKeyPair {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SyntheticRsaKeyPair")
+            .field("fingerprint", &self.fingerprint)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Generates a fresh disposable synthetic 2048-bit RSA PKCS#8 PEM key pair and its SHA-256
+/// SubjectPublicKeyInfo fingerprint using AWS-LC directly (independent of `nervix-crypto`).
+pub fn generate_synthetic_rsa_key_pair() -> io::Result<SyntheticRsaKeyPair> {
+    let key_pair = RsaKeyPair::generate(RsaKeySize::Rsa2048)
+        .map_err(|_| io::Error::other("failed to generate synthetic RSA-2048 key"))?;
+    let pkcs8: Pkcs8V1Der<'static> = key_pair
+        .as_der()
+        .map_err(|_| io::Error::other("failed to export synthetic RSA PKCS#8 DER"))?;
+    let spki: PublicKeyX509Der<'static> = key_pair
+        .public_key()
+        .as_der()
+        .map_err(|_| io::Error::other("failed to export synthetic RSA SPKI DER"))?;
+    let digest = sha256_digest(&SHA256, spki.as_ref());
+    let fingerprint = BASE64_STANDARD.encode(digest.as_ref());
+    let encoded = BASE64_STANDARD.encode(pkcs8.as_ref());
+    let mut private_key_pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+    let mut rest = encoded.as_str();
+    while !rest.is_empty() {
+        let split = rest.len().min(64);
+        let (line, tail) = rest.split_at(split);
+        private_key_pem.push_str(line);
+        private_key_pem.push('\n');
+        rest = tail;
+    }
+    private_key_pem.push_str("-----END PRIVATE KEY-----\n");
+    Ok(SyntheticRsaKeyPair {
+        private_key_pem,
+        spki_der: spki.as_ref().to_vec(),
+        fingerprint,
+    })
+}
+
+/// Metadata recorded after independently verifying a `KEYPAIR_JWT` request.
+/// Contains only public header/claim metadata, never the raw JWT or private key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedKeyPairJwt {
+    pub algorithm: String,
+    pub issuer: String,
+    pub subject: String,
+    pub fingerprint: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+}
+
 /// One request the front received.
 #[derive(Debug, Clone)]
 pub struct FrontRequest {
@@ -148,6 +219,8 @@ pub struct FrontRequest {
     /// How many rows the service said an insert appended, in its answer to this request or to a
     /// later question about the insert, and whether or not that answer left.
     pub appended_rows: Option<u64>,
+    /// Populated when the request carried a valid, independently verified `KEYPAIR_JWT`.
+    pub verified_jwt: Option<VerifiedKeyPairJwt>,
 }
 
 /// What the front does with an insert instead of passing its answer back at once.
@@ -231,6 +304,42 @@ impl SnowflakeFront {
     /// Refuses `token` from now on.
     pub fn revoke_token(&self, token: &str) {
         self.desk.state.lock().tokens.remove(token);
+    }
+
+    /// Registers a public key for `qualified_username` (`<ACCOUNT>.<USER>`, uppercase) beside any
+    /// already-registered keys so dual-key rotation works.
+    pub fn register_public_key(
+        &self,
+        qualified_username: impl Into<String>,
+        spki_der: Vec<u8>,
+        fingerprint: impl Into<String>,
+    ) {
+        self.desk
+            .state
+            .lock()
+            .public_keys
+            .insert((qualified_username.into(), fingerprint.into()), spki_der);
+    }
+
+    /// Revokes one registered public key for `qualified_username`.
+    pub fn revoke_public_key(&self, qualified_username: &str, fingerprint: &str) {
+        self.desk
+            .state
+            .lock()
+            .public_keys
+            .remove(&(qualified_username.to_owned(), fingerprint.to_owned()));
+    }
+
+    /// Shifts the front's verification clock by `offset_secs` seconds (positive = front clock is
+    /// ahead of the client, making client tokens look expired; negative = front clock is behind).
+    pub fn set_clock_offset_secs(&self, offset_secs: i64) {
+        self.desk.state.lock().clock_offset_secs = offset_secs;
+    }
+
+    /// Forces the front to refuse authenticated requests with HTTP 403 / Snowflake code 390186
+    /// (role not granted), or restores normal authorization when `false`.
+    pub fn set_grant_refused(&self, refused: bool) {
+        self.desk.state.lock().grant_refused = refused;
     }
 
     /// Shows the types in `columns`, by the name of their column, for the list columns of `table`
@@ -371,6 +480,13 @@ impl Ending {
 struct FrontState {
     /// The access tokens a request may sign in with.
     tokens: BTreeSet<String>,
+    /// Registered `(qualified_username, spki_sha256_base64) -> spki_der` public keys for
+    /// independent `KEYPAIR_JWT` verification.
+    public_keys: BTreeMap<(String, String), Vec<u8>>,
+    /// Simulated clock offset in seconds applied during JWT `iat`/`exp` checks.
+    clock_offset_secs: i64,
+    /// When true, authenticated requests are refused with HTTP 403 / Snowflake code 390186.
+    grant_refused: bool,
     /// The type of each list column, by table and column.
     list_columns: BTreeMap<String, BTreeMap<String, String>>,
     /// Whether a session commits each statement by itself.
@@ -468,6 +584,9 @@ impl FrontDesk {
             http,
             state: Mutex::new(FrontState {
                 tokens: BTreeSet::from([service.synthetic_token().to_owned()]),
+                public_keys: BTreeMap::new(),
+                clock_offset_secs: 0,
+                grant_refused: false,
                 list_columns: BTreeMap::new(),
                 autocommit: true,
                 interventions: VecDeque::new(),
@@ -494,15 +613,28 @@ impl FrontDesk {
         let operation = SnowflakeOperation::of(&parts, statement.as_deref());
         let position = self.record(&parts, &body, operation.clone());
 
-        let ending = if !self.accepts(&parts.headers) {
-            Ending::Answer(refused_sign_in())
-        } else if operation.is_insert() {
-            self.insert(&parts, body, &operation, position).await
-        } else {
-            let answer = self
-                .other(&parts, body, &operation, statement.as_deref())
-                .await;
-            Ending::Answer(answer.map(Full::new))
+        let ending = match self.verify_auth(&parts.headers) {
+            AuthOutcome::RefusedToken => Ending::Answer(refused_sign_in()),
+            AuthOutcome::RefusedJwt => Ending::Answer(refused_jwt_sign_in()),
+            AuthOutcome::RefusedGrant(verified_jwt) => {
+                if let Some(recorded) = self.state.lock().requests.get_mut(position) {
+                    recorded.verified_jwt = verified_jwt;
+                }
+                Ending::Answer(refused_grant())
+            }
+            AuthOutcome::Accepted(verified_jwt) => {
+                if let Some(recorded) = self.state.lock().requests.get_mut(position) {
+                    recorded.verified_jwt = verified_jwt;
+                }
+                if operation.is_insert() {
+                    self.insert(&parts, body, &operation, position).await
+                } else {
+                    let answer = self
+                        .other(&parts, body, &operation, statement.as_deref())
+                        .await;
+                    Ending::Answer(answer.map(Full::new))
+                }
+            }
         };
         if let Some(recorded) = self.state.lock().requests.get_mut(position) {
             recorded.answer = Some(ending.answer());
@@ -521,6 +653,7 @@ impl FrontDesk {
             received_at: Instant::now(),
             answer: None,
             appended_rows: None,
+            verified_jwt: None,
         };
         let mut state = self.state.lock();
         let position = state.requests.len();
@@ -528,17 +661,45 @@ impl FrontDesk {
         position
     }
 
-    fn accepts(&self, headers: &HeaderMap) -> bool {
+    fn verify_auth(&self, headers: &HeaderMap) -> AuthOutcome {
         let Some(presented) = headers.get(header::AUTHORIZATION) else {
-            return false;
+            return AuthOutcome::RefusedToken;
         };
-        let Some(token) = presented.as_bytes().strip_prefix(b"Bearer ") else {
-            return false;
+        let Some(credential) = presented.as_bytes().strip_prefix(b"Bearer ") else {
+            return AuthOutcome::RefusedToken;
         };
-        let Ok(token) = std::str::from_utf8(token) else {
-            return false;
+        let Ok(credential) = std::str::from_utf8(credential) else {
+            return AuthOutcome::RefusedToken;
         };
-        self.state.lock().tokens.contains(token)
+        let token_type = headers
+            .get("x-snowflake-authorization-token-type")
+            .and_then(|value| value.to_str().ok());
+        let state = self.state.lock();
+        match token_type {
+            Some("PROGRAMMATIC_ACCESS_TOKEN") | None => {
+                if !state.tokens.contains(credential) {
+                    return AuthOutcome::RefusedToken;
+                }
+                if state.grant_refused {
+                    AuthOutcome::RefusedGrant(None)
+                } else {
+                    AuthOutcome::Accepted(None)
+                }
+            }
+            Some("KEYPAIR_JWT") => {
+                let Some(verified) =
+                    verify_keypair_jwt(credential, &state.public_keys, state.clock_offset_secs)
+                else {
+                    return AuthOutcome::RefusedJwt;
+                };
+                if state.grant_refused {
+                    AuthOutcome::RefusedGrant(Some(verified))
+                } else {
+                    AuthOutcome::Accepted(Some(verified))
+                }
+            }
+            _ => AuthOutcome::RefusedToken,
+        }
     }
 
     /// Deals with the insert that `operation`, recorded at `position`, submits, as the next
@@ -745,10 +906,24 @@ impl FrontDesk {
 
     /// The service's answer to a request, or a `502` that says why there is none.
     async fn pass_on(&self, parts: &Parts, target: Url, body: Bytes) -> Response<Bytes> {
+        let mut headers = end_to_end(&parts.headers);
+        // After the front independently verified KEYPAIR_JWT, forward the service's synthetic
+        // bearer token to Fakesnow, which does not implement Snowflake JWT verification.
+        if let Some(token_type) = headers.get("x-snowflake-authorization-token-type")
+            && token_type == "KEYPAIR_JWT"
+            && let Ok(bearer) =
+                HeaderValue::from_str(&format!("Bearer {}", super::SYNTHETIC_BEARER_TOKEN))
+        {
+            headers.insert(header::AUTHORIZATION, bearer);
+            headers.insert(
+                header::HeaderName::from_static("x-snowflake-authorization-token-type"),
+                HeaderValue::from_static("PROGRAMMATIC_ACCESS_TOKEN"),
+            );
+        }
         let request = self
             .http
             .request(parts.method.clone(), target)
-            .headers(end_to_end(&parts.headers))
+            .headers(headers)
             .body(body);
         let answer = match request.send().await {
             Ok(answer) => answer,
@@ -931,6 +1106,101 @@ fn json_answer(status: StatusCode, body: &serde_json::Value) -> Response<Bytes> 
     answer
 }
 
+enum AuthOutcome {
+    Accepted(Option<VerifiedKeyPairJwt>),
+    RefusedToken,
+    RefusedJwt,
+    RefusedGrant(Option<VerifiedKeyPairJwt>),
+}
+
+#[derive(Deserialize)]
+struct JwtHeader {
+    alg: String,
+    typ: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct JwtClaims {
+    iss: String,
+    sub: String,
+    iat: u64,
+    exp: u64,
+}
+
+/// Independent RS256 Snowflake SQL API JWT verifier built directly on AWS-LC + base64url +
+/// serde_json (not sharing product signing code).
+fn verify_keypair_jwt(
+    compact: &str,
+    public_keys: &BTreeMap<(String, String), Vec<u8>>,
+    clock_offset_secs: i64,
+) -> Option<VerifiedKeyPairJwt> {
+    let now_system = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let now = now_system.checked_add_signed(clock_offset_secs)?;
+    verify_keypair_jwt_at(compact, public_keys, now)
+}
+
+/// Independent RS256 Snowflake SQL API JWT verifier evaluated at explicit UTC second `now`.
+pub(super) fn verify_keypair_jwt_at(
+    compact: &str,
+    public_keys: &BTreeMap<(String, String), Vec<u8>>,
+    now: u64,
+) -> Option<VerifiedKeyPairJwt> {
+    const MAX_LIFETIME_SECS: u64 = 3600;
+    const CLOCK_SKEW_SECS: u64 = 60;
+
+    let mut segments = compact.split('.');
+    let header_b64 = segments.next()?;
+    let payload_b64 = segments.next()?;
+    let signature_b64 = segments.next()?;
+    if segments.next().is_some() {
+        return None;
+    }
+    let header_bytes = BASE64_URL.decode(header_b64).ok()?;
+    let payload_bytes = BASE64_URL.decode(payload_b64).ok()?;
+    let signature_bytes = BASE64_URL.decode(signature_b64).ok()?;
+
+    let header: JwtHeader = serde_json::from_slice(&header_bytes).ok()?;
+    if header.alg != "RS256" {
+        return None;
+    }
+    if let Some(typ) = header.typ.as_deref()
+        && typ != "JWT"
+    {
+        return None;
+    }
+
+    let claims: JwtClaims = serde_json::from_slice(&payload_bytes).ok()?;
+    let lifetime = claims.exp.checked_sub(claims.iat)?;
+    if lifetime == 0 || lifetime > MAX_LIFETIME_SECS {
+        return None;
+    }
+    let max_iat = now.checked_add(CLOCK_SKEW_SECS)?;
+    if claims.iat > max_iat || claims.exp <= now {
+        return None;
+    }
+
+    let expected_prefix = format!("{}.SHA256:", claims.sub);
+    let fingerprint = claims.iss.strip_prefix(&expected_prefix)?.to_owned();
+    let spki_der = public_keys.get(&(claims.sub.clone(), fingerprint.clone()))?;
+
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, spki_der)
+        .verify(signing_input.as_bytes(), &signature_bytes)
+        .ok()?;
+
+    Some(VerifiedKeyPairJwt {
+        algorithm: header.alg,
+        issuer: claims.iss,
+        subject: claims.sub,
+        fingerprint,
+        issued_at: claims.iat,
+        expires_at: claims.exp,
+    })
+}
+
 /// Snowflake's answer to a token it does not accept.
 fn refused_sign_in() -> Response<Full<Bytes>> {
     let refusal = serde_json::json!({
@@ -938,6 +1208,24 @@ fn refused_sign_in() -> Response<Full<Bytes>> {
         "message": "Invalid OAuth access token.",
     });
     json_answer(StatusCode::UNAUTHORIZED, &refusal).map(Full::new)
+}
+
+/// Snowflake's answer to a key-pair JWT it does not accept.
+fn refused_jwt_sign_in() -> Response<Full<Bytes>> {
+    let refusal = serde_json::json!({
+        "code": "390144",
+        "message": "JWT token is invalid.",
+    });
+    json_answer(StatusCode::UNAUTHORIZED, &refusal).map(Full::new)
+}
+
+/// Snowflake's answer when the authenticated user lacks the requested role/table grant.
+fn refused_grant() -> Response<Full<Bytes>> {
+    let refusal = serde_json::json!({
+        "code": "390186",
+        "message": "Role is not granted to user.",
+    });
+    json_answer(StatusCode::FORBIDDEN, &refusal).map(Full::new)
 }
 
 /// What a client is told when the local service gave no answer, which only a broken test

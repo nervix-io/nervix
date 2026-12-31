@@ -109,9 +109,14 @@ done
 cmp -s "${identity}/tokens/first" "${identity}/version-1/pat" || fail 'version 1 lacks the first token'
 cmp -s "${identity}/tokens/second" "${identity}/version-2/pat" || fail 'version 2 lacks the second token'
 ! cmp -s "${identity}/tokens/first" "${identity}/tokens/second" || fail 'both tokens are the same'
-[[ "$(stat -c %a "${identity}" "${identity}/front-key.pem" "${identity}/tokens/first" | tr '\n' ' ')" == '700 600 600 ' ]] \
+cmp -s "${identity}/keys/first.p8" "${identity}/version-1/writer.p8" || fail 'version 1 lacks the first signing key'
+cmp -s "${identity}/keys/second.p8" "${identity}/version-2/writer.p8" || fail 'version 2 lacks the second signing key'
+! cmp -s "${identity}/keys/first.p8" "${identity}/keys/second.p8" || fail 'both signing keys are the same'
+[[ -s "${identity}/keys/first.spki.der" && -s "${identity}/keys/second.spki.der" ]] \
+    || fail 'public SPKI DER keys are missing'
+[[ "$(stat -c %a "${identity}" "${identity}/front-key.pem" "${identity}/tokens/first" "${identity}/keys/first.p8" | tr '\n' ' ')" == '700 600 600 600 ' ]] \
     || fail 'a secret of the run is readable for other users'
-[[ "$(stat -c %a "${identity}/version-1" "${identity}/version-1/pat" | tr '\n' ' ')" == '755 644 ' ]] \
+[[ "$(stat -c %a "${identity}/version-1" "${identity}/version-1/pat" "${identity}/version-1/writer.p8" | tr '\n' ' ')" == '755 644 644 ' ]] \
     || fail 'the CLI container could not read the files it uploads'
 [[ "$(tr '\n' ' ' <"${identity}/control/accepted-tokens")" == 'first second ' ]] || fail 'a token is not accepted'
 snowflake_appends_front_begin break-answers
