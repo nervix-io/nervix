@@ -1,7 +1,8 @@
 //! Public writer scenarios with an independent, scoped Elasticsearch reader.
 //!
 //! Layer: test harness.
-//! - **Owns.** The provisioned index, writer resource, controlled HTTPS replies and readback.
+//! - **Owns.** The provisioned Elasticsearch target, writer resource, controlled HTTPS replies
+//!   and readback.
 //! - **Depends on.** The scenario world and secured Elasticsearch dependency fixture.
 //! - **Must not know.** Nervix's document encoding, outcome parser or acknowledgement bookkeeping.
 
@@ -18,10 +19,12 @@ use std::{
     fmt,
     io::{self, Write as _},
     path::PathBuf,
+    time::Duration,
 };
 
 use cucumber::{gherkin::Step, given, then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_primitives::{sync::oneshot, time::timeout};
 use nervix_test_environment::elasticsearch::{
     ApiKey, Fixture, OpenScope, RestClient,
     peer::{DelayStage, FaultProxy, ProxyAction, ReplyTime},
@@ -31,34 +34,92 @@ use serde_json::{Value, json};
 
 use crate::{ScenarioWorld, docstring, initialize_scenario_identity, scenario_fixture_root};
 
-pub(super) struct ElasticsearchIndex {
+pub(super) struct ElasticsearchEmission {
     fixture: Fixture,
     scope: OpenScope,
     original_writer: ApiKey,
-    index: String,
+    target: String,
     proxy: FaultProxy,
     reader: RestClient,
+    held_bulk: Option<HeldBulk>,
 }
 
-impl fmt::Debug for ElasticsearchIndex {
+struct HeldBulk {
+    received: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+}
+
+enum TargetKind {
+    Index,
+    DataStream,
+}
+
+impl fmt::Debug for ElasticsearchEmission {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("ElasticsearchIndex")
-            .field("index", &self.index)
+            .debug_struct("ElasticsearchEmission")
+            .field("target", &self.target)
             .finish_non_exhaustive()
     }
 }
 
-impl ElasticsearchIndex {
+impl ElasticsearchEmission {
     pub(super) async fn close(self) -> io::Result<()> {
         let proxy_outcome = self.proxy.close().await;
         let scope_outcome = self.scope.close().await;
         proxy_outcome.and(scope_outcome)
     }
+
+    async fn hold_next_bulk(
+        &mut self,
+        action: impl FnOnce(oneshot::Sender<()>, oneshot::Receiver<()>) -> ProxyAction,
+    ) {
+        assert!(self.held_bulk.is_none(), "only one bulk is held at a time");
+        let (received, reached) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        self.proxy
+            .script_next_bulk(action(received, released))
+            .await;
+        self.held_bulk = Some(HeldBulk {
+            received: reached,
+            release,
+        });
+    }
 }
 
 #[given("an Elasticsearch index and its scoped writer resource are ready")]
 async fn given_elasticsearch_index(world: &mut ScenarioWorld) {
+    provision_elasticsearch_target(world, TargetKind::Index).await;
+}
+
+#[given("an Elasticsearch data stream and its scoped writer resource are ready")]
+async fn given_elasticsearch_data_stream(world: &mut ScenarioWorld) {
+    provision_elasticsearch_target(world, TargetKind::DataStream).await;
+}
+
+#[given("the Elasticsearch stream write index has an unassigned replica")]
+async fn given_elasticsearch_write_index_has_an_unassigned_replica(world: &mut ScenarioWorld) {
+    let fixture = world
+        .elasticsearch_emission
+        .as_ref()
+        .assured("the test provisioned an Elasticsearch data stream");
+    let scope = fixture.scope.scope();
+    let description = scope
+        .describe_data_stream(&fixture.target)
+        .await
+        .assured("the fixture reads the provisioned data stream");
+    let index = description["data_streams"][0]["indices"]
+        .as_array()
+        .and_then(|indices| indices.last())
+        .and_then(|index| index["index_name"].as_str())
+        .assured("the fixture identifies the current write index");
+    scope
+        .set_index_replicas(index, 1)
+        .await
+        .assured("the one-node fixture leaves one replica unassigned");
+}
+
+async fn provision_elasticsearch_target(world: &mut ScenarioWorld, kind: TargetKind) {
     initialize_scenario_identity(world);
     let (fixture, proxy) = world
         .dependencies
@@ -67,24 +128,42 @@ async fn given_elasticsearch_index(world: &mut ScenarioWorld) {
         .assured("the pinned, secured Elasticsearch dependency and its HTTPS proxy start");
     let authority = proxy.authority().to_vec();
     let scope = fixture.open_scope();
-    let index = scope.scope().index_name("readings");
-    scope
-        .scope()
-        .create_index(
-            &index,
-            json!({"number_of_replicas": 1}),
-            json!({"device": {"type": "keyword"}, "reading": {"type": "long"}}),
-        )
-        .await
-        .assured("the operator provisions the index before the graph starts");
+    let properties = json!({"device": {"type": "keyword"}, "reading": {"type": "long"}});
+    let target = match kind {
+        TargetKind::Index => {
+            let index = scope.scope().index_name("readings");
+            scope
+                .scope()
+                .create_index(&index, json!({"number_of_replicas": 1}), properties)
+                .await
+                .assured("the operator provisions the index before the graph starts");
+            world
+                .placeholders
+                .insert("es_index".to_owned(), index.clone());
+            index
+        }
+        TargetKind::DataStream => {
+            let stream = scope.scope().data_stream_name("readings");
+            let template = scope.scope().template_name("readings");
+            scope
+                .scope()
+                .create_data_stream(&stream, &template, properties)
+                .await
+                .assured("the operator provisions a standard stream before the graph starts");
+            world
+                .placeholders
+                .insert("es_stream".to_owned(), stream.clone());
+            stream
+        }
+    };
     let writer = scope
         .scope()
-        .create_writer_api_key(&[&index])
+        .create_writer_api_key(&[&target])
         .await
         .assured("the fixture grants the writer only its index privileges");
     let reader_key = scope
         .scope()
-        .create_reader_api_key(&[&index])
+        .create_reader_api_key(&[&target])
         .await
         .assured("the fixture grants an independent reader only its index privileges");
     let reader = fixture
@@ -99,17 +178,15 @@ async fn given_elasticsearch_index(world: &mut ScenarioWorld) {
         .insert("es_identity".to_owned(), directory.display().to_string());
     world
         .placeholders
-        .insert("es_index".to_owned(), index.clone());
-    world
-        .placeholders
         .insert("es_origin".to_owned(), proxy.origin().to_string());
-    world.elasticsearch_emission = Some(ElasticsearchIndex {
+    world.elasticsearch_emission = Some(ElasticsearchEmission {
         fixture,
         scope,
         original_writer: writer,
-        index,
+        target,
         proxy,
         reader,
+        held_bulk: None,
     });
 }
 
@@ -141,7 +218,7 @@ async fn when_elasticsearch_replacements_are_prepared(world: &mut ScenarioWorld)
     let replacement = index
         .scope
         .scope()
-        .create_writer_api_key(&[&index.index])
+        .create_writer_api_key(&[&index.target])
         .await
         .assured("the replacement keeps exactly the original writer privileges");
     let authority = index.proxy.authority().to_vec();
@@ -224,7 +301,72 @@ async fn when_elasticsearch_refuses_before_processing(world: &mut ScenarioWorld)
         .await;
 }
 
-#[then("the Elasticsearch index contains exactly these documents")]
+#[when("the next Elasticsearch bulk request waits before forwarding")]
+async fn when_elasticsearch_bulk_waits_before_forwarding(world: &mut ScenarioWorld) {
+    world
+        .elasticsearch_emission
+        .as_mut()
+        .assured("the test provisioned an Elasticsearch data stream")
+        .hold_next_bulk(|received, release| ProxyAction::Delay {
+            stage: DelayStage::BeforeForward,
+            timing: ReplyTime::OnRelease(release),
+            received: Some(received),
+        })
+        .await;
+}
+
+#[when("the next Elasticsearch bulk reply waits after forwarding")]
+async fn when_elasticsearch_bulk_reply_waits_after_forwarding(world: &mut ScenarioWorld) {
+    world
+        .elasticsearch_emission
+        .as_mut()
+        .assured("the test provisioned an Elasticsearch data stream")
+        .hold_next_bulk(|received, release| ProxyAction::Delay {
+            stage: DelayStage::AfterForward,
+            timing: ReplyTime::OnRelease(release),
+            received: Some(received),
+        })
+        .await;
+}
+
+#[when("the next Elasticsearch bulk reply will be lost after Elasticsearch accepts the write")]
+async fn when_elasticsearch_bulk_reply_is_lost_after_acceptance(world: &mut ScenarioWorld) {
+    world
+        .elasticsearch_emission
+        .as_mut()
+        .assured("the test provisioned an Elasticsearch data stream")
+        .hold_next_bulk(|accepted, release| ProxyAction::DropAfterAcceptance {
+            accepted,
+            release_drop: Some(release),
+        })
+        .await;
+}
+
+#[when("the Elasticsearch data stream rolls over while that bulk is waiting")]
+async fn when_elasticsearch_rolls_over_during_bulk(world: &mut ScenarioWorld) {
+    let fixture = world
+        .elasticsearch_emission
+        .as_mut()
+        .assured("the test provisioned an Elasticsearch data stream");
+    let held = fixture.held_bulk.take().assured("one bulk is waiting");
+    timeout(Duration::from_secs(30), held.received)
+        .await
+        .assured("the controlled proxy reached the chosen point in the bulk exchange")
+        .assured("the proxy notified the test before releasing the bulk");
+    let rollover = fixture
+        .scope
+        .scope()
+        .rollover_data_stream(&fixture.target)
+        .await
+        .assured("the fixture administrator can roll over the stream");
+    assert_eq!(rollover["rolled_over"], Value::Bool(true));
+    assert_ne!(rollover["old_index"], rollover["new_index"]);
+    held.release
+        .send(())
+        .assured("the bulk exchange is still waiting for rollover");
+}
+
+#[then(regex = r"^the Elasticsearch (?:index|data stream) contains exactly these documents$")]
 async fn then_elasticsearch_documents(world: &mut ScenarioWorld, #[step] step: &Step) {
     let expected: Vec<Value> = serde_json::from_str(docstring(step))
         .assured("expected Elasticsearch documents are an array of objects");
@@ -235,12 +377,12 @@ async fn then_elasticsearch_documents(world: &mut ScenarioWorld, #[step] step: &
     fixture
         .scope
         .scope()
-        .refresh(&fixture.index)
+        .refresh(&fixture.target)
         .await
         .assured("the test can refresh its index");
     let response: Value = fixture
         .reader
-        .request(Method::POST, &[&fixture.index, "_search"])
+        .request(Method::POST, &[&fixture.target, "_search"])
         .json(&json!({"size": 32, "track_total_hits": true, "sort": ["reading"]}))
         .send()
         .await
@@ -274,7 +416,7 @@ async fn then_elasticsearch_create_attempts(world: &mut ScenarioWorld, #[step] s
                 .path_and_query
                 .split('?')
                 .next()
-                .is_some_and(|path| path == format!("/{}/_bulk", fixture.index))
+                .is_some_and(|path| path == format!("/{}/_bulk", fixture.target))
         {
             continue;
         }

@@ -625,9 +625,9 @@ fn validate_emitter_value_keys(
     identifier: &ModelName,
     emitter: &CreateEmitter,
 ) -> error_stack::Result<(), RegistryError> {
-    if emitter.connector.mapped_value_types().is_none() {
+    let Some(types) = emitter.connector.mapped_value_types() else {
         return Ok(());
-    }
+    };
     let mappings = emitter.connector.value_mappings();
     let invalid = |issue| {
         Report::new(RegistryError::InvalidConnectorDeclaration {
@@ -659,9 +659,16 @@ fn validate_emitter_value_keys(
                 key: mapping.column.clone(),
             }));
         }
-        if !keys.insert(&mapping.column) {
+        if !keys.insert(mapping.column.as_str()) {
             return Err(invalid(ConnectorDeclarationIssue::DuplicateValue {
                 key: mapping.column.clone(),
+            }));
+        }
+    }
+    for required in types.required_document_values() {
+        if !keys.contains(required.key) {
+            return Err(invalid(ConnectorDeclarationIssue::MissingRequiredValue {
+                key: required.key,
             }));
         }
     }
@@ -784,7 +791,7 @@ pub(in crate::registry) fn validate_direct_value_mappings(
             })?;
         let store = match types {
             nervix_models::MappedValueTypes::Columns(encodings) => Some(encodings),
-            nervix_models::MappedValueTypes::Document(encodings)
+            nervix_models::MappedValueTypes::Document { encodings, .. }
                 if mapping.section == nervix_models::MappedValueSection::Values =>
             {
                 Some(encodings)
@@ -848,6 +855,17 @@ pub(in crate::registry) fn validate_direct_value_mappings(
                 expected,
                 actual: field.data_type.clone(),
             }));
+        }
+        if field.nullable && mapping.section == nervix_models::MappedValueSection::Values {
+            let required = types.required_document_values();
+            if let Some(field) = required
+                .iter()
+                .find(|field| field.key == mapping.mapping.column)
+            {
+                return Err(invalid(ConnectorDeclarationIssue::NullableDocumentValue {
+                    key: field.key,
+                }));
+            }
         }
         if mapping.section == nervix_models::MappedValueSection::DocumentId {
             if field.nullable {

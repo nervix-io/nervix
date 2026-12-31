@@ -220,6 +220,7 @@ enum ChoiceTarget : ubyte {
   PlacementMember,
   EmitterElasticsearchIndexReference,
   EmitterBigQueryTableReference,
+  EmitterElasticsearchDataStreamReference,
 }
 
 enum DomainPaceChoice : ubyte {
