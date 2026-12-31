@@ -160,11 +160,27 @@ pub struct PartitionCatalogKey {
     pub key: nervix_models::RemoteBranchKey,
 }
 
-/// One page of a catalog shard: the keys one holding unit holds that the current count places in
-/// the claimant, in fingerprint order.
+/// Whether a cataloged key can still be released from its holder. A locally saved removal remains
+/// listed until the holder's assigned replicas save it, so a restored claimant can finish the
+/// confirmation without trying to take the holder's already removed copy.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PartitionCatalogStatus {
+    Claimable,
+    AwaitingReplicaRemoval,
+}
+
+/// One key of a holder's catalog, with the state of its copy on that holder.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct PartitionCatalogEntry {
+    pub key: PartitionCatalogKey,
+    pub status: PartitionCatalogStatus,
+}
+
+/// One page of a catalog shard: the keys one holding unit still counts that the current count
+/// places in the claimant, in fingerprint order.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct PartitionCatalogShard {
-    pub keys: Vec<PartitionCatalogKey>,
+    pub keys: Vec<PartitionCatalogEntry>,
     /// Present when the shard continues after this page.
     pub next: Option<BranchKeyFingerprint>,
 }
@@ -175,6 +191,16 @@ pub struct UnitPartitionHoldings {
     pub entity: NodeRef,
     pub unit: Unit,
     pub counts: UnitPartitionCounts,
+}
+
+/// How far a holder must save a forgotten key before answering its claimant.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PartitionForgetConfirmation {
+    /// The holder stored the removal locally so an older input can continue. Its published
+    /// holdings still name the key until its assigned replicas confirm the removal.
+    Stored,
+    /// The holder and every assigned replica stored the removal, so the transition can settle.
+    Replicated,
 }
 
 /// Whether a claimant unit has taken over a key that a moved holding unit still restored.
@@ -212,12 +238,13 @@ pub enum PartitionTransitionRequest {
         time: PartitionReleaseTime,
     },
     /// Forget keys at their holding unit, once the claimant has stored what it installed of each.
-    /// The holder confirms all of them at once, and only when its own node has stored that it
-    /// gave them away, so no restart of it brings back a key whose forget it confirmed. One save
-    /// there can serve every key of a request, which is why a request can name several.
+    /// One save there can serve every key of a request, which is why a request can name several.
+    /// The confirmation says whether an older input may continue after the local save or the
+    /// claimant must wait until the holder's replicas also save the removal.
     Forget {
         subject: PartitionClaimSubject,
         keys: Vec<PartitionCatalogKey>,
+        confirmation: PartitionForgetConfirmation,
     },
     /// The keys one holding unit holds that land in the claimant's unit, after the cursor a
     /// previous page returned.
@@ -680,6 +707,12 @@ mod properties {
                 PartitionTransitionRequest::Forget {
                     subject: self.subject(),
                     keys: self.named_keys(),
+                    confirmation: PartitionForgetConfirmation::Replicated,
+                },
+                PartitionTransitionRequest::Forget {
+                    subject: self.subject(),
+                    keys: self.named_keys(),
+                    confirmation: PartitionForgetConfirmation::Stored,
                 },
                 PartitionTransitionRequest::CatalogShard {
                     subject: self.subject(),
@@ -818,7 +851,27 @@ mod properties {
                 )),
                 Ok(PartitionTransitionAnswer::CatalogShard(
                     PartitionCatalogShard {
-                        keys: self.named_keys(),
+                        keys: self
+                            .named_keys()
+                            .into_iter()
+                            .map(|key| PartitionCatalogEntry {
+                                key,
+                                status: PartitionCatalogStatus::Claimable,
+                            })
+                            .collect(),
+                        next,
+                    },
+                )),
+                Ok(PartitionTransitionAnswer::CatalogShard(
+                    PartitionCatalogShard {
+                        keys: self
+                            .named_keys()
+                            .into_iter()
+                            .map(|key| PartitionCatalogEntry {
+                                key,
+                                status: PartitionCatalogStatus::AwaitingReplicaRemoval,
+                            })
+                            .collect(),
                         next,
                     },
                 )),

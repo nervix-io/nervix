@@ -158,9 +158,9 @@ Feature: The parametrization vocabulary on one revision
       """
       RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'beta' };
       """
-    Then within "30s" SHOW WASM PROCESSOR "counting_guest" STATE on the leader node contains
+    Then within "30s" SHOW WASM PROCESSOR "counting_guest" STATE header on the leader node contains
       """
-      state reset: READY, branch, generation 2
+      "branch.tenant":"beta","state.branch_fingerprint":"a55dd7bc3c92ed26aff8b1647f0451bd90f8b8e5ea415e490fba33d1c5a19cb9","state.generation":2
       """
     When these Plexus commands are executed on the leader node
       """

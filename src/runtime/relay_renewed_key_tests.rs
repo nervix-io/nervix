@@ -445,6 +445,7 @@ async fn a_third_partition_cannot_take_or_forget_a_row_that_belongs_to_the_secon
                 claimant: third_subject.claimant,
                 step: RowHolderStep::Forget {
                     keys: vec![PartitionCatalogKey::from(&former.alpha)],
+                    confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
                     reply,
                 },
             })

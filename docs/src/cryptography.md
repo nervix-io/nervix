@@ -42,8 +42,9 @@ owns:
 - key wrapping, AES-256 KW of NIST SP 800-38F (RFC 3394), for 256-bit data keys;
 - keyed lookup tags, full-width HMAC-SHA-256;
 - fixed-width secrets, held in one heap cell, compared in constant time and cleared when dropped;
-- signing: ECDSA P-256/SHA-256 with its key ownership, ML-DSA-65 JWS, and the Ed25519 signature NATS
-  authentication needs;
+- signing: ECDSA P-256/SHA-256 with its key ownership, ML-DSA-65 JWS, RS256 JWT signing with
+  unencrypted PKCS#8 PEM RSA keys (>= 2048 bits) and DER SubjectPublicKeyInfo SHA-256
+  fingerprints, and the Ed25519 signature NATS authentication needs;
 - the linked module's runtime status.
 
 Two crates beside it complete the boundary without implementing cryptography.
@@ -96,6 +97,7 @@ it runs in an image with no configuration.
 | Digest comparison | `nervix_crypto::digest::equal` compares equal-width digest arrays through AWS-LC's constant-time comparison. |
 | ECDSA signatures and keys | `nervix_crypto::ecdsa` owns P-256/SHA-256 fixed `r‖s` signing and verification, PKCS#8 v1 key generation/import/export, and uncompressed public-point coordinates. |
 | ML-DSA-65 keys and JWS documents | `nervix_crypto::ml_dsa` owns AWS-LC key generation and import for cluster identity. `nervix_crypto::jws` owns the maintained JWS library's AWS-LC provider, RFC 9964 signatures and SHA-256 public-key thumbprints. The [licensing protocol](./licensing-protocol.md) owns the documents it signs. |
+| RSA PKCS#8 keys and RS256 JWTs | `nervix_crypto::rsa` owns unencrypted PKCS#8 PEM RSA key loading (>= 2048 bits, bounded to 16 KiB), DER SubjectPublicKeyInfo SHA-256 fingerprinting, and RS256 JWT signing and verification through the maintained `jsonwebtoken` AWS-LC provider. The Snowflake connector owns Snowflake claim policy (`iss`, `sub`, `iat`, `exp`). |
 | Backend status | `nervix_crypto::provider` reports the linked AWS-LC module's runtime FIPS status as `ModuleMode` and its version string, independently of TLS algorithm selection, and in a FIPS build verifies its approved mode, integrity test, self-tests and version. |
 | Secure randomness | `nervix_crypto::random` obtains bytes and unsigned 64-bit values from AWS-LC's operating-system-seeded generator, for interconnect entropy, password salts and the cluster identity's UID. |
 | Password derivation | `nervix_crypto::password` uses AWS-LC PBKDF2-HMAC-SHA-512 and its constant-time verifier, only with the iteration count, salt and password lengths the FIPS module approves. |
@@ -1229,7 +1231,7 @@ Its evidence:
 
 | Claim | Evidence |
 | --- | --- |
-| The boundary's digests, randomness, providers, signing and module status | `just test-crypto`, including the interconnect provider's exact approved members and order; `just test-signature-vectors` with the NIST CAVP P-256 vectors and the cross-build vectors both builds verify, and `just test-signature-vectors fips` on the FIPS module; the registered `crypto-*` properties through `just test-crypto-properties` |
+| The boundary's digests, randomness, providers, signing and module status | `just test-crypto`, including the interconnect provider's exact approved members and order; `just test-signature-vectors` with the NIST CAVP P-256 vectors, the RSA-2048 SPKI/RS256 vector and the cross-build vectors both builds verify, and `just test-signature-vectors fips` on the FIPS module; the registered `crypto-*` properties (including `crypto-rsa-pkcs8-malformed` and `crypto-rsa-spki-rs256-claims`) through `just test-crypto-properties` |
 | AES-256-GCM, key wrapping, HMAC-SHA-256 and SP 800-108 derivation | `just test-crypto symmetric`: GCM test cases 13 to 16 of McGrew and Viega, RFC 3394 section 4.6, RFC 4231 cases 1 and 2, and NIST ACVP KDF-1.0 counter-mode HMAC-SHA2-256 cases 1283 and 1291, which a random-nonce sealer's opening also reads; the `crypto-aes256-gcm`, `crypto-aes256-gcm-random-nonce`, `crypto-aes256-key-wrap` and `crypto-kbkdf-hmac` properties |
 | Sealed state inspection continuations | The continuation codec's owner tests, the `state-inspection-sealed-continuation` and `state-inspection-sealed-continuation-malformed` properties, the Shuttle check of a rotation while tokens are sealed and opened, and `tests/features/runtime/state_inspection_continuations.feature` on one and three nodes, which also finds the secret in no command output, metric or backup archive |
 | The storage key provider | `just test-storage-keys`, the `storage-keys-*` properties, the Shuttle check `just test-shuttle-package nervix-storage-keys` runs, and `tests/features/cluster/storage_keys.feature` on one and three nodes |

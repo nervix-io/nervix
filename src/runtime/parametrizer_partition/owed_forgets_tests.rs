@@ -24,9 +24,12 @@ use nervix_primitives::time::timeout;
 use super::super::{
     replica_confirmation_tests::{REPLICA, scheduled_with_copies},
     tests::at,
-    transition_tests::{HANG_GUARD, KeyToMove, TestNode, inherited, inherited_tenant, scheduled},
+    transition_tests::{
+        HANG_GUARD, KeyToMove, TestNode, by_tenant, inherited, inherited_tenant, scheduled,
+    },
     *,
 };
+use crate::runtime::test_fixtures::domain;
 
 /// The epoch that begins when the topic of `epoch`'s partitions changes again, to `partitions`
 /// partitions, before the change of `epoch` has ended.
@@ -204,6 +207,32 @@ async fn a_branch_that_an_older_record_took_back_goes_on_in_one_partition() {
         "the forget is for the branch that went back"
     );
     assert_eq!(node.pending(&epoch), 0, "neither branch is left to move");
+    node.replica_stored_registry(REPLICA, moving.claimant);
+    node.take_keys_over(moving.claimant).await;
+    node.take_keys_over(moving.holder).await;
+    let mut changes = node.runtime.inner.partition_holdings.subscribe();
+    let settled = timeout(HANG_GUARD, async {
+        loop {
+            {
+                let _seen = changes.borrow_and_update();
+            }
+            if node.pending(&epoch) == 0 {
+                break;
+            }
+            changes
+                .changed()
+                .await
+                .assured("the runtime still publishes partition holdings");
+        }
+    })
+    .await;
+    let holdings =
+        node.runtime
+            .partition_transition_holdings(&domain("default"), &by_tenant(), epoch.number);
+    assert!(
+        settled.is_ok(),
+        "the confirmed removal lets the transition settle: {holdings:?}"
+    );
 }
 
 /// A claim can end early and the topic grow again before the partition makes up for it. It takes the
@@ -239,6 +268,7 @@ async fn a_branch_given_for_a_record_of_an_earlier_change_goes_on_where_the_next
         .await
         .assured("the partition that has the branch gives it on");
     assert_eq!(goes_on, released, "the branch goes on");
+    node.take_keys_over(Unit::partition(9)).await;
     assert!(!node.holds(first.claimant, &next).await);
     assert_eq!(node.pending(&epoch), 0, "the branch is where it belongs");
 }

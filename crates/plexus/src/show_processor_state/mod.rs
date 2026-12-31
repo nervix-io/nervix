@@ -14,10 +14,7 @@
 
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
-use nervix_models::{
-    FieldName, ShowProcessorState, ShowWasmProcessorState, StateInspectedProcessor,
-    StateTableTarget,
-};
+use nervix_models::{FieldName, ShowProcessorState, StateInspectedProcessor, StateTableTarget};
 
 use crate::{
     lexer::{Identifier, Token},
@@ -26,12 +23,10 @@ use crate::{
         inferencer_ref, into_parse_error, kw, kw_phrase2, lex_input, reorderer_ref, suggest_from,
         wasm_processor_ref, window_processor_ref,
     },
-    state_inspection_clauses::{
-        state_table_clauses, state_table_ref, wasm_state_inspection_clauses,
-    },
+    state_inspection_clauses::{state_table_clauses, state_table_ref},
 };
 
-fn inspected_processor<'src>()
+fn changeable_inspected_processor<'src>()
 -> impl Parser<'src, &'src [Token], StateInspectedProcessor, extra::Err<ParseError<'src>>> + Clone {
     choice((
         kw(Identifier::Inferencer)
@@ -52,11 +47,27 @@ fn inspected_processor<'src>()
     ))
 }
 
-/// `<kind> <name> STATE`: the stateful processor one of whose state tables a statement reads or
-/// changes.
+fn inspected_processor<'src>()
+-> impl Parser<'src, &'src [Token], StateInspectedProcessor, extra::Err<ParseError<'src>>> + Clone {
+    choice((
+        changeable_inspected_processor(),
+        kw_phrase2(Identifier::Wasm, Identifier::Processor)
+            .ignore_then(wasm_processor_ref())
+            .map(StateInspectedProcessor::WasmProcessor),
+    ))
+}
+
+/// `<kind> <name> STATE`: the stateful processor one of whose state tables a read statement names.
 pub(crate) fn processor_state_head<'src>()
 -> impl Parser<'src, &'src [Token], StateInspectedProcessor, extra::Err<ParseError<'src>>> + Clone {
     inspected_processor().then_ignore(kw(Identifier::State))
+}
+
+/// `<kind> <name> STATE`: the stateful processor one of whose state tables a change statement
+/// (`DELETE`/`UPDATE`) names. WASM processor changes are added in State Tables 08.
+pub(crate) fn changeable_processor_state_head<'src>()
+-> impl Parser<'src, &'src [Token], StateInspectedProcessor, extra::Err<ParseError<'src>>> + Clone {
+    changeable_inspected_processor().then_ignore(kw(Identifier::State))
 }
 
 pub fn show_processor_state_parser<'src>()
@@ -116,52 +127,6 @@ pub fn suggest_show_processor_state(input: &str, cursor: usize) -> Vec<String> {
     suggest_from!(input, cursor, show_processor_state_parser())
 }
 
-pub fn show_wasm_processor_state_parser<'src>()
--> impl Parser<'src, &'src [Token], ShowWasmProcessorState, extra::Err<ParseError<'src>>> + Clone {
-    kw(Identifier::Show)
-        .ignore_then(kw_phrase2(Identifier::Wasm, Identifier::Processor))
-        .ignore_then(wasm_processor_ref())
-        .then_ignore(kw(Identifier::State))
-        .then(wasm_state_inspection_clauses())
-        .map(|(processor, clauses)| ShowWasmProcessorState {
-            processor,
-            selection: clauses.selection,
-            page: clauses.page,
-            format: clauses.format,
-        })
-}
-
-pub fn parse_show_wasm_processor_state_tokens(
-    tokens: &[Token],
-) -> Result<ShowWasmProcessorState, Vec<ParseError<'_>>> {
-    let out = show_wasm_processor_state_parser()
-        .then_ignore(end())
-        .parse(tokens);
-    if out.has_errors() {
-        Err(out.into_errors())
-    } else {
-        Ok(out
-            .into_output()
-            .verified("has_errors returned false above, so this parse produced output"))
-    }
-}
-
-pub fn parse_show_wasm_processor_state(
-    input: &str,
-) -> error_stack::Result<ShowWasmProcessorState, ParseFromSourceError> {
-    let LexedInput {
-        source,
-        spanned_tokens,
-        tokens,
-    } = lex_input(input)?;
-    parse_show_wasm_processor_state_tokens(&tokens)
-        .map_err(|errs| into_parse_error(source, &spanned_tokens, input.len(), errs))
-}
-
-pub fn suggest_show_wasm_processor_state(input: &str, cursor: usize) -> Vec<String> {
-    suggest_from!(input, cursor, show_wasm_processor_state_parser())
-}
-
 #[cfg(test)]
 mod tests {
     use meticulous::ResultExt as _;
@@ -194,6 +159,12 @@ mod tests {
                 "accumulators",
                 "window_processor",
             ),
+            ("SHOW WASM PROCESSOR held STATE", "header", "wasm_processor"),
+            (
+                "SHOW WASM PROCESSOR held STATE",
+                "profiles",
+                "wasm_processor",
+            ),
         ] {
             for condition in [
                 "partition = 3",
@@ -223,6 +194,9 @@ mod tests {
                         assert_eq!(name.as_str(), "held");
                     }
                     (StateInspectedProcessor::WindowProcessor(name), "window_processor") => {
+                        assert_eq!(name.as_str(), "held");
+                    }
+                    (StateInspectedProcessor::WasmProcessor(name), "wasm_processor") => {
                         assert_eq!(name.as_str(), "held");
                     }
                     (other, _) => panic!("the head names its kind: {other:?}"),
@@ -349,101 +323,73 @@ mod tests {
 #[cfg(test)]
 mod wasm_state_tests {
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_models::{StateBranchSelection, Statement, WasmStateInspectionFormat};
+    use nervix_models::{InspectionFormat, StateInspectedProcessor, Statement};
 
-    use super::{parse_show_wasm_processor_state, suggest_show_wasm_processor_state};
+    use super::{parse_show_processor_state, suggest_show_processor_state};
     use crate::statement::{parse_statement, suggest_statement};
 
     #[test]
-    fn wasm_state_read_uses_json_lines_for_machine_output() {
-        let text = "SHOW WASM PROCESSOR counting_guest STATE FORMAT JSONL;";
-        let statement = parse_statement(text).assured("JSONL selects streamed JSON records");
+    fn wasm_state_read_uses_unified_table_clauses_and_refuses_legacy_for_and_jsonl() {
+        let text = "SHOW WASM PROCESSOR counting_guest STATE profiles WHERE branch.user_id = 102 \
+                    LIMIT 2 AFTER 'opaque-position' FORMAT JSON;";
+        let statement = parse_statement(text).assured("unified table read parses");
+        let Statement::ShowProcessorState(show) = &statement else {
+            panic!("a WASM processor state read");
+        };
         assert_eq!(
-            statement.to_canonical_plexus().assured("typed statement"),
-            text
+            show.processor,
+            StateInspectedProcessor::WasmProcessor(
+                nervix_models::WasmProcessorName::parse("counting_guest").assured("valid name")
+            )
         );
-        let format_position = "SHOW WASM PROCESSOR counting_guest STATE FORMAT ";
-        assert!(
-            suggest_statement(format_position, format_position.len()).contains(&"JSONL".to_owned())
+        assert_eq!(show.table.as_str(), "profiles");
+        assert!(show.where_clause.is_some());
+        assert_eq!(show.format, InspectionFormat::Json);
+        let page = show.page.as_ref().assured("a page was requested");
+        assert_eq!(page.limit.get(), 2);
+        assert_eq!(page.after.as_deref(), Some("opaque-position"));
+        let canonical = statement
+            .to_canonical_plexus()
+            .assured("literal clauses render");
+        assert_eq!(
+            parse_statement(&canonical).assured("canonical grammar"),
+            statement
         );
-        assert!(parse_statement("SHOW DEDUPLICATOR seen STATE FORMAT JSONL;").is_err());
-    }
 
-    #[test]
-    fn wasm_processor_state_reads_take_every_shared_clause() {
-        for selector in [
-            "FOR ALL BRANCHES",
-            "FOR UNPARAMETRIZED",
-            "FOR BRANCH KEY { tenant = 'alpha', shard = -7 }",
-        ] {
-            let text = format!(
-                "SHOW WASM PROCESSOR counting_guest STATE {selector} LIMIT 2 AFTER \
-                 'opaque-position' FORMAT JSONL;"
-            );
-            let statement =
-                parse_statement(&text).assured("the clauses are in their declared order");
-            let Statement::ShowWasmProcessorState(show) = &statement else {
-                panic!("a WASM processor state read");
-            };
-            assert_eq!(show.processor.as_str(), "counting_guest");
-            assert_eq!(show.format, WasmStateInspectionFormat::Jsonl);
-            assert!(show.selection.is_some());
-            let page = show.page.as_ref().assured("a page was requested");
-            assert_eq!(page.limit.get(), 2);
-            assert_eq!(page.after.as_deref(), Some("opaque-position"));
-            let canonical = statement
-                .to_canonical_plexus()
-                .assured("literal clauses render");
-            assert_eq!(
-                parse_statement(&canonical).assured("canonical grammar"),
-                statement
-            );
-        }
-        let show = parse_show_wasm_processor_state("show wasm processor counting_guest state;")
+        let show = parse_show_processor_state("show wasm processor counting_guest state header;")
             .assured("keywords are case insensitive");
-        assert_eq!(show.selection, None);
+        assert_eq!(show.table.as_str(), "header");
+        assert!(show.where_clause.is_none());
         assert_eq!(show.page, None);
-        assert_eq!(show.format, WasmStateInspectionFormat::Text);
-        let show = parse_show_wasm_processor_state(
-            "SHOW WASM PROCESSOR counting_guest STATE FOR UNPARAMETRIZED FORMAT TEXT;",
-        )
-        .assured("an unparametrized selection with an explicit text format");
-        assert_eq!(show.selection, Some(StateBranchSelection::Unparametrized));
-        assert_eq!(show.format, WasmStateInspectionFormat::Text);
+        assert_eq!(show.format, InspectionFormat::Text);
     }
 
     #[test]
-    fn malformed_wasm_state_reads_are_refused() {
-        for suffix in [
-            "LIMIT 0",
-            "LIMIT -1",
-            "AFTER 'position'",
-            "LIMIT 1 AFTER 3",
-            "FOR BRANCH KEY {}",
-            "FORMAT JSONL LIMIT 1",
-            "FOR UNPARAMETRIZED FOR ALL BRANCHES",
-            "FORMAT XML",
-        ] {
-            assert!(
-                parse_statement(&format!(
-                    "SHOW WASM PROCESSOR counting_guest STATE {suffix};"
-                ))
-                .is_err(),
-                "{suffix}"
-            );
-        }
+    fn malformed_and_legacy_wasm_state_reads_are_refused() {
         for statement in [
+            "SHOW WASM PROCESSOR counting_guest STATE;",
+            "SHOW WASM PROCESSOR counting_guest STATE FORMAT JSONL;",
+            "SHOW WASM PROCESSOR counting_guest STATE header FORMAT JSONL;",
+            "SHOW WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;",
+            "SHOW WASM PROCESSOR counting_guest STATE FOR UNPARAMETRIZED;",
+            "SHOW WASM PROCESSOR counting_guest STATE header FOR ALL BRANCHES;",
+            "SHOW WASM PROCESSOR counting_guest STATE header LIMIT 0;",
+            "SHOW WASM PROCESSOR counting_guest STATE header LIMIT -1;",
+            "SHOW WASM PROCESSOR counting_guest STATE header AFTER 'position';",
+            "SHOW WASM PROCESSOR counting_guest STATE header LIMIT 1 AFTER 3;",
+            "SHOW WASM PROCESSOR counting_guest STATE header FORMAT JSON LIMIT 1;",
+            "SHOW WASM PROCESSOR counting_guest STATE header FORMAT XML;",
             "SHOW WASM PROCESSOR counting_guest;",
-            "SHOW WASM PROCESSOR counting_guest MATERIALIZED STATE;",
-            "SHOW WASM counting_guest STATE;",
-            "SHOW PROCESSOR counting_guest STATE;",
+            "SHOW WASM PROCESSOR counting_guest MATERIALIZED STATE header;",
+            "SHOW WASM counting_guest STATE header;",
+            "SHOW PROCESSOR counting_guest STATE header;",
         ] {
             assert!(parse_statement(statement).is_err(), "{statement}");
         }
     }
 
     #[test]
-    fn completion_offers_the_wasm_state_head_and_its_clauses_without_leakage() {
+    fn completion_offers_the_wasm_state_head_and_table_clauses_without_leakage() {
         let head = suggest_statement("SHOW ", "SHOW ".len());
         assert!(
             head.iter().any(|item| item == "WASM PROCESSOR"),
@@ -452,19 +398,38 @@ mod wasm_state_tests {
         for (prefix, expected) in [
             ("SHOW WASM PROCESSOR ", "ref:wasm_processor"),
             ("SHOW WASM PROCESSOR counting_guest ", "STATE"),
-            ("SHOW WASM PROCESSOR counting_guest STATE ", "FOR"),
-            ("SHOW WASM PROCESSOR counting_guest STATE ", "LIMIT"),
-            ("SHOW WASM PROCESSOR counting_guest STATE ", "FORMAT"),
             (
-                "SHOW WASM PROCESSOR counting_guest STATE FOR ",
-                "ALL BRANCHES",
+                "SHOW WASM PROCESSOR counting_guest STATE ",
+                "ref:state_table",
             ),
             (
-                "SHOW WASM PROCESSOR counting_guest STATE FOR ",
-                "BRANCH KEY",
+                "SHOW WASM PROCESSOR counting_guest STATE profiles ",
+                "WHERE",
             ),
-            ("SHOW WASM PROCESSOR counting_guest STATE FORMAT ", "JSONL"),
-            ("SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 ", "AFTER"),
+            (
+                "SHOW WASM PROCESSOR counting_guest STATE profiles ",
+                "LIMIT",
+            ),
+            (
+                "SHOW WASM PROCESSOR counting_guest STATE profiles ",
+                "FORMAT",
+            ),
+            (
+                "SHOW WASM PROCESSOR counting_guest STATE profiles WHERE ",
+                "where_expression",
+            ),
+            (
+                "SHOW WASM PROCESSOR counting_guest STATE profiles FORMAT ",
+                "JSON",
+            ),
+            (
+                "SHOW WASM PROCESSOR counting_guest STATE profiles FORMAT ",
+                "TEXT",
+            ),
+            (
+                "SHOW WASM PROCESSOR counting_guest STATE profiles LIMIT 1 ",
+                "AFTER",
+            ),
         ] {
             let suggestions = suggest_statement(prefix, prefix.len());
             assert!(
@@ -472,15 +437,19 @@ mod wasm_state_tests {
                 "{prefix}: {suggestions:?}"
             );
             assert!(
-                !suggestions
-                    .iter()
-                    .any(|item| item == "CREATE" || item == "RESET" || item == "MATERIALIZED"),
+                !suggestions.iter().any(|item| {
+                    item == "CREATE"
+                        || item == "RESET"
+                        || item == "MATERIALIZED"
+                        || item == "FOR"
+                        || item == "JSONL"
+                }),
                 "{prefix}: {suggestions:?}"
             );
         }
         let input = "SHOW WASM PROCESSOR counting_guest ";
         assert_eq!(
-            suggest_show_wasm_processor_state(input, input.len()),
+            suggest_show_processor_state(input, input.len()),
             vec!["STATE".to_string()]
         );
     }

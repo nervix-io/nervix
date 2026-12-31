@@ -2,7 +2,7 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Exact envelope equality, the explicitly projected ABI schema contract and the
-//!   state descriptions a guest sends back.
+//!   state-table declarations and scans a guest exchanges with the host.
 //! - **Depends on.** Production host conversions, vocabulary and guest message generators.
 //! - **Must not know.** Guest callbacks, runtime scheduling or durable checkpoint publication.
 
@@ -80,15 +80,19 @@ fn bolero_host_schema_preserves_the_complete_abi_projection() {
             for (original, decoded) in schema.fields.iter().zip(&decoded.input_schema.fields) {
                 assert_eq!(decoded.name, original.name.as_str());
                 assert_eq!(decoded.optional, original.optional);
+                assert_eq!(decoded.sensitive, original.sensitive);
                 assert_type(&original.ty, &decoded.ty);
             }
-            // Sensitivity remains a host execution rule. The ABI projects name/type/nullability.
+            // Sensitivity crosses the ABI boundary so guests receive input sensitivity and declare
+            // output column sensitivity.
             let mut promoted = schema.clone();
             for field in &mut promoted.fields {
                 field.sensitive = true;
             }
-            assert_eq!(WasmProcessorSchema::from(&promoted), host);
-            // A schema a guest sends back, as a state description section does, is the host schema
+            for field in &WasmProcessorSchema::from(&promoted).fields {
+                assert!(field.sensitive);
+            }
+            // A schema a guest sends back, as a state-table declaration does, is the host schema
             // it was projected from, and every declared type names the exact Nervix type again.
             assert_eq!(
                 WasmProcessorSchema::from_protocol(decoded.input_schema.clone()),
@@ -132,21 +136,22 @@ fn declares_an_empty_array(ty: &WasmProcessorType) -> bool {
 }
 
 #[test]
-fn bolero_host_state_descriptions_preserve_sections_and_refuse_empty_arrays() {
+fn bolero_host_state_tables_preserve_declarations_scans_and_refuse_empty_arrays() {
     bolero::check!()
         .with_iterations(256)
         .with_max_len(2048)
         .for_each(|bytes| {
             let mut values = WasmValues::new(bytes);
-            let original = values.state_description();
-            let decoded = protocol::StateDescription::decode(&original.encode())
-                .assured("a valid state description verifies");
-            let host = WasmStateDescription::from_protocol(decoded);
-            assert_eq!(host.sections.len(), original.sections.len());
-            for (section, expected) in host.sections.iter().zip(&original.sections) {
-                assert_eq!(section.schema.to_protocol(), expected.schema);
-                assert_eq!(section.arrow_ipc_batch, expected.arrow_ipc_batch);
-                for field in &section.schema.fields {
+            let original = values.state_tables_declaration();
+            let decoded = protocol::StateTablesDeclaration::decode(&original.encode())
+                .assured("a valid state tables declaration verifies");
+            let host = WasmStateTablesDeclaration::from_protocol(decoded);
+            assert_eq!(host.tables.len(), original.tables.len());
+            for (table, expected) in host.tables.iter().zip(&original.tables) {
+                assert_eq!(table.schema.to_protocol(), expected.schema);
+                assert_eq!(table.allows_delete, expected.allows_delete);
+                assert_eq!(table.allows_update, expected.allows_update);
+                for field in &table.schema.fields {
                     match ParseAsType::try_from(&field.ty) {
                         Ok(parsed) => {
                             assert!(!declares_an_empty_array(&field.ty));
@@ -162,6 +167,24 @@ fn bolero_host_state_descriptions_preserve_sections_and_refuse_empty_arrays() {
                     }
                 }
             }
+            let scan_request = values.state_scan_request();
+            let host_request = WasmStateScanRequest {
+                table: scan_request.table.clone(),
+                position: scan_request.position.clone(),
+                max_rows: scan_request.max_rows,
+            };
+            assert_eq!(
+                protocol::StateScanRequest::decode(&host_request.to_protocol().encode())
+                    .assured("scan request decodes"),
+                scan_request
+            );
+            let scan_reply = values.state_scan_reply();
+            let host_reply = WasmStateScanReply::from_protocol(
+                protocol::StateScanReply::decode(&scan_reply.encode())
+                    .assured("scan reply decodes"),
+            );
+            assert_eq!(host_reply.arrow_ipc_batch, scan_reply.arrow_ipc_batch);
+            assert_eq!(host_reply.next_position, scan_reply.next_position);
         });
 }
 

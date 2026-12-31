@@ -47,8 +47,67 @@ source "${chaos_dir}/crowded-links-scenario.sh"
 
 # --- The graph and its placement ------------------------------------------------------------------
 
-grep -Fq 'NERVIX_EXECUTION_RELAY_MEMORY_BYTES: 8MiB' "${chaos_dir}/compose.crowded-links.yaml" \
-    || fail 'the deployment does not give node-3 little memory for what other nodes send'
+grep -Fq 'write_small_data_settings 3 8MiB 1536KiB 1536KiB 768KiB 1MiB 32KiB' "${chaos_dir}/run-baseline.sh" \
+    || fail 'the deployment does not size node-3 Data to 8 MiB through node-launch.sh'
+# Captured verbatim from nervix-3 after a crowded-links run (PR #2151 release image).
+cat >"${tmp_dir}/small-metrics.txt" <<'EOF'
+# HELP nervix_data_limit_bytes Data: the limit on the node's total for every request without an extra.
+# TYPE nervix_data_limit_bytes gauge
+nervix_data_limit_bytes 8388608
+# HELP nervix_data_requests_waiting Requests of one kind waiting for room in the node's total now, holding nothing.
+# TYPE nervix_data_requests_waiting gauge
+nervix_data_requests_waiting{kind="arriving"} 0
+nervix_data_requests_waiting{kind="completion"} 0
+nervix_data_requests_waiting{kind="emitting"} 0
+nervix_data_requests_waiting{kind="quiesce"} 0
+nervix_data_requests_waiting{kind="source"} 0
+nervix_data_requests_waiting{kind="transfer"} 0
+# HELP nervix_data_waits_total Requests of one kind granted room in the node's total after waiting for it.
+# TYPE nervix_data_waits_total counter
+nervix_data_waits_total{kind="arriving"} 60
+nervix_data_waits_total{kind="completion"} 0
+nervix_data_waits_total{kind="emitting"} 0
+nervix_data_waits_total{kind="quiesce"} 0
+nervix_data_waits_total{kind="source"} 56
+nervix_data_waits_total{kind="transfer"} 0
+# HELP nervix_held_memory_bytes Bytes this node's graphs hold, in motion and at rest, with every buffer that batches share counted once.
+# TYPE nervix_held_memory_bytes gauge
+nervix_held_memory_bytes 1584
+# HELP nervix_interconnect_relay_grant_refusals_total Relay grants refused, by direction and reason: inbound grants this node refused its peers, and outbound refusals its peers answered this node's deliveries with.
+# TYPE nervix_interconnect_relay_grant_refusals_total counter
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="admission_active"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="channel_busy"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="channel_unopened"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="content_conflict"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="foreign_registrar"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="memory"} 12
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="missing_admission"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="out_of_order"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="queue_item"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="receive_bounds"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="row_descriptions"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="sender_epoch"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="inbound",reason="terminal_outcome"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="admission_active"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="channel_busy"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="channel_unopened"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="content_conflict"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="foreign_registrar"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="memory"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="missing_admission"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="out_of_order"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="queue_item"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="receive_bounds"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="row_descriptions"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="sender_epoch"} 0
+nervix_interconnect_relay_grant_refusals_total{direction="outbound",reason="terminal_outcome"} 0
+EOF
+small_mem="$(crowded_links_memory "${tmp_dir}/small-metrics.txt")"
+jq -e '. == {data_limit: 8388608, held: 1584, waiting: 0, waits: 60, refused: 12}' <<<"${small_mem}" >/dev/null \
+    || fail "the crowded server memory is misread as ${small_mem}"
+crowded_links_small "${small_mem}" || fail 'a server with 8 MiB Data does not count as small'
+! crowded_links_small '{"data_limit": 67108864}' || fail 'a server with 64 MiB Data counts as small'
+! crowded_links_small '{"data_limit": 0}' || fail 'a server with no Data limit counts as small'
 # One space between any two words, so the paths read the same however the graph is laid out.
 graph_words="$(tr -s '[:space:]' ' ' <"${chaos_dir}/fixtures/crowded-links.plexus")"
 crowded_links_plan >"${tmp_dir}/plan.txt"
@@ -82,23 +141,24 @@ planned_on 'EMITTER links_crowd_out' node-3
 
 case_dir="${tmp_dir}/case"
 mkdir -p "${case_dir}"
-# The ledger of a client that lost nothing: a held record confirmed and one submitted while the memory
-# was full, both answered after three seconds, and one record of the crowd.
+# The ledger of a client that lost nothing: a held record confirmed quickly (Transfer keeps moving
+# while arriving batches wait) and one submitted while Data was crowded and answered after five
+# seconds, plus one record of the crowd.
 jq -nc '
     def record($id): {event_id: $id, branch_name: "path", sequence: 0, content: "1 bytes sha256:0"};
     ({kind: "submitted", source: "observed", record: record("held")},
      {kind: "delivered", source: "observed", at_ms: 100, identity: "01", record: record("held")},
      {kind: "submitted", source: "crowd", record: record("crowd")},
      {kind: "delivered", source: "crowd", at_ms: 200, identity: "02", record: record("crowd")},
-     {kind: "memory", phase: "filling", at_ms: 900, capacity: 8, reserved: 1},
-     (range(4) | {kind: "memory", phase: "pressing", at_ms: (1000 + 250 * .), capacity: 8, reserved: 8}),
+     {kind: "memory", phase: "filling", at_ms: 900, data_limit: 8, held: 1, waiting: 0, waits: 0, refused: 0},
+     (range(4) | {kind: "memory", phase: "pressing", at_ms: (1000 + 250 * .), data_limit: 8, held: 5, waiting: 2, waits: 3, refused: 1}),
      {kind: "submitted", source: "observed", record: record("pressed")},
      {kind: "pressed", started_ms: 1000, released_ms: 6000},
-     {kind: "confirmation", source: "observed", event_ids: ["held"], sent_ms: 1100, answered_ms: 4100, answer: "confirmed"},
+     {kind: "confirmation", source: "observed", event_ids: ["held"], sent_ms: 1100, answered_ms: 1103, answer: "confirmed"},
      {kind: "delivered", source: "observed", at_ms: 6100, identity: "03", record: record("pressed")},
      {kind: "confirmation", source: "observed", event_ids: ["pressed"], sent_ms: 6100, answered_ms: 6101, answer: "confirmed"},
      {kind: "confirmation", source: "crowd", event_ids: ["crowd"], sent_ms: 6000, answered_ms: 6001, answer: "confirmed"},
-     {kind: "submission", source: "observed", event_ids: ["held"], sent_ms: 50, answered_ms: 4100, answer: "completed"},
+     {kind: "submission", source: "observed", event_ids: ["held"], sent_ms: 50, answered_ms: 55, answer: "completed"},
      {kind: "submission", source: "crowd", event_ids: ["crowd"], sent_ms: 150, answered_ms: 6001, answer: "completed"},
      {kind: "submission", source: "observed", event_ids: ["pressed"], sent_ms: 1100, answered_ms: 6101, answer: "completed"},
      {kind: "finished", at_ms: 12000})' >"${tmp_dir}/healthy.ndjson"
@@ -114,8 +174,9 @@ shows() {
 
 judged '.' || fail 'the ledger of a healthy run cannot be judged'
 shows '.verdict == "pass" and .symptoms == [] and .press.exercised and .confirmations == 3 and .submissions == 3
-    and .press.memory == {capacity: 8, observations: 4, full: 4}
-    and .press.confirmations == {sent: 1, answered: 1, longest_ms: 3000}' \
+    and .press.memory == {data_limit: 8, observations: 4, full: 4, waits: 3, refused: 1}
+    and .press.confirmations == {sent: 1, answered: 1, longest_ms: 3}
+    and .press.submissions == {sent: 1, answered: 1, longest_ms: 5001}' \
     || fail "a run that lost nothing does not pass: $(cat "${case_dir}/verdict.json")"
 
 # The defect: node-3 forgets a confirmation while it waits for memory. Its emitter gives the consumer
@@ -139,14 +200,15 @@ shows '.verdict == "fail" and (.symptoms | map(.name)) == ["lost-submissions", "
 judged 'map(if .kind == "delivered" and .record.event_id == "crowd" then .record.content = "1 bytes sha256:1" else . end)' \
     && shows '(.symptoms | map(.name)) == ["changed-records"]' || fail 'a changed record of the crowd goes unnoticed'
 
-judged 'map(if .phase == "pressing" and .at_ms > 1000 then .reserved = 7 else . end)' \
+judged 'map(if .phase == "pressing" and .at_ms > 1000 then .held = 5 | .waiting = 0 else . end)' \
     && shows '.verdict == "pass" and (.press.exercised | not)' \
-    || fail 'a run whose memory was hardly full counts as pressed'
-for kind in confirmation submission; do
-    judged "map(if .kind == \"${kind}\" and .sent_ms == 1100 then .answered_ms = 3000 else . end)" \
-        && shows '.verdict == "pass" and (.press.exercised | not)' \
-        || fail "a run in which no ${kind} waited across a heartbeat counts as pressed"
-done
+    || fail 'a run whose memory was hardly crowded counts as pressed'
+judged 'map(if .kind == "submission" and .sent_ms == 1100 then .answered_ms = 3000 else . end)' \
+    && shows '.verdict == "pass" and (.press.exercised | not)' \
+    || fail 'a run in which no submission waited across a heartbeat counts as pressed'
+judged 'map(if .kind == "confirmation" and .sent_ms == 1100 then .sent_ms = 50 | .answered_ms = 53 else . end)' \
+    && shows '.verdict == "pass" and (.press.exercised | not)' \
+    || fail 'a run that sent no confirmation during the press counts as pressed'
 for kind in pressed finished; do
     ! judged "map(select(.kind != \"${kind}\"))" || fail "a ledger without its ${kind} event is judged"
 done

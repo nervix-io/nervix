@@ -658,6 +658,7 @@ impl SentPage {
                 positions: StateTableRowPositions::Sequences(vec![4, 9, 1]),
                 reached: StateTableReach::Branch(through("beta", 1)),
                 bodies: vec![body.identity],
+                branch_failures: Vec::new(),
             },
             bodies: vec![body.bytes],
         }

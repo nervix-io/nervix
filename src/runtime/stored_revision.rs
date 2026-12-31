@@ -89,6 +89,11 @@ pub(super) struct StoredRevision {
 }
 
 impl StoredRevision {
+    /// The revision whose storage this wait proves.
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Waits until the revision, or a newer one, is stored. Returns whether one is: the unit can end
     /// the work that waits first.
     pub(super) async fn reached(self) -> bool {

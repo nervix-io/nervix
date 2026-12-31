@@ -482,6 +482,7 @@ impl PageOfUnit<'_> {
             branches: self.branches,
             positions: StateTableRowPositions::Sequences(self.positions),
             reached,
+            branch_failures: Vec::new(),
         }
     }
 }
@@ -563,6 +564,7 @@ impl Read {
                     frames,
                     room: left,
                     reached,
+                    branch_failures: _,
                 } = round.assured("a reply that is not full has room for a row");
                 for frame in frames {
                     let row = table.admitted.get(&frame.bytes()[..]).copied();

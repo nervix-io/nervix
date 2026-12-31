@@ -93,6 +93,38 @@ impl ClaimedKeyForgets {
             if failed {
                 return;
             }
+            if awaited_by == ForgetAwaitedBy::HolderInput {
+                // The older input may continue after this holder's local save. Its replicas still
+                // need the removal: keep the transition forget running separately so waiting for
+                // them never holds up local forgets of the other holders.
+                let followup = self.clone();
+                let key = key.clone();
+                nervix_primitives::task::spawn(async move {
+                    followup
+                        .confirm_after_local_forget(key, since, holder)
+                        .await;
+                });
+            }
+        }
+    }
+
+    /// Confirms the removal on a holder's replicas after its local save released older input.
+    /// The claimant's replicas must have the branch before the holder offers that removal.
+    async fn confirm_after_local_forget(&self, key: BranchKey, since: u64, holder: Unit) {
+        let page = ForgetPage::of(&key, holder);
+        let taken = self.taken(&key, since);
+        let result = self
+            .runtime
+            .forget_claimed_keys(
+                &self.claim_from(holder),
+                &page,
+                &taken,
+                ForgetAwaitedBy::Transition,
+                &self.ended,
+            )
+            .await;
+        if let Some(Err(error)) = result {
+            self.report(page, Err(error)).await;
         }
     }
 

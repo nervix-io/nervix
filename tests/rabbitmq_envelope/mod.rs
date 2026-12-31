@@ -11,8 +11,8 @@
 )]
 
 use lapin::{
-    Connection, ConnectionProperties,
-    options::{BasicGetOptions, QueueDeclareOptions},
+    BasicProperties, Connection, ConnectionProperties,
+    options::{BasicGetOptions, BasicPublishOptions, ConfirmSelectOptions, QueueDeclareOptions},
     types::{AMQPValue, FieldTable},
 };
 use serde::Deserialize;
@@ -219,6 +219,51 @@ async fn given_durable_queue(world: &mut ScenarioWorld, queue: String) {
         .close(200, "test queue provisioned".into())
         .await
         .assured("the provisioner closes before the publisher is measured");
+}
+
+#[when(expr = "persistent RabbitMQ messages are published to queue {string}")]
+async fn when_persistent_messages_published(world: &mut ScenarioWorld, queue: String, step: &Step) {
+    let queue = expand_placeholders(world, &queue);
+    let body = expand_placeholders(
+        world,
+        step.docstring
+            .as_deref()
+            .assured("the step contains a JSON array of messages"),
+    );
+    let payloads: Vec<serde_json::Value> =
+        serde_json::from_str(&body).assured("persistent RabbitMQ messages must be a JSON array");
+    let connection = Connection::connect(address(world), ConnectionProperties::default())
+        .await
+        .assured("the broker accepts the persistent publisher");
+    let channel = connection
+        .create_channel()
+        .await
+        .assured("the persistent publisher channel opens");
+    channel
+        .confirm_select(ConfirmSelectOptions::default())
+        .await
+        .assured("publisher confirms can be enabled");
+    for payload in payloads {
+        nervix_primitives::task::consume_budget().await;
+        let bytes = serde_json::to_vec(&payload).assured("payload serializes to JSON");
+        let confirm = channel
+            .basic_publish(
+                "".into(),
+                queue.as_str().into(),
+                BasicPublishOptions::default(),
+                &bytes,
+                BasicProperties::default().with_delivery_mode(2),
+            )
+            .await
+            .assured("persistent message publishes")
+            .await
+            .assured("broker confirms persistent publish");
+        assert!(confirm.is_ack(), "persistent publish must be confirmed");
+    }
+    connection
+        .close(200, "persistent messages published".into())
+        .await
+        .assured("persistent publisher closes cleanly");
 }
 
 #[then(expr = "RabbitMQ envelope queue {string} holds {int} ready messages")]
