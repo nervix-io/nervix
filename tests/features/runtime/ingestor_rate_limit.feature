@@ -3806,3 +3806,352 @@ Feature: Ingestor rate limits
       | 1            | the last command output owner is saved as placeholder "target_node"                  | ALTER NATS STREAM INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
       | 3            | the last command output owner is saved as placeholder "target_node"                  | ALTER NATS STREAM INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
       | 3            | a node other than placeholder "ingestor_owner" is saved as placeholder "target_node" | RELOCATE INGESTOR limited ONTO NODE {{target_node}} IGNORE PREFERENCES;       |
+
+  @rabbitmq_pause_return
+  Scenario Outline: A RabbitMQ ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every message once
+    Given RabbitMQ is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "rate_rabbit_count_{{test_id}}" exists
+    When RabbitMQ messages are published to queue "rate_rabbit_count_{{test_id}}"
+      """
+      [{"seq":1},{"seq":2},{"seq":3},{"seq":4},{"seq":5},{"seq":6}]
+      """
+    And the rate limit start is recorded
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA delivered_event (seq I64, redelivered BOOL OPTIONAL);
+      CREATE RELAY events SCHEMA delivered_event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE RABBITMQ QUEUE INGESTOR limited
+        FROM rabbit_main QUEUE 'rate_rabbit_count_{{test_id}}'
+        MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 2 PER 1s BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL SET redelivered = metadata.redelivered UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1 | "redelivered":false
+      "seq":2 | "redelivered":false
+      "seq":3 | "redelivered":true
+      "seq":4 | "redelivered":true
+      "seq":5 | "redelivered":true
+      "seq":6 | "redelivered":true
+      """
+    And arrival 3 came no sooner than "500ms" after the recorded rate limit start
+    And arrival 6 came no sooner than "2s" after the recorded rate limit start
+    And RabbitMQ queue "rate_rabbit_count_{{test_id}}" eventually has 0 ready and 0 unacknowledged deliveries
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output contains
+      """
+      rate limit: 2 PER 1s BURST 2 PAUSE
+      """
+    And the last command output contains
+      """
+      nervix_ingestor_rate_limit_returned_total:
+      """
+    And the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_read_payloads_total" with labels eventually reaches at least 7
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      connector="RABBITMQ"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_returned_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_throttled_total" with labels eventually equals 0
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @rabbitmq_pause_return
+  Scenario Outline: A RabbitMQ ingestor honors a measured bytes PAUSE clause without losing or throttling messages
+    Given RabbitMQ is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "rate_rabbit_bytes_{{test_id}}" exists
+    When RabbitMQ messages are published to queue "rate_rabbit_bytes_{{test_id}}"
+      """
+      [{"seq":1,"pad":"aaaaaaaaaaaaaaaaaaaa"},{"seq":2,"pad":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},{"seq":3,"pad":"cccccccccc"},{"seq":4,"pad":"dddddddddddddddddddddddddddddddddddddddd"}]
+      """
+    And the rate limit start is recorded
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64, pad STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, pad string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE RABBITMQ QUEUE INGESTOR limited
+        FROM rabbit_main QUEUE 'rate_rabbit_bytes_{{test_id}}'
+        MODE <mode>
+        RATE LIMIT 60 OF payload.bytes PER 1s BURST 90 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      "seq":3
+      "seq":4
+      """
+    And arrival 4 came no sooner than "1500ms" after the recorded rate limit start
+    And RabbitMQ queue "rate_rabbit_bytes_{{test_id}}" eventually has 0 ready and 0 unacknowledged deliveries
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output contains
+      """
+      rate limit: 60 OF payload.bytes PER 1s BURST 90 PAUSE
+      """
+    And the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_returned_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_throttled_total" with labels eventually equals 0
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size | mode                                                                                     |
+      | 1            | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s                         |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s                         |
+      | 1            | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+
+  @rabbitmq_pause_return
+  Scenario Outline: During a RabbitMQ rate-limit pause the queue holds only deliveries still in the graph as unacknowledged and the returned ones as ready
+    Given RabbitMQ is running
+    And MQTT is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "rate_rabbit_pending_{{test_id}}" exists
+    And MQTT topic "rate_rabbit_pending_out_{{test_id}}" is observed
+    When RabbitMQ messages are published to queue "rate_rabbit_pending_{{test_id}}"
+      """
+      [{"seq":1},{"seq":2},{"seq":3},{"seq":4},{"seq":5},{"seq":6}]
+      """
+    And emitter "mqtt_forward" enters stall mode
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE MQTT CLIENT mqtt_out CONFIG {
+        addr = '{{mqtt_addr}}',
+        client_id = 'rabbit-rate-pending-{{test_id}}'
+      };
+      CREATE RABBITMQ QUEUE INGESTOR limited
+        FROM rabbit_main QUEUE 'rate_rabbit_pending_{{test_id}}'
+        MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 1 PER 1h BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE MQTT TOPIC EMITTER mqtt_forward FROM events
+        TO mqtt_out TOPIC 'rate_rabbit_pending_out_{{test_id}}'
+        QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      """
+    And RabbitMQ queue "rate_rabbit_pending_{{test_id}}" eventually has 0 consumers
+    And RabbitMQ queue "rate_rabbit_pending_{{test_id}}" eventually has 4 ready and 2 unacknowledged deliveries
+    When emitter "mqtt_forward" leaves stall mode
+    Then within "30s" the observed broker receives payloads
+      """
+      {"seq":1}
+      {"seq":2}
+      """
+    And RabbitMQ queue "rate_rabbit_pending_{{test_id}}" eventually has 4 ready and 0 unacknowledged deliveries
+    And RabbitMQ queue "rate_rabbit_pending_{{test_id}}" eventually has 0 consumers
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @rabbitmq_pause_return
+  Scenario Outline: STOP, ALTER SET RATE LIMIT, and a planned move during a RabbitMQ pause deliver every returned message once
+    Given RabbitMQ is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "rate_rabbit_interrupt_{{test_id}}" exists
+    When RabbitMQ messages are published to queue "rate_rabbit_interrupt_{{test_id}}"
+      """
+      [{"seq":1},{"seq":2},{"seq":3},{"seq":4}]
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE RABBITMQ QUEUE INGESTOR limited
+        FROM rabbit_main QUEUE 'rate_rabbit_interrupt_{{test_id}}'
+        MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 1 PER 1h BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      """
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And RabbitMQ queue "rate_rabbit_interrupt_{{test_id}}" eventually has 0 consumers
+    And RabbitMQ queue "rate_rabbit_interrupt_{{test_id}}" eventually has 2 ready and 0 unacknowledged deliveries
+    Then <prepare_target>
+    When these Plexus commands are executed
+      """
+      <operation>
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":3
+      "seq":4
+      """
+    And RabbitMQ queue "rate_rabbit_interrupt_{{test_id}}" eventually has 0 ready and 0 unacknowledged deliveries
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size | prepare_target                                                                       | operation                                                                        |
+      | 1            | the last command output owner is saved as placeholder "target_node"                  | STOP; START;                                                                     |
+      | 3            | the last command output owner is saved as placeholder "target_node"                  | STOP; START;                                                                     |
+      | 1            | the last command output owner is saved as placeholder "target_node"                  | ALTER RABBITMQ QUEUE INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
+      | 3            | the last command output owner is saved as placeholder "target_node"                  | ALTER RABBITMQ QUEUE INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
+      | 3            | a node other than placeholder "ingestor_owner" is saved as placeholder "target_node" | RELOCATE INGESTOR limited ONTO NODE {{target_node}} IGNORE PREFERENCES;          |
+
+  @rabbitmq_pause_return
+  Scenario Outline: A RabbitMQ ingestor reconnects and delivers returned messages after a broker restart during a pause
+    Given a scenario-owned RabbitMQ broker is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And durable RabbitMQ queue "rate_rabbit_restart_{{test_id}}" exists
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When persistent RabbitMQ messages are published to queue "rate_rabbit_restart_{{test_id}}"
+      """
+      [{"seq":1},{"seq":2},{"seq":3},{"seq":4}]
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = '{{envelope_broker_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE RABBITMQ QUEUE INGESTOR limited
+        FROM rabbit_main QUEUE 'rate_rabbit_restart_{{test_id}}'
+        MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 2 PER 10s BURST 2 PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      """
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And RabbitMQ envelope queue "rate_rabbit_restart_{{test_id}}" holds 2 ready messages
+    When the scenario-owned RabbitMQ application is stopped
+    And the scenario-owned RabbitMQ application is started again
+    Then within "60s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":3
+      "seq":4
+      """
+    And RabbitMQ envelope queue "rate_rabbit_restart_{{test_id}}" holds 0 ready messages
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
