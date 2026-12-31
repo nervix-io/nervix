@@ -19,13 +19,13 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientConfigSchema, ClientDeclaration,
     ClientName, ClientPoolBounds, ClientPoolBoundsError, ClientResourceMount, ConnectorKind,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs,
-    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
-    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
-    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
-    CreateClientWebsockets, CreateClientZeroMq, Model, ModelKind, NodeRef, OptionPresence,
-    RequestedResourceVersion, SignalingProtocolName, defined_names,
+    CreateClientAzureBlob, CreateClientBigQuery, CreateClientClickHouse, CreateClientElasticsearch,
+    CreateClientGcs, CreateClientHttp, CreateClientIcebergRest, CreateClientKafka,
+    CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel,
+    CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq,
+    CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs,
+    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, Model, ModelKind, NodeRef,
+    OptionPresence, RequestedResourceVersion, SignalingProtocolName, defined_names,
 };
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
@@ -186,6 +186,7 @@ declare_transports! {
         ClickHouse => ClientClickHouse(CreateClientClickHouse),
     }
     required_request_limit {
+        BigQuery => ClientBigQuery(CreateClientBigQuery),
         Snowflake => ClientSnowflake(CreateClientSnowflake),
         Elasticsearch => ClientElasticsearch(CreateClientElasticsearch),
     }

@@ -407,8 +407,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_5ef62dc5b6c01683_` keyspaces and `ClusterState`
-metadata encoding 131 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_6c789378d325bc86_` keyspaces and `ClusterState`
+metadata encoding 133 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report, the stop report and the memory warnings a command's stored result keeps,
 the `MEMORY REQUEST` a graph node's Model can carry with the `ALTER` that sets or drops it, the memory
 planned for each step of a transaction report,

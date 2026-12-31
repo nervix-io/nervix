@@ -177,7 +177,7 @@ impl Runtime {
             history: CheckpointLineage,
         }
 
-        let continuing = self
+        let mut continuing = self
             .inner
             .replicated_branch_lifecycles
             .iter()
@@ -193,6 +193,9 @@ impl Runtime {
                 })
             })
             .collect::<Vec<_>>();
+        continuing.sort_unstable_by(|left, right| {
+            super::routing::canonical_placement_order(&left.placement, &right.placement)
+        });
         for unit in continuing {
             unit.lifecycle.advance_lineage(unit.history);
             if let Some(offered) = unit.lifecycle.offered() {

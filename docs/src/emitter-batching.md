@@ -65,6 +65,7 @@ one payload.
 | `OTEL TRACES` | Required | One uncompressed protobuf Export request |
 | `OTEL METRICS` | Required | One uncompressed protobuf Export request |
 | `CLICKHOUSE TABLE` | Required | One insert's uncompressed binary body, including its column names and types |
+| `BIGQUERY TABLE` | Required | One Storage Write API `_default` `AppendRowsRequest` (complete first request including `write_stream`, `writer_schema`, tags and row envelopes, strictly under 20 MB) |
 | `POSTGRES TABLE` | Required | One insert's statement text and encoded bound arrays |
 | `MYSQL TABLE` | Required | One insert's statement text and encoded bound values |
 | `MONGODB COLLECTION` | Required | The inserted documents or upsert filter/update documents of one write |

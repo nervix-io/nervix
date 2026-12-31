@@ -13,6 +13,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+mod bigquery;
 mod broker_publication;
 #[cfg(test)]
 #[cfg_attr(
@@ -82,6 +83,7 @@ impl EmitterConnectorStarter {
             EmitterConnectorPlan::Otel(OtelEmitterPlan::Traces(plan)) => plan,
             EmitterConnectorPlan::Otel(OtelEmitterPlan::Metrics(plan)) => plan,
             EmitterConnectorPlan::ClickHouse(ClickHouseEmitterPlan::Table(plan)) => plan,
+            EmitterConnectorPlan::BigQuery(BigQueryEmitterPlan::Table(plan)) => plan,
             EmitterConnectorPlan::Elasticsearch(ElasticsearchEmitterPlan::Index(plan)) => plan,
             EmitterConnectorPlan::Elasticsearch(ElasticsearchEmitterPlan::DataStream(plan)) => plan,
             EmitterConnectorPlan::Postgres(PostgresEmitterPlan::Table(plan)) => plan,
