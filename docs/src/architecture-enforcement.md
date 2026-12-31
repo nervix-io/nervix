@@ -106,6 +106,12 @@ integer/Duration overflow choice this family enforces.
 
 ## Source Contracts
 
+The connector dependency and client read rules keep the declaration reachable from the parser and
+the registry, and keep connector implementations reading settings through declared keys. Plexus
+conformance tests check the [option-name contract](architecture.md#names-inside-option-blocks)
+against those declarations. They exercise the spelling, owning block and offered completions of
+each key, including the case-sensitive names that use shared lexer tokens.
+
 What the compiler cannot infer is stated once, at its owner, in one of twelve annotations. Each is
 gated as `#[cfg_attr(nervix_lint, nervix::...)]`: only the analysis driver registers the `nervix`
 tool and sets that cfg, so stable product and browser builds never see an annotation. Every
