@@ -149,12 +149,16 @@ impl SealedGuestSave {
         if timeouts.requests.is_empty() {
             return Self::SEAL_CAPACITY;
         }
-        timeouts
+        let entries = timeouts
             .requests
             .len()
             .checked_mul(std::mem::size_of::<ArchivedStoredWasmTimeout>())
-            .and_then(|bytes| bytes.checked_add(std::mem::align_of::<ArchivedStoredWasmTimeout>()))
-            .and_then(|bytes| Self::SEAL_CAPACITY.checked_add(bytes))
+            .assured("timeout entry count fits in usize");
+        let aligned = entries
+            .checked_add(std::mem::align_of::<ArchivedStoredWasmTimeout>())
+            .assured("aligned timeout entry bytes fit in usize");
+        Self::SEAL_CAPACITY
+            .checked_add(aligned)
             .assured("bounded timeout entries fit inside a seal spare-capacity hint")
     }
 
