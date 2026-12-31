@@ -36,7 +36,7 @@ use nervix_client_wire::{
     SessionLimits, VerifiedFrame, WireEncodeError,
 };
 use nervix_consensus::{CommandExecution, CommandExecutionState, RecordedBackupArchive};
-use nervix_models::{ClusterNodeIdentity, CommandExecutionReference, Timestamp, UserName};
+use nervix_models::{ClusterNodeIdentity, CommandExecutionReference, Timestamp, UserAccountId};
 use nervix_primitives::{stream::wrappers::ReceiverStream, sync::mpsc};
 use tracing::{debug, info};
 
@@ -88,12 +88,12 @@ impl DownloadFrames {
 }
 
 impl SessionServiceImpl {
-    /// Answers one download request from `user`. A streamed archive is read only as fast as the
+    /// Answers one download request from `owner`. A streamed archive is read only as fast as the
     /// transport takes its frames. An answer that does not fit a frame is returned as the
     /// encoding error, which the transport reports as its own failure.
     pub(in crate::application) async fn serve_backup_download(
         &self,
-        user: UserName,
+        owner: UserAccountId,
         request: &VerifiedFrame<BackupDownloadRequestFrame>,
         limits: SessionLimits,
     ) -> Result<DownloadFrames, Report<WireEncodeError>> {
@@ -111,7 +111,7 @@ impl SessionServiceImpl {
                 return Ok(DownloadFrames::Answer(frame));
             }
         };
-        let lease = match self.download_answer(&user, &reference).await {
+        let lease = match self.download_answer(owner, &reference).await {
             DownloadAnswer::Stream(lease) => lease,
             DownloadAnswer::Holder(holder) => {
                 let frame = BackupDownloadMessage::encode_holder(&holder, &limits)?;
@@ -158,10 +158,10 @@ impl SessionServiceImpl {
         Ok(DownloadFrames::Archive(archive_frames))
     }
 
-    /// How this node answers a download of the archive `reference` names for `user`.
+    /// How this node answers a download of the archive `reference` names for `owner`.
     async fn download_answer(
         &self,
-        user: &UserName,
+        owner: UserAccountId,
         reference: &CommandExecutionReference,
     ) -> DownloadAnswer {
         if let Err(error) = self.available_cluster_parameters() {
@@ -178,8 +178,8 @@ impl SessionServiceImpl {
             .await;
         let record = DownloadRecord::of(execution.as_ref());
         let local = self.inner.cluster.local_node_identity().await;
-        match route_download(record, &local, user, reference, now) {
-            DownloadRoute::Here => self.retained_answer(user, reference, now),
+        match route_download(record, &local, owner, reference, now) {
+            DownloadRoute::Here => self.retained_answer(owner, reference, now),
             DownloadRoute::Elsewhere(holder) => {
                 // An archive this node retains under the reference was assembled by a run whose
                 // outcome was not recorded, so no download may take it.
@@ -218,11 +218,11 @@ impl SessionServiceImpl {
     /// retains it.
     fn retained_answer(
         &self,
-        user: &UserName,
+        owner: UserAccountId,
         reference: &CommandExecutionReference,
         now: Timestamp,
     ) -> DownloadAnswer {
-        let refusal = match self.inner.retained_backups.open(reference, user, now) {
+        let refusal = match self.inner.retained_backups.open(reference, owner, now) {
             Ok(lease) => return DownloadAnswer::Stream(lease),
             Err(refusal) => refusal,
         };
@@ -284,12 +284,12 @@ enum DownloadRecord<'a> {
     /// The node records no command under the reference.
     Unknown,
     /// The command is still applying.
-    Applying { owner: &'a UserName },
+    Applying { owner: UserAccountId },
     /// The reference's retry validity ended, and the command's outcome with it.
     Expired,
     /// The command finished, recording the archive it assembled, or none.
     Finished {
-        owner: &'a UserName,
+        owner: UserAccountId,
         archive: Option<&'a RecordedBackupArchive>,
     },
 }
@@ -300,7 +300,7 @@ impl<'a> DownloadRecord<'a> {
             return Self::Unknown;
         };
         match &execution.state {
-            CommandExecutionState::Applying { owner, .. } => Self::Applying { owner },
+            CommandExecutionState::Applying { owner, .. } => Self::Applying { owner: *owner },
             CommandExecutionState::Expired => Self::Expired,
             CommandExecutionState::Finished { result, .. } => {
                 let owner = execution
@@ -366,7 +366,7 @@ impl Unrecorded {
 fn route_download(
     record: DownloadRecord<'_>,
     local: &ClusterNodeIdentity,
-    user: &UserName,
+    caller: UserAccountId,
     reference: &CommandExecutionReference,
     now: Timestamp,
 ) -> DownloadRoute {
@@ -374,13 +374,13 @@ fn route_download(
         DownloadRecord::Unknown => DownloadRoute::Unrecorded(Unrecorded::Unknown),
         DownloadRecord::Expired => DownloadRoute::Unrecorded(Unrecorded::Expired),
         DownloadRecord::Applying { owner } => {
-            if owner != user {
+            if owner != caller {
                 return DownloadRoute::Answered(not_owner(reference));
             }
             DownloadRoute::Unrecorded(Unrecorded::Applying)
         }
         DownloadRecord::Finished { owner, archive } => {
-            if owner != user {
+            if owner != caller {
                 return DownloadRoute::Answered(not_owner(reference));
             }
             let Some(archive) = archive else {
@@ -435,8 +435,8 @@ mod tests {
         )
     }
 
-    fn user(raw: &str) -> UserName {
-        UserName::parse(raw).assured("the test user is valid")
+    fn account(id: u64) -> UserAccountId {
+        UserAccountId::new(std::num::NonZeroU64::new(id).assured("the test account id is non-zero"))
     }
 
     fn reference() -> CommandExecutionReference {
@@ -465,7 +465,7 @@ mod tests {
     }
 
     fn finished<'a>(
-        owner: &'a UserName,
+        owner: UserAccountId,
         archive: Option<&'a RecordedBackupArchive>,
     ) -> DownloadRecord<'a> {
         DownloadRecord::Finished { owner, archive }
@@ -482,12 +482,12 @@ mod tests {
     #[test]
     fn only_the_node_process_the_outcome_names_streams_the_archive() {
         let local = identity("node-1", 1);
-        let alice = user("alice");
+        let alice = account(1);
         let here = archive(local.clone());
         let route = route_download(
-            finished(&alice, Some(&here)),
+            finished(alice, Some(&here)),
             &local,
-            &alice,
+            alice,
             &reference(),
             at(50),
         );
@@ -498,9 +498,9 @@ mod tests {
 
         let other = archive(identity("node-2", 1));
         let route = route_download(
-            finished(&alice, Some(&other)),
+            finished(alice, Some(&other)),
             &local,
-            &alice,
+            alice,
             &reference(),
             at(50),
         );
@@ -512,9 +512,9 @@ mod tests {
         // The outcome names this node's former process, whose archive went with its restart.
         let former = archive(identity("node-1", 0));
         let route = route_download(
-            finished(&alice, Some(&former)),
+            finished(alice, Some(&former)),
             &local,
-            &alice,
+            alice,
             &reference(),
             at(50),
         );
@@ -527,29 +527,29 @@ mod tests {
     #[test]
     fn a_recorded_archive_is_refused_to_another_user_and_after_its_retention() {
         let local = identity("node-1", 1);
-        let alice = user("alice");
-        let bob = user("bob");
+        let alice = account(1);
+        let bob = account(2);
         let other = archive(identity("node-2", 1));
         let route = route_download(
-            finished(&alice, Some(&other)),
+            finished(alice, Some(&other)),
             &local,
-            &bob,
+            bob,
             &reference(),
             at(50),
         );
         assert_eq!(refusal(route), BackupDownloadFailure::NotOwner);
         let route = route_download(
-            finished(&alice, Some(&other)),
+            finished(alice, Some(&other)),
             &local,
-            &alice,
+            alice,
             &reference(),
             at(100),
         );
         assert_eq!(refusal(route), BackupDownloadFailure::Expired);
         let route = route_download(
-            DownloadRecord::Applying { owner: &alice },
+            DownloadRecord::Applying { owner: alice },
             &local,
-            &bob,
+            bob,
             &reference(),
             at(50),
         );
@@ -559,18 +559,18 @@ mod tests {
     #[test]
     fn a_record_without_a_completed_archive_leaves_the_answer_to_the_leader() {
         let local = identity("node-1", 1);
-        let alice = user("alice");
+        let alice = account(1);
         let routes = [
             (DownloadRecord::Unknown, Unrecorded::Unknown),
             (
-                DownloadRecord::Applying { owner: &alice },
+                DownloadRecord::Applying { owner: alice },
                 Unrecorded::Applying,
             ),
             (DownloadRecord::Expired, Unrecorded::Expired),
-            (finished(&alice, None), Unrecorded::NoArchive),
+            (finished(alice, None), Unrecorded::NoArchive),
         ];
         for (record, expected) in routes {
-            let route = route_download(record, &local, &alice, &reference(), at(50));
+            let route = route_download(record, &local, alice, &reference(), at(50));
             let DownloadRoute::Unrecorded(unrecorded) = route else {
                 panic!("the record holds no completed archive: {record:?}");
             };

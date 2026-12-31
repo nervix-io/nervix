@@ -858,8 +858,11 @@ semaphore.
   validate the complete candidate user set through `decide_restore_users_safety`: `REPLACE` is
   refused with `UserAccessSelfTarget` if it would disable the initiating account (even when another
   user remains enabled), and with `LastEnabledUser` if the resulting cluster would hold zero enabled
-  accounts. A replacement takes the archived access status, labels, and exact credential, and uses
-  the destination's applied Raft revision for its credential identity. The stored user and the
+  accounts. Importing a user into an absent name allocates a fresh immutable account identity;
+  a `REPLACE` updates the existing destination account under its own destination identity, taking
+  the archived access status, labels, and exact credential and using the destination's applied Raft
+  revision for its credential identity without importing the source cluster's work authority. The
+  stored user and the
   recorded import step change in the same write. Applying that state invalidates earlier
   authentication locally, including after a snapshot, and never restores an earlier session. It
   preserves the destination owner of retained commands, uploads, transactions and archives. If the

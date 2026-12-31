@@ -196,14 +196,14 @@ impl SessionServiceImpl {
                 }
             }
         };
-        let user = authentication.user().clone();
+        let owner = authentication.account_id();
         let served = nervix_primitives::select! {
             biased;
             _ = authentication.revoked() => {
                 ConsoleCallEnd::AuthenticationRevoked.finish(&mut connector).await;
                 return;
             }
-            served = self.serve_backup_download(user, &request, limits) => served,
+            served = self.serve_backup_download(owner, &request, limits) => served,
         };
         let frames = match served {
             Ok(frames) => frames.into_stream(),

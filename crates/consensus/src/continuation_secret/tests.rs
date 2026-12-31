@@ -17,7 +17,7 @@
 use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{Timestamp, UserName};
+use nervix_models::Timestamp;
 
 use super::*;
 use crate::{
@@ -49,7 +49,7 @@ fn admit(
         CommandExecutionReference::parse(name).assured("the test execution reference is valid");
     let execution = CommandExecution::applying(
         reference.clone(),
-        UserName::parse("operator").assured("the fixture user is valid"),
+        nervix_models::UserAccountId::FIRST,
         None,
         [3; 32],
         Timestamp::from_unix_nanos(1),
@@ -212,7 +212,7 @@ fn a_rotation_whose_execution_finished_changes_nothing() {
     assert_eq!(installed(&state).generation().get(), 2);
     let finish = ConsensusCommand::FinishCommandExecution {
         reference: rotation.clone(),
-        owner: UserName::parse("operator").assured("the fixture user is valid"),
+        owner: nervix_models::UserAccountId::FIRST,
         request_digest: [3; 32],
         at: Timestamp::from_unix_nanos(2),
         result: Box::new(CommandExecutionResult {

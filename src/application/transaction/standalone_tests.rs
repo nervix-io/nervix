@@ -23,7 +23,7 @@ use nervix_consensus::{
     ReplicatedTransaction, TransactionOutcome, TransactionQueueLimits, TransactionState,
     TransactionStatementRequest,
 };
-use nervix_models::{DomainName, UserName};
+use nervix_models::{DomainName, UserAccountId};
 use nervix_recovery::Discarded as _;
 
 use super::{super::TransactionLimits, StandaloneCommand};
@@ -285,8 +285,7 @@ async fn a_coordinator_recovers_the_command_another_coordinator_committed(
     assert_eq!(applied_transaction_id, transaction_id);
     let owner = execution
         .owner()
-        .verified("an applying execution retains its owner")
-        .clone();
+        .verified("an applying execution retains its owner");
     let statement = TransactionStatementRequest {
         request_reference: reference.clone(),
         expected_position: 0,
@@ -296,7 +295,7 @@ async fn a_coordinator_recovers_the_command_another_coordinator_committed(
     let successor = if orphan_before_commit {
         let command = StandaloneCommand {
             transaction_id: &transaction_id,
-            owner: &owner,
+            owner,
             domain: &domain,
             request: &statement,
             mutation: execution.domain_mutation(&domain),
@@ -746,7 +745,7 @@ async fn an_orphaned_pause_recovers_under_the_same_command_reference(
 /// transaction its reference names.
 struct FixtureCommand {
     transaction_id: String,
-    owner: UserName,
+    owner: UserAccountId,
     domain: DomainName,
     request: TransactionStatementRequest,
 }
@@ -758,7 +757,7 @@ impl FixtureCommand {
             .assured("the fixture statement is valid Plexus");
         Self {
             transaction_id: format!("command.{}", reference.as_str()),
-            owner: UserName::parse("operator").assured("the test owner is an accepted literal"),
+            owner: UserAccountId::FIRST,
             domain: DomainName::parse("default")
                 .assured("the fixture domain name is an accepted literal"),
             request: TransactionStatementRequest {
@@ -773,7 +772,7 @@ impl FixtureCommand {
     fn command(&self) -> StandaloneCommand<'_> {
         StandaloneCommand {
             transaction_id: &self.transaction_id,
-            owner: &self.owner,
+            owner: self.owner,
             domain: &self.domain,
             request: &self.request,
             mutation: None,
@@ -865,7 +864,7 @@ async fn a_stale_open_observation_recovers_the_transaction_committed_since() {
             ReplicatedTransaction::open_for_command(
                 fixture.transaction_id.clone(),
                 fixture.domain.clone(),
-                fixture.owner.clone(),
+                fixture.owner,
                 service.transaction_activity(),
                 fixture.request.request_reference.clone(),
             ),
@@ -909,7 +908,7 @@ async fn a_queue_write_refused_by_a_transaction_committing_since_recovers_it() {
             ReplicatedTransaction::open_for_command(
                 fixture.transaction_id.clone(),
                 fixture.domain.clone(),
-                fixture.owner.clone(),
+                fixture.owner,
                 service.transaction_activity(),
                 fixture.request.request_reference.clone(),
             ),

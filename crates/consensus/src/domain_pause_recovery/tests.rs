@@ -18,7 +18,6 @@ use std::time::Duration;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     CommandExecutionReference, DomainConfig, DomainPace, DomainStartPoint, DomainState, Timestamp,
-    UserName,
 };
 
 use super::*;
@@ -85,13 +84,13 @@ impl Fixture {
     }
 
     fn adopt(&mut self, domain: DomainName) {
-        let user = UserName::parse("operator").assured("the fixture owner is an identifier");
+        let user = nervix_models::UserAccountId::FIRST;
         let activity = TransactionActivity::from_timeout(
             Timestamp::from_unix_nanos(1),
             Duration::from_secs(60),
         );
         let mut transaction =
-            ReplicatedTransaction::open("adopting".into(), domain.clone(), user.clone(), activity);
+            ReplicatedTransaction::open("adopting".into(), domain.clone(), user, activity);
         let decision = crate::transaction::test_commit_plan("adopting", 0);
         let mutation = if domain == self.domain {
             Some(self.mutation.clone())
@@ -100,7 +99,7 @@ impl Fixture {
         };
         transaction
             .start_commit(
-                &user,
+                user,
                 activity,
                 12,
                 mutation,

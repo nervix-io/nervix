@@ -349,7 +349,7 @@ mod tests {
             ClusterParameterUpdates::try_from(changes).assured("the command assigns each key once");
         let execution = CommandExecution::applying(
             reference.clone(),
-            UserName::parse("operator").assured("the fixture user is valid"),
+            nervix_models::UserAccountId::FIRST,
             None,
             [3; 32],
             Timestamp::from_unix_nanos(1),

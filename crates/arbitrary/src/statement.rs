@@ -13,7 +13,7 @@ use nervix_models::{
     AlterSchemaOperation, AlterTransportIngestorOperation, AlterWireSchema,
     AlterWireSchemaOperation, Backup, BackupCapture, BackupResources, BackupScope, BinaryOperator,
     BuiltinFunctionName, ChangeState, ClientIngestorEntity, CordonNode, CreateDomain,
-    CreateResource, CreateStatement, CreateUser, DescribeClient, DescribeCluster,
+    CreateResource, CreateStatement, CreateUser, DeleteUser, DescribeClient, DescribeCluster,
     DescribeCorrelator, DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint,
     DescribeIngestor, DescribeJunction, DescribeLicense, DescribeLookup, DescribeParametrizer,
     DescribePlacement, DescribeReingestor, DescribeRelay, DescribeReorderer, DescribeResource,
@@ -193,6 +193,7 @@ pub enum StatementVariant {
     ShowCurrentUser,
     DescribeUser,
     ShowCreateUser,
+    DeleteUser,
 }
 
 impl StatementVariant {
@@ -211,6 +212,7 @@ impl StatementVariant {
             Statement::CreateUser(_) => Self::CreateUser,
             Statement::SetUserPassword(_) => Self::SetUserPassword,
             Statement::SetUserAccess(_) => Self::SetUserAccess,
+            Statement::DeleteUser(_) => Self::DeleteUser,
             Statement::CreateResource(_) => Self::CreateResource,
             Statement::RebindResource(_) => Self::RebindResource,
             Statement::ResetWasmState(_) => Self::ResetWasmState,
@@ -488,6 +490,7 @@ impl Arbitrary<'_> {
                     nervix_models::UserAccessStatus::Disabled,
                 ]),
             }),
+            StatementVariant::DeleteUser => Statement::DeleteUser(DeleteUser { name: self.name() }),
             StatementVariant::CreateResource => {
                 let if_not_exists = self.entropy.flag();
                 Statement::CreateResource(CreateStatement::new(

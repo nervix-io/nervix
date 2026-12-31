@@ -24,7 +24,7 @@ use nervix_consensus::{
     TransactionQueueLimits, TransactionQueueRequest, TransactionState, TransactionStatement,
     TransactionStatementRequest,
 };
-use nervix_models::{DomainName, UserName};
+use nervix_models::{DomainName, UserAccountId};
 
 use super::{
     super::{
@@ -80,7 +80,7 @@ fn standalone_transaction_result(transaction: &ReplicatedTransaction) -> Command
 /// checks against the command's transaction.
 struct StandaloneCommand<'a> {
     transaction_id: &'a str,
-    owner: &'a UserName,
+    owner: UserAccountId,
     domain: &'a DomainName,
     request: &'a TransactionStatementRequest,
     mutation: Option<&'a DomainMutationLease>,
@@ -138,7 +138,7 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn execute_standalone_transaction(
         &self,
         transaction_id: String,
-        owner: UserName,
+        owner: UserAccountId,
         domain: DomainName,
         request: TransactionStatementRequest,
         mutation: Option<&DomainMutationLease>,
@@ -149,7 +149,7 @@ impl SessionServiceImpl {
             nervix_primitives::task::consume_budget().await;
             let result = Box::pin(self.execute_standalone_transaction_attempt(
                 &attempt_transaction_id,
-                &owner,
+                owner,
                 &domain,
                 &request,
                 mutation,
@@ -181,7 +181,7 @@ impl SessionServiceImpl {
     async fn execute_standalone_transaction_attempt(
         &self,
         transaction_id: &str,
-        owner: &UserName,
+        owner: UserAccountId,
         domain: &DomainName,
         request: &TransactionStatementRequest,
         mutation: Option<&DomainMutationLease>,
@@ -359,7 +359,7 @@ impl SessionServiceImpl {
         let candidate = ReplicatedTransaction::open_for_command(
             command.transaction_id.to_owned(),
             command.domain.clone(),
-            command.owner.clone(),
+            command.owner,
             self.transaction_activity(),
             command.request.request_reference.clone(),
         );
@@ -432,7 +432,7 @@ impl SessionServiceImpl {
         transaction: &ReplicatedTransaction,
         prepared: Option<PreparedTransactionAdmission>,
     ) -> Result<ReplicatedTransaction, StandaloneSetback> {
-        if transaction.owner != *command.owner || transaction.domain != *command.domain {
+        if transaction.owner != command.owner || transaction.domain != *command.domain {
             return Err(StandaloneSetback::ended(command_error(format!(
                 "durable command transaction '{}' is bound to a different owner or domain",
                 transaction.id
@@ -476,7 +476,7 @@ impl SessionServiceImpl {
             .consensus
             .queue_transaction_statement(TransactionQueueRequest {
                 id: command.transaction_id.to_owned(),
-                owner: command.owner.clone(),
+                owner: command.owner,
                 domain: command.domain.clone(),
                 activity: self.transaction_activity(),
                 statement: admitted,
@@ -560,7 +560,7 @@ impl SessionServiceImpl {
                 .consensus
                 .start_transaction_commit(
                     command.transaction_id.to_owned(),
-                    command.owner.clone(),
+                    command.owner,
                     self.transaction_activity(),
                     prepared.expected_preview,
                     prepared.report,

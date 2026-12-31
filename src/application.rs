@@ -1515,69 +1515,75 @@ impl Application {
                         }
                     }
                     if !default_user_resolved {
-                        match UserName::parse(&default_user) {
-                            Ok(default_user_id)
-                                if consensus_for_reconcile
-                                    .current_user(&default_user_id)
-                                    .await
-                                    .is_none() =>
-                            {
-                                if let Some(password) = init_default_user_password.clone() {
-                                    match prepare_user_record(
-                                        runtime_for_reconcile.executor(),
-                                        default_user_id.clone(),
-                                        password,
-                                        nervix_models::EntityLabels::default(),
-                                        nervix_models::PasswordCost::try_from(consensus_for_reconcile.cluster_parameters().assured("reconciliation starts after cluster policy initialization").values.password_iterations()).assured("committed policy validates the password cost"),
-                                    )
-                                    .await
-                                    {
-                                        Ok(user) => {
-                                            let user_name = user.name.clone();
-                                            if let Err(error) =
-                                                consensus_for_reconcile.create_user(user).await
-                                            {
+                        if consensus_for_reconcile.user_directory_bootstrap()
+                            == nervix_models::UserDirectoryBootstrap::Initialized
+                        {
+                            default_user_resolved = true;
+                        } else {
+                            match UserName::parse(&default_user) {
+                                Ok(default_user_id) => {
+                                    if let Some(password) = init_default_user_password.clone() {
+                                        match prepare_user_record(
+                                            runtime_for_reconcile.executor(),
+                                            default_user_id.clone(),
+                                            password,
+                                            nervix_models::EntityLabels::default(),
+                                            nervix_models::PasswordCost::try_from(
+                                                consensus_for_reconcile
+                                                    .cluster_parameters()
+                                                    .assured("reconciliation starts after cluster policy initialization")
+                                                    .values
+                                                    .password_iterations(),
+                                            )
+                                            .assured("committed policy validates the password cost"),
+                                        )
+                                        .await
+                                        {
+                                            Ok(user) => {
+                                                let user_name = user.name.clone();
+                                                if let Err(error) = consensus_for_reconcile
+                                                    .initialize_user_directory(user)
+                                                    .await
+                                                {
+                                                    warn!(
+                                                        error = %format_args!("{error:#}"),
+                                                        "failed to initialize the cluster user directory"
+                                                    );
+                                                } else {
+                                                    default_user_resolved = true;
+                                                    info!(
+                                                        user = user_name.as_str(),
+                                                        "initialized the cluster user directory"
+                                                    );
+                                                }
+                                            }
+                                            Err(error) => {
                                                 warn!(
                                                     error = %format_args!("{error:#}"),
-                                                    "failed to create the configured initial user"
+                                                    "failed to prepare the configured initial user"
                                                 );
-                                            } else {
                                                 default_user_resolved = true;
-                                                info!(
-                                                    user = user_name.as_str(),
-                                                    "created the configured initial user"
-                                                );
                                             }
                                         }
-                                        Err(error) => {
-                                            warn!(
-                                                error = %format_args!("{error:#}"),
-                                                "failed to prepare the configured initial user"
-                                            );
-                                            default_user_resolved = true;
-                                        }
+                                    } else if !missing_init_default_user_password_warned {
+                                        warn!(
+                                            user = default_user.as_str(),
+                                            "the initial user is not configured; set \
+                                             --initial-user-password or \
+                                             NERVIX_INITIAL_USER_PASSWORD before first startup"
+                                        );
+                                        missing_init_default_user_password_warned = true;
                                     }
-                                } else if !missing_init_default_user_password_warned {
-                                    warn!(
-                                        user = default_user.as_str(),
-                                        "the initial user is not configured; set \
-                                         --initial-user-password or \
-                                         NERVIX_INITIAL_USER_PASSWORD before first startup"
-                                    );
-                                    missing_init_default_user_password_warned = true;
                                 }
-                            }
-                            Ok(_) => {
-                                default_user_resolved = true;
-                            }
-                            Err(error) => {
-                                if !missing_init_default_user_password_warned {
-                                    warn!(
-                                        user = default_user.as_str(),
-                                        error = %format_args!("{error:#}"),
-                                        "the configured initial user name is invalid"
-                                    );
-                                    missing_init_default_user_password_warned = true;
+                                Err(error) => {
+                                    if !missing_init_default_user_password_warned {
+                                        warn!(
+                                            user = default_user.as_str(),
+                                            error = %format_args!("{error:#}"),
+                                            "the configured initial user name is invalid"
+                                        );
+                                        missing_init_default_user_password_warned = true;
+                                    }
                                 }
                             }
                         }

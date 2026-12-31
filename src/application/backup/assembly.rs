@@ -570,7 +570,7 @@ mod tests {
         );
         let upload = |version: u64, state: ResourceUploadState| ResourceUpload {
             key: ResourceUploadKey::new(
-                user("alice"),
+                nervix_models::UserAccountId::FIRST,
                 prod.clone(),
                 resource("model"),
                 ResourceUploadIdentity::parse(format!("upload-{version}"))

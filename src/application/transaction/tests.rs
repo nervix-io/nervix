@@ -217,12 +217,12 @@ async fn empty_transaction_commit_storage_failure_is_reported() {
         path,
     } = build_test_service_with_probe(true, probe.clone()).await;
     let id = "empty-storage-failure".to_string();
-    let owner = SessionSubscriptions::new().user;
+    let owner = SessionSubscriptions::new().account_id;
     let activity = service.transaction_activity();
     let transaction = ReplicatedTransaction::open(
         id.clone(),
         DomainName::parse("default").assured("the test domain name is valid"),
-        owner.clone(),
+        owner,
         activity,
     );
     service
@@ -310,7 +310,7 @@ async fn explicit_commit_recovers_the_result_recorded_after_its_attempt_failed()
             .to_string();
         let node = service.inner.consensus.local_node_id().clone();
         let domain = DomainName::parse("default").assured("the test domain name is valid");
-        let owner = session.user.clone();
+        let owner = session.account_id;
         let activity = service.transaction_activity();
         faults.refuse_next_model_publication(domain, ModelPublicationRefusalKind::SaturatedLog);
         faults.pause_explicit_commit_failure(node.clone(), id.clone());
@@ -318,7 +318,6 @@ async fn explicit_commit_recovers_the_result_recorded_after_its_attempt_failed()
         let original = {
             let service = service.clone();
             let id = id.clone();
-            let owner = owner.clone();
             nervix_primitives::task::spawn(async move {
                 service
                     .commit_identified_transaction(id, owner, activity, None)
@@ -421,7 +420,7 @@ async fn a_clean_close_revert_that_fails_reports_its_cause_and_leaves_the_transa
     let transaction = ReplicatedTransaction::open(
         id.clone(),
         DomainName::parse("default").assured("the test domain name is valid"),
-        subscriptions.user.clone(),
+        subscriptions.account_id,
         activity,
     );
     service
@@ -495,7 +494,7 @@ async fn attaching_an_overdue_transaction_atomically_expires_it() {
     let transaction = ReplicatedTransaction::open(
         id.clone(),
         DomainName::parse("default").assured("the test domain is an accepted literal"),
-        subscriptions.user.clone(),
+        subscriptions.account_id,
         activity,
     );
     service
@@ -773,7 +772,7 @@ async fn process_command_queues_transaction_across_requests_and_reverts() {
     let replayed = service
         .revert_identified_transaction(
             reverted_status.transaction_id().to_string(),
-            subscriptions.user.clone(),
+            subscriptions.account_id,
             service.transaction_activity(),
         )
         .await;

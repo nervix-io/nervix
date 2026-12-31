@@ -11,7 +11,7 @@ use nervix_consensus::{ReplicatedTransaction, TransactionState};
 use nervix_models::{
     DomainName, ExecutionStepOutcome, TransactionInspection, TransactionInspectionRejection,
     TransactionInspectionRequest, TransactionInspectionTarget, TransactionLifecycle,
-    TransactionOperationNumber, TransactionPosition, UserName,
+    TransactionOperationNumber, TransactionPosition,
 };
 
 use super::{super::TransactionLimits, InspectingSession, TransactionInspectionOutcome};
@@ -231,7 +231,7 @@ async fn inspecting_another_owned_transaction_changes_no_binding_or_queue_positi
     let other = ReplicatedTransaction::open(
         other_id.clone(),
         DomainName::parse("default").assured("the fixture domain is an accepted literal"),
-        subscriptions.user.clone(),
+        subscriptions.account_id,
         service.transaction_activity(),
     );
     service
@@ -352,7 +352,9 @@ async fn inspecting_a_transaction_owned_by_another_user_is_refused() {
     let other = ReplicatedTransaction::open(
         other_id.clone(),
         DomainName::parse("default").assured("the fixture domain is an accepted literal"),
-        UserName::parse("auditor").assured("the other owner is an accepted literal"),
+        nervix_models::UserAccountId::FIRST
+            .next()
+            .assured("the second test account id does not overflow"),
         service.transaction_activity(),
     );
     service
