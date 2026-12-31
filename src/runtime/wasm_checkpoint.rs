@@ -353,11 +353,14 @@ async fn save_wasm_instance(
         state.record_failed_save();
         return Err(live.module.authority_failure(error));
     }
+    let spare_capacity = super::wasm_guest_save::SealedGuestSave::seal_capacity_for(
+        &live.guest.scheduled_timeouts(),
+    );
     let returned = live
         .guest
         .save_state_with_spare_capacity(
             nervix_wasm::WasmExecutionContext::new(execution_now),
-            super::wasm_guest_save::SealedGuestSave::SEAL_CAPACITY,
+            spare_capacity,
         )
         .await;
     let bytes = match returned {
@@ -367,7 +370,9 @@ async fn save_wasm_instance(
             return Err(live.module.guest_failure(error, None));
         }
     };
-    state.save(bytes, live.module.lifetime);
+    let timeouts = live.guest.scheduled_timeouts();
+    state.save_with_timeouts(bytes, live.module.lifetime, &timeouts);
+    live.guest.mark_timeouts_saved();
     Ok(())
 }
 

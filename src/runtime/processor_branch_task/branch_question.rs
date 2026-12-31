@@ -167,8 +167,22 @@ impl ProcessorNodeDispatchContext<'_> {
                 () = self.hear_owner(parametrizer, key) => {},
             }
         }
-        self.takes(parametrizer, key, branch)
-            .then(|| branch.incarnation())
+        if self.takes(parametrizer, key, branch) {
+            return Some(branch.incarnation());
+        }
+        if let Some(transition) = self.template.partition_transition.as_ref()
+            && key
+                .inherited_origin()
+                .is_some_and(|origin| origin.epoch < transition.epoch)
+            && let Some(in_use) = self
+                .runtime_handle
+                .moved_branch_for_former_origin(self.domain, transition, key)
+                .await
+            && in_use.incarnation == branch.incarnation()
+        {
+            return Some(branch.incarnation());
+        }
+        None
     }
 
     /// Asks the current owner of `key`'s partition for its table until the owner has answered.
@@ -182,21 +196,40 @@ impl ProcessorNodeDispatchContext<'_> {
     /// The lifetime of `key`'s branch in the current owner's table, read from that owner when this
     /// node's copy does not name the branch, or nothing when the owner does not hold it either. A
     /// partition that gave the branch to the one that claims its key does not hold it any longer.
+    ///
+    /// During a partition transition, a result that left a former partition right before its key
+    /// moved to another partition still carries the former epoch's origin. If the former partition
+    /// no longer names the key, fall back to the partition that now holds the moved pre-transition
+    /// incarnation so the in-flight result is not lost.
     async fn follow_owner(&self, parametrizer: &ParametrizerName, key: &BranchKey) -> Option<u64> {
         loop {
             nervix_primitives::task::consume_budget().await;
-            if let Ok(Some(followed)) =
+            if let Ok(Some(incarnation)) =
                 self.runtime_handle
                     .kept_branch_incarnation(self.domain, parametrizer, key)
             {
-                return Some(followed);
+                return Some(incarnation);
             }
             if self.ask_owner(parametrizer, key).await
                 && let Ok(decision) =
                     self.runtime_handle
                         .kept_branch_incarnation(self.domain, parametrizer, key)
             {
-                return decision;
+                if decision.is_some() {
+                    return decision;
+                }
+                if let Some(transition) = self.template.partition_transition.as_ref()
+                    && key
+                        .inherited_origin()
+                        .is_some_and(|origin| origin.epoch < transition.epoch)
+                    && let Some(in_use) = self
+                        .runtime_handle
+                        .moved_branch_for_former_origin(self.domain, transition, key)
+                        .await
+                {
+                    return Some(in_use.incarnation);
+                }
+                return None;
             }
             self.before_asking_again().await;
         }

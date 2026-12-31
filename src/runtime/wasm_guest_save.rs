@@ -12,25 +12,64 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use std::time::Duration;
+
 use error_stack::{Report, ResultExt as _};
+use meticulous::OptionExt as _;
 #[cfg(test)]
 use meticulous::ResultExt as _;
 use nervix_branches::BranchLifetime;
+use nervix_models::Timestamp;
+use nervix_wasm::{WasmScheduledTimeouts, WasmTimeoutHandle, WasmTimeoutRequest};
 use rkyv::{
     Archive, Place, Serialize as RkyvSerialize,
     rancor::Fallible,
     vec::{ArchivedVec, VecResolver},
 };
 
-/// One guest-state save as it is stored: the lifetime of the branch that saved it, and what its
-/// guest returned. A branch continues only from a save its own lifetime made, so a save of an ended
-/// lifetime that a stale copy still holds is never restored as a later lifetime's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, rkyv::Deserialize)]
+struct StoredWasmTimeout {
+    handle: i64,
+    requested_at: Timestamp,
+    delay_secs: u64,
+    delay_subsec_nanos: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, rkyv::Deserialize)]
+struct SealedScheduledTimeouts {
+    next_handle: i64,
+    requests: Vec<StoredWasmTimeout>,
+}
+
+impl SealedScheduledTimeouts {
+    fn from_timeouts(timeouts: &WasmScheduledTimeouts) -> Self {
+        Self {
+            next_handle: timeouts.next_handle.max(1),
+            requests: timeouts
+                .requests
+                .iter()
+                .map(|request| StoredWasmTimeout {
+                    handle: request.handle.raw(),
+                    requested_at: request.requested_at,
+                    delay_secs: request.delay.as_secs(),
+                    delay_subsec_nanos: request.delay.subsec_nanos(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// One guest-state save as it is stored: the lifetime of the branch that saved it, what its guest
+/// returned, and any host-scheduled timeouts pending for the branch. A branch continues only from a
+/// save its own lifetime made, so a save of an ended lifetime that a stale copy still holds is
+/// never restored as a later lifetime's.
 ///
 /// Unparametrized work names no lifetime.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, rkyv::Deserialize)]
 pub(super) struct SealedGuestSave {
     lifetime: Option<u64>,
     guest: Vec<u8>,
+    timeouts: SealedScheduledTimeouts,
 }
 
 /// A failure to read a stored guest-state save.
@@ -50,14 +89,15 @@ pub(super) enum GuestSaveError {
 }
 
 /// A stored save, read in place.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct OpenedGuestSave<'a> {
     pub(super) lifetime: BranchLifetime,
     pub(super) guest: &'a [u8],
+    pub(super) timeouts: WasmScheduledTimeouts,
 }
 
 /// The guest's bytes of a save, already at the start of the buffer being sealed. They are archived
-/// in place: sealing writes only the record's root after them.
+/// in place: sealing writes only the timeouts (when present) and the record's root after them.
 struct GuestBytesInPlace {
     len: usize,
 }
@@ -85,11 +125,13 @@ impl<S: Fallible + ?Sized> RkyvSerialize<S> for GuestBytesInPlace {
 struct GuestSaveRoot {
     lifetime: Option<u64>,
     guest: GuestBytesInPlace,
+    timeouts: SealedScheduledTimeouts,
 }
 
 impl SealedGuestSave {
-    /// The spare capacity a guest's saved bytes need after them, so that sealing them grows the
-    /// buffer without moving it: the record's root and the padding that aligns it.
+    /// The spare capacity a guest's saved bytes need after them when no host-scheduled timeouts
+    /// are pending, so that sealing them grows the buffer without moving it: the record's root and
+    /// the padding that aligns it.
     #[cfg_attr(
         nervix_lint,
         nervix::constant(
@@ -101,16 +143,46 @@ impl SealedGuestSave {
     pub(super) const SEAL_CAPACITY: usize = std::mem::size_of::<ArchivedSealedGuestSave>()
         + std::mem::align_of::<ArchivedSealedGuestSave>();
 
-    /// Seal `guest`, the bytes a guest of the branch of `lifetime` returned, into a stored save.
-    /// The bytes stay where they are: only the record's root is written after them, into the
-    /// spare capacity [`Self::SEAL_CAPACITY`] names.
+    /// The spare capacity a guest's saved bytes need after them to seal `timeouts` and the
+    /// record's root in place without moving the buffer.
+    pub(super) fn seal_capacity_for(timeouts: &WasmScheduledTimeouts) -> usize {
+        if timeouts.requests.is_empty() {
+            return Self::SEAL_CAPACITY;
+        }
+        let entries = timeouts
+            .requests
+            .len()
+            .checked_mul(std::mem::size_of::<ArchivedStoredWasmTimeout>())
+            .assured("timeout entry count fits in usize");
+        let aligned = entries
+            .checked_add(std::mem::align_of::<ArchivedStoredWasmTimeout>())
+            .assured("aligned timeout entry bytes fit in usize");
+        Self::SEAL_CAPACITY
+            .checked_add(aligned)
+            .assured("bounded timeout entries fit inside a seal spare-capacity hint")
+    }
+
+    /// Seal `guest`, the bytes a guest of the branch of `lifetime` returned, with no pending
+    /// host-scheduled timeouts, into a stored save.
+    #[cfg(test)]
     pub(super) fn seal(
         guest: Vec<u8>,
         lifetime: BranchLifetime,
     ) -> error_stack::Result<Vec<u8>, GuestSaveError> {
+        Self::seal_with_timeouts(guest, lifetime, &WasmScheduledTimeouts::default())
+    }
+
+    /// Seal `guest` and `timeouts` for the branch of `lifetime` into a stored save. The guest's
+    /// bytes stay where they are when the buffer carries [`Self::seal_capacity_for`] spare bytes.
+    pub(super) fn seal_with_timeouts(
+        guest: Vec<u8>,
+        lifetime: BranchLifetime,
+        timeouts: &WasmScheduledTimeouts,
+    ) -> error_stack::Result<Vec<u8>, GuestSaveError> {
         let sealed = GuestSaveRoot {
             lifetime: lifetime.incarnation(),
             guest: GuestBytesInPlace { len: guest.len() },
+            timeouts: SealedScheduledTimeouts::from_timeouts(timeouts),
         };
         rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(&sealed, guest)
             .change_context(GuestSaveError::Seal)
@@ -126,9 +198,43 @@ impl SealedGuestSave {
             .lifetime
             .as_ref()
             .map(|incarnation| incarnation.to_native());
+        let next_handle: i64 = archived.timeouts.next_handle.into();
+        if next_handle < 1 {
+            return Err(Report::new(GuestSaveError::Decode)
+                .attach_printable(format!("invalid WASM timeout next handle {next_handle}")));
+        }
+        let mut requests = Vec::with_capacity(archived.timeouts.requests.len());
+        for stored_timeout in archived.timeouts.requests.iter() {
+            let handle: i64 = stored_timeout.handle.into();
+            if handle < 1 {
+                return Err(Report::new(GuestSaveError::Decode)
+                    .attach_printable(format!("invalid WASM timeout handle {handle}")));
+            }
+            let delay_subsec_nanos: u32 = stored_timeout.delay_subsec_nanos.into();
+            if delay_subsec_nanos >= 1_000_000_000 {
+                return Err(
+                    Report::new(GuestSaveError::Decode).attach_printable(format!(
+                        "invalid WASM timeout subsecond nanoseconds {delay_subsec_nanos}"
+                    )),
+                );
+            }
+            let requested_at: Timestamp =
+                rkyv::deserialize::<Timestamp, rkyv::rancor::Error>(&stored_timeout.requested_at)
+                    .map_err(|error| Report::new(GuestSaveError::Decode).attach_printable(error))?;
+            let delay_secs: u64 = stored_timeout.delay_secs.into();
+            requests.push(WasmTimeoutRequest {
+                handle: WasmTimeoutHandle::from_raw(handle),
+                requested_at,
+                delay: Duration::new(delay_secs, delay_subsec_nanos),
+            });
+        }
         Ok(OpenedGuestSave {
             lifetime: BranchLifetime::new(lifetime),
             guest: archived.guest.as_slice(),
+            timeouts: WasmScheduledTimeouts {
+                next_handle,
+                requests,
+            },
         })
     }
 
@@ -138,6 +244,7 @@ impl SealedGuestSave {
         Self {
             lifetime: lifetime.incarnation(),
             guest,
+            timeouts: SealedScheduledTimeouts::from_timeouts(&WasmScheduledTimeouts::default()),
         }
     }
 

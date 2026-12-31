@@ -102,7 +102,7 @@ mod claim_fetch_tests;
 /// claiming the branch's key.
 pub(in crate::runtime) enum ProcessorBranchSlot {
     /// The key's branch runs here.
-    Live(ProcessorBranchTask),
+    Live(Box<ProcessorBranchTask>),
     /// The key's branch stopped and its state was released to the unit the current partition count
     /// places it in. The state stays here, and the key in this unit's lifecycle, until that unit
     /// installed it and asks this one to forget it. The forget is confirmed once a stored lifecycle
@@ -374,6 +374,8 @@ pub(super) enum ClaimProgress {
     },
     /// The wait of a key for the unit that the key's branch belongs to ended.
     HandedOver(EndedHandover),
+    /// A prompt handover started for a moved timed branch (window or WASM processor) ended.
+    PromptHandoverEnded { key: BranchKey },
 }
 
 impl ClaimProgress {
@@ -384,7 +386,8 @@ impl ClaimProgress {
             Self::Located { key, .. }
             | Self::Claimed { key, .. }
             | Self::Recorded { key, .. }
-            | Self::HandedOver(EndedHandover { key, .. }) => Some(key),
+            | Self::HandedOver(EndedHandover { key, .. })
+            | Self::PromptHandoverEnded { key } => Some(key),
             Self::Built { install, .. } => Some(&install.key),
             Self::CatalogRead(_) | Self::Forgotten { .. } | Self::CheckedTakeover { .. } => None,
         }
@@ -410,7 +413,8 @@ impl ClaimProgress {
             | Self::Recorded { .. }
             | Self::Forgotten { .. }
             | Self::CheckedTakeover { .. }
-            | Self::HandedOver(_) => false,
+            | Self::HandedOver(_)
+            | Self::PromptHandoverEnded { .. } => false,
         }
     }
 
@@ -436,7 +440,8 @@ impl ClaimProgress {
             | Self::CatalogRead(_)
             | Self::Recorded { .. }
             | Self::Built { .. }
-            | Self::CheckedTakeover { .. } => false,
+            | Self::CheckedTakeover { .. }
+            | Self::PromptHandoverEnded { .. } => false,
         }
     }
 }
@@ -715,7 +720,8 @@ impl ProcessorPartitionMoves {
             | ClaimProgress::Recorded { .. }
             | ClaimProgress::Forgotten { .. }
             | ClaimProgress::CheckedTakeover { .. }
-            | ClaimProgress::HandedOver(_) => Some(claim),
+            | ClaimProgress::HandedOver(_)
+            | ClaimProgress::PromptHandoverEnded { .. } => Some(claim),
         }
     }
 
@@ -1424,6 +1430,13 @@ impl ProcessorPartitionMoves {
                     self.refuse_waiting(domain, inputs, reason);
                 }
             },
+            ClaimProgress::PromptHandoverEnded { key } => {
+                if let Some(slot) = parts.get(&Some(key))
+                    && let Some(branch) = slot.live()
+                {
+                    branch.end_prompt_handover();
+                }
+            }
             ClaimProgress::Forgotten { result: Ok(()), .. } => {}
             // The holder's node stopped with the copies, as it does when it fails before a forget.
             ClaimProgress::Forgotten {
@@ -2098,7 +2111,7 @@ fn install_built_branch(
         incarnation,
         last_activity,
         claimed_in,
-        ProcessorBranchSlot::Live(task),
+        ProcessorBranchSlot::Live(Box::new(task)),
     );
     if parts.version() < incarnation {
         parts.set_version(incarnation);
@@ -2681,6 +2694,11 @@ async fn release_branch(
         .live()
         .verified("a holder starts a release only for a key whose branch runs");
     let processor = ModelName::from(&template.owner.node.identifier);
+    let rested_for_release =
+        template.owner.node.kind.starts_results_in_time() && !task.is_resting();
+    if rested_for_release {
+        task.set_resting(true);
+    }
     let handoff = hand_off_processor_branch(
         &context.domain,
         processor.clone(),
@@ -2691,6 +2709,9 @@ async fn release_branch(
     )
     .await;
     let Some(handoff) = handoff else {
+        if rested_for_release {
+            task.set_resting(false);
+        }
         return Err(RemoteOperationFailure::not_ready(
             RemoteOperationSubject::entity(&context.domain, template.owner.node.kind, processor),
         ));

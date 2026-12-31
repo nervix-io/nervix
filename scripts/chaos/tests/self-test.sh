@@ -1262,6 +1262,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/late-switch-self-test.sh"
 "${script_dir}/failed-swap-self-test.sh"
 "${script_dir}/grown-topic-self-test.sh"
+"${script_dir}/grown-topic-timers-self-test.sh"
 "${script_dir}/second-growth-self-test.sh"
 "${script_dir}/twice-grown-topic-self-test.sh"
 "${script_dir}/grown-timers-self-test.sh"

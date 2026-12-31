@@ -401,6 +401,62 @@ fn a_claimed_branch_keeps_its_incarnation_and_evicts_only_this_partitions_lru() 
         "the partition it came from forgets it once this registry is on every replica"
     );
 }
+#[test]
+fn older_epoch_report_does_not_downgrade_confirmed_inherited_origin() {
+    let mut owner = ParametrizerPartition::new(
+        subject(),
+        Some(NonZeroUsize::new(4).expect("positive limit")),
+        std::time::Duration::from_secs(60),
+        Vec::new(),
+        tenant_order(),
+        nervix_models::CheckpointLineage::new(1).into(),
+    );
+    let epoch1 = PartitionEpochNumber::FIRST;
+    let epoch2 = epoch1.next();
+    let key_epoch1 = crate::runtime::test_fixtures::inherited_tenant_key("alpha", 2, epoch1);
+    let key_epoch2 = crate::runtime::test_fixtures::inherited_tenant_key("alpha", 2, epoch2);
+
+    let placed = owner.place(ordered(&key_epoch1), at(1));
+    assert_eq!(
+        owner
+            .registry
+            .stored_key(&key_epoch1)
+            .and_then(BranchKey::inherited_origin)
+            .map(|origin| origin.epoch),
+        Some(epoch1)
+    );
+
+    // An epoch-2 report upgrades the stored origin to epoch 2.
+    let (accepted, publication) = owner.report(&key_epoch2, placed.incarnation, at(2));
+    assert!(accepted);
+    assert!(publication.is_some());
+    assert_eq!(
+        owner
+            .registry
+            .stored_key(&key_epoch1)
+            .and_then(BranchKey::inherited_origin)
+            .map(|origin| origin.epoch),
+        Some(epoch2)
+    );
+
+    // A later-timestamp report carrying an older epoch (e.g., an epoch-1 window closing after
+    // epoch-2 input already confirmed the key here) must not downgrade the origin back to epoch 1.
+    let (accepted, publication) = owner.report(&key_epoch1, placed.incarnation, at(3));
+    assert!(accepted);
+    assert!(
+        publication.is_none(),
+        "an older-epoch report must not overwrite a newer-epoch origin"
+    );
+    assert_eq!(
+        owner
+            .registry
+            .stored_key(&key_epoch1)
+            .and_then(BranchKey::inherited_origin)
+            .map(|origin| origin.epoch),
+        Some(epoch2)
+    );
+}
+
 fn wasm_processor(name: &str) -> ModelName {
     ModelName::from(&nervix_models::WasmProcessorName::parse(name).expect("valid processor"))
 }
