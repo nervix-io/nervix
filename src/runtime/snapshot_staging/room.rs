@@ -466,4 +466,10 @@ impl SnapshotStaging {
     pub(crate) fn area_bytes(&self) -> u64 {
         self.limits.staging_bytes
     }
+
+    /// Subscribes to how many requests are currently parked waiting for staging room.
+    #[cfg(test)]
+    pub(crate) fn waiters(&self) -> nervix_primitives::sync::watch::Receiver<usize> {
+        self.room.waiters()
+    }
 }

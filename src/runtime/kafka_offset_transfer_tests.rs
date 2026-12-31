@@ -15,7 +15,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use nervix_connector::DomainOffsetPosition;
-use nervix_interconnect::Transport;
+use nervix_interconnect::{PoolClass, Transport};
 use nervix_models::{DomainNodeRef, ModelKind, ModelName, SchemaFingerprint};
 use nervix_primitives::{sync::watch, task::JoinHandle, time::timeout};
 
@@ -63,6 +63,15 @@ impl CopyingNode {
             .stage(1)
             .await
             .assured("nothing holds any of the staging area yet")
+    }
+
+    /// Waits until a request on this node is parked waiting for staging room.
+    async fn until_waiting_for_staging(&self) {
+        let mut waiters = self.runtime.snapshot_staging().waiters();
+        timeout(PATIENCE, waiters.wait_for(|waiting| *waiting > 0))
+            .await
+            .expect("the replica waits for staging room")
+            .assured("the staging area keeps its waiter channel");
     }
 
     /// Follows the schedule in which `owner` runs the ingestor and `replica` keeps a copy of its
@@ -196,15 +205,6 @@ impl CopiedOffsets {
         })
     }
 
-    /// Waits until the owner was asked for `copies` copies.
-    async fn until_asked(&self, copies: u64) {
-        let mut asked = self.asked.clone();
-        timeout(PATIENCE, asked.wait_for(|asked| *asked == copies))
-            .await
-            .expect("the replica asks its owner for a copy")
-            .assured("the owner keeps its handler");
-    }
-
     /// Asserts that the replica holds every offset the owner committed, at the owner's revision.
     fn assert_copied(&self) {
         let committed = self.originator.read();
@@ -284,15 +284,25 @@ async fn an_owner_at_data_and_out_of_staging_room_copies_its_stored_offsets() {
 }
 
 /// The replica has no staging room for the copy, whose length it learns only from the head of the
-/// owner's answer. It gives that answer back before it waits, because the answer takes the one place
-/// the connection has for state copies: another copy from the same owner goes on meanwhile. Once it
-/// has room it asks again, and takes what the owner committed by then.
+/// owner's answer. It gives that answer back before it waits, so it holds no bulk stream while
+/// waiting and another copy from the same owner goes on meanwhile. Once it has room it asks again,
+/// and takes what the owner committed by then.
 #[nervix_primitives::test]
 async fn a_replica_without_staging_room_waits_without_its_owners_stream() {
     let offsets = CopiedOffsets::between(Runtime::new(), Runtime::with_staging_area(1, None)).await;
     let filled = offsets.replica.fill_staging().await;
     let waiting = offsets.start_copy();
-    offsets.until_asked(1).await;
+    offsets.replica.until_waiting_for_staging().await;
+    assert_eq!(
+        *offsets.asked.borrow(),
+        1,
+        "the waiting copy asked its owner once before waiting for staging room"
+    );
+    assert_eq!(
+        offsets.replica.transport.snapshot().leased_streams[PoolClass::Bulk.index()],
+        0,
+        "a copy that waits for staging room holds no stream to its owner"
+    );
 
     let dispatcher = offsets
         .replica
