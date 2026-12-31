@@ -613,6 +613,9 @@ impl Site {
 
     fn write(&self, file: &str, contents: &[u8]) -> PathBuf {
         let path = self.path(file);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).assured("the test's directory is writable");
+        }
         std::fs::write(&path, contents).assured("the test's directory is writable");
         path
     }
@@ -923,19 +926,32 @@ async fn the_provisioner_refuses_unknown_names_unusable_material_and_another_sco
     );
 }
 
+fn refusal_without_path(message: &str, path: &Path) -> String {
+    let path_text = path.display().to_string();
+    assert!(message.contains(&path_text), "{message}");
+    message.replace(&path_text, "<path>")
+}
+
 #[nervix_primitives::test]
 async fn a_refusal_of_a_secret_file_never_shows_its_characters() {
     let site = Site::new();
     let text = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh!=";
-    let path = site.write("metadata.secret", text.as_bytes());
-    let refused = super::read_secret_file(&path)
-        .await
-        .map(|_| ())
-        .map_err(|report| format!("{report:?}{report:#}"));
-    let message = refused.err().assured("an invalid character is refused");
-    assert!(message.contains("offset 42"), "{message}");
-    assert!(!message.contains(text), "{message}");
-    assert!(!message.contains("33"), "{message}");
+    for file in ["metadata.secret", "dir-33/metadata.secret"] {
+        let path = site.write(file, text.as_bytes());
+        let refused = super::read_secret_file(&path)
+            .await
+            .map(|_| ())
+            .map_err(|report| format!("{report:?}{report:#}"));
+        let message = refused.err().assured("an invalid character is refused");
+        let without_path = refusal_without_path(&message, &path);
+        assert!(without_path.contains("offset 42"), "{message}");
+        assert!(!without_path.contains(text), "{message}");
+        assert!(!without_path.contains('!'), "{message}");
+        assert!(!without_path.contains("33"), "{message}");
+
+        let leaked = format!("{message}: Invalid symbol 33, offset 42.");
+        assert!(refusal_without_path(&leaked, &path).contains("33"));
+    }
 }
 
 #[nervix_primitives::test]
