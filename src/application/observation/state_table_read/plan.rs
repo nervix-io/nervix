@@ -263,7 +263,7 @@ impl SessionServiceImpl {
                 .node(entity)
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
             let processor_name = WasmProcessorName::from(&entity.identifier);
-            let mut tables = Vec::with_capacity(node.wasm_state_tables.len().saturating_add(1));
+            let mut tables = Vec::new();
             tables.push(TableColumns {
                 table: StateTableRef::Processor {
                     processor: entity.clone(),

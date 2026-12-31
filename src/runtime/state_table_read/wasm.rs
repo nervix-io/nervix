@@ -24,7 +24,7 @@
     )
 )]
 
-use std::{collections::BTreeMap, num::NonZeroU64};
+use std::num::NonZeroU64;
 
 use arrow_array::{
     Array, ArrayRef, BooleanArray, RecordBatch, UInt64Array, builder::StringBuilder,
@@ -36,11 +36,11 @@ use nervix_execution::{
     AdmissionError, Cancellation, CpuSemaphore, ExecutionError, Executor, MemoryClass,
 };
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, FieldName, GuestBatchRow, GuestRowPosition, ModelKind,
-    ModelName, NodeRef, ParseAsType, ResourceId, ResourceName, SchemaField,
-    StateTableBranchFailure, StateTableBranchFailureReason, StateTableBranchPosition,
-    StateTableBranchRows, StateTableReach, StateTableRowPosition, StateTableRowPositions,
-    Timestamp, Unit, WasmProcessorLimits, WasmProcessorName, WasmRecoveryInspection,
+    DomainName, FieldName, GuestBatchRow, GuestRowPosition, ModelKind, ModelName, NodeRef,
+    ParseAsType, ResourceId, ResourceName, SchemaField, StateTableBranchFailure,
+    StateTableBranchFailureReason, StateTableBranchPosition, StateTableBranchRows, StateTableReach,
+    StateTableRowPosition, StateTableRowPositions, Timestamp, Unit, WasmProcessorLimits,
+    WasmProcessorName, WasmRecoveryInspection,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc},
@@ -121,14 +121,26 @@ impl Runtime {
             .wasm_state_generations
             .clone()
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
-        let checkpoints = self.unit_wasm_checkpoints(read.domain, &processor.identifier, read.unit);
-        let recoveries =
-            self.unit_wasm_recoveries(read.domain, &processor.identifier, read.unit, read.placed);
+        let unparametrized_recovery = match read.placed.wasm_state_recovery.as_ref() {
+            Some(budget) => match budget.attempt() {
+                Some(attempt) => Some(WasmRecoveryInspection {
+                    generation: attempt.generation(),
+                    rejection: attempt.rejection(),
+                    request: attempt.request().clone(),
+                    outcome: attempt.outcome(),
+                }),
+                None => None,
+            },
+            None => None,
+        };
         let replica_count = u64::try_from(read.placed.replica_nodes().len())
             .assured("a unit's assigned replica count fits u64");
         let source = WasmHeaderTable {
-            checkpoints,
-            recoveries,
+            runtime: self.clone(),
+            domain: read.domain.clone(),
+            processor: processor.identifier.clone(),
+            unit: read.unit,
+            unparametrized_recovery,
             generations,
             replica_count,
         };
@@ -153,7 +165,6 @@ impl Runtime {
             .wasm_scan_plan(read.domain, &processor_name)
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
         let declared_columns = declared_schema_fields(&read.layout)?;
-        let checkpoints = self.unit_wasm_checkpoints(read.domain, &processor_name, read.unit);
         let entity = read.table.entity();
         let PageBranches {
             mut branches,
@@ -211,7 +222,12 @@ impl Runtime {
                 continue;
             }
             let fingerprint = key.key().map(BranchKey::fingerprint);
-            let Some(observed) = checkpoints.get(&fingerprint) else {
+            let Some(observed) = self.observe_unit_wasm_checkpoint(
+                read.domain,
+                &processor_name,
+                read.unit,
+                key.key(),
+            ) else {
                 page.finish_branch(&key);
                 continue;
             };
@@ -242,7 +258,7 @@ impl Runtime {
                     deadline: read.deadline,
                 },
                 &key,
-                observed,
+                &observed,
                 branch_resume,
                 &mut page,
             )
@@ -271,21 +287,6 @@ impl Runtime {
             page.row_bytes,
         )
         .await
-    }
-
-    fn unit_wasm_checkpoints(
-        &self,
-        domain: &DomainName,
-        processor: &ModelName,
-        unit: nervix_models::Unit,
-    ) -> BTreeMap<Option<BranchKeyFingerprint>, ObservedGuestState> {
-        let mut checkpoints = BTreeMap::new();
-        self.visit_wasm_processor_checkpoints(domain, processor, |placement, observed| {
-            if placement.unit == unit {
-                checkpoints.insert(observed.checkpoint.branch, observed);
-            }
-        });
-        checkpoints
     }
 
     fn wasm_scan_plan(&self, domain: &DomainName, processor: &ModelName) -> Option<WasmScanPlan> {
@@ -323,55 +324,24 @@ impl Runtime {
             clock: execution.domain_clock.clone(),
         })
     }
-    fn unit_wasm_recoveries(
-        &self,
-        domain: &DomainName,
-        processor: &ModelName,
-        unit: Unit,
-        placed: &nervix_models::ScheduledUnit,
-    ) -> BTreeMap<Option<BranchKeyFingerprint>, WasmRecoveryInspection> {
-        let mut recoveries = BTreeMap::new();
-        if let Some(attempt) = placed
-            .wasm_state_recovery
-            .as_ref()
-            .and_then(nervix_models::WasmStateRecoveryBudget::attempt)
-        {
-            recoveries.insert(
-                None,
-                WasmRecoveryInspection {
-                    generation: attempt.generation(),
-                    rejection: attempt.rejection(),
-                    request: attempt.request().clone(),
-                    outcome: attempt.outcome(),
-                },
-            );
-        }
-        if let Some(branch_recoveries) = self
-            .wasm_branch_recoveries_by_unit(domain, processor)
-            .remove(&unit)
-        {
-            for recovery in branch_recoveries {
-                recoveries.insert(
-                    Some(recovery.branch),
-                    WasmRecoveryInspection {
-                        generation: recovery.recovery.generation(),
-                        rejection: recovery.recovery.rejection(),
-                        request: recovery.recovery.request().clone(),
-                        outcome: recovery.recovery.outcome(),
-                    },
-                );
-            }
-        }
-        recoveries
-    }
 }
 
 /// Built-in read-only `header` table for a WASM processor unit.
 struct WasmHeaderTable {
-    checkpoints: BTreeMap<Option<BranchKeyFingerprint>, ObservedGuestState>,
-    recoveries: BTreeMap<Option<BranchKeyFingerprint>, WasmRecoveryInspection>,
+    runtime: Runtime,
+    domain: DomainName,
+    processor: ModelName,
+    unit: Unit,
+    unparametrized_recovery: Option<WasmRecoveryInspection>,
     generations: nervix_models::WasmStateGenerations,
     replica_count: u64,
+}
+
+fn opt_str_len(value: Option<&str>) -> usize {
+    match value {
+        Some(text) => text.len(),
+        None => 0,
+    }
 }
 
 #[derive(Clone)]
@@ -391,11 +361,14 @@ struct WasmHeaderRow {
 
 impl WasmHeaderRow {
     fn text_bytes(&self) -> usize {
-        let fp = self.branch_fingerprint.as_deref().map_or(0, str::len);
-        let rej = self.recovery_rejection.as_deref().map_or(0, str::len);
-        let out = self.recovery_outcome.as_deref().map_or(0, str::len);
-        fp.checked_add(rej)
-            .and_then(|n| n.checked_add(out))
+        let fp = opt_str_len(self.branch_fingerprint.as_deref());
+        let rej = opt_str_len(self.recovery_rejection.as_deref());
+        let out = opt_str_len(self.recovery_outcome.as_deref());
+        let first = fp
+            .checked_add(rej)
+            .assured("header text fields are short strings");
+        first
+            .checked_add(out)
             .assured("header text fields are short strings")
     }
 }
@@ -409,7 +382,7 @@ fn wasm_header_column<'a>(
         0 => {
             let cap = rows
                 .clone()
-                .map(|r| r.branch_fingerprint.as_deref().map_or(0, str::len))
+                .map(|r| opt_str_len(r.branch_fingerprint.as_deref()))
                 .sum();
             let mut builder = StringBuilder::with_capacity(count, cap);
             for row in rows {
@@ -444,7 +417,7 @@ fn wasm_header_column<'a>(
         9 => {
             let cap = rows
                 .clone()
-                .map(|r| r.recovery_rejection.as_deref().map_or(0, str::len))
+                .map(|r| opt_str_len(r.recovery_rejection.as_deref()))
                 .sum();
             let mut builder = StringBuilder::with_capacity(count, cap);
             for row in rows {
@@ -455,7 +428,7 @@ fn wasm_header_column<'a>(
         10 => {
             let cap = rows
                 .clone()
-                .map(|r| r.recovery_outcome.as_deref().map_or(0, str::len))
+                .map(|r| opt_str_len(r.recovery_outcome.as_deref()))
                 .sum();
             let mut builder = StringBuilder::with_capacity(count, cap);
             for row in rows {
@@ -481,14 +454,27 @@ impl StateTableSource for WasmHeaderTable {
         _limits: StepLimits<'_>,
     ) -> ReadResult<Opened<WasmHeaderRow>> {
         let fp = key.key().map(BranchKey::fingerprint);
-        let observed = self.checkpoints.get(&fp);
-        let recovery = self.recoveries.get(&fp);
+        let observed = self.runtime.observe_unit_wasm_checkpoint(
+            &self.domain,
+            &self.processor,
+            self.unit,
+            key.key(),
+        );
+        let recovery = match key.key() {
+            Some(branch) => self.runtime.current_branch_wasm_recovery(
+                &self.domain,
+                &self.processor,
+                self.unit,
+                branch,
+            ),
+            None => self.unparametrized_recovery.clone(),
+        };
         if observed.is_none() && recovery.is_none() {
             return Ok(Opened::Absent);
         }
-        let generation = match observed {
+        let generation = match &observed {
             Some(observed) => u64::from(observed.checkpoint.state.generation),
-            None => match recovery {
+            None => match &recovery {
                 Some(rec) => u64::from(rec.generation),
                 None => u64::from(self.generations.default_generation()),
             },
@@ -500,7 +486,7 @@ impl StateTableSource for WasmHeaderTable {
             replica_count,
             latest_save_failed,
             state_bytes,
-        ) = match observed {
+        ) = match &observed {
             Some(observed) => {
                 let state = &observed.checkpoint.state;
                 let confirmed = match state.published_revision {
@@ -511,13 +497,14 @@ impl StateTableSource for WasmHeaderTable {
                         .count(),
                     None => 0,
                 };
-                let bytes = observed
-                    .newest
-                    .as_ref()
-                    .and_then(GuestSave::saved_guest_bytes)
-                    .map_or(0, |save| {
-                        u64::try_from(save.bytes.len()).assured("a guest save in memory fits u64")
-                    });
+                let bytes = match observed.newest.as_ref() {
+                    Some(save) => match save.saved_guest_bytes() {
+                        Some(restorable) => u64::try_from(restorable.bytes.len())
+                            .assured("a guest save in memory fits u64"),
+                        None => 0,
+                    },
+                    None => 0,
+                };
                 (
                     state.published_revision.map(NonZeroU64::get),
                     state.persisted_revision.map(NonZeroU64::get),
@@ -529,7 +516,7 @@ impl StateTableSource for WasmHeaderTable {
             }
             None => (None, None, 0, self.replica_count, false, 0),
         };
-        let (recovery_generation, recovery_rejection, recovery_outcome) = match recovery {
+        let (recovery_generation, recovery_rejection, recovery_outcome) = match &recovery {
             Some(rec) => (
                 Some(u64::from(rec.generation)),
                 Some(rec.rejection.to_string()),
@@ -766,18 +753,16 @@ async fn scan_one_branch(
 ) -> ReadResult<bool> {
     let fingerprint = key.key().map(BranchKey::fingerprint);
     let module = ctx.plan.module(key.state_key());
-    let revision = observed
-        .newest
-        .as_ref()
-        .and_then(GuestSave::saved_guest_bytes)
-        .map(|r| r.revision);
-    let restored_bytes = observed
-        .newest
-        .as_ref()
-        .and_then(GuestSave::saved_guest_bytes)
-        .map_or(1_u64, |r| {
-            u64::try_from(r.bytes.len()).assured("saved state in memory fits u64")
-        });
+    let (revision, restored_bytes) = match observed.newest.as_ref() {
+        Some(save) => match save.saved_guest_bytes() {
+            Some(restorable) => (
+                Some(restorable.revision),
+                u64::try_from(restorable.bytes.len()).assured("saved state in memory fits u64"),
+            ),
+            None => (None, 1_u64),
+        },
+        None => (None, 1_u64),
+    };
     let init = match ctx.plan.branch_init(&module) {
         Ok(init) => init,
         Err(error) => {
@@ -994,33 +979,87 @@ impl WasmScanJob {
         }
     }
 
-    async fn scan(self, cancellation: &Cancellation) -> BranchScanOutcome {
-        let context = WasmExecutionContext::new(self.execution_now);
+    async fn instantiate_scratch(
+        &self,
+        context: WasmExecutionContext,
+    ) -> Result<nervix_wasm::BranchWasmGuest, BranchScanFailure> {
         let restored = self.save.as_ref().and_then(GuestSave::saved_guest_bytes);
-        let mut guest = match self
+        let mut guest = self
             .compiled
-            .instantiate_branch(&self.executor, self.limits, self.init, context, None)
+            .instantiate_branch(
+                &self.executor,
+                self.limits,
+                self.init.clone(),
+                context,
+                None,
+            )
             .await
-        {
-            Ok(guest) => guest,
-            Err(failure) => {
-                return BranchScanOutcome::Failed(classify_guest_failure(
-                    &self.module,
-                    failure,
-                    self.revision,
-                ));
-            }
-        };
+            .map_err(|failure| classify_guest_failure(&self.module, failure, self.revision))?;
         if let Some(restored) = restored
             && let Err(failure) = guest.load_state_in_context(restored.bytes, context).await
         {
             drop(guest);
-            return BranchScanOutcome::Failed(classify_restore_failure(
+            return Err(classify_restore_failure(
                 &self.module,
                 failure,
                 restored.revision,
             ));
         }
+        Ok(guest)
+    }
+
+    async fn scan_and_filter_batch(
+        &self,
+        guest: &mut nervix_wasm::BranchWasmGuest,
+        context: WasmExecutionContext,
+        position: Option<&[u8]>,
+        requested_rows: usize,
+    ) -> Result<(RecordBatch, Option<Vec<u8>>), BranchScanFailure> {
+        let requested_u32 = u32::try_from(requested_rows).unwrap_or(u32::MAX);
+        let reply = guest
+            .scan_state_table_in_context(
+                &WasmStateScanRequest {
+                    table: self.table.clone(),
+                    position: position.map(<[u8]>::to_vec),
+                    max_rows: requested_u32,
+                },
+                context,
+            )
+            .await
+            .map_err(|failure| classify_guest_failure(&self.module, failure, self.revision))?;
+        let batch = decode_and_validate_scan_batch(
+            &self.table,
+            &self.declared_columns,
+            &self.layout,
+            &reply.arrow_ipc_batch,
+            requested_rows,
+            position,
+            reply.next_position.as_deref(),
+        )
+        .map_err(|error| BranchScanFailure {
+            reason: StateTableBranchFailureReason::InvalidReply,
+            diagnostic: format!("{error:#}"),
+        })?;
+        let filtered = filter_guest_batch(
+            &self.executor,
+            self.condition.as_ref(),
+            self.branch_key.as_ref(),
+            &batch,
+        )
+        .await
+        .map_err(|error| BranchScanFailure {
+            reason: StateTableBranchFailureReason::InvalidReply,
+            diagnostic: format!("{error:#}"),
+        })?;
+        Ok((filtered, reply.next_position))
+    }
+
+    async fn scan(self, cancellation: &Cancellation) -> BranchScanOutcome {
+        let context = WasmExecutionContext::new(self.execution_now);
+        let mut guest = match self.instantiate_scratch(context).await {
+            Ok(guest) => guest,
+            Err(failure) => return BranchScanOutcome::Failed(failure),
+        };
 
         let mut output = BranchScanOutput {
             batches: Vec::new(),
@@ -1031,7 +1070,7 @@ impl WasmScanJob {
             stopped_early: false,
         };
         let mut step = self.start_step;
-        let mut position = self.start_position;
+        let mut position = self.start_position.clone();
         let mut remaining_rows = self.remaining_rows;
         let mut remaining_bytes = self.remaining_bytes;
         let mut attempt_max_rows: Option<usize> = None;
@@ -1055,62 +1094,14 @@ impl WasmScanJob {
                 .unwrap_or(default_max)
                 .min(default_max)
                 .max(1);
-            let requested_u32 = u32::try_from(requested_rows).unwrap_or(u32::MAX);
-            let reply = match guest
-                .scan_state_table_in_context(
-                    &WasmStateScanRequest {
-                        table: self.table.clone(),
-                        position: position.clone(),
-                        max_rows: requested_u32,
-                    },
-                    context,
-                )
+            let (filtered, next_position) = match self
+                .scan_and_filter_batch(&mut guest, context, position.as_deref(), requested_rows)
                 .await
             {
-                Ok(reply) => reply,
+                Ok(result) => result,
                 Err(failure) => {
                     drop(guest);
-                    return BranchScanOutcome::Failed(classify_guest_failure(
-                        &self.module,
-                        failure,
-                        self.revision,
-                    ));
-                }
-            };
-            let batch = match decode_and_validate_scan_batch(
-                &self.table,
-                &self.declared_columns,
-                &self.layout,
-                &reply.arrow_ipc_batch,
-                requested_rows,
-                position.as_deref(),
-                reply.next_position.as_deref(),
-            ) {
-                Ok(batch) => batch,
-                Err(error) => {
-                    drop(guest);
-                    return BranchScanOutcome::Failed(BranchScanFailure {
-                        reason: StateTableBranchFailureReason::InvalidReply,
-                        diagnostic: format!("{error:#}"),
-                    });
-                }
-            };
-
-            let filtered = match filter_guest_batch(
-                &self.executor,
-                self.condition.as_ref(),
-                self.branch_key.as_ref(),
-                &batch,
-            )
-            .await
-            {
-                Ok(filtered) => filtered,
-                Err(error) => {
-                    drop(guest);
-                    return BranchScanOutcome::Failed(BranchScanFailure {
-                        reason: StateTableBranchFailureReason::InvalidReply,
-                        diagnostic: format!("{error:#}"),
-                    });
+                    return BranchScanOutcome::Failed(failure);
                 }
             };
 
@@ -1132,7 +1123,7 @@ impl WasmScanJob {
             step = step
                 .checked_add(1)
                 .assured("scan steps within one read never reach u64::MAX");
-            let next_guest_pos = match reply.next_position {
+            let next_guest_pos = match next_position {
                 Some(bytes) => match GuestRowPosition::new(step, bytes) {
                     Some(pos) => Some(pos),
                     None => {
@@ -1149,27 +1140,7 @@ impl WasmScanJob {
 
             let kept_rows = filtered.num_rows();
             if kept_rows > 0 {
-                for row_idx in 0..kept_rows {
-                    let is_last = row_idx + 1 == kept_rows;
-                    output.positions.push(GuestBatchRow {
-                        step,
-                        row_in_batch: u32::try_from(row_idx).assured("batch row index fits u32"),
-                        batch_end: if is_last {
-                            next_guest_pos.clone()
-                        } else {
-                            None
-                        },
-                    });
-                }
-                output.batches.push(filtered);
-                output.rows = output
-                    .rows
-                    .checked_add(kept_rows)
-                    .assured("kept rows fit usize");
-                output.bytes = output
-                    .bytes
-                    .checked_add(batch_bytes)
-                    .assured("batch bytes fit u64");
+                append_filtered_batch(&mut output, filtered, step, &next_guest_pos, batch_bytes);
                 remaining_rows = remaining_rows
                     .checked_sub(kept_rows)
                     .assured("kept rows bounded by remaining_rows");
@@ -1201,6 +1172,37 @@ impl WasmScanJob {
         drop(guest);
         BranchScanOutcome::Scanned(output)
     }
+}
+
+fn append_filtered_batch(
+    output: &mut BranchScanOutput,
+    filtered: RecordBatch,
+    step: u64,
+    next_guest_pos: &Option<GuestRowPosition>,
+    batch_bytes: u64,
+) {
+    let kept_rows = filtered.num_rows();
+    for row_idx in 0..kept_rows {
+        let is_last = row_idx + 1 == kept_rows;
+        output.positions.push(GuestBatchRow {
+            step,
+            row_in_batch: u32::try_from(row_idx).assured("batch row index fits u32"),
+            batch_end: if is_last {
+                next_guest_pos.clone()
+            } else {
+                None
+            },
+        });
+    }
+    output.batches.push(filtered);
+    output.rows = output
+        .rows
+        .checked_add(kept_rows)
+        .assured("kept rows fit usize");
+    output.bytes = output
+        .bytes
+        .checked_add(batch_bytes)
+        .assured("batch bytes fit u64");
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -812,6 +812,48 @@ impl Runtime {
         }
     }
 
+    /// One current-lifetime checkpoint of `processor`'s `branch` in `unit` on this node, or `None`
+    /// when memory holds no active checkpoint for it.
+    pub(super) fn observe_unit_wasm_checkpoint(
+        &self,
+        domain: &DomainName,
+        processor: &ModelName,
+        unit: Unit,
+        branch: Option<&BranchKey>,
+    ) -> Option<ObservedGuestState> {
+        let execution = self.inner.executions.get(domain)?;
+        let entity = NodeRef::new(ModelKind::WasmProcessor, processor.clone());
+        let scheduled = execution.revision.nodes.get(&entity)?;
+        let dispatcher = self.inner.remote_dispatcher.load_full();
+        let local = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
+        if unit != Unit::SINGLE && !Self::scheduled_unit_executes_locally(scheduled, unit, local) {
+            return None;
+        }
+        let scheduled_unit = scheduled.units.get(&unit)?;
+        let generations = scheduled_unit.wasm_state_generations.as_ref()?;
+        let mut newest: Option<Arc<ReplicatedWasmProcessorState>> = None;
+        for state in self.inner.replicated_wasm_processor_states.iter() {
+            let placement = state.placement();
+            if &placement.domain != domain
+                || placement.kind != ModelKind::WasmProcessor
+                || &placement.identifier != processor
+                || placement.unit != unit
+                || placement.branch_key.as_ref() != branch
+                || !generations.admits(state.generation())
+            {
+                continue;
+            }
+            let replace = match newest.as_ref() {
+                Some(current) => state.generation() > current.generation(),
+                None => true,
+            };
+            if replace {
+                newest = Some(state.value().clone());
+            }
+        }
+        newest?.observe(&scheduled_unit.replica_nodes())
+    }
+
     pub(crate) fn describe_domain_statistics(&self, domain: &DomainName) -> Vec<String> {
         self.inner.metrics.describe_domain_statistics(domain)
     }
