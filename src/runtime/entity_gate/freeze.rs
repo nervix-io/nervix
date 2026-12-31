@@ -3,8 +3,7 @@
 //! Layer: data plane.
 //! - **Owns.** Which moves freeze a unit of this node, how far each has come with it, and the wait
 //!   for a change of that.
-//! - **Depends on.** The unit's retained slot, the identity of a move, and the count of the unit's
-//!   work.
+//! - **Depends on.** The unit's retained slot, gate operations, and the count of the unit's work.
 //! - **Must not know.** Which gates a move holds, how its drain settles, or what a frozen unit does.
 
 #![cfg_attr(
@@ -40,7 +39,7 @@ pub(in crate::runtime) struct OwnershipHandoffFreezeState {
 #[derive(Debug, Clone, Default)]
 pub(super) struct OwnershipHandoffFreezes {
     /// The moves that freeze the unit, each with how far it has come with it.
-    pub(super) moves: BTreeMap<CoordinationIdentity, FrozenUnit>,
+    pub(super) moves: BTreeMap<GateOperation, FrozenUnit>,
     /// How many moves began to freeze the unit so far. It never falls, so whoever reads it twice also
     /// learns of a move that began and ended in between.
     begun: u64,
@@ -86,46 +85,42 @@ impl OwnershipHandoffFreezeState {
             .clone()
     }
 
-    pub(in crate::runtime) fn insert(&self, coordination: CoordinationIdentity) {
-        if self.published.load().moves.contains_key(&coordination) {
+    pub(in crate::runtime) fn insert(&self, held_for: GateOperation) {
+        if self.published.load().moves.contains_key(&held_for) {
             return;
         }
         let preceding = self.published.rcu(|current| {
-            if current.moves.contains_key(&coordination) {
+            if current.moves.contains_key(&held_for) {
                 return current.clone();
             }
             let mut freezes = (**current).clone();
-            freezes
-                .moves
-                .insert(coordination.clone(), FrozenUnit::Drained);
+            freezes.moves.insert(held_for.clone(), FrozenUnit::Drained);
             freezes.begun = freezes
                 .begun
                 .checked_add(1)
                 .assured("fewer than 2^64 moves ever begin to freeze a unit");
             StdArc::new(freezes)
         });
-        if !preceding.moves.contains_key(&coordination) {
+        if !preceding.moves.contains_key(&held_for) {
             self.changed.notify_waiters();
         }
     }
 
-    /// Records that the move `coordination` copied the unit's state for its next owner. Answers
+    /// Records that the move `held_for` copied the unit's state for its next owner. Answers
     /// whether the move still freezes the unit: one that ended has nothing to copy it for.
     #[must_use]
-    pub(in crate::runtime) fn mark_copied(&self, coordination: &CoordinationIdentity) -> bool {
+    pub(in crate::runtime) fn mark_copied(&self, held_for: &GateOperation) -> bool {
         let preceding = self
             .published
-            .rcu(|current| match current.moves.get(coordination) {
+            .rcu(|current| match current.moves.get(held_for) {
                 Some(FrozenUnit::Drained) => {
                     let mut freezes = (**current).clone();
-                    freezes
-                        .moves
-                        .insert(coordination.clone(), FrozenUnit::Copied);
+                    freezes.moves.insert(held_for.clone(), FrozenUnit::Copied);
                     StdArc::new(freezes)
                 }
                 Some(FrozenUnit::Copied) | None => current.clone(),
             });
-        match preceding.moves.get(coordination) {
+        match preceding.moves.get(held_for) {
             Some(FrozenUnit::Drained) => {
                 self.changed.notify_waiters();
                 true
@@ -135,19 +130,19 @@ impl OwnershipHandoffFreezeState {
         }
     }
 
-    pub(in crate::runtime) fn remove(&self, coordination: &CoordinationIdentity) {
-        if !self.published.load().moves.contains_key(coordination) {
+    pub(in crate::runtime) fn remove(&self, held_for: &GateOperation) {
+        if !self.published.load().moves.contains_key(held_for) {
             return;
         }
         let preceding = self.published.rcu(|current| {
-            if !current.moves.contains_key(coordination) {
+            if !current.moves.contains_key(held_for) {
                 return current.clone();
             }
             let mut freezes = (**current).clone();
-            freezes.moves.remove(coordination);
+            freezes.moves.remove(held_for);
             StdArc::new(freezes)
         });
-        if preceding.moves.contains_key(coordination) {
+        if preceding.moves.contains_key(held_for) {
             self.changed.notify_waiters();
         }
     }
@@ -156,8 +151,8 @@ impl OwnershipHandoffFreezeState {
         self.published.load().is_frozen()
     }
 
-    pub(in crate::runtime) fn contains(&self, coordination: &CoordinationIdentity) -> bool {
-        self.published.load().moves.contains_key(coordination)
+    pub(in crate::runtime) fn contains(&self, held_for: &GateOperation) -> bool {
+        self.published.load().moves.contains_key(held_for)
     }
 
     /// Whether a move copied the unit's state for its next owner and has not ended.

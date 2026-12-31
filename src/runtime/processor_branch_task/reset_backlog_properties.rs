@@ -68,7 +68,7 @@ struct TakenRow {
 /// One sequence, driven through the backlog the way the unit's loop drives it.
 struct Sequence<'a> {
     unit: &'a mut CoveredUnit,
-    gate: CoordinationIdentity,
+    gate: nervix_models::GateOperation,
     reset: Option<RunningReset>,
     keys: [SequenceKey; 2],
     /// Every row the unit took, at the number the row holds.
@@ -81,7 +81,11 @@ impl<'a> Sequence<'a> {
         unit.backlog = ResetBacklog::default();
         let mut sequence = Self {
             unit,
-            gate: CoordinationIdentity::new(named("node-1"), 1, 1),
+            gate: nervix_models::GateOperation::Coordination(CoordinationIdentity::new(
+                named("node-1"),
+                1,
+                1,
+            )),
             reset: None,
             keys: ["alpha", "beta"].map(|name| SequenceKey {
                 key: tenant(name),

@@ -101,13 +101,9 @@ async fn a_move_takes_its_relays_newest_row_along_while_the_staging_area_is_full
         .await
         .assured("an empty staging area has room for one file");
 
-    let coordination = CoordinationIdentity::new(named("node-1"), 11, 1);
-    let capture = runtime.capture_frozen_ownership_handoff_state(
-        &coordination,
-        &domain,
-        &relay,
-        Unit::SINGLE,
-    );
+    let held_for = GateOperation::Coordination(CoordinationIdentity::new(named("node-1"), 11, 1));
+    let capture =
+        runtime.capture_frozen_ownership_handoff_state(&held_for, &domain, &relay, Unit::SINGLE);
     let captured = timeout(PATIENCE, capture)
         .await
         .expect("a capture waits for no room another file holds")

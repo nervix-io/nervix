@@ -144,7 +144,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "3526196ba26d7d2e", "_", $role)
+        concat!("raft_", "6bca24b44c7ae415", "_", $role)
     };
 }
 
@@ -338,7 +338,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 133,
+    ClusterState = 134,
 }
 
 #[derive(Debug)]
@@ -860,6 +860,7 @@ impl StateMachineChanges {
     /// Add the observers `applied` notifies to the ones a write already notifies.
     fn include(&mut self, applied: &AppliedConsensusCommand) {
         self.schedule_changed |= applied.schedule_changed;
+        self.moves_changed |= applied.moves_changed;
         self.domains_changed |= applied.domains_changed;
         self.resources_changed |= applied.resources_changed;
         self.transactions_changed |= applied.transactions_changed;
@@ -1333,7 +1334,7 @@ impl StoreInner {
         drop(current);
         drop(preceding);
         self.applied_tx.send_replace(revision);
-        if changes.schedule_changed {
+        if changes.schedule_changed || changes.moves_changed {
             self.schedule_tx.send_replace(revision);
         }
         if changes.domains_changed {
@@ -2001,6 +2002,7 @@ impl FjallStore {
             state,
             &StateMachineChanges {
                 schedule_changed: true,
+                moves_changed: true,
                 domains_changed: true,
                 resources_changed: true,
                 transactions_changed: true,
@@ -2660,6 +2662,7 @@ impl RaftStateMachine<TypeConfig> for FjallStore {
             state,
             &StateMachineChanges {
                 schedule_changed: true,
+                moves_changed: true,
                 domains_changed: true,
                 resources_changed: true,
                 transactions_changed: true,

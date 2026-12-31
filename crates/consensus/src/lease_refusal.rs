@@ -318,6 +318,7 @@ mod tests {
                 writes: DomainWrites {
                     models: ModelsWrite::Keep,
                     units: BTreeMap::from([(unit, UnitWrite::Place(Box::new(placed)))]),
+                    moves: BTreeMap::new(),
                 },
             }),
             mutation: None,

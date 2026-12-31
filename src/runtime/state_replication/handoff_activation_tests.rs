@@ -1,5 +1,5 @@
 //! Layer: test harness.
-//! Owns: how a destination activates a planned move it prepared when more than the move's commit
+//! Owns: how a destination activates a recorded move it prepared when more than the move's switch
 //! happened before it installed the committed revision, its own restart included.
 //! May depend on: runtime state replication fixtures in the parent test module.
 //! Must not know: edge protocols or production scheduling decisions.
@@ -18,9 +18,9 @@ use super::*;
 /// as it activates every planned move, and the domain's other work keeps what it holds.
 #[nervix_primitives::test]
 async fn an_activation_request_leaves_a_restarted_destinations_running_domain_in_place() {
-    let fixture = EmptyRelayHandoffFixture::new("restarted-destination-operation");
+    let fixture = EmptyRelayHandoffFixture::new(1);
     let dir = tempdir().expect("temporary runtime state directory should open");
-    let coordination = CoordinationIdentity::new(named("coordinator-a"), 11, 1);
+    let step = fixture.step("leader-a", 1);
     let source_incarnation = ClusterNodeIncarnation::new(31);
     let prepared_destination_incarnation = {
         let db = Database::builder(dir.path())
@@ -35,7 +35,7 @@ async fn an_activation_request_leaves_a_restarted_destinations_running_domain_in
         fixture
             .prepare(
                 &runtime,
-                coordination.clone(),
+                step.clone(),
                 source_incarnation,
                 destination_incarnation,
             )
@@ -53,13 +53,25 @@ async fn an_activation_request_leaves_a_restarted_destinations_running_domain_in
         fixture.domain.clone(),
         unpaced_domain_state(fixture.domain.as_str()),
     )]);
+    // The move is recorded while it prepares, and once it switched.
+    let preparing = fixture.recorded(
+        MovePhase::Preparing,
+        source_incarnation,
+        prepared_destination_incarnation,
+    );
+    let switched = fixture.recorded(
+        MovePhase::Switched,
+        source_incarnation,
+        prepared_destination_incarnation,
+    );
     runtime
-        .apply_cluster_state(
+        .apply_cluster_state_recording(
             &fixture.destination,
             1,
             &domains,
             &BTreeMap::new(),
             &ClusterSchedule::from_iter([fixture.base_schedule.clone()]),
+            &preparing,
         )
         .await
         .expect("the restarted destination runs the domain under the base revision");
@@ -78,11 +90,10 @@ async fn an_activation_request_leaves_a_restarted_destinations_running_domain_in
         .expect("the restarted destination runs the domain")
         .shutdown
         .subscribe();
-    fixture.engage_gate(&runtime, &coordination).await;
+    fixture.engage_gate(&runtime, &step).await;
 
     let request = ActivateOwnershipHandoffStateRequest {
-        coordination: coordination.clone(),
-        operation_id: fixture.operation_id.clone(),
+        step,
         source: fixture.source.clone(),
         destination: fixture.destination.clone(),
         source_incarnation,
@@ -90,8 +101,6 @@ async fn an_activation_request_leaves_a_restarted_destinations_running_domain_in
         domain: fixture.domain.clone(),
         unit: nervix_models::Unit::SINGLE,
         entity: fixture.entity.clone(),
-        base_schedule_fingerprint: fixture.base_schedule_fingerprint,
-        target_schedule_fingerprint: fixture.target_schedule_fingerprint,
         activation_budget: Duration::from_secs(30),
     };
     // The request is polled first, so it reaches the preparation while the domain still runs the
@@ -99,12 +108,13 @@ async fn an_activation_request_leaves_a_restarted_destinations_running_domain_in
     let activation = runtime.wait_for_ownership_handoff_activation(&request);
     let committed = ClusterSchedule::from_iter([fixture.target_schedule.clone()]);
     let clock_authorities = BTreeMap::new();
-    let application = runtime.apply_cluster_state(
+    let application = runtime.apply_cluster_state_recording(
         &fixture.destination,
         2,
         &domains,
         &clock_authorities,
         &committed,
+        &switched,
     );
     let (activated, applied) = timeout(Duration::from_secs(30), async {
         tokio::join!(activation, application)
@@ -135,13 +145,14 @@ async fn an_activation_request_leaves_a_restarted_destinations_running_domain_in
 }
 
 /// Another change of the domain's Models can commit behind a planned move before the destination
-/// installs either. The destination then installs both at once, and the move's preparation is as
-/// good as it was: nothing that became of another node decides what the moved unit holds. A node
-/// defined otherwise is another target, so the preparation of its unit's move is not installed.
-/// Neither is it when another operation committed the same target, which brought its own state.
+/// installs either. The destination then installs both at once and activates the copy through the
+/// transition its move's switch wrote, beside a later definition of another node and beside a
+/// later definition of the moved node itself, whose own state identity decides what of the copy it
+/// keeps, as on a node that ran the unit throughout. A transition another operation wrote, which
+/// brought its own state, or one that records a reset of the unit, activates nothing.
 #[nervix_primitives::test]
-async fn a_committed_move_activates_beside_a_later_definition_of_another_node() {
-    let fixture = EmptyRelayHandoffFixture::new("committed-before-another-change");
+async fn a_switched_move_activates_only_through_the_transition_its_switch_wrote() {
+    let fixture = EmptyRelayHandoffFixture::new(1);
     let other = NodeSchedule::new(
         nervix_models::Model::Schema(CreateSchema {
             labels: Default::default(),
@@ -166,17 +177,17 @@ async fn a_committed_move_activates_beside_a_later_definition_of_another_node() 
     };
     relay.buffer = nonzero!(8usize);
     let mut another = fixture.target_schedule.clone();
-    another
-        .placement
-        .of_mut(&fixture.entity)
-        .expect("the fixture moves this relay")
-        .single_unit_mut()
-        .ownership_transition
-        .as_mut()
-        .expect("the fixture's target records its move")
-        .id = "another-operation".to_owned();
+    moved_transition(&mut another, &fixture.entity).id = MoveId::from_u128(2).transition_id();
+    let mut reset = fixture.target_schedule.clone();
+    moved_transition(&mut reset, &fixture.entity).state_recovery =
+        OwnershipStateRecoveryOutcome::Reset;
 
-    for (committed, activates) in [(beside, true), (redefined, false), (another, false)] {
+    for (committed, activates) in [
+        (beside, true),
+        (redefined, true),
+        (another, false),
+        (reset, false),
+    ] {
         let runtime = Runtime::new();
         let destination_incarnation = attach_loopback_cluster(&runtime, &fixture.destination).await;
         fixture
@@ -185,7 +196,7 @@ async fn a_committed_move_activates_beside_a_later_definition_of_another_node() 
         fixture
             .prepare(
                 &runtime,
-                CoordinationIdentity::new(named("coordinator-a"), 11, 1),
+                fixture.step("leader-a", 1),
                 ClusterNodeIncarnation::new(31),
                 destination_incarnation,
             )
@@ -202,4 +213,19 @@ async fn a_committed_move_activates_beside_a_later_definition_of_another_node() 
             activates
         );
     }
+}
+
+/// The ownership transition `schedule` places the moved relay `entity` under.
+fn moved_transition<'a>(
+    schedule: &'a mut ScheduledDomain,
+    entity: &NodeRef,
+) -> &'a mut OwnershipTransition {
+    schedule
+        .placement
+        .of_mut(entity)
+        .expect("the fixture moves this relay")
+        .single_unit_mut()
+        .ownership_transition
+        .as_mut()
+        .expect("the fixture's target records its move")
 }

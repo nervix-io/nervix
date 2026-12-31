@@ -33,7 +33,7 @@ use crate::{
     OwnershipStateComponent, PlacementGroup, ResolvedParametrization, Unit,
     WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations, WasmStateRecoveryAdmission,
     WasmStateRecoveryBudget, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetPhase,
-    WasmStateResetReason, WasmStateResetScope,
+    WasmStateResetReason, WasmStateResetScope, unit_move::RecordedMove,
 };
 
 #[derive(
@@ -243,8 +243,8 @@ impl RecordGeneration {
     }
 }
 
-/// The committed record of one unit: where the unit is now, under a generation that rises with
-/// every write of the record.
+/// The committed record of one unit: where the unit is now, and the move it takes part in while
+/// one is recorded, under a generation that rises with every write of the record.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -254,6 +254,9 @@ pub struct UnitRecord {
     /// retains it; removal and recreation, or a different owner, starts a later history.
     pub owner_revision: u64,
     pub actual: ScheduledUnit,
+    /// The move this unit takes part in, from the move's begin until its end. Execution plans are
+    /// built from `actual` alone, so a move never reaches one.
+    pub moving: Option<RecordedMove>,
 }
 
 /// Where the units of one node run, in unit order. A node nothing schedules has no units.

@@ -13,8 +13,13 @@
 )]
 
 use futures_util::FutureExt as _;
-use openraft::type_config::{
-    TypeConfigExt as _, alias::WatchSenderOf, async_runtime::watch::WatchSender as _,
+use openraft::{
+    metrics::RaftServerMetrics,
+    type_config::{
+        TypeConfigExt as _,
+        alias::{WatchReceiverOf, WatchSenderOf},
+        async_runtime::watch::WatchSender as _,
+    },
 };
 
 use super::*;
@@ -50,7 +55,7 @@ impl PublishedTopology {
     }
 
     fn subscribe(&self) -> RaftTopologyWatcher {
-        RaftTopologyWatcher::new(self.retained_server.clone(), self.retained_full.clone())
+        RaftTopologyWatcher::observing(self.retained_server.clone(), self.retained_full.clone())
     }
 
     /// The first publication of the election of `leader` in `term`, which observers cannot read

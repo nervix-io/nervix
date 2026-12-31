@@ -25,7 +25,7 @@ pub(super) struct RunningNode {
 pub(super) struct PlannedMove {
     runtime: Runtime,
     domain: DomainName,
-    coordination: CoordinationIdentity,
+    coordination: nervix_models::GateOperation,
     unit: NodeUnitRef,
 }
 
@@ -61,6 +61,7 @@ impl PlannedMove {
                 &[],
                 &EntityGateTargets::Units(vec![self.unit.clone()]),
                 EntityGatePurpose::OwnershipHandoff,
+                nervix_interconnect::EntityDrainStep::Settle,
             )
             .assured("the move holds its gate");
         assert!(drained.is_drained(), "the unit holds nothing");
@@ -181,7 +182,11 @@ impl RunningNode {
         PlannedMove {
             runtime: self.runtime.clone(),
             domain: self.domain.clone(),
-            coordination: CoordinationIdentity::new(named("coordinator"), 1, operation),
+            coordination: nervix_models::GateOperation::Coordination(CoordinationIdentity::new(
+                named("coordinator"),
+                1,
+                operation,
+            )),
             unit: NodeUnitRef::new(node.clone(), Unit::SINGLE),
         }
     }

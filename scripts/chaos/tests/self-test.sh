@@ -1214,6 +1214,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/stopped-intake-self-test.sh"
 "${script_dir}/stopped-poll-self-test.sh"
 "${script_dir}/alteration-handover-self-test.sh"
+"${script_dir}/relocate-leader-loss-self-test.sh"
 "${script_dir}/acknowledgements-self-test.sh"
 "${script_dir}/key-failures-self-test.sh"
 "${script_dir}/correlator-comparison-self-test.sh"

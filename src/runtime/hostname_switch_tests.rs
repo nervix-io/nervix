@@ -168,8 +168,12 @@ impl Node {
         &self,
         domain_name: &str,
         purpose: EntityGatePurpose,
-    ) -> CoordinationIdentity {
-        let coordination = CoordinationIdentity::new(self.name.clone(), 1, 1);
+    ) -> nervix_models::GateOperation {
+        let coordination = nervix_models::GateOperation::Coordination(CoordinationIdentity::new(
+            self.name.clone(),
+            1,
+            1,
+        ));
         self.runtime
             .engage_entity_gate_operation(
                 &coordination,
@@ -187,7 +191,7 @@ impl Node {
         coordination
     }
 
-    async fn release_gates(&self, domain_name: &str, coordination: &CoordinationIdentity) {
+    async fn release_gates(&self, domain_name: &str, coordination: &nervix_models::GateOperation) {
         self.runtime
             .release_entity_gate_operation(coordination, &domain(domain_name))
             .await

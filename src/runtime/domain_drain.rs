@@ -887,7 +887,7 @@ impl Runtime {
 )]
 mod tests {
     use nervix_interconnect::EntityGatePurpose;
-    use nervix_models::{CoordinationIdentity, EntityGateTargets};
+    use nervix_models::{CoordinationIdentity, EntityGateTargets, GateOperation};
     use nervix_primitives::sync::watch;
 
     use super::{
@@ -1028,10 +1028,11 @@ mod tests {
         let domain = domain("default");
         let mut moving = FlushedJunction::on(&runtime, &domain, "moving");
         let mut staying = FlushedJunction::on(&runtime, &domain, "staying");
-        let coordination = CoordinationIdentity::new(named("coordinator"), 1, 1);
+        let held_for =
+            GateOperation::Coordination(CoordinationIdentity::new(named("coordinator"), 1, 1));
         runtime
             .engage_entity_gate_operation(
-                &coordination,
+                &held_for,
                 &domain,
                 &[],
                 &EntityGateTargets::Units(vec![NodeUnitRef::new(

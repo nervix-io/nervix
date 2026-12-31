@@ -80,7 +80,8 @@ async fn held_unit(
     purpose: EntityGatePurpose,
 ) -> HeldEntityDrain {
     let targets = EntityGateTargets::Units(vec![NodeUnitRef::new(node.clone(), Unit::SINGLE)]);
-    let coordination = CoordinationIdentity::new(named("coordinator-a"), 7, 1);
+    let identity = CoordinationIdentity::new(named("coordinator-a"), 7, 1);
+    let coordination = nervix_models::GateOperation::Coordination(identity.clone());
     runtime
         .engage_entity_gate_operation(
             &coordination,
@@ -97,8 +98,8 @@ async fn held_unit(
         .assured("a hold without relays engages at once");
     runtime
         .entity_drain(&EntityDrainRequest {
-            coordination: coordination.clone(),
-            gate: coordination,
+            coordination: identity,
+            operation: coordination,
             domain: domain.clone(),
             step: EntityDrainStep::Settle,
         })

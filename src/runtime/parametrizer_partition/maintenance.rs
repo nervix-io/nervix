@@ -199,9 +199,23 @@ impl Runtime {
         match published {
             Ok(()) => true,
             Err(error) => {
-                self.events().report_error(format!(
-                    "failed to resynchronize parametrizer partition followers: {error}"
-                ));
+                if matches!(
+                    error,
+                    RemoteOperationFailure::Unavailable { .. }
+                        | RemoteOperationFailure::NotReady { .. }
+                ) {
+                    tracing::debug!(
+                        domain = owner.subject.domain.as_str(),
+                        parametrizer = owner.subject.parametrizer.as_str(),
+                        %error,
+                        "parametrizer partition follower is not ready for resynchronization \
+                         yet; will retry"
+                    );
+                } else {
+                    self.events().report_error(format!(
+                        "failed to resynchronize parametrizer partition followers: {error}"
+                    ));
+                }
                 false
             }
         }

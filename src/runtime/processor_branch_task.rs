@@ -138,7 +138,7 @@ pub(super) enum UnitCheckpointPurpose {
     BackupCut,
     /// The planned move `coordination` froze the unit and moves it next. The unit refuses once that
     /// move is over, also when it was asked before.
-    OwnershipHandoff { coordination: CoordinationIdentity },
+    OwnershipHandoff { coordination: GateOperation },
 }
 /// What a processor's branches publish when they are asked to checkpoint, decided by who asks.
 #[derive(Debug, Clone)]

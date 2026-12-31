@@ -278,7 +278,7 @@ impl FrozenTransactionCommitStep {
             (
                 TransactionCommitStepKind::Models { writes, .. },
                 Some(TransactionStepEffect::ChangeDomainSchedule { change }),
-            ) => change.reads == expected_reads && change.writes == **writes,
+            ) => change.reads == expected_reads && change.writes.switch_moves_beside(writes),
             (
                 TransactionCommitStepKind::CreateResource {
                     resource,

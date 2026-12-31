@@ -37,19 +37,16 @@ pub(in crate::runtime) struct HandOver {
 struct RunningHandOver {
     /// The freeze of the unit, which the unit's loop and its branches read as well.
     freeze: Arc<OwnershipHandoffFreezeState>,
-    coordination: CoordinationIdentity,
+    held_for: GateOperation,
 }
 
 impl OwnershipHandoffFreezeWatch {
-    /// Begins a hand-over of the unit's branches to the move `coordination`, unless that move does
-    /// not freeze the unit any more. The branches then have nobody to hand over to.
+    /// Begins a hand-over of the unit's branches to the move `held_for`, unless that move does not
+    /// freeze the unit any more. The branches then have nobody to hand over to.
     #[must_use]
-    pub(in crate::runtime) fn begin_hand_over(
-        &self,
-        coordination: &CoordinationIdentity,
-    ) -> Option<HandOver> {
+    pub(in crate::runtime) fn begin_hand_over(&self, held_for: &GateOperation) -> Option<HandOver> {
         let preceding = self.state.published.rcu(|current| {
-            if !current.moves.contains_key(coordination) {
+            if !current.moves.contains_key(held_for) {
                 return current.clone();
             }
             let mut freezes = (**current).clone();
@@ -59,13 +56,13 @@ impl OwnershipHandoffFreezeWatch {
                 .assured("each running hand-over keeps a handle in memory");
             StdArc::new(freezes)
         });
-        if !preceding.moves.contains_key(coordination) {
+        if !preceding.moves.contains_key(held_for) {
             return None;
         }
         Some(HandOver {
             running: Arc::new(RunningHandOver {
                 freeze: self.state.clone(),
-                coordination: coordination.clone(),
+                held_for: held_for.clone(),
             }),
         })
     }
@@ -75,7 +72,7 @@ impl HandOver {
     /// Whether the move still freezes the unit. Once it is over, nobody takes what the branches hand
     /// over.
     pub(in crate::runtime) fn is_wanted(&self) -> bool {
-        self.running.freeze.contains(&self.running.coordination)
+        self.running.freeze.contains(&self.running.held_for)
     }
 }
 

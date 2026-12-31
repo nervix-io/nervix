@@ -12,6 +12,8 @@
     nervix::layer(engine, reason = "owns consensus proposal progress")
 )]
 
+use openraft::type_config::alias::WatchReceiverOf;
+
 use super::*;
 use crate::write_readiness::WriteLeaseSignal;
 

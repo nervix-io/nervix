@@ -68,7 +68,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use moved_read::MovedReadFault;
 use nervix_client_core::{
     Client, ClientError, CommandDisposition, CommandOutcome, ConnectOptions, DomainClockEvent,
-    EmitterConsumer, Producer, ProducerOutcome, SubmissionId,
+    EmitterConsumer, ExecutionHandle, Producer, ProducerOutcome, SubmissionId,
 };
 use nervix_client_wire::{
     CellView, Leadership, StateInspectionResult, StateTableColumnScope, StateTablePage,
@@ -512,8 +512,8 @@ fn whole_nodes_send_a_moves_requests_again_when_their_link_returns_and_end_them_
         ),
         (
             GateRequestFault::LapsedBarrier,
-            "lose the outcome of a move's commit while every voter is cut off, so the leader owes \
-             the barrier that settles the move with its lease lapsed, then repair every link",
+            "lose the outcome of a move's commit while every voter is cut off, so the leader's \
+             lease lapses while the move stays recorded, then repair every link",
         ),
     ] {
         Scenario {
@@ -577,6 +577,71 @@ fn whole_nodes_attach_a_receiver_registered_while_its_clock_authority_catches_up
                 .run(run, Check::ClockAttachment(fault))
         });
     }
+}
+
+#[test]
+fn whole_nodes_end_a_move_whose_leader_is_lost_before_its_switch() {
+    Scenario {
+        name: "a move whose leader is lost before its switch",
+        fault_plan: "crash the leader while it holds the relocation of the deduplicator before \
+                     the switch; the next leader ends the move and the resumed command moves it \
+                     once",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::Move(MoveFault::LeaderLostBeforeSwitch))
+    });
+}
+
+#[test]
+fn whole_nodes_finish_a_move_whose_leader_is_lost_after_its_switch() {
+    Scenario {
+        name: "a move whose leader is lost after its switch",
+        fault_plan: "crash the leader once the relocation of the deduplicator switched and before \
+                     the destination activates it; the next leader activates and ends the move",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::Move(MoveFault::LeaderLostAfterSwitch))
+    });
+}
+
+#[test]
+fn whole_nodes_keep_the_copy_of_a_destination_restarted_before_the_switch() {
+    Scenario {
+        name: "a move whose destination restarts before its switch",
+        fault_plan: "crash and restart the destination of the relocation after it confirmed its \
+                     copy and before the switch, holding back its new run's record until the \
+                     switch",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(
+                run,
+                Check::Move(MoveFault::DestinationRestartedBeforeSwitch),
+            )
+    });
+}
+
+#[test]
+fn whole_nodes_complete_a_move_whose_source_is_cut_off_from_the_leader_while_it_prepares() {
+    Scenario {
+        name: "a move whose source is cut off from the leader while it prepares",
+        fault_plan: "sever the link between the deduplicator's owner and the leader as the \
+                     relocation starts, for less than the unavailability timeout, then mend it",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::Move(MoveFault::SourceCutOffDuringPreparation))
+    });
 }
 
 #[test]
@@ -1273,6 +1338,7 @@ enum Check {
     Start,
     Admission(AdmissionFault),
     Disrupt,
+    Move(MoveFault),
     Drain(DrainFault),
     DomainDrain(DomainDrainFault),
     RecordDelivery,
@@ -1463,6 +1529,15 @@ enum DomainDrainFault {
     StopReportLeaderPartition,
 }
 
+/// Where a relocation of the deduplicator meets its fault.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveFault {
+    LeaderLostBeforeSwitch,
+    LeaderLostAfterSwitch,
+    DestinationRestartedBeforeSwitch,
+    SourceCutOffDuringPreparation,
+}
+
 enum Fault {
     Partition(&'static str),
     Repair(&'static str),
@@ -1650,6 +1725,7 @@ impl Fixture {
             Check::Start | Check::ForwardedConsumers => run.simulate(setup),
             Check::Admission(_)
             | Check::Disrupt
+            | Check::Move(_)
             | Check::Drain(_)
             | Check::DomainDrain(_)
             | Check::GateRequests(_)
@@ -2275,6 +2351,7 @@ async fn exercise(
         }
         Check::Start
         | Check::Disrupt
+        | Check::Move(_)
         | Check::Drain(_)
         | Check::DomainDrain(_)
         | Check::GateRequests(_)
@@ -2324,6 +2401,10 @@ async fn exercise(
     }
     match check {
         Check::Disrupt => return fault_plan(trace, sessions, faults, pauses, leader, owner).await,
+        Check::Move(fault) => {
+            let roles = MoveRoles::of(&leader, &owner)?;
+            return move_plan(trace, sessions, faults, pauses, roles, fault).await;
+        }
         Check::Drain(fault) => {
             return entity_drain_fault_plan(trace, &first, faults, pauses, leader, owner, fault)
                 .await;
@@ -6412,6 +6493,271 @@ async fn keep_sending(client: Client) -> io::Result<()> {
     }
 }
 
+/// The nodes a relocation of the deduplicator involves: the leader that runs it, the deduplicator's
+/// owner and the third node it moves to.
+struct MoveRoles {
+    coordinator: &'static str,
+    source: &'static str,
+    destination: &'static str,
+}
+
+impl MoveRoles {
+    fn of(leader: &ClusterNodeName, owner: &ClusterNodeName) -> io::Result<Self> {
+        let coordinator = host_name(leader)?;
+        let source = host_name(owner)?;
+        if source == coordinator {
+            return Err(io::Error::other(
+                "the move needs a state owner other than the leader",
+            ));
+        }
+        let destination = NODES
+            .into_iter()
+            .find(|name| *name != coordinator && *name != source)
+            .assured("the leader and the state owner leave a third node to receive the state");
+        Ok(Self {
+            coordinator,
+            source,
+            destination,
+        })
+    }
+
+    fn destination_node(&self) -> ClusterNodeName {
+        self.destination
+            .parse()
+            .assured("the destination is a valid node name")
+    }
+}
+
+/// How long the link between the deduplicator's owner and the leader stays severed: well under the
+/// cluster's unavailability timeout, so the cut costs the move time and loses no node.
+const SEVERED: Duration = Duration::from_secs(2);
+
+/// Relocates the deduplicator from its owner to the third node while `fault` strikes, and checks
+/// through the client interface that the move is recorded beside the unit, that its command answers
+/// once with the move it made, that the move ends, that the deduplicator holds its key on its new
+/// node before anything else arrives, and that admission is open again.
+async fn move_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: mpsc::Sender<FaultRequest>,
+    pauses: ConfiguredFaultInjection,
+    roles: MoveRoles,
+    fault: MoveFault,
+) -> io::Result<()> {
+    let (_, survivor) = NODES
+        .into_iter()
+        .zip(sessions)
+        .find(|(name, _)| *name == roles.source)
+        .assured("the fixture opened one client session on the source host");
+    let coordinator = ready(roles.coordinator).await?;
+    coordinator.set_domain(Some(domain())).await;
+    let relocation = coordinator
+        .prepare_execution(format!(
+            "RELOCATE DEDUPLICATOR dedupe ONTO NODE {} IGNORE PREFERENCES;",
+            roles.destination
+        ))
+        .await;
+    let attempt = relocation.clone();
+    let domain = domain();
+    let answer = match fault {
+        MoveFault::LeaderLostBeforeSwitch => {
+            pauses.pause_ownership_handoff_commit(domain.clone());
+            let moving = AbortOnDropHandle::new(spawn(async move {
+                coordinator.execute_prepared(&attempt).await
+            }));
+            timeout(
+                READY,
+                pauses.wait_for_ownership_handoff_commit_pause(&domain),
+            )
+            .await
+            .map_err(|_| io::Error::other("the relocation never reached its switch"))?;
+            expect_move_line(survivor, roles.source, "preparing").await?;
+            trace.record(
+                "observer",
+                format!("the move to {} is recorded preparing", roles.destination),
+            );
+            request(&faults, Fault::Crash(roles.coordinator)).await?;
+            abandon(moving).await?;
+            pauses.release_ownership_handoff_commit_pause(&domain);
+            resume(&trace, survivor, &relocation, roles.coordinator).await?
+        }
+        MoveFault::LeaderLostAfterSwitch => {
+            pauses.pause_ownership_handoff_activation(domain.clone());
+            let moving = AbortOnDropHandle::new(spawn(async move {
+                coordinator.execute_prepared(&attempt).await
+            }));
+            timeout(
+                READY,
+                pauses.wait_for_ownership_handoff_activation_pause(&domain),
+            )
+            .await
+            .map_err(|_| io::Error::other("the relocation never reached its activation"))?;
+            expect_move_line(survivor, roles.destination, "switched").await?;
+            trace.record(
+                "observer",
+                format!("the move to {} is recorded switched", roles.destination),
+            );
+            request(&faults, Fault::Crash(roles.coordinator)).await?;
+            abandon(moving).await?;
+            pauses.release_ownership_handoff_activation_pause(&domain);
+            resume(&trace, survivor, &relocation, roles.coordinator).await?
+        }
+        MoveFault::DestinationRestartedBeforeSwitch => {
+            pauses.pause_ownership_handoff_commit(domain.clone());
+            pauses.hold_node_record_announcement(roles.destination_node());
+            let moving = AbortOnDropHandle::new(spawn(async move {
+                coordinator.execute_prepared(&attempt).await
+            }));
+            timeout(
+                READY,
+                pauses.wait_for_ownership_handoff_commit_pause(&domain),
+            )
+            .await
+            .map_err(|_| io::Error::other("the relocation never reached its switch"))?;
+            request(&faults, Fault::Crash(roles.destination)).await?;
+            request(&faults, Fault::Restart(roles.destination)).await?;
+            trace.record(
+                "observer",
+                format!(
+                    "{} restarted after it confirmed its copy",
+                    roles.destination
+                ),
+            );
+            pauses.release_ownership_handoff_commit_pause(&domain);
+            wait_for_dedupe_line(survivor, |line| {
+                line.contains(&format!("owner={}", roles.destination))
+            })
+            .await?;
+            trace.record(
+                "observer",
+                format!("the move switched to the restarted {}", roles.destination),
+            );
+            pauses.release_node_record_announcement(&roles.destination_node());
+            settle(moving).await?
+        }
+        MoveFault::SourceCutOffDuringPreparation => {
+            request(&faults, Fault::Sever(roles.source, roles.coordinator)).await?;
+            let moving = AbortOnDropHandle::new(spawn(async move {
+                coordinator.execute_prepared(&attempt).await
+            }));
+            sleep(SEVERED).await;
+            request(&faults, Fault::Mend(roles.source, roles.coordinator)).await?;
+            trace.record(
+                "observer",
+                format!(
+                    "{} and leader {} were cut off while the move prepared",
+                    roles.source, roles.coordinator
+                ),
+            );
+            settle(moving).await?
+        }
+    };
+    let moved = format!(
+        "relocated 1 of 1 execution unit(s) onto node '{}'",
+        roles.destination
+    );
+    if !answer.succeeded() || !answer.message.contains(&moved) {
+        return Err(io::Error::other(format!(
+            "the relocation did not answer with the move it made: {}",
+            answer.message
+        )));
+    }
+    trace.record(
+        "observer",
+        "the relocation answered once with the move it made",
+    );
+    wait_for_dedupe_line(survivor, |line| !line.contains("move=")).await?;
+    wait_for_state(survivor, Some(&roles.destination_node())).await?;
+    trace.record(
+        "observer",
+        format!(
+            "the move ended and the deduplicator kept its key on {}",
+            roles.destination
+        ),
+    );
+    publish(survivor, EVENT_KEY).await?;
+    trace.record("observer", "admission is open again after the move");
+    Ok(())
+}
+
+/// Waits for a leader other than `lost`, then executes the admitted relocation again through
+/// `survivor` with its original identity, and answers what it answered.
+async fn resume(
+    trace: &SemanticTrace,
+    survivor: &Client,
+    relocation: &ExecutionHandle,
+    lost: &str,
+) -> io::Result<CommandOutcome> {
+    let lost_node = lost.parse().assured("the lost leader is a valid node name");
+    let elected = observe_leader(survivor, Some(&lost_node)).await?;
+    trace.record(
+        "observer",
+        format!("leader {lost} crashed during the move, elected {elected}"),
+    );
+    timeout(READY, survivor.execute_prepared(relocation))
+        .await
+        .map_err(|_| io::Error::other("the surviving nodes never answered the admitted move"))?
+        .map_err(|report| io::Error::other(report.into_error()))
+}
+
+/// Abandons an attempt that ran through a leader which crashed: the connection failed, and only the
+/// admitted command's identity is kept.
+async fn abandon<E>(moving: AbortOnDropHandle<Result<CommandOutcome, E>>) -> io::Result<()> {
+    moving.abort();
+    match moving.await {
+        Ok(Ok(outcome)) if outcome.succeeded() => Err(io::Error::other(
+            "the move completed before the step it was held at",
+        )),
+        Ok(_) | Err(nervix_primitives::task::Cancelled) => Ok(()),
+    }
+}
+
+/// Waits for an attempt whose node survived, within the observer's bound, and answers its outcome.
+async fn settle<E: std::error::Error + Send + Sync + 'static>(
+    moving: AbortOnDropHandle<Result<CommandOutcome, error_stack::Report<E>>>,
+) -> io::Result<CommandOutcome> {
+    timeout(READY, moving)
+        .await
+        .map_err(|_| io::Error::other("the relocation never answered"))?
+        .map_err(io::Error::other)?
+        .map_err(|report| io::Error::other(report.into_error()))
+}
+
+/// Waits until the status `client` serves shows the deduplicator on `owner`, taking part in a
+/// planned move in `phase`.
+async fn expect_move_line(client: &Client, owner: &str, phase: &str) -> io::Result<()> {
+    let wanted = [
+        format!("owner={owner}"),
+        "move_kind=planned".to_string(),
+        format!("move_phase={phase}"),
+    ];
+    wait_for_dedupe_line(client, |line| {
+        wanted.iter().all(|part| line.contains(part.as_str()))
+    })
+    .await
+}
+
+/// Waits until the deduplicator's line in the status `client` serves satisfies `wanted`.
+async fn wait_for_dedupe_line(client: &Client, wanted: impl Fn(&str) -> bool) -> io::Result<()> {
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, "SHOW CLUSTER STATUS;").await
+                && let Some(line) = outcome
+                    .message
+                    .lines()
+                    .find(|line| line.contains("kind=deduplicator name=dedupe"))
+                && wanted(line)
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("the deduplicator's status line never showed the move's state"))
+}
+
 async fn request(faults: &mpsc::Sender<FaultRequest>, fault: Fault) -> io::Result<()> {
     let (applied, acknowledgement) = oneshot::channel();
     faults
@@ -6784,19 +7130,19 @@ async fn restarted_discard_plan(
     Ok(())
 }
 
-/// How long the cut-off leader stays without a route to a quorum after Raft refused its barrier:
-/// eight intervals of the removed 100ms retry, so a barrier sent again on a timer would be proposed
-/// several times in it.
+/// How long the cut-off leader stays without a route to a quorum after the move's commit outcome
+/// is lost: eight intervals of the removed 100ms retry, while the move stays recorded and its
+/// former owner's hold stays in place.
 const ISOLATED_BARRIER_WINDOW: Duration = Duration::from_millis(800);
 
-/// Lapses the leader's lease while it owes the barrier that settles a move, then repairs every link.
+/// Lapses the leader's lease while a move stays recorded after its commit outcome is lost, then
+/// repairs every link.
 ///
 /// The move's commit is held until every voter is cut off and the leader's lease lapsed. The leader
-/// then loses what became of the commit, so the move's hold lasts until a barrier settles it. Raft
-/// refuses that barrier while no quorum acknowledges the leader, and nothing proposes it again while
-/// the leader stays cut off. The followers' elections are withheld, so after the repair the same
-/// leader can write in its term: it proposes the barrier once more, and the former owner's hold
-/// ends.
+/// then loses what became of the commit, so the move stays recorded and its hold lasts until the
+/// move ends. While no quorum acknowledges the leader, the hold stays in place. The followers'
+/// elections are withheld, so after the repair the same leader can write in its term: it resumes
+/// the move, finishes it, and the former owner's hold ends.
 async fn lapsed_barrier_plan(
     trace: SemanticTrace,
     faults: &mpsc::Sender<FaultRequest>,
@@ -6826,7 +7172,7 @@ async fn lapsed_barrier_plan(
         .await
         .map_err(|report| io::Error::other(report.into_error()))?;
     // A follower that could campaign might win the next term before the repaired leader reaches it,
-    // and that leadership would settle the move without another barrier.
+    // and that leadership would take over the recorded move in a new term.
     for host in NODES.into_iter().filter(|host| *host != leader_host) {
         let follower = host.parse().assured("the fixture node name is valid");
         controls.withhold_consensus_elections(&follower);
@@ -6838,22 +7184,30 @@ async fn lapsed_barrier_plan(
     controls.lose_next_relocation_commit_outcome(domain.clone());
     controls.release_ownership_handoff_commit_pause(&domain);
     timeout(READY, async {
-        while controls.proposal_barriers_proposed() == 0 {
+        while !controls.relocation_commit_refusal_delivered(&domain) {
             sleep(POLL).await;
         }
     })
     .await
-    .map_err(|_| io::Error::other("the leader never proposed the barrier that settles the move"))?;
-    sleep(ISOLATED_BARRIER_WINDOW).await;
-    let proposed = controls.proposal_barriers_proposed();
-    if proposed != 1 {
-        return Err(io::Error::other(format!(
-            "the cut-off leader proposed the barrier {proposed} times before a voter replied"
-        )));
+    .map_err(|_| io::Error::other("the move never met the lost commit outcome"))?;
+    if timeout(
+        ISOLATED_BARRIER_WINDOW,
+        controls.wait_for_ownership_handoff_release(
+            &domain,
+            owner,
+            OwnershipHandoffReleaseEvent::HoldEnded,
+        ),
+    )
+    .await
+    .is_ok()
+    {
+        return Err(io::Error::other(
+            "the former owner's hold ended while the cut-off leader could not settle the move",
+        ));
     }
     trace.record(
         "observer",
-        format!("Raft refused {leader_host}'s barrier once while its lease lapsed"),
+        format!("{leader_host} kept the recorded move held while its lease lapsed"),
     );
 
     for host in NODES {
@@ -6868,23 +7222,16 @@ async fn lapsed_barrier_plan(
         ),
     )
     .await
-    .map_err(|_| io::Error::other("the move's settlement never ended the former owner's hold"))?;
-    let proposed = controls.proposal_barriers_proposed();
+    .map_err(|_| io::Error::other("the resumed move never ended the former owner's hold"))?;
     let kept_tenure = controls
         .current_clock_write_lease(leader)
         .is_some_and(|lease| lease.tenure() == starting_lease.tenure());
     if !kept_tenure {
         return Err(io::Error::other("the repair changed the leader's term"));
     }
-    if proposed != 2 {
-        return Err(io::Error::other(format!(
-            "the leader proposed the barrier {proposed} times in all, rather than once more after \
-             it could write"
-        )));
-    }
     trace.record(
         "observer",
-        format!("{leader_host} proposed the barrier once more when it could write"),
+        format!("{leader_host} finished the move once it could write in the same term"),
     );
     Ok(())
 }

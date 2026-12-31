@@ -574,7 +574,11 @@ async fn a_page_begins_no_step_while_an_operation_holds_its_unit() {
                 Duration::from_millis(200),
             ),
         };
-        let coordination = CoordinationIdentity::new(named("node-2"), 1, 1);
+        let coordination = nervix_models::GateOperation::Coordination(CoordinationIdentity::new(
+            named("node-2"),
+            1,
+            1,
+        ));
         let engaging = spawn({
             let runtime = runtime.clone();
             let domain = domain.clone();

@@ -58,7 +58,7 @@ impl Runtime {
         let purpose = EntityGatePurpose::WasmStateReset(reset_scope);
         let operation = self.operation_over(unit, |scope| scope.purpose == purpose)?;
         let mut capacity = 0_usize;
-        for relay in operation.scope.relays.iter() {
+        for relay in operation.scope().relays.iter() {
             let relay =
                 DomainNodeRef::node_in(unit.entity.domain.clone(), ModelKind::Relay, relay.clone());
             let Some(fanout) = self.inner.relay_boundary_fanouts.get(&relay) else {
