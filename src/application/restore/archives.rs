@@ -33,7 +33,7 @@ use bytes::Bytes;
 use error_stack::Report;
 use futures_util::{Stream, StreamExt as _};
 use meticulous::OptionExt as _;
-use nervix_models::{CommandExecutionReference, RestoreArchive, Timestamp, UserName};
+use nervix_models::{CommandExecutionReference, RestoreArchive, Timestamp, UserAccountId};
 use nervix_primitives::sync::{Arc, blocking::Mutex, watch};
 use nervix_recovery::Reported as _;
 use thiserror::Error;
@@ -219,7 +219,7 @@ pub(in crate::application) struct RestoreArchives<F, C> {
 }
 
 struct RetainedRestore<F, C> {
-    owner: UserName,
+    owner: UserAccountId,
     identity: RestoreArchive,
     retained_until: Timestamp,
     archive: RetainedArchive<F, C>,
@@ -259,7 +259,7 @@ impl<F, C> RestoreArchives<F, C> {
     pub(in crate::application) fn retain(
         &self,
         reference: CommandExecutionReference,
-        owner: UserName,
+        owner: UserAccountId,
         identity: RestoreArchive,
         retained_until: Timestamp,
         archive: RetainedArchive<F, C>,
@@ -316,12 +316,12 @@ impl<F, C> RestoreArchives<F, C> {
     pub(in crate::application) fn take(
         &self,
         reference: &CommandExecutionReference,
-        owner: &UserName,
+        owner: UserAccountId,
         identity: &RestoreArchive,
     ) -> Option<RetainedArchive<F, C>> {
         let mut archives = self.inner.lock();
         let entry = archives.get_mut(reference)?;
-        if entry.owner != *owner || entry.identity != *identity {
+        if entry.owner != owner || entry.identity != *identity {
             return None;
         }
         Some(RetainedArchive {
@@ -549,8 +549,8 @@ mod tests {
         CommandExecutionReference::parse(name).assured("the test reference is a valid literal")
     }
 
-    fn user(name: &str) -> UserName {
-        UserName::parse(name).assured("the test user is a valid literal name")
+    fn account(id: u64) -> UserAccountId {
+        UserAccountId::new(NonZeroU64::new(id).assured("the test account id is non-zero"))
     }
 
     async fn stage(
@@ -695,7 +695,7 @@ mod tests {
         archives
             .retain(
                 reference("restore-1"),
-                user("alice"),
+                account(1),
                 identity,
                 Timestamp::from_unix_nanos(10),
                 staged(&quota).await,
@@ -704,26 +704,26 @@ mod tests {
         assert!(archives.retains(&reference("restore-1")));
         assert!(
             archives
-                .take(&reference("restore-1"), &user("bob"), &identity)
+                .take(&reference("restore-1"), account(2), &identity)
                 .is_none()
         );
         assert!(
             archives
-                .take(&reference("restore-1"), &user("alice"), &declared(b"other"))
+                .take(&reference("restore-1"), account(1), &declared(b"other"))
                 .is_none()
         );
         assert!(
             archives
-                .take(&reference("restore-2"), &user("alice"), &identity)
+                .take(&reference("restore-2"), account(1), &identity)
                 .is_none()
         );
         let taken = archives
-            .take(&reference("restore-1"), &user("alice"), &identity)
+            .take(&reference("restore-1"), account(1), &identity)
             .verified("the archive was retained above");
         assert_eq!(taken.contents, Some(CONTENTS));
         let refused = archives.retain(
             reference("restore-1"),
-            user("bob"),
+            account(2),
             identity,
             Timestamp::from_unix_nanos(10),
             staged(&quota).await,
@@ -746,14 +746,14 @@ mod tests {
         archives
             .retain(
                 reference("restore-1"),
-                user("alice"),
+                account(1),
                 identity,
                 Timestamp::from_unix_nanos(10),
                 staged(&quota).await,
             )
             .assured("nothing else is retained under the reference");
         let reading = archives
-            .take(&reference("restore-1"), &user("alice"), &identity)
+            .take(&reference("restore-1"), account(1), &identity)
             .verified("the archive was retained above");
         archives.release(&reference("restore-1"));
         assert!(!archives.retains(&reference("restore-1")));
@@ -770,7 +770,7 @@ mod tests {
         archives
             .retain(
                 reference("restore-1"),
-                user("alice"),
+                account(1),
                 identity,
                 Timestamp::from_unix_nanos(10),
                 staged(&quota).await,
@@ -778,7 +778,7 @@ mod tests {
             .assured("nothing else is retained under the reference");
         let take = || {
             archives
-                .take(&reference("restore-1"), &user("alice"), &identity)
+                .take(&reference("restore-1"), account(1), &identity)
                 .verified("the archive was retained above")
         };
         let run = take();
@@ -798,7 +798,7 @@ mod tests {
         archives
             .retain(
                 reference("restore-1"),
-                user("alice"),
+                account(1),
                 identity,
                 Timestamp::from_unix_nanos(10),
                 staged(&quota).await,
@@ -823,7 +823,7 @@ mod tests {
             archives
                 .retain(
                     reference("restore-1"),
-                    user("alice"),
+                    account(1),
                     identity,
                     Timestamp::from_unix_nanos(10),
                     staged(&quota).await,
@@ -842,7 +842,7 @@ mod tests {
             archives
                 .retain(
                     reference(name),
-                    user("alice"),
+                    account(1),
                     identity,
                     Timestamp::from_unix_nanos(until),
                     staged(&quota).await,

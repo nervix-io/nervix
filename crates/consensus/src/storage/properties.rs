@@ -123,6 +123,7 @@ fn password_credential_work_refuses_inconsistent_recovered_policy_and_users() {
         if let Some(cost) = user_cost {
             let name: nervix_models::UserName = fixture_name("operator");
             let record = crate::CommittedUser {
+                account_id: nervix_models::UserAccountId::FIRST,
                 record: crate::UserRecord {
                     labels: nervix_models::EntityLabels::default(),
                     name,
@@ -517,7 +518,7 @@ fn recovery_refuses_two_uploads_assigned_one_version() {
     let resource: ResourceName = fixture_name("zip_codes");
     for identity in ["first-upload", "second-upload"] {
         let key = ResourceUploadKey::new(
-            fixture_name("operator"),
+            nervix_models::UserAccountId::FIRST,
             domain.clone(),
             resource.clone(),
             nervix_models::ResourceUploadIdentity::parse(identity)
@@ -651,7 +652,7 @@ fn recovery_refuses_an_expired_execution_without_an_issue_time() {
         .assured("the fixture reference follows the reference rule");
     let applying = crate::CommandExecution::applying(
         reference.clone(),
-        fixture_name("operator"),
+        nervix_models::UserAccountId::FIRST,
         None,
         [1; 32],
         nervix_models::Timestamp::from_unix_nanos(1),
@@ -663,6 +664,7 @@ fn recovery_refuses_an_expired_execution_without_an_issue_time() {
                 210000, [171; 16], [171; 64],
             )
             .assured("the fixed credential has a bounded iteration count"),
+            authenticated_at: nervix_models::CredentialRevision::at_revision(1),
         },
     );
     state.command_executions.insert_admitted(
@@ -693,7 +695,7 @@ fn recovery_refuses_an_expired_execution_without_an_issue_time() {
 fn recovery_refuses_commit_progress_past_the_queued_statements() {
     let mut state = StateMachineData::default();
     let domain: DomainName = fixture_name("stored");
-    let owner: nervix_models::UserName = fixture_name("operator");
+    let owner = nervix_models::UserAccountId::FIRST;
     let activity = crate::TransactionActivity::from_timeout(
         nervix_models::Timestamp::from_unix_nanos(1),
         std::time::Duration::from_secs(60),
@@ -701,7 +703,7 @@ fn recovery_refuses_commit_progress_past_the_queued_statements() {
     let mut committing = crate::ReplicatedTransaction::open(
         "transaction".to_string(),
         domain.clone(),
-        owner.clone(),
+        owner,
         activity,
     );
     let request = crate::TransactionStatementRequest {
@@ -713,7 +715,7 @@ fn recovery_refuses_commit_progress_past_the_queued_statements() {
     };
     committing
         .queue(
-            &owner,
+            owner,
             &domain,
             activity,
             2,
@@ -726,7 +728,7 @@ fn recovery_refuses_commit_progress_past_the_queued_statements() {
         .assured("the one fixture statement is within every queue limit");
     committing
         .start_commit(
-            &owner,
+            owner,
             activity,
             3,
             None,
@@ -759,7 +761,7 @@ fn recovery_refuses_commit_progress_past_the_queued_statements() {
 fn recovery_refuses_a_failing_step_outside_the_queued_statements() {
     let mut state = StateMachineData::default();
     let domain: DomainName = fixture_name("stored");
-    let owner: nervix_models::UserName = fixture_name("operator");
+    let owner = nervix_models::UserAccountId::FIRST;
     let activity = crate::TransactionActivity::from_timeout(
         nervix_models::Timestamp::from_unix_nanos(1),
         std::time::Duration::from_secs(60),
@@ -767,7 +769,7 @@ fn recovery_refuses_a_failing_step_outside_the_queued_statements() {
     let mut failed = crate::ReplicatedTransaction::open(
         "transaction".to_string(),
         domain.clone(),
-        owner.clone(),
+        owner,
         activity,
     );
     let request = crate::TransactionStatementRequest {
@@ -779,7 +781,7 @@ fn recovery_refuses_a_failing_step_outside_the_queued_statements() {
     };
     failed
         .queue(
-            &owner,
+            owner,
             &domain,
             activity,
             2,
@@ -792,7 +794,7 @@ fn recovery_refuses_a_failing_step_outside_the_queued_statements() {
         .assured("the one fixture statement is within every queue limit");
     let preview = crate::transaction::test_commit_plan("transaction", 1).preview;
     failed
-        .fail_commit_admission(&owner, activity, 3, &preview, 0, "refused")
+        .fail_commit_admission(owner, activity, 3, &preview, 0, "refused")
         .assured("an open fixture transaction can fail its commit admission at its statement");
     // The failure names the one queued statement; a damaged record names a statement it never
     // queued, which inspection could not number.
@@ -821,7 +823,7 @@ fn recovery_refuses_a_failing_step_outside_the_queued_statements() {
 fn recovery_refuses_a_finished_transaction_that_keeps_other_than_its_accepted_statements() {
     let mut state = StateMachineData::default();
     let domain: DomainName = fixture_name("stored");
-    let owner: nervix_models::UserName = fixture_name("operator");
+    let owner = nervix_models::UserAccountId::FIRST;
     let activity = crate::TransactionActivity::from_timeout(
         nervix_models::Timestamp::from_unix_nanos(1),
         std::time::Duration::from_secs(60),
@@ -829,7 +831,7 @@ fn recovery_refuses_a_finished_transaction_that_keeps_other_than_its_accepted_st
     let mut reverted = crate::ReplicatedTransaction::open(
         "transaction".to_string(),
         domain.clone(),
-        owner.clone(),
+        owner,
         activity,
     );
     let request = crate::TransactionStatementRequest {
@@ -841,7 +843,7 @@ fn recovery_refuses_a_finished_transaction_that_keeps_other_than_its_accepted_st
     };
     reverted
         .queue(
-            &owner,
+            owner,
             &domain,
             activity,
             2,
@@ -853,7 +855,7 @@ fn recovery_refuses_a_finished_transaction_that_keeps_other_than_its_accepted_st
         )
         .assured("the one fixture statement is within every queue limit");
     reverted
-        .revert(&owner, activity, 3)
+        .revert(owner, activity, 3)
         .assured("the owner reverts its open fixture transaction");
     // Finishing kept what an exact repetition of its one append needs; a damaged record that lost
     // it would refuse that repetition as an append the transaction never accepted.

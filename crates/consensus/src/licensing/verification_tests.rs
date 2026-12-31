@@ -10,7 +10,7 @@ use nervix_licensing_protocol::{
     documents::{Decision, DecisionResponse},
     test_fixture::{self, Fixture},
 };
-use nervix_models::{CommandExecutionReference, Timestamp, UserName};
+use nervix_models::{CommandExecutionReference, Timestamp};
 use nervix_primitives::sync::Arc;
 
 use super::*;
@@ -33,7 +33,7 @@ pub(crate) fn activation_commands(
         .assured("the UUIDv7 holds its issue time");
     let execution = CommandExecution::applying(
         reference.clone(),
-        UserName::parse("operator").assured("fixture user"),
+        nervix_models::UserAccountId::FIRST,
         None,
         [3; 32],
         admitted_at,

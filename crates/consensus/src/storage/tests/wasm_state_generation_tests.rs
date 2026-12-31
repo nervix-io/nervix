@@ -61,7 +61,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
             },
         )
         .await?;
-    let owner = nervix_models::UserName::parse("operator")?;
+    let owner = nervix_models::UserAccountId::FIRST;
     let reference = Harness::command_reference(1);
     harness
         .apply(
@@ -69,18 +69,14 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
             ConsensusCommand::AdmitCommandExecution {
                 execution: Box::new(crate::CommandExecution::applying(
                     reference.clone(),
-                    owner.clone(),
+                    owner,
                     Some(domain.id.clone()),
                     [7; 32],
                     nervix_models::Timestamp::from_unix_nanos(1_700_000_010_000_000_000),
-                    crate::CommandExecutionEffect::CreateUser {
-                        labels: nervix_models::EntityLabels::default(),
-                        if_not_exists: false,
-                        name: owner,
-                        password_credential: PasswordCredential::from_parts(
-                            210000, [51; 16], [51; 64],
-                        )
-                        .assured("the fixed credential has a bounded iteration count"),
+                    crate::CommandExecutionEffect::CreateDomain {
+                        if_not_exists: true,
+                        existed_at_admission: true,
+                        state: Box::new(domain.clone()),
                     },
                 )),
                 mutation_domains: BTreeSet::from([domain.id.clone()]),

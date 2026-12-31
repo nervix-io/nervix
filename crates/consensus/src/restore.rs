@@ -29,7 +29,7 @@ use meticulous::OptionExt as _;
 use nervix_models::{
     CommandExecutionReference, DomainName, DomainState, ExistingUserPolicy, ResourceName,
     ResourceNodeStatus, ResourceUploadKey, ResourceVersion, Restore, RestoreArchive, RestoreScope,
-    RestoreStep, RestoredUsers, UserName,
+    RestoreStep, RestoredUsers, UserAccountId, UserName,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -311,6 +311,8 @@ pub(crate) enum RestoreStepConflict {
     LastEnabledUser,
     #[error("authentication has ended; sign in again before restoring users")]
     ActorSuperseded,
+    #[error("cluster user account identity space is exhausted")]
+    AccountIdExhausted,
     #[error("domain '{domain}' already exists")]
     DomainExists { domain: DomainName },
     #[error("resource '{resource}' is already declared in domain '{domain}'")]
@@ -356,10 +358,10 @@ pub(crate) fn apply_restore_step(
     let owner = state
         .command_executions
         .get(reference)
-        .and_then(|execution| execution.owner().cloned());
+        .and_then(crate::CommandExecution::owner);
     let users = match (step, effect) {
         (RestoreStep::Users, RestoreStepEffect::Users { users, policy }) => {
-            Some(import_users(state, users, *policy, owner.as_ref())?)
+            Some(import_users(state, users, *policy, owner)?)
         }
         (
             RestoreStep::CreateDomain(domain),
@@ -521,27 +523,35 @@ fn import_users(
     state: &mut StateMachineData,
     users: &[UserRecord],
     policy: ExistingUserPolicy,
-    initiating_user: Option<&UserName>,
+    initiating_actor: Option<UserAccountId>,
 ) -> Result<RestoredUsers, Report<RestoreStepConflict>> {
-    if let Some(actor) = initiating_user
-        && state
-            .users
-            .get(actor)
-            .is_some_and(|user| user.record.status != nervix_models::UserAccessStatus::Enabled)
-    {
-        return Err(Report::new(RestoreStepConflict::ActorSuperseded));
+    if let Some(actor_id) = initiating_actor {
+        let actor_enabled = state.users.values().any(|user| {
+            user.account_id == actor_id
+                && user.record.status == nervix_models::UserAccessStatus::Enabled
+        });
+        if !actor_enabled {
+            return Err(Report::new(RestoreStepConflict::ActorSuperseded));
+        }
     }
-    let existing_statuses: std::collections::BTreeMap<UserName, nervix_models::UserAccessStatus> =
-        state
-            .users
-            .iter()
-            .map(|(name, committed)| (name.clone(), committed.record.status))
-            .collect();
+    let existing_statuses: std::collections::BTreeMap<
+        UserName,
+        (UserAccountId, nervix_models::UserAccessStatus),
+    > = state
+        .users
+        .iter()
+        .map(|(name, committed)| {
+            (
+                name.clone(),
+                (committed.account_id, committed.record.status),
+            )
+        })
+        .collect();
     match nervix_models::decide_restore_users_safety(
         &existing_statuses,
         users.iter().map(|user| (&user.name, user.status)),
         policy,
-        initiating_user,
+        initiating_actor,
     ) {
         nervix_models::RestoreUsersSafety::Allowed => {}
         nervix_models::RestoreUsersSafety::UserExists(user) => {
@@ -554,6 +564,7 @@ fn import_users(
             return Err(Report::new(RestoreStepConflict::LastEnabledUser));
         }
     }
+    let mut new_account_count = 0_u64;
     for user in users {
         if state.users.contains_key(&user.name) {
             if policy == ExistingUserPolicy::Fail {
@@ -564,6 +575,8 @@ fn import_users(
             if policy == ExistingUserPolicy::Skip {
                 continue;
             }
+        } else {
+            new_account_count = new_account_count.checked_add(1).assured(USER_COUNT_BOUND);
         }
         state
             .validate_label_set(&user.labels)
@@ -573,20 +586,31 @@ fn import_users(
                 },
             })?;
     }
+    // Check account ID capacity up front so an exhaustion refusal leaves every user unchanged.
+    if new_account_count > 0 {
+        let mut cursor = state.next_user_account_id;
+        for _ in 0..new_account_count {
+            cursor = cursor
+                .next()
+                .map_err(|_| Report::new(RestoreStepConflict::AccountIdExhausted))?;
+        }
+    }
     let mut restored = RestoredUsers::default();
     for user in users {
         let exists = state.users.contains_key(&user.name);
         match (exists, policy) {
             (false, _) => {
                 restored.created = restored.created.checked_add(1).assured(USER_COUNT_BOUND);
-                state.install_user(user.clone());
+                state
+                    .install_new_user(user.clone())
+                    .map_err(|_| Report::new(RestoreStepConflict::AccountIdExhausted))?;
             }
             (true, ExistingUserPolicy::Skip) => {
                 restored.skipped = restored.skipped.checked_add(1).assured(USER_COUNT_BOUND);
             }
             (true, ExistingUserPolicy::Replace) => {
                 restored.replaced = restored.replaced.checked_add(1).assured(USER_COUNT_BOUND);
-                state.install_user(user.clone());
+                state.replace_existing_user(user.clone());
             }
             (true, ExistingUserPolicy::Fail) => {
                 return Err(Report::new(RestoreStepConflict::UserExists {
@@ -747,9 +771,14 @@ mod tests {
         restore: RestoreExecution,
         leases: &[&str],
     ) {
+        if state.users.len() == 0 {
+            state
+                .install_new_user(credentials("operator", 1))
+                .assured("fixture initiating actor install succeeds");
+        }
         let execution = CommandExecution::applying(
             reference.clone(),
-            user("operator"),
+            UserAccountId::FIRST,
             None,
             [9; 32],
             Timestamp::from_unix_nanos(1_700_000_010_000_000_000),
@@ -958,7 +987,7 @@ mod tests {
             &mut state,
             &ConsensusCommand::FinishCommandExecution {
                 reference: reference.clone(),
-                owner: user("operator"),
+                owner: UserAccountId::FIRST,
                 request_digest: [9; 32],
                 at: Timestamp::from_unix_nanos(1_700_000_011_000_000_000),
                 result: Box::new(crate::CommandExecutionResult {
@@ -1575,7 +1604,9 @@ mod tests {
             ),
         ] {
             let mut state = StateMachineData::default();
-            state.install_user(credentials("alice", 2));
+            state
+                .install_new_user(credentials("alice", 2))
+                .assured("fixture user install succeeds");
             let reference = reference_at(3);
             admit(&mut state, &reference, cluster_restore(policy), &[]);
             let response = step(
@@ -1605,7 +1636,9 @@ mod tests {
     #[test]
     fn an_existing_user_refuses_the_users_step_under_fail_and_writes_nothing() {
         let mut state = StateMachineData::default();
-        state.install_user(credentials("alice", 2));
+        state
+            .install_new_user(credentials("alice", 2))
+            .assured("fixture user install succeeds");
         let reference = reference_at(4);
         admit(
             &mut state,
@@ -1704,7 +1737,7 @@ mod tests {
 
     fn upload_key(identity: &str) -> ResourceUploadKey {
         ResourceUploadKey::new(
-            user("operator"),
+            UserAccountId::FIRST,
             domain("prod"),
             resource("model"),
             ResourceUploadIdentity::parse(identity.to_string()).assured("a valid test identity"),
@@ -1846,8 +1879,12 @@ mod tests {
     #[test]
     fn restore_replace_rejects_self_disable_even_when_another_user_stays_enabled() {
         let mut state = StateMachineData::default();
-        state.install_user(credentials("operator", 1));
-        state.install_user(credentials("bob", 2));
+        state
+            .install_new_user(credentials("operator", 1))
+            .assured("fixture user install succeeds");
+        state
+            .install_new_user(credentials("bob", 2))
+            .assured("fixture user install succeeds");
         let reference = reference_at(20);
         admit(
             &mut state,
@@ -1894,8 +1931,12 @@ mod tests {
         let mut state = StateMachineData::default();
         let mut disabled_operator = credentials("operator", 1);
         disabled_operator.status = nervix_models::UserAccessStatus::Disabled;
-        state.install_user(disabled_operator);
-        state.install_user(credentials("bob", 2));
+        state
+            .install_new_user(disabled_operator)
+            .assured("fixture user install succeeds");
+        state
+            .install_new_user(credentials("bob", 2))
+            .assured("fixture user install succeeds");
         let reference = reference_at(21);
         admit(
             &mut state,
@@ -1929,9 +1970,17 @@ mod tests {
             Some(nervix_models::UserAccessStatus::Enabled)
         );
 
-        // Case 2: archive has only disabled users and no other enabled account exists.
-        let mut state = StateMachineData::default();
-        state.install_user(credentials("bob", 2));
+        // Case 2: deleted initiating actor is refused, and replacing the only enabled user
+        // without an actor is refused with LastEnabledUser without mutating.
+        let mut state = StateMachineData {
+            next_user_account_id: UserAccountId::FIRST
+                .next()
+                .assured("account id 2 is available"),
+            ..StateMachineData::default()
+        };
+        state
+            .install_new_user(credentials("bob", 2))
+            .assured("fixture user install succeeds");
         let reference = reference_at(22);
         admit(
             &mut state,
@@ -1944,13 +1993,26 @@ mod tests {
             &reference,
             RestoreStep::Users,
             RestoreStepEffect::Users {
-                users: vec![disabled_bob],
+                users: vec![disabled_bob.clone()],
                 policy: ExistingUserPolicy::Replace,
             },
         );
         assert!(matches!(
             response,
-            ConsensusResponse::Conflict(crate::ConsensusConflict::LastEnabledUser)
+            ConsensusResponse::Conflict(
+                crate::ConsensusConflict::UserAccessAuthenticationSuperseded
+            )
+        ));
+        let last_enabled_error = import_users(
+            &mut state,
+            &[disabled_bob],
+            ExistingUserPolicy::Replace,
+            None,
+        )
+        .expect_err("replacing the only enabled user with a disabled account must be refused");
+        assert!(matches!(
+            last_enabled_error.current_context(),
+            RestoreStepConflict::LastEnabledUser
         ));
         assert_eq!(
             state
@@ -1964,7 +2026,9 @@ mod tests {
     #[test]
     fn restore_skip_preserves_enabled_initiator_and_creates_disabled_absent_user() {
         let mut state = StateMachineData::default();
-        state.install_user(credentials("operator", 1));
+        state
+            .install_new_user(credentials("operator", 1))
+            .assured("fixture user install succeeds");
         let reference = reference_at(23);
         admit(
             &mut state,

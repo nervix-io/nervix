@@ -44,25 +44,52 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
         )
         .await?;
     let mut expected = BTreeMap::new();
-    for (index, name, iterations, seed) in [(2, "first", 1000, 1), (3, "second", 2000, 2)] {
-        let user = crate::UserRecord {
-            labels: nervix_models::EntityLabels::default(),
-            name: nervix_models::UserName::parse(name)?,
-            password_credential: PasswordCredential::from_parts(
-                iterations, [seed; 16], [seed; 64],
-            )?,
-            status: nervix_models::UserAccessStatus::Enabled,
-        };
-        expected.insert(user.name.clone(), user.clone());
-        harness
-            .apply(
-                index,
-                ConsensusCommand::CreateUser {
-                    user: Box::new(user),
-                },
-            )
-            .await?;
-    }
+    let first = crate::UserRecord {
+        labels: nervix_models::EntityLabels::default(),
+        name: nervix_models::UserName::parse("first")?,
+        password_credential: PasswordCredential::from_parts(1000, [1; 16], [1; 64])?,
+        status: nervix_models::UserAccessStatus::Enabled,
+    };
+    expected.insert(first.name.clone(), first.clone());
+    harness
+        .apply(
+            2,
+            ConsensusCommand::InitializeUserDirectory {
+                user: Box::new(first),
+            },
+        )
+        .await?;
+    let second = crate::UserRecord {
+        labels: nervix_models::EntityLabels::default(),
+        name: nervix_models::UserName::parse("second")?,
+        password_credential: PasswordCredential::from_parts(2000, [2; 16], [2; 64])?,
+        status: nervix_models::UserAccessStatus::Enabled,
+    };
+    expected.insert(second.name.clone(), second.clone());
+    let create_second = crate::CommandExecution::applying(
+        Harness::command_reference(1),
+        nervix_models::UserAccountId::FIRST,
+        None,
+        [2; 32],
+        nervix_models::Timestamp::from_unix_nanos(1_700_000_000_000_000_000),
+        crate::CommandExecutionEffect::CreateUser {
+            if_not_exists: false,
+            name: second.name,
+            password_credential: second.password_credential,
+            labels: second.labels,
+            authenticated_at: nervix_models::CredentialRevision::at_revision(2),
+        },
+    );
+    harness
+        .apply(
+            3,
+            ConsensusCommand::AdmitCommandExecution {
+                execution: Box::new(create_second),
+                mutation_domains: BTreeSet::new(),
+                policy: Harness::command_policy(),
+            },
+        )
+        .await?;
     let unchanged = crate::UserRecord {
         labels: nervix_models::EntityLabels::default(),
         name: nervix_models::UserName::parse("first")?,
@@ -72,7 +99,7 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
     harness
         .apply(
             4,
-            ConsensusCommand::CreateUser {
+            ConsensusCommand::InitializeUserDirectory {
                 user: Box::new(unchanged),
             },
         )
@@ -108,16 +135,21 @@ async fn a_snapshot_revokes_a_skipped_credential_and_keeps_the_original_rotation
         nervix_primitives::task::consume_budget().await;
         node.apply(
             2,
-            ConsensusCommand::CreateUser {
+            ConsensusCommand::InitializeUserDirectory {
                 user: Box::new(first.clone()),
             },
         )
         .await?;
     }
+    let account_id = nervix_models::UserAccountId::FIRST;
     let authentication = target
         .store
         .inner
-        .authenticate_current_credential(name.clone(), CredentialRevision::at_revision(2))
+        .authenticate_current_credential(
+            account_id,
+            name.clone(),
+            CredentialRevision::at_revision(2),
+        )
         .assured("the destination has applied the original account");
     let at = Timestamp::from_unix_nanos(1_700_000_010_000_000_000);
     let change = |reference,
@@ -126,12 +158,13 @@ async fn a_snapshot_revokes_a_skipped_credential_and_keeps_the_original_rotation
      -> Result<ConsensusCommand, Box<dyn std::error::Error>> {
         let effect = CommandExecutionEffect::SetUserPassword {
             name: name.clone(),
+            expected_target: Some(account_id),
             password_credential: PasswordCredential::from_parts(1000, [seed; 16], [seed; 64])?,
             authenticated_at: CredentialRevision::at_revision(authenticated_at),
         };
         let execution = CommandExecution::applying(
             Harness::command_reference(reference),
-            name.clone(),
+            account_id,
             None,
             [seed; 32],
             at,
@@ -168,7 +201,11 @@ async fn a_snapshot_revokes_a_skipped_credential_and_keeps_the_original_rotation
         target
             .store
             .inner
-            .authenticate_current_credential(name.clone(), CredentialRevision::at_revision(2))
+            .authenticate_current_credential(
+                account_id,
+                name.clone(),
+                CredentialRevision::at_revision(2)
+            )
             .is_none()
     );
     let target = target.reopen().await?;
@@ -226,19 +263,38 @@ async fn a_snapshot_revokes_a_session_across_skipped_disable_and_reenable() -> T
         labels: serde_json::from_value(serde_json::json!({"team": "platform"}))?,
         status: UserAccessStatus::Enabled,
     };
+    let at = Timestamp::from_unix_nanos(1_700_000_020_000_000_000);
+    let admin_id = nervix_models::UserAccountId::FIRST;
+    let sam_id = admin_id.next()?;
     for node in [&mut source, &mut target] {
         nervix_primitives::task::consume_budget().await;
         node.apply(
             2,
-            ConsensusCommand::CreateUser {
+            ConsensusCommand::InitializeUserDirectory {
                 user: Box::new(admin_record.clone()),
             },
         )
         .await?;
+        let create_sam = CommandExecution::applying(
+            Harness::command_reference(9),
+            admin_id,
+            None,
+            [9; 32],
+            at,
+            CommandExecutionEffect::CreateUser {
+                if_not_exists: false,
+                name: sam_record.name.clone(),
+                password_credential: sam_record.password_credential.clone(),
+                labels: sam_record.labels.clone(),
+                authenticated_at: CredentialRevision::at_revision(2),
+            },
+        );
         node.apply(
             3,
-            ConsensusCommand::CreateUser {
-                user: Box::new(sam_record.clone()),
+            ConsensusCommand::AdmitCommandExecution {
+                execution: Box::new(create_sam),
+                mutation_domains: BTreeSet::new(),
+                policy: Harness::command_policy(),
             },
         )
         .await?;
@@ -246,18 +302,18 @@ async fn a_snapshot_revokes_a_session_across_skipped_disable_and_reenable() -> T
     let authentication = target
         .store
         .inner
-        .authenticate_current_credential(sam.clone(), CredentialRevision::at_revision(3))
+        .authenticate_current_credential(sam_id, sam.clone(), CredentialRevision::at_revision(3))
         .assured("target applied sam before suspension");
-    let at = Timestamp::from_unix_nanos(1_700_000_020_000_000_000);
     let access_cmd = |reference, status, seed| {
         let execution = CommandExecution::applying(
             Harness::command_reference(reference),
-            admin.clone(),
+            admin_id,
             None,
             [seed; 32],
             at,
             CommandExecutionEffect::SetUserAccess {
                 name: sam.clone(),
+                expected_target: Some(sam_id),
                 status,
                 authenticated_at: CredentialRevision::at_revision(2),
             },
@@ -299,7 +355,11 @@ async fn a_snapshot_revokes_a_session_across_skipped_disable_and_reenable() -> T
         target
             .store
             .inner
-            .authenticate_current_credential(sam.clone(), CredentialRevision::at_revision(3))
+            .authenticate_current_credential(
+                sam_id,
+                sam.clone(),
+                CredentialRevision::at_revision(3)
+            )
             .is_none()
     );
     let target = target.reopen().await?;
@@ -328,7 +388,7 @@ async fn a_snapshot_revokes_a_session_across_skipped_disable_and_reenable() -> T
         target
             .store
             .inner
-            .authenticate_current_credential(sam, CredentialRevision::at_revision(5))
+            .authenticate_current_credential(sam_id, sam, CredentialRevision::at_revision(5))
             .is_some()
     );
     Ok(())

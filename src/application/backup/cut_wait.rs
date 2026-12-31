@@ -18,7 +18,7 @@ use nervix_consensus::{
     CommandExecution, ConsensusConflict, ConsensusError, DomainMutationError, LeaderTenure,
     LeadershipObservation, Proposer,
 };
-use nervix_models::{CommandExecutionReference, DomainName, UserName};
+use nervix_models::{CommandExecutionReference, DomainName, UserAccountId};
 use nervix_primitives::time::{Instant, timeout_at};
 
 use super::{BackupError, CutProgress};
@@ -36,7 +36,7 @@ impl CutWait<'_> {
     pub(super) async fn acquire_lease(
         &self,
         reference: &CommandExecutionReference,
-        owner: &UserName,
+        owner: UserAccountId,
         digest: [u8; 32],
     ) -> Result<CommandExecution, Report<BackupError>> {
         loop {
@@ -58,7 +58,7 @@ impl CutWait<'_> {
                 .consensus
                 .try_acquire_command_domain_mutation(
                     reference.clone(),
-                    owner.clone(),
+                    owner,
                     digest,
                     self.domain.clone(),
                 )

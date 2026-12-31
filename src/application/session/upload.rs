@@ -258,7 +258,7 @@ impl SessionServiceImpl {
         }
 
         let key = ResourceUploadKey::new(
-            authentication.user().clone(),
+            authentication.account_id(),
             domain,
             resource,
             upload_identity,

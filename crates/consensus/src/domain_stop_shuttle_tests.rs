@@ -23,7 +23,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClusterNodeName, CommandExecutionReference, DomainName, DomainStatus, LicensingStopReason,
     OperationResolution, OperatorStopRequest, StopDomain, StopEnding, StopRequest, StopRequestId,
-    Timestamp, UserName, WaitLimit,
+    Timestamp, UserAccountId, WaitLimit,
 };
 use nervix_primitives::{
     sync::{Arc, blocking::Mutex},
@@ -310,7 +310,7 @@ fn propose_resolution(
 fn applying(command: &str, effect: CommandExecutionEffect) -> CommandExecution {
     CommandExecution::applying(
         reference(command),
-        UserName::parse("operator").assured("the literal follows the name rule"),
+        UserAccountId::FIRST,
         None,
         [0; 32],
         Timestamp::from_unix_nanos(1),

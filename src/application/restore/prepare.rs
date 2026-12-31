@@ -42,7 +42,7 @@ use nervix_models::{
     CreateStatement, DomainName, Model, ModelKind, ModelName, PlacedNode, RequestedResourceVersion,
     ResourceUpload, ResourceUploadState, ResourceUploads, ResourceUploadsError, Restore,
     RestoreMode, RestoreState, RestoreStep, ScheduledDomain, Statement, Timestamp,
-    TransactionImpactReport, UserName,
+    TransactionImpactReport, UserAccountId,
 };
 use nervix_plexus::client_statement::{ClientStatement, parse_client_statement_sources};
 use nervix_primitives::sync::Arc;
@@ -493,17 +493,9 @@ impl SessionServiceImpl {
         restore: &Restore,
         archive: &VerifiedArchive,
         recorded: &BTreeSet<RestoreStep>,
-        initiating_user: Option<&UserName>,
+        initiating_user: Option<UserAccountId>,
     ) -> Result<RestorePlan, Report<RestoreRefusal>> {
-        let users: BTreeMap<UserName, nervix_models::UserAccessStatus> = self
-            .inner
-            .consensus
-            .current_users()
-            .await
-            .into_iter()
-            .map(|(name, record)| (name, record.status))
-            .collect();
-        let initiating_user = initiating_user.cloned();
+        let users = self.inner.consensus.current_user_access_identities().await;
         let domains = self
             .inner
             .consensus
@@ -532,7 +524,7 @@ impl SessionServiceImpl {
                         },
                         &ExistingState {
                             users: &users,
-                            initiating_user: initiating_user.as_ref(),
+                            initiating_user,
                             domains: &domains,
                             recorded: &recorded,
                             label_limits,
@@ -559,7 +551,7 @@ impl SessionServiceImpl {
     /// plans again within that room.
     pub(super) async fn plan_whole_restore(
         &self,
-        owner: &UserName,
+        owner: UserAccountId,
         restore: &Restore,
         archive: VerifiedArchive,
     ) -> Result<PlannedRestore, Report<RestoreRefusal>> {
@@ -600,7 +592,7 @@ impl SessionServiceImpl {
     async fn plan_model_runs(
         &self,
         plan: &RestorePlan,
-        owner: &UserName,
+        owner: UserAccountId,
         archive: &VerifiedArchive,
         restore: &Restore,
         conversions: Executor,
@@ -921,7 +913,7 @@ pub(super) fn create_statements(domain: &PlannedDomain) -> Vec<Statement> {
 /// The upload outcomes planning reads for a restored domain: exactly its imported versions, each
 /// completed.
 fn completed_uploads(
-    owner: &UserName,
+    owner: UserAccountId,
     domain: &PlannedDomain,
 ) -> Result<ResourceUploads, Report<ResourceUploadsError>> {
     let uploads = domain.versions.iter().map(|version| ResourceUpload {
