@@ -90,23 +90,24 @@ fn rebuilt_holdings(shown: &GraphNodeHoldings) -> nervix_models::NodeHoldings {
     }
     let mut buffers = Vec::new();
     for buffer in shown.buffers() {
-        let measurement = match buffer.held_bytes() {
-            Some(bytes) => {
-                assert_eq!(buffer.bounded_by(), None, "a measurement needs no bound");
-                nervix_models::BufferMeasurement::Measured { bytes }
-            }
-            None => nervix_models::BufferMeasurement::Unknown {
-                bounded_by: buffer
-                    .bounded_by()
-                    .assured("a view says what bounds a buffer nobody measures")
-                    .to_owned(),
+        let measurement = match buffer.accounting() {
+            "measured" => nervix_models::BufferMeasurement::Measured {
+                bytes: buffer.held_bytes().assured("a measurement carries bytes"),
             },
+            "unknown" => nervix_models::BufferMeasurement::Unknown,
+            "included_in_node" => nervix_models::BufferMeasurement::IncludedInNode,
+            "shared_listener" => nervix_models::BufferMeasurement::SharedListener,
+            "no_graph_data" => nervix_models::BufferMeasurement::NoData,
+            accounting => panic!("unexpected accounting state {accounting}"),
         };
         buffers.push(nervix_models::BufferMemory {
             connector: buffer.connector().to_owned(),
             entity: buffer.entity().to_owned(),
             buffer: buffer.buffer().to_owned(),
             measurement,
+            bound: buffer.declared_bound().to_owned(),
+            owners: buffer.owners().clone(),
+            limits: buffer.limits().to_vec(),
         });
     }
     let holdings = nervix_models::NodeHoldings {

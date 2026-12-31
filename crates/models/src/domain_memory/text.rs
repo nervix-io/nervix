@@ -12,7 +12,10 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use meticulous::OptionExt as _;
 
@@ -121,13 +124,36 @@ impl fmt::Display for BufferMemory {
             entity,
             buffer,
             measurement,
+            bound,
+            owners,
+            limits,
         } = self;
         write!(formatter, "{connector} {entity} {buffer}: ")?;
         match measurement {
             BufferMeasurement::Measured { bytes } => ByteSize(*bytes).rounded_up().fmt(formatter),
-            BufferMeasurement::Unknown { bounded_by } => {
-                write!(formatter, "not measured, {bounded_by}")
+            BufferMeasurement::Unknown => formatter.write_str("not measured"),
+            BufferMeasurement::IncludedInNode => {
+                formatter.write_str("included in the graph node's measured bytes")
             }
+            BufferMeasurement::SharedListener => {
+                formatter.write_str("part of the server's shared listener")
+            }
+            BufferMeasurement::NoData => formatter.write_str("holds no graph data in memory"),
+        }?;
+        let owner = owners.kind();
+        if limits.is_empty() {
+            write!(formatter, ", {bound}")?;
+        }
+        for limit in limits {
+            write!(formatter, ", {}", limit.text(owner))?;
+        }
+        if let Some(client) = owners.client() {
+            write!(formatter, ", shared client {client}")?;
+        }
+        match owners.count() {
+            Some(1) => write!(formatter, ", 1 {}", owner.in_words()),
+            Some(count) => write!(formatter, ", {count} {}s", owner.in_words()),
+            None => write!(formatter, ", {} count unavailable", owner.in_words()),
         }
     }
 }
@@ -325,9 +351,14 @@ impl DomainMemory {
         for memory in self.servers.values() {
             match memory {
                 ServerDomainMemory::Reported { node: _, holdings } => {
+                    let mut shared = BTreeSet::new();
                     for row in &holdings.nodes {
                         for buffer in &row.holdings.buffers {
-                            if buffer.is_unknown() {
+                            if buffer.is_unknown()
+                                && buffer.owners.client().is_none_or(|client| {
+                                    shared.insert((client, buffer.buffer.as_str()))
+                                })
+                            {
                                 gaps.buffers = gaps
                                     .buffers
                                     .checked_add(1)

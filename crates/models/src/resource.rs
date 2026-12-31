@@ -13,7 +13,8 @@ use sorted_vec::SortedVec;
 use strum::{AsRefStr, EnumString, IntoStaticStr};
 
 use crate::{
-    ClusterNodeIdentity, ClusterNodeName, DomainName, NodeRef, ResourceName, Timestamp, UserName,
+    ClusterNodeIdentity, ClusterNodeName, DomainName, NodeRef, ResourceName, Timestamp,
+    UserAccountId,
 };
 
 /// The logical resource declared in one domain, independent of any uploaded version.
@@ -259,7 +260,7 @@ pub struct ResourceUsage {
     RkyvDeserialize,
 )]
 pub struct ResourceUploadKey {
-    pub owner: UserName,
+    pub owner: UserAccountId,
     pub domain: DomainName,
     pub identifier: ResourceName,
     pub identity: ResourceUploadIdentity,
@@ -267,7 +268,7 @@ pub struct ResourceUploadKey {
 
 impl ResourceUploadKey {
     pub fn new(
-        owner: UserName,
+        owner: UserAccountId,
         domain: DomainName,
         identifier: ResourceName,
         identity: ResourceUploadIdentity,
@@ -855,8 +856,7 @@ mod tests {
     ) -> ResourceUpload {
         ResourceUpload {
             key: ResourceUploadKey::new(
-                UserName::parse("default")
-                    .assured("the test owner is an identifier-shaped literal"),
+                UserAccountId::FIRST,
                 domain.clone(),
                 resource("model"),
                 ResourceUploadIdentity::parse(identity)

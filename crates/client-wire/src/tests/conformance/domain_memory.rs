@@ -145,18 +145,38 @@ fn render_graph_node(held: &GraphNodeHoldings, lines: &mut Vec<String>) {
         ));
     }
     for buffer in &held.holdings.buffers {
-        let measurement = match &buffer.measurement {
-            BufferMeasurement::Measured { bytes } => format!("bytes={bytes}"),
-            BufferMeasurement::Unknown { bounded_by } => {
-                format!("bounded_by={}", text(bounded_by))
-            }
+        let measurement = match buffer.measurement {
+            BufferMeasurement::Measured { bytes } => format!("Measured bytes={bytes}"),
+            BufferMeasurement::Unknown => "Unknown".to_owned(),
+            BufferMeasurement::IncludedInNode => "IncludedInNode".to_owned(),
+            BufferMeasurement::SharedListener => "SharedListener".to_owned(),
+            BufferMeasurement::NoData => "NoData".to_owned(),
+        };
+        let owner = schema_name(wire::BufferOwner::from(buffer.owners.kind()).variant_name());
+        let count = match buffer.owners.count() {
+            Some(count) => count.to_string(),
+            None => "none".to_owned(),
+        };
+        let client = match buffer.owners.client() {
+            Some(client) => text(client.as_str()),
+            None => "none".to_owned(),
         };
         lines.push(format!(
-            "CONNECTOR_BUFFER connector={} entity={} buffer={} {measurement}",
+            "CONNECTOR_BUFFER connector={} entity={} buffer={} accounting={measurement} bound={} \
+             owner={owner} count={count} client={client}",
             text(&buffer.connector),
             text(&buffer.entity),
-            text(&buffer.buffer)
+            text(&buffer.buffer),
+            text(&buffer.bound),
         ));
+        for limit in &buffer.limits {
+            lines.push(format!(
+                "BUFFER_LIMIT amount={} unit={} scope={}",
+                limit.amount,
+                schema_name(wire::BufferLimitUnit::from(limit.unit).variant_name()),
+                schema_name(wire::BufferLimitScope::from(limit.scope).variant_name()),
+            ));
+        }
     }
 }
 

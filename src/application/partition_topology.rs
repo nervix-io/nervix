@@ -55,10 +55,10 @@ use self::{
 };
 use super::{
     background_task::BackgroundTask,
-    entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants},
+    entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants, GateHolder},
     ownership_handoff::{
-        PlannedMoveCommit, mark_complete_ownership_transitions, planned_move_change,
-        planned_ownership_moves,
+        MovePlan, MoveWriter, PlannedMoveCommit, mark_complete_ownership_transitions, new_move_id,
+        planned_move_change, planned_ownership_moves,
     },
     schedule_planning::{DomainSchedulePlanningSnapshot, SchedulePlanningStale},
     session_service::SessionServiceImpl,
@@ -400,7 +400,9 @@ impl SessionServiceImpl {
                     relays: plan.relays(),
                     targets: plan.targets(),
                     purpose,
+                    holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::EveryAvailableNode,
+                    required_live_nodes: &[],
                     carriers: &plan.record_carriers(Some(existing)),
                     engagement_order: &plan.engagement_order(Some(existing)),
                 },
@@ -528,7 +530,7 @@ impl SessionServiceImpl {
         {
             return Ok(PlannedPublication::WaitingForTransaction);
         }
-        mark_complete_ownership_transitions(Some(existing), &mut next);
+        mark_complete_ownership_transitions(Some(existing), &mut next, new_move_id());
         let assessed = planning
             .assess_memory(Some(existing), Some(&graph), Some(&next))
             .change_context_lazy(context)?;
@@ -633,10 +635,23 @@ impl SessionServiceImpl {
             .drain_observed_partition_update(&domain, existing, gate.as_ref())
             .await?;
         let mut handoff = self
-            .begin_planned_ownership_handoff(&domain, Some(existing), Some(&next))
+            .begin_planned_ownership_handoff(
+                &domain,
+                Some(existing),
+                Some(&next),
+                MovePlan {
+                    change: &change,
+                    writer: MoveWriter::PartitionTopology,
+                },
+            )
             .await
             .change_context_lazy(context)?;
         let committed = async {
+            // The topology update is the write that switches the move its handoff recorded.
+            let change = match &handoff {
+                Some(handoff) => handoff.switching(change),
+                None => change,
+            };
             self.validate_observed_partition_update(&planning, &change)
                 .await?;
             if self.inner.consensus.current_leader_tenure().as_ref() != Some(&tenure) {
@@ -657,7 +672,7 @@ impl SessionServiceImpl {
                 .update_partition_topology(tenure, change)
                 .await;
             match written {
-                Ok(()) => Ok(ObservationPublication::Published),
+                Ok(_) => Ok(ObservationPublication::Published),
                 Err(error)
                     if matches!(
                         error.current_context(),

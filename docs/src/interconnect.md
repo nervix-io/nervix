@@ -369,9 +369,11 @@ the same node.
 
 Entity-gate engagement binds that identity to one canonical domain, relay set, affected-entity set,
 and purpose. A retry succeeds only for the same identity and complete scope; using the identity for
-a different scope is rejected. Drain status and release carry the same identity, so a delayed
-message from another coordinator or process incarnation cannot observe or remove the hold. Planned
-ownership-handoff capture, preparation, confirmation, activation, and discard also carry this
+a different scope is rejected. The one exception is a planned move's hold, which engages in phases:
+an engagement whose scope includes the hold's whole scope extends it by the relays and units it
+adds, and a repeated engagement of a phase the hold already covers observes it. Drain questions and
+release name the same hold, so a delayed message from another coordinator or process incarnation
+cannot observe or remove it. Planned ownership-handoff capture, preparation, confirmation, activation, and discard also carry this
 identity. Prepared handoff state persists it in the sole current stored shape and checks it again
 before activation or cleanup after a restart. The handoff's committed schedule-transition ID still
 names the schedule change; it does not authorize coordination traffic.
@@ -442,28 +444,14 @@ it is terminating refuses a planned-handoff preparation, and the destination con
 it prepared before it began terminating, before it validates the request, with
 `destination node '<node_id>' is terminating`: the coordinator plans from its gossip view, which can
 still list a stopping peer as eligible, while the destination's own advertisement is authoritative.
-Discard is exact and idempotent over the coordination
-identity, transition ID, domain, and entity; a delayed discard for one operation cannot remove a
-replacement prepared by another operation.
-
-The current leader reconciles durable preparations after leadership or live-incarnation changes.
-It first commits a consensus barrier and sends its log position with the reconciliation request on
-the replication pool. Each participant applies through that position before consulting its local
-committed schedule. An exact ownership transition in that schedule preserves its preparation even
-when the original coordinator or destination process has gone. An uncommitted preparation remains
-while the original coordinator process still leads and the domain's committed schedule is still the
-move's base, with the moved unit on its source, because that coordinator can still commit the move.
-A participant's restart or the end of the hold does not remove it, and the coordinator discards the
-preparations of a move it does not commit. Every other preparation is discarded durably. A second
-pass after the gate deadline reclaims work whose move could still commit during the first pass.
-
-The same reconciliation ends the handoff holds that another process than the leader's own
-coordinated, as if their coordinator had released them at the barrier's position. Only the leader
-coordinates planned moves, and nothing its predecessors proposed applies after the barrier, so such a
-hold has no move left to commit. A destination refuses a second preparation of a unit while another
-hold over it lasts, so a preparation the leader asks for waits until any hold of another coordinator
-process over the same unit has ended, which this reconciliation brings about, before it takes the
-operations lock the reconciliation needs.
+No message discards a planned move's preparation or reconciles preparations after a leader
+change: each node keeps or drops what a move left on it by the move's record alone, as [Control
+Plane](./control-plane.md#planned-ownership-handoffs-and-failover) sets out. A destination keeps
+the copy it prepared while its applied record holds the move, across its own restarts, and discards
+it once it applies a revision whose record no longer holds the move; a delayed step of one move
+therefore never removes a copy another move prepared. A move's hold is kept for its step, so a
+later move's hold over the same unit lasts beside an earlier one until that one's end ends it, and a
+destination's preparation checks only its own move's hold.
 
 A release, a handoff confirmation and the discard of a preparation that fail on the way are sent
 again the same way, each to one node. A request to a node the live set no longer lists waits until
@@ -494,12 +482,13 @@ takes two steps, and asks every participant each of them at once: first to answe
 handed on everything it held, and, once all of them have, to answer when its share settled. Otherwise
 it asks for the second step alone. Each participant observes its retained work and requests more
 flushes as the work moves. It streams the latest pending counts for timeout diagnostics and
-eventually answers drained. The answer to the second step publishes the freeze of the hold's
-coordination identity. Capture requires that freeze and the held gate.
+eventually answers drained. The answer to the second step publishes the freeze of the hold the
+question names. Capture requires that freeze and the held gate. A question about a planned move's
+hold names the move's step, which only that move's leader may ask about.
 
 The [drain exchange](#drain-exchange) carries these questions with every other drain the
-coordinator asks the participant about. Each question names the hold it asks about, and the receiver
-observes only holds already registered under that identity.
+coordinator asks the participant about. Each question has an identity of its own and names the hold
+it asks about, and the receiver observes only holds already registered for what the question names.
 
 A hold of an ingestor also waits until the ingestor's records are finished, wherever they are. While
 a participant's newest counts show outstanding acknowledgements, the coordinator asks each node that
@@ -519,11 +508,12 @@ started with, or the deadline passes. A retry observes the existing receiver-own
 lease.
 
 A receiver engages an ownership-handoff hold, and answers its drain status, only for the node it sees
-leading. An engagement from a node it does not see leading waits: until the receiver sees that node
-lead, until the engagement's deadline, when it is refused, or until its sender resets the stream.
+leading. An engagement of a planned move's hold whose leader the receiver does not see leading
+waits, once the receiver has applied the move's record: until the receiver sees that node lead,
+until the engagement's deadline, when it is refused, or until its sender resets the stream.
 The hold's lease first ends at the engagement's deadline, so a delayed engagement nobody
 follows up, or one that never drains, ends by itself. The receiver publishes its capture freeze and
-takes the hold up when it observes the drain. From then on it keeps the hold until release. An
+takes the hold up when it answers the freezing step. From then on it keeps the hold until release. An
 observation racing the deadline either takes the hold up or is refused. A release names the revision
 at which what became of the move is settled, or none when
 nothing was proposed under the hold. Without one the hold ends at once. With one it ends once the
@@ -904,8 +894,10 @@ ingestor's hold waits for, a unit's sync with how the node owns the unit and the
 and a unit's copy with its marks, with their readings and answers. It also covers the states a
 forced recovery reports it reset, among them those [no replica
 keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause, in the committed
-schedule's ownership transitions and in a destination's answer to the recovery's preparation. Peers
-must match it exactly.
+schedule's ownership transitions and in a destination's answer to the recovery's preparation. The
+current domain holdings answer also carries each connector buffer's accounting state, physical
+owner, observed owner count and configured quantities in their declared units and scopes. Peers
+must match the fingerprint exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -1521,12 +1513,14 @@ asked state, or stands, and the node acts on it and announces each new reading u
 withdraws it:
 
 - **Entity.** One step of the drain of an entity gate's hold, which the question names beside its own
-  identity. The relay step settles once the relays the hold closed handed on every batch they
+  identity: by the hold's coordination identity, which the node accepts only when it authenticates
+  to the asking peer, or by a planned move's step, which the node accepts only from that step's
+  leader. The relay step settles once the relays the hold closed handed on every batch they
   accepted, whatever their readers hold. The hand-on step settles once the node's share of the hold
   handed on everything it held, whatever its ingestors still wait for and whatever another participant
   hands on to it later. The settle step settles once the share holds nothing and no acknowledgement of
   its ingestors is outstanding, and then freezes what a planned move moves. A planned move asks for
-  the steps each phase of its hold needs, the next one once every participant answered, as
+  the steps each scope its hold grows by needs, the next one once every participant answered, as
   [Planned Ownership Handoffs](./control-plane.md#planned-ownership-handoffs-and-failover) explains.
   The gate of a model change asks the settle step alone. A phase of its hold asks the hand-on step
   before it when rows can pass between the cluster nodes the hold covers, because the next phase
@@ -3534,27 +3528,37 @@ Checkpoint descriptions, replication requests and acknowledgements carry that un
 placement envelope. Ownership-handoff and forced-recovery requests carry the unit separately as
 part of their transition identity; a destination may prepare and activate one unit without
 replacing a sibling unit's checkpoints.
-A handoff or forced recovery of one unit is bound to two fingerprints of the unit's ownership. For
-a planned handoff, the base fingerprint covers the domain's Models with those schema fingerprints
-and the topology the leader observed for them, and that unit's committed placement and generations,
-so nothing is prepared against another schedule than the move was planned from. For a forced
-recovery, the base fingerprint is scoped to the failing-over unit itself: its node definition with
-its schema fingerprint, its resolved parametrization (including an observed inherited partition
-count), its own parametrizer's partition epoch and node partition transition, and its committed
-placement, move history (`OwnershipTransition`) and guest-state generations — without covering
-unrelated graph nodes, placement groups or parametrizers. A destination or live source replica that
-lags behind an unrelated graph change can therefore still prepare the failover without stalling,
-while any change to the failing-over unit's own definition, replica set, move history,
-parametrization or partition transition still fails validation and retries. The target fingerprint
-covers what the unit's node is declared as with its schema fingerprint, and the unit's placement
-and generations as the move commits them, so a preparation staged against an earlier schema or
-generation cannot activate after a later one is committed, and a committed change of another unit
-or of another node's definition leaves it valid. So does a [topology the leader
-observes](partitioned-branches.md#topology-changes-and-state) after the move committed, whether the
-destination installs it after the move or together with it. An ingestor's units hand over one state,
-so each carries the fingerprints of all of them. Nodes that exchange a preparation compute the same
-fingerprints, so what a fingerprint covers is part of the wire contract. The control plane computes
-the fingerprints of the committed Models before runtime installation and carries them in the
+Every step of a planned handoff (capture, preparation, confirmation and activation) is a step of a
+recorded move. It names the move's identity, the leadership that runs it, its leader and its term,
+and the revision whose application recorded the move. The transport refuses a step whose leader is
+not the node that authenticated the connection, with `MoveStepLeaderMismatch`, before the handler
+sees it. A node answers a step only once it applied that revision and while its applied record holds
+the move for the step's entity, and refuses a step from a leadership it knows to be over. The gate
+requests of a planned handoff, its engagement, drain status and release, name the same step as the
+operation their hold is kept for, while every other entity gate names its coordinator's coordination
+identity. The move replaces the schedule fingerprints a planned handoff carried: what its copy was
+planned against is fenced by the reads of the move's begin and switch, so a copy prepared against
+another schedule never activates, because its move never switches. An activation step answers
+`CopyMissing` from a destination that applied the move's switch while it holds no copy of the unit,
+and the move's executor then records an explicit reset of the unit's state.
+A forced recovery of one unit is still bound to two fingerprints of the unit's ownership. The base
+fingerprint is scoped to the failing-over unit itself: its node definition with its schema
+fingerprint, its resolved parametrization (including an observed inherited partition count), its own
+parametrizer's partition epoch and node partition transition, and its committed placement, move
+history (`OwnershipTransition`) and guest-state generations — without covering unrelated graph
+nodes, placement groups or parametrizers. A destination or live source replica that lags behind an
+unrelated graph change can therefore still prepare the failover without stalling, while any change
+to the failing-over unit's own definition, replica set, move history, parametrization or partition
+transition still fails validation and retries. The target fingerprint covers what the unit's node is
+declared as with its schema fingerprint, and the unit's placement and generations as the recovery
+commits them, so a preparation staged against an earlier schema or generation cannot activate after
+a later one is committed, and a committed change of another unit or of another node's definition
+leaves it valid. So does a [topology the leader
+observes](partitioned-branches.md#topology-changes-and-state) after the recovery committed, whether
+the destination installs it after the recovery or together with it. An ingestor's units hand over
+one state, so each carries the fingerprints of all of them. Nodes that exchange a preparation compute
+the same fingerprints, so what a fingerprint covers is part of the wire contract. The control plane
+computes the fingerprints of the committed Models before runtime installation and carries them in the
 complete typed execution revision used for activation and reconciliation; a node does not
 reconstruct them from a second schedule view.
 Before forced-recovery checkpoint selection, the destination waits for its local execution schedule
@@ -4964,7 +4968,7 @@ formats and series lifetimes.
 
 Entity-gate engagement carries `EntityGateTargets`: complete logical entities for model changes, or
 exact `NodeUnitRef` units for ownership transfer. Lease identity includes the normalized selection
-form. A drain question names that existing hold by its coordination identity and domain. Handoff
+form. A drain question names that existing hold by its operation, a coordination identity or a planned move's step, and domain. Handoff
 authorization checks both selection membership and
 the freeze of that same unit. A sibling instance's control or ACK count cannot authorize or hold
 back the selected handoff. The current wire fingerprint identifies this required request shape;

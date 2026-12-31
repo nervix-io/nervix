@@ -531,6 +531,16 @@ test-memory-planning *args: build-deps build-test-cli
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/memory_planning.feature {{ quote(args) }}
 
+# Per-domain measurements, coverage and connector buffer limits on one or three servers.
+test-domain-memory *args: build-deps build-test-cli (test-domain-memory-run "tests/features/cluster/domain_memory.feature" args)
+
+[private]
+test-domain-memory-run feature *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(feature) }} {{ quote(args) }}
+
 # The native libraries a node loads before it serves: a node without ONNX Runtime refuses to start,
 # a FIPS server refuses a replacement library, and a ready server process's dynamic loader opens
 # no library while the node runs an inferencer.
@@ -2685,7 +2695,7 @@ test-password-scenarios build="ordinary" *args: build-deps build-plexus-format b
     ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
     export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
-        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/password_rotation,cluster/authentication,cluster/user_directory,cluster/user_access,runtime/client_traffic}.feature") }} \
+        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/password_rotation,cluster/authentication,cluster/user_directory,cluster/user_access,cluster/user_deletion,runtime/client_traffic}.feature") }} \
         {{ quote(args) }}
 
 # Run the node transport's production owners and their protocol fixtures.
@@ -6197,6 +6207,12 @@ test-chaos-correctness-harness:
 test-chaos-alteration-handover:
     exec bash scripts/chaos/tests/alteration-handover-self-test.sh
 
+# Run the relocate-leader-loss option checks, its fixture generator, kill plan, schedule reading,
+# placement off the leader, window and round verdicts, and the shared harness's counter lifetimes,
+# declared observer gaps and observer restart without the other external harness checks.
+test-chaos-relocate-leader-loss:
+    exec bash scripts/chaos/tests/relocate-leader-loss-self-test.sh
+
 # Run the acknowledgements observations with only the required run tools on the PATH, and the setup
 # error of a wait that needs any other program, without the other external harness checks.
 test-chaos-acknowledgements:
@@ -6491,6 +6507,11 @@ test-chaos-failed-swap:
 # external harness checks; rendering the overlay needs the Compose plugin but no daemon.
 test-chaos-grown-topic:
     exec bash scripts/chaos/tests/grown-topic-self-test.sh
+
+# Run the grown-topic-timers option checks, its record generator and its strict verdict without the
+# other external harness checks.
+test-chaos-grown-topic-timers:
+    exec bash scripts/chaos/tests/grown-topic-timers-self-test.sh
 
 # Run the second-growth option checks, record generator, and strict verdict checks.
 test-chaos-second-growth:

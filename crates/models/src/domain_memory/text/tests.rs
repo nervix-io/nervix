@@ -85,27 +85,46 @@ fn a_limit_stands_beside_what_the_fullest_copy_takes_of_it() {
 #[test]
 fn a_buffer_nobody_measures_is_named_and_an_empty_one_shows_zero() {
     let intake = node(ModelKind::Ingestor, "events_in");
-    let mut holdings = NodeHoldings {
+    let mut queue = buffer("receive_queue", unknown());
+    queue.owners = crate::BufferOwners::Independent {
+        kind: crate::BufferOwner::TopicPartitionConsumer,
+        count: Some(2),
+    };
+    queue.limits.push(crate::BufferLimit {
+        amount: 1000,
+        unit: crate::BufferLimitUnit::Messages,
+        scope: crate::BufferLimitScope::PerOwner,
+    });
+    let holdings = NodeHoldings {
         own_bytes: 12 << 10,
+        buffers: vec![queue],
         ..NodeHoldings::NOTHING
     };
-    holdings.buffers = vec![
-        buffer("receive_queue", unknown()),
-        buffer("held_batches", BufferMeasurement::Measured { bytes: 0 }),
-    ];
     let memory = on_one_server(&intake, holdings);
     assert_eq!(
         node_lines(&memory),
         [
             "ingestor events_in: holds at least 12KiB; planned 1MiB",
-            "  PULSAR TOPIC receive_queue: not measured, driver default, a receiver queue of 1000 \
-             messages",
-            "  PULSAR TOPIC held_batches: 0B",
+            "  PULSAR TOPIC receive_queue: not measured, 1000 messages per topic-partition \
+             consumer, 2 topic-partition consumers",
         ]
     );
     assert_eq!(
         memory.total_text(),
         "its servers together hold at least 12KiB in RAM: 1 buffer not measured"
+    );
+    let mut empty = buffer("completed_frames", BufferMeasurement::Measured { bytes: 0 });
+    empty.connector = "SYSLOG".to_owned();
+    empty.entity = "LISTENER".to_owned();
+    empty.bound = "set by the intake queue capacity".to_owned();
+    empty.owners = crate::BufferOwners::Independent {
+        kind: crate::BufferOwner::Instance,
+        count: Some(1),
+    };
+    assert_eq!(
+        empty.to_string(),
+        "SYSLOG LISTENER completed_frames: 0B, set by the intake queue capacity, 1 connector \
+         instance"
     );
 }
 

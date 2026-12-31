@@ -94,7 +94,7 @@ fn base_state(revision: u64, policy_revision: NonZeroU64, max_count: u64) -> Sta
             labels_json(serde_json::json!({ "role": "Observer" })),
         ),
     ] {
-        state.install_user(make_record(name, labels));
+        let _ = state.install_new_user(make_record(name, labels));
     }
     state
 }
@@ -263,14 +263,24 @@ fn shuttle_user_directory_and_description_reads_hold_one_revision_against_label_
                             },
                         ])
                         .assured("valid mutation");
+                        let sam_id = published
+                            .read()
+                            .users
+                            .get(&sam)
+                            .assured("sam exists in the base state")
+                            .account_id;
                         let execution = CommandExecution::applying(
                             reference.clone(),
-                            sam.clone(),
+                            sam_id,
                             None,
                             [0; 32],
                             admitted_at,
                             CommandExecutionEffect::EditAdministrativeLabels {
                                 target: AdministrativeLabelTarget::User(sam.clone()),
+                                target_account: Some(sam_id),
+                                authenticated_at: Some(
+                                    nervix_models::CredentialRevision::at_revision(11),
+                                ),
                                 mutation,
                                 outcome: None,
                             },

@@ -118,6 +118,8 @@ pub(in crate::runtime) struct SharedClient {
     /// The pooled client its connector opened, behind the type only that connector's crate and
     /// the composition root name: the shared `Arc` of its [`PooledClient`].
     instance: Box<dyn Any + Send + Sync>,
+    /// The bounds given to the live driver. A request-limit client has no connection pool.
+    pool: Option<ClientPoolBounds>,
     /// The rendered resource mount this instance reads its TLS material from.
     ///
     /// The instance outlives every individual user, so the mount is held here rather than by the
@@ -367,6 +369,7 @@ impl Runtime {
                 StdArc::new(SharedClient {
                     _maintenance: None,
                     instance: Box::new(Arc::new(ClientPlaces::new(maximum))),
+                    pool: None,
                     _mounts: None,
                 })
             })
@@ -400,6 +403,31 @@ impl Runtime {
         let shared = slot.instance.get()?;
         let places = shared.instance.downcast_ref::<Arc<ClientPlaces>>()?;
         Some(places.used())
+    }
+
+    /// Read the published pool without opening it or retaining a lease.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(observer, reason = "a memory report reads one local shared client")
+    )]
+    pub(in crate::runtime) fn observed_client_pool(
+        &self,
+        domain: &DomainName,
+        client: &ClientName,
+    ) -> Option<ClientPoolBounds> {
+        let target = DomainNodeRef::node_in(domain.clone(), ModelKind::Client, client.clone());
+        for entry in self.inner.shared_clients.iter() {
+            let SharedClientKey::Pooled { client, .. } = entry.key() else {
+                continue;
+            };
+            if client == &target
+                && let Some(shared) = entry.value().instance.get()
+                && let Some(pool) = shared.pool
+            {
+                return Some(pool);
+            }
+        }
+        None
     }
 
     fn retain_shared_client(&self, key: SharedClientKey) -> SharedClientLease {
@@ -466,6 +494,7 @@ impl Runtime {
         Ok(StdArc::new(SharedClient {
             _maintenance: maintenance,
             instance: Box::new(Arc::new(pooled)),
+            pool: Some(bounds),
             _mounts: resolved.mounts.clone(),
         }))
     }

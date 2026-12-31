@@ -43,7 +43,7 @@ use tracing::{debug, info, warn};
 use super::{
     AppError,
     completion::ApplicationRevisionParticipants,
-    entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants},
+    entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants, GateHolder},
     session_service::SessionServiceImpl,
 };
 use crate::{
@@ -492,7 +492,9 @@ impl SessionServiceImpl {
                     relays: &plan.relays,
                     targets: &nervix_models::EntityGateTargets::Entities(vec![plan.entity.clone()]),
                     purpose,
+                    holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::EveryAvailableNode,
+                    required_live_nodes: &[],
                     // The gate fences dispatch only and waits for no ingestor's records.
                     carriers: &RecordCarriers::default(),
                     engagement_order: &EntityGateEngagementOrder::of(&plan.scheduled, &plan.relays),
@@ -1183,7 +1185,7 @@ impl SessionServiceImpl {
                     self.inner
                         .runtime
                         .prepare_wasm_state_reset(
-                            &gate.coordination,
+                            gate.coordination(),
                             &gate.domain,
                             processor,
                             preparation,
@@ -1197,7 +1199,7 @@ impl SessionServiceImpl {
                     self.inner
                         .runtime
                         .verify_wasm_state_reset_gate(
-                            &gate.coordination,
+                            gate.coordination(),
                             &gate.domain,
                             processor,
                             scope,
@@ -1215,7 +1217,7 @@ impl SessionServiceImpl {
                     .inner
                     .runtime
                     .abort_wasm_state_reset(
-                        &gate.coordination,
+                        gate.coordination(),
                         &gate.domain,
                         processor,
                         request.clone(),
@@ -1261,7 +1263,7 @@ impl SessionServiceImpl {
             .request(
                 node,
                 RemoteWasmStateResetRuntimeRequest {
-                    coordination: gate.coordination.clone(),
+                    coordination: gate.coordination().clone(),
                     domain: gate.domain.clone(),
                     processor: processor.clone(),
                     request: request.clone(),

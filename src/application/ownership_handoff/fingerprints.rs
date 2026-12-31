@@ -39,45 +39,11 @@ pub(super) struct HandoffFingerprints {
     units: BTreeMap<NodeUnitRef, UnitHandoffFingerprints>,
 }
 
-/// Which predecessor fingerprint a handoff preparation validates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BaseFingerprintScope {
-    PlannedHandoff,
-    ForcedRecovery,
-}
-
 impl HandoffFingerprints {
-    pub(super) fn of(
-        current: &ScheduledDomain,
-        planned: &ScheduledDomain,
-        moves: &[PlannedOwnershipMove],
-    ) -> OwnershipHandoffResult<Self> {
-        Self::collect(
-            current,
-            planned,
-            moves,
-            BaseFingerprintScope::PlannedHandoff,
-        )
-    }
-
     pub(super) fn for_forced_recovery(
         current: &ScheduledDomain,
         planned: &ScheduledDomain,
         moves: &[PlannedOwnershipMove],
-    ) -> OwnershipHandoffResult<Self> {
-        Self::collect(
-            current,
-            planned,
-            moves,
-            BaseFingerprintScope::ForcedRecovery,
-        )
-    }
-
-    fn collect(
-        current: &ScheduledDomain,
-        planned: &ScheduledDomain,
-        moves: &[PlannedOwnershipMove],
-        scope: BaseFingerprintScope,
     ) -> OwnershipHandoffResult<Self> {
         let current = ownership_fingerprints(current)?;
         let planned = ownership_fingerprints(planned)?;
@@ -93,12 +59,8 @@ impl HandoffFingerprints {
                 }
             }
             for unit in read {
-                let base = match scope {
-                    BaseFingerprintScope::PlannedHandoff => current.base(&unit),
-                    BaseFingerprintScope::ForcedRecovery => current.forced_recovery_base(&unit),
-                };
                 let fingerprints = UnitHandoffFingerprints {
-                    base,
+                    base: current.forced_recovery_base(&unit),
                     target: planned.target(&unit),
                 };
                 units.insert(unit, fingerprints);

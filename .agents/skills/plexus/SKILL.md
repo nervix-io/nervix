@@ -131,6 +131,11 @@ never read either as zero. Lines of graph nodes that share memory need not add u
 Holds](../../../docs/src/memory-planning.md#read-what-a-graph-holds) explains. `physical memory:` lists the
 server's RAM and its GPUs, each by a permanent identity; a listed GPU is not proof that a model can run on
 it.
+Read a connector's configured limit with its unit and owner. A Pulsar receive queue is limited in
+messages per topic-partition consumer. Emitters using the same database client on one server share
+its pool. Use the measured byte subtotal to describe current memory use.
+Use `DESCRIBE INGESTOR` and `DESCRIBE EMITTER` for one connector's details. In a scrape, check each
+limit's `unit` and `scope` and read the matching owner metric before interpreting its value.
 
 For applications submitting Plexus, use [Client Libraries](../../../docs/src/client-libraries.md)
 to select the host guide; Python programs follow [Python Client Library](../../../docs/src/client-library-python.md),
@@ -541,7 +546,7 @@ belongs to one already-existing domain: `BEGIN` binds it to the selected domain 
 statement must select that same domain. Transactions and commit progress are replicated and
 resumable, but their content is deliberately limited to that domain's model mutations, domain
 configuration/lifecycle, `CREATE RESOURCE`, and `RESET WASM PROCESSOR ... STATE`. Keep
-`CREATE DOMAIN`, `CREATE USER`, `ALTER USER … SET PASSWORD`, `ALTER USER … DISABLE | ENABLE`, other read-only statements, subscriptions, `USE`,
+`CREATE DOMAIN`, `CREATE USER`, `ALTER USER … SET PASSWORD`, `ALTER USER … DISABLE | ENABLE`, `DELETE USER`, other read-only statements, subscriptions, `USE`,
 `ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, `UPDATE ... STATE`, resource uploads,
 backups, restores, and node administration outside the transaction. Plan restore capacity for independently admitted archive
 metadata and streamed checkpoint I/O, following the backup guidance in `references/configuring-nervix.md`.

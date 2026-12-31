@@ -845,13 +845,16 @@ async fn scratch_state_read_beside_live_callbacks_and_saves(branch: OwnedBranch)
                     last_seen = revision;
                     let expected_byte =
                         u8::try_from(revision).assured("revision fits u8 in bounded check");
+                    let bytes = restorable
+                        .bytes
+                        .assured("bounded test saves always hold guest bytes");
                     assert_eq!(
-                        restorable.bytes.len(),
+                        bytes.len(),
                         SAVE_BYTES,
                         "scratch reader observed truncated save at revision {revision}"
                     );
                     assert!(
-                        restorable.bytes.iter().all(|&b| b == expected_byte),
+                        bytes.iter().all(|&b| b == expected_byte),
                         "scratch reader observed torn bytes at revision {revision}"
                     );
                 }
@@ -878,9 +881,12 @@ async fn scratch_state_read_beside_live_callbacks_and_saves(branch: OwnedBranch)
                 {
                     let expected_byte = u8::try_from(restorable.revision)
                         .assured("revision fits u8 in bounded check");
-                    assert_eq!(restorable.bytes.len(), SAVE_BYTES);
-                    assert_eq!(restorable.bytes[0], expected_byte);
-                    assert_eq!(restorable.bytes[SAVE_BYTES - 1], expected_byte);
+                    let bytes = restorable
+                        .bytes
+                        .assured("bounded test saves always hold guest bytes");
+                    assert_eq!(bytes.len(), SAVE_BYTES);
+                    assert_eq!(bytes[0], expected_byte);
+                    assert_eq!(bytes[SAVE_BYTES - 1], expected_byte);
                 }
             }
         }

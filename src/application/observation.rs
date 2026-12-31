@@ -2261,7 +2261,7 @@ mod tests {
     use nervix_client_wire::CommandRequest;
     use nervix_models::{
         DomainConfig, DomainName, DomainPace, DomainState, DomainStatus, ResourceUploadIdentity,
-        ResourceUploadKey, Timestamp, UserName,
+        ResourceUploadKey, Timestamp,
     };
 
     use super::{
@@ -2564,7 +2564,7 @@ mod tests {
             .await
             .expect("resource catalog should persist");
         let upload_v1 = ResourceUploadKey::new(
-            UserName::parse("admin").expect("valid user name"),
+            nervix_models::UserAccountId::FIRST,
             resource_domain.clone(),
             named("fraud_model"),
             ResourceUploadIdentity::parse("describe-v1").expect("valid upload identity"),
@@ -2598,7 +2598,7 @@ mod tests {
             .await
             .expect("resource upload should complete");
         let upload_v2 = ResourceUploadKey::new(
-            UserName::parse("admin").expect("valid user name"),
+            nervix_models::UserAccountId::FIRST,
             resource_domain.clone(),
             named("fraud_model"),
             ResourceUploadIdentity::parse("describe-v2").expect("valid upload identity"),

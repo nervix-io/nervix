@@ -19,10 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use meticulous::OptionExt as _;
 use nervix_execution::{Executor, HeldAccount, HeldMemory};
 use nervix_models::{
-    BufferMemory, BufferName, DomainName, DomainNodeRef, DomainNodeUnitRef, DomainUnitHoldings,
-    EmitterName, HeldMemoryReport, IngestorName, LimitedResource, LimitedUse, MeasuredMemory,
-    ModelKind, NodeHoldings, NodeRef, NodeUnitRef, PhysicalHoldings, PhysicalMemoryId,
-    ResidentStateMemory, UnitHoldings,
+    BufferName, DomainName, DomainNodeRef, DomainNodeUnitRef, DomainUnitHoldings, HeldMemoryReport,
+    LimitedResource, LimitedUse, MeasuredMemory, ModelKind, NodeHoldings, NodeRef, NodeUnitRef,
+    PhysicalHoldings, PhysicalMemoryId, ResidentStateMemory, Unit, UnitHoldings,
 };
 use nervix_primitives::sync::Arc;
 
@@ -33,6 +32,9 @@ use super::{
     wasm_processor::WasmGuestUnit,
 };
 use crate::{memory_accounts::DomainAccounts, registry::ExecutionRevision};
+
+mod connector_buffers;
+use connector_buffers::ConnectorReading;
 
 /// The domains that a reading of the node's memory shows unit by unit.
 #[derive(Debug, Clone, Copy)]
@@ -190,6 +192,67 @@ impl Runtime {
         self.sample_held_memory(SampledDomains::None).node
     }
 
+    /// The connector buffers of the requested local graph node or unit.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "connector inspection reads only the requested units"
+        )
+    )]
+    pub(super) fn describe_connector_buffers(
+        &self,
+        domain: &DomainName,
+        node: &NodeRef,
+        unit: Option<Unit>,
+    ) -> Vec<String> {
+        let revision = {
+            let Some(execution) = self.inner.executions.get(domain) else {
+                return Vec::new();
+            };
+            if execution.passive_only {
+                return Vec::new();
+            }
+            execution.revision.clone()
+        };
+        let Some(scheduled) = revision.nodes.get(node) else {
+            return Vec::new();
+        };
+        let dispatch = self.inner.remote_dispatcher.load_full();
+        let local = dispatch.as_deref().map(RemoteDispatcher::local_node_id);
+        let reading = ConnectorReading {
+            runtime: self,
+            domain,
+            revision: &revision,
+        };
+        let mut pools = BTreeMap::new();
+        let mut holdings = NodeHoldings::NOTHING;
+        let mut read_unit = |unit| {
+            if Self::scheduled_unit_executes_locally(scheduled, unit, local) {
+                let unit = NodeUnitRef::new(node.clone(), unit);
+                let buffers = reading.buffers(&unit, &mut pools, |buffer| {
+                    let account = self
+                        .inner
+                        .memory_accounts
+                        .read_buffer(domain, &unit, buffer);
+                    match account {
+                        Some(account) => account.total_bytes(),
+                        None => 0,
+                    }
+                });
+                holdings.absorb(&NodeHoldings {
+                    buffers,
+                    ..NodeHoldings::NOTHING
+                });
+            }
+        };
+        match unit {
+            Some(unit) => read_unit(unit),
+            None => scheduled.units.keys().copied().for_each(read_unit),
+        }
+        holdings.buffers.iter().map(ToString::to_string).collect()
+    }
+
     /// The revision of each `sampled` domain that runs on this node. The execution of a stopped
     /// domain runs nothing.
     #[cfg_attr(
@@ -245,6 +308,12 @@ impl DomainReading<'_> {
 
         let mut measured = MeasuredMemory::Exactly(self.accounts.total_bytes());
         let mut units = Vec::with_capacity(listed.len());
+        let mut pools = BTreeMap::new();
+        let connectors = self.revision.as_deref().map(|revision| ConnectorReading {
+            runtime: self.runtime,
+            domain: self.domain,
+            revision,
+        });
         for unit in listed {
             let mut holdings = self.held_by(&unit);
             // A unit that no longer runs here still shows what it holds. Its limits and the buffers
@@ -253,7 +322,10 @@ impl DomainReading<'_> {
                 if let Some(limits) = limits.get(&unit.node) {
                     holdings.limited = self.limited_use(&unit, limits);
                 }
-                holdings.buffers = self.connector_buffers(&unit);
+                if let Some(connectors) = &connectors {
+                    holdings.buffers = connectors
+                        .buffers(&unit, &mut pools, |buffer| self.counted_in(&unit, buffer));
+                }
             }
             if holdings.has_unknown_buffer() {
                 measured = measured.with_a_gap();
@@ -404,40 +476,6 @@ impl DomainReading<'_> {
             processor: unit.node.identifier.clone(),
             unit: unit.unit,
         })
-    }
-
-    /// What is known about the buffers of the connector that `unit` runs.
-    fn connector_buffers(&self, unit: &NodeUnitRef) -> Vec<BufferMemory> {
-        let Some(revision) = &self.revision else {
-            return Vec::new();
-        };
-        let counted = |buffer: BufferName| self.counted_in(unit, buffer);
-        match unit.node.kind {
-            ModelKind::Ingestor => {
-                let name = IngestorName::from(&unit.node.identifier);
-                let Some(plan) = revision.entrypoints.ingestor(&name, unit.unit) else {
-                    return Vec::new();
-                };
-                // It keeps what it took in and opens no connector.
-                if plan.suspended {
-                    return Vec::new();
-                }
-                BufferMemory::of_ingestor(plan.ingestor.declared_input.entity_kind(), counted)
-            }
-            ModelKind::Emitter => {
-                let name = EmitterName::from(&unit.node.identifier);
-                let Some(plan) = revision.emitters.emitter(&name) else {
-                    return Vec::new();
-                };
-                // An instance without a partition to serve opens no connector.
-                if plan.is_idle(unit.unit) {
-                    return Vec::new();
-                }
-                BufferMemory::of_emitter(plan.connector.connector.kind(), counted)
-            }
-            // No other graph node has a connector.
-            _ => Vec::new(),
-        }
     }
 
     /// The bytes that the connector of `unit` counts in its buffer `buffer`. One that it has yet to

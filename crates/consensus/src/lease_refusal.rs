@@ -251,7 +251,7 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::{
         CommandExecutionReference, DomainName, DomainWrites, ModelKind, ModelName, ModelsWrite,
-        NodeRef, NodeUnitRef, ScheduledUnit, StopEnding, Timestamp, Unit, UnitWrite, UserName,
+        NodeRef, NodeUnitRef, ScheduledUnit, StopEnding, Timestamp, Unit, UnitWrite,
         WasmStateReset, WasmStateResetReason, WasmStateResetScope,
     };
 
@@ -266,8 +266,8 @@ mod tests {
             .assured("the test reference is a UUIDv7")
     }
 
-    fn owner() -> UserName {
-        UserName::parse("operator").assured("the test user name follows the name rule")
+    fn owner() -> nervix_models::UserAccountId {
+        nervix_models::UserAccountId::FIRST
     }
 
     fn finalization(reference: CommandExecutionReference) -> ConsensusCommand {
@@ -318,6 +318,7 @@ mod tests {
                 writes: DomainWrites {
                     models: ModelsWrite::Keep,
                     units: BTreeMap::from([(unit, UnitWrite::Place(Box::new(placed)))]),
+                    moves: BTreeMap::new(),
                 },
             }),
             mutation: None,

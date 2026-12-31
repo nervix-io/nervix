@@ -93,7 +93,9 @@ and passed only to the bootstrap node, which creates the default user with it. T
 no password: they read that user from the cluster, and a node that stops gracefully asks the leader
 to drain it under its node certificate. The password needs at least 15 characters and at most 128 bytes
 ([The Password Profile](cryptography.md#the-password-profile)), and a node refuses to start with
-any other.
+any other. Initial provisioning runs once when the cluster user directory is uninitialized: after
+bootstrap completes, restarting a container with `NERVIX_INITIAL_USER_PASSWORD` still set never
+recreates a deleted initial account or resets an existing password.
 
 ```bash
 export NERVIX_IMAGE=ghcr.io/nervix-io/nervix:al2023-latest

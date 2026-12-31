@@ -15,11 +15,14 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
+    future::{Future, poll_fn},
     num::NonZeroU64,
+    pin::pin,
 };
 
 use error_stack::{Report, Result};
-use nervix_primitives::sync::{Arc, StdArc, StdWeak, blocking::Mutex, oneshot};
+use meticulous::OptionExt as _;
+use nervix_primitives::sync::{Arc, StdArc, StdWeak, blocking::Mutex, oneshot, watch};
 use nervix_recovery::Discarded as _;
 
 use crate::{
@@ -35,6 +38,8 @@ pub struct StagingRoom {
 
 struct Area {
     state: Mutex<State>,
+    /// How many async requests are currently parked waiting for room.
+    waiting: watch::Sender<usize>,
 }
 
 struct State {
@@ -81,6 +86,7 @@ impl StagingRoom {
                     giving_up: VecDeque::new(),
                     dropping: false,
                 }),
+                waiting: watch::Sender::new(0),
             }),
         }
     }
@@ -88,6 +94,11 @@ impl StagingRoom {
     /// How many blocks the whole area has.
     pub fn area(&self) -> u64 {
         self.area.state.lock().ledger.area()
+    }
+
+    /// Subscribes to how many requests are currently parked waiting for room.
+    pub fn waiters(&self) -> watch::Receiver<usize> {
+        self.area.waiting.subscribe()
     }
 
     /// Waits for `blocks` for one file. The caller holds no other room, and nothing that a file
@@ -270,10 +281,20 @@ impl Waiting {
     }
 
     async fn given(self) -> Asked {
-        self.wake
-            .await
-            .discarded("the area wakes each request it grants, and outlives the requests");
-        self.asked
+        let Self { asked, wake } = self;
+        let mut wake = pin!(wake);
+        let mut guard = None::<WaitingGuard<'_>>;
+        let result = poll_fn(|context| {
+            let polled = wake.as_mut().poll(context);
+            if polled.is_pending() && guard.is_none() {
+                guard = Some(WaitingGuard::begin(&asked.area.waiting));
+            }
+            polled
+        })
+        .await;
+        drop(guard);
+        result.discarded("the area wakes each request it grants, and outlives the requests");
+        asked
     }
 
     fn given_now(self) -> Option<Asked> {
@@ -282,6 +303,33 @@ impl Waiting {
             return None;
         }
         Some(self.asked)
+    }
+}
+
+/// Counts one parked wait for staging room from its first pending poll until it wakes or is
+/// dropped.
+struct WaitingGuard<'a> {
+    waiting: &'a watch::Sender<usize>,
+}
+
+impl<'a> WaitingGuard<'a> {
+    fn begin(waiting: &'a watch::Sender<usize>) -> Self {
+        waiting.send_modify(|count| {
+            *count = count.checked_add(1).assured(
+                "each waiting request is a live future, and no node holds usize::MAX of them",
+            );
+        });
+        Self { waiting }
+    }
+}
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.waiting.send_modify(|count| {
+            *count = count
+                .checked_sub(1)
+                .assured("this wait added itself to the count when it began");
+        });
     }
 }
 

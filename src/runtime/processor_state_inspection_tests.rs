@@ -397,6 +397,7 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
         continued_copy: None,
         claimed: None,
         wasm_generation: None,
+        rest_tx: None,
         claim_rest: None,
         claimed_copy: None,
     };
@@ -409,7 +410,7 @@ type Running = Arc<Mutex<ProcessorParts>>;
 
 fn list(running: &Running, key: Option<BranchKey>) -> mpsc::Receiver<ProcessorBranchCommand> {
     let (branch, commands) = branch_channels();
-    let slot = ProcessorBranchSlot::Live(branch);
+    let slot = ProcessorBranchSlot::Live(Box::new(branch));
     running.lock().restored(key, at(0), 1, slot);
     commands
 }

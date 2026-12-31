@@ -49,6 +49,8 @@ pub(crate) struct CommittedRuntimeFacts<'a> {
     pub(crate) mqtt_session_retirements:
         &'a BTreeMap<DomainName, nervix_models::OwedSessionRetirements>,
     pub(crate) checkpoint_lineages: &'a BTreeMap<DomainNodeUnitRef, CheckpointLineage>,
+    /// The planned moves the state records, which a unit a move switched here follows.
+    pub(crate) recorded_moves: &'a RecordedMoves,
 }
 
 /// What one entity swap replaces on this node, beside the revision it installs.
@@ -155,8 +157,8 @@ impl Runtime {
         domains
     }
 
-    /// Applies one committed cluster state the way the control plane does, planning each domain's
-    /// change against the schedule its execution runs.
+    /// Applies one committed cluster state that records no move, the way the control plane does,
+    /// planning each domain's change against the schedule its execution runs.
     #[cfg(test)]
     pub(in crate::runtime) async fn apply_cluster_state(
         &self,
@@ -165,6 +167,29 @@ impl Runtime {
         domains: &BTreeMap<DomainName, DomainState>,
         domain_clock_authorities: &BTreeMap<DomainName, DomainClockAuthority>,
         schedule: &ClusterSchedule,
+    ) -> error_stack::Result<(), RuntimeError> {
+        self.apply_cluster_state_recording(
+            local_node_id,
+            revision,
+            domains,
+            domain_clock_authorities,
+            schedule,
+            &RecordedMoves::default(),
+        )
+        .await
+    }
+
+    /// Applies one committed cluster state whose records hold `recorded_moves`, the way the
+    /// control plane does, planning each domain's change against the schedule its execution runs.
+    #[cfg(test)]
+    pub(in crate::runtime) async fn apply_cluster_state_recording(
+        &self,
+        local_node_id: &ClusterNodeName,
+        revision: u64,
+        domains: &BTreeMap<DomainName, DomainState>,
+        domain_clock_authorities: &BTreeMap<DomainName, DomainClockAuthority>,
+        schedule: &ClusterSchedule,
+        recorded_moves: &RecordedMoves,
     ) -> error_stack::Result<(), RuntimeError> {
         let mut installed = self.inner.test_installed_schedule.lock().await;
         let revision_plan = installed
@@ -189,6 +214,7 @@ impl Runtime {
                     domain_clock_authorities,
                     mqtt_session_retirements: &mqtt_session_retirements,
                     checkpoint_lineages: &checkpoint_lineages,
+                    recorded_moves,
                 },
                 &revision_plan,
             )
@@ -234,6 +260,11 @@ impl Runtime {
         // An MQTT instance this application starts reads what it owes its broker session from
         // the same committed state.
         self.sync_mqtt_session_retirements(facts.mqtt_session_retirements);
+        // A unit a recorded move switched here takes the move's copy, so the moves this state
+        // records are published before the schedule is applied.
+        self.inner
+            .recorded_moves
+            .store(StdArc::new(facts.recorded_moves.clone()));
         let applied = Box::pin(self.apply_cluster_schedule_locked(
             local_node_id,
             revision_plan,
@@ -247,6 +278,29 @@ impl Runtime {
             self.record_failed_runtime_application(revision);
             return Err(error);
         }
+        // What a move left on this node goes once its record no longer holds the move: a copy its
+        // switch to this node used was activated above.
+        let discarded = match self.discard_unrecorded_handoff_preparations(facts.recorded_moves) {
+            Ok(discarded) => discarded,
+            Err(error) => {
+                // What the pass installed runs, so it ends unfinished like a failed application.
+                self.record_failed_runtime_application(revision);
+                return Err(error.change_context(RuntimeError::DiscardEndedMoves { revision }));
+            }
+        };
+        if discarded > 0 {
+            debug!(
+                %local_node_id,
+                revision,
+                discarded,
+                "discarded the copies of moves that are no longer recorded"
+            );
+        }
+        #[cfg(feature = "testing")]
+        self.inner.fault_injection.record_recorded_move_application(
+            local_node_id,
+            u64::try_from(discarded).assured("a node prepares far fewer than u64::MAX copies"),
+        );
         if revision_plan.transfers.hostnames.is_empty() {
             pass.complete();
         } else {

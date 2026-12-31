@@ -9,7 +9,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CommandExecutionReference,
     DomainClockState, DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState,
-    DomainStatus, DomainTimeRate, StartDomain, Timestamp, UserName,
+    DomainStatus, DomainTimeRate, StartDomain, Timestamp,
 };
 
 use super::{DomainStart, DomainStartClock, DomainStartRefusal};
@@ -69,8 +69,7 @@ fn state_with(domain_state: DomainState) -> StateMachineData {
 
 /// Admits the command `index` with `effect`, holding the test domain's mutation lease.
 fn admit(state: &mut StateMachineData, index: u64, effect: CommandExecutionEffect) {
-    let owner =
-        UserName::parse("operator").assured("the test owner is an identifier-shaped literal");
+    let owner = nervix_models::UserAccountId::FIRST;
     // Admitted ten seconds after the instant the test references' UUIDv7 prefix names.
     let admitted_at = Timestamp::from_unix_nanos(1_700_000_010_000_000_000);
     let execution = CommandExecution::applying(

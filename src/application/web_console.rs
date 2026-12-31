@@ -635,7 +635,7 @@ impl SessionServiceImpl {
             Err((status, message)) => return web_console_upload_text_response(status, message),
         };
         let key = ResourceUploadKey::new(
-            authentication.user().clone(),
+            authentication.account_id(),
             domain,
             identifier,
             upload_identity,

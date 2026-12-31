@@ -17,9 +17,9 @@ mod secret;
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
-    CreateStatement, CreateUser, DescribeUser, EntityLabels, InspectionFormat, SetUserAccess,
-    SetUserPassword, ShowCreateUser, ShowCurrentUser, ShowUsers, Statement, UserAccessStatus,
-    UserDirectoryPageRequest,
+    CreateStatement, CreateUser, DeleteUser, DescribeUser, EntityLabels, InspectionFormat,
+    SetUserAccess, SetUserPassword, ShowCreateUser, ShowCurrentUser, ShowUsers, Statement,
+    UserAccessStatus, UserDirectoryPageRequest,
 };
 pub use secret::{
     CompletionRedaction, REDACTED_USER_PASSWORD_MARKER, RedactedSource, SecretSourceProtection,
@@ -104,6 +104,14 @@ pub fn alter_user_parser<'src>()
                 Statement::SetUserAccess(SetUserAccess { name, status })
             }
         })
+}
+
+pub fn delete_user_parser<'src>()
+-> impl Parser<'src, &'src [Token], DeleteUser, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase2(Identifier::Delete, Identifier::User)
+        .ignore_then(user_ref())
+        .then_ignore(tok(Token::Semicolon).or_not())
+        .map(|name| DeleteUser { name })
 }
 
 fn optional_format<'src>()
@@ -309,6 +317,43 @@ mod tests {
         assert!(suggestions.contains(&"SET PASSWORD".to_string()));
         assert!(suggestions.contains(&"DISABLE".to_string()));
         assert!(suggestions.contains(&"ENABLE".to_string()));
+    }
+
+    #[test]
+    fn delete_user_parses_and_completes_without_leaking_state_delete() {
+        let deleted = parse_statement("DELETE USER Sam;")
+            .assured("DELETE USER is part of the top-level grammar");
+        let Statement::DeleteUser(deleted) = deleted else {
+            panic!("DELETE USER must lower to DeleteUser");
+        };
+        assert_eq!(deleted.name.as_str(), "sam");
+
+        for invalid in [
+            "DELETE USER;",
+            "DELETE USER sam EXTRA;",
+            "DELETE USER sam 'unused';",
+            "DELETE USER sam WHERE x = 1;",
+        ] {
+            assert!(
+                parse_statement(invalid).is_err(),
+                "{invalid} must be rejected"
+            );
+        }
+
+        let after_delete = "DELETE ";
+        let delete_suggestions = suggest_statement(after_delete, after_delete.len());
+        assert!(
+            delete_suggestions.contains(&"USER".to_string()),
+            "DELETE should suggest USER, got {delete_suggestions:?}"
+        );
+
+        let after_delete_user = "DELETE USER ";
+        let user_expectations =
+            suggest_client_expectations(after_delete_user, after_delete_user.len());
+        assert!(
+            user_expectations.contains(&CompletionExpectation::Semantic(SemanticReference::User)),
+            "DELETE USER should expect SemanticReference::User, got {user_expectations:?}"
+        );
     }
 
     #[test]

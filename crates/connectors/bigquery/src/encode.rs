@@ -18,8 +18,6 @@
     )
 )]
 
-use std::num::NonZeroU64;
-
 use arch_into::ArchInto as _;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array,
@@ -43,20 +41,6 @@ use prost_types::DescriptorProto;
 use thiserror::Error;
 
 use crate::schema::{ColumnPlan, CompiledTableSchema, ElementPlan, ScalarTarget, ValuePlan};
-
-/// Strict Storage Write API `AppendRowsRequest` limit: strictly less than 20 MB (20,000,000 bytes).
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "BigQuery Storage Write API enforces a strict < 20 MB (20,000,000 byte) limit on \
-                  each AppendRowsRequest protobuf message"
-    )
-)]
-pub(crate) const BIGQUERY_MAX_APPEND_ROWS_BYTES: NonZeroU64 = match NonZeroU64::new(19_999_999) {
-    Some(limit) => limit,
-    None => unreachable!(),
-};
 
 /// Why a single row's mapped column value cannot be represented in the destination BigQuery table.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

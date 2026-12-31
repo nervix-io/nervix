@@ -58,7 +58,7 @@ async fn restore_installation_authority_and_start_gate_survive_restart() -> Test
     let reference = Harness::command_reference(1);
     let execution = CommandExecution::applying(
         reference.clone(),
-        nervix_models::UserName::parse("operator")?,
+        nervix_models::UserAccountId::FIRST,
         None,
         [1; 32],
         nervix_models::Timestamp::from_unix_nanos(1_700_000_010_000_000_000),
@@ -388,11 +388,11 @@ impl Harness {
     /// Admit one command execution whose stored statement carries `bytes` of source, so the
     /// write that stores it charges a known share of its batch.
     fn admission(index: u64, bytes: usize) -> Result<ConsensusCommand, Box<dyn std::error::Error>> {
-        let owner = nervix_models::UserName::parse("operator")?;
+        let owner = nervix_models::UserAccountId::FIRST;
         Ok(ConsensusCommand::AdmitCommandExecution {
             execution: Box::new(crate::CommandExecution::applying(
                 Self::command_reference(index),
-                owner.clone(),
+                owner,
                 None,
                 [0; 32],
                 nervix_models::Timestamp::from_unix_nanos(1_700_000_010_000_000_000),
@@ -1462,7 +1462,7 @@ async fn snapshots_recover_state_and_snapshot_metadata_atomically() -> TestResul
             domain: Box::new(domain),
             mutation: None,
         },
-        ConsensusCommand::CreateUser {
+        ConsensusCommand::InitializeUserDirectory {
             user: Box::new(user),
         },
     ];
@@ -2057,7 +2057,7 @@ async fn replica_update_writes_one_record_and_metadata_amid_unrelated_graphs() -
 
 #[nervix_primitives::test]
 async fn transaction_append_and_preview_recover_as_one_revision() -> TestResult {
-    use nervix_models::{StartDomain, Statement, Timestamp, UserName};
+    use nervix_models::{StartDomain, Statement, Timestamp};
 
     use crate::{
         ReplicatedTransaction, TransactionActivity, TransactionQueueLimits, TransactionStatement,
@@ -2068,7 +2068,7 @@ async fn transaction_append_and_preview_recover_as_one_revision() -> TestResult 
         nervix_primitives::task::consume_budget().await;
         let mut harness = Harness::new().await?;
         let domain = Harness::domain("tenant");
-        let owner = UserName::parse("operator")?;
+        let owner = nervix_models::UserAccountId::FIRST;
         let at = Timestamp::from_unix_nanos(1);
         let activity = TransactionActivity::from_timeout(at, Duration::from_secs(60));
         harness
@@ -2087,7 +2087,7 @@ async fn transaction_append_and_preview_recover_as_one_revision() -> TestResult 
                     transaction: Box::new(ReplicatedTransaction::open(
                         "transaction".into(),
                         domain.id.clone(),
-                        owner.clone(),
+                        owner,
                         activity,
                     )),
                     max_open_transactions: 10,
@@ -2155,7 +2155,7 @@ async fn transaction_append_and_preview_recover_as_one_revision() -> TestResult 
 
 #[nervix_primitives::test]
 async fn transaction_report_and_frozen_plan_survive_snapshot_installation() -> TestResult {
-    use nervix_models::{StartDomain, Statement, Timestamp, UserName};
+    use nervix_models::{StartDomain, Statement, Timestamp, UserAccountId};
 
     use crate::{
         ReplicatedTransaction, TransactionActivity, TransactionQueueLimits, TransactionState,
@@ -2164,7 +2164,7 @@ async fn transaction_report_and_frozen_plan_survive_snapshot_installation() -> T
 
     let mut source = Harness::new().await?;
     let domain = Harness::domain("tenant");
-    let owner = UserName::parse("operator")?;
+    let owner = UserAccountId::FIRST;
     let at = Timestamp::from_unix_nanos(1);
     let activity = TransactionActivity::from_timeout(at, Duration::from_secs(60));
     source
@@ -2183,7 +2183,7 @@ async fn transaction_report_and_frozen_plan_survive_snapshot_installation() -> T
                 transaction: Box::new(ReplicatedTransaction::open(
                     "transaction".into(),
                     domain.id.clone(),
-                    owner.clone(),
+                    owner,
                     activity,
                 )),
                 max_open_transactions: 10,
@@ -2195,7 +2195,7 @@ async fn transaction_report_and_frozen_plan_survive_snapshot_installation() -> T
             3,
             ConsensusCommand::QueueTransactionStatement {
                 id: "transaction".into(),
-                owner: owner.clone(),
+                owner,
                 domain: domain.id.clone(),
                 activity,
                 statement: Box::new(TransactionStatement::test_admitted(
@@ -2286,7 +2286,7 @@ async fn transaction_report_and_frozen_plan_survive_snapshot_installation() -> T
 async fn reclaimed_command_retry_fence_survives_snapshot_installation() -> TestResult {
     let mut source = Harness::new().await?;
     let reference = Harness::command_reference(1);
-    let owner = nervix_models::UserName::parse("operator")?;
+    let owner = nervix_models::UserAccountId::FIRST;
     source.apply(1, Harness::admission(1, 64)?).await?;
     source
         .apply(
@@ -2363,7 +2363,7 @@ async fn reclaimed_command_retry_fence_survives_snapshot_installation() -> TestR
 
 #[nervix_primitives::test]
 async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_position() -> TestResult {
-    use nervix_models::{DropModel, ModelKind, ModelName, Statement, Timestamp, UserName};
+    use nervix_models::{DropModel, ModelKind, ModelName, Statement, Timestamp, UserAccountId};
 
     use crate::{
         ReplicatedTransaction, TransactionActivity, TransactionCommandResult, TransactionOutcome,
@@ -2376,7 +2376,7 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
         let domain = Harness::domain("tenant");
         // The transaction's one model step drops a VHOST and publishes this schedule.
         let schedule = ScheduledDomain::new(domain.id.clone(), Vec::new(), Vec::new());
-        let owner = UserName::parse("operator")?;
+        let owner = UserAccountId::FIRST;
         let at = Timestamp::from_unix_nanos(1);
         let activity = TransactionActivity::from_timeout(at, Duration::from_secs(60));
         harness
@@ -2395,7 +2395,7 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
                     transaction: Box::new(ReplicatedTransaction::open(
                         "transaction".into(),
                         domain.id.clone(),
-                        owner.clone(),
+                        owner,
                         activity,
                     )),
                     max_open_transactions: 10,
@@ -2407,7 +2407,7 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
                 4,
                 ConsensusCommand::QueueTransactionStatement {
                     id: "transaction".into(),
-                    owner: owner.clone(),
+                    owner,
                     domain: domain.id.clone(),
                     activity,
                     statement: Box::new(TransactionStatement::test_admitted(

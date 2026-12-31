@@ -641,6 +641,91 @@ impl PlannedEmitterDeclaration {
 }
 
 impl<Config> EmitterConnectorPlan<Config> {
+    /// The client that owns this connector's buffers, where the connector names one directly.
+    pub(super) fn buffer_client(&self) -> Option<&EmitterClientSpec<Config>> {
+        Some(match self {
+            Self::Http(HttpEmitterPlan::Request(plan)) => &plan.client,
+            Self::Kafka(KafkaEmitterPlan::Topic(plan)) => &plan.client,
+            Self::Pulsar(PulsarEmitterPlan::Topic(plan)) => &plan.client,
+            Self::RabbitMq(RabbitMqEmitterPlan::Queue(plan)) => &plan.client,
+            Self::RabbitMq(RabbitMqEmitterPlan::Exchange(plan)) => &plan.client,
+            Self::Redis(RedisEmitterPlan::PubSub(plan)) => &plan.client,
+            Self::Mqtt(MqttEmitterPlan::Topic(plan)) => &plan.client,
+            Self::Nats(NatsEmitterPlan::Subject(plan)) => &plan.client,
+            Self::Nats(NatsEmitterPlan::Stream(plan)) => &plan.client,
+            Self::ZeroMq(ZeroMqEmitterPlan::Push(plan)) => &plan.client,
+            Self::Syslog(SyslogEmitterPlan::Collector(plan)) => &plan.client,
+            Self::Sqs(SqsEmitterPlan::Queue(plan)) => &plan.client,
+            Self::Sentry(SentryEmitterPlan::Event(plan)) => &plan.client,
+            Self::Otel(OtelEmitterPlan::Logs(plan)) => &plan.export.client,
+            Self::Otel(OtelEmitterPlan::Traces(plan)) => &plan.export.client,
+            Self::Otel(OtelEmitterPlan::Metrics(plan)) => &plan.export.client,
+            Self::ClickHouse(ClickHouseEmitterPlan::Table(plan)) => &plan.client,
+            Self::BigQuery(BigQueryEmitterPlan::Table(plan)) => &plan.client,
+            Self::Elasticsearch(ElasticsearchEmitterPlan::Index(plan)) => &plan.client,
+            Self::Elasticsearch(ElasticsearchEmitterPlan::DataStream(plan)) => &plan.client,
+            Self::Postgres(PostgresEmitterPlan::Table(plan)) => &plan.client,
+            Self::MySql(MySqlEmitterPlan::Table(plan)) => &plan.client,
+            Self::MongoDb(MongoDbEmitterPlan::Collection(plan)) => &plan.client,
+            Self::Snowflake(SnowflakeEmitterPlan::Table(plan)) => &plan.client,
+            Self::Iceberg(_) | Self::Client(_) | Self::Prometheus(_) => return None,
+        })
+    }
+
+    /// The configured database pool used by this plan.
+    pub(super) fn buffer_pool(&self) -> Option<ClientPoolBounds> {
+        match self {
+            Self::Redis(RedisEmitterPlan::PubSub(plan)) => Some(plan.pool),
+            Self::Postgres(PostgresEmitterPlan::Table(plan)) => Some(plan.pool),
+            Self::MySql(MySqlEmitterPlan::Table(plan)) => Some(plan.pool),
+            Self::MongoDb(MongoDbEmitterPlan::Collection(plan)) => Some(plan.pool),
+            _ => None,
+        }
+    }
+
+    /// The configured window for a confirmed broker publication.
+    pub(super) fn buffer_acknowledgements(&self) -> Option<u64> {
+        let publication = match self {
+            Self::Kafka(KafkaEmitterPlan::Topic(plan)) => plan.publication,
+            Self::Pulsar(PulsarEmitterPlan::Topic(plan)) => plan.publication,
+            Self::RabbitMq(RabbitMqEmitterPlan::Queue(plan)) => plan.publication,
+            Self::RabbitMq(RabbitMqEmitterPlan::Exchange(plan)) => plan.publication,
+            Self::Nats(NatsEmitterPlan::Stream(plan)) => BrokerPublication::Ack(plan.confirmation),
+            Self::Mqtt(MqttEmitterPlan::Topic(plan)) => match plan.publication {
+                MqttPublication::Qos0 => return Some(1),
+                MqttPublication::Qos1(confirmation) | MqttPublication::Qos2(confirmation) => {
+                    BrokerPublication::Ack(confirmation)
+                }
+            },
+            _ => return None,
+        };
+        let BrokerPublication::Ack(confirmation) = publication else {
+            return None;
+        };
+        Some(match confirmation.window {
+            AckWindow::Sequential => 1,
+            AckWindow::Parallel { max } => max.get(),
+        })
+    }
+
+    pub(super) fn buffer_series(&self) -> Option<u64> {
+        match self {
+            Self::Prometheus(PrometheusEmitterPlan::Exposition(plan)) => {
+                Some(plan.max_series.get())
+            }
+            _ => None,
+        }
+    }
+
+    /// The largest response an HTTP emitter's body conditions admit.
+    pub(super) fn buffer_response_size(&self) -> Option<u64> {
+        let Self::Http(HttpEmitterPlan::Request(plan)) = self else {
+            return None;
+        };
+        let maximum = plan.responses.body?.max_size?;
+        Some(maximum.bytes().get())
+    }
+
     /// The configured batch clause, absent when the selected plan publishes individual records.
     pub(super) fn batch(&self) -> Option<EmitterBatchPolicy> {
         self.declaration().batch

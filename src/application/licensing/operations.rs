@@ -419,7 +419,7 @@ mod tests {
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_consensus::{CommandExecutionDisposition, CommandExecutionResult};
-    use nervix_models::{ActivationKind, Timestamp, UserName};
+    use nervix_models::{ActivationKind, Timestamp, UserAccountId, UserName};
     use nervix_recovery::Discarded as _;
 
     use super::{super::tests::leading_service, *};
@@ -431,7 +431,11 @@ mod tests {
     /// What every command of these tests was answered with by an earlier run.
     const RECORDED: &str = "recorded by an earlier run";
 
-    fn operator() -> UserName {
+    fn operator() -> UserAccountId {
+        UserAccountId::FIRST
+    }
+
+    fn operator_name() -> UserName {
         UserName::parse("operator").assured("the test user name follows its rule")
     }
 
@@ -533,7 +537,7 @@ mod tests {
         let before = service.inner.consensus.observer().licensing_snapshot();
         for effect in licensing_effects(&service) {
             let applying = ended_command(&service, effect).await;
-            let mut subscriptions = SessionSubscriptions::for_user(operator());
+            let mut subscriptions = SessionSubscriptions::for_user(operator(), operator_name());
             let answer = service
                 .complete_persistent_command_request(applying, &mut subscriptions)
                 .await;
@@ -566,7 +570,7 @@ mod tests {
             .await
             .assured("the fixture's leader reclaims the ended commands");
         for execution in applying {
-            let mut subscriptions = SessionSubscriptions::for_user(operator());
+            let mut subscriptions = SessionSubscriptions::for_user(operator(), operator_name());
             let answer = service
                 .complete_persistent_command_request(execution, &mut subscriptions)
                 .await;

@@ -142,10 +142,10 @@ use assignment_watch::AssignmentWatch;
 pub(in crate::runtime) use branch_offers::LifecycleAudience;
 pub(in crate::runtime) use checkpoint_announcement::CheckpointAnnouncementTasks;
 pub(in crate::runtime) use checkpoint_listing::OwnerCheckpointListing;
+pub(crate) use handoff::OwnershipHandoffActivationFailure;
 use handoff::OwnershipHandoffTransitionRef;
 pub(in crate::runtime) use handoff::{
-    ActivatedRuntimeStateHandoff, OwnershipHandoffActivation,
-    OwnershipHandoffActivationAuthorization, PreparedRuntimeStateHandoff,
+    ActivatedRuntimeStateHandoff, OwnershipHandoffActivation, PreparedRuntimeStateHandoff,
 };
 pub(in crate::runtime) use ingestor_unit_layout::ProjectedIngestorUnitSlice;
 pub(in crate::runtime) use lifecycle_saves::settle_stored_lifecycle;
@@ -789,23 +789,23 @@ impl Runtime {
     pub(crate) fn ownership_handoff_entity_is_frozen_by(
         &self,
         entity: &DomainNodeRef,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
     ) -> bool {
         self.ownership_handoff_unit_is_frozen_by(
             &DomainNodeUnitRef::single(entity.clone()),
-            coordination,
+            held_for,
         )
     }
 
     pub(crate) fn ownership_handoff_unit_is_frozen_by(
         &self,
         unit: &DomainNodeUnitRef,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
     ) -> bool {
         self.inner
             .frozen_ownership_handoff_entities
             .get(unit)
-            .is_some_and(|owners| owners.contains(coordination))
+            .is_some_and(|owners| owners.contains(held_for))
     }
 
     /// The branch lifecycle checkpoint of the entry point `unit` of `entity` runs, or `None` for a
@@ -996,29 +996,6 @@ impl Runtime {
             })
     }
 
-    /// Confirms that the local schedule still holds the domain's Models and `unit`, or every unit of
-    /// its ingestor, exactly as the coordinator read them. A change of another unit leaves it be.
-    fn verify_local_handoff_schedule(
-        &self,
-        domain: &DomainName,
-        unit: &NodeUnitRef,
-        expected: [u8; 32],
-    ) -> OwnershipHandoffResult<()> {
-        let execution = self.inner.executions.get(domain).ok_or_else(|| {
-            OwnershipHandoffError::schedule(format!(
-                "domain '{}' has no local schedule for ownership handoff",
-                domain.as_str()
-            ))
-        })?;
-        if execution.revision.ownership_base(unit) != expected {
-            return Err(OwnershipHandoffError::schedule(format!(
-                "domain '{}' schedule changed during ownership handoff",
-                domain.as_str()
-            )));
-        }
-        Ok(())
-    }
-
     /// Confirms that the local schedule still holds `unit` — or every unit of its ingestor — with
     /// the same node definition, parametrization, partition transition, placement, move history and
     /// guest-state lifetime as the coordinator read. Changes to unrelated graph nodes leave it
@@ -1117,8 +1094,7 @@ impl Runtime {
         request: nervix_interconnect::PrepareOwnershipHandoffStateRequest,
     ) -> OwnershipHandoffResult<()> {
         let nervix_interconnect::PrepareOwnershipHandoffStateRequest {
-            coordination,
-            operation_id,
+            step,
             source,
             destination,
             source_incarnation,
@@ -1126,27 +1102,23 @@ impl Runtime {
             domain,
             entity,
             unit,
-            base_schedule_fingerprint,
-            target_schedule_fingerprint,
             input,
         } = request;
         let domain = &domain;
         let entity = &entity;
         let member = NodeUnitRef::new(entity.clone(), unit);
         if !self.entity_gate_operation_owns_unit(
-            &coordination,
+            &GateOperation::Move(step.clone()),
             domain,
             &member,
             EntityGatePurpose::OwnershipHandoff,
         ) {
             return Err(OwnershipHandoffError::participant(format!(
-                "coordination identity '{coordination}' does not hold the ownership gate for {} \
-                 '{}'",
+                "{step} does not hold the ownership gate for {} '{}'",
                 entity.kind.as_str(),
                 entity.identifier.as_str()
             )));
         }
-        self.verify_local_handoff_schedule(domain, &member, base_schedule_fingerprint)?;
         let mut decoded = self
             .decode_ownership_handoff_input(domain, entity, unit, &source, input)
             .await?;
@@ -1166,17 +1138,12 @@ impl Runtime {
         let entity_ref = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
         let (activation, _) = watch::channel(OwnershipHandoffActivation::Prepared);
         let replacement = PreparedRuntimeStateHandoff {
-            coordination,
-            operation_id,
+            move_id: step.id,
             source,
             destination,
             source_incarnation,
             destination_incarnation,
             unit,
-            base_schedule_fingerprint,
-            target_schedule_fingerprint,
-            activation_authorization:
-                OwnershipHandoffActivationAuthorization::AuthorizedByPreparation,
             activation,
             checkpoints: decoded,
         };
@@ -1187,59 +1154,42 @@ impl Runtime {
         {
             nervix_primitives::collections::dash_map::Entry::Occupied(mut entry) => {
                 let existing = entry.get();
-                let same_preparation = existing.coordination == replacement.coordination
-                    && existing.operation_id == replacement.operation_id
+                let same_preparation = existing.move_id == replacement.move_id
                     && existing.source == replacement.source
                     && existing.destination == replacement.destination
                     && existing.source_incarnation == replacement.source_incarnation
                     && existing.destination_incarnation == replacement.destination_incarnation
                     && existing.unit == replacement.unit
-                    && existing.base_schedule_fingerprint == replacement.base_schedule_fingerprint
-                    && existing.target_schedule_fingerprint
-                        == replacement.target_schedule_fingerprint
                     && existing.checkpoints == replacement.checkpoints;
                 if same_preparation {
                     return Ok(());
                 }
 
-                let existing_gate_is_held = self.entity_gate_operation_owns_unit(
-                    &existing.coordination,
-                    domain,
-                    &NodeUnitRef::new(entity.clone(), existing.unit),
-                    EntityGatePurpose::OwnershipHandoff,
-                );
-                if existing_gate_is_held {
-                    return Err(OwnershipHandoffError::participant(format!(
-                        "{} '{}' already has a different ownership handoff preparation",
-                        entity.kind.as_str(),
-                        entity.identifier.as_str()
-                    )));
-                }
-
+                // A unit takes part in one recorded move at a time, and this node answers a step
+                // only once it applied the begin of the step's move, which came after the end of
+                // any earlier move of the unit. A copy of another move is therefore one whose move
+                // ended, which the end's application discards, and the new move's copy replaces it.
+                // A different copy for the same move comes from a later leadership that continues
+                // the move, since this node refuses the steps of a leadership it knows to be over,
+                // so it replaces the copy an earlier leadership prepared.
                 if let Some(store) = self.inner.state_store.as_ref() {
                     let replaced_transition = RuntimeStateHandoffTransition {
-                        coordination: &existing.coordination,
-                        operation_id: &existing.operation_id,
+                        move_id: existing.move_id,
                         source: &existing.source,
                         destination: &existing.destination,
                         source_incarnation: existing.source_incarnation,
                         destination_incarnation: existing.destination_incarnation,
                         entity: &entity_ref.entity,
                         unit: existing.unit,
-                        base_schedule_fingerprint: existing.base_schedule_fingerprint,
-                        target_schedule_fingerprint: existing.target_schedule_fingerprint,
                     };
                     let replacement_transition = RuntimeStateHandoffTransition {
-                        coordination: &replacement.coordination,
-                        operation_id: &replacement.operation_id,
+                        move_id: replacement.move_id,
                         source: &replacement.source,
                         destination: &replacement.destination,
                         source_incarnation: replacement.source_incarnation,
                         destination_incarnation: replacement.destination_incarnation,
                         entity: &entity_ref.entity,
                         unit,
-                        base_schedule_fingerprint: replacement.base_schedule_fingerprint,
-                        target_schedule_fingerprint: replacement.target_schedule_fingerprint,
                     };
                     store
                         .replace_handoff_preparation(
@@ -1254,16 +1204,13 @@ impl Runtime {
             nervix_primitives::collections::dash_map::Entry::Vacant(entry) => {
                 if let Some(store) = self.inner.state_store.as_ref() {
                     let transition = RuntimeStateHandoffTransition {
-                        coordination: &replacement.coordination,
-                        operation_id: &replacement.operation_id,
+                        move_id: replacement.move_id,
                         source: &replacement.source,
                         destination: &replacement.destination,
                         source_incarnation: replacement.source_incarnation,
                         destination_incarnation: replacement.destination_incarnation,
                         entity: &entity_ref.entity,
                         unit,
-                        base_schedule_fingerprint: replacement.base_schedule_fingerprint,
-                        target_schedule_fingerprint: replacement.target_schedule_fingerprint,
                     };
                     store
                         .persist_handoff_preparation(&transition, &replacement.checkpoints)
@@ -1348,53 +1295,63 @@ impl Runtime {
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let entity = node.identity().in_domain(&revision.domain);
         let key = DomainNodeUnitRef::new(entity.clone(), unit);
-        let Some(prepared) = self
+        let Some(placement) = node.units.get(&unit) else {
+            return Ok(());
+        };
+        if !placement.assigned_nodes.contains(local_node_id) {
+            return Ok(());
+        }
+        let prepared = self
             .inner
             .prepared_runtime_state_handoffs
             .get(&key)
-            .map(|prepared| prepared.clone())
-        else {
+            .map(|prepared| prepared.clone());
+        // A unit a recorded move switched to this node, which takes the move's copy. Another
+        // operation can commit the unit here too, such as a failover that recovers its state on its
+        // own: its transition names no recorded move.
+        let switched_here = self.recorded_move_switched_to(revision, node, unit, local_node_id);
+        let Some(prepared) = prepared else {
+            if let Some(move_id) = switched_here {
+                self.require_activated_handoff(&key, move_id)?;
+            }
             return Ok(());
         };
-        if !node
-            .units
-            .get(&unit)
-            .is_some_and(|placement| placement.assigned_nodes.contains(local_node_id))
-        {
+        if !prepared.belongs_to_committed_transition(node) {
+            // The copy of a move this schedule does not switch here is kept while its move is
+            // recorded, and the end of the move discards it.
+            if let Some(move_id) = switched_here
+                && move_id != prepared.move_id
+            {
+                self.require_activated_handoff(&key, move_id)?;
+            }
             return Ok(());
         }
-        let schedule_fingerprint =
-            revision.ownership_target(&NodeUnitRef::new(node.identity(), unit));
-        if prepared.target_schedule_fingerprint != schedule_fingerprint {
-            return Ok(());
-        }
-        // Another operation can commit the same target, such as a failover that takes the unit to
-        // the same node and recovers its state on its own.
-        if let Some(transition) = &node.units[&unit].ownership_transition
-            && transition.id != prepared.operation_id
+        // A scenario's loss of the copy just before this node installs it, as when its storage lost
+        // it after the move switched.
+        #[cfg(feature = "testing")]
+        if self
+            .fault_injection()
+            .take_lost_handoff_copy(local_node_id, &revision.domain)
         {
-            return Ok(());
-        }
-        let committed_transition =
-            prepared.belongs_to_committed_transition(node, schedule_fingerprint);
-        if !prepared
-            .activation_authorization
-            .activates(committed_transition)
-        {
-            return Ok(());
+            self.discard_prepared_ownership_handoff_state(
+                prepared.move_id,
+                &revision.domain,
+                &node.identity(),
+                unit,
+            )?;
+            return Err(Report::new(
+                RuntimePersistenceError::MissingOwnershipHandoffCopy,
+            ));
         }
         if let Some(store) = self.inner.state_store.as_ref() {
             let transition = RuntimeStateHandoffTransition {
-                coordination: &prepared.coordination,
-                operation_id: &prepared.operation_id,
+                move_id: prepared.move_id,
                 source: &prepared.source,
                 destination: &prepared.destination,
                 source_incarnation: prepared.source_incarnation,
                 destination_incarnation: prepared.destination_incarnation,
                 entity: &entity,
                 unit: prepared.unit,
-                base_schedule_fingerprint: prepared.base_schedule_fingerprint,
-                target_schedule_fingerprint: prepared.target_schedule_fingerprint,
             };
             store.activate_handoff_preparation(&transition, &prepared.checkpoints)?;
         }
@@ -1407,10 +1364,9 @@ impl Runtime {
                 self.inner.prepared_runtime_state_snapshots.insert(
                     placement.clone(),
                     PreparedRuntimeStateSnapshot {
-                        preparation: RuntimeStatePreparationIdentity::OwnershipHandoff {
-                            coordination: prepared.coordination.clone(),
-                            operation_id: prepared.operation_id.clone(),
-                        },
+                        preparation: RuntimeStatePreparationIdentity::OwnershipHandoff(
+                            prepared.move_id,
+                        ),
                         copy: copy.metadata(),
                     },
                 );
@@ -1433,30 +1389,19 @@ impl Runtime {
                     .insert(placement.clone(), copy.metadata());
             }
         }
-        let remove = self
-            .inner
+        self.inner
             .prepared_runtime_state_handoffs
-            .get(&key)
-            .is_some_and(|current| {
-                current.coordination == prepared.coordination
-                    && current.operation_id == prepared.operation_id
-            });
-        if remove {
-            self.inner.prepared_runtime_state_handoffs.remove(&key);
-        }
+            .remove_if(&key, |_, current| current.move_id == prepared.move_id);
         let activation = prepared.activation.clone();
         self.inner.activated_runtime_state_handoffs.insert(
             key,
             ActivatedRuntimeStateHandoff {
-                coordination: prepared.coordination,
-                operation_id: prepared.operation_id,
+                move_id: prepared.move_id,
                 source: prepared.source,
                 destination: prepared.destination,
                 source_incarnation: prepared.source_incarnation,
                 destination_incarnation: prepared.destination_incarnation,
                 unit: prepared.unit,
-                base_schedule_fingerprint: prepared.base_schedule_fingerprint,
-                target_schedule_fingerprint: prepared.target_schedule_fingerprint,
             },
         );
         activation.send_replace(OwnershipHandoffActivation::Activated);
@@ -1630,8 +1575,7 @@ impl Runtime {
         let activated_on_disk = match self.inner.state_store.as_ref() {
             Some(store) => store
                 .handoff_activation(
-                    transition.coordination,
-                    transition.operation_id,
+                    transition.move_id,
                     transition.domain,
                     transition.entity.kind,
                     &transition.entity.identifier,
@@ -1639,8 +1583,7 @@ impl Runtime {
                 )
                 .change_context(OwnershipHandoffError::Persistence)?
                 .is_some_and(|activated| {
-                    activated.coordination == *transition.coordination
-                        && activated.operation_id == transition.operation_id
+                    activated.move_id == transition.move_id
                         && activated.source == *transition.source
                         && activated.destination == *transition.destination
                         && activated.source_incarnation == transition.source_incarnation
@@ -1649,18 +1592,15 @@ impl Runtime {
                         && activated.kind == transition.entity.kind
                         && activated.identifier == transition.entity.identifier
                         && activated.unit == transition.unit
-                        && activated.base_schedule_fingerprint
-                            == transition.base_schedule_fingerprint
-                        && activated.target_schedule_fingerprint
-                            == transition.target_schedule_fingerprint
                 }),
             None => false,
         };
         if !activated_on_disk {
             return Err(OwnershipHandoffError::participant(format!(
-                "{} '{}' has not activated the requested ownership handoff transition",
+                "{} '{}' has not activated the copy of move '{}'",
                 transition.entity.kind.as_str(),
-                transition.entity.identifier.as_str()
+                transition.entity.identifier.as_str(),
+                transition.move_id
             )));
         }
         Ok(())
@@ -1670,26 +1610,27 @@ impl Runtime {
         &self,
         request: &nervix_interconnect::ConfirmOwnershipHandoffStateRequest,
     ) -> OwnershipHandoffResult<()> {
-        self.verify_ownership_handoff_preparation_transition(request.into())
+        let transition = OwnershipHandoffTransitionRef::from(request);
+        if !self.entity_gate_operation_owns_unit(
+            &GateOperation::Move(request.step.clone()),
+            transition.domain,
+            &NodeUnitRef::new(transition.entity.clone(), transition.unit),
+            EntityGatePurpose::OwnershipHandoff,
+        ) {
+            return Err(OwnershipHandoffError::participant(format!(
+                "move '{}' does not hold the ownership gate for {} '{}'",
+                transition.move_id,
+                transition.entity.kind.as_str(),
+                transition.entity.identifier.as_str()
+            )));
+        }
+        self.verify_ownership_handoff_preparation_transition(transition)
     }
 
     fn verify_ownership_handoff_preparation_transition(
         &self,
         transition: OwnershipHandoffTransitionRef<'_>,
     ) -> OwnershipHandoffResult<()> {
-        if !self.entity_gate_operation_owns_unit(
-            transition.coordination,
-            transition.domain,
-            &NodeUnitRef::new(transition.entity.clone(), transition.unit),
-            EntityGatePurpose::OwnershipHandoff,
-        ) {
-            return Err(OwnershipHandoffError::participant(format!(
-                "coordination identity '{}' does not hold the ownership gate for {} '{}'",
-                transition.coordination,
-                transition.entity.kind.as_str(),
-                transition.entity.identifier.as_str()
-            )));
-        }
         let key = DomainNodeUnitRef::new(
             transition.entity.in_domain(transition.domain),
             transition.unit,
@@ -1711,24 +1652,31 @@ impl Runtime {
         Ok(())
     }
 
-    /// Waits until this node activates the prepared state of the move `request` names.
+    /// Waits until this node activates the copy the move `request` names.
     ///
-    /// The node's application of the committed schedule activates every prepared move and
-    /// publishes `Activated`, installing only the moved unit while the domain's other entities
-    /// keep running. A request therefore changes nothing on the node: it checks the preparation
-    /// and waits. Taking the schedule lock before subscribing makes that check and the
-    /// subscription atomic with respect to schedule application.
+    /// The node's application of the committed schedule activates every copy whose move switched
+    /// here and publishes `Activated`, installing only the moved unit while the domain's other
+    /// entities keep running. A request therefore changes nothing on the node: it checks the copy
+    /// and waits. A unit whose move switched here while this node holds no copy of it is not
+    /// started, and the request answers that the copy is missing. Taking the schedule lock before
+    /// subscribing makes that check and the subscription atomic with respect to schedule
+    /// application.
     pub(crate) async fn wait_for_ownership_handoff_activation(
         &self,
         request: &nervix_interconnect::ActivateOwnershipHandoffStateRequest,
-    ) -> OwnershipHandoffResult<()> {
+    ) -> Result<(), OwnershipHandoffActivationFailure> {
         let mut activation = {
             let _apply = self.inner.schedule_application.lock().await;
             if self.verify_ownership_handoff_activation(request).is_ok() {
                 return Ok(());
             }
             let transition = OwnershipHandoffTransitionRef::from(request);
-            self.verify_ownership_handoff_preparation_transition(transition)?;
+            if self
+                .verify_ownership_handoff_preparation_transition(transition)
+                .is_err()
+            {
+                return Err(OwnershipHandoffActivationFailure::CopyMissing);
+            }
             let key = DomainNodeUnitRef::new(
                 transition.entity.in_domain(transition.domain),
                 transition.unit,
@@ -1740,17 +1688,15 @@ impl Runtime {
                 .verified("the preparation was found and checked directly above");
             prepared.activation.subscribe()
         };
-        activation
+        if activation
             .wait_for(|state| *state == OwnershipHandoffActivation::Activated)
             .await
-            .map_err(|_| {
-                OwnershipHandoffError::participant(format!(
-                    "prepared state for {} '{}' was discarded before activation",
-                    request.entity.kind.as_str(),
-                    request.entity.identifier.as_str()
-                ))
-            })?;
+            .is_err()
+        {
+            return Err(OwnershipHandoffActivationFailure::CopyMissing);
+        }
         self.verify_ownership_handoff_activation(request)
+            .map_err(OwnershipHandoffActivationFailure::Failed)
     }
 
     fn remove_runtime_state_for_unit(&self, unit: &DomainNodeUnitRef) {
@@ -1981,8 +1927,7 @@ impl Runtime {
 
     pub(crate) fn discard_prepared_ownership_handoff_state(
         &self,
-        coordination: &CoordinationIdentity,
-        operation_id: &str,
+        move_id: MoveId,
         domain: &DomainName,
         entity: &NodeRef,
         unit: nervix_models::Unit,
@@ -1993,25 +1938,16 @@ impl Runtime {
         );
         self.inner
             .prepared_runtime_state_handoffs
-            .remove_if(&key, |_, prepared| {
-                &prepared.coordination == coordination && prepared.operation_id == operation_id
-            });
+            .remove_if(&key, |_, prepared| prepared.move_id == move_id);
         self.inner
             .activated_runtime_state_handoffs
-            .remove_if(&key, |_, activated| {
-                &activated.coordination == coordination && activated.operation_id == operation_id
-            });
+            .remove_if(&key, |_, activated| activated.move_id == move_id);
         self.inner
             .prepared_runtime_state_snapshots
-            .retain(|_, prepared| {
-                !prepared
-                    .preparation
-                    .is_ownership_handoff(coordination, operation_id)
-            });
+            .retain(|_, prepared| !prepared.preparation.is_ownership_handoff(move_id));
         if let Some(store) = self.inner.state_store.as_ref() {
             store.discard_handoff_preparation(
-                coordination,
-                operation_id,
+                move_id,
                 domain,
                 entity.kind,
                 &entity.identifier,

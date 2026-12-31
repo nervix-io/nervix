@@ -23,9 +23,9 @@ use nervix_dns::{DnsLookupError, DnsLookupFailure};
 use nervix_execution::{ChargedBytes, Executor, Reservation};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CodecName, ConnectorKind,
-    CoordinationIdentity, DomainClockProgress, DomainName, EmitterName, FieldName, IngestorName,
-    LookupName, ModelKind, ModelName, NodeEndpoint, NodePrerequisites, NodeRef,
-    OwnershipStateRecoveryOutcome, OwnershipStateReset, PrerequisiteMismatch, RelayName,
+    CoordinationIdentity, DomainClockProgress, DomainName, EmitterName, FieldName, GateOperation,
+    IngestorName, LookupName, ModelKind, ModelName, MoveStep, NodeEndpoint, NodePrerequisites,
+    NodeRef, OwnershipStateRecoveryOutcome, OwnershipStateReset, PrerequisiteMismatch, RelayName,
     RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeRecordMetadata, ReportedError,
     ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
     WasmStateResetScope,
@@ -585,14 +585,12 @@ pub struct DomainClockProgressRequest {
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct CaptureOwnershipHandoffStateRequest {
-    pub coordination: CoordinationIdentity,
-    pub operation_id: String,
+    pub step: MoveStep,
     pub source: ClusterNodeName,
     pub source_incarnation: ClusterNodeIncarnation,
     pub domain: DomainName,
     pub entity: NodeRef,
     pub unit: Unit,
-    pub base_schedule_fingerprint: [u8; 32],
     pub selection: OwnershipHandoffSelection,
 }
 
@@ -636,8 +634,7 @@ pub enum OwnershipHandoffInput {
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct PrepareOwnershipHandoffStateRequest {
-    pub coordination: CoordinationIdentity,
-    pub operation_id: String,
+    pub step: MoveStep,
     pub source: ClusterNodeName,
     pub destination: ClusterNodeName,
     pub source_incarnation: ClusterNodeIncarnation,
@@ -645,8 +642,6 @@ pub struct PrepareOwnershipHandoffStateRequest {
     pub domain: DomainName,
     pub entity: NodeRef,
     pub unit: Unit,
-    pub base_schedule_fingerprint: [u8; 32],
-    pub target_schedule_fingerprint: [u8; 32],
     pub input: OwnershipHandoffInput,
 }
 
@@ -675,8 +670,7 @@ pub enum OwnershipHandoffParticipant {
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConfirmOwnershipHandoffStateRequest {
-    pub coordination: CoordinationIdentity,
-    pub operation_id: String,
+    pub step: MoveStep,
     pub source: ClusterNodeName,
     pub destination: ClusterNodeName,
     pub source_incarnation: ClusterNodeIncarnation,
@@ -684,8 +678,6 @@ pub struct ConfirmOwnershipHandoffStateRequest {
     pub domain: DomainName,
     pub entity: NodeRef,
     pub unit: Unit,
-    pub base_schedule_fingerprint: [u8; 32],
-    pub target_schedule_fingerprint: [u8; 32],
     pub participant: OwnershipHandoffParticipant,
 }
 
@@ -741,6 +733,11 @@ pub enum OwnershipHandoffFailure {
     /// waited for still lived. The operation fails and every node keeps what it held.
     #[error("the operation's budget passed before the participant finished")]
     BudgetPassed,
+    /// The destination of a move that switched holds no copy of the moved state, so it does not
+    /// run the unit. The move's executor records an explicit reset of the unit, which the
+    /// destination then starts without its state; the unit never starts silently empty.
+    #[error("node '{node}' holds no copy of the state its move switched to it")]
+    CopyMissing { node: ClusterNodeName },
 }
 
 impl OwnershipHandoffFailure {
@@ -755,8 +752,7 @@ pub type OwnershipHandoffResponse<T> = Result<T, OwnershipHandoffFailure>;
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActivateOwnershipHandoffStateRequest {
-    pub coordination: CoordinationIdentity,
-    pub operation_id: String,
+    pub step: MoveStep,
     pub source: ClusterNodeName,
     pub destination: ClusterNodeName,
     pub source_incarnation: ClusterNodeIncarnation,
@@ -764,26 +760,7 @@ pub struct ActivateOwnershipHandoffStateRequest {
     pub domain: DomainName,
     pub entity: NodeRef,
     pub unit: Unit,
-    pub base_schedule_fingerprint: [u8; 32],
-    pub target_schedule_fingerprint: [u8; 32],
     pub activation_budget: Duration,
-}
-
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DiscardOwnershipHandoffStateRequest {
-    pub coordination: CoordinationIdentity,
-    pub operation_id: String,
-    pub domain: DomainName,
-    pub entity: NodeRef,
-    pub unit: Unit,
-}
-
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ReconcileOwnershipHandoffPreparationsRequest {
-    pub coordination: CoordinationIdentity,
-    /// The leader's applied consensus position. Participants wait for this position before using
-    /// their local schedule as the committed authority for reconciliation.
-    pub authoritative_revision: u64,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -1057,7 +1034,7 @@ impl EntityGatePurpose {
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EntityGateRequest {
-    pub coordination: CoordinationIdentity,
+    pub operation: GateOperation,
     pub domain: DomainName,
     pub relays: Vec<RelayName>,
     pub targets: nervix_models::EntityGateTargets,
@@ -1106,8 +1083,9 @@ pub enum EntityDrainStep {
 pub struct EntityDrainRequest {
     /// This question's own identity.
     pub coordination: CoordinationIdentity,
-    /// The identity the hold was engaged under, by the same coordinator.
-    pub gate: CoordinationIdentity,
+    /// What the hold the question asks about is kept for: an operation of the same coordinator, or
+    /// a step of a recorded move, which only that step's leader asks about.
+    pub operation: GateOperation,
     pub domain: DomainName,
     pub step: EntityDrainStep,
 }
@@ -1190,13 +1168,23 @@ pub enum DrainWatch {
     UnitCopy(domain_sync::UnitCopyRequest),
 }
 
+/// What a drain question names beside its own identity: the operation a hold is kept for, or the
+/// run of a statement's state change, both of which the asking coordinator must own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskedHold<'a> {
+    /// The operation an entity gate's hold is kept for.
+    Operation(&'a GateOperation),
+    /// The run of a statement's state change, under the same coordinator.
+    Run(&'a CoordinationIdentity),
+}
+
 impl DrainWatch {
-    /// The identity of the hold or the run the question asks about, when it names one beside its
-    /// own.
-    pub fn gate(&self) -> Option<&CoordinationIdentity> {
+    /// What the hold or the run the question asks about is kept for, when it names one beside its
+    /// own identity.
+    pub fn asked_hold(&self) -> Option<AskedHold<'_>> {
         match self {
-            Self::Entity(request) => Some(&request.gate),
-            Self::StateChange(request) => Some(&request.run),
+            Self::Entity(request) => Some(AskedHold::Operation(&request.operation)),
+            Self::StateChange(request) => Some(AskedHold::Run(&request.run)),
             Self::PausedDomain(_)
             | Self::BackupCut(_)
             | Self::DropReport(_)
@@ -1292,7 +1280,7 @@ pub struct DrainExchange;
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EntityGateReleaseRequest {
-    pub coordination: CoordinationIdentity,
+    pub operation: GateOperation,
     pub domain: DomainName,
     /// The revision by which what became of the hold's planned move is settled. The hold lasts
     /// until this node has applied it and runs the held units where the committed schedule places
@@ -1385,7 +1373,11 @@ impl InterconnectRequest for EntityGateRequest {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Admission;
 
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
+        self.operation.coordination()
+    }
+
+    fn move_step(&self) -> Option<&MoveStep> {
+        self.operation.move_step()
     }
 }
 
@@ -1407,7 +1399,11 @@ impl InterconnectRequest for EntityGateReleaseRequest {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Cancellation;
 
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
+        self.operation.coordination()
+    }
+
+    fn move_step(&self) -> Option<&MoveStep> {
+        self.operation.move_step()
     }
 }
 

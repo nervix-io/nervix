@@ -390,6 +390,7 @@ impl RuntimeAdmission {
                     domain_clock_authorities: &state.domain_clock_authorities,
                     mqtt_session_retirements: &state.mqtt_session_retirements,
                     checkpoint_lineages: &state.checkpoint_lineages,
+                    recorded_moves: &state.recorded_moves,
                 },
                 &planned,
             )
@@ -686,6 +687,7 @@ mod tests {
             domains: std::collections::BTreeMap::new(),
             domain_clock_authorities: std::collections::BTreeMap::new(),
             mqtt_session_retirements: std::collections::BTreeMap::new(),
+            recorded_moves: nervix_models::RecordedMoves::default(),
         }
     }
 
@@ -1056,6 +1058,7 @@ mod tests {
             domains: running_domains(graphs),
             domain_clock_authorities: BTreeMap::new(),
             mqtt_session_retirements: BTreeMap::new(),
+            recorded_moves: nervix_models::RecordedMoves::default(),
         }
     }
 
@@ -1140,6 +1143,7 @@ mod tests {
             domains: BTreeMap::new(),
             domain_clock_authorities: BTreeMap::new(),
             mqtt_session_retirements: BTreeMap::new(),
+            recorded_moves: nervix_models::RecordedMoves::default(),
         };
         admission
             .apply_planned_cluster_state(&runtime, &local, &current)
@@ -1172,6 +1176,7 @@ mod tests {
             domains: BTreeMap::new(),
             domain_clock_authorities: BTreeMap::new(),
             mqtt_session_retirements: BTreeMap::new(),
+            recorded_moves: nervix_models::RecordedMoves::default(),
         };
         admission
             .apply_planned_cluster_state(&runtime, &local, &stale)

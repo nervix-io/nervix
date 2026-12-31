@@ -55,7 +55,7 @@ fn admit_licensing_effect(
     let at = nervix_models::Timestamp::from_unix_nanos(1);
     let execution = crate::CommandExecution::applying(
         reference,
-        nervix_models::UserName::parse("operator").assured("fixture user"),
+        nervix_models::UserAccountId::FIRST,
         None,
         [3; 32],
         at,
@@ -76,7 +76,7 @@ fn finish_licensing_command(
         state,
         ConsensusCommand::FinishCommandExecution {
             reference: reference.clone(),
-            owner: nervix_models::UserName::parse("operator").assured("fixture user"),
+            owner: nervix_models::UserAccountId::FIRST,
             request_digest: [3; 32],
             at: nervix_models::Timestamp::from_unix_nanos(2),
             result: Box::new(crate::CommandExecutionResult {

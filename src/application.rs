@@ -87,10 +87,8 @@ use nervix_interconnect::{
     DescribeNodeMemoryRequest as RemoteDescribeNodeMemoryRequest,
     DescribeRelayRequest as RemoteDescribeRelayRequest,
     DescribeRelayResponse as RemoteDescribeRelayResponse, DiscardForcedOwnershipRecoveryRequest,
-    DiscardOwnershipHandoffStateRequest as RemoteDiscardOwnershipHandoffStateRequest,
     DomainClockProgressRequest as RemoteDomainClockProgressRequest, Envelope,
-    LookupRequest as RemoteLookupRequest, LookupResponse as RemoteLookupResponse,
-    OwnershipHandoffFailure, PeerResolver,
+    LookupRequest as RemoteLookupRequest, LookupResponse as RemoteLookupResponse, PeerResolver,
     PrepareForcedOwnershipRecoveryRequest as RemotePrepareForcedOwnershipRecoveryRequest,
     RemoteOperationFailure, RemoteOperationSubject, RuntimeErrorEvent as RemoteRuntimeErrorEvent,
     StreamHandlerError, StreamingResponse,
@@ -214,6 +212,7 @@ mod partition_transition;
 mod placement_groups;
 mod preflight;
 mod prepared_takeovers;
+mod recorded_move;
 mod user_inspection;
 pub use nervix_execution::{
     RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize, RuntimeWorkerThreads,
@@ -1096,7 +1095,6 @@ impl Application {
         let service = SessionServiceImpl {
             inner: Arc::new(SessionServiceInner {
                 raft_timings,
-                gossip_interval: settings.membership.gossip_interval(),
                 operational: settings.operational,
                 session_limits: nervix_client_wire::SessionLimits::from(
                     settings.operational.session.bounds(),
@@ -1167,6 +1165,7 @@ impl Application {
                         .transaction_recovery_concurrency(),
                 ),
                 ownership_handoff_operations: nervix_primitives::sync::Mutex::new(()),
+                move_runs: Default::default(),
                 resource_upload_executions: Default::default(),
                 resource_replication_executions: DashMap::with_hasher(RandomState::new()),
                 retained_backups: Default::default(),
@@ -1515,69 +1514,75 @@ impl Application {
                         }
                     }
                     if !default_user_resolved {
-                        match UserName::parse(&default_user) {
-                            Ok(default_user_id)
-                                if consensus_for_reconcile
-                                    .current_user(&default_user_id)
-                                    .await
-                                    .is_none() =>
-                            {
-                                if let Some(password) = init_default_user_password.clone() {
-                                    match prepare_user_record(
-                                        runtime_for_reconcile.executor(),
-                                        default_user_id.clone(),
-                                        password,
-                                        nervix_models::EntityLabels::default(),
-                                        nervix_models::PasswordCost::try_from(consensus_for_reconcile.cluster_parameters().assured("reconciliation starts after cluster policy initialization").values.password_iterations()).assured("committed policy validates the password cost"),
-                                    )
-                                    .await
-                                    {
-                                        Ok(user) => {
-                                            let user_name = user.name.clone();
-                                            if let Err(error) =
-                                                consensus_for_reconcile.create_user(user).await
-                                            {
+                        if consensus_for_reconcile.user_directory_bootstrap()
+                            == nervix_models::UserDirectoryBootstrap::Initialized
+                        {
+                            default_user_resolved = true;
+                        } else {
+                            match UserName::parse(&default_user) {
+                                Ok(default_user_id) => {
+                                    if let Some(password) = init_default_user_password.clone() {
+                                        match prepare_user_record(
+                                            runtime_for_reconcile.executor(),
+                                            default_user_id.clone(),
+                                            password,
+                                            nervix_models::EntityLabels::default(),
+                                            nervix_models::PasswordCost::try_from(
+                                                consensus_for_reconcile
+                                                    .cluster_parameters()
+                                                    .assured("reconciliation starts after cluster policy initialization")
+                                                    .values
+                                                    .password_iterations(),
+                                            )
+                                            .assured("committed policy validates the password cost"),
+                                        )
+                                        .await
+                                        {
+                                            Ok(user) => {
+                                                let user_name = user.name.clone();
+                                                if let Err(error) = consensus_for_reconcile
+                                                    .initialize_user_directory(user)
+                                                    .await
+                                                {
+                                                    warn!(
+                                                        error = %format_args!("{error:#}"),
+                                                        "failed to initialize the cluster user directory"
+                                                    );
+                                                } else {
+                                                    default_user_resolved = true;
+                                                    info!(
+                                                        user = user_name.as_str(),
+                                                        "initialized the cluster user directory"
+                                                    );
+                                                }
+                                            }
+                                            Err(error) => {
                                                 warn!(
                                                     error = %format_args!("{error:#}"),
-                                                    "failed to create the configured initial user"
+                                                    "failed to prepare the configured initial user"
                                                 );
-                                            } else {
                                                 default_user_resolved = true;
-                                                info!(
-                                                    user = user_name.as_str(),
-                                                    "created the configured initial user"
-                                                );
                                             }
                                         }
-                                        Err(error) => {
-                                            warn!(
-                                                error = %format_args!("{error:#}"),
-                                                "failed to prepare the configured initial user"
-                                            );
-                                            default_user_resolved = true;
-                                        }
+                                    } else if !missing_init_default_user_password_warned {
+                                        warn!(
+                                            user = default_user.as_str(),
+                                            "the initial user is not configured; set \
+                                             --initial-user-password or \
+                                             NERVIX_INITIAL_USER_PASSWORD before first startup"
+                                        );
+                                        missing_init_default_user_password_warned = true;
                                     }
-                                } else if !missing_init_default_user_password_warned {
-                                    warn!(
-                                        user = default_user.as_str(),
-                                        "the initial user is not configured; set \
-                                         --initial-user-password or \
-                                         NERVIX_INITIAL_USER_PASSWORD before first startup"
-                                    );
-                                    missing_init_default_user_password_warned = true;
                                 }
-                            }
-                            Ok(_) => {
-                                default_user_resolved = true;
-                            }
-                            Err(error) => {
-                                if !missing_init_default_user_password_warned {
-                                    warn!(
-                                        user = default_user.as_str(),
-                                        error = %format_args!("{error:#}"),
-                                        "the configured initial user name is invalid"
-                                    );
-                                    missing_init_default_user_password_warned = true;
+                                Err(error) => {
+                                    if !missing_init_default_user_password_warned {
+                                        warn!(
+                                            user = default_user.as_str(),
+                                            error = %format_args!("{error:#}"),
+                                            "the configured initial user name is invalid"
+                                        );
+                                        missing_init_default_user_password_warned = true;
+                                    }
                                 }
                             }
                         }
@@ -2249,6 +2254,13 @@ impl Application {
                                 request.source_incarnation,
                                 "source",
                             )?;
+                            service
+                                .require_recorded_move_step(
+                                    &request.step,
+                                    &request.domain,
+                                    Some(&request.entity),
+                                )
+                                .await?;
                             let scheduled = service
                                 .prepare_owner_control_request(
                                     &request.domain,
@@ -2272,11 +2284,10 @@ impl Application {
                                 .inner
                                 .runtime
                                 .capture_selected_ownership_handoff_state(
-                                    &request.coordination,
+                                    &request.step,
                                     &request.domain,
                                     &request.entity,
                                     request.unit,
-                                    request.base_schedule_fingerprint,
                                     request.selection,
                                 )
                                 .await
@@ -2343,52 +2354,21 @@ impl Application {
                 move |_context, request| {
                     let service = activate_handoff_service.clone();
                     async move {
-                        let result = service
+                        service
                             .activate_local_ownership_handoff_state(&request)
-                            .await;
-                        match result {
-                            Ok(()) => Ok(()),
-                            Err(error) => Err(OwnershipHandoffError::remote_rejection(&error)),
-                        }
+                            .await
                     }
                 },
             )
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
-        let discard_handoff_service = service.clone();
-        interconnect
-            .register_handler::<RemoteDiscardOwnershipHandoffStateRequest, _, _>(
-                move |_context, request| {
-                    let service = discard_handoff_service.clone();
-                    async move {
-                        let result = service
-                            .inner
-                            .runtime
-                            .discard_prepared_ownership_handoff_state(
-                                &request.coordination,
-                                &request.operation_id,
-                                &request.domain,
-                                &request.entity,
-                                request.unit,
-                            );
-                        match result {
-                            Ok(()) => Ok(()),
-                            Err(error) => Err(OwnershipHandoffFailure::rejected(error.to_string())),
-                        }
-                    }
-                },
-            )
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-
-        service
-            .register_ownership_handoff_reconciliation_handler(&interconnect)
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-
-        let ownership_handoff_reconciliation_service = service.clone();
+        let move_executor_service = service.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            ownership_handoff_reconciliation_service
-                .run_ownership_handoff_preparation_reconciliation()
-                .await;
+            move_executor_service.run_recorded_move_executor().await;
+        }));
+        let move_hold_service = service.clone();
+        background_tasks.push(nervix_primitives::task::spawn(async move {
+            move_hold_service.run_recorded_move_hold_ends().await;
         }));
 
         background_tasks.push(nervix_primitives::task::spawn(maintenance::run_leader_maintenance(

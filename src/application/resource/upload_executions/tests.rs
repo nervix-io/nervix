@@ -14,14 +14,14 @@
 use futures_util::poll;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    DomainName, ResourceName, ResourceUploadIdentity, ResourceUploadKey, UserName,
+    DomainName, ResourceName, ResourceUploadIdentity, ResourceUploadKey, UserAccountId,
 };
 
 use super::{ResourceUploadExecution, ResourceUploadExecutions};
 
 fn key(identity: &str) -> ResourceUploadKey {
     ResourceUploadKey::new(
-        UserName::parse("alice").assured("the test owner is valid"),
+        UserAccountId::FIRST,
         DomainName::parse("tenant").assured("the test domain is valid"),
         ResourceName::parse("bundle").assured("the test resource is valid"),
         ResourceUploadIdentity::parse(identity).assured("the test identity is valid"),

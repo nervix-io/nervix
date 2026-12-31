@@ -72,6 +72,7 @@ pub enum Statement {
     CreateUser(CreateStatement<CreateUser>),
     SetUserPassword(SetUserPassword),
     SetUserAccess(crate::SetUserAccess),
+    DeleteUser(crate::DeleteUser),
     ShowUsers(crate::ShowUsers),
     ShowCurrentUser(crate::ShowCurrentUser),
     DescribeUser(crate::DescribeUser),
@@ -240,6 +241,7 @@ impl Statement {
             | Self::CreateUser(_)
             | Self::SetUserPassword(_)
             | Self::SetUserAccess(_)
+            | Self::DeleteUser(_)
             | Self::ShowUsers(_)
             | Self::ShowCurrentUser(_)
             | Self::DescribeUser(_)

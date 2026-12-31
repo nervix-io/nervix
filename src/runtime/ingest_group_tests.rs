@@ -259,7 +259,6 @@ async fn a_batch_hands_on_the_bytes_of_the_value_its_codec_refused() {
     let new_collector = || {
         IngestRouteCollector::new(
             IngestMetadataProjection::none(),
-            8,
             grouped_event_ingestor_metrics(),
             nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
         )
@@ -388,7 +387,6 @@ fn parametrized_input(tenant: &str, value: i64) -> RelayRecordBatch {
 fn routed_interleaved_keys_keep_the_two_a_records_in_one_branch_batch() {
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -423,7 +421,6 @@ fn routed_interleaved_keys_keep_the_two_a_records_in_one_branch_batch() {
 fn interleaved_output_relays_keep_a_consecutive_run_for_each_relay() {
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -464,7 +461,6 @@ async fn ingest_group_builds_one_record_column_set_for_all_of_its_messages() {
     let codec = grouped_event_codec();
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -522,7 +518,6 @@ async fn ingest_group_accepts_exactly_the_runs_it_decoded() {
     let codec = grouped_event_codec();
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        3,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -584,7 +579,6 @@ async fn a_batch_keeps_decoding_after_its_codec_refuses_a_payload() {
     let codec = grouped_event_codec();
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -646,7 +640,6 @@ async fn a_batch_the_node_cannot_unfold_now_waits_for_a_data_path_permit() {
     let codec = unfolding_event_codec(".");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -690,7 +683,6 @@ async fn ingest_group_gives_every_unfolded_message_its_payload_metadata_and_an_a
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        1,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -825,7 +817,6 @@ async fn a_payload_decoded_whole_appends_every_value_or_fails_at_the_value_it_ca
 fn decoding_collector() -> IngestRouteCollector {
     IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     )
@@ -970,7 +961,6 @@ async fn a_payload_that_fills_its_group_goes_on_into_the_next_one() {
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        2,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1029,7 +1019,6 @@ async fn a_payload_that_unfolds_into_no_messages_leaves_no_run() {
     let codec = unfolding_event_codec(".[] | select(.keep)");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        1,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1063,7 +1052,6 @@ async fn ingest_group_keeps_the_messages_before_a_failure_part_way_through_a_pay
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1126,7 +1114,6 @@ async fn ingest_group_releases_the_rows_a_rejected_payload_abandoned_in_an_empty
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1171,7 +1158,7 @@ fn pending_ingest_group_accepts_exactly_the_rows_it_decoded() {
     let headers = NoIngestHeaders;
     let no_metadata = nervix_connector::NoIngestMetadata(0);
     let ingested_at = Timestamp::from_unix_nanos(1);
-    let mut pending = PendingIngestGroup::new(IngestMetadataProjection::none(), 1);
+    let mut pending = PendingIngestGroup::new(IngestMetadataProjection::none());
 
     let undecoded = expect_failure(
         pending.accept_runs(
@@ -1195,7 +1182,7 @@ fn pending_ingest_group_accepts_exactly_the_rows_it_decoded() {
 
 #[test]
 fn pending_ingest_group_reports_structural_close_errors() {
-    let mut timestamp_mismatch = PendingIngestGroup::new(IngestMetadataProjection::none(), 1);
+    let mut timestamp_mismatch = PendingIngestGroup::new(IngestMetadataProjection::none());
     timestamp_mismatch.acks.push(AckSet::empty());
     let timestamp_error = expect_failure(
         timestamp_mismatch.into_rows(),
@@ -1210,7 +1197,7 @@ fn pending_ingest_group_reports_structural_close_errors() {
     ));
 
     let missing_metadata = expect_failure(
-        PendingIngestGroup::new(IngestMetadataProjection::none(), 1).into_rows(),
+        PendingIngestGroup::new(IngestMetadataProjection::none()).into_rows(),
         "a closed group must have opened metadata builders",
     );
     assert!(matches!(
@@ -1218,7 +1205,7 @@ fn pending_ingest_group_reports_structural_close_errors() {
         IngestGroupError::MissingMetadataBuilders
     ));
 
-    let mut missing_records = PendingIngestGroup::new(IngestMetadataProjection::none(), 1);
+    let mut missing_records = PendingIngestGroup::new(IngestMetadataProjection::none());
     missing_records.metadata = Some(IngestMetadataBuilders::new(
         IngestMetadataProjection::none(),
         1,
@@ -1232,7 +1219,7 @@ fn pending_ingest_group_reports_structural_close_errors() {
         IngestGroupError::MissingRecordBuilder
     ));
 
-    let mut metadata_mismatch = PendingIngestGroup::new(IngestMetadataProjection::none(), 1);
+    let mut metadata_mismatch = PendingIngestGroup::new(IngestMetadataProjection::none());
     let mut metadata = IngestMetadataBuilders::new(IngestMetadataProjection::none(), 1);
     metadata
         .append(
@@ -1253,7 +1240,7 @@ fn pending_ingest_group_reports_structural_close_errors() {
         }
     ));
 
-    let mut decoded_mismatch = PendingIngestGroup::new(IngestMetadataProjection::none(), 1);
+    let mut decoded_mismatch = PendingIngestGroup::new(IngestMetadataProjection::none());
     let mut metadata = IngestMetadataBuilders::new(IngestMetadataProjection::none(), 1);
     metadata
         .append(
@@ -1348,7 +1335,6 @@ async fn ingest_route_collector_reports_identity_and_unaccepted_rows() {
     let codec = grouped_event_codec();
     let mut unaccepted = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        1,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1365,7 +1351,6 @@ async fn ingest_route_collector_reports_identity_and_unaccepted_rows() {
 
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        2,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1436,7 +1421,6 @@ async fn ingest_collector_flush_reports_missing_route_dependencies() {
 
     let mut missing_schema_collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        1,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1471,7 +1455,6 @@ async fn ingest_collector_flush_reports_missing_route_dependencies() {
         }));
     let mut missing_entrypoint_collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        1,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1522,7 +1505,6 @@ async fn ingest_collector_flush_hands_on_what_it_routed_before_its_open_group_fa
     senders.insert(relay.clone(), entrypoint);
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -2753,7 +2735,6 @@ async fn an_unfolding_payload_runs_behind_the_data_path_semaphore() {
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -2801,7 +2782,6 @@ async fn a_node_without_room_to_unfold_a_payload_holds_it_until_a_permit_frees()
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -2886,7 +2866,6 @@ async fn a_message_whose_read_metadata_value_its_type_cannot_hold_is_refused_bef
     let routing = DomainRoutingSnapshot::default();
     let mut collector = IngestRouteCollector::new(
         projection,
-        2,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -2960,7 +2939,6 @@ async fn an_open_ingest_group_reports_what_its_builder_holds_until_it_closes() {
     let codec = grouped_event_codec();
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     )
@@ -2996,3 +2974,6 @@ mod owner_history;
 
 #[path = "ingest_decoding_data_admission_tests.rs"]
 mod data_admission;
+
+#[path = "ingest_group_memory_tests.rs"]
+mod memory;

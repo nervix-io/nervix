@@ -179,6 +179,12 @@ fn bolero_consensus_raft_records_round_trip_through_the_storage_codec() {
                     )
                     .assured("the maximum cost is accepted"),
                 ),
+                user_directory_bootstrap: if arbitrary.entropy().flag() {
+                    nervix_models::UserDirectoryBootstrap::Initialized
+                } else {
+                    nervix_models::UserDirectoryBootstrap::Uninitialized
+                },
+                next_user_account_id: nervix_models::UserAccountId::new(arbitrary.positive_u64()),
                 encoding: StateEncoding::ClusterState,
                 last_applied_log_id: optional_log_id(&mut arbitrary),
                 last_membership: Arc::new(stored_membership(&mut arbitrary)),
@@ -200,6 +206,11 @@ fn bolero_consensus_raft_records_round_trip_through_the_storage_codec() {
             assert_eq!(restored.parameters, metadata.parameters);
             assert_eq!(restored.cluster_identity, metadata.cluster_identity);
             assert_eq!(restored.password_work, metadata.password_work);
+            assert_eq!(
+                restored.user_directory_bootstrap,
+                metadata.user_directory_bootstrap
+            );
+            assert_eq!(restored.next_user_account_id, metadata.next_user_account_id);
             assert_eq!(restored.command_retry_fence, metadata.command_retry_fence);
 
             let section_count = arbitrary.entropy().up_to(u64::from(u32::MAX));

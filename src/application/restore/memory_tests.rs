@@ -38,7 +38,7 @@ use nervix_models::{
     DomainName, DomainPace, DomainStartPoint, DomainStatus, EntityLabelLimits, EntityLabelPolicy,
     EntityLabels, ModelKind, ModelName, NodeRef, ResourceUploads, Restore, RestoreArchive,
     RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, SchemaFingerprint, Timestamp, Unit,
-    UserName,
+    UserAccountId, UserName,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc},
@@ -470,7 +470,7 @@ impl Node {
         archive: VerifiedArchive,
     ) -> Result<PlannedRestore, Report<RestoreRefusal>> {
         self.service
-            .plan_whole_restore(&user(), &restore(), archive)
+            .plan_whole_restore(UserAccountId::FIRST, &restore(), archive)
             .await
     }
 

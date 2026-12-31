@@ -23,7 +23,7 @@ pub(crate) enum RelocationCommitFailure {
     /// A leader whose lease lapsed refuses the write before appending it, and names no leader.
     LapsedLease,
     /// The leader lost what became of the write, as when its Raft write fails: the write may be in
-    /// the log, so the move's hold lasts until a barrier settles it.
+    /// the log, so the move stays recorded and its hold lasts until the move ends.
     OutcomeLost,
 }
 
@@ -39,7 +39,7 @@ impl FaultInjection {
 
     /// Makes the leader lose what became of the next relocation commit in `domain`, as when its
     /// Raft write fails, without writing it: the relocation cannot tell whether its schedule is in
-    /// the log, so the move's hold lasts until the barrier that settles the move is recorded.
+    /// the log, so the move stays recorded and its hold lasts until the move ends.
     pub fn lose_next_relocation_commit_outcome(&self, domain: DomainName) {
         self.inner.refused_relocation_commits.insert(
             domain,

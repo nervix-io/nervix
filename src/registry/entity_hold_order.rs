@@ -284,6 +284,66 @@ impl EntityHoldOrder {
         &self.phases
     }
 
+    /// The scopes one hold that grows takes on in turn, as a planned move's does, whose holds its
+    /// record keeps and ends: after each phase, the relays and units of that phase and of every
+    /// phase before it, and last the whole hold of `relays` and `targets`, which includes them all.
+    /// Each scope drains as its phase does, and the whole hold as [`Self::whole`] says. A scope
+    /// that repeats the one before it, drain included, is left out.
+    pub(crate) fn growing_scopes(
+        &self,
+        relays: &[RelayName],
+        targets: &EntityGateTargets,
+    ) -> Vec<EntityHoldPhase> {
+        let mut scopes = Vec::<EntityHoldPhase>::new();
+        let mut held_relays = BTreeSet::new();
+        let mut held_units = BTreeSet::new();
+        let mut held_entities = BTreeSet::new();
+        for phase in &self.phases {
+            held_relays.extend(phase.relays.iter().cloned());
+            match &phase.targets {
+                EntityGateTargets::Units(units) => held_units.extend(units.iter().cloned()),
+                EntityGateTargets::Entities(entities) => {
+                    held_entities.extend(entities.iter().cloned());
+                }
+            }
+            let held_targets = match targets {
+                EntityGateTargets::Units(_) => {
+                    EntityGateTargets::Units(held_units.iter().cloned().collect())
+                }
+                EntityGateTargets::Entities(_) => {
+                    EntityGateTargets::Entities(held_entities.iter().cloned().collect())
+                }
+            };
+            Self::push_growing(
+                &mut scopes,
+                EntityHoldPhase {
+                    relays: held_relays.iter().cloned().collect(),
+                    targets: held_targets,
+                    drain: phase.drain,
+                },
+            );
+        }
+        let mut whole_relays = relays.to_vec();
+        whole_relays.sort();
+        whole_relays.dedup();
+        Self::push_growing(
+            &mut scopes,
+            EntityHoldPhase {
+                relays: whole_relays,
+                targets: targets.normalized(),
+                drain: self.whole,
+            },
+        );
+        scopes
+    }
+
+    /// Appends `scope` unless it holds and drains exactly as the last scope of `scopes` does.
+    fn push_growing(scopes: &mut Vec<EntityHoldPhase>, scope: EntityHoldPhase) {
+        if scopes.last() != Some(&scope) {
+            scopes.push(scope);
+        }
+    }
+
     /// When the whole hold has drained, once its phases have.
     pub(crate) fn whole(&self) -> EntityHoldDrain {
         self.whole

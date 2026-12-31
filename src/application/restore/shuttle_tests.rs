@@ -26,7 +26,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
     ArchiveDigest, CommandExecutionReference, DomainName, RestoreArchive, RestoreStep, Timestamp,
-    UserName,
+    UserAccountId,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc, atomic::Ordering, blocking::Mutex},
@@ -56,8 +56,8 @@ fn reference() -> CommandExecutionReference {
         .assured("the model reference is an identifier-shaped literal")
 }
 
-fn owner() -> UserName {
-    UserName::parse("alice").assured("the model user is a valid literal name")
+fn owner() -> UserAccountId {
+    UserAccountId::FIRST
 }
 
 fn steps() -> Vec<RestoreStep> {
@@ -310,7 +310,7 @@ async fn retried_upload(quota: StdArc<Quota>, archives: RestoreArchives<StagedMe
         .assured("no other user retains an archive under the model reference");
     // The sweep may have released the retention already; a restore that got the archive first
     // keeps it for as long as it reads.
-    let Some(reading) = archives.take(&reference(), &owner(), &declared()) else {
+    let Some(reading) = archives.take(&reference(), owner(), &declared()) else {
         return;
     };
     thread::yield_now();
@@ -396,7 +396,7 @@ fn an_ended_restore_releases_its_archive_once_after_the_read() {
         let archives = archives.clone();
         thread::spawn(move || {
             // The release may have come first; then no attempt reads the archive any more.
-            let Some(reading) = archives.take(&reference(), &owner(), &declared()) else {
+            let Some(reading) = archives.take(&reference(), owner(), &declared()) else {
                 return;
             };
             thread::yield_now();

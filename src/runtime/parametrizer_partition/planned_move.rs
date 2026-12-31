@@ -25,7 +25,7 @@
 use std::ops::{Deref, DerefMut};
 
 use nervix_interconnect::HandoffRelease;
-use nervix_models::{CoordinationIdentity, NodeUnitRef};
+use nervix_models::{GateOperation, NodeUnitRef};
 use nervix_primitives::sync::MutexGuard;
 
 use super::{
@@ -248,7 +248,7 @@ impl Runtime {
         }
     }
 
-    /// Copies the registry of the partition `unit` for the move `coordination`. The copy names every
+    /// Copies the registry of the partition `unit` for the move step `held_for`. The copy names every
     /// decision made before it, one in progress and the claim of a key included, and the owner makes
     /// none after it until the move ends.
     #[cfg_attr(
@@ -260,7 +260,7 @@ impl Runtime {
     )]
     pub(in crate::runtime) async fn copy_parametrizer_partition_for_move(
         &self,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
         entity: &NodeRef,
         unit: Unit,
@@ -277,7 +277,7 @@ impl Runtime {
         if owner.swap_pending {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         }
-        if !service.freeze.mark_copied(coordination) {
+        if !service.freeze.mark_copied(held_for) {
             return Err(Report::new(BranchOwnershipError::MoveEnded));
         }
         owner.registry_checkpoint()

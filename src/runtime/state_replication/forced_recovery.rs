@@ -69,12 +69,35 @@ impl Runtime {
             && revision.ownership_target(&moved) == request.target_schedule_fingerprint
     }
 
+    /// Once this node has applied an entry from `applied_term`, no earlier leader term can commit
+    /// an unpublished forced-recovery preparation any more. Fence every earlier term and discard
+    /// its uncommitted acknowledgement holds while leaving holds of `applied_term` untouched.
+    pub(crate) async fn reconcile_forced_recovery_acknowledgement_holds_for_applied_term(
+        &self,
+        applied_term: u64,
+        revision_plan: &PlannedClusterRevision,
+    ) -> OwnershipHandoffResult<usize> {
+        self.reconcile_forced_recovery_holds(None, applied_term, revision_plan)
+            .await
+    }
+
     /// After the new leader's barrier, an old leader cannot commit an unpublished preparation.
     /// Keep an exact committed move until this node applies it, and keep this leader's own
     /// preparation only while its original schedule is still current.
+    #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
     pub(crate) async fn reconcile_forced_recovery_acknowledgement_holds(
         &self,
         authority: &CoordinationIdentity,
+        leader_term: u64,
+        revision_plan: &PlannedClusterRevision,
+    ) -> OwnershipHandoffResult<usize> {
+        self.reconcile_forced_recovery_holds(Some(authority), leader_term, revision_plan)
+            .await
+    }
+
+    async fn reconcile_forced_recovery_holds(
+        &self,
+        authority: Option<&CoordinationIdentity>,
         leader_term: u64,
         revision_plan: &PlannedClusterRevision,
     ) -> OwnershipHandoffResult<usize> {
@@ -123,9 +146,15 @@ impl Runtime {
                         } else {
                             false
                         };
+                    let current_leader_match = match authority {
+                        Some(authority) => {
+                            request.round.leader_term == leader_term
+                                && request.round.coordination.same_process_as(authority)
+                        }
+                        None => request.round.leader_term >= leader_term,
+                    };
                     Self::forced_recovery_is_committed(&request, &change.revision)
-                        || (request.round.leader_term == leader_term
-                            && request.round.coordination.same_process_as(authority)
+                        || (current_leader_match
                             && source_still_owns
                             && change.revision.forced_recovery_base(&moved)
                                 == request.base_schedule_fingerprint)

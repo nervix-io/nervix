@@ -172,12 +172,17 @@ const AUTH_WITH_NO_SERVER_PASSWORD: ExternalOutcomeDeclaration = ExternalOutcome
 const REDIS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
         name: BufferName::new("reply_decoder"),
+        owner: crate::BufferOwner::Connection,
         counting: BufferCounting::Unknown,
         holds: "the message the reply decoder is reading, counted in bytes as Redis sends it with \
                 its channel, pattern and framing, plus one 8 KiB read; nothing is read while the \
                 host asks for no batch, and a longer message is discarded as it arrives",
         bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("max_message_size"),
+            capacity: BufferCapacity::client(
+                &nervix_connector_redis_declarations::MAX_MESSAGE_SIZE,
+                crate::BufferLimitUnit::Bytes,
+                crate::BufferLimitScope::PerMessage,
+            ),
             overflow: BufferOverflow::DropAndCount,
         },
     }],
@@ -229,10 +234,11 @@ const _: () = assert!(
 const REDIS_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
         name: BufferName::new("connection_pool"),
+        owner: crate::BufferOwner::ClientPool,
         counting: BufferCounting::Unknown,
         holds: "connections the command pool holds",
         bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("POOL SIZE MAX"),
+            capacity: BufferCapacity::PoolConnections(crate::BufferLimitScope::PerOwner),
             overflow: BufferOverflow::Backpressure,
         },
     }],

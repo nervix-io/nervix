@@ -22,7 +22,7 @@ use nervix_consensus::{
     TransactionQueueLimits, TransactionQueueRequest, TransactionState, TransactionStatement,
     TransactionStatementRequest,
 };
-use nervix_models::{DomainName, UserName};
+use nervix_models::{DomainName, UserAccountId};
 
 use super::{
     super::{
@@ -39,7 +39,7 @@ impl SessionServiceImpl {
         &self,
         id: String,
         domain: DomainName,
-        owner: UserName,
+        owner: UserAccountId,
         activity: TransactionActivity,
     ) -> CommandResult {
         if let Some(existing) = self.inner.consensus.current_transaction(&id).await {
@@ -53,8 +53,7 @@ impl SessionServiceImpl {
             return result;
         }
 
-        let transaction =
-            ReplicatedTransaction::open(id.clone(), domain.clone(), owner.clone(), activity);
+        let transaction = ReplicatedTransaction::open(id.clone(), domain.clone(), owner, activity);
         match self
             .inner
             .consensus
@@ -89,7 +88,7 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn queue_identified_transaction_statement(
         &self,
         id: String,
-        owner: UserName,
+        owner: UserAccountId,
         domain: DomainName,
         queued: TransactionStatementRequest,
         activity: TransactionActivity,
@@ -106,7 +105,7 @@ impl SessionServiceImpl {
                 .assured("the committed count fits a supported target"),
             max_source_bytes: parameters.transaction_max_source_bytes(),
         };
-        match transaction.queue_admission(&owner, &domain, &queued, limits) {
+        match transaction.queue_admission(owner, &domain, &queued, limits) {
             Ok(TransactionQueueAdmission::Existing(admission)) => {
                 return admitted_command_result(&admission, &transaction);
             }
@@ -158,7 +157,7 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn revert_identified_transaction(
         &self,
         id: String,
-        owner: UserName,
+        owner: UserAccountId,
         activity: TransactionActivity,
     ) -> CommandResult {
         let previous = self.inner.consensus.current_transaction(&id).await;
@@ -174,7 +173,7 @@ impl SessionServiceImpl {
         match self
             .inner
             .consensus
-            .revert_transaction(id.clone(), owner.clone(), activity)
+            .revert_transaction(id.clone(), owner, activity)
             .await
         {
             Ok(transaction) => {

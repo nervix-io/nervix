@@ -381,19 +381,37 @@ impl ConnectorBuffer {
 
     /// The bytes in the buffer, or `None` when nobody measures it.
     pub fn held_bytes(&self) -> Option<u64> {
-        match &self.buffer.measurement {
-            nervix_models::BufferMeasurement::Measured { bytes } => Some(*bytes),
-            nervix_models::BufferMeasurement::Unknown { bounded_by: _ } => None,
-        }
+        self.buffer.measurement.bytes()
     }
 
     /// What bounds a buffer nobody measures, in words. A bound is no measurement, and some count
     /// messages rather than bytes. `None` for a measured buffer.
     pub fn bounded_by(&self) -> Option<&str> {
-        match &self.buffer.measurement {
-            nervix_models::BufferMeasurement::Measured { bytes: _ } => None,
-            nervix_models::BufferMeasurement::Unknown { bounded_by } => Some(bounded_by),
-        }
+        matches!(
+            self.buffer.measurement,
+            nervix_models::BufferMeasurement::Unknown
+        )
+        .then_some(self.declared_bound())
+    }
+
+    /// How the bytes in the buffer are accounted for.
+    pub fn accounting(&self) -> &'static str {
+        self.buffer.measurement.state()
+    }
+
+    /// The declared bound, including conditions a numeric limit does not express.
+    pub fn declared_bound(&self) -> &str {
+        &self.buffer.bound
+    }
+
+    /// The buffer's physical owner and its observed count on the reporting server.
+    pub fn owners(&self) -> &nervix_models::BufferOwners {
+        &self.buffer.owners
+    }
+
+    /// Configured quantities in their original units and scopes.
+    pub fn limits(&self) -> &[nervix_models::BufferLimit] {
+        &self.buffer.limits
     }
 }
 

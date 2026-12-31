@@ -130,6 +130,7 @@ mod statement;
 mod sync_report;
 mod timestamp;
 mod udf;
+mod unit_move;
 mod unit_placement;
 mod user_access;
 mod user_inspection;
@@ -181,33 +182,36 @@ pub use completion::{
 };
 pub use connector::{
     AcknowledgementConfirmation, AlterClient, AlterClientError, AlterClientOperation,
-    AzureBlobConfigEntry, BIGQUERY_APPEND_REQUEST, BIGQUERY_ERROR_CODES,
-    BIGQUERY_GRPC_RESPONSE_BYTES, BIGQUERY_STORE_ENCODINGS, BIGQUERY_TABLE_METADATA_BYTES,
-    BigQueryConfigEntry, BigQueryEmitter, BigQueryEmitterChange, BigQueryEmitterEntity,
-    BigQueryTableEmitter, BigQueryTableEmitterChange, BigQueryTableEmitterMode, BigQueryTableName,
-    BigQueryTablePublishingMode, BigQueryValueMapping, BufferBound, BufferCapacity, BufferCounting,
-    BufferName, BufferOverflow, CLICKHOUSE_EXCEPTION_NAMES, CLICKHOUSE_PAYLOAD_TOO_LARGE,
-    CLICKHOUSE_REQUEST_ENTITY_TOO_LARGE, CLICKHOUSE_STORE_ENCODINGS, CLIENT_CONFIG_REDACTION,
-    ChoiceRequirement, ClickHouseConfigEntry, ClickHouseEmitter, ClickHouseEmitterChange,
-    ClickHouseEmitterEntity, ClickHouseTableEmitter, ClickHouseTableEmitterChange,
-    ClickHouseTableEmitterMode, ClickHouseTableName, ClickHouseTablePublishingMode,
-    ClickHouseValueMapping, ClientConfig, ClientConfigAlias, ClientConfigBlock, ClientConfigChoice,
-    ClientConfigEntity, ClientConfigEntry, ClientConfigFile, ClientConfigKey,
-    ClientConfigKeyWrittenForm, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigReader, ClientConfigReaders, ClientConfigSchema, ClientConfigSchemaError,
-    ClientConfigStatementKey, ClientConfigStrippedPrefix, ClientConfigValue, ClientConsumerEmitter,
-    ClientConsumerEmitterChange, ClientConsumerPublishingMode, ClientDeadline, ClientDeadlineError,
-    ClientDeclaration, ClientEmitter, ClientEmitterChange, ClientEmitterEntity, ClientEmitterMode,
-    ClientIngestMode, ClientIngestorAlteration, ClientIngestorEntity, ClientPoolBounds,
-    ClientPoolBoundsError, ClientPooling, ClientProducerIngestor, ClientProducerIngestorChange,
-    ClientResourceMount, ClosedValueField, ConfiguredClientRef, ConnectorClientDeclaration,
-    ConnectorDeclarations, ConnectorDefinedNames, ConnectorEvent, ConnectorKind, ConnectorOutcome,
-    CreateClientAzureBlob, CreateClientBigQuery, CreateClientClickHouse, CreateClientElasticsearch,
-    CreateClientGcs, CreateClientHttp, CreateClientIcebergRest, CreateClientKafka,
-    CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel,
-    CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq,
-    CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs,
-    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, DEFAULT_CONNECT_TIMEOUT,
+    AzureBlobConfigEntry, BIGQUERY_APPEND_REQUEST, BIGQUERY_APPEND_STREAM_REQUESTS,
+    BIGQUERY_ERROR_CODES, BIGQUERY_GRPC_RESPONSE_BYTES, BIGQUERY_HTTP2_CONNECTION_WINDOW_BYTES,
+    BIGQUERY_HTTP2_STREAM_WINDOW_BYTES, BIGQUERY_MAX_APPEND_ROWS_BYTES, BIGQUERY_STORE_ENCODINGS,
+    BIGQUERY_TABLE_METADATA_BYTES, BigQueryConfigEntry, BigQueryEmitter, BigQueryEmitterChange,
+    BigQueryEmitterEntity, BigQueryTableEmitter, BigQueryTableEmitterChange,
+    BigQueryTableEmitterMode, BigQueryTableName, BigQueryTablePublishingMode, BigQueryValueMapping,
+    BufferBound, BufferCapacity, BufferCounting, BufferLimit, BufferLimitScope, BufferLimitUnit,
+    BufferName, BufferOverflow, BufferOwner, CLICKHOUSE_EXCEPTION_NAMES,
+    CLICKHOUSE_PAYLOAD_TOO_LARGE, CLICKHOUSE_REQUEST_ENTITY_TOO_LARGE, CLICKHOUSE_STORE_ENCODINGS,
+    CLIENT_CONFIG_REDACTION, ChoiceRequirement, ClickHouseConfigEntry, ClickHouseEmitter,
+    ClickHouseEmitterChange, ClickHouseEmitterEntity, ClickHouseTableEmitter,
+    ClickHouseTableEmitterChange, ClickHouseTableEmitterMode, ClickHouseTableName,
+    ClickHouseTablePublishingMode, ClickHouseValueMapping, ClientConfig, ClientConfigAlias,
+    ClientConfigBlock, ClientConfigChoice, ClientConfigEntity, ClientConfigEntry, ClientConfigFile,
+    ClientConfigKey, ClientConfigKeyWrittenForm, ClientConfigNamespace, ClientConfigOwner,
+    ClientConfigPresence, ClientConfigReader, ClientConfigReaders, ClientConfigSchema,
+    ClientConfigSchemaError, ClientConfigStatementKey, ClientConfigStrippedPrefix,
+    ClientConfigValue, ClientConsumerEmitter, ClientConsumerEmitterChange,
+    ClientConsumerPublishingMode, ClientDeadline, ClientDeadlineError, ClientDeclaration,
+    ClientEmitter, ClientEmitterChange, ClientEmitterEntity, ClientEmitterMode, ClientIngestMode,
+    ClientIngestorAlteration, ClientIngestorEntity, ClientPoolBounds, ClientPoolBoundsError,
+    ClientPooling, ClientProducerIngestor, ClientProducerIngestorChange, ClientResourceMount,
+    ClosedValueField, ConfiguredClientRef, ConnectorClientDeclaration, ConnectorDeclarations,
+    ConnectorDefinedNames, ConnectorEvent, ConnectorKind, ConnectorOutcome, CreateClientAzureBlob,
+    CreateClientBigQuery, CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
+    CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
+    CreateClientWebsockets, CreateClientZeroMq, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_REDIS_COMMAND_TIMEOUT, DeclaredBounds, DeclaredBuffer, DeclaredDelivery,
     DeclaredEvents, DeclaredIntakeBatch, DeclaredPolls, DeclaredPublishing, DeclaredQuiesce,
     DeclaredValueMapping, DeclaredWait, DriverUrl, ELASTICSEARCH_DATA_STREAM_TIMESTAMP,
@@ -380,11 +384,11 @@ pub use domain_clock::{
     DomainClockState, DomainClockTickObservation, DomainTimeRate, PacedDomainClock,
 };
 pub use domain_memory::{
-    BufferMeasurement, BufferMemory, DomainHoldings, DomainMemory, DomainMemoryLine,
-    DomainUnitHoldings, GraphNodeHoldings, GraphNodeMemory, GraphNodeOnServer, HeldOnServer,
-    LimitedResource, LimitedUse, LiveBranchCount, LiveBranches, MeasuredMemory, MeasuredSum,
-    NodeHoldings, PhysicalHoldings, ServerDomainMemory, Uncounted, UncountedPartitions,
-    UnitHoldings,
+    BufferMeasurement, BufferMemory, BufferOwners, BufferReading, DomainHoldings, DomainMemory,
+    DomainMemoryLine, DomainUnitHoldings, GraphNodeHoldings, GraphNodeMemory, GraphNodeOnServer,
+    HeldOnServer, LimitedResource, LimitedUse, LiveBranchCount, LiveBranches, MeasuredMemory,
+    MeasuredSum, NodeHoldings, PhysicalHoldings, ServerDomainMemory, Uncounted,
+    UncountedPartitions, UnitHoldings,
 };
 pub use domain_stop::{
     DomainStop, DomainStopCause, DomainStopEnding, DomainStopReport, DomainStopping,
@@ -669,13 +673,20 @@ pub use sync_report::{
 };
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};
+pub use unit_move::{
+    EndedMove, EndedMoveUnit, GateOperation, MoveConclusion, MoveId, MoveKind, MovePhase,
+    MoveRecord, MoveStep, MoveWrite, NodeRun, RecordedMove, RecordedMoves, UnitMove,
+};
 pub use unit_placement::{
     DomainPlacement, NodePlacement, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
 };
 pub use user_access::{
-    RestoreUserEntryAction, RestoreUsersSafety, SetUserAccess, UserAccessDecision,
-    decide_restore_users_safety, decide_user_access_change, restore_user_entry_action,
+    DeleteUser, RestoreUserEntryAction, RestoreUsersSafety, SetUserAccess, UserAccessDecision,
+    UserAccountId, UserAccountIdExhausted, UserDeletionDecision, UserDirectoryBootstrap,
+    UserPasswordChangeDecision, decide_restore_users_safety, decide_user_access_change,
+    decide_user_bootstrap, decide_user_deletion, decide_user_password_change,
+    restore_user_entry_action,
 };
 pub use user_inspection::{
     CurrentUserInspection, DescribeUser, REDACTED_USER_PASSWORD_MARKER, ShowCreateUser,

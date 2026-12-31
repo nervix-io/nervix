@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    ClusterNodeIncarnation, GpuUuid, HeldMemoryHolder, HeldMemoryLine, LimitedResource, LimitedUse,
-    Measured, ModelName, NodeMemoryReading, NodeRef, PhysicalHoldings, PhysicalMemoryId, Timestamp,
-    Unit, UnitHoldings,
+    BufferMeasurement, ClusterNodeIncarnation, GpuUuid, HeldMemoryHolder, HeldMemoryLine,
+    LimitedResource, LimitedUse, Measured, ModelName, NodeMemoryReading, NodeRef, PhysicalHoldings,
+    PhysicalMemoryId, Timestamp, Unit, UnitHoldings,
 };
 use nonzero_ext::nonzero;
 
@@ -48,10 +48,7 @@ fn incoming() -> UnitHoldings {
 
 /// The ingestor `events_in`, whose client library keeps one queue, with nothing else in memory.
 fn events_in(queue: BufferMeasurement) -> UnitHoldings {
-    let own_bytes = match queue {
-        BufferMeasurement::Measured { bytes } => bytes,
-        BufferMeasurement::Unknown { .. } => 0,
-    };
+    let own_bytes = queue.bytes().unwrap_or_default();
     in_ram(
         node(ModelKind::Ingestor, "events_in"),
         Unit::SINGLE,
@@ -62,6 +59,16 @@ fn events_in(queue: BufferMeasurement) -> UnitHoldings {
                 entity: "TOPIC".to_owned(),
                 buffer: "receive_queue".to_owned(),
                 measurement: queue,
+                bound: "driver default, a receiver queue of 1000 messages".to_owned(),
+                owners: nervix_models::BufferOwners::Independent {
+                    kind: nervix_models::BufferOwner::TopicPartitionConsumer,
+                    count: Some(2),
+                },
+                limits: vec![nervix_models::BufferLimit {
+                    amount: 1000,
+                    unit: nervix_models::BufferLimitUnit::Messages,
+                    scope: nervix_models::BufferLimitScope::PerOwner,
+                }],
             }],
             ..NodeHoldings::NOTHING
         },
@@ -70,9 +77,7 @@ fn events_in(queue: BufferMeasurement) -> UnitHoldings {
 
 /// A queue whose client library tells no one how many bytes it keeps.
 fn unmeasured_queue() -> BufferMeasurement {
-    BufferMeasurement::Unknown {
-        bounded_by: "driver default, a receiver queue of 1000 messages".to_owned(),
-    }
+    BufferMeasurement::Unknown
 }
 
 /// What the domain holds in the RAM of its server.
@@ -483,6 +488,12 @@ fn an_emitters_buffers_have_families_of_their_own() {
                 entity: "REQUEST".to_owned(),
                 buffer: "response_body".to_owned(),
                 measurement: BufferMeasurement::Measured { bytes: 9 },
+                bound: "set by MAX BODY SIZE".to_owned(),
+                owners: nervix_models::BufferOwners::Independent {
+                    kind: nervix_models::BufferOwner::Operation,
+                    count: None,
+                },
+                limits: Vec::new(),
             }],
             ..NodeHoldings::NOTHING
         },

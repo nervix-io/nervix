@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use meticulous::ResultExt as _;
 use nervix_consensus::{GossipState, Observer};
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, ClusterStatus, DomainName, NodeUnitRef, ScheduledUnit,
-    UnderReplicatedUnit, domain_under_replicated_units,
+    ClusterNodeName, ClusterSchedule, ClusterStatus, DomainName, MoveId, MoveKind, MovePhase,
+    NodeUnitRef, RecordedMoves, ScheduledUnit, UnderReplicatedUnit, domain_under_replicated_units,
 };
 
 use super::{node_rule_observation::NodeRuleAnnotations, session_service::SessionServiceImpl};
@@ -74,9 +74,11 @@ pub(in crate::application) async fn render_cluster_status(
     }
     lines.push(String::new());
     lines.push("[schedule]".to_string());
+    let recorded = consensus.recorded_moves();
     lines.extend(render_cluster_schedule_lines(
         schedule,
         &status.under_replicated_units,
+        &UnitMoves::of(&recorded.moves),
         node_rules,
     ));
     lines.push(String::new());
@@ -180,9 +182,56 @@ fn membership_warnings(
     lines
 }
 
+/// The recorded move each unit takes part in, by domain and unit.
+#[derive(Debug, Default)]
+struct UnitMoves(BTreeMap<DomainName, BTreeMap<NodeUnitRef, UnitMoveFields>>);
+
+/// What a unit's line shows of the recorded move it takes part in.
+#[derive(Debug, Clone, Copy)]
+struct UnitMoveFields {
+    id: MoveId,
+    kind: MoveKind,
+    phase: MovePhase,
+}
+
+impl UnitMoves {
+    fn of(recorded: &RecordedMoves) -> Self {
+        let mut moves = Self::default();
+        for (id, record) in recorded.iter() {
+            let domain = moves.0.entry(record.domain.clone()).or_default();
+            for (unit, unit_move) in &record.units {
+                domain.insert(
+                    unit.clone(),
+                    UnitMoveFields {
+                        id: *id,
+                        kind: unit_move.kind,
+                        phase: record.phase,
+                    },
+                );
+            }
+        }
+        moves
+    }
+
+    /// The fields of the move `unit` of `domain` takes part in, or nothing when it takes part in
+    /// none.
+    fn fields(&self, domain: &DomainName, unit: &NodeUnitRef) -> String {
+        let Some(fields) = self.0.get(domain).and_then(|units| units.get(unit)) else {
+            return String::new();
+        };
+        format!(
+            " move={} move_kind={} move_phase={}",
+            fields.id,
+            fields.kind.as_ref(),
+            fields.phase.as_ref()
+        )
+    }
+}
+
 fn render_cluster_schedule_lines(
     schedule: &ClusterSchedule,
     under_replicated: &[UnderReplicatedUnit],
+    moves: &UnitMoves,
     node_rules: &NodeRuleAnnotations,
 ) -> Vec<String> {
     if schedule.domains.is_empty() {
@@ -235,7 +284,7 @@ fn render_cluster_schedule_lines(
                     None => String::new(),
                 };
                 lines.push(format!(
-                    "- domain={} kind={} name={}{} owner={owner} replicas={}{}{}{}",
+                    "- domain={} kind={} name={}{} owner={owner} replicas={}{}{}{}{}",
                     domain.as_str(),
                     node.kind().as_str(),
                     node.identifier.as_str(),
@@ -243,6 +292,7 @@ fn render_cluster_schedule_lines(
                     format_schedule_status_replicas(placement),
                     requested,
                     format_ownership_transition(placement),
+                    moves.fields(domain, &unit_ref),
                     node_rules.fields(domain, &unit_ref)
                 ));
             }
@@ -558,9 +608,14 @@ mod tests {
         let mut schedule = ClusterSchedule::default();
         schedule.domains.insert(domain, scheduled);
 
+        let no_moves = UnitMoves::of(&RecordedMoves::default());
         let under_one = under_replicated_units(&schedule, 1);
-        let lines_one =
-            render_cluster_schedule_lines(&schedule, &under_one, &NodeRuleAnnotations::default());
+        let lines_one = render_cluster_schedule_lines(
+            &schedule,
+            &under_one,
+            &no_moves,
+            &NodeRuleAnnotations::default(),
+        );
         assert_eq!(
             lines_one,
             vec![
@@ -572,8 +627,12 @@ mod tests {
         );
 
         let under_two = under_replicated_units(&schedule, 2);
-        let lines_two =
-            render_cluster_schedule_lines(&schedule, &under_two, &NodeRuleAnnotations::default());
+        let lines_two = render_cluster_schedule_lines(
+            &schedule,
+            &under_two,
+            &no_moves,
+            &NodeRuleAnnotations::default(),
+        );
         assert_eq!(
             lines_two,
             vec![

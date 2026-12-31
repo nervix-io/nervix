@@ -204,30 +204,42 @@ pub const ELASTICSEARCH_ERROR_TYPES: ExternalCodeDeclaration = ExternalCodeDecla
 
 const BULK_REQUEST_BUFFER: DeclaredBuffer = DeclaredBuffer {
     name: BufferName::new("bulk_request"),
+    owner: crate::BufferOwner::Operation,
     counting: BufferCounting::WithHolder,
     holds: "one encoded bulk request and its document positions",
     bound: BufferBound::Bounded {
-        capacity: BufferCapacity::Setting("BATCH MAX SIZE and BATCH MAX MESSAGES"),
+        capacity: BufferCapacity::Within {
+            capacity: &BufferCapacity::BatchBytes(crate::BufferLimitScope::PerRequest),
+            enclosing: &BufferCapacity::BatchMessages(crate::BufferLimitScope::PerRequest),
+        },
         overflow: BufferOverflow::RefuseOversized,
     },
 };
 
 const BULK_REPLY_BUFFER: DeclaredBuffer = DeclaredBuffer {
     name: BufferName::new("bulk_reply"),
+    owner: crate::BufferOwner::Operation,
     counting: BufferCounting::WithHolder,
     holds: "one bulk reply and its checked item results",
     bound: BufferBound::Bounded {
-        capacity: BufferCapacity::Bytes(MAX_BULK_REPLY_BYTES),
+        capacity: BufferCapacity::Scoped {
+            capacity: &BufferCapacity::Bytes(MAX_BULK_REPLY_BYTES),
+            scope: crate::BufferLimitScope::PerResponse,
+        },
         overflow: BufferOverflow::FailPublish,
     },
 };
 
 const INDEX_METADATA_BUFFER: DeclaredBuffer = DeclaredBuffer {
     name: BufferName::new("index_metadata"),
+    owner: crate::BufferOwner::Operation,
     counting: BufferCounting::WithHolder,
     holds: "one index metadata reply",
     bound: BufferBound::Bounded {
-        capacity: BufferCapacity::Bytes(MAX_INDEX_METADATA_BYTES),
+        capacity: BufferCapacity::Scoped {
+            capacity: &BufferCapacity::Bytes(MAX_INDEX_METADATA_BYTES),
+            scope: crate::BufferLimitScope::PerResponse,
+        },
         overflow: BufferOverflow::FailPublish,
     },
 };
@@ -271,11 +283,15 @@ const DATA_STREAM_BOUNDS: DeclaredBounds = DeclaredBounds {
         INDEX_METADATA_BUFFER,
         DeclaredBuffer {
             name: BufferName::new("stream_metadata"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::WithHolder,
             holds: "one data stream metadata reply, also while checking a bulk reply across \
                     rollover",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Bytes(MAX_INDEX_METADATA_BYTES),
+                capacity: BufferCapacity::Scoped {
+                    capacity: &BufferCapacity::Bytes(MAX_INDEX_METADATA_BYTES),
+                    scope: crate::BufferLimitScope::PerResponse,
+                },
                 overflow: BufferOverflow::FailPublish,
             },
         },

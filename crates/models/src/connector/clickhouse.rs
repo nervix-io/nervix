@@ -248,6 +248,7 @@ pub const CLICKHOUSE_REQUEST_ENTITY_TOO_LARGE: &str = "413 Request Entity Too La
 const CLICKHOUSE_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
         name: BufferName::new("encoded_rows"),
+        owner: crate::BufferOwner::Operation,
         counting: BufferCounting::Unknown,
         holds: "the rows of one write, encoded whole in the insert's format before the first \
                 insert that carries them is sent",

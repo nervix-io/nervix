@@ -68,6 +68,7 @@ const EXPECTED_RECORDS: [&str; 65] = [
     "CommandExecutionRecords::retry_fence",
     "CommandExecutionState::Applying",
     "CommandExecutionState::domain_mutations",
+    "CommandExecutionState::ended_moves",
     "CommandExecutionState::Finished",
     "CommandExecutionState::Expired",
     "CommandExecutionEffect::AlterCluster",
@@ -82,7 +83,6 @@ const EXPECTED_RECORDS: [&str; 65] = [
     "CommandExecutionEffect::ResolveOperation::outcome",
     "CommandExecutionEffect::StartDomain",
     "CommandExecutionEffect::StartDomain::started_at",
-    "CommandExecutionEffect::CreateUser",
     "CommandExecutionEffect::ActivateLicense",
     "CommandExecutionEffect::RotateLicenseClusterKey",
     "CommandExecutionEffect::ReleaseLicense",
@@ -232,11 +232,15 @@ impl RecordWalk {
             CommandExecutionState::Applying {
                 effect,
                 domain_mutations,
+                ended_moves,
                 ..
             } => {
                 self.see("CommandExecutionState::Applying");
                 if !domain_mutations.is_empty() {
                     self.see("CommandExecutionState::domain_mutations");
+                }
+                if !ended_moves.is_empty() {
+                    self.see("CommandExecutionState::ended_moves");
                 }
                 self.effect(effect);
             }
@@ -303,13 +307,16 @@ impl RecordWalk {
                 self.see("CommandExecutionEffect::ReleaseLicense")
             }
             CommandExecutionEffect::CreateUser { .. } => {
-                self.see("CommandExecutionEffect::CreateUser");
+                panic!("a user creation records its finished outcome during admission");
             }
             CommandExecutionEffect::SetUserPassword { .. } => {
                 panic!("a password replacement records its finished outcome during admission");
             }
             CommandExecutionEffect::SetUserAccess { .. } => {
                 panic!("a user access change records its finished outcome during admission");
+            }
+            CommandExecutionEffect::DeleteUser { .. } => {
+                panic!("a user deletion records its finished outcome during admission");
             }
             CommandExecutionEffect::DropNode { .. } => self.see("CommandExecutionEffect::DropNode"),
             CommandExecutionEffect::RotateContinuationSecret { rotated } => {

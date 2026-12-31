@@ -178,7 +178,8 @@ impl PrometheusQueryIngestor {
 const QUERY_INTAKE_BATCH: DeclaredIntakeBatch = DeclaredIntakeBatch {
     holds: "samples the host takes in as one intake batch",
     messages: 1024,
-    unit: "samples",
+    unit: crate::BufferLimitUnit::Samples,
+    unit_text: "samples",
 };
 
 /// The buffer that holds the answer of one query.
@@ -190,10 +191,11 @@ const PROMETHEUS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
             name: PROMETHEUS_QUERY_RESPONSE,
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Measured,
             holds: "the query response",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("MAX BODY SIZE"),
+                capacity: BufferCapacity::ResponseBody("MAX BODY SIZE"),
                 overflow: BufferOverflow::FailPoll,
             },
         },

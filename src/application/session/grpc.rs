@@ -208,6 +208,7 @@ impl StreamingService<VerifiedFrame<ClientFrame>> for Exchange {
             let authenticated = PresentedCall::of(&request)
                 .authenticate(&service, request.metadata())
                 .await?;
+            let account_id = authenticated.account_id();
             let user = authenticated.user().clone();
             let revision = authenticated.revision();
             let (failure_sender, failure) = oneshot::channel();
@@ -230,7 +231,9 @@ impl StreamingService<VerifiedFrame<ClientFrame>> for Exchange {
             service.inner.service_tasks.spawn(async move {
                 session_service
                     .run_session(
-                        user,
+                        crate::application::subscription::SessionSubscriptions::for_user(
+                            account_id, user,
+                        ),
                         SessionTransport::Grpc,
                         limits,
                         inbound,
@@ -410,13 +413,13 @@ impl ServerStreamingService<VerifiedFrame<BackupDownloadRequestFrame>> for Downl
             let authenticated = PresentedCall::of(&request)
                 .authenticate(&service, request.metadata())
                 .await?;
-            let user = authenticated.user().clone();
+            let owner = authenticated.account_id();
             let revocation = async move { authenticated.revoked().await };
             let mut revoked = Box::pin(revocation);
             let frames = nervix_primitives::select! {
                 biased;
                 _ = revoked.as_mut() => return Err(authentication::revoked()),
-                frames = service.serve_backup_download(user, request.get_ref(), limits) => frames,
+                frames = service.serve_backup_download(owner, request.get_ref(), limits) => frames,
             }
             .map_err(|error| {
                 Status::internal(format!(

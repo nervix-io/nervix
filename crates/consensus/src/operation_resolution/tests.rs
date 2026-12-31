@@ -1,9 +1,7 @@
 use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{
-    DomainStatus, OperatorStopRequest, StopDomain, StopRequest, Timestamp, UserName,
-};
+use nervix_models::{DomainStatus, OperatorStopRequest, StopDomain, StopRequest, Timestamp};
 
 use super::*;
 use crate::{CommandExecution, CommandExecutionAdmissionPolicy, apply_consensus_command};
@@ -19,7 +17,7 @@ fn domain() -> DomainName {
 fn record(state: &mut StateMachineData, command: &str, effect: CommandExecutionEffect) {
     let execution = CommandExecution::applying(
         reference(command),
-        UserName::parse("operator").assured("the literal follows the name rule"),
+        nervix_models::UserAccountId::FIRST,
         None,
         [0; 32],
         Timestamp::from_unix_nanos(1),
