@@ -637,12 +637,16 @@ fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
 
         let mut arrived = false;
         let mut told_to_forget = false;
-        while !told_to_forget || !arrived {
-            if arrived {
-                unit.look_at(&key);
+        let mut ran = false;
+        while !told_to_forget || !arrived || !ran {
+            if arrived && !ran {
+                ran = unit.look_at(&key);
             }
             unit.assert_unnamed_input_waits();
             unit.store_owed();
+            if told_to_forget && arrived && ran {
+                break;
+            }
             let report = nervix_primitives::select! {
                 biased;
                 saved = unit.save.until_ended(), if unit.save.runs() => {
@@ -711,8 +715,7 @@ fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
                 _ => panic!("the model sends the unit only offers and reports"),
             }
         }
-        // The holder forgot the key, so nothing keeps its record from its branch any more.
-        unit.look_at(&key);
+        // The holder forgot the key and its claimed record was admitted, so it runs to completion.
         unit.assert_ran(&key, 1).await;
         unit.stop().await;
     });

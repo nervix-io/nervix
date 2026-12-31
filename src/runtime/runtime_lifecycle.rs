@@ -1411,7 +1411,7 @@ impl Runtime {
         wait: TaskStopWait,
     ) {
         let mut relays = relays.iter().collect::<Vec<_>>();
-        relays.sort_by(|(left, _), (right, _)| left.cmp(right));
+        relays.sort_by_key(|(left, _)| *left);
         for (relay, services) in relays {
             nervix_primitives::task::consume_budget().await;
             let finished = wait

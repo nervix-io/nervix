@@ -512,6 +512,51 @@ async fn then_cluster_metric_stays_at_most(
     ));
 }
 
+/// Waits until `relay`'s `partition` has either received 2 messages (when a remote reader's
+/// forwarder took the first batch out of the owner's 1-batch place so the second entered too) or
+/// received 1 message while a sender waits for room (when the reader is on the owner's node so the
+/// first batch still holds that place). Either proves the second record has left its ingestor.
+#[then(
+    expr = "within {string} relay {string} partition {int} has received 2 messages or has \
+            received 1 with a sender waiting for room"
+)]
+async fn then_relay_partition_received_two_or_one_waiting_for_room(
+    world: &mut ScenarioWorld,
+    duration: String,
+    relay: String,
+    partition: u32,
+) {
+    let deadline = deadline_after(step_duration(&duration));
+    let received_labels = vec![
+        format!("domain=\"{}\"", world.domain),
+        "target_kind=\"RELAY\"".to_owned(),
+        format!("target=\"{relay}\""),
+        "direction=\"received\"".to_owned(),
+        format!("partition=\"{partition}\""),
+    ];
+    let waiting_labels = vec!["holder=\"waiting_for_room\"".to_owned()];
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let received = cluster_total(world, "nervix_messages_total", &received_labels).await;
+        let waiting =
+            cluster_total(world, "nervix_held_memory_by_holder_bytes", &waiting_labels).await;
+        if received >= 2.0 || (received >= 1.0 && waiting >= 1.0) {
+            append_cucumber_log_line(&format!(
+                "relay '{relay}' partition {partition} left ingestor: received={received}, \
+                 waiting_for_room_bytes={waiting}"
+            ));
+            return;
+        }
+        assert!(
+            deadline > Instant::now(),
+            "relay '{relay}' partition {partition} neither received 2 messages nor received 1 \
+             with a sender waiting for room within {duration}: received={received}, \
+             waiting_for_room_bytes={waiting}"
+        );
+        sleep(POLL).await;
+    }
+}
+
 /// What the active session knows of the records of `sender` that `subscription` had to deliver.
 struct SubscriptionAccount {
     delivered: Arrivals,

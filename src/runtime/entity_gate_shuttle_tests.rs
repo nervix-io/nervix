@@ -24,7 +24,7 @@ use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
     AckMode, ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
     EntityGateTargets, GateOperation, ModelKind, ModelName, MoveId, MoveStep, NodeRef, NodeUnitRef,
-    ParseAsType, RelayName, Unit,
+    RelayName, Unit,
 };
 use nervix_primitives::{
     collections::DashMap,

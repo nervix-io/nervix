@@ -223,8 +223,12 @@ impl Executor {
         let mut job = job;
         loop {
             nervix_primitives::task::consume_budget().await;
-            // A sum past what the integer holds is larger than any class, which refuses it.
-            let both = kept.saturating_add(charge);
+            let both = nervix_primitives::expect_lint!(
+                nervix::clamped_arithmetic,
+                "a sum past what u64 holds is asked for as the largest share, which no class \
+                 grants",
+                kept.saturating_add(charge)
+            );
             let reserved = match longest_wait {
                 Some(longest) if both > longest => self.try_reserve(memory, both),
                 Some(_) | None => self.reserve(memory, both).await,
