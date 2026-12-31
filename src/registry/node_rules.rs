@@ -872,6 +872,27 @@ impl crate::registry::graph::ActiveGraph {
 }
 
 impl crate::registry::graph::ActiveGraph {
+    /// The nodes among `records` each runtime node a winning `REQUIRE` rule constrains may
+    /// hold an assignment on. A runtime node absent from the map is unconstrained.
+    pub(crate) fn node_rule_admitted(
+        &self,
+        domain: &DomainName,
+        records: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
+    ) -> Result<BTreeMap<NodeRef, BTreeSet<ClusterNodeName>>, Report<RegistryError>> {
+        let rules = self.placement.node_rules();
+        if rules.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let matches = rules.evaluate(domain, records)?;
+        let mut admitted = BTreeMap::new();
+        for node in rules.ladders.keys() {
+            if let Some(nodes) = rules.admitted(&matches, node) {
+                admitted.insert(node.clone(), nodes);
+            }
+        }
+        Ok(admitted)
+    }
+
     /// The nodes among `schedulable` each runtime node a winning `REQUIRE` rule constrains may
     /// move to, judged by `records`. A runtime node absent from the map may move to any of them.
     pub(crate) fn node_rule_targets(

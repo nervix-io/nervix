@@ -259,6 +259,7 @@ impl<'a> StandingUnits<'a> {
         owner: &ClusterNodeName,
         ranked: &[ClusterNodeName],
         slots: usize,
+        admitted: Option<&BTreeSet<ClusterNodeName>>,
     ) -> Vec<ClusterNodeName> {
         let kept = match self.scheduled(unit) {
             Some(unit) => unit.assigned_nodes.as_slice(),
@@ -270,7 +271,13 @@ impl<'a> StandingUnits<'a> {
         {
             beside = servers;
         }
-        let live = kept.iter().filter(|node| self.live_nodes.contains(node));
+        let live = kept.iter().filter(|node| {
+            let is_admitted = match admitted {
+                Some(admitted) => admitted.contains(*node),
+                None => true,
+            };
+            self.live_nodes.contains(node) && is_admitted
+        });
         let mut assigned = vec![owner.clone()];
         for node in live.chain(beside).chain(ranked) {
             // The assignment never holds more names than the cluster has servers.

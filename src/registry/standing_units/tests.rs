@@ -400,7 +400,7 @@ fn a_unit_keeps_its_live_copies_and_takes_the_best_servers_for_those_it_lacks() 
         );
         let owner = standing.owner(&first_seen)?.clone();
         let ranked = [server("node-1"), server("node-3"), server("node-4")];
-        Some(standing.assignment(&first_seen, &owner, &ranked, slots))
+        Some(standing.assignment(&first_seen, &owner, &ranked, slots, None))
     };
     let on = |names: &[&str]| Some(names.iter().map(|name| server(name)).collect::<Vec<_>>());
     let all = ["node-1", "node-2", "node-3", "node-4"];
@@ -470,7 +470,7 @@ fn a_member_that_a_group_gains_gets_its_copy_where_the_others_have_theirs() {
             .owner(unit)
             .unwrap_or_else(|| panic!("{unit:?} has the server of its group"));
         assert_eq!(*owner, server("node-3"));
-        standing.assignment(unit, owner, &ranked, 2)
+        standing.assignment(unit, owner, &ranked, 2, None)
     };
     let together = [server("node-3"), server("node-2")];
     let every = ["node-1", "node-2", "node-3", "node-4"];

@@ -16,7 +16,10 @@
     )
 )]
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use ahash::HashSet;
 use error_stack::{Report, ResultExt as _};
@@ -30,9 +33,9 @@ use nervix_interconnect::{
     StoppingNodeUnmoved,
 };
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeName, DomainName, DomainPlacement, NodePlacement, NodeUnitRef,
-    PlacementGroup, QuiesceLevel, ScheduledDomain, ScheduledNode, ScheduledUnit, StopCut,
-    StopCutReason, Unit,
+    ClusterNodeIdentity, ClusterNodeName, DomainName, DomainPlacement, NodePlacement, NodeRef,
+    NodeUnitRef, PlacementGroup, QuiesceLevel, ScheduledDomain, ScheduledNode, ScheduledUnit,
+    StopCut, StopCutReason, Unit,
 };
 use nervix_primitives::time::{Instant, sleep};
 use tracing::{debug, info, warn};
@@ -45,8 +48,8 @@ use super::{
     model_mutation::{command_error, command_ok, quiesce_level_message},
     ownership_handoff::{
         AssignmentRelocation, DrainMove, PlannedMoveCommit, PlannedOwnershipHandoff,
-        format_planned_ownership_move, mark_complete_ownership_transitions, planned_move_change,
-        planned_ownership_moves,
+        RelocationTargets, format_planned_ownership_move, mark_complete_ownership_transitions,
+        planned_move_change, planned_ownership_moves,
     },
     placement_groups::PlacementGroupIndex,
     schedule_planning::DomainSchedulePlanningSnapshot,
@@ -313,10 +316,22 @@ impl SessionServiceImpl {
                     return command_error(format!("cannot resolve domain '{domain}': {error:#}"));
                 }
             };
+            let schedulable_set = cluster_nodes.iter().cloned().collect::<BTreeSet<_>>();
+            let targets =
+                match UnitTargets::of_graph(&graph, &domain, planning.records(), schedulable_set) {
+                    Ok(targets) => targets,
+                    Err(error) => {
+                        return command_error(format!(
+                            "cannot judge node rules for domain '{}': {error:#}",
+                            domain.as_str()
+                        ));
+                    }
+                };
             Self::merge_existing_schedule_data(
                 &mut schedule,
                 inputs.scheduled(),
                 preservable_nodes,
+                &targets,
             );
             let change = inputs.placement_change(Some(&schedule));
             if let Err(error) = self.validate_domain_reads(&change.reads) {
@@ -1748,13 +1763,18 @@ impl SessionServiceImpl {
                 }
             }
             if runs_on_drained_node {
+                let group_targets = targets.of_members(&group.members);
                 return Self::relocate_placement_group_assignment(
                     scheduled,
                     desired,
                     group,
                     node_id,
                     live_nodes,
-                    &targets.of_members(&group.members),
+                    RelocationTargets {
+                        nodes: &group_targets,
+                        former_owner_admitted: targets
+                            .admits_group_replica(&group.members, node_id),
+                    },
                     AssignmentRelocation::Planned,
                 );
             }
@@ -1820,7 +1840,10 @@ impl SessionServiceImpl {
                     Some(desired_unit),
                     node_id,
                     live_nodes,
-                    targets.of_node(&identity),
+                    RelocationTargets {
+                        nodes: targets.of_node(&identity),
+                        former_owner_admitted: targets.admits_replica(&identity, node_id),
+                    },
                     AssignmentRelocation::Planned,
                 );
             }
@@ -1888,9 +1911,10 @@ impl SessionServiceImpl {
         group: &PlacementGroup,
         unavailable_node_id: &ClusterNodeName,
         live_nodes: &BTreeSet<ClusterNodeName>,
-        target_nodes: &BTreeSet<ClusterNodeName>,
+        targets: RelocationTargets<'_>,
         relocation: AssignmentRelocation,
     ) -> Option<DrainMove> {
+        let target_nodes = targets.nodes;
         let current_nodes = group
             .members
             .iter()
@@ -1985,7 +2009,7 @@ impl SessionServiceImpl {
                 &target,
                 unavailable_node_id,
                 live_nodes,
-                target_nodes,
+                targets,
                 slots,
                 desired_unit
                     .assigned_nodes
@@ -2053,9 +2077,10 @@ impl SessionServiceImpl {
         desired_unit: Option<&ScheduledUnit>,
         unavailable_node_id: &ClusterNodeName,
         live_nodes: &BTreeSet<ClusterNodeName>,
-        target_nodes: &BTreeSet<ClusterNodeName>,
+        targets: RelocationTargets<'_>,
         relocation: AssignmentRelocation,
     ) -> Option<DrainMove> {
+        let target_nodes = targets.nodes;
         let MovableUnit {
             node,
             placement,
@@ -2138,7 +2163,7 @@ impl SessionServiceImpl {
             &target,
             unavailable_node_id,
             live_nodes,
-            target_nodes,
+            targets,
             assignment_slots,
             ordered_candidates,
         );
@@ -2249,13 +2274,18 @@ impl SessionServiceImpl {
                 Some(_) | None => unavailable_assignment,
             };
             let desired_group = desired_groups.find(&group.members).unwrap_or(&group);
+            let group_targets = targets.of_members(&group.members);
             if let Some(failover_move) = Self::relocate_placement_group_assignment(
                 scheduled,
                 desired,
                 desired_group,
                 &unavailable_node_id,
                 live_nodes,
-                &targets.of_members(&group.members),
+                RelocationTargets {
+                    nodes: &group_targets,
+                    former_owner_admitted: targets
+                        .admits_group_replica(&group.members, &unavailable_node_id),
+                },
                 AssignmentRelocation::Failure,
             ) {
                 moves.push(failover_move);
@@ -2300,7 +2330,11 @@ impl SessionServiceImpl {
                         desired.placement.unit(&member),
                         &unavailable_node_id,
                         live_nodes,
-                        unit_targets,
+                        RelocationTargets {
+                            nodes: unit_targets,
+                            former_owner_admitted: targets
+                                .admits_replica(identity, &unavailable_node_id),
+                        },
                         AssignmentRelocation::Failure,
                     ) {
                         moves.push(failover_move);
@@ -2316,11 +2350,13 @@ impl SessionServiceImpl {
         scheduled: &mut ScheduledDomain,
         existing: Option<&ScheduledDomain>,
         live_node_ids: &[ClusterNodeName],
+        targets: &UnitTargets,
     ) {
         Self::merge_existing_schedule_data_with_lost_owners(
             scheduled,
             existing,
             live_node_ids,
+            targets,
             LostOwnerPolicy::Relocate,
         );
     }
@@ -2329,11 +2365,13 @@ impl SessionServiceImpl {
         scheduled: &mut ScheduledDomain,
         existing: Option<&ScheduledDomain>,
         live_node_ids: &[ClusterNodeName],
+        targets: &UnitTargets,
     ) {
         Self::merge_existing_schedule_data_with_lost_owners(
             scheduled,
             existing,
             live_node_ids,
+            targets,
             LostOwnerPolicy::LeaveToFailover,
         );
     }
@@ -2342,6 +2380,7 @@ impl SessionServiceImpl {
         scheduled: &mut ScheduledDomain,
         existing: Option<&ScheduledDomain>,
         live_node_ids: &[ClusterNodeName],
+        targets: &UnitTargets,
         lost_owners: LostOwnerPolicy,
     ) {
         assign_server_listener_nodes(scheduled, live_node_ids);
@@ -2374,6 +2413,18 @@ impl SessionServiceImpl {
             let Some(primary) =
                 common_live_group_primary(members, &existing.placement, &live_node_ids)
             else {
+                for member in members {
+                    if let Some(desired_unit) = placement.unit_mut(member) {
+                        let primary = desired_unit.primary_node.clone();
+                        let assigned = std::mem::take(&mut desired_unit.assigned_nodes);
+                        desired_unit.assigned_nodes = targets.retain_group_replicas(
+                            members,
+                            primary.as_ref(),
+                            assigned,
+                            &live_node_ids,
+                        );
+                    }
+                }
                 continue;
             };
             for member in members {
@@ -2386,7 +2437,10 @@ impl SessionServiceImpl {
                 let candidates = existing_unit
                     .assigned_nodes
                     .iter()
-                    .chain(&desired_unit.assigned_nodes);
+                    .chain(&desired_unit.assigned_nodes)
+                    .filter(|node_id| {
+                        *node_id != &primary && targets.admits_group_replica(members, node_id)
+                    });
                 let assigned_nodes = Self::fill_assignment(
                     vec![primary.clone()],
                     Self::assignment_slots(existing_unit, desired_unit),
@@ -2431,6 +2485,7 @@ impl SessionServiceImpl {
                     desired_placement.unit(*unit),
                     existing_unit,
                     &live_node_ids,
+                    targets,
                     leave_lost_owner,
                 );
             }
@@ -2484,15 +2539,17 @@ impl SessionServiceImpl {
     }
 
     /// Keeps where `existing_unit`, the committed placement of `movable`, already placed it while
-    /// every node it is assigned to is live, and only gives it the replicas it lacks on nodes
-    /// where `desired_unit` is placed. Otherwise moves it off each unavailable node towards where
-    /// `desired_unit` is placed, unless `leave_lost_owner` reserves a lost owner's unit for
-    /// failover without starting a new guest-state lifetime.
+    /// every node it is assigned to is live, dropping any live replica a winning `REQUIRE` rule
+    /// does not admit and filling lacking replicas from admitted nodes of `desired_unit`. Otherwise
+    /// moves it off each unavailable node towards admitted targets of `desired_unit`, unless
+    /// `leave_lost_owner` reserves a lost owner's unit for failover without starting a new
+    /// guest-state lifetime.
     fn keep_existing_unit_assignment(
         movable: MovableUnit<'_>,
         desired_unit: Option<&ScheduledUnit>,
         existing_unit: &ScheduledUnit,
         live_node_ids: &BTreeSet<ClusterNodeName>,
+        targets: &UnitTargets,
         leave_lost_owner: bool,
     ) {
         let MovableUnit {
@@ -2503,6 +2560,8 @@ impl SessionServiceImpl {
         if existing_unit.assigned_nodes.is_empty() {
             return;
         }
+        let identity = node.identity();
+        let unit_targets = targets.of_node(&identity);
         let existing_primary_node = existing_unit.primary_node.clone();
         let existing_assigned_nodes = existing_unit.assigned_nodes.clone();
         if leave_lost_owner
@@ -2510,21 +2569,36 @@ impl SessionServiceImpl {
                 .as_ref()
                 .is_some_and(|owner| !live_node_ids.contains(owner))
         {
-            placement.place_unit(unit, existing_primary_node, existing_assigned_nodes);
+            let retained = targets.retain_unit_replicas(
+                &identity,
+                existing_primary_node.as_ref(),
+                existing_assigned_nodes,
+                live_node_ids,
+            );
+            placement.place_unit(unit, existing_primary_node, retained);
             return;
         }
         let every_assigned_node_is_live = existing_assigned_nodes
             .iter()
             .all(|node_id| live_node_ids.contains(node_id));
         if every_assigned_node_is_live {
+            let retained = targets.retain_unit_replicas(
+                &identity,
+                existing_primary_node.as_ref(),
+                existing_assigned_nodes,
+                live_node_ids,
+            );
             let assigned_nodes = match desired_unit {
                 Some(desired_unit) => Self::fill_assignment(
-                    existing_assigned_nodes,
+                    retained,
                     Self::assignment_slots(existing_unit, desired_unit),
-                    &desired_unit.assigned_nodes,
+                    desired_unit
+                        .assigned_nodes
+                        .iter()
+                        .filter(|node_id| targets.admits_replica(&identity, node_id)),
                     live_node_ids,
                 ),
-                None => existing_assigned_nodes,
+                None => retained,
             };
             placement.place_unit(unit, existing_primary_node, assigned_nodes);
             return;
@@ -2534,7 +2608,9 @@ impl SessionServiceImpl {
             Some(desired_unit) => desired_unit
                 .assigned_nodes
                 .iter()
-                .filter(|node_id| live_node_ids.contains(*node_id))
+                .filter(|node_id| {
+                    live_node_ids.contains(*node_id) && unit_targets.contains(*node_id)
+                })
                 .cloned()
                 .collect::<BTreeSet<_>>(),
             None => BTreeSet::new(),
@@ -2563,7 +2639,10 @@ impl SessionServiceImpl {
                 desired_unit,
                 &unavailable_node_id,
                 live_node_ids,
-                &target_nodes,
+                RelocationTargets {
+                    nodes: &target_nodes,
+                    former_owner_admitted: targets.admits_replica(&identity, &unavailable_node_id),
+                },
                 AssignmentRelocation::Failure,
             )
             .is_some()
@@ -2572,7 +2651,13 @@ impl SessionServiceImpl {
             }
         }
         if !relocated {
-            placement.place_unit(unit, desired_primary_node, desired_assigned_nodes);
+            let retained = targets.retain_unit_replicas(
+                &identity,
+                desired_primary_node.as_ref(),
+                desired_assigned_nodes,
+                live_node_ids,
+            );
+            placement.place_unit(unit, desired_primary_node, retained);
         }
     }
 
@@ -2593,10 +2678,13 @@ enum LostOwnerPolicy {
 }
 
 /// The cluster nodes a unit may move to on a failover or a drain: every schedulable node, narrowed
-/// for each runtime node a node rule constrains to the ones its winning requirements admit.
+/// for each runtime node a node rule constrains to the ones its winning requirements admit,
+/// together with all nodes (including cordoned ones) whose records satisfy those requirements for
+/// retaining existing replicas.
 pub(in crate::application) struct UnitTargets {
     schedulable: BTreeSet<ClusterNodeName>,
-    constrained: std::collections::BTreeMap<nervix_models::NodeRef, BTreeSet<ClusterNodeName>>,
+    constrained: BTreeMap<NodeRef, BTreeSet<ClusterNodeName>>,
+    admitted: BTreeMap<NodeRef, BTreeSet<ClusterNodeName>>,
 }
 
 impl UnitTargets {
@@ -2604,7 +2692,8 @@ impl UnitTargets {
     pub(in crate::application) fn unconstrained(schedulable: BTreeSet<ClusterNodeName>) -> Self {
         Self {
             schedulable,
-            constrained: std::collections::BTreeMap::new(),
+            constrained: BTreeMap::new(),
+            admitted: BTreeMap::new(),
         }
     }
 
@@ -2612,13 +2701,24 @@ impl UnitTargets {
     pub(in crate::application) fn of_graph(
         graph: &crate::registry::ActiveGraph,
         domain: &DomainName,
-        records: &std::collections::BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord>,
+        records: &BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord>,
         schedulable: BTreeSet<ClusterNodeName>,
     ) -> error_stack::Result<Self, crate::registry::RegistryError> {
-        let constrained = graph.node_rule_targets(domain, records, &schedulable)?;
+        let admitted = graph.node_rule_admitted(domain, records)?;
+        let mut constrained = BTreeMap::new();
+        for (node, nodes) in &admitted {
+            let mut eligible = BTreeSet::new();
+            for candidate in nodes {
+                if schedulable.contains(candidate) {
+                    eligible.insert(candidate.clone());
+                }
+            }
+            constrained.insert(node.clone(), eligible);
+        }
         Ok(Self {
             schedulable,
             constrained,
+            admitted,
         })
     }
 
@@ -2627,10 +2727,7 @@ impl UnitTargets {
     }
 
     /// Where a unit of `node` may move.
-    pub(in crate::application) fn of_node(
-        &self,
-        node: &nervix_models::NodeRef,
-    ) -> &BTreeSet<ClusterNodeName> {
+    pub(in crate::application) fn of_node(&self, node: &NodeRef) -> &BTreeSet<ClusterNodeName> {
         match self.constrained.get(node) {
             Some(admitted) => admitted,
             None => &self.schedulable,
@@ -2648,6 +2745,83 @@ impl UnitTargets {
             targets.retain(|node| admitted.contains(node));
         }
         targets
+    }
+
+    /// Whether `candidate` satisfies every winning `REQUIRE` rule of `node`.
+    pub(in crate::application) fn admits_replica(
+        &self,
+        node: &NodeRef,
+        candidate: &ClusterNodeName,
+    ) -> bool {
+        match self.admitted.get(node) {
+            Some(admitted) => admitted.contains(candidate),
+            None => true,
+        }
+    }
+
+    /// Whether `candidate` satisfies every winning `REQUIRE` rule of every member in `members`.
+    pub(in crate::application) fn admits_group_replica(
+        &self,
+        members: &[NodeUnitRef],
+        candidate: &ClusterNodeName,
+    ) -> bool {
+        members
+            .iter()
+            .all(|member| self.admits_replica(&member.node, candidate))
+    }
+
+    /// Whether `candidate` satisfies every winning `REQUIRE` rule applicable to `member`,
+    /// including every sibling in its hard colocation group if it belongs to one.
+    pub(in crate::application) fn admits_member_replica(
+        &self,
+        placement_groups: &[PlacementGroup],
+        member: &NodeUnitRef,
+        candidate: &ClusterNodeName,
+    ) -> bool {
+        for group in placement_groups {
+            if group.members.contains(member) {
+                return self.admits_group_replica(&group.members, candidate);
+            }
+        }
+        self.admits_replica(&member.node, candidate)
+    }
+
+    /// Keeps `primary` and any replica that is either offline or admitted by `node`'s winning
+    /// `REQUIRE` rules, dropping live replicas on forbidden servers.
+    fn retain_unit_replicas(
+        &self,
+        node: &NodeRef,
+        primary: Option<&ClusterNodeName>,
+        assigned_nodes: Vec<ClusterNodeName>,
+        live_node_ids: &BTreeSet<ClusterNodeName>,
+    ) -> Vec<ClusterNodeName> {
+        assigned_nodes
+            .into_iter()
+            .filter(|node_id| {
+                primary == Some(node_id)
+                    || !live_node_ids.contains(node_id)
+                    || self.admits_replica(node, node_id)
+            })
+            .collect()
+    }
+
+    /// Keeps `primary` and any replica that is either offline or admitted by every member's
+    /// winning `REQUIRE` rules, dropping live replicas on forbidden servers.
+    fn retain_group_replicas(
+        &self,
+        members: &[NodeUnitRef],
+        primary: Option<&ClusterNodeName>,
+        assigned_nodes: Vec<ClusterNodeName>,
+        live_node_ids: &BTreeSet<ClusterNodeName>,
+    ) -> Vec<ClusterNodeName> {
+        assigned_nodes
+            .into_iter()
+            .filter(|node_id| {
+                primary == Some(node_id)
+                    || !live_node_ids.contains(node_id)
+                    || self.admits_group_replica(members, node_id)
+            })
+            .collect()
     }
 }
 

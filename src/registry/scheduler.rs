@@ -175,6 +175,7 @@ impl<'a> Surroundings<'a> {
 struct ResolvedUnits {
     epochs: PartitionEpochs,
     node_matches: NodeRuleMatches,
+    record_matches: NodeRuleMatches,
     placement: EffectivePlacementPlan,
     groups: UnitPlacementGroups,
 }
@@ -907,10 +908,16 @@ impl ActiveGraph {
             ),
         };
         let candidates = candidate_records(inputs.cluster_nodes, inputs.records);
-        let node_matches = if graph.placement.node_rules().is_empty() {
-            NodeRuleMatches::default()
+        let (node_matches, record_matches) = if graph.placement.node_rules().is_empty() {
+            (NodeRuleMatches::default(), NodeRuleMatches::default())
         } else {
-            graph.placement.node_rules().evaluate(domain, &candidates)?
+            (
+                graph.placement.node_rules().evaluate(domain, &candidates)?,
+                graph
+                    .placement
+                    .node_rules()
+                    .evaluate(domain, inputs.records)?,
+            )
         };
         // The random test scheduler replaces the ranking, and with it everything placed around.
         #[cfg(feature = "testing")]
@@ -925,6 +932,7 @@ impl ActiveGraph {
         let resolved = ResolvedUnits {
             epochs,
             node_matches,
+            record_matches,
             placement,
             groups,
         };
@@ -1019,6 +1027,7 @@ impl ActiveGraph {
         let ResolvedUnits {
             epochs,
             node_matches,
+            record_matches,
             placement,
             groups: unit_groups,
         } = resolved;
@@ -1201,15 +1210,19 @@ impl ActiveGraph {
                 // record satisfies keeps its last assignment, which the data plane treats as an
                 // unavailable owner, and is reported waiting until a node qualifies. A unit nothing
                 // constrains keeps today's empty assignment.
+                let admitted_records = node_rules
+                    .admitted_by_all(record_matches, together.iter().map(|member| &member.node));
                 let constrained = node_rules
                     .admitted_by_all(node_matches, together.iter().map(|member| &member.node))
                     .is_some();
                 let nodes = match (stays_on, &surroundings) {
-                    (Some(owner), Some(surroundings)) => {
-                        surroundings
-                            .standing
-                            .assignment(&member, owner, &nodes, assignment_slots)
-                    }
+                    (Some(owner), Some(surroundings)) => surroundings.standing.assignment(
+                        &member,
+                        owner,
+                        &nodes,
+                        assignment_slots,
+                        admitted_records.as_ref(),
+                    ),
                     _ if nodes.is_empty() && constrained => last_assignment(existing, &member),
                     _ => nodes,
                 };
