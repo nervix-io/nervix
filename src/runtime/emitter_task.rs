@@ -1418,7 +1418,7 @@ impl EmitterTaskLoop<'_> {
         {
             match &mut self.pending_client_reload {
                 Some(pending) => {
-                    pending.plan = Box::new(plan);
+                    *pending.plan = plan;
                     pending.responses.push(response);
                 }
                 None => {
