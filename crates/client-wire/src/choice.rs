@@ -90,6 +90,7 @@ pub enum ChoiceTarget {
     EmitterOtelTracesReference,
     EmitterOtelMetricsReference,
     EmitterClickHouseTableReference,
+    EmitterBigQueryTableReference,
     EmitterPostgresTableReference,
     EmitterMySqlTableReference,
     EmitterMongoDbCollectionReference,
@@ -167,6 +168,7 @@ wire_enum!(ALL_CHOICE_TARGETS: ChoiceTarget => wire::ChoiceTarget {
     EmitterOtelTracesReference,
     EmitterOtelMetricsReference,
     EmitterClickHouseTableReference,
+    EmitterBigQueryTableReference,
     EmitterPostgresTableReference,
     EmitterMySqlTableReference,
     EmitterMongoDbCollectionReference,
@@ -242,6 +244,9 @@ impl ChoiceTarget {
             nervix_models::EmitterEntityKind::ClickHouse(
                 nervix_models::ClickHouseEmitterEntity::Table,
             ) => Self::EmitterClickHouseTableReference,
+            nervix_models::EmitterEntityKind::BigQuery(
+                nervix_models::BigQueryEmitterEntity::Table,
+            ) => Self::EmitterBigQueryTableReference,
             nervix_models::EmitterEntityKind::Elasticsearch(
                 nervix_models::ElasticsearchEmitterEntity::Index,
             ) => Self::EmitterElasticsearchIndexReference,
@@ -326,6 +331,11 @@ impl ChoiceTarget {
             Self::EmitterClickHouseTableReference => {
                 Some(nervix_models::EmitterEntityKind::ClickHouse(
                     nervix_models::ClickHouseEmitterEntity::Table,
+                ))
+            }
+            Self::EmitterBigQueryTableReference => {
+                Some(nervix_models::EmitterEntityKind::BigQuery(
+                    nervix_models::BigQueryEmitterEntity::Table,
                 ))
             }
             Self::EmitterElasticsearchIndexReference => {
@@ -480,6 +490,7 @@ impl ChoiceTarget {
             | Self::EmitterOtelTracesReference
             | Self::EmitterOtelMetricsReference
             | Self::EmitterClickHouseTableReference
+            | Self::EmitterBigQueryTableReference
             | Self::EmitterElasticsearchIndexReference
             | Self::EmitterPostgresTableReference
             | Self::EmitterMySqlTableReference
