@@ -53,6 +53,14 @@ Feature: Elasticsearch data stream emission
       """
       event="elasticsearch_create_with_shard_shortfall"} total=1
       """
+    And the last command output contains
+      """
+      ELASTICSEARCH DATA STREAM bulk_request: included in the graph node's measured bytes, 524288 bytes per request, 8 messages per request
+      """
+    And the last command output contains
+      """
+      ELASTICSEARCH DATA STREAM stream_metadata: included in the graph node's measured bytes, 4194304 bytes per response
+      """
     When these Plexus commands fail with "VALUES requires key '@timestamp'"
       """
       ALTER ELASTICSEARCH DATA STREAM EMITTER stored

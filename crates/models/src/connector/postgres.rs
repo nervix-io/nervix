@@ -193,10 +193,11 @@ pub const POSTGRES_STORE_ENCODINGS: StoreEncodings = {
 const POSTGRES_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
         name: BufferName::new("connection_pool"),
+        owner: crate::BufferOwner::ClientPool,
         counting: BufferCounting::Unknown,
         holds: "connections the pool holds",
         bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("POOL SIZE MAX"),
+            capacity: BufferCapacity::PoolConnections(crate::BufferLimitScope::PerOwner),
             overflow: BufferOverflow::Backpressure,
         },
     }],

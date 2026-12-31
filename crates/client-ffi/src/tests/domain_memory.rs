@@ -13,7 +13,8 @@ use crate::{
     nx_domain_memory_graph_node_plan, nx_domain_memory_graph_node_request,
     nx_domain_memory_graph_node_server, nx_domain_memory_graph_node_server_planned,
     nx_domain_memory_graph_node_total, nx_domain_memory_holdings, nx_domain_memory_holdings_buffer,
-    nx_domain_memory_holdings_buffer_bounded_by, nx_domain_memory_holdings_buffer_held,
+    nx_domain_memory_holdings_buffer_bounded_by, nx_domain_memory_holdings_buffer_details,
+    nx_domain_memory_holdings_buffer_held, nx_domain_memory_holdings_buffer_limit,
     nx_domain_memory_holdings_gpu, nx_domain_memory_holdings_limit, nx_domain_memory_server,
     nx_domain_memory_server_control_group, nx_domain_memory_server_count,
     nx_domain_memory_server_memory, nx_domain_memory_server_memory_gpu,
@@ -521,18 +522,85 @@ impl Report {
                 &mut bounded_by.data,
                 &mut bounded_by.len,
             );
-            assert_ne!(measured, unmeasured, "a buffer is either measured or not");
-            let size = if measured {
-                format!("holds {held}")
-            } else {
-                format!("bounded by {}", bounded_by.text())
-            };
-            Some(format!(
-                "buffer {} {} {}\nbuffer {size}\n",
+            let mut facts = format!(
+                "buffer {} {} {}\n",
                 connector.text(),
                 entity.text(),
                 name.text()
-            ))
+            );
+            if measured {
+                writeln!(facts, "buffer holds {held}").expect("writing to a string succeeds");
+            } else if unmeasured {
+                writeln!(facts, "buffer bounded by {}", bounded_by.text())
+                    .expect("writing to a string succeeds");
+            }
+            let mut accounting = Lent::NOTHING;
+            let mut bound = Lent::NOTHING;
+            let mut owner = Lent::NOTHING;
+            let mut client = Lent::NOTHING;
+            let mut count_known = false;
+            let mut count = 0;
+            let mut limits = 0;
+            assert!(nx_domain_memory_holdings_buffer_details(
+                self.memory,
+                graph_node,
+                server,
+                holdings,
+                index,
+                &mut accounting.data,
+                &mut accounting.len,
+                &mut bound.data,
+                &mut bound.len,
+                &mut owner.data,
+                &mut owner.len,
+                &mut count_known,
+                &mut count,
+                &mut client.data,
+                &mut client.len,
+                &mut limits,
+            ));
+            let count = if count_known {
+                count.to_string()
+            } else {
+                "none".to_owned()
+            };
+            let client = if client.len == 0 {
+                "none"
+            } else {
+                client.text()
+            };
+            writeln!(facts, "buffer accounting {}", accounting.text())
+                .expect("writing to a string succeeds");
+            writeln!(facts, "buffer declaration {}", bound.text())
+                .expect("writing to a string succeeds");
+            writeln!(facts, "buffer owner {} {count} {client}", owner.text())
+                .expect("writing to a string succeeds");
+            for limit in 0..limits {
+                let mut amount = 0;
+                let mut unit = Lent::NOTHING;
+                let mut scope = Lent::NOTHING;
+                assert!(nx_domain_memory_holdings_buffer_limit(
+                    self.memory,
+                    graph_node,
+                    server,
+                    holdings,
+                    index,
+                    limit,
+                    &mut amount,
+                    &mut unit.data,
+                    &mut unit.len,
+                    &mut scope.data,
+                    &mut scope.len,
+                ));
+                writeln!(
+                    facts,
+                    "buffer limit {amount} {} {}",
+                    unit.text(),
+                    scope.text()
+                )
+                .expect("writing to a string succeeds");
+            }
+            Some(facts)
         }
     }
 
@@ -777,6 +845,16 @@ fn one_of_everything() -> nervix_models::DomainMemory {
                                     measurement: nervix_models::BufferMeasurement::Measured {
                                         bytes: 1,
                                     },
+                                    bound: "1000 messages".to_owned(),
+                                    owners: nervix_models::BufferOwners::Independent {
+                                        kind: nervix_models::BufferOwner::TopicPartitionConsumer,
+                                        count: Some(2),
+                                    },
+                                    limits: vec![nervix_models::BufferLimit {
+                                        amount: 1000,
+                                        unit: nervix_models::BufferLimitUnit::Messages,
+                                        scope: nervix_models::BufferLimitScope::PerOwner,
+                                    }],
                                 }],
                             },
                         }],

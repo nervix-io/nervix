@@ -15,6 +15,8 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
+use std::num::NonZeroU64;
+
 use error_stack::Report;
 use nervix_connector_bigquery_declarations as bigquery_decl;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -22,8 +24,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
-        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferLimitScope, BufferLimitUnit, BufferName,
+        BufferOverflow, BufferOwner, DeclaredBounds, DeclaredBuffer, DeclaredWait, OmittedDeadline,
+        WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
@@ -185,6 +188,39 @@ pub const BIGQUERY_ERROR_CODES: ExternalCodeDeclaration = ExternalCodeDeclaratio
 
 /// The buffer that holds one Storage Write API `AppendRows` request while it is encoded and sent.
 pub const BIGQUERY_APPEND_REQUEST: BufferName = BufferName::new("append_request");
+/// The largest protobuf message accepted by Storage Write, strictly below 20 MB.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "Storage Write requires an AppendRows request below 20 MB"
+    )
+)]
+pub const BIGQUERY_MAX_APPEND_ROWS_BYTES: NonZeroU64 = match NonZeroU64::new(19_999_999) {
+    Some(limit) => limit,
+    None => unreachable!(),
+};
+/// The capacity of an emitter's outbound AppendRows channel.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "bounds the outbound channel of a sequential AppendRows stream"
+    )
+)]
+pub const BIGQUERY_APPEND_STREAM_REQUESTS: u64 = 2;
+/// The initial HTTP/2 receive window per stream for BigQuery's gRPC and REST clients.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "bounds admitted HTTP/2 response bytes per stream")
+)]
+pub const BIGQUERY_HTTP2_STREAM_WINDOW_BYTES: u64 = 256 * 1024;
+/// The initial HTTP/2 receive window per connection for BigQuery's gRPC and REST clients.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "bounds admitted HTTP/2 response bytes per connection")
+)]
+pub const BIGQUERY_HTTP2_CONNECTION_WINDOW_BYTES: u64 = 512 * 1024;
 /// The maximum decoded Storage Write API `AppendRowsResponse` size, in bytes (4 MiB).
 #[cfg_attr(
     nervix_lint,
@@ -211,30 +247,71 @@ const BIGQUERY_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BIGQUERY_APPEND_REQUEST,
+            owner: BufferOwner::Operation,
             counting: BufferCounting::Measured,
-            holds: "one Storage Write API AppendRows request while it is encoded and sent: the \
-                    serialized proto2 rows, at most the smaller of BATCH MAX SIZE and 20 MB",
+            holds: "serialized proto2 row allocations while sizing, packing and sending an \
+                    AppendRows request, including the rows held in the outbound stream channel",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("the smaller of BATCH MAX SIZE and 20 MB"),
+                capacity: BufferCapacity::Within {
+                    capacity: &BufferCapacity::CappedBatchBytes(
+                        BIGQUERY_MAX_APPEND_ROWS_BYTES.get(),
+                    ),
+                    enclosing: &BufferCapacity::Scoped {
+                        capacity: &BufferCapacity::Items {
+                            count: BIGQUERY_APPEND_STREAM_REQUESTS,
+                            unit: BufferLimitUnit::Requests,
+                            detail: "requests queued for AppendRows",
+                        },
+                        scope: BufferLimitScope::PerStream,
+                    },
+                },
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        DeclaredBuffer {
+            name: BufferName::new("response_window"),
+            owner: BufferOwner::Operation,
+            counting: BufferCounting::Unknown,
+            holds: "BigQuery response bytes admitted by HTTP/2 flow control before the gRPC or \
+                    REST client consumes them",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Within {
+                    capacity: &BufferCapacity::Scoped {
+                        capacity: &BufferCapacity::Bytes(BIGQUERY_HTTP2_STREAM_WINDOW_BYTES),
+                        scope: BufferLimitScope::PerStream,
+                    },
+                    enclosing: &BufferCapacity::Scoped {
+                        capacity: &BufferCapacity::Bytes(BIGQUERY_HTTP2_CONNECTION_WINDOW_BYTES),
+                        scope: BufferLimitScope::PerConnection,
+                    },
+                },
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("grpc_response"),
+            owner: BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "a decoded Storage Write API AppendRowsResponse, bounded by the gRPC client's \
                     max decoding message size",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Bytes(BIGQUERY_GRPC_RESPONSE_BYTES),
+                capacity: BufferCapacity::Scoped {
+                    capacity: &BufferCapacity::Bytes(BIGQUERY_GRPC_RESPONSE_BYTES),
+                    scope: BufferLimitScope::PerResponse,
+                },
                 overflow: BufferOverflow::FailPublish,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("table_metadata"),
+            owner: BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "a REST tables.get metadata response read while verifying the destination table",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Bytes(BIGQUERY_TABLE_METADATA_BYTES),
+                capacity: BufferCapacity::Scoped {
+                    capacity: &BufferCapacity::Bytes(BIGQUERY_TABLE_METADATA_BYTES),
+                    scope: BufferLimitScope::PerResponse,
+                },
                 overflow: BufferOverflow::FailPublish,
             },
         },

@@ -9,10 +9,10 @@ use std::{
 
 use meticulous::ResultExt as _;
 use nervix_models::{
-    BufferMeasurement, BufferMemory, DomainHoldings, DomainMemory, GraphNodeHoldings,
-    LimitedResource, LimitedUse, LiveBranchCount, LiveBranches, MeasuredMemory, NodeHoldings,
-    NodeMemoryPlan, NodeRef, PhysicalHoldings, PhysicalMemoryId, ServerDomainMemory, Uncounted,
-    UncountedPartitions,
+    BufferLimit, BufferLimitScope, BufferLimitUnit, BufferMeasurement, BufferMemory, BufferOwner,
+    BufferOwners, DomainHoldings, DomainMemory, GraphNodeHoldings, LimitedResource, LimitedUse,
+    LiveBranchCount, LiveBranches, MeasuredMemory, NodeHoldings, NodeMemoryPlan, NodeRef,
+    PhysicalHoldings, PhysicalMemoryId, ServerDomainMemory, Uncounted, UncountedPartitions,
 };
 
 pub use self::facts::domain_memory_facts;
@@ -24,7 +24,7 @@ const LISTED: usize = 3;
 /// The figures the largest generated report adds up: for each server its memories and its graph
 /// nodes, and for each graph node its own and shared bytes, the copies and bytes of its limited
 /// resources and the bytes of its buffers.
-const FIGURES: usize = LISTED * (LISTED + LISTED * (2 + LISTED * 2 + LISTED));
+const FIGURES: usize = LISTED * (LISTED + LISTED * (2 + LISTED * 2 + LISTED * 2));
 
 impl Arbitrary<'_> {
     /// Bytes or copies a server counted, few enough for all the figures of a report to add up, as
@@ -79,11 +79,81 @@ impl Arbitrary<'_> {
         }
         let mut buffers = Vec::new();
         for _ in 0..self.entropy.count(LISTED) {
+            let count = self.entropy.flag().then(|| self.measured_figure());
+            let owners = if self.entropy.flag() {
+                BufferOwners::Independent {
+                    kind: self.entropy.pick([
+                        BufferOwner::Instance,
+                        BufferOwner::Operation,
+                        BufferOwner::TopicPartitionConsumer,
+                        BufferOwner::Consumer,
+                        BufferOwner::Connection,
+                        BufferOwner::ClientSession,
+                        BufferOwner::Listener,
+                    ]),
+                    count,
+                }
+            } else {
+                BufferOwners::SharedClient {
+                    client: self.name(),
+                    pools: count,
+                }
+            };
+            let mut limits = Vec::new();
+            for _ in 0..self.entropy.count(LISTED) {
+                limits.push(BufferLimit {
+                    amount: self.entropy.any_u64(),
+                    unit: self.entropy.pick([
+                        BufferLimitUnit::Bytes,
+                        BufferLimitUnit::Kilobytes,
+                        BufferLimitUnit::Kibibytes,
+                        BufferLimitUnit::Messages,
+                        BufferLimitUnit::FlowPermits,
+                        BufferLimitUnit::Connections,
+                        BufferLimitUnit::Commands,
+                        BufferLimitUnit::Rows,
+                        BufferLimitUnit::Batches,
+                        BufferLimitUnit::Frames,
+                        BufferLimitUnit::Headers,
+                        BufferLimitUnit::Packets,
+                        BufferLimitUnit::Records,
+                        BufferLimitUnit::Requests,
+                        BufferLimitUnit::Positions,
+                        BufferLimitUnit::Reports,
+                        BufferLimitUnit::Jobs,
+                        BufferLimitUnit::Lists,
+                        BufferLimitUnit::Receipts,
+                        BufferLimitUnit::Series,
+                        BufferLimitUnit::Samples,
+                        BufferLimitUnit::Discards,
+                    ]),
+                    scope: self.entropy.pick([
+                        BufferLimitScope::PerOwner,
+                        BufferLimitScope::PerFrame,
+                        BufferLimitScope::PerRequest,
+                        BufferLimitScope::PerConnection,
+                        BufferLimitScope::PerMessage,
+                        BufferLimitScope::PerPoll,
+                        BufferLimitScope::PerResponse,
+                        BufferLimitScope::PerStream,
+                        BufferLimitScope::PerServer,
+                        BufferLimitScope::PerValue,
+                        BufferLimitScope::PerPacket,
+                        BufferLimitScope::PerListener,
+                        BufferLimitScope::FetchThreshold,
+                        BufferLimitScope::PerDatabaseServer,
+                        BufferLimitScope::PerProducerGrant,
+                    ]),
+                });
+            }
             buffers.push(BufferMemory {
                 connector: self.string(),
                 entity: self.string(),
                 buffer: self.string(),
                 measurement: self.buffer_measurement(),
+                bound: self.string(),
+                owners,
+                limits,
             });
         }
         NodeHoldings {
@@ -95,14 +165,14 @@ impl Arbitrary<'_> {
     }
 
     fn buffer_measurement(&mut self) -> BufferMeasurement {
-        if self.entropy.flag() {
-            BufferMeasurement::Measured {
+        match self.entropy.byte() % 5 {
+            0 => BufferMeasurement::Measured {
                 bytes: self.measured_figure(),
-            }
-        } else {
-            BufferMeasurement::Unknown {
-                bounded_by: self.string(),
-            }
+            },
+            1 => BufferMeasurement::Unknown,
+            2 => BufferMeasurement::IncludedInNode,
+            3 => BufferMeasurement::SharedListener,
+            _ => BufferMeasurement::NoData,
         }
     }
 

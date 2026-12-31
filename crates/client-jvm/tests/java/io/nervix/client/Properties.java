@@ -269,12 +269,17 @@ public final class Properties {
                     fact(text, "limit", limited.resource().code(), Long.toUnsignedString(limited.limitBytes()), Long.toUnsignedString(limited.copies()), Long.toUnsignedString(limited.usedBytes()), Long.toUnsignedString(limited.fullestBytes()));
                 }
                 for (var buffer : holdings.buffers()) {
-                    require((buffer.heldBytes() == null) != (buffer.boundedBy() == null), "a buffer is either measured or not");
                     fact(text, "buffer", buffer.connector(), buffer.entity(), buffer.buffer());
-                    if (buffer.heldBytes() == null) {
-                        fact(text, "buffer bounded by", buffer.boundedBy());
-                    } else {
+                    if (buffer.heldBytes() != null) {
                         fact(text, "buffer holds", Long.toUnsignedString(buffer.heldBytes()));
+                    } else if (buffer.boundedBy() != null) {
+                        fact(text, "buffer bounded by", buffer.boundedBy());
+                    }
+                    fact(text, "buffer accounting", buffer.accounting());
+                    fact(text, "buffer declaration", buffer.declaredBound());
+                    fact(text, "buffer owner", buffer.owner(), unsignedOrNone(buffer.ownerCount()), buffer.sharedClient());
+                    for (var limit : buffer.limits()) {
+                        fact(text, "buffer limit", Long.toUnsignedString(limit.amount()), limit.unit(), limit.scope());
                     }
                 }
             }

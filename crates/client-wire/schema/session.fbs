@@ -2565,13 +2565,30 @@ table LimitedUse {
 
 /// The bytes in the buffer are counted. A buffer that holds nothing counts zero.
 table MeasuredBuffer { bytes: ulong; }
-/// Nobody counts the bytes in the buffer.
+enum UnmeasuredBufferKind:ubyte { Unknown, IncludedInNode, SharedListener, NoData }
 table UnmeasuredBuffer {
-  /// What the connector declares about how much the buffer takes. It is no measurement, and often
-  /// not even a number of bytes. Display text only.
-  bounded_by: string (required);
+  kind: UnmeasuredBufferKind = null;
 }
 union BufferMeasurement { MeasuredBuffer, UnmeasuredBuffer }
+
+enum BufferOwner:ubyte {
+  Instance, Operation, TopicPartitionConsumer, Consumer, Connection, ClientPool, ClientSession, Listener
+}
+enum BufferLimitUnit:ubyte {
+  Bytes, Kilobytes, Kibibytes, Messages, FlowPermits, Connections, Commands, Rows, Batches, Frames, Headers, Packets,
+  Records, Requests, Positions, Reports, Jobs, Lists, Receipts, Series, Samples, Discards
+}
+enum BufferLimitScope:ubyte {
+  PerOwner, PerFrame, PerRequest, PerConnection, PerMessage, PerPoll, PerResponse, PerStream,
+  PerServer, PerValue, PerPacket, PerListener, FetchThreshold, PerDatabaseServer, PerProducerGrant
+}
+
+/// A quantity configured for the owner or a part of its storage.
+table BufferLimit {
+  amount: ulong;
+  unit: BufferLimitUnit = null;
+  scope: BufferLimitScope = null;
+}
 
 /// A buffer the connector of an ingestor or emitter keeps between its external system and the
 /// graph.
@@ -2583,6 +2600,13 @@ table ConnectorBuffer {
   /// The name the entity gives the buffer, such as `receive_queue`.
   buffer: string (required);
   measurement: BufferMeasurement (required);
+  bound: string (required);
+  owner: BufferOwner = null;
+  /// Absent when the owner's driver cannot supply a count.
+  owner_count: ulong = null;
+  /// A named client identifies one shared owner on this physical server.
+  shared_client: string;
+  limits: [BufferLimit] (required);
 }
 
 /// What a graph node holds in one physical memory of a server, all of its units there together.

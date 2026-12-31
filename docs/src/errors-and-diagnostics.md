@@ -647,6 +647,15 @@ answers a Model canonical Plexus cannot spell with a fixed diagnostic.
 
 ### Plexus Language And Formatter
 
+Plexus reports an invalid [option name](architecture.md#names-inside-option-blocks) at the key.
+For example, `TIMEOUT_MS = 5000` in an HTTP client's `CONFIG` points at `TIMEOUT_MS` and shows
+`timeout_ms` as the accepted spelling. The grammar refuses unknown names, wrong case, misplaced
+client keys, and quoted forms the block does not allow. Where a name may appear only once, the
+grammar reports a repeated unquoted name at the second occurrence. The registry still validates
+the complete Model, including required settings, value types, compatible combinations and
+whether a client supplies what the graph node needs. Driver and resource checks retain their own
+value and binding diagnostics.
+
 MQTT QoS refusals identify the supplied number, its source span, and the levels both sides accept,
 through the one `QOS` clause the two statement families share. An MQTT ingestor `ACK` mode outside a
 persistent session at QoS 1 or 2 is refused with the mode underlined and the session and QoS the

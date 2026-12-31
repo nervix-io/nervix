@@ -149,6 +149,30 @@ impl MemoryAccounts {
         self.of(domain, AccountedPart::Together)
     }
 
+    /// What one connector buffer counts now, without creating or retaining an account.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "connector inspection reads one existing buffer account"
+        )
+    )]
+    pub(crate) fn read_buffer(
+        &self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+        buffer: BufferName,
+    ) -> Option<HeldAccount> {
+        let key = AccountKey {
+            domain: domain.clone(),
+            part: AccountedPart::Buffer {
+                unit: unit.clone(),
+                buffer,
+            },
+        };
+        self.0.accounts.get(&key)?.account()
+    }
+
     /// The account of `part` of `domain`, opened unless it is open already.
     #[cfg_attr(
         nervix_lint,

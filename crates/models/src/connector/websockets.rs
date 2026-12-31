@@ -122,50 +122,79 @@ const WEBSOCKETS_CONNECTION_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("signaling_frames"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "accepted signaling frames retained for ingestor reads",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    "handshake_buffer_capacity messages (default 16), each at most \
-                     max_message_size bytes",
-                ),
+                capacity: BufferCapacity::Within {
+                    capacity: &BufferCapacity::client(
+                        &nervix_connector_websockets_declarations::MAX_MESSAGE_SIZE,
+                        crate::BufferLimitUnit::Bytes,
+                        crate::BufferLimitScope::PerMessage,
+                    ),
+                    enclosing: &BufferCapacity::client(
+                        &nervix_connector_websockets_declarations::HANDSHAKE_BUFFER_CAPACITY,
+                        crate::BufferLimitUnit::Messages,
+                        crate::BufferLimitScope::PerOwner,
+                    ),
+                },
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("handoff_frame"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "one accepted frame waiting for handoff room",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_message_size bytes (default 67108864)"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_websockets_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerMessage,
+                ),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("read_ahead"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "one data frame read while the host holds the ingestor's loop, which keeps the \
                     connection answering pings",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_message_size bytes (default 67108864)"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_websockets_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerMessage,
+                ),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("message_assembly"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "the incoming message assembled by the transport, beside the frame being read, \
                     which is copied once out of the read buffer",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    "max_message_size bytes (default 67108864), with each frame bounded by \
-                     max_frame_size bytes (default 16777216)",
-                ),
+                capacity: BufferCapacity::Within {
+                    capacity: &BufferCapacity::client(
+                        &nervix_connector_websockets_declarations::MAX_FRAME_SIZE,
+                        crate::BufferLimitUnit::Bytes,
+                        crate::BufferLimitScope::PerFrame,
+                    ),
+                    enclosing: &BufferCapacity::client(
+                        &nervix_connector_websockets_declarations::MAX_MESSAGE_SIZE,
+                        crate::BufferLimitUnit::Bytes,
+                        crate::BufferLimitScope::PerMessage,
+                    ),
+                },
                 overflow: BufferOverflow::FailRead,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("write_buffer"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "outgoing frames the transport has not written yet: signaling messages, pings, \
                     pong replies and the Close",
@@ -224,6 +253,7 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("request_head"),
+            owner: crate::BufferOwner::Listener,
             counting: BufferCounting::SharedListener,
             holds: "the upgrade request head",
             bound: BufferBound::Bounded {
@@ -233,6 +263,7 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("header_lines"),
+            owner: crate::BufferOwner::Listener,
             counting: BufferCounting::SharedListener,
             holds: "the header lines of the upgrade request head",
             bound: BufferBound::Bounded {
@@ -242,6 +273,7 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("frame_payload"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::WithHolder,
             holds: "an incoming frame payload, per session",
             bound: BufferBound::Bounded {
@@ -253,6 +285,7 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("message_assembly"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::WithHolder,
             holds: "an incoming message assembled from frames, per session",
             bound: BufferBound::Bounded {
@@ -264,6 +297,7 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("received_data"),
+            owner: crate::BufferOwner::Listener,
             counting: BufferCounting::WithHolder,
             holds: "incoming endpoint WebSocket data, including frame and assembly buffers, \
                     across all connections on the node",
@@ -274,6 +308,7 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("write_buffer"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "outgoing frames collected before a write, per session",
             bound: BufferBound::Bounded {
@@ -285,54 +320,67 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("unresolved_frames"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::NoData,
             holds: "unresolved data frames under MODE ACK, per node and ingestor",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("MODE ACK MAX"),
+                capacity: BufferCapacity::Acknowledgements {
+                    description: "MODE ACK MAX",
+                    unit: crate::BufferLimitUnit::Frames,
+                    scope: crate::BufferLimitScope::PerOwner,
+                    additional: 0,
+                },
                 overflow: BufferOverflow::RefuseRequest,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("pause_buffer"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::WithHolder,
             holds: "data frames and their metadata retained during a pause, per node and ingestor",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("ON QUIESCE BUFFER MAX SIZE"),
+                capacity: BufferCapacity::QuiesceBytes,
                 overflow: BufferOverflow::CloseSession,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("waiting_frame"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::WithHolder,
             holds: "a data frame under MODE ACK waiting for its paused or restarting ingestor",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
-                    unit: "frame per connection",
+                    unit: crate::BufferLimitUnit::Frames,
+                    detail: "frame per connection",
                 },
                 overflow: BufferOverflow::CloseSession,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("waiting_frame"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::WithHolder,
             holds: "a data frame under MODE NO ACK waiting for its restarting ingestor",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
-                    unit: "frame per connection",
+                    unit: crate::BufferLimitUnit::Frames,
+                    detail: "frame per connection",
                 },
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("next_message"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::WithHolder,
             holds: "a message read as the previous frame enters the graph",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
-                    unit: "message per connection",
+                    unit: crate::BufferLimitUnit::Messages,
+                    detail: "message per connection",
                 },
                 overflow: BufferOverflow::Backpressure,
             },

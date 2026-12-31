@@ -191,46 +191,67 @@ const SYSLOG_LISTENER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: SYSLOG_DATAGRAMS,
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::Measured,
             holds: "UDP datagrams admitted after a fixed 65,535-byte receive scratch buffer",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_message_size"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_syslog_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerFrame,
+                ),
                 overflow: BufferOverflow::DropAndCount,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("connections"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::NoData,
             holds: "TCP and TLS connections the listener holds; one beyond the ceiling is \
                     accepted and closed at once",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_connections"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_syslog_declarations::MAX_CONNECTIONS,
+                    crate::BufferLimitUnit::Connections,
+                    crate::BufferLimitScope::PerOwner,
+                ),
                 overflow: BufferOverflow::RefuseRequest,
             },
         },
         DeclaredBuffer {
             name: SYSLOG_FRAME_ASSEMBLY,
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Measured,
             holds: "TCP and TLS frame assembly (max_message_size + 11 bytes per connection, \
                     across at most max_connections connections)",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_message_size"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_syslog_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerMessage,
+                ),
                 overflow: BufferOverflow::CloseSession,
             },
         },
         DeclaredBuffer {
             name: SYSLOG_COMPLETED_FRAMES,
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::Measured,
             holds: "completed TCP and TLS frames waiting for the intake queue (one frame per \
                     connection, at most max_message_size bytes, across at most max_connections \
                     connections)",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_message_size"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_syslog_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerFrame,
+                ),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: SYSLOG_COMPLETED_FRAMES,
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::Measured,
             holds: "frames read from TCP and TLS connections",
             bound: BufferBound::Bounded {
@@ -657,19 +678,35 @@ mod tests {
             bounds,
             vec![
                 BufferBound::Bounded {
-                    capacity: BufferCapacity::Setting("max_message_size"),
+                    capacity: BufferCapacity::client(
+                        &nervix_connector_syslog_declarations::MAX_MESSAGE_SIZE,
+                        crate::BufferLimitUnit::Bytes,
+                        crate::BufferLimitScope::PerFrame
+                    ),
                     overflow: BufferOverflow::DropAndCount,
                 },
                 BufferBound::Bounded {
-                    capacity: BufferCapacity::Setting("max_connections"),
+                    capacity: BufferCapacity::client(
+                        &nervix_connector_syslog_declarations::MAX_CONNECTIONS,
+                        crate::BufferLimitUnit::Connections,
+                        crate::BufferLimitScope::PerOwner
+                    ),
                     overflow: BufferOverflow::RefuseRequest,
                 },
                 BufferBound::Bounded {
-                    capacity: BufferCapacity::Setting("max_message_size"),
+                    capacity: BufferCapacity::client(
+                        &nervix_connector_syslog_declarations::MAX_MESSAGE_SIZE,
+                        crate::BufferLimitUnit::Bytes,
+                        crate::BufferLimitScope::PerMessage
+                    ),
                     overflow: BufferOverflow::CloseSession,
                 },
                 BufferBound::Bounded {
-                    capacity: BufferCapacity::Setting("max_message_size"),
+                    capacity: BufferCapacity::client(
+                        &nervix_connector_syslog_declarations::MAX_MESSAGE_SIZE,
+                        crate::BufferLimitUnit::Bytes,
+                        crate::BufferLimitScope::PerFrame
+                    ),
                     overflow: BufferOverflow::Backpressure,
                 },
                 BufferBound::Bounded {

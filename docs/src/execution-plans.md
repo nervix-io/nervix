@@ -19,6 +19,7 @@ detailed contracts of their respective engines and integrations.
 
 | Layer | Owns | Passes to the next layer |
 | --- | --- | --- |
+| Driver-free connector declarations | Client settings and delegated driver properties, emitter property names and closed value mappings | Shared declarations used by the language, Models and registry to check connector configuration |
 | Language and vocabulary | Structured semantic Models, typed names, parametrizations, resource versions, schedules, and state identities | A Model whose expressions are structured rather than executable text |
 | Registry and decisions | Reference, type, sensitivity, capability, branch, and placement validation; pure schedule classification; construction of typed node and domain plans | A complete execution revision and a typed change decision |
 | Control plane | Committing models, domain state and schedules through consensus; ordering activation, quiescence, ownership handoff, and local installation | The committed schedule and domain state to the planner; the resulting revision to the runtime |
@@ -240,6 +241,12 @@ NATS ingestors and emitters take the node's executor from their host handle. Bot
 through the same options owner; mounted credentials reads use ordinary blocking I/O and
 charge their temporary bytes before allocation. A connector creates no independent executor at
 startup or reconnect.
+
+The connector's [driver-free declaration](./connector-contract.md#entity-declarations) gives Plexus
+the names for option blocks and gives the registry the same client settings and emitter fields to
+validate. Planning lowers the validated Model into typed connector inputs. The connector reads its
+client settings through its declared keys, and the plan carries any delegated properties for the
+driver that owns them.
 
 The registry establishes batching legality and direct-mapping key and type contracts from each
 entity's vocabulary declaration before planning. A compile-time assertion ties the leaf's batch

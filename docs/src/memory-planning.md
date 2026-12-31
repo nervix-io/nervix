@@ -411,9 +411,9 @@ its materialized state. A window keeps every order of the hour and adds them up:
 memory now:
   live branches of by_customer: 2, MAX BRANCHES 20
   ingestor orders_in: holds at least 5136B; planned 20MiB
-    PULSAR TOPIC receive_frame: not measured, set by max_message_size
-    PULSAR TOPIC flow_permit_window: not measured, driver default, a flow-permit window of 1000 messages
-    PULSAR TOPIC receive_queue: not measured, driver default, a receiver queue of 1000 messages
+    PULSAR TOPIC receive_frame: not measured, 5253120 bytes per frame, connection count unavailable
+    PULSAR TOPIC flow_permit_window: not measured, 1000 flow permits per topic-partition consumer, 2 topic-partition consumers
+    PULSAR TOPIC receive_queue: not measured, 1000 messages per topic-partition consumer, 2 topic-partition consumers
   relay hourly: holds 0B; planned 20KiB
   relay orders: holds 1574.35KiB, 1570.02KiB of it shared; planned 20MiB
   window processor per_hour: holds 24.58MiB, 24.54MiB of it shared; planned 20MiB
@@ -450,12 +450,21 @@ A connector keeps data too, and its client library does not always say how much:
 | --- | --- |
 | `SYSLOG LISTENER completed_frames: 3KiB` | Nervix counted the bytes in this buffer |
 | `SYSLOG LISTENER completed_frames: 0B` | Nervix counted, and the buffer is empty |
-| `PULSAR TOPIC receive_queue: not measured, driver default, a receiver queue of 1000 messages` | Nobody counts the bytes. The rest of the line says what limits the buffer |
+| `PULSAR TOPIC receive_queue: not measured, 1000 messages per topic-partition consumer` | The driver exposes the queue's limit in messages. The subtotal stays partial because its bytes are unknown |
 
 A limit of 1,000 messages says nothing about bytes, so it never changes a figure. A figure that misses
 something reads `at least` instead: it is what Nervix counted, and what the graph really holds is that or
 more. Everything the figure belongs to reads `at least` as well, up to the last line, which says how many
 buffers and servers are missing. Drop `orders_in`, and the domain is exact again.
+
+The owner determines how many copies of a buffer the graph can have. A Pulsar topic-partition
+consumer has its own receive queue. Two consumers can each have a queue, even if they feed the
+same graph node. A [database client pool](database-client-pools.md) belongs to a named client
+on one server. Several emitters using that client borrow from the same pool. A frame size limit
+applies to each frame, and a pool connection limit applies to the connections in the pool.
+MongoDB applies its pool ceiling separately to each database server. The live count of those
+internal pools is unavailable. The connector's own `DESCRIBE INGESTOR` or `DESCRIBE EMITTER` output
+also shows the accounting state, declared limits and observed owner count.
 
 [Connector Capabilities](connector-capabilities.md) lists every buffer of every connector and says whether
 it is measured.
@@ -528,8 +537,11 @@ Each server exports what it holds itself:
 | `nervix_graph_node_shared_memory_bytes` | The part of it that the unit holds by reference |
 | `nervix_graph_node_memory_limit_bytes` | A limit of one running copy |
 | `nervix_graph_node_memory_limit_used_bytes` | What the fullest running copy takes of it |
-| `nervix_ingestor_buffer_measurement_state`, `nervix_emitter_buffer_measurement_state` | Whether each connector buffer is `measured` or `unknown` |
+| `nervix_ingestor_buffer_measurement_state`, `nervix_emitter_buffer_measurement_state` | How each connector buffer's bytes are accounted for |
 | `nervix_ingestor_buffer_measured_bytes`, `nervix_emitter_buffer_measured_bytes` | What a measured buffer holds |
+| `nervix_ingestor_buffer_limit`, `nervix_emitter_buffer_limit` | Each available configured limit with its `unit` and `scope` labels |
+| `nervix_ingestor_buffer_owners`, `nervix_emitter_buffer_owners` | The observed owner count of an independent buffer on this server |
+| `nervix_connector_pool_limit`, `nervix_connector_pool_owners` | A named client pool's configured connection limit and observed owner count, once per server |
 
 `coverage="partial"` marks a figure that reads `at least`. An unknown buffer has no sample of its bytes,
 and a measured one that is empty has a zero. Add the servers up in your query, and compare

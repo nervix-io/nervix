@@ -384,17 +384,32 @@ impl PulsarIngestMode {
     }
 }
 
+/// The extra room the pinned codec leaves for the frame's command and metadata.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the pinned Pulsar codec adds 10 KiB for commands and metadata"
+    )
+)]
+const PULSAR_FRAME_HEADROOM_BYTES: u64 = 10 * 1024;
+
 /// The frame a Pulsar connection is reading, which every connection of a client bounds the same way:
 /// its consumers' messages, its producers' receipts and its lookups' answers.
 const PULSAR_CONNECTION_RECEIVE_BUFFER: DeclaredBuffer = DeclaredBuffer {
     name: BufferName::new("receive_frame"),
+    owner: crate::BufferOwner::Connection,
     counting: BufferCounting::Unknown,
     holds: "the frame the broker is sending, held whole once its length is read: a message of up \
             to max_message_size and 10 KiB of room for the frame's command and metadata",
     bound: BufferBound::Bounded {
-        capacity: BufferCapacity::Setting(
-            nervix_connector_pulsar_declarations::MAX_MESSAGE_SIZE.name,
-        ),
+        capacity: BufferCapacity::ClientLimit {
+            key: &nervix_connector_pulsar_declarations::MAX_MESSAGE_SIZE,
+            unit: crate::BufferLimitUnit::Bytes,
+            driver_default: None,
+            scope: crate::BufferLimitScope::PerFrame,
+            overhead: PULSAR_FRAME_HEADROOM_BYTES,
+        },
         overflow: BufferOverflow::StopClient,
     },
 };
@@ -411,6 +426,7 @@ const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         PULSAR_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
             name: BufferName::new("flow_permit_window"),
+            owner: crate::BufferOwner::TopicPartitionConsumer,
             counting: BufferCounting::Unknown,
             holds: "messages the broker sends each partition consumer under its flow-permit \
                     window, in the driver's channels before the receiver queue; the driver asks \
@@ -418,16 +434,27 @@ const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
                     while paused for a rate limit (leaving at most permits already granted before \
                     the pause in flight), and one batch entry can exceed the window",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("a flow-permit window of 1000 messages"),
+                capacity: BufferCapacity::driver(
+                    "a flow-permit window of 1000 permits",
+                    1000,
+                    crate::BufferLimitUnit::FlowPermits,
+                    crate::BufferLimitScope::PerOwner,
+                ),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("receive_queue"),
+            owner: crate::BufferOwner::TopicPartitionConsumer,
             counting: BufferCounting::Unknown,
             holds: "messages each partition consumer receives ahead of the host",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("a receiver queue of 1000 messages"),
+                capacity: BufferCapacity::driver(
+                    "a receiver queue of 1000 messages",
+                    1000,
+                    crate::BufferLimitUnit::Messages,
+                    crate::BufferLimitScope::PerOwner,
+                ),
                 overflow: BufferOverflow::Backpressure,
             },
         },
@@ -491,35 +518,45 @@ const PULSAR_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         PULSAR_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
             name: BufferName::new("receipts"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::NoData,
             holds: "receipts held under NO ACK",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: PULSAR_OUTBOUND_CAPACITY,
-                    unit: "receipts",
+                    unit: crate::BufferLimitUnit::Receipts,
+                    detail: "receipts",
                 },
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("send_queue"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "messages the driver queues for its broker connection, shared by the producers \
                     on that connection",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: PULSAR_OUTBOUND_CAPACITY,
-                    unit: "messages per broker connection",
+                    unit: crate::BufferLimitUnit::Messages,
+                    detail: "messages per broker connection",
                 },
                 overflow: BufferOverflow::FailPublish,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("unconfirmed_records"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::NoData,
             holds: "records awaiting confirmation under ACK",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("ACK PARALLEL MAX"),
+                capacity: BufferCapacity::Acknowledgements {
+                    description: "ACK PARALLEL MAX",
+                    unit: crate::BufferLimitUnit::Records,
+                    scope: crate::BufferLimitScope::PerOwner,
+                    additional: 0,
+                },
                 overflow: BufferOverflow::Backpressure,
             },
         },

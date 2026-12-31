@@ -18,19 +18,18 @@
     nervix::layer(engine, reason = "owns the infrastructure boundary declared above")
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nervix_approx_into::ApproxInto as _;
 use nervix_models::{
-    BufferMeasurement, BufferMemory, ClusterNodeName, DomainName, DomainNodeRef,
-    DomainUnitHoldings, HeldMemoryReport, MeasuredMemory, ModelKind, NodeHoldings, NodeUnitRef,
-    PhysicalMemoryClass, ResidentStateMemory,
+    BufferMemory, ClusterNodeName, DomainName, DomainNodeRef, DomainUnitHoldings, HeldMemoryReport,
+    MeasuredMemory, ModelKind, NodeHoldings, NodeUnitRef, PhysicalMemoryClass, ResidentStateMemory,
 };
 use prometheus::{GaugeVec, Registry, proto::MetricFamily};
 
 use super::{
     instance_label, partition_label,
-    physical_memory::{Coverage, HOLDS, MeasurementState, gauges},
+    physical_memory::{Coverage, HOLDS, gauges},
 };
 
 impl From<MeasuredMemory> for Coverage {
@@ -134,6 +133,8 @@ struct DomainFamilies {
     limit_used: GaugeVec,
     ingestor_buffers: BufferFamilies,
     emitter_buffers: BufferFamilies,
+    pool_owners: GaugeVec,
+    pool_limit: GaugeVec,
 }
 
 impl DomainFamilies {
@@ -204,8 +205,7 @@ impl DomainFamilies {
                 state: gauges(
                     scrape,
                     "nervix_ingestor_buffer_measurement_state",
-                    "One for the state of each buffer an ingestor's connector keeps on this \
-                     server: measured, or unknown when nobody measures its bytes.",
+                    "One for each ingestor buffer's accounting state on this server.",
                     &BufferFamilies::state_labels("ingestor"),
                 ),
                 bytes: gauges(
@@ -215,13 +215,24 @@ impl DomainFamilies {
                      is empty. A buffer that nobody measures has no sample.",
                     &BufferFamilies::bytes_labels("ingestor"),
                 ),
+                limit: gauges(
+                    scrape,
+                    "nervix_ingestor_buffer_limit",
+                    "A configured bound on an ingestor buffer in its declared unit and scope.",
+                    &BufferFamilies::limit_labels("ingestor"),
+                ),
+                owners: gauges(
+                    scrape,
+                    "nervix_ingestor_buffer_owners",
+                    "Observed owners of an ingestor buffer on this server.",
+                    &BufferFamilies::owners_labels("ingestor"),
+                ),
             },
             emitter_buffers: BufferFamilies {
                 state: gauges(
                     scrape,
                     "nervix_emitter_buffer_measurement_state",
-                    "One for the state of each buffer an emitter's connector keeps on this \
-                     server: measured, or unknown when nobody measures its bytes.",
+                    "One for each emitter buffer's accounting state on this server.",
                     &BufferFamilies::state_labels("emitter"),
                 ),
                 bytes: gauges(
@@ -231,7 +242,31 @@ impl DomainFamilies {
                      is empty. A buffer that nobody measures has no sample.",
                     &BufferFamilies::bytes_labels("emitter"),
                 ),
+                limit: gauges(
+                    scrape,
+                    "nervix_emitter_buffer_limit",
+                    "A configured bound on an emitter buffer in its declared unit and scope.",
+                    &BufferFamilies::limit_labels("emitter"),
+                ),
+                owners: gauges(
+                    scrape,
+                    "nervix_emitter_buffer_owners",
+                    "Observed owners of an emitter buffer on this server.",
+                    &BufferFamilies::owners_labels("emitter"),
+                ),
             },
+            pool_owners: gauges(
+                scrape,
+                "nervix_connector_pool_owners",
+                "Observed connection pools for a named client on this server, counted once.",
+                &[domain, server, "client", "connector"],
+            ),
+            pool_limit: gauges(
+                scrape,
+                "nervix_connector_pool_limit",
+                "Configured connection ceiling for a named client, in its declared scope.",
+                &[domain, server, "client", "connector", "unit", "scope"],
+            ),
         }
     }
 
@@ -346,7 +381,9 @@ impl DomainFamilies {
         domain: &DomainName,
         held: &DomainUnitHoldings,
     ) {
-        for row in held.by_graph_node().nodes {
+        let graph = held.by_graph_node();
+        let mut pools = BTreeSet::new();
+        for row in &graph.nodes {
             let families = match row.node.kind {
                 ModelKind::Ingestor => &self.ingestor_buffers,
                 ModelKind::Emitter => &self.emitter_buffers,
@@ -366,15 +403,44 @@ impl DomainFamilies {
                     ],
                     buffer,
                 );
+                if let Some(client) = buffer.owners.client()
+                    && pools.insert(client)
+                {
+                    let [domain, server, client, connector] = [
+                        domain.as_str(),
+                        server.as_str(),
+                        client.as_str(),
+                        buffer.connector.as_str(),
+                    ];
+                    if let Some(count) = buffer.owners.count() {
+                        self.pool_owners
+                            .with_label_values(&[domain, server, client, connector])
+                            .set(count.approx_into());
+                    }
+                    for limit in &buffer.limits {
+                        self.pool_limit
+                            .with_label_values(&[
+                                domain,
+                                server,
+                                client,
+                                connector,
+                                limit.unit.as_ref(),
+                                limit.scope.as_ref(),
+                            ])
+                            .set(limit.amount.approx_into());
+                    }
+                }
             }
         }
     }
 }
 
-/// The two families that show the buffers of a connector, for the ingestors or for the emitters.
+/// The families that show the buffers of an ingestor or emitter on this server.
 struct BufferFamilies {
     state: GaugeVec,
     bytes: GaugeVec,
+    limit: GaugeVec,
+    owners: GaugeVec,
 }
 
 impl BufferFamilies {
@@ -399,16 +465,28 @@ impl BufferFamilies {
         ]
     }
 
+    const fn owners_labels(graph_node: &'static str) -> [&'static str; 8] {
+        let [domain, server, graph_node, connector, entity, buffer, class] =
+            Self::bytes_labels(graph_node);
+        [
+            domain, server, graph_node, connector, entity, buffer, class, "owner",
+        ]
+    }
+
+    const fn limit_labels(graph_node: &'static str) -> [&'static str; 9] {
+        let [domain, server, graph_node, connector, entity, buffer, class] =
+            Self::bytes_labels(graph_node);
+        [
+            domain, server, graph_node, connector, entity, buffer, class, "unit", "scope",
+        ]
+    }
+
     fn export(&self, labels: [&str; 7], buffer: &BufferMemory) {
-        let state = match &buffer.measurement {
-            BufferMeasurement::Measured { bytes } => {
-                self.bytes
-                    .with_label_values(&labels)
-                    .set((*bytes).approx_into());
-                MeasurementState::Measured
-            }
-            BufferMeasurement::Unknown { .. } => MeasurementState::Unknown,
-        };
+        if let Some(bytes) = buffer.measurement.bytes() {
+            self.bytes
+                .with_label_values(&labels)
+                .set(bytes.approx_into());
+        }
         let [domain, server, graph_node, connector, entity, name, class] = labels;
         self.state
             .with_label_values(&[
@@ -419,9 +497,41 @@ impl BufferFamilies {
                 entity,
                 name,
                 class,
-                state.as_ref(),
+                buffer.measurement.state(),
             ])
             .set(HOLDS);
+        if buffer.owners.client().is_some() {
+            return;
+        }
+        if let Some(owners) = buffer.owners.count() {
+            self.owners
+                .with_label_values(&[
+                    domain,
+                    server,
+                    graph_node,
+                    connector,
+                    entity,
+                    name,
+                    class,
+                    buffer.owners.kind().as_ref(),
+                ])
+                .set(owners.approx_into());
+        }
+        for limit in &buffer.limits {
+            self.limit
+                .with_label_values(&[
+                    domain,
+                    server,
+                    graph_node,
+                    connector,
+                    entity,
+                    name,
+                    class,
+                    limit.unit.as_ref(),
+                    limit.scope.as_ref(),
+                ])
+                .set(limit.amount.approx_into());
+        }
     }
 }
 

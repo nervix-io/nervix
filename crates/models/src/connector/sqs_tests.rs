@@ -342,16 +342,19 @@ fn every_request_of_both_directions_is_bounded_by_timeout_ms() {
     assert_eq!(
         response.bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Driver("10 messages of at most 1 MiB each"),
+            capacity: SQS_RECEIVE_RESPONSE_CAPACITY,
             overflow: BufferOverflow::Backpressure,
         }
     );
     assert_eq!(
         gathered.bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting(
-                "1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 10",
-            ),
+            capacity: BufferCapacity::Acknowledgements {
+                description: "1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 10",
+                unit: crate::BufferLimitUnit::Messages,
+                scope: crate::BufferLimitScope::PerOwner,
+                additional: 0,
+            },
             overflow: BufferOverflow::Backpressure,
         }
     );
@@ -361,10 +364,7 @@ fn every_request_of_both_directions_is_bounded_by_timeout_ms() {
     assert_eq!(
         request.bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Items {
-                count: 10,
-                unit: "records, within 1 MiB before the SDK serializes them",
-            },
+            capacity: SQS_SEND_REQUEST_CAPACITY,
             overflow: BufferOverflow::Backpressure,
         }
     );

@@ -60,7 +60,7 @@ Feature: BigQuery emission
             'device_id' = input.device_id,
             'temperature' = input.temperature
           }
-        BATCH MAX MESSAGES 1000 MAX SIZE 512KiB
+        BATCH MAX MESSAGES 1000 MAX SIZE <batch_size>
         FLUSH IMMEDIATE;
       START;
       """
@@ -85,11 +85,23 @@ Feature: BigQuery emission
       therm-1 | 21
       therm-2 | 18.5
       """
+    And within "30s" DESCRIBE DOMAIN on node "node-1" contains
+      """
+      BIGQUERY TABLE append_request: 0B, <request_bytes> bytes per request, 2 requests per stream
+      """
+    And the last command output contains
+      """
+      BIGQUERY TABLE grpc_response: not measured, 4194304 bytes per response
+      """
+    And the last command output contains
+      """
+      BIGQUERY TABLE response_window: not measured, 262144 bytes per stream, 524288 bytes per connection
+      """
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | batch_size | request_bytes |
+      | 1            | 512KiB     | 524288        |
+      | 3            | 32MiB      | 19999999      |
 
   Scenario Outline: A lost BigQuery append reply can repeat only the unresolved batch
     Given a <cluster_size> node nervix cluster is started
