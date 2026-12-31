@@ -18,12 +18,13 @@ use nervix_models::{
     AlterClient, AlterClientOperation, ClientConfig, ClientConfigBlock, ClientConfigEntry,
     ClientConfigKeyWrittenForm, ClientConfigNamespace, ClientConfigSchema, ClientConfigSchemaError,
     ClientDeclaration, ClientName, ClientPoolBounds, ClientResourceMount, ConnectorKind,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs,
-    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
-    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
-    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
-    CreateClientWebsockets, CreateClientZeroMq, CreateStatement, Model, RequestedResourceVersion,
+    CreateClientAzureBlob, CreateClientBigQuery, CreateClientClickHouse, CreateClientElasticsearch,
+    CreateClientGcs, CreateClientHttp, CreateClientIcebergRest, CreateClientKafka,
+    CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel,
+    CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq,
+    CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs,
+    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, CreateStatement, Model,
+    RequestedResourceVersion,
 };
 use strum::IntoEnumIterator as _;
 
@@ -541,7 +542,6 @@ macro_rules! declare_client_parsers {
                 )
             }
         )+
-
         $(
             pub fn $stated_parser<'src>() -> impl Parser<
                 'src,
@@ -638,6 +638,7 @@ declare_client_parsers! {
         create_client_clickhouse_parser: Clickhouse => CreateClientClickHouse(ClientClickHouse),
     }
     required_request_limit {
+        create_client_bigquery_parser: Bigquery => CreateClientBigQuery(ClientBigQuery),
         create_client_snowflake_parser: Snowflake => CreateClientSnowflake(ClientSnowflake),
         create_client_elasticsearch_parser: Elasticsearch => CreateClientElasticsearch(ClientElasticsearch),
     }

@@ -433,6 +433,13 @@
           "run": ["snowflake-appends", "--nodes", "3"]
         },
         {
+          "id": "elasticsearch-rollover",
+          "shard": 11,
+          "budget_minutes": 8,
+          "note": "checks producer acknowledgements and exact documents when an emitter move meets a real Elasticsearch data stream rollover",
+          "run": ["elasticsearch-rollover", "--nodes", "3"]
+        },
+        {
           "id": "moved-timers",
           "shard": 5,
           "budget_minutes": 12,
@@ -1210,6 +1217,13 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of confirmed readings a stopping node lost because it never moved the window beside a replicated placement group; budget estimated before the first CI measurement",
           "run": ["stopped-owner"]
+        },
+        {
+          "id": "bound-group-stop",
+          "shard": 16,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of confirmed readings a stopping node lost because an unmovable node-rule-bound placement group stopped the drain before reaching the window beside it; budget estimated before the first CI measurement",
+          "run": ["bound-group-stop"]
         },
         {
           "id": "crowded-sender",

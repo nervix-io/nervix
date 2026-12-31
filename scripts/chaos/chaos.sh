@@ -65,6 +65,7 @@ Usage:
   just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run blocked-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run bound-group-stop --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run surviving-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missing-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -107,6 +108,7 @@ Usage:
   just chaos run stopped-retry --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run iceberg-commit-drop --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run snowflake-appends --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run elasticsearch-rollover --image IMAGE [--nodes 3] [--expect-failure elasticsearch-ledger-mismatch]
   just chaos run paused-subscriber --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run kept-connections --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run kept-records --image IMAGE [--kept-records-session persistent|clean]
@@ -382,6 +384,9 @@ blocked-replica  A materialized relay with two replicas whose link to one replic
 stopped-owner  A graceful stop of the node that runs a window and a placement group, whose copies
                another node keeps, while readings go on arriving, judged by what the node reported
                of its moves and by an exact result ledger (three-node)
+bound-group-stop  A graceful stop of the node that runs a node-rule-bound placement group and an
+                  unrestricted window beside it, whose copy another node keeps, while readings go on
+                  arriving, judged by NowhereToMove and an exact result ledger (three-node)
 replaced-state  A window whose readings get a field and lose it again while the domain runs, a
                 deduplicator that gets another key, an inferencer bound to another version of its
                 model and a guest whose state is reset, whose node is killed after that, so their
@@ -548,6 +553,8 @@ snowflake-appends  Two Snowflake emitters append every record of a client that w
                    given another access token, stopped and carried through the orderly restart of
                    their node, judged by what both tables hold: the record of every completed post
                    once and unchanged, and none of a refused one (one-node, three-node by default)
+elasticsearch-rollover  Moves an attached emitter while real Elasticsearch rolls over its stream.
+                        Each producer acknowledgement has one exact stored event (three-node).
 paused-subscriber  A freeze of the node a client subscribes through, longer than gossip takes to give
                    a silent node up and shorter than the cluster's node-unavailability timeout,
                    while the relay it follows runs on another node, judged by an exact ledger of the
@@ -645,10 +652,10 @@ case "${command_name}" in
             stateful | repartition | database-failure | endpoints | binding-endpoints | binding-rate-limit-pause | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | rate-limit-pause | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | full-staging | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | failed-swap | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | wasm-change-before-failover | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog | snowflake-appends)
+            slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog | snowflake-appends | elasticsearch-rollover)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            restarted-replica | blocked-replica | stopped-owner)
+            restarted-replica | blocked-replica | stopped-owner | bound-group-stop)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             hostname-handover | drained-expiry)

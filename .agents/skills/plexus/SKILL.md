@@ -1063,11 +1063,19 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `Sessions` → `Emitter Consumers`, and the Client Implementation Manual for limits and recovery.
 - Use `MAX REQUESTS <positive count>` after an HTTP or ClickHouse client name to limit simultaneous
   requests through that named client on each node. Local emitters share the places, and waiting for
-  a place uses none of the request deadline or `GIVE UP AFTER`. An Elasticsearch or Snowflake client
-  always needs the clause. Use `ALTER HTTP CLIENT <name> SET MAX REQUESTS <count>`, with the
-  client's own connector in place of `HTTP`, to change the limit and `DESCRIBE CLIENT` to inspect
-  the answering node's use. See [Limiting active
+  a place uses none of the request deadline or `GIVE UP AFTER`. A BigQuery, Elasticsearch or
+  Snowflake client always needs the clause. Use `ALTER HTTP CLIENT <name> SET MAX REQUESTS <count>`,
+  with the client's own connector in place of `HTTP`, to change the limit and `DESCRIBE CLIENT` to
+  inspect the answering node's use. See [Limiting active
   requests](../../../docs/src/database-client-pools.md#limiting-active-requests).
+- A `BIGQUERY` client requires `MAX REQUESTS <positive count>`, an `EMITTER` block with
+  `write_endpoint` and `timeout_ms`, and common `CONFIG` keys `endpoint`, `project`, `dataset`,
+  `connect_timeout_ms`, and a confidential mounted `token_file` (plus optional `tls_ca_file`). Both
+  endpoints must be HTTPS origins with no path, query, fragment, or userinfo. A `BIGQUERY TABLE`
+  emitter appends mapped `VALUES` through the Storage Write API `_default` stream with required
+  `BATCH` and `MODE ACK RETRY POLICY ...` (no `ON LOST IN FLIGHT`, no `ON CONFLICT`). Map optional
+  top-level lists and nested lists to `STRUCT<items ARRAY<...>>` columns; renew tokens with
+  `UPLOAD RESOURCE` and `REBIND RESOURCE`. See [BigQuery emitters](../../../docs/src/emitters.md#bigquery).
 - Request/response emitters do not take `ACK TIMEOUT`. ClickHouse, OTEL and Sentry clients require a
   positive `timeout_ms`; SQS or Iceberg object-store clients use it when a request
   needs an explicit bound, which for SQS bounds every request of both directions. A ClickHouse HTTPS address also requires `tls_ca_file` from a mounted
@@ -1201,6 +1209,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `endpoint`, mounted `api_key_file`, `connect_timeout_ms`, and `EMITTER { timeout_ms = ... }`.
   See [Elasticsearch emission](../../../docs/src/emitters.md#elasticsearch) for field types and
   delivery behavior.
+- Append to a standard Elasticsearch data stream with `CREATE ELASTICSEARCH DATA STREAM EMITTER`
+  and `TO <client> DATA STREAM '<literal stream name>' PROVISIONED`. Include one `'@timestamp'`
+  mapping to a required DATETIME in `VALUES`. Supply the event's timestamp at the exact precision
+  supported by the stream. Elasticsearch chooses the write index during rollover. `DOCUMENT ID`
+  can prevent a repeated create in one backing index, and the same ID can exist in other backing
+  indices. See [Elasticsearch data streams](../../../docs/src/emitters.md#elasticsearch-data-streams).
 - Append rows to an existing Snowflake table with `CREATE SNOWFLAKE TABLE EMITTER`. Use `TO
   <client> TABLE '<table>'`, `MODE ACK RETRY POLICY`, `VALUES { '<column>' = <expression> }`, `BATCH`
   and `FLUSH`. Write the table and every column exactly as Snowflake stores them: upper case, unless
@@ -1215,13 +1229,13 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   outcomes.
 - Write a supported emitter's optional `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` after the complete
   emitter clause and route construction, before `FLUSH`; it is required for CLIENT, ClickHouse,
-  Postgres, MySQL, MongoDB, Elasticsearch and Snowflake emitters and limited to `1MiB` for SQS. A
-  batching Sentry emitter needs a codec with `ON EMITTING BATCH`, and a batching protobuf codec
-  needs `BATCH MESSAGE`. Compatible rows from successive Arrow carriers in one flush may share a
-  payload, but rows from different source relays or branches cannot. For the database emitters, the
-  clause bounds each insert or bulk write by row count and the exact size of what it carries; for
-  OTEL, it bounds each protobuf export request by successful source-record count and uncompressed
-  encoded size, and an OTEL request never combines records of two Arrow carriers; see
+  BigQuery, Postgres, MySQL, MongoDB, Elasticsearch and Snowflake emitters and limited to `1MiB`
+  for SQS. A batching Sentry emitter needs a codec with `ON EMITTING BATCH`, and a batching
+  protobuf codec needs `BATCH MESSAGE`. Compatible rows from successive Arrow carriers in one flush
+  may share a payload, but rows from different source relays or branches cannot. For the database
+  emitters, the clause bounds each insert or bulk write by row count and the exact size of what it
+  carries; for OTEL, it bounds each protobuf export request by successful source-record count and
+  uncompressed encoded size, and an OTEL request never combines records of two Arrow carriers; see
   [Emitters](../../../docs/src/emitters.md#batching).
   For Kafka/Pulsar record keys, destination partitions and SQS FIFO group expressions, read
   [Emitters → Envelope Clauses](../../../docs/src/emitters.md#envelope-clauses) and the connector's

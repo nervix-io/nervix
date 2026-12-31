@@ -2732,6 +2732,14 @@ test-mysql *args:
 test-postgres *args:
     cargo test --package nervix-connector-postgres --lib -- {{ args }}
 
+# Run Elasticsearch metadata, encoding and bulk-reply owner tests.
+test-elasticsearch *args:
+    cargo test --package nervix-connector-elasticsearch --lib -- {{ args }}
+
+# Exercise the actual writers and the scoped HTTPS fixture without compiling the full cluster.
+test-elasticsearch-fixture *args:
+    cargo test --package nervix-test-environment --test elasticsearch_emitter -- {{ args }}
+
 # Run the WebSockets transport and signaling owners without unrelated connector test roots.
 test-websockets *args:
     cargo test --package nervix-connector-websockets --lib -- {{ args }}
@@ -6318,6 +6326,11 @@ test-chaos-blocked-replica:
 # results and its strict verdict without the other external harness checks.
 test-chaos-stopped-owner:
     exec bash scripts/chaos/tests/stopped-owner-self-test.sh
+
+# Run the bound-group-stop option checks, its deployment overlay, its record generator and its
+# strict verdict without the other external harness checks.
+test-chaos-bound-group-stop:
+    exec bash scripts/chaos/tests/bound-group-stop-self-test.sh
 
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict

@@ -50,6 +50,9 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY unique_payments SCHEMA payment PARAMETRIZED BY tenants;
+      CREATE RELAY confirmations SCHEMA payment PARAMETRIZED BY tenants;
+      CREATE RELAY settled_payments SCHEMA payment PARAMETRIZED BY tenants
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY ordered_payments SCHEMA payment PARAMETRIZED BY tenants;
       CREATE RELAY payment_counts SCHEMA tenant_count PARAMETRIZED BY tenants;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY tenants;
@@ -59,6 +62,11 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       CREATE RELAY unique_readings SCHEMA reading PARAMETRIZED BY tenants;
       CREATE RELAY reading_counts SCHEMA tenant_count PARAMETRIZED BY tenants;
       CREATE VHOST edge sync-loss-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT confirmation_ingress ON edge PATH '/confirmations';
+      CREATE HTTP ENDPOINT INGESTOR confirmations_in FROM confirmation_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
+        TO confirmations INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT payment_ingress ON edge PATH '/payments';
       CREATE HTTP ENDPOINT INGESTOR payments_in FROM payment_ingress MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING payment_codec
@@ -72,6 +80,13 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       CREATE DEDUPLICATOR ledger FROM payments
         DEDUPLICATE ON SCHEMA payment_key INHERIT payment_id
         MAX TIME 24h PARAMETRIZED BY tenants TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
+      CREATE CORRELATOR settle_payments
+        LEFT FROM unique_payments WHERE left.payment_id = 'paid-2'
+        RIGHT FROM confirmations DETACHED
+        CORRELATE BY SCHEMA payment_key LEFT INHERIT payment_id RIGHT INHERIT payment_id
+        MATCH EARLIEST MAX TIME 1h ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY tenants
+        TO settled_payments SET tenant = left.tenant, payment_id = left.payment_id, vector = left.vector
+        FLUSH IMMEDIATE;
       CREATE REORDERER held_payments FROM unique_payments DETACHED
         BY SCHEMA payment_key INHERIT payment_id MAX TIME 24h PARAMETRIZED BY tenants
         TO ordered_payments INHERIT ALL FLUSH EACH 24h MAX BATCH SIZE 1MiB;
@@ -109,6 +124,7 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       kind=relay name=payments owner={{owner}} replicas=node-
       kind=deduplicator name=ledger owner={{owner}} replicas=node-
       kind=reorderer name=held_payments owner={{owner}} replicas=node-
+      kind=correlator name=settle_payments owner={{owner}} replicas=node-
       kind=window_processor name=payment_window owner={{owner}} replicas=node-
       kind=inferencer name=running owner={{owner}} replicas=node-
       kind=wasm_processor name=counting_guest owner={{owner}} replicas=node-
@@ -150,6 +166,8 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       """
     Then within "60s" client "app" sees relay "payments" hold 3 materialized rows
     And within "60s" client "app" sees reorderer "held_payments" hold 6 rows
+    And within "60s" client "app" sees correlator "settle_payments" hold 2 rows
+    And the last processor state counts 2 rows in 2 branches
     And the number of payloads the HTTP load got admitted is saved as placeholder "readings"
     When client "app" executes these Plexus commands
       """
@@ -163,11 +181,14 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       level: IN MEMORY TO 1 REPLICAS
       ending: reached
       ingestor payments_in: reached, 0 asked, on 3 servers
+      ingestor confirmations_in: reached, 0 asked, on 3 servers
       ingestor readings_in: reached, 0 asked, on 3 servers
       parametrizer tenants: reached, 1 asked
       relay payments: reached, 1 asked
+      relay settled_payments: reached, 1 asked
       deduplicator ledger: reached, 1 asked
       reorderer held_payments: reached, 1 asked
+      correlator settle_payments: reached, 1 asked
       window_processor payment_window: reached, 1 asked
       inferencer running: reached, 1 asked
       wasm_processor counting_guest: reached, 1 asked
@@ -183,6 +204,8 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
     And the last processor state counts 6 rows in 3 branches
     And within "60s" client "app" sees reorderer "held_payments" hold 6 rows
     And the last processor state counts 6 rows in 3 branches
+    And within "60s" client "app" sees correlator "settle_payments" hold 2 rows
+    And the last processor state counts 2 rows in 2 branches
     And within "60s" client "app" sees window "payment_window" hold 6 rows
     And the last processor state counts 6 rows in 3 branches
     And within "60s" client "app" sees inferencer "running" section "state" rows matching
@@ -196,6 +219,22 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
     And within "60s" client "app" sees relay "payments" hold 3 materialized rows
     And within "60s" client "app" sees deduplicator "reading_ledger" hold at least "{{readings}}" rows
     And within "60s" client "app" sees window "reading_window" hold at least "{{readings}}" rows
+    # The two confirmations have the same payment ID in different branches. They arrive only after
+    # recovery, and the paid records are never sent again before checking the matches.
+    When server process node "{{entry}}" eventually accepts http payload with host "sync-loss-{{test_id}}.example.com" path "/confirmations"
+      """
+      {"tenant":"beta","payment_id":"paid-2","vector":[0.0,0.0]}
+      """
+    And http payload is posted to server process node "{{entry}}" with host "sync-loss-{{test_id}}.example.com" path "/confirmations"
+      """
+      {"tenant":"alpha","payment_id":"paid-2","vector":[0.0,0.0]}
+      """
+    Then within "60s" client "app" sees relay "settled_payments" hold 2 materialized rows
+    And the last typed inspection rows match
+      """
+      {"branch":{"tenant":"alpha"},"fields":{"payment_id":"paid-2","tenant":"alpha","vector":[2.0,20.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"payment_id":"paid-2","tenant":"beta","vector":[200.0,2000.0]}}
+      """
     # What the others took over also goes on from there: the repeated payments are known, and the
     # new ones add to what each tenant had. A read shows what was published last, which the second
     # SYNC does at once.
@@ -229,7 +268,7 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       """
     Then the last command output contains
       """
-      synced domain '{{domain}}' IN MEMORY TO 1 REPLICAS: 14 partitions reached it
+      synced domain '{{domain}}' IN MEMORY TO 1 REPLICAS: 18 partitions reached it
       """
     And within "60s" client "app" sees deduplicator "ledger" hold 9 rows
     And the last processor state counts 9 rows in 3 branches

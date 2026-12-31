@@ -571,6 +571,313 @@ fn drain_moves_the_partition_groups_the_node_runs_and_leaves_those_it_replicates
 }
 
 #[test]
+fn drain_moves_later_group_and_ungrouped_unit_past_an_unmovable_group() {
+    let domain = DomainName::parse("payments").expect("valid domain");
+    let alpha_members = vec![
+        placement_member("alpha_source", ModelKind::Junction),
+        placement_member("alpha_target", ModelKind::Junction),
+    ];
+    let beta_members = vec![
+        placement_member("beta_source", ModelKind::Junction),
+        placement_member("beta_target", ModelKind::Junction),
+    ];
+    let mut schedule = ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            scheduled_node("alpha_source", ModelKind::Junction).placed_on(
+                Some(node_named("node-2")),
+                vec![node_named("node-2"), node_named("node-3")],
+            ),
+            scheduled_node("alpha_target", ModelKind::Junction).placed_on(
+                Some(node_named("node-2")),
+                vec![node_named("node-2"), node_named("node-3")],
+            ),
+            scheduled_node_on("beta_source", ModelKind::Junction, "node-2"),
+            scheduled_node_on("beta_target", ModelKind::Junction, "node-2"),
+            scheduled_node_on("gamma_dedup", ModelKind::Deduplicator, "node-2"),
+        ],
+        vec![
+            placement_group(alpha_members.clone()),
+            placement_group(beta_members.clone()),
+        ],
+    );
+    let desired = ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            scheduled_node("alpha_source", ModelKind::Junction).placed_on(None, Vec::new()),
+            scheduled_node("alpha_target", ModelKind::Junction).placed_on(None, Vec::new()),
+            scheduled_node_on("beta_source", ModelKind::Junction, "node-1"),
+            scheduled_node_on("beta_target", ModelKind::Junction, "node-1"),
+            scheduled_node_on("gamma_dedup", ModelKind::Deduplicator, "node-3"),
+        ],
+        vec![
+            placement_group(alpha_members),
+            placement_group(beta_members),
+        ],
+    );
+    let live_nodes = BTreeSet::from([
+        node_named("node-1"),
+        node_named("node-2"),
+        node_named("node-3"),
+    ]);
+    let mut constrained = std::collections::BTreeMap::new();
+    constrained.insert(
+        placement_member("alpha_source", ModelKind::Junction),
+        BTreeSet::new(),
+    );
+    let mut rules = std::collections::BTreeMap::new();
+    rules.insert(
+        placement_member("alpha_source", ModelKind::Junction),
+        vec![named("eu_only")],
+    );
+    let targets = super::UnitTargets::with_constrained(
+        BTreeSet::from([node_named("node-1"), node_named("node-3")]),
+        constrained,
+        rules,
+    );
+    let drained = node_named("node-2");
+    let inputs = super::DrainStepInputs {
+        domain: &domain,
+        desired: &desired,
+        node_id: &drained,
+        live_voters: &live_nodes,
+        targets: &targets,
+    };
+    let mut failed_units = BTreeSet::new();
+    let mut unmoved = super::DrainUnmovedUnits::default();
+    let mut outcomes = Vec::new();
+    let mut ledger = super::DrainLedger {
+        failed_units: &mut failed_units,
+        unmoved: &mut unmoved,
+        outcomes: &mut outcomes,
+    };
+
+    let first = SessionServiceImpl::next_movable_drain_step(&mut schedule, &inputs, &mut ledger);
+    let second = SessionServiceImpl::next_movable_drain_step(&mut schedule, &inputs, &mut ledger);
+    let third = SessionServiceImpl::next_movable_drain_step(&mut schedule, &inputs, &mut ledger);
+
+    assert_eq!(
+        first.map(|step| step.label),
+        Some("placement group [beta_source, beta_target]".to_string())
+    );
+    assert_eq!(
+        second.map(|step| step.label),
+        Some("deduplicator gamma_dedup".to_string())
+    );
+    assert_eq!(third, None);
+    assert_eq!(
+        unmoved.0,
+        Some(nervix_interconnect::StoppingNodeUnmoved::NowhereToMove)
+    );
+    assert_eq!(
+        outcomes,
+        vec![
+            "- domain=payments placement group [alpha_source, alpha_target] owner=node-2 not \
+             moved: no other live schedulable node satisfies placement node rule 'eu_only'"
+                .to_string()
+        ]
+    );
+    // The bound group stays untouched with its replica intact.
+    assert_eq!(
+        single_unit(&schedule, 0).assigned_nodes,
+        vec![node_named("node-2"), node_named("node-3")]
+    );
+    assert_eq!(
+        single_unit(&schedule, 1).assigned_nodes,
+        vec![node_named("node-2"), node_named("node-3")]
+    );
+    // Both the later group and the ungrouped unit moved off node-2.
+    assert_eq!(
+        single_unit(&schedule, 2).primary_node.as_ref(),
+        Some(&node_named("node-1"))
+    );
+    assert_eq!(
+        single_unit(&schedule, 3).primary_node.as_ref(),
+        Some(&node_named("node-1"))
+    );
+    assert_eq!(
+        single_unit(&schedule, 4).primary_node.as_ref(),
+        Some(&node_named("node-3"))
+    );
+}
+
+#[test]
+fn drain_reports_an_unmovable_ungrouped_unit_while_moving_other_units() {
+    let domain = DomainName::parse("payments").expect("valid domain");
+    let mut schedule = ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            scheduled_node("alpha_bound", ModelKind::Junction).placed_on(
+                Some(node_named("node-2")),
+                vec![node_named("node-2"), node_named("node-3")],
+            ),
+            scheduled_node_on("zeta_free", ModelKind::Junction, "node-2"),
+        ],
+        Vec::new(),
+    );
+    let desired = ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            scheduled_node("alpha_bound", ModelKind::Junction).placed_on(None, Vec::new()),
+            scheduled_node_on("zeta_free", ModelKind::Junction, "node-1"),
+        ],
+        Vec::new(),
+    );
+    let live_nodes = BTreeSet::from([
+        node_named("node-1"),
+        node_named("node-2"),
+        node_named("node-3"),
+    ]);
+    let mut constrained = std::collections::BTreeMap::new();
+    constrained.insert(
+        placement_member("alpha_bound", ModelKind::Junction),
+        BTreeSet::new(),
+    );
+    let mut rules = std::collections::BTreeMap::new();
+    rules.insert(
+        placement_member("alpha_bound", ModelKind::Junction),
+        vec![named("eu_only")],
+    );
+    let targets = super::UnitTargets::with_constrained(
+        BTreeSet::from([node_named("node-1"), node_named("node-3")]),
+        constrained,
+        rules,
+    );
+    let drained = node_named("node-2");
+    let inputs = super::DrainStepInputs {
+        domain: &domain,
+        desired: &desired,
+        node_id: &drained,
+        live_voters: &live_nodes,
+        targets: &targets,
+    };
+    let mut failed_units = BTreeSet::new();
+    let mut unmoved = super::DrainUnmovedUnits::default();
+    let mut outcomes = Vec::new();
+    let mut ledger = super::DrainLedger {
+        failed_units: &mut failed_units,
+        unmoved: &mut unmoved,
+        outcomes: &mut outcomes,
+    };
+
+    let first = SessionServiceImpl::next_movable_drain_step(&mut schedule, &inputs, &mut ledger);
+    let second = SessionServiceImpl::next_movable_drain_step(&mut schedule, &inputs, &mut ledger);
+
+    assert_eq!(
+        first.map(|step| step.label),
+        Some("junction zeta_free".to_string())
+    );
+    assert_eq!(second, None);
+    assert_eq!(
+        unmoved.0,
+        Some(nervix_interconnect::StoppingNodeUnmoved::NowhereToMove)
+    );
+    assert_eq!(
+        outcomes,
+        vec![
+            "- domain=payments junction alpha_bound owner=node-2 not moved: no other live \
+             schedulable node satisfies placement node rule 'eu_only'"
+                .to_string()
+        ]
+    );
+    assert_eq!(
+        single_unit(&schedule, 0).assigned_nodes,
+        vec![node_named("node-2"), node_named("node-3")]
+    );
+    assert_eq!(
+        single_unit(&schedule, 1).primary_node.as_ref(),
+        Some(&node_named("node-1"))
+    );
+}
+
+#[test]
+fn drain_reports_combined_rules_when_group_members_have_disjoint_node_rules() {
+    let domain = DomainName::parse("payments").expect("valid domain");
+    let members = vec![
+        placement_member("alpha_source", ModelKind::Junction),
+        placement_member("alpha_target", ModelKind::Junction),
+    ];
+    let mut schedule = ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            scheduled_node_on("alpha_source", ModelKind::Junction, "node-2"),
+            scheduled_node_on("alpha_target", ModelKind::Junction, "node-2"),
+            scheduled_node_on("beta_free", ModelKind::Junction, "node-2"),
+        ],
+        vec![placement_group(members.clone())],
+    );
+    let desired = ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            scheduled_node("alpha_source", ModelKind::Junction).placed_on(None, Vec::new()),
+            scheduled_node("alpha_target", ModelKind::Junction).placed_on(None, Vec::new()),
+            scheduled_node_on("beta_free", ModelKind::Junction, "node-1"),
+        ],
+        vec![placement_group(members)],
+    );
+    let live_nodes = BTreeSet::from([
+        node_named("node-1"),
+        node_named("node-2"),
+        node_named("node-3"),
+    ]);
+    let mut constrained = std::collections::BTreeMap::new();
+    constrained.insert(
+        placement_member("alpha_source", ModelKind::Junction),
+        BTreeSet::from([node_named("node-1")]),
+    );
+    constrained.insert(
+        placement_member("alpha_target", ModelKind::Junction),
+        BTreeSet::from([node_named("node-3")]),
+    );
+    let mut rules = std::collections::BTreeMap::new();
+    rules.insert(
+        placement_member("alpha_source", ModelKind::Junction),
+        vec![named("rule_a")],
+    );
+    rules.insert(
+        placement_member("alpha_target", ModelKind::Junction),
+        vec![named("rule_b")],
+    );
+    let targets = super::UnitTargets::with_constrained(
+        BTreeSet::from([node_named("node-1"), node_named("node-3")]),
+        constrained,
+        rules,
+    );
+    let drained = node_named("node-2");
+    let inputs = super::DrainStepInputs {
+        domain: &domain,
+        desired: &desired,
+        node_id: &drained,
+        live_voters: &live_nodes,
+        targets: &targets,
+    };
+    let mut failed_units = BTreeSet::new();
+    let mut unmoved = super::DrainUnmovedUnits::default();
+    let mut outcomes = Vec::new();
+    let mut ledger = super::DrainLedger {
+        failed_units: &mut failed_units,
+        unmoved: &mut unmoved,
+        outcomes: &mut outcomes,
+    };
+
+    let first = SessionServiceImpl::next_movable_drain_step(&mut schedule, &inputs, &mut ledger);
+
+    assert_eq!(
+        first.map(|step| step.label),
+        Some("junction beta_free".to_string())
+    );
+    assert_eq!(
+        outcomes,
+        vec![
+            "- domain=payments placement group [alpha_source, alpha_target] owner=node-2 not \
+             moved: no other live schedulable node satisfies placement node rules 'rule_a', \
+             'rule_b'"
+                .to_string()
+        ]
+    );
+}
+
+#[test]
 fn planned_drain_replaces_an_unavailable_replica_with_the_former_owner() {
     let domain = DomainName::parse("payments").expect("valid domain");
     let mut schedule = ScheduledDomain::new(

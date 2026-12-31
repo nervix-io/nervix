@@ -219,6 +219,8 @@ enum ChoiceTarget : ubyte {
   /// Runtime nodes a placement rule may name as a FROM or TO member. Requires a domain.
   PlacementMember,
   EmitterElasticsearchIndexReference,
+  EmitterBigQueryTableReference,
+  EmitterElasticsearchDataStreamReference,
 }
 
 enum DomainPaceChoice : ubyte {

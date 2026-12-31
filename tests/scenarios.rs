@@ -229,6 +229,7 @@ use crate::common::{
 
 mod assignment_waits;
 mod backup;
+mod bigquery;
 mod cli_outcomes;
 mod cli_reference_completion;
 mod cli_repl;
@@ -596,7 +597,7 @@ struct ScenarioWorld {
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
     postgres_fixture_observations: Option<postgres_fixtures::Observations>,
     postgres_fixture_connection: Option<postgres_fixtures::ConnectionEstablishment>,
-    elasticsearch_emission: Option<elasticsearch_emission::ElasticsearchIndex>,
+    elasticsearch_emission: Option<elasticsearch_emission::ElasticsearchEmission>,
     scenario_admission: Option<ScenarioAdmission>,
     /// Publishes which phase this scenario is in for as long as its world lives, so a reader of
     /// the registry sees the work in flight rather than the last work that finished.
@@ -758,6 +759,8 @@ struct ScenarioWorld {
     last_key_destination_partitions: BTreeMap<String, i32>,
     /// The times of the last message a step received, where a Pulsar broker delivered it.
     last_pulsar_times: Option<PulsarMessageTimes>,
+    bigquery_dataset: Option<String>,
+    bigquery_peer: Option<bigquery::ActiveBigQueryPeer>,
     clickhouse_table: Option<String>,
     clickhouse_tls: bool,
     postgres_table: Option<String>,
@@ -1059,6 +1062,8 @@ impl fmt::Debug for ScenarioWorld {
             .field("stopped_revision_indexes", &self.stopped_revision_indexes)
             .field("archived_branches", &self.archived_branches)
             .field("node_start_attempt", &self.node_start_attempt)
+            .field("bigquery_dataset", &self.bigquery_dataset)
+            .field("bigquery_peer_active", &self.bigquery_peer.is_some())
             .field("clickhouse_table", &self.clickhouse_table)
             .field("clickhouse_tls", &self.clickhouse_tls)
             .field("postgres_table", &self.postgres_table)

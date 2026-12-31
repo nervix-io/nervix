@@ -321,6 +321,9 @@ impl Arbitrary<'_> {
             EmitterEntity::ClickHouse(ClickHouseEmitter::Table(entity)) => {
                 self.clickhouse_table_emitter_change(entity)
             }
+            EmitterEntity::BigQuery(BigQueryEmitter::Table(entity)) => {
+                self.bigquery_table_emitter_change(entity)
+            }
             EmitterEntity::Postgres(PostgresEmitter::Table(entity)) => {
                 self.postgres_table_emitter_change(entity)
             }
@@ -342,6 +345,18 @@ impl Arbitrary<'_> {
                 self.entropy
                     .pick([
                         Change::Index(entity.index),
+                        Change::DocumentId(document_id),
+                        Change::DropDocumentId,
+                        Change::Mode(entity.mode),
+                    ])
+                    .into()
+            }
+            EmitterEntity::Elasticsearch(ElasticsearchEmitter::DataStream(entity)) => {
+                use ElasticsearchDataStreamEmitterChange as Change;
+                let document_id = ElasticsearchDocumentId::new(self.expression());
+                self.entropy
+                    .pick([
+                        Change::DataStream(entity.stream),
                         Change::DocumentId(document_id),
                         Change::DropDocumentId,
                         Change::Mode(entity.mode),
@@ -465,6 +480,16 @@ impl Arbitrary<'_> {
             ClickHouseTableEmitterChange::Table(entity.table)
         } else {
             ClickHouseTableEmitterChange::Mode(entity.mode)
+        };
+        change.into()
+    }
+
+    /// A change to the body of `entity`, a `BIGQUERY TABLE` emitter.
+    fn bigquery_table_emitter_change(&mut self, entity: BigQueryTableEmitter) -> EmitterChange {
+        let change = if self.entropy.flag() {
+            BigQueryTableEmitterChange::Table(entity.table)
+        } else {
+            BigQueryTableEmitterChange::Mode(entity.mode)
         };
         change.into()
     }

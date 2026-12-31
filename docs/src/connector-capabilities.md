@@ -967,6 +967,34 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | VALUES held at the top level | `BOOL`: Bool; every value<br>`U8`: UInt8; every value<br>`I8`: Int8; every value<br>`U16`: UInt16; every value<br>`I16`: Int16; every value<br>`U32`: UInt32; every value<br>`I32`: Int32; every value<br>`U64`: UInt64; every value<br>`I64`: Int64; every value<br>`F32`: Float32, including NaN and infinities; every value<br>`F64`: Float64, including NaN and infinities; every value<br>`STRING`: UTF-8 bytes in String; every value<br>`BYTES`: raw octets in String; every value<br>`DATETIME`: DateTime64, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly<br>`DECIMAL`: Decimal(P, S); values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |  |
 | VALUES held in a list (ClickHouse Array) | `BOOL`: Bool; every value<br>`U8`: UInt8; every value<br>`I8`: Int8; every value<br>`U16`: UInt16; every value<br>`I16`: Int16; every value<br>`U32`: UInt32; every value<br>`I32`: Int32; every value<br>`U64`: UInt64; every value<br>`I64`: Int64; every value<br>`F32`: Float32, including NaN and infinities; every value<br>`F64`: Float64, including NaN and infinities; every value<br>`STRING`: UTF-8 bytes in String; every value<br>`BYTES`: raw octets in String; every value<br>`DATETIME`: DateTime64, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly<br>`DECIMAL`: Decimal(P, S); values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |  |
 
+### BIGQUERY TABLE emit
+
+| Capability | Declaration | Mirror and transport reason |
+| --- | --- | --- |
+| Entity | BIGQUERY TABLE | No ingest entity is declared. The BigQuery connector appends mapped rows to an existing table through the Storage Write API `_default` stream using a mounted OAuth access token and verifies table metadata through REST `tables.get`. It declares no query or change-data ingestor. |
+| Reference | BIGQUERY client |  |
+| Locator and validation rule | TABLE 'Readings' (bigquery_table) |  |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |  |
+| Options in statement order | No entity-specific options. |  |
+| Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |  |
+| Connector events | None declared. |  |
+| Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |  |
+| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |  |
+| BATCH | required |  |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |  |
+| Batch transformation required | no |  |
+| Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |  |
+| PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |  |
+| External code (`error.external_code`) | BigQuery gRPC status, Google REST error reason or Storage Write row error code: canonical Google reason, gRPC status name or Storage Write row error code; for example `FIELDS_ERROR` |  |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |  |
+| External outcomes | `text containing FIELDS_ERROR`: record rejection<br>`text containing ROW_ERROR_CODE_UNSPECIFIED`: record rejection<br>`text containing INVALID_VALUE`: record rejection<br>`text containing PAYLOAD_TOO_LARGE`: record rejection<br>`text containing UNAUTHENTICATED`: misconfigured<br>`text containing PERMISSION_DENIED`: misconfigured<br>`text containing NOT_FOUND`: misconfigured<br>`text containing FAILED_PRECONDITION`: misconfigured<br>`text containing SCHEMA_MISMATCH`: misconfigured<br>`text containing authError`: misconfigured<br>`text containing accessDenied`: misconfigured<br>`text containing forbidden`: misconfigured<br>`text containing billingNotEnabled`: misconfigured<br>`text containing notFound`: misconfigured<br>`text containing RESOURCE_EXHAUSTED`: transient<br>`text containing UNAVAILABLE`: transient<br>`text containing DEADLINE_EXCEEDED`: transient<br>`text containing ABORTED`: transient<br>`text containing INTERNAL`: transient<br>`text containing rateLimitExceeded`: transient<br>`text containing userRateLimitExceeded`: transient<br>`text containing quotaExceeded`: transient<br>`text containing backendError`: transient<br>`text containing internalError`: transient |  |
+| Buffers | `append_request` (measured by itself): one Storage Write API AppendRows request while it is encoded and sent: the serialized proto2 rows, at most the smaller of BATCH MAX SIZE and 20 MB: set by the smaller of BATCH MAX SIZE and 20 MB; when full, holds back what fills it<br>`grpc_response` (not measured): a decoded Storage Write API AppendRowsResponse, bounded by the gRPC client's max decoding message size: at most 4194304 bytes; when full, fails the publish for the host to retry<br>`table_metadata` (not measured): a REST tables.get metadata response read while verifying the destination table: at most 4194304 bytes; when full, fails the publish for the host to retry |  |
+| Network waits | a client place under the required MAX REQUESTS ceiling: unbounded<br>DNS resolution, TCP connect and TLS handshake for REST and gRPC endpoints: `connect_timeout_ms`; required<br>one Storage Write API AppendRows attempt or tables.get metadata verification: `timeout_ms`; required |  |
+| Driver limits | None declared. |  |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |  |
+| VALUES held at the top level | `BOOL`: BOOL; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: INT64; every value<br>`U64`: NUMERIC (scale-zero decimal digits, no floating-point step); every value<br>`I64`: INT64; every value<br>`F32`: refused when the statement is created: BigQuery has no 32-bit float column; cast explicitly to F64<br>`F64`: FLOAT64; exact finite values, subnormals and infinities; negative zero and NaN are refused<br>`STRING`: STRING; every value<br>`BYTES`: BYTES; every value<br>`DATETIME`: TIMESTAMP; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BigQuery column holds a DURATION losslessly<br>`DECIMAL`: NUMERIC or BIGNUMERIC (checked against column precision and scale); values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |  |
+| VALUES held in a list (BigQuery REPEATED field (or STRUCT&lt;items ARRAY&lt;...&gt;&gt; for optional and nested lists)) | `BOOL`: BOOL; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: INT64; every value<br>`U64`: NUMERIC (scale-zero decimal digits, no floating-point step); every value<br>`I64`: INT64; every value<br>`F32`: refused when the statement is created: BigQuery has no 32-bit float column; cast explicitly to F64<br>`F64`: FLOAT64; exact finite values, subnormals and infinities; negative zero and NaN are refused<br>`STRING`: STRING; every value<br>`BYTES`: BYTES; every value<br>`DATETIME`: TIMESTAMP; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BigQuery column holds a DURATION losslessly<br>`DECIMAL`: NUMERIC or BIGNUMERIC (checked against column precision and scale); values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |  |
+
 ### POSTGRES TABLE emit
 
 | Capability | Declaration | Mirror and transport reason |
@@ -1129,6 +1157,34 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | ON LOST IN FLIGHT | Required in `MODE ACK`, refused elsewhere; the transfer unit is Elasticsearch documents the HTTP client took for upload and the bulk reply did not settle; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |  |
 | External outcomes | `text containing version_conflict_engine_exception`: record rejection<br>`text containing content_too_long_exception`: record rejection<br>`text containing request_entity_too_large_exception`: record rejection<br>`text containing document_parsing_exception`: record rejection<br>`text containing mapper_parsing_exception`: record rejection<br>`text containing invalid_index_name_exception`: misconfigured<br>`text containing index_not_found_exception`: misconfigured<br>`text containing resource_not_found_exception`: misconfigured<br>`text containing security_exception`: misconfigured<br>`text containing cluster_block_exception`: misconfigured<br>`text containing strict_dynamic_mapping_exception`: misconfigured<br>`text containing es_rejected_execution_exception`: transient<br>`text containing too_many_requests_exception`: transient<br>`text containing circuit_breaking_exception`: transient<br>`text containing unavailable_shards_exception`: transient |  |
 | Buffers | `bulk_request` (counted with the rest its ingestor or emitter holds): one encoded bulk request and its document positions: set by BATCH MAX SIZE and BATCH MAX MESSAGES; when exceeded, refuses the request as too large; the same request sent again is refused again<br>`bulk_reply` (counted with the rest its ingestor or emitter holds): one bulk reply and its checked item results: at most 16777216 bytes; when full, fails the publish for the host to retry<br>`index_metadata` (counted with the rest its ingestor or emitter holds): one index metadata reply: at most 4194304 bytes; when full, fails the publish for the host to retry |  |
+| Network waits | a place on the named client: unbounded<br>name resolution, connection and TLS negotiation: `connect_timeout_ms`; required<br>the entire metadata or bulk request through the last response byte: `timeout_ms`; required |  |
+| Driver limits | A request holds only as many documents as can fit their verified answers into the 16 MiB reply limit. |  |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |  |
+| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`: short; every value<br>`I8`: byte; every value<br>`U16`: integer; every value<br>`I16`: short; every value<br>`U32`: long; every value<br>`I32`: integer; every value<br>`U64`: unsigned_long; every value<br>`I64`: long; every value<br>`F32`: finite float; every value<br>`F64`: finite double; every value<br>`STRING`: keyword or text with stored source; every value<br>`BYTES`: binary as standard padded base64; every value<br>`DATETIME`: date_nanos or a whole-millisecond date; every value<br>`DURATION`: refused when the statement is created: Elasticsearch has no exact DURATION field<br>`DECIMAL`: refused when the statement is created: Elasticsearch has no exact DECIMAL field |  |
+| VALUES held in a list (Elasticsearch stored JSON arrays) | `BOOL`: boolean; every value<br>`U8`: short; every value<br>`I8`: byte; every value<br>`U16`: integer; every value<br>`I16`: short; every value<br>`U32`: long; every value<br>`I32`: integer; every value<br>`U64`: unsigned_long; every value<br>`I64`: long; every value<br>`F32`: finite float; every value<br>`F64`: finite double; every value<br>`STRING`: keyword or text with stored source; every value<br>`BYTES`: binary as standard padded base64; every value<br>`DATETIME`: date_nanos or a whole-millisecond date; every value<br>`DURATION`: refused when the statement is created: Elasticsearch has no exact DURATION field<br>`DECIMAL`: refused when the statement is created: Elasticsearch has no exact DECIMAL field |  |
+
+### ELASTICSEARCH DATA STREAM emit
+
+| Capability | Declaration | Mirror and transport reason |
+| --- | --- | --- |
+| Entity | ELASTICSEARCH DATA STREAM | No ingest entity is declared. Nervix appends timestamped documents to a provisioned standard data stream. Elasticsearch chooses the current write index. See [Elasticsearch data streams](emitters.md#elasticsearch-data-streams). |
+| Reference | ELASTICSEARCH client |  |
+| Locator and validation rule | DATA STREAM 'device-events' (elasticsearch_data_stream) |  |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND |  |
+| Options in statement order | `PROVISIONED` (required keyword); required<br>`DOCUMENT ID input.event_id` (required STRING expression); optional; omitted when unset |  |
+| Headers | Not offered: The emitter uses the named client's mounted credential. Field mappings contain document data. |  |
+| Connector events | `elasticsearch_create_with_shard_shortfall` |  |
+| Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |  |
+| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |  |
+| BATCH | required |  |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |  |
+| Batch transformation required | no |  |
+| Envelope | Not offered: DOCUMENT ID supplies create metadata separately from document VALUES. |  |
+| PROPERTIES keys and exact types | Not offered: Document fields belong in VALUES, including the required DATETIME @timestamp. |  |
+| External code (`error.external_code`) | Elasticsearch error type: the structured error type identifier; for example `version_conflict_engine_exception` |  |
+| ON LOST IN FLIGHT | Required in `MODE ACK`, refused elsewhere; the transfer unit is Elasticsearch documents the HTTP client took for upload and the bulk reply did not settle; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |  |
+| External outcomes | `text containing version_conflict_engine_exception`: record rejection<br>`text containing content_too_long_exception`: record rejection<br>`text containing request_entity_too_large_exception`: record rejection<br>`text containing document_parsing_exception`: record rejection<br>`text containing mapper_parsing_exception`: record rejection<br>`text containing invalid_index_name_exception`: misconfigured<br>`text containing index_not_found_exception`: misconfigured<br>`text containing resource_not_found_exception`: misconfigured<br>`text containing security_exception`: misconfigured<br>`text containing cluster_block_exception`: misconfigured<br>`text containing strict_dynamic_mapping_exception`: misconfigured<br>`text containing es_rejected_execution_exception`: transient<br>`text containing too_many_requests_exception`: transient<br>`text containing circuit_breaking_exception`: transient<br>`text containing unavailable_shards_exception`: transient |  |
+| Buffers | `bulk_request` (counted with the rest its ingestor or emitter holds): one encoded bulk request and its document positions: set by BATCH MAX SIZE and BATCH MAX MESSAGES; when exceeded, refuses the request as too large; the same request sent again is refused again<br>`bulk_reply` (counted with the rest its ingestor or emitter holds): one bulk reply and its checked item results: at most 16777216 bytes; when full, fails the publish for the host to retry<br>`index_metadata` (counted with the rest its ingestor or emitter holds): one index metadata reply: at most 4194304 bytes; when full, fails the publish for the host to retry<br>`stream_metadata` (counted with the rest its ingestor or emitter holds): one data stream metadata reply, also while checking a bulk reply across rollover: at most 4194304 bytes; when full, fails the publish for the host to retry |  |
 | Network waits | a place on the named client: unbounded<br>name resolution, connection and TLS negotiation: `connect_timeout_ms`; required<br>the entire metadata or bulk request through the last response byte: `timeout_ms`; required |  |
 | Driver limits | A request holds only as many documents as can fit their verified answers into the 16 MiB reply limit. |  |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |  |
@@ -1530,6 +1586,32 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
+### BIGQUERY client
+
+| Capability | Declaration |
+| --- | --- |
+| Kind | BIGQUERY |
+| Connection pooling | unpooled |
+| CONFIG owner class | Nervix |
+| Statement options | `MAX REQUESTS 16` (positive count); required |
+
+| Key | Written | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `connect_timeout_ms` | without quotes | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `dataset` | without quotes | `CONFIG` | every use of this block | required | string | Nervix; strict | no | none |
+| `endpoint` | without quotes | `CONFIG` | every use of this block | required | origin URL with only a scheme, host and optional port (https) | Nervix; strict | no | none |
+| `project` | without quotes | `CONFIG` | every use of this block | required | string | Nervix; strict | no | none |
+| `timeout_ms` | without quotes | `EMITTER` | `BIGQUERY TABLE` emitter | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | without quotes | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy; only from the resource the client mounts with MOUNT |
+| `token_file` | without quotes | `CONFIG` | every use of this block | required | file path, with resource mount templates resolved before use | Nervix; strict | yes | access token; one line and nothing else; only from the resource the client mounts with MOUNT |
+| `write_endpoint` | without quotes | `EMITTER` | `BIGQUERY TABLE` emitter | required | origin URL with only a scheme, host and optional port (https) | Nervix; strict | no | none |
+
+Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
+
+| Capability | Declaration |
+| --- | --- |
+| Additional declared constraints | Written for one use, with exactly one of these blocks: EMITTER. |
+
 ### POSTGRES client
 
 | Capability | Declaration |
@@ -1744,7 +1826,7 @@ Delegated property namespaces: header.*, s3.*, client.*, gcs.*, adls.*. Reserved
 | `api_key_file` | without quotes | `CONFIG` | every use of this block | required | file path, with resource mount templates resolved before use | Nervix; strict | yes | driver file; only from the resource the client mounts with MOUNT |
 | `connect_timeout_ms` | without quotes | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 | `endpoint` | without quotes | `CONFIG` | every use of this block | required | origin URL with only a scheme, host and optional port (https) | Nervix; strict | no | none |
-| `timeout_ms` | without quotes | `EMITTER` | `ELASTICSEARCH INDEX` emitter | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `timeout_ms` | without quotes | `EMITTER` | `ELASTICSEARCH INDEX` emitter and `ELASTICSEARCH DATA STREAM` emitter | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 | `tls_ca_file` | without quotes | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy; only from the resource the client mounts with MOUNT |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.

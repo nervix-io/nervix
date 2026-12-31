@@ -40,7 +40,7 @@ const ENTITY_KINDS: [ModelKind; 4] = [
 ];
 
 /// The states a wait can name: every state a replica copies.
-const COPIED_STATES: [OwnershipStateComponent; 9] = [
+const COPIED_STATES: [OwnershipStateComponent; 10] = [
     OwnershipStateComponent::BranchAggregated,
     OwnershipStateComponent::BranchLifecycle,
     OwnershipStateComponent::Deduplicator,
@@ -50,6 +50,7 @@ const COPIED_STATES: [OwnershipStateComponent; 9] = [
     OwnershipStateComponent::WindowProcessor,
     OwnershipStateComponent::Inferencer,
     OwnershipStateComponent::ReordererRows,
+    OwnershipStateComponent::CorrelatorRecords,
 ];
 
 #[derive(Debug, bolero::TypeGenerator)]
@@ -63,7 +64,7 @@ struct SyncWireCase {
     replicas: u32,
     /// Which states a mark or a wait names, one bit for each.
     states: u16,
-    numbers: [u64; 9],
+    numbers: [u64; COPIED_STATES.len()],
     cursor: [u64; 2],
     schema: [u8; 32],
     model: [u8; 32],
@@ -128,7 +129,7 @@ impl SyncWireCase {
     }
 
     /// Those of `choices` this case selects.
-    fn selected<Choice>(&self, choices: [Choice; 9]) -> Vec<Choice> {
+    fn selected<Choice>(&self, choices: [Choice; COPIED_STATES.len()]) -> Vec<Choice> {
         choices
             .into_iter()
             .enumerate()
@@ -138,7 +139,7 @@ impl SyncWireCase {
     }
 
     /// The states a mark can name, each laid out as this case says.
-    fn marked_states(&self) -> [RuntimeState; 9] {
+    fn marked_states(&self) -> [RuntimeState; COPIED_STATES.len()] {
         let schema = SchemaFingerprint::from_digest(self.schema);
         [
             RuntimeState::BranchAggregated,
@@ -156,6 +157,7 @@ impl SyncWireCase {
                 model: InferencerModelFingerprint::from_digest(self.model),
             },
             RuntimeState::Reorderer { schema },
+            RuntimeState::Correlator { schema },
         ]
     }
 
