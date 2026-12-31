@@ -394,6 +394,10 @@ impl EmitterLifecycle for BigQueryTableEmitter {
         Some(Box::pin(self.verify_table_schema()))
     }
 
+    fn has_unsettled_delivery(&self) -> bool {
+        !self.uncertain_writes.is_empty()
+    }
+
     async fn finish(&mut self, _deadline: Instant) -> EmitterFinishResult {
         self.transport.close_stream();
         Ok(EmitterFinish::NothingHeld)

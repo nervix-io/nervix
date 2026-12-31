@@ -18,12 +18,14 @@ use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, IntoStaticStr};
 
 use crate::{
-    CreateDeduplicator, CreateEmitter, CreateGenerator, CreateIngestor, CreateJunction,
+    ClientName, CreateDeduplicator, CreateEmitter, CreateGenerator, CreateIngestor, CreateJunction,
     CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateWireSchema, EmitterName,
     IngestorInput, Model, ModelKind, ModelName, NodeRef, ProcessorInputs, ProcessorOutput,
     ProcessorOutputs, RelayName, VhostName, WasmStateReset,
 };
 
+#[cfg(test)]
+mod client_mount_tests;
 mod commit;
 mod impact;
 mod inspection;
@@ -96,6 +98,10 @@ pub enum DynamicModelUpdate {
     /// does not read the certificate, so no execution node changes; every node's HTTPS listener
     /// installs the new certificate instead.
     VhostTlsVersion { vhost: VhostName },
+    /// The client mounts another version of the resource it already binds, with every other
+    /// setting unchanged. Running emitters using the client reload their connector generation in
+    /// place without pausing the domain or discarding buffered writes.
+    ClientMountVersion { client: ClientName },
     /// The partition transition of the parametrizer dividing a node that keeps state per key
     /// retired: every key lies in its partition. The node's units stop claiming keys where they
     /// run, and the units that held only keys the previous count placed in them end.
@@ -113,6 +119,7 @@ impl DynamicModelUpdate {
             }
             Self::Emitter { emitter, .. } => NodeRef::new(ModelKind::Emitter, emitter.clone()),
             Self::VhostTlsVersion { vhost } => NodeRef::new(ModelKind::Vhost, vhost.clone()),
+            Self::ClientMountVersion { client } => NodeRef::new(ModelKind::Client, client.clone()),
             Self::PartitionTransitionRetired { node } => node.clone(),
         }
     }
@@ -125,6 +132,7 @@ impl DynamicModelUpdate {
             | Self::Processor { .. }
             | Self::WasmStateReset { .. }
             | Self::Emitter { .. }
+            | Self::ClientMountVersion { .. }
             | Self::PartitionTransitionRetired { .. } => ActivationAction::Activate,
             Self::VhostTlsVersion { .. } => ActivationAction::RefreshHttpsListener,
         }
@@ -275,6 +283,7 @@ declare_model_change_aspects! {
     WireSchemaDefinition => DomainPause, None, false;
     CodecDefinition => DomainPause, None, false;
     ClientConfig => DomainPause, None, false;
+    ClientMountVersion => Dynamic, None, false;
     VhostHostnames => DomainPause, None, false;
     VhostTls => DomainPause, None, false;
     VhostTlsVersion => Dynamic, None, false;
@@ -408,11 +417,20 @@ impl Model {
         if self.kind() == ModelKind::Client {
             let is_same_client_type = candidate.kind() == ModelKind::Client
                 && std::mem::discriminant(self) == std::mem::discriminant(candidate);
-            return if is_same_client_type && self.name() == candidate.name() {
-                definition_change_aspect(ModelChangeAspect::ClientConfig)
-            } else {
-                ModelChangeAspects::replaced()
-            };
+            if !is_same_client_type || self.name() != candidate.name() {
+                return ModelChangeAspects::replaced();
+            }
+            if client_changes_only_mount_version(self, candidate) {
+                let mut changes = ModelChangeAspects::default();
+                changes.push_dynamic(
+                    ModelChangeAspect::ClientMountVersion,
+                    DynamicModelUpdate::ClientMountVersion {
+                        client: ClientName::from(&candidate.name()),
+                    },
+                );
+                return changes;
+            }
+            return definition_change_aspect(ModelChangeAspect::ClientConfig);
         }
 
         match (self, candidate) {
@@ -1234,6 +1252,16 @@ fn parametrizer_change_aspects(
 
 /// Reports a whole-definition change for a model kind whose every field participates in typing,
 /// routing, or connection identity, so no part of it can change without quiescing the domain.
+fn client_changes_only_mount_version(base: &Model, candidate: &Model) -> bool {
+    let normalize = |model: &Model| {
+        let normalized: Result<Model, std::convert::Infallible> =
+            model.clone().try_map_resource_versions(|_, _| Ok(0));
+        let Ok(model) = normalized;
+        model
+    };
+    normalize(base) == normalize(candidate)
+}
+
 fn definition_change_aspect(aspect: ModelChangeAspect) -> ModelChangeAspects {
     ModelChangeAspects {
         aspects: vec![aspect],

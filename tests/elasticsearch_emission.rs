@@ -42,6 +42,7 @@ pub(super) struct ElasticsearchEmission {
     proxy: FaultProxy,
     reader: RestClient,
     held_bulk: Option<HeldBulk>,
+    waiting_bulk_release: Option<oneshot::Sender<()>>,
 }
 
 struct HeldBulk {
@@ -187,7 +188,30 @@ async fn provision_elasticsearch_target(world: &mut ScenarioWorld, kind: TargetK
         proxy,
         reader,
         held_bulk: None,
+        waiting_bulk_release: None,
     });
+}
+
+#[given("an Elasticsearch read-only resource is prepared")]
+async fn given_elasticsearch_read_only_resource(world: &mut ScenarioWorld) {
+    let root = scenario_fixture_root(world).await;
+    let index = world
+        .elasticsearch_emission
+        .as_ref()
+        .assured("the scenario provisioned an Elasticsearch target");
+    let read_only = index
+        .scope
+        .scope()
+        .create_reader_api_key(&[&index.target])
+        .await
+        .assured("the fixture grants a read-only key that can read index metadata");
+    let authority = index.proxy.authority().to_vec();
+    let directory = root.join("elasticsearch-readonly-identity");
+    write_identity(directory.clone(), authority, Some(read_only)).await;
+    world.placeholders.insert(
+        "es_readonly_identity".to_owned(),
+        directory.display().to_string(),
+    );
 }
 
 async fn write_identity(directory: PathBuf, authority: Vec<u8>, key: Option<ApiKey>) {
@@ -233,6 +257,28 @@ async fn when_elasticsearch_replacements_are_prepared(world: &mut ScenarioWorld)
     world.placeholders.insert(
         "es_invalid_replacement".to_owned(),
         invalid.display().to_string(),
+    );
+}
+
+#[when("another valid Elasticsearch writer replacement is prepared")]
+async fn when_second_elasticsearch_replacement_is_prepared(world: &mut ScenarioWorld) {
+    let root = scenario_fixture_root(world).await;
+    let index = world
+        .elasticsearch_emission
+        .as_ref()
+        .assured("the scenario provisioned an index");
+    let replacement = index
+        .scope
+        .scope()
+        .create_writer_api_key(&[&index.target])
+        .await
+        .assured("the second replacement keeps exactly the original writer privileges");
+    let authority = index.proxy.authority().to_vec();
+    let valid = root.join("elasticsearch-second-valid-replacement");
+    write_identity(valid.clone(), authority, Some(replacement)).await;
+    world.placeholders.insert(
+        "es_second_valid_replacement".to_owned(),
+        valid.display().to_string(),
     );
 }
 
@@ -364,6 +410,38 @@ async fn when_elasticsearch_rolls_over_during_bulk(world: &mut ScenarioWorld) {
     held.release
         .send(())
         .assured("the bulk exchange is still waiting for rollover");
+}
+
+#[then(expr = "within {string} the held Elasticsearch bulk exchange is waiting")]
+async fn then_held_elasticsearch_bulk_is_waiting(world: &mut ScenarioWorld, within: String) {
+    let within = humantime::parse_duration(&within)
+        .assured("the scenario wait duration is a valid humantime expression");
+    let fixture = world
+        .elasticsearch_emission
+        .as_mut()
+        .assured("the test provisioned an Elasticsearch target");
+    let held = fixture.held_bulk.take().assured("one bulk is held");
+    timeout(within, held.received)
+        .await
+        .assured("the controlled proxy reached the held point in the bulk exchange")
+        .assured("the proxy notified the test while holding the bulk exchange");
+    fixture.waiting_bulk_release = Some(held.release);
+}
+
+#[when("the held Elasticsearch bulk exchange is released")]
+async fn when_held_elasticsearch_bulk_is_released(world: &mut ScenarioWorld) {
+    let fixture = world
+        .elasticsearch_emission
+        .as_mut()
+        .assured("the test provisioned an Elasticsearch target");
+    let release = fixture
+        .waiting_bulk_release
+        .take()
+        .assured("one bulk exchange is currently held and waiting for release");
+    world.background_plexus_unblocked_at = Some(nervix_primitives::time::Instant::now());
+    release
+        .send(())
+        .assured("the controlled proxy is still waiting to release the bulk exchange");
 }
 
 #[then(regex = r"^the Elasticsearch (?:index|data stream) contains exactly these documents$")]

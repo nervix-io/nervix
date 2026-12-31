@@ -752,6 +752,47 @@ impl<Config> EmitterConnectorPlan<Config> {
     }
 }
 
+impl<Config> EmitterConnectorPlan<Config> {
+    /// Whether this emitter connects through `client` (including an Iceberg emitter's storage or
+    /// REST catalog client).
+    pub(crate) fn references_client(&self, client: &ClientName) -> bool {
+        match self {
+            Self::Client(_) | Self::Prometheus(_) => false,
+            Self::Http(HttpEmitterPlan::Request(plan)) => &plan.client.name == client,
+            Self::Kafka(KafkaEmitterPlan::Topic(plan)) => &plan.client.name == client,
+            Self::Pulsar(PulsarEmitterPlan::Topic(plan)) => &plan.client.name == client,
+            Self::RabbitMq(RabbitMqEmitterPlan::Queue(plan)) => &plan.client.name == client,
+            Self::RabbitMq(RabbitMqEmitterPlan::Exchange(plan)) => &plan.client.name == client,
+            Self::Redis(RedisEmitterPlan::PubSub(plan)) => &plan.client.name == client,
+            Self::Mqtt(MqttEmitterPlan::Topic(plan)) => &plan.client.name == client,
+            Self::Nats(NatsEmitterPlan::Subject(plan)) => &plan.client.name == client,
+            Self::Nats(NatsEmitterPlan::Stream(plan)) => &plan.client.name == client,
+            Self::ZeroMq(ZeroMqEmitterPlan::Push(plan)) => &plan.client.name == client,
+            Self::Syslog(SyslogEmitterPlan::Collector(plan)) => &plan.client.name == client,
+            Self::Sqs(SqsEmitterPlan::Queue(plan)) => &plan.client.name == client,
+            Self::Sentry(SentryEmitterPlan::Event(plan)) => &plan.client.name == client,
+            Self::Otel(OtelEmitterPlan::Logs(plan)) => &plan.export.client.name == client,
+            Self::Otel(OtelEmitterPlan::Metrics(plan)) => &plan.export.client.name == client,
+            Self::Otel(OtelEmitterPlan::Traces(plan)) => &plan.export.client.name == client,
+            Self::ClickHouse(ClickHouseEmitterPlan::Table(plan)) => &plan.client.name == client,
+            Self::BigQuery(BigQueryEmitterPlan::Table(plan)) => &plan.client.name == client,
+            Self::Elasticsearch(ElasticsearchEmitterPlan::Index(plan)) => {
+                &plan.client.name == client
+            }
+            Self::Elasticsearch(ElasticsearchEmitterPlan::DataStream(plan)) => {
+                &plan.client.name == client
+            }
+            Self::Postgres(PostgresEmitterPlan::Table(plan)) => &plan.client.name == client,
+            Self::MySql(MySqlEmitterPlan::Table(plan)) => &plan.client.name == client,
+            Self::MongoDb(MongoDbEmitterPlan::Collection(plan)) => &plan.client.name == client,
+            Self::Snowflake(SnowflakeEmitterPlan::Table(plan)) => &plan.client.name == client,
+            Self::Iceberg(IcebergEmitterPlan::Table(plan)) => {
+                &plan.storage.name == client || &plan.catalog.name == client
+            }
+        }
+    }
+}
+
 impl EmitterConnectorPlan<DeclaredClientConfig> {
     fn resolve_clients<Failure>(
         self,
@@ -891,6 +932,13 @@ pub(super) struct ClientConsumerEmitterPlan {
     pub(super) window: AckWindow,
     pub(super) ack_timeout: Duration,
     pub(super) batch: EmitterBatchPolicy,
+}
+
+impl<Config> EmitterStartPlan<Config> {
+    /// Whether this emitter connects through `client`.
+    pub(crate) fn references_client(&self, client: &ClientName) -> bool {
+        self.connector.references_client(client)
+    }
 }
 
 impl EmitterStartPlan<DeclaredClientConfig> {
