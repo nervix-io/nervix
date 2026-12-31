@@ -1391,6 +1391,8 @@ impl Runtime {
         relays: &HashMap<RelayName, Arc<RelayBoundaryServices>>,
         wait: TaskStopWait,
     ) {
+        let mut relays = relays.iter().collect::<Vec<_>>();
+        relays.sort_by(|(left, _), (right, _)| left.cmp(right));
         for (relay, services) in relays {
             nervix_primitives::task::consume_budget().await;
             let finished = wait

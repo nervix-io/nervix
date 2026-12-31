@@ -1688,6 +1688,7 @@ impl Runtime {
                 relays.push((relay.clone(), services.clone()));
             }
         }
+        relays.sort_by(|(left, _), (right, _)| left.cmp(right));
         let forced = forced_recovery_relays.iter().collect::<BTreeSet<_>>();
         let mut readers = Self::remote_runtime_consumers_for_revision(revision, local_node_id);
         for (relay, services) in relays {
