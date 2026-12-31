@@ -5,6 +5,8 @@
 //! - **Depends on.** The complete server composition, native client, and the Turmoil scenario driver.
 //! - **Must not know.** The internal representation of the stores the restarted node reopens.
 
+#![recursion_limit = "256"]
+
 #[path = "whole_nodes_turmoil/blocked_replica.rs"]
 mod blocked_replica;
 #[path = "whole_nodes_turmoil/branch_counts.rs"]

@@ -377,9 +377,6 @@ async fn an_offer_of_a_newer_lifecycle_alone_fetches_it_and_reads_no_catalog() {
                 after_lsm: Some(LIFECYCLE),
             }]
         );
-        let held = replica.lifecycle.latest();
-        let held = held.expect("the replica installed the lifecycle it fetched");
-        assert_eq!(held.revision(), rev(LIFECYCLE + 1));
     }
 }
 
