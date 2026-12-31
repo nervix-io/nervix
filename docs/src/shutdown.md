@@ -2306,7 +2306,7 @@ it confirms a copy, depends on the state:
 | What a processor keeps for its branches: a deduplicator's keys, open windows, an inferencer's tensors, the rows a reorderer holds, the records a correlator holds, a WASM guest's saves | About one publication interval later at most | Stored the copy and forced it to disk |
 | The list of a partition's branches, and the metric totals of a graph node | About one publication interval later at most. The one branch of an unparametrized processor is named at once | Stored the copy and forced it to disk |
 | The positions of a Kafka ingestor with `OFFSET BY DOMAIN` | Before the commit completes, from the owner's memory | Taken the position into memory. It stores it with its own next regular save |
-| The materialized rows of a relay | After each save of the owner: the regular one, a `SYNC`'s, or the one that a key which moved to the partition asks for | Stored the copy and forced it to disk |
+| The materialized rows of a relay | After each save of the owner: the regular one, a `SYNC`'s, the one that a key which moved to the partition asks for, or the one that settles a key's move away from it | Stored the copy and forced it to disk |
 
 A commit of `OFFSET BY DOMAIN` completes once every replica has confirmed the position. No other
 message waits for a confirmation. A partition that gave a key away keeps its copy of the key until

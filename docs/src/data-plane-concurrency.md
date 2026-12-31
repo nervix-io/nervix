@@ -4305,25 +4305,24 @@ The owner tests hold every rule against the most its step holds at once, which t
 allocator measures on the step's thread. Periodic writers select their namespace before executor
 admission, write one 64 KiB database chunk per batch, synchronize the chunks, then synchronize the
 replacement checkpoint header. A relay's writer also saves between its intervals when the relay's
-unit waits to see a revision stored, as after it gave rows away. Such a save moves no regular one and
-does not offer the revision to replicas before its regular snapshot
-([Confirming a forget](#confirming-a-forget)). A queued writer whose
-namespace was replaced is inert, and a pinned reader continues through the same database snapshot.
-Replica installation rejects a lower revision
-before clearing its current entries.
+unit waits to see a revision stored, as after it gave rows away. Such a save moves no regular one,
+and it offers the revision to the replicas only when something waits for that
+([Confirming a forget](#confirming-a-forget)). A queued writer whose namespace was replaced is
+inert, and a pinned reader continues through the same database snapshot. Replica installation
+rejects a lower revision before clearing its current entries.
 
 A node that reads the materialized snapshot of another one takes the staging room of its described
 length before it opens the transfer, and gives that room back before it waits for more when a longer
-generation replaced the described one. A replica takes no staging room. It writes each chunk into its
-own state store as it arrives, has the store select the copy once its length and digest are those of
-the description, and forces it to disk. Then it opens the stored rows, takes them into memory and
-confirms the revision its store has. So a copy costs a replica one write, of the bytes its owner
-sent, and the relay's checkpoint writer finds nothing left to save there. That writer still saves
-what a replica applied itself before it lost the unit, and a save of it that ends beside a newer copy
-takes nothing back: the store and the count of what is stored both keep the newer one. Reader and
-replica release the response stream at EOF, before local verification or Arrow decoding. Those local
-operations retain their own staging and memory admission; they do not keep Snapshot request or
-connection-stream permits while waiting for executor work.
+generation replaced the described one. A replica takes no staging room. It writes each chunk into
+its own state store as it arrives, has the store select the copy once its length and digest are
+those of the description, and forces it to disk. Then it opens the stored rows, takes them into
+memory and confirms the revision its store has. So a copy costs a replica one write, of the bytes
+its owner sent, and the relay's checkpoint writer finds nothing left to save there. That writer
+still saves what a replica applied itself before it lost the unit, and a save of it that ends beside
+a newer copy takes nothing back: the store and the count of what is stored both keep the newer one.
+Reader and replica release the response stream at EOF, before local verification or Arrow decoding.
+Those local operations retain their own staging and memory admission; they do not keep Snapshot
+request or connection-stream permits while waiting for executor work.
 
 Metadata and Arrow decoding of a stored snapshot admit a section's encoded input and working
 scratch together against the node's total. Framing input is released before the next read
@@ -6309,13 +6308,13 @@ the claimant asks that key's former holder to forget it.
   as well. A replica that asks gets the lifecycle the replicas are told of. While the store already
   keeps the newer one, the answer is read from memory. A lifecycle that is too large for a save
   beside the loop waits for the periodic snapshot in its own time when only forgets wait for it.
-- **A materialized relay's** checkpoint writer stores the records when it is asked to, and offers
-  the replicas nothing. Its next regular save, the save for a sync, or its last one as the relay
-  ends offers them the newest stored revision, also when nothing changed since that was stored. What
-  the unit asks for puts no regular save off. A unit that took a row over asks for the offer as well
-  while [the row's holder keeps input waiting](#records-of-one-key-in-two-partitions). The writer
-  then offers what it stored, but not while the replicas have yet to hear that the unit gave a row
-  away.
+- **A materialized relay's** checkpoint writer stores the records when it is asked to. For a forget
+  that settles a claim it also offers the replicas what it stored, unless they would lose a row
+  that a claimant's replica may still lack. For any other forget it offers them nothing. Its next
+  regular save, the save for a sync, or its last one as the relay ends offers them the newest stored
+  revision, also when nothing changed since that was stored. What the unit asks for puts no regular
+  save off. A unit that took a row over asks for the offer as well while [the row's holder keeps
+  input waiting](#records-of-one-key-in-two-partitions), and the same condition holds for that one.
 
 A unit can be holder and claimant at once, as when a count grows from three to five. Its save for
 its forgets can then store a row it has just claimed, and offers it to nobody. The unit does not

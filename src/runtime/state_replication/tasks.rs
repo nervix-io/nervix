@@ -728,12 +728,13 @@ impl Runtime {
     ///
     /// A save for a sync is a regular one that comes early: it offers the replicas what it stored.
     ///
-    /// The unit asks for a save to confirm that it forgot rows it gave away. A row's new unit has
-    /// it on every replica of its own before it asks for that, so nothing waits for this unit's
-    /// replicas to drop their copy. So this save only stores the records and tells the replicas
-    /// nothing. The unit also asks for one when the former unit of a row it took over holds back
-    /// further records of the row's key until it may forget its copy. That save offers the
-    /// replicas what it stored, unless they would hear of a row given away with it.
+    /// The unit asks for a save to confirm that it forgot rows it gave away. While a replica of such
+    /// a row's new unit may lack the row, this save only stores the records and tells this unit's
+    /// replicas nothing, because theirs can be the last copy on another server. Once they all have
+    /// it, the save offers this unit's replicas what it stored: the row's move is over only when
+    /// they dropped the row too. The unit also asks for one when the former unit of a row it took
+    /// over holds back further records of the row's key until it may forget its copy. That save
+    /// offers the replicas what it stored, unless they would hear of a row given away too early.
     ///
     /// Whatever the unit asks for, the regular saves fall due as if it had not. The next of those,
     /// or the last write, offers the replicas what is stored by then. A save the unit waits for
