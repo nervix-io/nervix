@@ -503,9 +503,10 @@ impl ProcessorNodeCommand {
             | Self::PartitionDemand(_)
             | Self::PartitionTransitionRetired
             | Self::SaveBranches { .. } => CommandTurn::BehindOpening,
-            Self::PartitionOffer(_) | Self::Handoff { .. } | Self::Discard { .. } => {
-                CommandTurn::AtOnce
-            }
+            Self::PartitionOffer(_)
+            | Self::PartitionForgetReplicated { .. }
+            | Self::Handoff { .. }
+            | Self::Discard { .. } => CommandTurn::AtOnce,
         }
     }
 }
