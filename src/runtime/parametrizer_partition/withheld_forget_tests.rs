@@ -7,8 +7,9 @@
 //!   forgotten, that neither partition of the key ends a branch then for want of room, and that a
 //!   key which cannot move yet keeps no other one from leaving; that a former partition which starts
 //!   again from an older copy forgets a key once more, that it is asked for that only once its owner
-//!   was heard from, that a key which ended meanwhile does not begin again, and that it ends no key
-//!   only because it was asked for it; that a key which began after its node failed to change the
+//!   was heard from, that an answer of its last owner does not settle what its next one has, that a
+//!   key which ended meanwhile does not begin again, and that it ends no key only because it was
+//!   asked for it; that a key which began after its node failed to change the
 //!   count is not taken for such an ended one; that a former partition out of reach holds back only
 //!   its own keys; that the wait ends with the return of such a node; that it holds back nothing
 //!   else, neither a record nor a takeover, nor a key it has no state of, nor an older record that
@@ -37,7 +38,10 @@ use nervix_models::{
     ParametrizerPartitionEpoch, ScheduledDomain,
 };
 use nervix_primitives::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Mutex, Notify,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::timeout,
 };
 use nonzero_ext::nonzero;
@@ -103,6 +107,10 @@ struct FormerPartitionElsewhere {
     has_key: Arc<AtomicBool>,
     /// How often another partition asked which of its keys this one has.
     asked: Arc<AtomicUsize>,
+    /// Notified each time the partition forgot the key.
+    forgot: Arc<Notify>,
+    /// Held by a test for as long as the partition's answer that it forgot the key is on its way.
+    answer_on_its_way: Arc<Mutex<()>>,
 }
 
 impl FormerPartitionElsewhere {
@@ -112,6 +120,8 @@ impl FormerPartitionElsewhere {
             key: key.clone(),
             has_key: Arc::new(AtomicBool::new(false)),
             asked: Arc::new(AtomicUsize::new(0)),
+            forgot: Arc::new(Notify::new()),
+            answer_on_its_way: Arc::new(Mutex::new(())),
         };
         node.transport
             .register_handler::<BranchClaimRequest, _, _>({
@@ -120,7 +130,7 @@ impl FormerPartitionElsewhere {
                     let partition = partition.clone();
                     async move {
                         PartitionTransitionResponse {
-                            result: Ok(partition.answer(&request)),
+                            result: Ok(partition.answer(&request).await),
                         }
                     }
                 }
@@ -129,7 +139,7 @@ impl FormerPartitionElsewhere {
         partition
     }
 
-    fn answer(&self, request: &PartitionTransitionRequest) -> PartitionTransitionAnswer {
+    async fn answer(&self, request: &PartitionTransitionRequest) -> PartitionTransitionAnswer {
         match request {
             PartitionTransitionRequest::CatalogShard { .. } => {
                 self.asked.fetch_add(1, Ordering::SeqCst);
@@ -144,6 +154,8 @@ impl FormerPartitionElsewhere {
             }
             PartitionTransitionRequest::Forget { .. } => {
                 self.has_key.store(false, Ordering::SeqCst);
+                self.forgot.notify_one();
+                drop(self.answer_on_its_way.lock().await);
                 PartitionTransitionAnswer::Forgotten
             }
             PartitionTransitionRequest::Release { .. } => {
@@ -217,6 +229,20 @@ impl KeyFormerlyElsewhere {
         }
         .receive_complete_table(version, branches)
         .await;
+    }
+
+    /// The new partition looks once for keys that others have for it. This does not wait for the
+    /// answer to a forget that the partition asks for.
+    async fn look_once(&self) {
+        let node = &self.cluster.node;
+        let clock = node
+            .runtime
+            .domain_clock_lifecycle(&domain("default"))
+            .assured("this node has the domain");
+        node.bring_followers_up_to_date(Self::CLAIMANT).await;
+        node.runtime
+            .claim_moved_keys(&node.service(Self::CLAIMANT), &clock)
+            .await;
     }
 
     /// The new partition looks several times for keys that others have for it.
@@ -553,6 +579,47 @@ async fn a_former_partition_that_moves_is_asked_again_once_its_next_owner_was_he
     assert!(
         !former.has_key.load(Ordering::SeqCst),
         "the partition was asked to forget the key it came back with"
+    );
+    assert_eq!(former.asked.load(Ordering::SeqCst), 1, "it has no key left");
+}
+
+/// A schedule can give a former partition to another node while the answer of its last owner, that it
+/// forgot the key, is still on its way. The next owner starts from an older copy that names the key
+/// again, and the new partition reads which keys it has before that answer arrives. The answer is
+/// about the last owner's copy alone, so the next owner is asked as well. Nobody else would ask it,
+/// and the change of the count would never end.
+#[nervix_primitives::test]
+async fn a_former_partitions_next_owner_is_asked_too_when_its_last_one_answers_late() {
+    let moved = KeyFormerlyElsewhere::start().await;
+    moved.look_for_keys().await;
+    let last = &moved.former;
+    let on_its_way = last.answer_on_its_way.lock().await;
+    last.has_key.store(true, Ordering::SeqCst);
+    moved.hear_of_former_partition(2, Some(1)).await;
+    moved.look_once().await;
+    timeout(HANG_GUARD, last.forgot.notified())
+        .await
+        .assured("the partition that names the key is asked to forget it");
+
+    let next = &moved.cluster.third;
+    let former = FormerPartitionElsewhere::run_by(next, &moved.key);
+    former.has_key.store(true, Ordering::SeqCst);
+    moved
+        .run_former_partition_on(&changed_epoch(direct(4), direct(8)), next)
+        .await;
+    moved.hear_of_former_partition(1, Some(1)).await;
+    moved.look_once().await;
+    assert_eq!(
+        former.asked.load(Ordering::SeqCst),
+        1,
+        "the new partition read which keys the next owner has"
+    );
+
+    drop(on_its_way);
+    moved.look_for_keys().await;
+    assert!(
+        !former.has_key.load(Ordering::SeqCst),
+        "the next owner was asked to forget the key it came back with"
     );
     assert_eq!(former.asked.load(Ordering::SeqCst), 1, "it has no key left");
 }

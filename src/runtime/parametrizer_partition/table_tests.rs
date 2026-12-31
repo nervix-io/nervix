@@ -4,7 +4,8 @@
 //! - **Owns.** The claims that a partition's table holds the branches of its registry in the order
 //!   of their keys whatever happens to them, that a node which takes every change and one which
 //!   reads the whole table hold the same, that only a claim keeps a branch beyond the partition's
-//!   share, and that no view takes a key its parametrizer does not declare.
+//!   share, that an answered forget withdraws no other one that the table owes for the branch, and
+//!   that no view takes a key its parametrizer does not declare.
 //! - **Depends on.** The production owner in a partition transition, the views made from its
 //!   changes and its table, and their encoded peer records.
 //! - **Must not know.** How a change reaches a follower, or what reads a view.
@@ -154,6 +155,34 @@ fn a_completed_forget_finds_the_next_pending_key_in_table_order() {
     assert_eq!(first, keys[1]);
     assert_eq!(second, keys[3]);
     assert!(table.next_owed_forget_after(&second).is_none());
+}
+
+/// The partition a branch came from can have a copy of it again before it answered that it forgot
+/// the last one. The forget owed for the new copy names the same partition and the same revision,
+/// and still waits for an answer of its own.
+#[test]
+fn an_answered_forget_leaves_the_one_that_is_owed_since() {
+    let key = Customer::numbered(0).key_in_partition(0, PartitionEpochNumber::FIRST);
+    let owed = || {
+        Arc::new(OwedForget {
+            holders: vec![FORMER],
+            since: 1,
+        })
+    };
+    let answered = owed();
+    let mut table = BranchTable::empty(order());
+    table.admit(ordered(key.clone()), 1, Some(answered.clone()));
+    let owed_since = owed();
+    table.owe_forget(&key, Some(owed_since.clone()));
+
+    table.confirm_forgotten(&key, &answered);
+    assert_eq!(
+        table.owed_forget(&key),
+        Some(&owed_since),
+        "nobody answered for the new copy"
+    );
+    table.confirm_forgotten(&key, &owed_since);
+    assert_eq!(table.owed_forget(&key), None);
 }
 
 /// The node that owns the partition.

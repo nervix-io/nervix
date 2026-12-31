@@ -98,6 +98,10 @@ impl ParametrizerPartition {
     /// What to do about `cataloged`, a key that another partition holds for this one. Remembers that
     /// the other partition has to forget a key this owner has, in case the owner did not know.
     ///
+    /// The owner can be waiting for that partition's answer about the key already. The partition may
+    /// have got its next owner since the request, with an older copy that names the key again, and
+    /// the last one's answer says nothing about that copy. So the owner owes a new forget each time.
+    ///
     /// An owner that restarted knows which branches it has, and not where they came from. Nor did
     /// its replicas confirm anything to it. So it stores the registry it restored once more, as a
     /// new revision that they can confirm.
@@ -109,12 +113,12 @@ impl ParametrizerPartition {
         if self.table.is_released(key) {
             return CatalogedStep::AwaitForget;
         }
-        let known = self.table.owed_forget(key).cloned();
-        let owed = match known {
-            Some(owed) if owed.holders.contains(holder) => return CatalogedStep::Forget(owed),
+        let owed = match self.table.owed_forget(key) {
             Some(owed) => {
-                let mut holders = vec![*holder];
-                holders.extend(&owed.holders);
+                let mut holders = owed.holders.clone();
+                if !holders.contains(holder) {
+                    holders.insert(0, *holder);
+                }
                 OwedForget {
                     holders,
                     since: owed.since,
