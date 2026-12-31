@@ -805,7 +805,7 @@ fn shuttle_a_reset_never_shows_an_ended_lifetimes_save() {
 }
 
 /// Scratch guest state-table readers observe the branch's newest save via
-/// `visit_wasm_processor_checkpoints` while live callbacks advance state and save concurrently
+/// `ReplicatedWasmProcessorState::observe` while live callbacks advance state and save concurrently
 /// beside the snapshot task. Every observed save carries one complete, untorn payload matching its
 /// revision, a reader's observed revisions never move backwards, and no reader interferes with the
 /// live branch's newest save or durability.
@@ -817,20 +817,27 @@ async fn scratch_state_read_beside_live_callbacks_and_saves(branch: OwnedBranch)
     let reader_a = spawn({
         let branch = branch.clone();
         async move {
+            let replicas = REPLICAS.map(named::<ClusterNodeName>);
+            let replica_refs: Vec<&ClusterNodeName> = replicas.iter().collect();
             let mut last_seen = 0_u64;
             for _ in 0..=SAVES {
-                let mut observed_save = None;
-                branch.runtime.visit_wasm_processor_checkpoints(
-                    &domain(DOMAIN),
-                    &named::<ModelName>(PROCESSOR),
-                    |_placement, observed| {
-                        observed_save = observed.newest;
-                    },
-                );
-                if let Some(save) = observed_save
+                let observed = branch
+                    .state
+                    .observe(&replica_refs)
+                    .assured("live branch always exposes an observable guest state");
+                if let Some(save) = observed.newest
                     && let Some(restorable) = save.saved_guest_bytes()
                 {
                     let revision = restorable.revision;
+                    assert_eq!(
+                        observed
+                            .checkpoint
+                            .state
+                            .published_revision
+                            .map(NonZeroU64::get),
+                        Some(revision),
+                        "observed checkpoint revision must match its held guest save"
+                    );
                     assert!(
                         revision >= last_seen,
                         "scratch reader saw older revision {revision} after {last_seen}"
@@ -860,17 +867,13 @@ async fn scratch_state_read_beside_live_callbacks_and_saves(branch: OwnedBranch)
     let reader_b = spawn({
         let branch = branch.clone();
         async move {
+            let replicas = REPLICAS.map(named::<ClusterNodeName>);
+            let replica_refs: Vec<&ClusterNodeName> = replicas.iter().collect();
             for _ in 0..SAVES {
-                let mut observed_save = None;
-                branch.runtime.visit_wasm_processor_checkpoints(
-                    &domain(DOMAIN),
-                    &named::<ModelName>(PROCESSOR),
-                    |_placement, observed| {
-                        observed_save = observed.newest;
-                    },
-                );
+                let observed = branch.state.observe(&replica_refs);
                 yield_now().await;
-                if let Some(save) = observed_save
+                if let Some(observed) = observed
+                    && let Some(save) = observed.newest
                     && let Some(restorable) = save.saved_guest_bytes()
                 {
                     let expected_byte = u8::try_from(restorable.revision)

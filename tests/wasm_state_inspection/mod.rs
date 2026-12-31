@@ -362,6 +362,7 @@ async fn post_many_tagged_metrics(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[then(
     expr = "reading WASM PROCESSOR {string} STATE {string} with LIMIT {int} while posting {int} \
             live events to host {string} path {string} for tenant {string} finishes with at least \
