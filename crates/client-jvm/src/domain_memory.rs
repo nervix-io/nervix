@@ -273,12 +273,36 @@ fn connector_buffer<'local>(
     let name = Auto::new(env.new_string(buffer.buffer())?);
     let held = Auto::new(optional_unsigned(env, buffer.held_bytes())?);
     let bounded_by = Auto::new(marshal::string(env, buffer.bounded_by())?);
-    let fields = objects(env, 5)?;
+    let accounting = Auto::new(env.new_string(buffer.accounting())?);
+    let declared_bound = Auto::new(env.new_string(buffer.declared_bound())?);
+    let owner = Auto::new(env.new_string(buffer.owners().kind().as_ref())?);
+    let owner_count = Auto::new(optional_unsigned(env, buffer.owners().count())?);
+    let shared_client = Auto::new(marshal::string(
+        env,
+        buffer.owners().client().map(|name| name.as_str()),
+    )?);
+    let limits = Auto::new(encoded(env, buffer.limits(), |env, limit| {
+        let amount = Auto::new(optional_unsigned(env, Some(limit.amount))?);
+        let unit = Auto::new(env.new_string(limit.unit.as_ref())?);
+        let scope = Auto::new(env.new_string(limit.scope.as_ref())?);
+        let fields = objects(env, 3)?;
+        put(env, &fields, 0, amount.as_ref())?;
+        put(env, &fields, 1, unit.as_ref())?;
+        put(env, &fields, 2, scope.as_ref())?;
+        Ok(fields)
+    })?);
+    let fields = objects(env, 11)?;
     put(env, &fields, 0, connector.as_ref())?;
     put(env, &fields, 1, entity.as_ref())?;
     put(env, &fields, 2, name.as_ref())?;
     put(env, &fields, 3, held.as_ref())?;
     put(env, &fields, 4, bounded_by.as_ref())?;
+    put(env, &fields, 5, accounting.as_ref())?;
+    put(env, &fields, 6, declared_bound.as_ref())?;
+    put(env, &fields, 7, owner.as_ref())?;
+    put(env, &fields, 8, owner_count.as_ref())?;
+    put(env, &fields, 9, shared_client.as_ref())?;
+    put(env, &fields, 10, limits.as_ref())?;
     Ok(fields)
 }
 

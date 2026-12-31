@@ -1379,27 +1379,41 @@ function graphNodeHoldingsLines(held: wire.GraphNodeHoldings): string[] {
     );
   }
   for (let index = 0; index < held.buffersLength(); index += 1) {
-    lines.push(connectorBufferLine(member(held.buffers(index))));
+    lines.push(...connectorBufferLines(member(held.buffers(index))));
   }
   return lines;
 }
 
-function connectorBufferLine(buffer: wire.ConnectorBuffer): string {
+function connectorBufferLines(buffer: wire.ConnectorBuffer): string[] {
   const connector = text(bytesOf((encoding) => buffer.connector(encoding)));
   const entity = text(bytesOf((encoding) => buffer.entity(encoding)));
   const name = text(bytesOf((encoding) => buffer.buffer(encoding)));
   const head = `CONNECTOR_BUFFER connector=${connector} entity=${entity} buffer=${name}`;
+  let accounting: string;
   switch (buffer.measurementType()) {
     case wire.BufferMeasurement.MeasuredBuffer: {
       const measured = member(buffer.measurement(new wire.MeasuredBuffer()) as wire.MeasuredBuffer | null);
-      return `${head} bytes=${measured.bytes()}`;
+      accounting = `Measured bytes=${measured.bytes()}`;
+      break;
     }
     case wire.BufferMeasurement.UnmeasuredBuffer: {
       const unmeasured = member(buffer.measurement(new wire.UnmeasuredBuffer()) as wire.UnmeasuredBuffer | null);
-      return `${head} bounded_by=${text(bytesOf((encoding) => unmeasured.boundedBy(encoding)))}`;
+      accounting = wire.UnmeasuredBufferKind[member(unmeasured.kind())];
+      break;
     }
     default: throw new Error(`undeclared measurement of a buffer ${buffer.measurementType()}`);
   }
+  const bound = text(bytesOf((encoding) => buffer.bound(encoding)));
+  const owner = wire.BufferOwner[member(buffer.owner())];
+  const count = buffer.ownerCount() ?? "none";
+  const shared = buffer.sharedClient();
+  const client = shared === null ? "none" : text(bytesOf((encoding) => buffer.sharedClient(encoding)));
+  const lines = [`${head} accounting=${accounting} bound=${bound} owner=${owner} count=${count} client=${client}`];
+  for (let index = 0; index < buffer.limitsLength(); index += 1) {
+    const limit = member(buffer.limits(index));
+    lines.push(`BUFFER_LIMIT amount=${limit.amount()} unit=${wire.BufferLimitUnit[member(limit.unit())]} scope=${wire.BufferLimitScope[member(limit.scope())]}`);
+  }
+  return lines;
 }
 
 function physicalMemoryText(

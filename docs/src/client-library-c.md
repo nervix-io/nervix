@@ -305,6 +305,9 @@ for was not measured. What has no figure at all is told by a function that retur
 `nx_domain_memory_holdings_buffer_held` writes 0 and returns true for a buffer that was measured and is
 empty. It returns false for one that nobody measures, and `nx_domain_memory_holdings_buffer_bounded_by`
 then says what bounds the buffer.
+`nx_domain_memory_holdings_buffer_details` reads the accounting state, declared bound, physical owner,
+optional owner count and any shared client name. Use its returned limit count with
+`nx_domain_memory_holdings_buffer_limit` to read each configured amount, unit and scope.
 
 `nx_domain_memory_graph_node` reads a graph node that has a plan or holds something: its kind as Plexus
 names it, its name, and how many memory classes and servers it has figures for.

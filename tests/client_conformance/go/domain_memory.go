@@ -224,34 +224,59 @@ func graphNodeHoldingsLines(held *session.GraphNodeHoldings) ([]string, error) {
 		if !held.Buffers(buffer, index) {
 			return nil, errors.New("a connector's buffer is missing")
 		}
-		line, err := connectorBufferLine(buffer)
+		bufferLines, err := connectorBufferLines(buffer)
 		if err != nil {
 			return nil, err
 		}
-		lines = append(lines, line)
+		lines = append(lines, bufferLines...)
 	}
 	return lines, nil
 }
 
-func connectorBufferLine(buffer *session.ConnectorBuffer) (string, error) {
+func connectorBufferLines(buffer *session.ConnectorBuffer) ([]string, error) {
 	head := fmt.Sprintf("CONNECTOR_BUFFER connector=%s entity=%s buffer=%s",
 		text(buffer.Connector()), text(buffer.Entity()), text(buffer.Buffer()))
+	var accounting string
 	switch buffer.MeasurementType() {
 	case session.BufferMeasurementMeasuredBuffer:
 		measured := new(session.MeasuredBuffer)
 		if err := union(buffer.Measurement, measured); err != nil {
-			return "", err
+			return nil, err
 		}
-		return fmt.Sprintf("%s bytes=%d", head, measured.Bytes()), nil
+		accounting = fmt.Sprintf("Measured bytes=%d", measured.Bytes())
 	case session.BufferMeasurementUnmeasuredBuffer:
 		unmeasured := new(session.UnmeasuredBuffer)
 		if err := union(buffer.Measurement, unmeasured); err != nil {
-			return "", err
+			return nil, err
 		}
-		return fmt.Sprintf("%s bounded_by=%s", head, text(unmeasured.BoundedBy())), nil
+		if unmeasured.Kind() == nil {
+			return nil, errors.New("an unmeasured buffer lacks its accounting kind")
+		}
+		accounting = session.EnumNamesUnmeasuredBufferKind[*unmeasured.Kind()]
 	default:
-		return "", fmt.Errorf("undeclared measurement of a buffer %d", buffer.MeasurementType())
+		return nil, fmt.Errorf("undeclared measurement of a buffer %d", buffer.MeasurementType())
 	}
+	if buffer.Owner() == nil {
+		return nil, errors.New("a connector buffer lacks its owner")
+	}
+	count, client := "none", "none"
+	if observed := buffer.OwnerCount(); observed != nil {
+		count = fmt.Sprint(*observed)
+	}
+	if shared := buffer.SharedClient(); shared != nil {
+		client = text(shared)
+	}
+	lines := []string{fmt.Sprintf("%s accounting=%s bound=%s owner=%s count=%s client=%s",
+		head, accounting, text(buffer.Bound()), session.EnumNamesBufferOwner[*buffer.Owner()], count, client)}
+	for index := 0; index < buffer.LimitsLength(); index++ {
+		limit := new(session.BufferLimit)
+		if !buffer.Limits(limit, index) || limit.Unit() == nil || limit.Scope() == nil {
+			return nil, errors.New("a buffer limit lacks its unit or scope")
+		}
+		lines = append(lines, fmt.Sprintf("BUFFER_LIMIT amount=%d unit=%s scope=%s",
+			limit.Amount(), session.EnumNamesBufferLimitUnit[*limit.Unit()], session.EnumNamesBufferLimitScope[*limit.Scope()]))
+	}
+	return lines, nil
 }
 
 func physicalMemoryText(kind session.PhysicalMemory, read unionRead) (string, error) {

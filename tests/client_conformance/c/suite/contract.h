@@ -2259,7 +2259,15 @@ static void test_memory_report_shows_what_a_graph_holds_beside_its_request_and_i
                                                        &planned_at_least));
     REQUIRE(planned == 6 * mebibyte && !planned_at_least);
     REQUIRE(!nx_domain_memory_graph_node_request(memory, reorderer, &request));
+    size_t request_index = buffers;
     for (size_t index = 0; index < buffers; ++index) {
+        const uint8_t *name = NULL;
+        size_t name_len = 0;
+        REQUIRE(nx_domain_memory_holdings_buffer(memory, emitter, 0, 0, index, NULL, NULL,
+                                                 NULL, NULL, &name, &name_len));
+        if (suite_equal(name, name_len, "request_body")) {
+            request_index = index;
+        }
         const uint8_t *bounded_by = NULL;
         size_t bounded_by_len = 0;
         /* What bounds a buffer is told only where nobody measures it. */
@@ -2269,6 +2277,28 @@ static void test_memory_report_shows_what_a_graph_holds_beside_its_request_and_i
     }
     REQUIRE(!nx_domain_memory_holdings_buffer(memory, emitter, 0, 0, buffers, NULL, NULL, NULL, NULL,
                                               NULL, NULL));
+
+    /* The driver keeps the request's bytes private. The declaration counts requests. */
+    const uint8_t *accounting = NULL, *bound = NULL, *owner_kind = NULL, *shared_client = NULL;
+    size_t accounting_len = 0, bound_len = 0, owner_kind_len = 0, shared_client_len = 1;
+    size_t request_limits = 0;
+    bool count_known = true;
+    uint64_t owner_count = UINT64_MAX;
+    REQUIRE(nx_domain_memory_holdings_buffer_details(
+        memory, emitter, 0, 0, request_index, &accounting, &accounting_len, &bound, &bound_len,
+        &owner_kind, &owner_kind_len, &count_known, &owner_count, &shared_client, &shared_client_len,
+        &request_limits));
+    REQUIRE(suite_equal(accounting, accounting_len, "unknown"));
+    REQUIRE(bound != NULL && bound_len > 0);
+    REQUIRE(suite_equal(owner_kind, owner_kind_len, "operation") && shared_client_len == 0);
+    REQUIRE(!count_known && owner_count == UINT64_MAX && request_limits == 1);
+    uint64_t amount = 0;
+    const uint8_t *unit = NULL, *scope = NULL;
+    size_t unit_len = 0, scope_len = 0;
+    REQUIRE(nx_domain_memory_holdings_buffer_limit(memory, emitter, 0, 0, request_index, 0,
+                                                    &amount, &unit, &unit_len, &scope, &scope_len));
+    REQUIRE(amount == 1 && suite_equal(unit, unit_len, "requests"));
+    REQUIRE(suite_equal(scope, scope_len, "per_owner"));
     suite_memory_report_adds_up(memory);
     suite_drop(producer);
 }

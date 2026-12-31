@@ -131,6 +131,7 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("frame_buffers"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "Lapin's receive and send buffers, each starting at 64 KiB and grown to hold \
                     one frame, up to the negotiated frame_max; frame_max is the smaller of the \
@@ -143,20 +144,24 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("delivery_assembly"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "the body of one delivery Lapin assembles frame by frame; a delivery whose \
                     content header announces a larger body is read past without being held, one \
                     frame at a time, then rejected without requeue in an acknowledged mode and \
                     reported as a LIMIT failure",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    nervix_connector_rabbitmq_declarations::MAX_MESSAGE_SIZE.name,
+                capacity: BufferCapacity::client(
+                    &nervix_connector_rabbitmq_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerMessage,
                 ),
                 overflow: BufferOverflow::DropAndCount,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("receive_queue"),
+            owner: crate::BufferOwner::Consumer,
             counting: BufferCounting::Unknown,
             holds: "deliveries the broker sent that the host has not taken, in Lapin's consumer \
                     queue; broker prefetch bounds it in acknowledged modes, and under NO ACK \
@@ -172,6 +177,7 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("gathered_deliveries"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "deliveries gathered for one host read",
             bound: BufferBound::Bounded {
@@ -230,6 +236,7 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 const RABBITMQ_EMITTER_BUFFERS: &[DeclaredBuffer] = &[
     DeclaredBuffer {
         name: BufferName::new("frame_buffers"),
+        owner: crate::BufferOwner::Connection,
         counting: BufferCounting::Unknown,
         holds: "Lapin's receive and send buffers, each starting at 64 KiB and grown to hold one \
                 frame, up to the negotiated frame_max; frame_max is the smaller of the URI's \
@@ -242,6 +249,7 @@ const RABBITMQ_EMITTER_BUFFERS: &[DeclaredBuffer] = &[
     },
     DeclaredBuffer {
         name: BufferName::new("send_queue"),
+        owner: crate::BufferOwner::Connection,
         counting: BufferCounting::Unknown,
         holds: "the frames of each publish Lapin queues for the connection, its whole payload",
         bound: BufferBound::Bounded {
@@ -251,15 +259,22 @@ const RABBITMQ_EMITTER_BUFFERS: &[DeclaredBuffer] = &[
     },
     DeclaredBuffer {
         name: BufferName::new("unconfirmed_publishes"),
+        owner: crate::BufferOwner::Connection,
         counting: BufferCounting::Unknown,
         holds: "publishes awaiting confirmation",
         bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
+            capacity: BufferCapacity::Acknowledgements {
+                description: "ACK PARALLEL MAX, 1 under ACK SEQUENTIAL",
+                unit: crate::BufferLimitUnit::Messages,
+                scope: crate::BufferLimitScope::PerOwner,
+                additional: 0,
+            },
             overflow: BufferOverflow::Backpressure,
         },
     },
     DeclaredBuffer {
         name: BufferName::new("returned_messages"),
+        owner: crate::BufferOwner::Operation,
         counting: BufferCounting::Unknown,
         holds: "messages the broker returns unrouted under MANDATORY, until the write that \
                 published them reads them",

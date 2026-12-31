@@ -324,11 +324,19 @@ fn a_pull_ingestor_holds_each_peers_message_to_the_clients_max_message_size() {
             .collect::<Vec<_>>(),
         vec![
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_connections"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_zeromq_declarations::MAX_CONNECTIONS,
+                    crate::BufferLimitUnit::Connections,
+                    crate::BufferLimitScope::PerOwner
+                ),
                 overflow: BufferOverflow::RefuseRequest,
             },
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_message_size"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_zeromq_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerFrame
+                ),
                 overflow: BufferOverflow::CloseSession,
             },
         ]
@@ -360,16 +368,25 @@ fn a_push_emitter_holds_one_message_and_each_peers_handshake_and_heartbeat() {
             BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
-                    unit: "message",
+                    unit: crate::BufferLimitUnit::Messages,
+                    detail: "message",
                 },
                 overflow: BufferOverflow::Backpressure,
             },
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_connections"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_zeromq_declarations::MAX_CONNECTIONS,
+                    crate::BufferLimitUnit::Connections,
+                    crate::BufferLimitScope::PerOwner
+                ),
                 overflow: BufferOverflow::RefuseRequest,
             },
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_message_size"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_zeromq_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerFrame
+                ),
                 overflow: BufferOverflow::CloseSession,
             },
             BufferBound::Bounded {

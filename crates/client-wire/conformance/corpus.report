@@ -197,14 +197,15 @@ DOMAIN_HOLDS memory=server_ram known=25165824 at_least=true
 DOMAIN_HOLDS memory=gpu:GPU-5d5ba0d6-d33d-2b2c-524d-9e3d8d2b8a77 known=5242880 at_least=false
 DOMAIN_HOLDS memory=gpu_instance:GPU-5d5ba0d6-d33d-2b2c-524d-9e3d8d2b8a77:1 known=0 at_least=false
 GRAPH_NODE_HOLDS entity=Emitter/notify memory=server_ram own=0 shared=0
-CONNECTOR_BUFFER connector=str:48545450 entity=str:52455155455354 buffer=str:726573706f6e73655f626f6479 bytes=0
+CONNECTOR_BUFFER connector=str:48545450 entity=str:52455155455354 buffer=str:726573706f6e73655f626f6479 accounting=Measured bytes=0 bound=str:6465636c617265642062792074686520636f6e6e6563746f72 owner=Instance count=1 client=none
 GRAPH_NODE_HOLDS entity=Inferencer/fraud memory=server_ram own=12 shared=0
 LIMITED_USE resource=CarriedState limit=4 copies=3 used=12 fullest=4
 GRAPH_NODE_HOLDS entity=Inferencer/fraud memory=gpu:GPU-5d5ba0d6-d33d-2b2c-524d-9e3d8d2b8a77 own=5242880 shared=0
 GRAPH_NODE_HOLDS entity=Inferencer/fraud memory=gpu_instance:GPU-5d5ba0d6-d33d-2b2c-524d-9e3d8d2b8a77:1 own=0 shared=0
 GRAPH_NODE_HOLDS entity=Ingestor/events_in memory=server_ram own=70 shared=2
-CONNECTOR_BUFFER connector=str:50554c534152 entity=str:544f504943 buffer=str:726563656976655f7175657565 bounded_by=str:6472697665722064656661756c742c2061207265636569766572207175657565206f662031303030206d65737361676573
-CONNECTOR_BUFFER connector=str:50554c534152 entity=str:544f504943 buffer=str:726563656976655f6672616d65 bytes=70
+CONNECTOR_BUFFER connector=str:50554c534152 entity=str:544f504943 buffer=str:726563656976655f7175657565 accounting=Unknown bound=str:6472697665722064656661756c742c2061207265636569766572207175657565206f662031303030206d65737361676573 owner=TopicPartitionConsumer count=2 client=none
+BUFFER_LIMIT amount=1000 unit=Messages scope=PerOwner
+CONNECTOR_BUFFER connector=str:50554c534152 entity=str:544f504943 buffer=str:726563656976655f6672616d65 accounting=Measured bytes=70 bound=str:6465636c617265642062792074686520636f6e6e6563746f72 owner=Instance count=1 client=none
 GRAPH_NODE_HOLDS entity=Relay/orders memory=server_ram own=0 shared=25165824
 GRAPH_NODE_HOLDS entity=WasmProcessor/guest memory=server_ram own=0 shared=0
 LIMITED_USE resource=GuestMemory limit=18446744073709551615 copies=0 used=0 fullest=0

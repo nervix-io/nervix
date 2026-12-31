@@ -290,7 +290,11 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
     assert_eq!(
         declaration.bounds.buffers[1].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("max_message_size"),
+            capacity: BufferCapacity::client(
+                &nervix_connector_rabbitmq_declarations::MAX_MESSAGE_SIZE,
+                crate::BufferLimitUnit::Bytes,
+                crate::BufferLimitScope::PerMessage
+            ),
             overflow: BufferOverflow::DropAndCount,
         }
     );
@@ -445,7 +449,12 @@ fn assert_emitter_buffers(bounds: DeclaredBounds) {
     assert_eq!(
         bounds.buffers[2].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
+            capacity: BufferCapacity::Acknowledgements {
+                description: "ACK PARALLEL MAX, 1 under ACK SEQUENTIAL",
+                unit: crate::BufferLimitUnit::Messages,
+                scope: crate::BufferLimitScope::PerOwner,
+                additional: 0
+            },
             overflow: BufferOverflow::Backpressure,
         }
     );

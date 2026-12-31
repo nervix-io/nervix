@@ -736,6 +736,108 @@ pub unsafe extern "C" fn nx_domain_memory_holdings_buffer_bounded_by(
 }
 
 /// # Safety
+/// The memory is live and non-null out-parameters are writable. Bytes borrow the handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_domain_memory_holdings_buffer_details(
+    memory: *const DomainMemory,
+    graph_node: usize,
+    server: usize,
+    holdings: usize,
+    index: usize,
+    accounting: *mut *const u8,
+    accounting_len: *mut usize,
+    declared_bound: *mut *const u8,
+    declared_bound_len: *mut usize,
+    owner: *mut *const u8,
+    owner_len: *mut usize,
+    count_known: *mut bool,
+    count: *mut u64,
+    shared_client: *mut *const u8,
+    shared_client_len: *mut usize,
+    limits: *mut usize,
+) -> bool {
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(buffer) = buffer_at(
+            unsafe { abi::accessor(memory) },
+            graph_node,
+            server,
+            holdings,
+            index,
+        ) else {
+            return false;
+        };
+        let owners = buffer.owners();
+        let shared = match owners.client() {
+            Some(name) => name.as_str(),
+            None => "",
+        };
+        let kind = match owners {
+            nervix_models::BufferOwners::Independent { kind, .. } => kind,
+            nervix_models::BufferOwners::SharedClient { .. } => {
+                &nervix_models::BufferOwner::ClientPool
+            }
+        };
+        let observed = owners.count();
+        // SAFETY: the caller guarantees writable out-parameters when non-null.
+        unsafe {
+            abi::write_bytes(accounting, accounting_len, buffer.accounting().as_bytes());
+            abi::write_bytes(
+                declared_bound,
+                declared_bound_len,
+                buffer.declared_bound().as_bytes(),
+            );
+            abi::write_bytes(owner, owner_len, kind.as_ref().as_bytes());
+            abi::write(count_known, observed.is_some());
+            if let Some(observed) = observed {
+                abi::write(count, observed);
+            }
+            abi::write_bytes(shared_client, shared_client_len, shared.as_bytes());
+            abi::write(limits, buffer.limits().len());
+        }
+        true
+    })
+}
+
+/// # Safety
+/// The memory is live and non-null out-parameters are writable. Bytes borrow the handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_domain_memory_holdings_buffer_limit(
+    memory: *const DomainMemory,
+    graph_node: usize,
+    server: usize,
+    holdings: usize,
+    buffer: usize,
+    index: usize,
+    amount: *mut u64,
+    unit: *mut *const u8,
+    unit_len: *mut usize,
+    scope: *mut *const u8,
+    scope_len: *mut usize,
+) -> bool {
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(limit) = buffer_at(
+            unsafe { abi::accessor(memory) },
+            graph_node,
+            server,
+            holdings,
+            buffer,
+        )
+        .and_then(|buffer| buffer.limits().get(index)) else {
+            return false;
+        };
+        // SAFETY: the caller guarantees writable out-parameters when non-null.
+        unsafe {
+            abi::write(amount, limit.amount);
+            abi::write_bytes(unit, unit_len, limit.unit.as_ref().as_bytes());
+            abi::write_bytes(scope, scope_len, limit.scope.as_ref().as_bytes());
+        }
+        true
+    })
+}
+
+/// # Safety
 /// The memory is a live handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_domain_memory_branches_count(memory: *const DomainMemory) -> usize {

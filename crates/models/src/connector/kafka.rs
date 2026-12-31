@@ -152,50 +152,61 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("unadmitted_position"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::NoData,
             holds: "an inherited consumer group's unadmitted native partition position",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
-                    unit: "position per inherited group reader",
+                    unit: crate::BufferLimitUnit::Positions,
+                    detail: "position per inherited group reader",
                 },
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("read_failure"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::NoData,
             holds: "a read failure report after a gathered prefix",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
-                    unit: "report per ingestor instance",
+                    unit: crate::BufferLimitUnit::Reports,
+                    detail: "report per ingestor instance",
                 },
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("prefetch_queue"),
+            owner: crate::BufferOwner::Consumer,
             counting: BufferCounting::Unknown,
             holds: "messages librdkafka prefetches for one consumer across its partitions: \
-                    queued.max.messages.kbytes (default 65536 KiB of 1000 bytes) and \
+                    queued.max.messages.kbytes (default 65536 kilobytes of 1000 bytes) and \
                     queued.min.messages per partition (default 100000); a fetch sent below the \
                     bound can overshoot it by one fetch response per broker, each at most \
                     fetch.max.bytes, which librdkafka derives as the queue bound capped at \
                     52428800 and raised to message.max.bytes unless set",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("queued.max.messages.kbytes"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_kafka_declarations::QUEUED_MAX_MESSAGES_KBYTES,
+                    crate::BufferLimitUnit::Kilobytes,
+                    crate::BufferLimitScope::FetchThreshold,
+                ),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("rebalance"),
+            owner: crate::BufferOwner::Consumer,
             counting: BufferCounting::NoData,
             holds: "a consumer-group rebalance taken from the driver before its native reply",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
-                    unit: "partition list per Kafka consumer",
+                    unit: crate::BufferLimitUnit::Lists,
+                    detail: "partition list per Kafka consumer",
                 },
                 overflow: BufferOverflow::Backpressure,
             },
@@ -205,12 +216,14 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         // time; a client's destruction runs only once those jobs gave its last handle back.
         DeclaredBuffer {
             name: BufferName::new("control_jobs"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::NoData,
             holds: "admitted synchronous control jobs waiting for or holding a connector worker",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 2,
-                    unit: "jobs per Kafka client",
+                    unit: crate::BufferLimitUnit::Jobs,
+                    detail: "jobs per Kafka client",
                 },
                 overflow: BufferOverflow::Backpressure,
             },
@@ -298,45 +311,83 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
 };
 
+/// The record ceiling librdkafka 2.12.1 sets when `queue.buffering.max.messages` is omitted.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "librdkafka 2.12.1 declares the value in rdkafka_conf.c; Nervix leaves the key \
+                  unset unless the operator supplies it"
+    )
+)]
+const KAFKA_DEFAULT_PRODUCER_QUEUE_RECORDS: u64 = 100_000;
+
+/// The producer queue is bounded independently by a byte budget and a record count.
+const KAFKA_PRODUCER_QUEUE_CAPACITY: BufferCapacity = BufferCapacity::Within {
+    capacity: &BufferCapacity::client(
+        &nervix_connector_kafka_declarations::QUEUE_BUFFERING_MAX_KBYTES,
+        crate::BufferLimitUnit::Kibibytes,
+        crate::BufferLimitScope::PerOwner,
+    ),
+    enclosing: &BufferCapacity::ClientLimit {
+        key: &nervix_connector_kafka_declarations::QUEUE_BUFFERING_MAX_MESSAGES,
+        unit: crate::BufferLimitUnit::Records,
+        scope: crate::BufferLimitScope::PerOwner,
+        driver_default: Some(KAFKA_DEFAULT_PRODUCER_QUEUE_RECORDS),
+        overhead: 0,
+    },
+};
+
 /// What the connector of a KAFKA TOPIC emitter holds and how long it waits.
 const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("metadata_response"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "native topic metadata response for verification or PARTITION FROM BRANCH, at \
                     most receive.message.max.bytes (default 100000000)",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("receive.message.max.bytes"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_kafka_declarations::RECEIVE_MESSAGE_MAX_BYTES,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerResponse,
+                ),
                 overflow: BufferOverflow::FailPublish,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("send_queue"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::Unknown,
-            holds: "records the producer queues under ACK: queue.buffering.max.kbytes (default \
-                    1048576 KiB) and queue.buffering.max.messages (default 100000)",
+            holds: "records the producer queues under ACK",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("queue.buffering.max.kbytes"),
+                capacity: KAFKA_PRODUCER_QUEUE_CAPACITY,
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("send_queue"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::Unknown,
-            holds: "records the producer queues under NO ACK: queue.buffering.max.kbytes (default \
-                    1048576 KiB) and queue.buffering.max.messages (default 100000)",
+            holds: "records the producer queues under NO ACK",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("queue.buffering.max.kbytes"),
+                capacity: KAFKA_PRODUCER_QUEUE_CAPACITY,
                 overflow: BufferOverflow::FailPublish,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("unconfirmed_records"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::NoData,
             holds: "records awaiting confirmation under ACK",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("ACK PARALLEL MAX"),
+                capacity: BufferCapacity::Acknowledgements {
+                    description: "ACK PARALLEL MAX",
+                    unit: crate::BufferLimitUnit::Records,
+                    scope: crate::BufferLimitScope::PerOwner,
+                    additional: 0,
+                },
                 overflow: BufferOverflow::Backpressure,
             },
         },

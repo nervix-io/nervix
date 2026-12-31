@@ -164,7 +164,7 @@ fn unmeasured(holdings: &NodeHoldings) -> Vec<&str> {
     holdings
         .buffers
         .iter()
-        .filter(|buffer| matches!(buffer.measurement, BufferMeasurement::Unknown { .. }))
+        .filter(|buffer| matches!(buffer.measurement, BufferMeasurement::Unknown))
         .map(|buffer| buffer.buffer.as_str())
         .collect()
 }
@@ -305,7 +305,7 @@ fn a_measured_buffer_shows_zero_while_it_is_empty_and_joins_the_subtotal_as_it_f
             .iter()
             .find(|buffer| buffer.buffer == "frame_assembly")
             .assured("the listener declares the buffer it assembles frames in");
-        (assembly.measurement.clone(), ingestor.own_bytes)
+        (assembly.measurement, ingestor.own_bytes)
     };
 
     let empty = reading(&runtime, &orders).assured("the domain runs on the node");

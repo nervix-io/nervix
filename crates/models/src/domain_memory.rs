@@ -31,10 +31,10 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::Serialize;
 
 use crate::{
-    BufferCounting, BufferName, ByteSize, ClusterNodeName, ConnectorKind, CrowdedParametrizer,
-    DeclaredBounds, EmitterEntityCapabilities, EmitterEntityKind, IngestorEntityCapabilities,
-    IngestorEntityKind, NodeMemoryPlan, NodeMemoryReading, NodeRef, NodeUnitRef, ParametrizerName,
-    PhysicalMemoryClass, PhysicalMemoryId, PlannedMemory,
+    BufferCounting, ByteSize, ClusterNodeName, ConnectorKind, CrowdedParametrizer, DeclaredBounds,
+    EmitterEntityCapabilities, EmitterEntityKind, IngestorEntityCapabilities, IngestorEntityKind,
+    NodeMemoryPlan, NodeMemoryReading, NodeRef, NodeUnitRef, ParametrizerName, PhysicalMemoryClass,
+    PhysicalMemoryId, PlannedMemory,
 };
 
 mod text;
@@ -167,13 +167,80 @@ impl LimitedUse {
 }
 
 /// What is known about the bytes in one connector buffer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Archive, RkyvSerialize, RkyvDeserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum BufferMeasurement {
     /// Nervix counts them. A buffer that holds nothing counts zero.
     Measured { bytes: u64 },
-    /// Nobody counts them. `bounded_by` is what the connector declares about how much the buffer
-    /// takes, which is no measurement and often not even a number of bytes.
-    Unknown { bounded_by: String },
+    /// No owner reports a byte measurement for this buffer.
+    Unknown,
+    /// The bytes count for the ingestor or emitter as a whole.
+    IncludedInNode,
+    /// The listener belongs to the physical server and serves more than one domain.
+    SharedListener,
+    /// The buffer holds only control information or durable data outside this memory report.
+    NoData,
+}
+
+impl BufferMeasurement {
+    pub const fn state(self) -> &'static str {
+        match self {
+            Self::Measured { .. } => "measured",
+            Self::Unknown => "unknown",
+            Self::IncludedInNode => "included_in_node",
+            Self::SharedListener => "shared_listener",
+            Self::NoData => "no_graph_data",
+        }
+    }
+
+    pub const fn bytes(self) -> Option<u64> {
+        match self {
+            Self::Measured { bytes } => Some(bytes),
+            _ => None,
+        }
+    }
+}
+
+/// Which live instances can hold a connector buffer on the servers being reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Archive, RkyvSerialize, RkyvDeserialize)]
+pub enum BufferOwners {
+    Independent {
+        kind: crate::BufferOwner,
+        count: Option<u64>,
+    },
+    SharedClient {
+        client: crate::ClientName,
+        pools: Option<u64>,
+    },
+}
+
+impl BufferOwners {
+    pub fn kind(&self) -> crate::BufferOwner {
+        match self {
+            Self::Independent { kind, .. } => *kind,
+            Self::SharedClient { .. } => crate::BufferOwner::ClientPool,
+        }
+    }
+
+    pub fn count(&self) -> Option<u64> {
+        match self {
+            Self::Independent { count, .. } => *count,
+            Self::SharedClient { pools, .. } => *pools,
+        }
+    }
+
+    pub fn client(&self) -> Option<&crate::ClientName> {
+        match self {
+            Self::Independent { .. } => None,
+            Self::SharedClient { client, .. } => Some(client),
+        }
+    }
+}
+
+/// Numeric observations and limits for one declared buffer.
+pub struct BufferReading {
+    pub bytes: u64,
+    pub owners: BufferOwners,
+    pub limits: Vec<crate::BufferLimit>,
 }
 
 /// A buffer an ingestor's or emitter's connector keeps between its external system and the graph.
@@ -185,56 +252,79 @@ pub struct BufferMemory {
     /// The name the entity's declaration gives the buffer.
     pub buffer: String,
     pub measurement: BufferMeasurement,
+    /// What limits the buffer, including conditional bounds that have no current number.
+    pub bound: String,
+    pub owners: BufferOwners,
+    pub limits: Vec<crate::BufferLimit>,
 }
 
 impl BufferMemory {
-    /// What is known about the buffers of an ingestor's connector. `counted` gives the bytes the
-    /// node counts now in a buffer the connector measures.
-    pub fn of_ingestor(kind: IngestorEntityKind, counted: impl Fn(BufferName) -> u64) -> Vec<Self> {
+    /// What is known about the buffers of an ingestor's connector.
+    pub fn of_ingestor(
+        kind: IngestorEntityKind,
+        read: impl FnMut(&crate::DeclaredBuffer) -> BufferReading,
+    ) -> Vec<Self> {
         let bounds = IngestorEntityCapabilities::of(kind).bounds;
-        Self::of_entity(kind.connector(), kind.entity_keyword(), &bounds, counted)
+        Self::of_entity(kind.connector(), kind.entity_keyword(), &bounds, read)
     }
 
-    /// What is known about the buffers of an emitter's connector. `counted` gives the bytes the
-    /// node counts now in a buffer the connector measures.
-    pub fn of_emitter(kind: EmitterEntityKind, counted: impl Fn(BufferName) -> u64) -> Vec<Self> {
+    /// What is known about the buffers of an emitter's connector.
+    pub fn of_emitter(
+        kind: EmitterEntityKind,
+        read: impl FnMut(&crate::DeclaredBuffer) -> BufferReading,
+    ) -> Vec<Self> {
         let bounds = EmitterEntityCapabilities::of(kind).bounds;
-        Self::of_entity(kind.connector(), kind.entity_keyword(), &bounds, counted)
+        Self::of_entity(kind.connector(), kind.entity_keyword(), &bounds, read)
     }
 
-    /// Every declared buffer with a size of its own to show or to miss, once, in the declared
-    /// order. The others have none: the host counts some with the rest their holder keeps, some
-    /// belong to a listener every domain shares, and some keep no data in memory.
+    /// Every declared buffer, in the order data passes through it. Accounting states say whether
+    /// the bytes can be read here, are included elsewhere or hold no graph data.
     fn of_entity(
         connector: ConnectorKind,
         entity: &str,
         bounds: &DeclaredBounds,
-        counted: impl Fn(BufferName) -> u64,
+        mut read: impl FnMut(&crate::DeclaredBuffer) -> BufferReading,
     ) -> Vec<Self> {
-        let mut listed = BTreeSet::new();
-        let mut buffers = Vec::new();
+        let mut buffers: Vec<BufferMemory> = Vec::new();
         for declared in bounds.buffers {
-            let measurement = match declared.counting {
-                BufferCounting::Measured => BufferMeasurement::Measured {
-                    bytes: counted(declared.name),
-                },
-                BufferCounting::Unknown => BufferMeasurement::Unknown {
-                    bounded_by: declared.bound.capacity_in_words(),
-                },
-                BufferCounting::WithHolder
-                | BufferCounting::SharedListener
-                | BufferCounting::NoData => continue,
-            };
-            // Declarations that share a name state the bounds of one buffer under different
-            // settings, and the first of them stands for it.
-            if !listed.insert(declared.name) {
+            let BufferReading {
+                bytes,
+                owners,
+                limits,
+            } = read(declared);
+            let bound = declared.bound.capacity_in_words();
+            // A declaration can describe several limits on the same storage. Read its bytes and
+            // owner count once, and retain each separate quantity.
+            if let Some(buffer) = buffers
+                .iter_mut()
+                .find(|buffer| buffer.buffer == declared.name.as_str())
+            {
+                for limit in limits {
+                    if !buffer.limits.contains(&limit) {
+                        buffer.limits.push(limit);
+                    }
+                }
+                if buffer.bound != bound {
+                    buffer.bound.push_str(" and ");
+                    buffer.bound.push_str(&bound);
+                }
                 continue;
             }
+            let measurement = match declared.counting {
+                BufferCounting::Measured => BufferMeasurement::Measured { bytes },
+                BufferCounting::Unknown => BufferMeasurement::Unknown,
+                BufferCounting::WithHolder => BufferMeasurement::IncludedInNode,
+                BufferCounting::SharedListener => BufferMeasurement::SharedListener,
+                BufferCounting::NoData => BufferMeasurement::NoData,
+            };
             buffers.push(Self {
                 connector: connector.to_string(),
                 entity: entity.to_owned(),
                 buffer: declared.name.to_string(),
                 measurement,
+                bound,
+                owners,
+                limits,
             });
         }
         buffers
@@ -244,10 +334,43 @@ impl BufferMemory {
         self.connector == other.connector
             && self.entity == other.entity
             && self.buffer == other.buffer
+            && self.owners.client() == other.owners.client()
+            && self.owners.kind() == other.owners.kind()
     }
 
     /// Adds what the same buffer of another unit holds. Together they are known only when both are.
-    fn absorb(&mut self, other: &Self) {
+    fn absorb(&mut self, other: &Self, same_server: bool) {
+        match (&mut self.owners, &other.owners) {
+            (
+                BufferOwners::Independent { kind, count },
+                BufferOwners::Independent { count: more, .. },
+            ) => {
+                *count = count.zip(*more).map(|(count, more)| {
+                    if same_server && *kind == crate::BufferOwner::Listener {
+                        count.max(more)
+                    } else {
+                        count
+                            .checked_add(more)
+                            .assured("a report has fewer than 2^64 owners")
+                    }
+                });
+            }
+            (
+                BufferOwners::SharedClient { pools, .. },
+                BufferOwners::SharedClient { pools: more, .. },
+            ) => {
+                if same_server {
+                    return;
+                }
+                *pools = pools.zip(*more).map(|(pools, more)| {
+                    pools
+                        .checked_add(more)
+                        .assured("a report has fewer than 2^64 pools")
+                });
+            }
+            _ => {}
+        }
+        self.limits.retain(|limit| other.limits.contains(limit));
         self.measurement = match (&self.measurement, &other.measurement) {
             (
                 BufferMeasurement::Measured { bytes },
@@ -257,13 +380,25 @@ impl BufferMemory {
                     .checked_add(*others)
                     .assured("the buffers of one connector hold fewer than 2^64 bytes in all"),
             },
-            (unknown @ BufferMeasurement::Unknown { .. }, _)
-            | (_, unknown @ BufferMeasurement::Unknown { .. }) => unknown.clone(),
+            (BufferMeasurement::Unknown, _) | (_, BufferMeasurement::Unknown) => {
+                BufferMeasurement::Unknown
+            }
+            (BufferMeasurement::Measured { bytes }, _)
+            | (_, BufferMeasurement::Measured { bytes }) => {
+                BufferMeasurement::Measured { bytes: *bytes }
+            }
+            (BufferMeasurement::IncludedInNode, _) | (_, BufferMeasurement::IncludedInNode) => {
+                BufferMeasurement::IncludedInNode
+            }
+            (BufferMeasurement::SharedListener, _) | (_, BufferMeasurement::SharedListener) => {
+                BufferMeasurement::SharedListener
+            }
+            (BufferMeasurement::NoData, BufferMeasurement::NoData) => BufferMeasurement::NoData,
         };
     }
 
     const fn is_unknown(&self) -> bool {
-        matches!(self.measurement, BufferMeasurement::Unknown { .. })
+        matches!(self.measurement, BufferMeasurement::Unknown)
     }
 }
 
@@ -312,6 +447,10 @@ impl NodeHoldings {
     /// Adds what other units of the same graph node hold. A limit and a buffer appear once however
     /// many units have them, the limits still in order.
     pub fn absorb(&mut self, other: &Self) {
+        self.absorb_on(other, true);
+    }
+
+    fn absorb_on(&mut self, other: &Self, same_server: bool) {
         let fit = "what a graph node keeps in memory is fewer than 2^64 bytes";
         self.own_bytes = self.own_bytes.checked_add(other.own_bytes).assured(fit);
         self.shared_bytes = self
@@ -334,7 +473,7 @@ impl NodeHoldings {
                 .iter_mut()
                 .find(|known| known.is_same_buffer(buffer));
             match known {
-                Some(known) => known.absorb(buffer),
+                Some(known) => known.absorb(buffer, same_server),
                 None => self.buffers.push(buffer.clone()),
             }
         }
@@ -570,7 +709,7 @@ impl GraphNodeMemory<'_> {
             for (class, holdings) in there {
                 held.entry(class)
                     .or_insert(NodeHoldings::NOTHING)
-                    .absorb(&holdings);
+                    .absorb_on(&holdings, false);
             }
         }
         is_known.then_some(held)
@@ -599,11 +738,13 @@ impl GraphNodeMemory<'_> {
     }
 }
 
-/// Every figure the servers of a report measured, added up, which is as much as any reader can put
-/// together. What servers measure always fits, because no cluster holds 2^64 bytes, and every figure
-/// that follows from a report relies on it. What another program sent has yet to show it.
+/// Upper bounds on the figures a reader can add together from a server report. Buffer owner counts
+/// have their own range, independent of the amount of memory in the report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MeasuredSum(u64);
+pub struct MeasuredSum {
+    figures: u64,
+    buffer_owners: u64,
+}
 
 impl MeasuredSum {
     /// Adds what one server holds and tells whether it fits. The sum stays as it was when it does
@@ -612,33 +753,35 @@ impl MeasuredSum {
     pub fn admits(&mut self, holdings: &DomainHoldings) -> bool {
         match self.with(holdings) {
             Some(sum) => {
-                self.0 = sum;
+                *self = sum;
                 true
             }
             None => false,
         }
     }
 
-    fn with(self, holdings: &DomainHoldings) -> Option<u64> {
-        let mut sum = self.0;
+    fn with(mut self, holdings: &DomainHoldings) -> Option<Self> {
         for held in &holdings.memories {
-            sum = sum.checked_add(held.measured.known_bytes())?;
+            self.figures = self.figures.checked_add(held.measured.known_bytes())?;
         }
         for row in &holdings.nodes {
             let of_node = &row.holdings;
-            sum = sum.checked_add(of_node.own_bytes)?;
-            sum = sum.checked_add(of_node.shared_bytes)?;
+            self.figures = self.figures.checked_add(of_node.own_bytes)?;
+            self.figures = self.figures.checked_add(of_node.shared_bytes)?;
             for limited in &of_node.limited {
-                sum = sum.checked_add(limited.copies)?;
-                sum = sum.checked_add(limited.used_bytes)?;
+                self.figures = self.figures.checked_add(limited.copies)?;
+                self.figures = self.figures.checked_add(limited.used_bytes)?;
             }
             for buffer in &of_node.buffers {
                 if let BufferMeasurement::Measured { bytes } = buffer.measurement {
-                    sum = sum.checked_add(bytes)?;
+                    self.figures = self.figures.checked_add(bytes)?;
+                }
+                if let Some(owners) = buffer.owners.count() {
+                    self.buffer_owners = self.buffer_owners.checked_add(owners)?;
                 }
             }
         }
-        Some(sum)
+        Some(self)
     }
 }
 

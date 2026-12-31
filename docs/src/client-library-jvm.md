@@ -298,6 +298,10 @@ alone. `sharedBytes()` are data it keeps by reference, which other graph nodes c
 `LimitedUse` in `limits()` has the `limitBytes()` of one running copy beside the `copies()` that run, the
 `usedBytes()` of all of them and the `fullestBytes()` of the fullest one. Each `ConnectorBuffer` in
 `buffers()` has its `heldBytes()`, or says in `boundedBy()` what bounds it where nobody measures it.
+Read `accounting()` for the measurement state and `declaredBound()` for the bound in words.
+`owner()` names the physical owner and `ownerCount()` is `null` when the count is unavailable.
+`sharedClient()` identifies a common database pool. Each entry in `limits()` has an `amount()`,
+`unit()` and `scope()`.
 
 `servers()` lists each server with a `reading()`, or with the reason it is `unavailable()`. A
 `ServerReading` has the `heldBytes()` of all domains, the `dataLimitBytes()`, the `room()` that is left
