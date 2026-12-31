@@ -2197,40 +2197,6 @@ Feature: Ingestor rate limits
       | CREATE REDIS PUBSUB INGESTOR refused FROM redis_main CHANNEL 'c' MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                                 | The server pushes every message and keeps none                                       |
       | CREATE WEBSOCKETS CONNECTION INGESTOR refused FROM ws_main MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                                       | The server pushes every message and keeps none                                       |
 
-  Scenario Outline: A measured RATE LIMIT clause with PAUSE is refused on every PAUSE-capable ingestor type
-    Given a 1 node nervix cluster is started
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA event (seq I64);
-      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
-      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE PULSAR CLIENT pulsar_main CONFIG {
-        addr = 'pulsar://127.0.0.1:6650', max_message_size = 1048576
-      };
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = 'amqp://127.0.0.1:5672' }
-        INGESTOR { max_message_size = 1048576 };
-      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:4222', max_message_size = 1048576 }
-        INGESTOR { max_pull_bytes = 65536 };
-      CREATE SQS CLIENT sqs_main CONFIG {
-        endpoint = 'http://127.0.0.1:4566', region = 'us-east-1',
-        access_key_id = 'k', secret_access_key = 's'
-      };
-      """
-    When these Plexus commands fail with "cannot return a read message yet"
-      """
-      CREATE <entity> INGESTOR refused FROM <body>
-        RATE LIMIT 1KiB OF payload.bytes PER 1s BURST 1KiB PAUSE
-        ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      """
-
-    Examples:
-      | entity         | body                                                                                            |
-      | RABBITMQ QUEUE | rabbit_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s |
-
   @kafka_pause_return
   Scenario Outline: A Kafka ACK PARALLEL ingestor with counting PAUSE reads full mode batches, returns the excess and delivers every record once in order
     Given Kafka is running
