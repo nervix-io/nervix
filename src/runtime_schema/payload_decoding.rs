@@ -1555,8 +1555,20 @@ impl PayloadDecoding {
                 if self.reads_in_pieces() && ceiling != Some(source_ceiling) {
                     return PieceReservation::TrySmaller(source_ceiling);
                 }
-                let _ = executor.try_reserve(DataKind::Source, piece_bytes);
-                return PieceReservation::Refused(self.refused(piece_bytes, source_ceiling));
+                return match executor.try_reserve(DataKind::Source, piece_bytes) {
+                    Err(report) => match *report.current_context() {
+                        AdmissionError::ExceedsBudget {
+                            requested,
+                            capacity,
+                            ..
+                        } => PieceReservation::Refused(self.refused(requested, capacity)),
+                        _ => PieceReservation::Stopped(DecodingStopped::Admission(report)),
+                    },
+                    Ok(reservation) => {
+                        drop(reservation);
+                        PieceReservation::Refused(self.refused(piece_bytes, source_ceiling))
+                    }
+                };
             }
             if yield_if_full
                 && executor.data_memory().total_bytes >= executor.data_memory().limits.data.as_u64()
