@@ -676,7 +676,7 @@ impl FrontDesk {
             .and_then(|value| value.to_str().ok());
         let state = self.state.lock();
         match token_type {
-            Some("PROGRAMMATIC_ACCESS_TOKEN") => {
+            Some("PROGRAMMATIC_ACCESS_TOKEN") | None => {
                 if !state.tokens.contains(credential) {
                     return AuthOutcome::RefusedToken;
                 }
