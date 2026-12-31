@@ -64,24 +64,34 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("connections"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::NoData,
             holds: "connections a listening socket holds from the peers that connect to it, each \
                     counted from its accept, handshake included, until it closes; one beyond the \
                     ceiling is accepted and closed at once, and one that has not completed its \
                     handshake within handshake_timeout_ms is closed then",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_connections"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_zeromq_declarations::MAX_CONNECTIONS,
+                    crate::BufferLimitUnit::Connections,
+                    crate::BufferLimitScope::PerOwner,
+                ),
                 overflow: BufferOverflow::RefuseRequest,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("receive_frame"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "the message a peer is sending, every frame of it with the driver's handle for \
                     each frame, per connection, across at most max_connections connections of a \
                     listening socket or the one connection of a connecting socket",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_message_size"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_zeromq_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerFrame,
+                ),
                 overflow: BufferOverflow::CloseSession,
             },
         },
@@ -143,6 +153,7 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("outgoing_message"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "the message being sent to a peer: the record's own payload, which the driver \
                     writes without copying, and its frame headers; each send waits until the \
@@ -150,36 +161,48 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
-                    unit: "message",
+                    unit: crate::BufferLimitUnit::Messages,
+                    detail: "message",
                 },
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("connections"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::NoData,
             holds: "connections a listening socket holds from the peers that connect to it, each \
                     counted from its accept, handshake included, until it closes; one beyond the \
                     ceiling is accepted and closed at once, and one that has not completed its \
                     handshake within handshake_timeout_ms is closed then",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_connections"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_zeromq_declarations::MAX_CONNECTIONS,
+                    crate::BufferLimitUnit::Connections,
+                    crate::BufferLimitScope::PerOwner,
+                ),
                 overflow: BufferOverflow::RefuseRequest,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("ready_command"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "the READY command a peer sends in its handshake, per connection, across at \
                     most max_connections connections of a listening socket or the one connection \
                     of a connecting socket",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_message_size"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_zeromq_declarations::MAX_MESSAGE_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerFrame,
+                ),
                 overflow: BufferOverflow::CloseSession,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("ping_command"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "a PING command a peer sends for its heartbeats once its handshake is done, \
                     per connection, which the driver skips without answering; a frame that cannot \

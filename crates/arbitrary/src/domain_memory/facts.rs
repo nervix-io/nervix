@@ -202,13 +202,33 @@ impl Facts {
             entity,
             buffer,
             measurement,
+            bound,
+            owners,
+            limits,
         } = buffer;
         self.add(format_args!("buffer {connector} {entity} {buffer}"));
         match measurement {
             BufferMeasurement::Measured { bytes } => self.add(format_args!("buffer holds {bytes}")),
-            BufferMeasurement::Unknown { bounded_by } => {
-                self.add(format_args!("buffer bounded by {bounded_by}"));
-            }
+            BufferMeasurement::Unknown => self.add(format_args!("buffer bounded by {bound}")),
+            _ => {}
+        }
+        self.add(format_args!("buffer accounting {}", measurement.state()));
+        self.add(format_args!("buffer declaration {bound}"));
+        let owner = owners.kind();
+        let client = match owners.client() {
+            Some(name) => name.as_str(),
+            None => "none",
+        };
+        let count = match owners.count() {
+            Some(count) => count.to_string(),
+            None => "none".to_owned(),
+        };
+        self.add(format_args!("buffer owner {owner} {count} {client}"));
+        for limit in limits {
+            self.add(format_args!(
+                "buffer limit {} {} {}",
+                limit.amount, limit.unit, limit.scope
+            ));
         }
     }
 

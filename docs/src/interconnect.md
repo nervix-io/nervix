@@ -904,8 +904,10 @@ ingestor's hold waits for, a unit's sync with how the node owns the unit and the
 and a unit's copy with its marks, with their readings and answers. It also covers the states a
 forced recovery reports it reset, among them those [no replica
 keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause, in the committed
-schedule's ownership transitions and in a destination's answer to the recovery's preparation. Peers
-must match it exactly.
+schedule's ownership transitions and in a destination's answer to the recovery's preparation. The
+current domain holdings answer also carries each connector buffer's accounting state, physical
+owner, observed owner count and configured quantities in their declared units and scopes. Peers
+must match the fingerprint exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external

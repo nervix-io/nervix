@@ -1275,6 +1275,9 @@ pub(super) struct IngestorStatus {
     pub(super) connection: task_status::TaskStatus<IngestorRetryStatus>,
     /// The latest decode rejection of a payload the ingestor's codec refused on this node.
     last_decode_rejection: ArcSwapOption<DecodeRejection>,
+    /// Resolved once by a connector that supplies a topic-partition consumer count.
+    pub(super) topic_partition_consumers:
+        nervix_primitives::sync::blocking::OnceLock<nervix_connector::BufferOwnerTally>,
 }
 
 impl IngestorStatus {
@@ -1290,6 +1293,18 @@ impl IngestorStatus {
 }
 
 impl Runtime {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(observer, reason = "a report reads a driver-owned buffer count")
+    )]
+    pub(super) fn observed_topic_partition_consumers(
+        &self,
+        key: &DomainNodeUnitRef,
+    ) -> Option<u64> {
+        let status = self.inner.ingestor_statuses.get(key)?;
+        Some(status.topic_partition_consumers.get()?.sample())
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(

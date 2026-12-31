@@ -639,12 +639,19 @@ public final class VocabularyTests {
         assertEquals(3, limited.copies());
         assertEquals(4096, limited.usedBytes());
         assertEquals(2048, limited.fullestBytes());
-        var queue = new Nervix.ConnectorBuffer("PULSAR", "TOPIC", "receive_queue", null, "a receiver queue of 1000 messages");
+        var queue = new Nervix.ConnectorBuffer(
+            "PULSAR", "TOPIC", "receive_queue", null, "a receiver queue of 1000 messages",
+            "unknown", "a receiver queue of 1000 messages", "topic_partition_consumer", 2L, null,
+            List.of(new Nervix.ConnectorBufferLimit(1000, "messages", "per_owner"))
+        );
         assertEquals("PULSAR", queue.connector());
         assertEquals("TOPIC", queue.entity());
         assertEquals("receive_queue", queue.buffer());
         assertNull(queue.heldBytes());
         assertEquals("a receiver queue of 1000 messages", queue.boundedBy());
+        assertEquals("topic_partition_consumer", queue.owner());
+        assertEquals(2L, queue.ownerCount());
+        assertEquals(1000L, queue.limits().getFirst().amount());
         var holdings = new Nervix.GraphNodeHoldings(instance, measured, 1024, 512, List.of(limited), List.of(queue));
         assertSame(instance, holdings.memory());
         assertSame(measured, holdings.held());

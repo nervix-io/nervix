@@ -430,6 +430,69 @@ impl ConnectorBuffer {
     fn bounded_by(&self) -> Result<Option<&str>, Error> {
         crate::errors::guarded_value(None, || self.buffer.bounded_by())
     }
+
+    fn accounting(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.buffer.accounting())
+    }
+
+    fn declared_bound(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.buffer.declared_bound())
+    }
+
+    fn owner(&self) -> Result<String, Error> {
+        crate::errors::guarded_value(None, || self.buffer.owners().kind().to_string())
+    }
+
+    fn owner_count(&self) -> Result<Option<u64>, Error> {
+        crate::errors::guarded_value(None, || self.buffer.owners().count())
+    }
+
+    fn shared_client(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.buffer.owners().client().map(|name| name.as_str())
+        })
+    }
+
+    fn limits(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
+            ruby.ary_from_iter(
+                self.buffer
+                    .limits()
+                    .iter()
+                    .map(|limit| ConnectorBufferLimit { limit: *limit }),
+            )
+        })
+    }
+}
+
+/// A connector buffer's configured limit in its declared unit and scope.
+#[derive(DataTypeFunctions, TypedData)]
+#[magnus(class = "Nervix::Client::ConnectorBufferLimit", free_immediately)]
+struct ConnectorBufferLimit {
+    limit: host::ConnectorBufferLimit,
+}
+
+impl ConnectorBufferLimit {
+    fn amount(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.limit.amount)
+    }
+
+    fn unit(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.limit.unit.as_ref())
+    }
+
+    fn scope(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.limit.scope.as_ref())
+    }
+
+    fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
+        let limit = crate::class(ruby, module, "ConnectorBufferLimit")?;
+        limit.define_method("amount", method!(ConnectorBufferLimit::amount, 0))?;
+        limit.define_method("unit", method!(ConnectorBufferLimit::unit, 0))?;
+        limit.define_method("scope", method!(ConnectorBufferLimit::scope, 0))?;
+        Ok(())
+    }
 }
 
 /// The branches that live under a parametrizer beside the most it allows.
@@ -506,6 +569,7 @@ pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
     GraphNodeHoldings::register(ruby, module)?;
     LimitedUse::register(ruby, module)?;
     ConnectorBuffer::register(ruby, module)?;
+    ConnectorBufferLimit::register(ruby, module)?;
     LiveBranches::register(ruby, module)?;
     UncountedPartitions::register(ruby, module)?;
     Ok(())
@@ -650,6 +714,15 @@ impl ConnectorBuffer {
         buffer.define_method("buffer", method!(ConnectorBuffer::buffer, 0))?;
         buffer.define_method("held_bytes", method!(ConnectorBuffer::held_bytes, 0))?;
         buffer.define_method("bounded_by", method!(ConnectorBuffer::bounded_by, 0))?;
+        buffer.define_method("accounting", method!(ConnectorBuffer::accounting, 0))?;
+        buffer.define_method(
+            "declared_bound",
+            method!(ConnectorBuffer::declared_bound, 0),
+        )?;
+        buffer.define_method("owner", method!(ConnectorBuffer::owner, 0))?;
+        buffer.define_method("owner_count", method!(ConnectorBuffer::owner_count, 0))?;
+        buffer.define_method("shared_client", method!(ConnectorBuffer::shared_client, 0))?;
+        buffer.define_method("limits", method!(ConnectorBuffer::limits, 0))?;
         Ok(())
     }
 }

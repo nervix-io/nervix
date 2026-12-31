@@ -1621,6 +1621,24 @@ name, and then the mark too, only where they state one buffer under different se
 `nervix-models` holds every entity to that. [Connector Capabilities](connector-capabilities.md) lists the
 name and the mark of each buffer.
 
+Locate each buffer at the owner that creates it and releases it. A receiver queue can belong to a
+transport consumer, a frame buffer to a connection, and several emitters can lease one pool from
+the same named client on their server. A configured limit uses the owner's unit, such as messages
+per consumer or connections per pool. The domain's measured subtotal uses observations of the bytes
+that are actually held. It counts each physical allocation once.
+
+An instance owns its buffer from start to teardown. An operation owns its buffer from request
+preparation until its result is consumed or discarded. A connection or consumer owns its buffers
+until it closes. A client session owns its buffers until the session ends. A named client's pool
+lasts until the last local lease is released. The node owns its shared listeners.
+
+Pulsar's driver exposes the IDs of its active consumers. The connector records the number when the
+subscription opens and refreshes it during its normal poll when a report asks for a sample. Each
+subscription releases its contribution on close, replacement or cancellation. The driver keeps its
+receive-queue bytes private, so the report shows the message limit and consumer count with partial
+byte coverage. The shared database client registry supplies the pool's identity and configured
+ceiling. Internal driver storage and any owner count the driver cannot observe appear as unavailable.
+
 A connector takes the line of each buffer it measures once, when it opens, with
 `held_buffer_line(buffer)`. The bytes on it count for the entity, for its domain and in the node's held
 memory, under `ingest` for an ingestor and `emitters` for an emitter. The current owner of the storage
@@ -1630,7 +1648,8 @@ buffers are measured today:
 - the frame assembly, the completed frames and the datagrams of a `SYSLOG LISTENER`;
 - the response bodies of `HTTP REQUEST` and `PROMETHEUS QUERY` ingestors, as their storage grows, and those
   the `HTTP REQUEST` emitter reads for its `ON RESPONSE` arms;
-- the Export requests of the OTLP emitters while they prepare and send them, and the answers they read.
+- the Export requests of the OTLP emitters while they prepare and send them, and the answers they read;
+- the serialized rows of a `BIGQUERY TABLE` emitter while it sizes, packs and sends an AppendRows request.
 
 A mark states what the code does, so changing how a buffer is counted changes its mark in the same change.
 `Measured` means that all the buffer holds is counted: a number of messages, a capacity or an estimate is no

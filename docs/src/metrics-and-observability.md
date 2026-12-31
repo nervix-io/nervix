@@ -862,13 +862,24 @@ What a unit holds:
   the window compares with [`MAX STATE SIZE`](processors.md#window-processor) before it takes a row in,
   which can be more than the unit holds.
 
-What the connector of an ingestor keeps, with the same two families under `nervix_emitter_…` and `emitter`
+What the connector of an ingestor keeps, with corresponding families under `nervix_emitter_…` and `emitter`
 for an emitter:
 
 - `nervix_ingestor_buffer_measurement_state{domain,physical_node_id,ingestor,connector,entity,buffer,memory_class,state}`:
-  1 for the state of the buffer, which is `measured` or `unknown`.
+  1 for the buffer's accounting state. `measured` has its own observed bytes. `unknown` makes the
+  subtotal partial. `included_in_node` counts with the graph node. `shared_listener` belongs to the
+  physical server. `no_graph_data` holds control or durable data outside the domain reading.
 - `nervix_ingestor_buffer_measured_bytes{domain,physical_node_id,ingestor,connector,entity,buffer,memory_class}`:
   what a measured buffer holds, and zero while it is empty. An `unknown` buffer has no sample here.
+- `nervix_ingestor_buffer_limit{domain,physical_node_id,ingestor,connector,entity,buffer,memory_class,unit,scope}`:
+  a configured quantity in its original unit. For example, `unit="messages",scope="per_owner"`
+  gives the receive queue size, and `unit="bytes",scope="per_frame"` gives the frame size limit.
+- `nervix_ingestor_buffer_owners{domain,physical_node_id,ingestor,connector,entity,buffer,memory_class,owner}`:
+  the observed number of independent owners on this server. A driver with no count exposes no sample.
+- `nervix_connector_pool_owners{domain,physical_node_id,client,connector}` and
+  `nervix_connector_pool_limit{domain,physical_node_id,client,connector,unit,scope}`:
+  the owner count and configured connection ceiling of a named client pool. Each appears once per
+  client and physical server even when several graph nodes reference it.
 
 `kind` and `node` name the graph node, and `partition` and `instance` the unit, with `-` where a unit has
 none. What a graph node with partitions keeps for no single one of them shows under `-` too, such as the
@@ -886,6 +897,8 @@ Pulsar, whose client library keeps received messages in a queue of its own:
 ```text
 nervix_domain_memory_measured_bytes{coverage="partial",domain="orders",memory_class="host",physical_node_id="n1"} 25165824
 nervix_ingestor_buffer_measurement_state{buffer="receive_queue",connector="PULSAR",domain="orders",entity="TOPIC",ingestor="events_in",memory_class="host",physical_node_id="n1",state="unknown"} 1
+nervix_ingestor_buffer_limit{buffer="receive_queue",connector="PULSAR",domain="orders",entity="TOPIC",ingestor="events_in",memory_class="host",physical_node_id="n1",scope="per_owner",unit="messages"} 1000
+nervix_ingestor_buffer_owners{buffer="receive_queue",connector="PULSAR",domain="orders",entity="TOPIC",ingestor="events_in",memory_class="host",owner="topic_partition_consumer",physical_node_id="n1"} 2
 ```
 
 To compare what the domains of a server hold with what is planned for them, and to find the buffers behind

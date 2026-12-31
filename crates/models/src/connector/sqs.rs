@@ -159,22 +159,27 @@ const SQS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("receive_response"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "one ReceiveMessage response, which the SDK reads whole before it is parsed; \
                     the service sends at most the messages it asks for, each at most 1 MiB",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("10 messages of at most 1 MiB each"),
+                capacity: SQS_RECEIVE_RESPONSE_CAPACITY,
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("gathered_messages"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "messages gathered for one host read",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    "1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 10",
-                ),
+                capacity: BufferCapacity::Acknowledgements {
+                    description: "1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 10",
+                    unit: crate::BufferLimitUnit::Messages,
+                    scope: crate::BufferLimitScope::PerOwner,
+                    additional: 0,
+                },
                 overflow: BufferOverflow::Backpressure,
             },
         },
@@ -222,14 +227,12 @@ const SQS_ACK_PARALLEL: DeclaredDelivery = DeclaredDelivery {
 const SQS_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
         name: BufferName::new("send_request"),
+        owner: crate::BufferOwner::Operation,
         counting: BufferCounting::Unknown,
         holds: "the request being sent: the SDK's copies of the records it carries, and the same \
                 records serialized",
         bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Items {
-                count: 10,
-                unit: "records, within 1 MiB before the SDK serializes them",
-            },
+            capacity: SQS_SEND_REQUEST_CAPACITY,
             overflow: BufferOverflow::Backpressure,
         },
     }],
@@ -249,6 +252,31 @@ const SQS_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     driver_limits: &[
         "A batch request holds at most 10 entries and 1 MiB; a record above 1 MiB is rejected.",
     ],
+};
+
+const SQS_RECEIVE_RESPONSE_CAPACITY: BufferCapacity = BufferCapacity::Within {
+    capacity: &BufferCapacity::Acknowledgements {
+        description: "1 message under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 10",
+        unit: crate::BufferLimitUnit::Messages,
+        scope: crate::BufferLimitScope::PerResponse,
+        additional: 0,
+    },
+    enclosing: &BufferCapacity::Scoped {
+        capacity: &BufferCapacity::Bytes(SQS_MESSAGE_SIZE_MAXIMUM.bytes().get()),
+        scope: crate::BufferLimitScope::PerMessage,
+    },
+};
+
+const SQS_SEND_REQUEST_CAPACITY: BufferCapacity = BufferCapacity::Within {
+    capacity: &BufferCapacity::Items {
+        count: 10,
+        unit: crate::BufferLimitUnit::Records,
+        detail: "records per request",
+    },
+    enclosing: &BufferCapacity::Scoped {
+        capacity: &BufferCapacity::Bytes(SQS_MESSAGE_SIZE_MAXIMUM.bytes().get()),
+        scope: crate::BufferLimitScope::PerRequest,
+    },
 };
 
 impl IngestorDeclaration for SqsQueueIngestor {

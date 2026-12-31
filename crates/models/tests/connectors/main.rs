@@ -462,7 +462,8 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 PollIntakeBatch::Declared(DeclaredIntakeBatch {
                     holds: "samples the host takes in as one intake batch",
                     messages: 1024,
-                    unit: "samples",
+                    unit: nervix_models::BufferLimitUnit::Samples,
+                    unit_text: "samples",
                 }),
             ),
             quiesced: QuiescedIntake::Decided,

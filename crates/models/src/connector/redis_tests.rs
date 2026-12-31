@@ -189,7 +189,11 @@ fn pubsub_declares_its_reply_bound_connection_deadlines_and_server_limits() {
     assert_eq!(
         ingest.bounds.buffers[0].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("max_message_size"),
+            capacity: BufferCapacity::client(
+                &nervix_connector_redis_declarations::MAX_MESSAGE_SIZE,
+                crate::BufferLimitUnit::Bytes,
+                crate::BufferLimitScope::PerMessage
+            ),
             overflow: BufferOverflow::DropAndCount,
         }
     );
@@ -218,7 +222,7 @@ fn pubsub_declares_its_reply_bound_connection_deadlines_and_server_limits() {
     assert_eq!(
         emit.bounds.buffers[0].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("POOL SIZE MAX"),
+            capacity: BufferCapacity::PoolConnections(crate::BufferLimitScope::PerOwner),
             overflow: BufferOverflow::Backpressure,
         }
     );

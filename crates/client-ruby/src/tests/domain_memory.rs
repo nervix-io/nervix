@@ -16,7 +16,7 @@ use nervix_models::DomainMemory;
 const REPORTS: u32 = 96;
 
 /// What a line of a report's facts begins with, or ends with, once for each kind of fact.
-const BEGINNINGS: [&str; 24] = [
+const BEGINNINGS: [&str; 28] = [
     "total 1 ",
     "total 2 ",
     "server ",
@@ -37,6 +37,10 @@ const BEGINNINGS: [&str; 24] = [
     "limit 4 ",
     "buffer holds ",
     "buffer bounded by ",
+    "buffer accounting ",
+    "buffer declaration ",
+    "buffer owner ",
+    "buffer limit ",
     "uncounted 1 ",
     "uncounted 2 ",
     "uncounted 3 ",
@@ -133,11 +137,17 @@ read = lambda do |memory|
         end
         held.buffers.each do |buffer|
           fact.('buffer', buffer.connector, buffer.entity, buffer.buffer)
-          raise 'a buffer is measured or not' if buffer.held_bytes.nil? == buffer.bounded_by.nil?
-          if buffer.held_bytes.nil?
-            fact.('buffer bounded by', buffer.bounded_by)
-          else
+          unless buffer.held_bytes.nil?
             fact.('buffer holds', buffer.held_bytes)
+          else
+            fact.('buffer bounded by', buffer.bounded_by) unless buffer.bounded_by.nil?
+          end
+          fact.('buffer accounting', buffer.accounting)
+          fact.('buffer declaration', buffer.declared_bound)
+          fact.('buffer owner', buffer.owner, buffer.owner_count, buffer.shared_client)
+          buffer.limits.each do |limit|
+            raise 'expected a connector buffer limit' unless limit.is_a?(Nervix::Client::ConnectorBufferLimit)
+            fact.('buffer limit', limit.amount, limit.unit, limit.scope)
           end
         end
       end
