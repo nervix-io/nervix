@@ -186,7 +186,10 @@ impl EntityGateScope {
         }
         if self.domain != requested.domain
             || self.purpose != requested.purpose
-            || self.purpose != EntityGatePurpose::OwnershipHandoff
+            || !matches!(
+                self.purpose,
+                EntityGatePurpose::OwnershipHandoff | EntityGatePurpose::IngestorLayoutChange
+            )
         {
             return ScopeRelation::Conflicting;
         }
@@ -1301,12 +1304,21 @@ impl Runtime {
                 domain: scope.domain.clone(),
             }));
         }
+        let purpose = scope.purpose;
+        let quiesce_cause = match purpose {
+            EntityGatePurpose::ModelAlteration
+            | EntityGatePurpose::PartitionChange
+            | EntityGatePurpose::IngestorLayoutChange
+            | EntityGatePurpose::WasmStateReset(_) => IngestorQuiesceCause::EntityHold,
+            EntityGatePurpose::OwnershipHandoff => IngestorQuiesceCause::OwnershipHandoff,
+            EntityGatePurpose::DepartingIngestorUnits => IngestorQuiesceCause::DepartingUnit,
+        };
         let quiesced_ingestors = self
             .quiesce_held_ingestors(
                 &scope.domain,
                 &scope.targets,
                 Some(&kept.targets),
-                IngestorQuiesceCause::OwnershipHandoff,
+                quiesce_cause,
             )
             .await;
         let domain = scope.domain.clone();
@@ -1329,7 +1341,7 @@ impl Runtime {
                     held_for: held_for.clone(),
                     gates,
                     targets: EntityGateTargets::Units(Vec::new()),
-                    purpose: EntityGatePurpose::OwnershipHandoff,
+                    purpose,
                     quiesced_ingestors,
                 },
             )

@@ -243,6 +243,10 @@ Feature: Recorded moves of runtime units
     # recorded of it any longer.
     And within "60s" node "node-1" eventually reports scheduled "deduplicator" "dedup_txns" without "move={{first_move}}"
     And within "60s" node "node-1" eventually reports scheduled "window_processor" "pair_txns" without "move={{first_move}}"
+    And within "60s" node "node-1" eventually reports scheduled "deduplicator" "dedup_txns" with "owner=node-2"
+    And within "60s" node "node-1" eventually reports scheduled "window_processor" "pair_txns" with "owner=node-2"
+    And within "60s" node "node-1" eventually reports scheduled "deduplicator" "dedup_txns" with no recorded move
+    And within "60s" node "node-1" eventually reports scheduled "window_processor" "pair_txns" with no recorded move
     When node "node-3" is started
     Then node "node-1" eventually reports interconnect to "node-3" as "connected"
     When this Plexus command request with execution reference "relocation" is executed on the leader node
@@ -370,6 +374,11 @@ Feature: Recorded moves of runtime units
       """
     # The units run on node-1, and node-3 leads and runs the move.
     When leadership is transferred to node "node-3"
+    Then node "node-3" eventually observes a stable leader
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
     Given the leader refuses the next relocation commit in domain "{{domain}}" as a leader whose lease lapsed
     And the leader refuses the next 2 ends of a recorded move in domain "{{domain}}" as a leader whose lease lapsed
     When this Plexus command request with execution reference "relocation" is sent once to node "node-3"
