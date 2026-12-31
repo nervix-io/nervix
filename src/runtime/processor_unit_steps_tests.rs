@@ -310,7 +310,12 @@ async fn a_removed_branch_that_no_list_named_is_told_to_send_nothing() {
     unlisted.task.continued_copy = Some(ContinuedCopy::window());
     let mut parts = ProcessorParts::new(&runtime, &domain, &template);
     for (key, task) in [(&acme, listed.task), (&globex, unlisted.task)] {
-        parts.restored(key.clone(), just_now(), 1, ProcessorBranchSlot::Live(task));
+        parts.restored(
+            key.clone(),
+            just_now(),
+            1,
+            ProcessorBranchSlot::Live(Box::new(task)),
+        );
     }
     let confirmation = ListConfirmation::without_restored_branches();
     let lists = UnitBranchLists::new(&runtime, &domain, &by_tenant, None, &confirmation);
@@ -598,7 +603,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         running.clone(),
         just_now(),
         3,
-        ProcessorBranchSlot::Live(running_branch.task),
+        ProcessorBranchSlot::Live(Box::new(running_branch.task)),
     );
     let mut steps = UnitSteps::new();
     let mut moves = holder.moves_of(&mut parts);
@@ -713,7 +718,7 @@ async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
         running.clone(),
         just_now(),
         1,
-        ProcessorBranchSlot::Live(task),
+        ProcessorBranchSlot::Live(Box::new(task)),
     );
     let mut steps = UnitSteps::new();
     let mut moves = holder.moves_of(&mut parts);
@@ -811,7 +816,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             Some(inherited_tenant_key(name, 1, origin)),
             just_now(),
             incarnation,
-            ProcessorBranchSlot::Live(running.task),
+            ProcessorBranchSlot::Live(Box::new(running.task)),
         );
     }
     let mut moves = holder.moves_of(&mut parts);
@@ -954,7 +959,9 @@ async fn a_forget_leaves_the_branch_its_own_partition_keeps_before_a_record_of_i
         Some(restored),
         just_now(),
         1,
-        ProcessorBranchSlot::Live(held_branch(&holder.context, &holder.template.owner, 1).task),
+        ProcessorBranchSlot::Live(Box::new(
+            held_branch(&holder.context, &holder.template.owner, 1).task,
+        )),
     );
     let mut moves = holder.moves_of(&mut parts);
 
@@ -1018,7 +1025,7 @@ async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
             Some(inherited_tenant_key(name, 1, before)),
             just_now(),
             1,
-            ProcessorBranchSlot::Live(branch.task),
+            ProcessorBranchSlot::Live(Box::new(branch.task)),
         );
         if name == "kept" {
             kept_branch = Some(branch.told_to_stop);
@@ -1098,7 +1105,9 @@ async fn input_that_waits_runs_first_in_a_branch_a_claimant_did_not_get() {
         Some(restored),
         just_now(),
         1,
-        ProcessorBranchSlot::Live(held_branch(&holder.context, &holder.template.owner, 1).task),
+        ProcessorBranchSlot::Live(Box::new(
+            held_branch(&holder.context, &holder.template.owner, 1).task,
+        )),
     );
     let mut moves = holder.moves_of(&mut parts);
     let branch = Some(kept.clone());
@@ -1249,8 +1258,12 @@ mod shuttle_checks {
             told_to_stop: _told_to_stop,
             may_end: _may_end,
         } = held_branch(&unit.context, &unit.template.owner, 1);
-        unit.parts
-            .restored(acme.clone(), just_now(), 1, ProcessorBranchSlot::Live(task));
+        unit.parts.restored(
+            acme.clone(),
+            just_now(),
+            1,
+            ProcessorBranchSlot::Live(Box::new(task)),
+        );
         let key = string_branch_key("tenant", tenant);
         let (acks, completion) = AckSet::root();
         orders.publish(valued_batch(key.clone(), 1, acks)).await;

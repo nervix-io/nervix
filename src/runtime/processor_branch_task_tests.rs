@@ -532,7 +532,12 @@ mod accepted_work_shuttle {
                     let key = string_branch_key("tenant", "acme");
                     let mut parts = ProcessorParts::over_test_partition(&runtime, &domain, &owner);
                     let at = Timestamp::from_unix_nanos(0);
-                    parts.restored(key.clone(), at, 1, ProcessorBranchSlot::Live(entry));
+                    parts.restored(
+                        key.clone(),
+                        at,
+                        1,
+                        ProcessorBranchSlot::Live(Box::new(entry)),
+                    );
                     let ending = nervix_primitives::task::spawn(async move {
                         match end {
                             End::EnforcedStop => drop(parts),
@@ -847,8 +852,12 @@ fn unit_of_a_handed_over_branch(
             }
         },
     );
-    unit.parts
-        .restored(None, last_input, 1, ProcessorBranchSlot::Live(task));
+    unit.parts.restored(
+        None,
+        last_input,
+        1,
+        ProcessorBranchSlot::Live(Box::new(task)),
+    );
     (unit, taken)
 }
 
@@ -1249,6 +1258,7 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
             task: None,
             requests: Some(request_rx),
         },
+        None,
     ));
     let branch_task = ProcessorBranchTask {
         reading,
@@ -1259,6 +1269,7 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
         wasm_generation: None,
         claim_rest: None,
         claimed: None,
+        rest_tx: None,
         claimed_copy: None,
     };
 
@@ -1392,6 +1403,7 @@ async fn run_junction_branch(
         },
         counters,
         snapshot,
+        None,
     )
     .await;
 }

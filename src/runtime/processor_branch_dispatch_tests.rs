@@ -51,8 +51,12 @@ async fn a_branch_without_its_domains_clock_leaves_its_input_in_the_relay() {
             std::future::pending::<()>().await;
         },
     );
-    unit.parts
-        .restored(None, last_input(), 1, ProcessorBranchSlot::Live(task));
+    unit.parts.restored(
+        None,
+        last_input(),
+        1,
+        ProcessorBranchSlot::Live(Box::new(task)),
+    );
     let mut events = runtime.subscribe_events();
     let (acks, completion) = AckSet::root();
     orders.publish(valued_batch(None, 1, acks)).await;
@@ -107,8 +111,12 @@ async fn input_for_a_branch_task_that_ended_fails_as_an_internal_error(#[case] e
             ProcessorBranchTask::of_test_task(commands, nervix_primitives::task::spawn(async {}))
         }
     };
-    unit.parts
-        .restored(None, last_input(), 1, ProcessorBranchSlot::Live(task));
+    unit.parts.restored(
+        None,
+        last_input(),
+        1,
+        ProcessorBranchSlot::Live(Box::new(task)),
+    );
     let mut events = runtime.subscribe_events();
     let (acks, completion) = AckSet::root();
     orders.publish(valued_batch(None, 1, acks)).await;

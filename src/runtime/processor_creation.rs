@@ -159,7 +159,7 @@ impl FollowedDecisions {
             };
             let task = prepared.start(std::collections::VecDeque::new(), None);
             let activity = BranchActivity::begin(branch.clone(), created_at, &revision);
-            let installed_slot = Arc::new(ProcessorBranchSlot::Live(task));
+            let installed_slot = Arc::new(ProcessorBranchSlot::Live(Box::new(task)));
             guard.finish(NodePart::Processor(ProcessorBranchPart {
                 slot: installed_slot.clone(),
                 activity: activity.clone(),

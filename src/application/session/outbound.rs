@@ -391,7 +391,9 @@ impl LaneWithdrawal {
 impl SubscriptionLane {
     /// Waits for room on the lane for one frame until the generation is withdrawn or its session
     /// ends.
-    pub(in crate::application) async fn reserve(&self) -> Result<SubscriptionPlace<'_>, LaneClosed> {
+    pub(in crate::application) async fn reserve(
+        &self,
+    ) -> Result<SubscriptionPlace<'_>, LaneClosed> {
         nervix_primitives::select! {
             biased;
             _ = self.withdrawal.stop.cancelled() => Err(LaneClosed),

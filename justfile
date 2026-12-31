@@ -6537,6 +6537,11 @@ test-chaos-failed-swap:
 test-chaos-grown-topic:
     exec bash scripts/chaos/tests/grown-topic-self-test.sh
 
+# Run the grown-topic-timers option checks, its record generator and its strict verdict without the
+# other external harness checks.
+test-chaos-grown-topic-timers:
+    exec bash scripts/chaos/tests/grown-topic-timers-self-test.sh
+
 # Run the second-growth option checks, record generator, and strict verdict checks.
 test-chaos-second-growth:
     exec bash scripts/chaos/tests/second-growth-self-test.sh

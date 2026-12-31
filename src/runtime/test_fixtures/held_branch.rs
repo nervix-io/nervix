@@ -119,7 +119,7 @@ impl TestTenant {
             key.clone(),
             last_input,
             incarnation,
-            ProcessorBranchSlot::Live(task),
+            ProcessorBranchSlot::Live(Box::new(task)),
         );
         Self {
             key,

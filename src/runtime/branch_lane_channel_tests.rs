@@ -230,13 +230,13 @@ async fn a_removed_processor_branch_ends_only_the_channels_it_publishes_through(
         removed.clone(),
         last_input(),
         1,
-        ProcessorBranchSlot::Live(processor_branch_task(removed_branch)),
+        ProcessorBranchSlot::Live(Box::new(processor_branch_task(removed_branch))),
     );
     instances.restored(
         retained.clone(),
         long_after_last_input(),
         2,
-        ProcessorBranchSlot::Live(processor_branch_task(retained_branch)),
+        ProcessorBranchSlot::Live(Box::new(processor_branch_task(retained_branch))),
     );
 
     lane.remove(ACME);

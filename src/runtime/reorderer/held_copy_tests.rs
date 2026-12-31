@@ -515,6 +515,7 @@ async fn a_branch_asked_right_after_its_move_was_given_up_publishes_its_rows() {
             task: None,
             requests: Some(request_rx),
         },
+        None,
     ));
     let (response, handed_over) = oneshot::channel();
     commands

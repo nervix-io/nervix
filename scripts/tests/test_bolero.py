@@ -236,6 +236,7 @@ class InventoryTests(unittest.TestCase):
             "relay-channel-hand-over",
             "partition-follower-rounds",
             "wasm-reset-backlog",
+            "wasm-state-envelope-roundtrip",
             "interconnect-slot-lifetimes",
             "interconnect-relay-parts",
             "runtime-checkpoint-description-wire",

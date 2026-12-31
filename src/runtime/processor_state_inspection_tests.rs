@@ -397,7 +397,7 @@ type Running = Arc<Mutex<ProcessorParts>>;
 
 fn list(running: &Running, key: Option<BranchKey>) -> mpsc::Receiver<ProcessorBranchCommand> {
     let (branch, commands) = branch_channels();
-    let slot = ProcessorBranchSlot::Live(branch);
+    let slot = ProcessorBranchSlot::Live(Box::new(branch));
     running.lock().restored(key, at(0), 1, slot);
     commands
 }

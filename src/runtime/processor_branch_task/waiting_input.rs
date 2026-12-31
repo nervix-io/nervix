@@ -485,7 +485,7 @@ impl WaitingInput<'_> {
             &found.key,
             incarnation,
             accepted_at,
-            ProcessorBranchSlot::Live(prepared.start(VecDeque::new(), None)),
+            ProcessorBranchSlot::Live(Box::new(prepared.start(VecDeque::new(), None))),
         );
         // The branch creation transition registers its one metric identity.
         if template.parametrizer.is_none() {

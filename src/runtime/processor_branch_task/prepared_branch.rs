@@ -105,6 +105,9 @@ pub(in crate::runtime) struct PreparedProcessorBranch {
     claimed: Option<ClaimOrigin>,
     /// See [`ProcessorBranchTask::claimed_copy`].
     claimed_copy: Option<Arc<ClaimedCopy>>,
+    /// Active partition transition of the unit when the branch was prepared, used to attach a
+    /// per-branch rest watch and pre-timer own-partition check on timed processors.
+    partition_transition: Option<crate::runtime::partition_claims::UnitPartitionTransition>,
 }
 
 impl PreparedProcessorBranch {
@@ -207,6 +210,7 @@ impl PreparedProcessorBranch {
             incarnation,
             claimed: None,
             claimed_copy,
+            partition_transition: template.partition_transition.clone(),
         })
     }
 
@@ -228,6 +232,7 @@ impl PreparedProcessorBranch {
             incarnation,
             claimed,
             claimed_copy,
+            partition_transition,
         } = self;
         let (claim_rest_control, claim_rest_wait) = match claim_rest {
             Some((control, wait)) => (Some(control), Some(wait)),
@@ -286,6 +291,19 @@ impl PreparedProcessorBranch {
             command_rx,
             delivery_lifetime.clone(),
         );
+        let (rest_tx, move_control) = match partition_transition {
+            Some(transition) if branch.owner.node.kind.starts_results_in_time() => {
+                let (tx, rx) = watch::channel(super::unit_course::BranchMoveRest::Active);
+                (
+                    Some(BranchMoveRestSender::new(tx)),
+                    Some(TimedBranchMoveControl {
+                        transition,
+                        rests: rx,
+                    }),
+                )
+            }
+            Some(_) | None => (None, None),
+        };
         let task = nervix_primitives::task::spawn(run_processor_branch_task(
             context,
             identity,
@@ -297,6 +315,7 @@ impl PreparedProcessorBranch {
             },
             quiesce_counters,
             snapshot_task,
+            move_control,
         ));
         ProcessorBranchTask {
             reading,
@@ -308,6 +327,7 @@ impl PreparedProcessorBranch {
             claim_rest: claim_rest_control,
             claimed,
             claimed_copy,
+            rest_tx,
         }
     }
 }
