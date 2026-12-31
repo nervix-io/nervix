@@ -6311,11 +6311,13 @@ the claimant asks that key's former holder to forget it.
   forget that settles one waits for as well. A replica that asks gets the lifecycle the replicas are
   told of. While the store already keeps the newer one, the answer is read from memory. For a forget
   that settles a claim, the save also offers the replicas what it stored, unless they would lose a
-  key that a claimant's replica may still lack. Nothing else tells them in time. What [changed among
-  the unit's branches](#replica-catch-up) is offered with the lifecycle of that moment, and that can
-  be the one from before the save. When an older record went on first, the branch even ended long
-  before the claim settled. A lifecycle that is too large for a save beside the loop waits for the
-  periodic snapshot in its own time when only forgets wait for it.
+  key that a claimant's replica may still lack. The unit decides that as the save starts, because
+  the lifecycle leaves out every key given up until then. Without the offer, nothing tells the
+  replicas in time: what [changed among the unit's branches](#replica-catch-up) is offered with the
+  lifecycle of that moment, and that can be the one from before the save. When an older record went
+  on first, the branch even ended long before the claim settled. A lifecycle that is too large for a
+  save beside the loop waits for the periodic snapshot in its own time when only forgets wait for
+  it.
 - **A materialized relay's** checkpoint writer stores the records when it is asked to. For a forget
   that settles a claim it also offers the replicas what it stored, unless they would lose a row
   that a claimant's replica may still lack. For any other forget it offers them nothing. Its next

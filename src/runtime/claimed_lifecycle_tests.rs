@@ -271,6 +271,11 @@ fn lifecycle_of(count: u64) -> Vec<BranchSnapshotEntry<Option<BranchKey>>> {
     branches
 }
 
+/// The save `lifecycle` owes now, in a unit whose replicas have to keep no key it gave up.
+fn due_save(lifecycle: &mut ClaimedLifecycle) -> Option<DueSave> {
+    lifecycle.take_due_save(|settled| settled)
+}
+
 /// An installed claim waits until a stored lifecycle names its key. One of an earlier revision,
 /// such as the save that was already running as the claim installed, does not end its wait.
 #[test]
@@ -298,22 +303,22 @@ fn a_claim_waits_for_a_stored_lifecycle_of_its_revision_or_a_newer_one() {
 fn a_unit_starts_one_save_for_its_claims_and_another_only_for_a_later_claim() {
     let mut lifecycle = ClaimedLifecycle::new();
     assert_eq!(
-        lifecycle.take_due_save(),
+        due_save(&mut lifecycle),
         None,
         "a unit no claim waits in stores nothing for one"
     );
     let first = lifecycle.await_claim(3);
     let second = lifecycle.await_claim(5);
-    assert_eq!(lifecycle.take_due_save(), Some(DueSave::ForReplicas));
+    assert_eq!(due_save(&mut lifecycle), Some(DueSave::ForReplicas));
     assert_eq!(
-        lifecycle.take_due_save(),
+        due_save(&mut lifecycle),
         None,
         "one save is started for both claims, and none again when it fails"
     );
 
     let third = lifecycle.await_claim(7);
     assert_eq!(
-        lifecycle.take_due_save(),
+        due_save(&mut lifecycle),
         Some(DueSave::ForReplicas),
         "a claim that installed since asks for a save of its own"
     );
@@ -330,7 +335,7 @@ fn a_unit_starts_one_save_for_its_claims_and_another_only_for_a_later_claim() {
     lifecycle.observe_stored(9);
     assert_eq!(fourth.reached().now_or_never(), Some(true));
     assert_eq!(
-        lifecycle.take_due_save(),
+        due_save(&mut lifecycle),
         None,
         "another save stored what the claim waited for"
     );
@@ -343,12 +348,12 @@ fn a_unit_starts_one_save_for_its_claims_and_another_only_for_a_later_claim() {
 fn a_save_reaches_the_replicas_for_a_claim_or_a_settled_forget() {
     let mut lifecycle = ClaimedLifecycle::new();
     let first = lifecycle.await_forget(3, false);
-    assert_eq!(lifecycle.take_due_save(), Some(DueSave::ForNode));
+    assert_eq!(due_save(&mut lifecycle), Some(DueSave::ForNode));
 
     let claim = lifecycle.await_claim(4);
     let second = lifecycle.await_forget(5, false);
     assert_eq!(
-        lifecycle.take_due_save(),
+        due_save(&mut lifecycle),
         Some(DueSave::ForReplicas),
         "the claim shares its save with the forget"
     );
@@ -358,7 +363,7 @@ fn a_save_reaches_the_replicas_for_a_claim_or_a_settled_forget() {
     lifecycle.observe_stored(3);
     assert!(lifecycle.awaits_claim());
     let third = lifecycle.await_forget(6, false);
-    assert_eq!(lifecycle.take_due_save(), Some(DueSave::ForReplicas));
+    assert_eq!(due_save(&mut lifecycle), Some(DueSave::ForReplicas));
     lifecycle.observe_stored(6);
     for wait in [first, claim, second, third] {
         assert_eq!(wait.reached().now_or_never(), Some(true));
@@ -367,7 +372,7 @@ fn a_save_reaches_the_replicas_for_a_claim_or_a_settled_forget() {
     assert!(!lifecycle.awaits_claim());
     let fourth = lifecycle.await_forget(7, false);
     assert_eq!(
-        lifecycle.take_due_save(),
+        due_save(&mut lifecycle),
         Some(DueSave::ForNode),
         "the claim has its stored lifecycle"
     );
@@ -375,7 +380,7 @@ fn a_save_reaches_the_replicas_for_a_claim_or_a_settled_forget() {
     assert_eq!(fourth.reached().now_or_never(), Some(true));
 
     let settled = lifecycle.await_forget(8, true);
-    assert_eq!(lifecycle.take_due_save(), Some(DueSave::Announced));
+    assert_eq!(due_save(&mut lifecycle), Some(DueSave::Announced));
     lifecycle.observe_stored(8);
     assert_eq!(settled.reached().now_or_never(), Some(true));
 
@@ -383,7 +388,7 @@ fn a_save_reaches_the_replicas_for_a_claim_or_a_settled_forget() {
     lifecycle.observe_stored(9);
     assert_eq!(already_absent.reached().now_or_never(), Some(true));
     assert_eq!(
-        lifecycle.take_due_save(),
+        due_save(&mut lifecycle),
         Some(DueSave::Announced),
         "a local save does not cancel the offer that clears an assigned replica"
     );
@@ -391,12 +396,39 @@ fn a_save_reaches_the_replicas_for_a_claim_or_a_settled_forget() {
     let shared = lifecycle.await_claim(10);
     let settled = lifecycle.await_forget(11, true);
     assert_eq!(
-        lifecycle.take_due_save(),
+        due_save(&mut lifecycle),
         Some(DueSave::Announced),
         "a claim that shares the save does not keep it from the replicas"
     );
     lifecycle.observe_stored(11);
     for wait in [shared, settled] {
+        assert_eq!(wait.reached().now_or_never(), Some(true));
+    }
+}
+
+/// One lifecycle leaves out every key the unit gave up. So the unit's replicas are not told of the
+/// one saved for a settled forget while it leaves out a key they have to keep as well. That is
+/// asked as the save starts, whatever was given up when the forget came.
+#[test]
+fn a_settled_forget_tells_the_replicas_nothing_while_they_have_to_keep_another_key() {
+    let mut lifecycle = ClaimedLifecycle::new();
+    let settled = lifecycle.await_forget(3, true);
+    let mut asked_for_a_settled_forget = None;
+    let due = lifecycle.take_due_save(|settled| {
+        asked_for_a_settled_forget = Some(settled);
+        false
+    });
+    assert_eq!(asked_for_a_settled_forget, Some(true));
+    assert_eq!(due, Some(DueSave::ForNode));
+
+    let claim = lifecycle.await_claim(4);
+    assert_eq!(
+        lifecycle.take_due_save(|_| false),
+        Some(DueSave::ForReplicas),
+        "the claim has every replica ask for a lifecycle that names its key"
+    );
+    lifecycle.observe_stored(4);
+    for wait in [settled, claim] {
         assert_eq!(wait.reached().now_or_never(), Some(true));
     }
 }

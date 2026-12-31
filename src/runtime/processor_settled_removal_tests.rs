@@ -299,6 +299,33 @@ async fn a_withheld_removal_is_told_once_the_other_keys_claim_settles() {
     assert_eq!(holder.told_list(), Some(holder.instances.version()));
 }
 
+/// The save made for a settled removal starts once the one before it has ended. The unit can give up
+/// another key until then, whose claimant may lack a replica that has the key, and the same list
+/// leaves out both. So the replicas are told of neither until that key's claim has settled too.
+#[nervix_primitives::test]
+async fn a_settled_removal_is_withheld_with_a_key_given_up_before_its_save_starts() {
+    let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
+    let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
+    let restored = [(&beta, 1), (&zeta, 2), (&gamma, 4)];
+    let mut holder = DrivenClaims::begin(&unit, unit.restored_branches(&restored).await);
+
+    holder.forget(&zeta).await;
+    holder
+        .forget_with_confirmation(&beta, PartitionForgetConfirmation::Stored)
+        .await;
+    holder.save_owed().await;
+    assert_eq!(unit.stored(), named_branches(&[&gamma]));
+    assert_eq!(
+        holder.told_list(),
+        None,
+        "the list lacks a key whose claimant may have no replica with it"
+    );
+
+    holder.forget(&beta).await;
+    holder.save_owed().await;
+    assert_eq!(holder.told_list(), Some(holder.instances.version()));
+}
+
 /// A settled removal whose own save failed waits for whichever save comes next. Where another
 /// forget asks for that one, the replicas are told of the removal with it, although the other
 /// forget alone would tell them nothing.

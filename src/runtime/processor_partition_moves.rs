@@ -782,15 +782,12 @@ impl ProcessorPartitionMoves {
         let revision = Self::next_lifecycle(parts);
         self.holdings
             .leave_once_replicated(revision, |key| parts.contains_key(&Some(key.clone())));
-        if confirmation == PartitionForgetConfirmation::Replicated
-            && let Some(key) = key
-        {
+        let settled = confirmation == PartitionForgetConfirmation::Replicated;
+        if settled && let Some(key) = key {
             self.holdings
                 .allow_removal_offer(std::iter::once(key.fingerprint()));
         }
-        let offer = confirmation == PartitionForgetConfirmation::Replicated
-            && self.holdings.may_offer_removals(true);
-        self.lifecycle.await_forget(revision, offer)
+        self.lifecycle.await_forget(revision, settled)
     }
 
     /// A holder's replicas confirmed the saved lifecycle without its forgotten keys. The holder

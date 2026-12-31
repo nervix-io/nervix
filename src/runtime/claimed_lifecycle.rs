@@ -71,7 +71,8 @@ mod tests;
 /// Its replicas go on from a save that a claim waits for: they take the claimed key's state only
 /// once a lifecycle names the key. A settled forget also offers its removal promptly, once the
 /// claimant's replicas have the key. An older input's forget is stored locally first and offered
-/// only after settlement or with the periodic snapshot.
+/// only after settlement or with the periodic snapshot. One lifecycle holds every removal, so a
+/// settled one is not offered promptly together with a removal that has yet to settle.
 pub(super) struct ClaimedLifecycle {
     stored: StoredRevisions,
     /// Whether a claim or a forget began to wait since the last save for them started, so the unit
@@ -127,9 +128,10 @@ impl ClaimedLifecycle {
     }
 
     /// Makes a forget, whose key the unit's lifecycle no longer names since `revision`, wait until a
-    /// lifecycle of that revision or a newer one is stored.
-    pub(super) fn await_forget(&mut self, revision: u64, offer: bool) -> StoredRevision {
-        self.offer_due |= offer;
+    /// lifecycle of that revision or a newer one is stored. `settled` says whether it settles the
+    /// key's claim, so that it waits for the unit's replicas as well.
+    pub(super) fn await_forget(&mut self, revision: u64, settled: bool) -> StoredRevision {
+        self.offer_due |= settled;
         self.await_stored(revision)
     }
 
@@ -165,12 +167,25 @@ impl ClaimedLifecycle {
     }
 
     /// The save the unit starts now, because a claim or a forget began to wait since the last one
-    /// started. The caller starts it, for all of them.
-    pub(super) fn take_due_save(&mut self) -> Option<DueSave> {
+    /// started. The caller starts it, for all of them, with the lifecycle as it is now.
+    ///
+    /// `may_announce` answers whether the unit's replicas may hear of every removal in that
+    /// lifecycle, and is told whether a settled forget asks for that. It is asked now and not when
+    /// the forget came: a key given up since is missing in the same lifecycle, and its claimant may
+    /// lack a replica that has the key.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the unit answers from the holdings that it publishes itself")
+    )]
+    pub(super) fn take_due_save(
+        &mut self,
+        may_announce: impl FnOnce(bool) -> bool,
+    ) -> Option<DueSave> {
         if !std::mem::take(&mut self.save_due) {
             return None;
         }
-        if std::mem::take(&mut self.offer_due) {
+        let settled = std::mem::take(&mut self.offer_due);
+        if may_announce(settled) {
             return Some(DueSave::Announced);
         }
         if self.awaits_claim() {

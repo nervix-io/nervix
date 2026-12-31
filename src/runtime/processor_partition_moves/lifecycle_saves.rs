@@ -27,7 +27,7 @@ use super::{
         BranchTemplate, ProcessorParts, ProcessorRuntimeContext, Runtime,
         branch_lru_state::{BranchLifecycle as _, BranchLruSnapshotError},
         branch_runtime::branch_lru_placement,
-        claimed_lifecycle::{ClaimedLifecycleSave, DueSave, LifecycleSaveEnd},
+        claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     },
     ProcessorPartitionMoves,
 };
@@ -37,7 +37,8 @@ impl ProcessorPartitionMoves {
     /// forgotten since the last save started and none runs. One save covers all of them that came
     /// before it starts. Forgotten keys leave the published holdings after the assigned replicas
     /// confirm the saved lifecycle. So while a settled removal waits for them, they are told of
-    /// whichever save comes next, also when the one that was made for it failed.
+    /// whichever save comes next, also when the one that was made for it failed, unless that save
+    /// leaves out a key whose claimant may still lack a replica with it.
     pub(in crate::runtime) fn store_owed_lifecycle(
         &mut self,
         save: &mut ClaimedLifecycleSave,
@@ -48,12 +49,13 @@ impl ProcessorPartitionMoves {
         if save.runs() {
             return;
         }
-        let Some(mut due) = self.lifecycle.take_due_save() else {
+        let holdings = &self.holdings;
+        let Some(due) = self
+            .lifecycle
+            .take_due_save(|settled| holdings.may_offer_removals(settled))
+        else {
             return;
         };
-        if self.holdings.may_offer_removals(false) {
-            due = DueSave::Announced;
-        }
         let runtime = &context.runtime_handle;
         match branch_lru_placement(runtime, &context.domain, template) {
             Ok(placement) => {
