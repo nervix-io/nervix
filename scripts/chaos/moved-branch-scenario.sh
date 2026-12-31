@@ -41,7 +41,7 @@
 #                    former partitions save again, and a run whose crash came later is refused.
 #   claimant-loss    the node that took delta over, together with everything it saved, while the node
 #                    of the former partitions and the node with the lost ones' replicas stay up. The
-#                    cluster keeps one state replica, and a partition tells its replica of new
+#                    cluster keeps one state replica, and a new partition tells its replica of new
 #                    branches at most once every ten minutes, so the snapshot interval of an hour
 #                    leaves one way for a branch to reach the replica in time: that its new partition
 #                    makes sure of it.
@@ -130,8 +130,8 @@ moved_branch_change_bound=120
 # The bound on the moves of the rows in a holder-crash run exceeds that interval, because the new
 # partitions of the relay save the rows they took over after one.
 moved_branch_rows_bound=240
-# How often a partition of a claimant-loss run may tell its replicas of new branches by itself, which
-# compose.claimant-loss.yaml configures.
+# How often a new partition of a claimant-loss run may tell its replicas of new branches by itself,
+# which compose.claimant-loss.yaml configures on the nodes that take the new partitions.
 moved_branch_offer_interval_ms=600000
 # How long after the change a replica of a new partition saves by itself in a row-claimant-loss run,
 # which is the raised interval.

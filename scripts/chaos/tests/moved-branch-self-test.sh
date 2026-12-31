@@ -104,13 +104,18 @@ env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
     docker compose -f "${chaos_dir}/compose.yaml" -f "${chaos_dir}/compose.claimant-loss.yaml" \
     --profile three-node config --format json >"${tmp_dir}/deployment.json" \
     || fail 'the claimant-loss overlay does not render'
-# Prints how often, in minutes, every node of the deployment tells its replicas of new branches.
+# Prints how often, in minutes, the nodes other than HOLDER tell their replicas of new branches, when
+# all of them do it at one pace and HOLDER keeps the default.
 deployed_offer_minutes() {
-    jq -er '
+    local holder="$1"
+    jq -er --arg holder "${holder}" '
         [.services | to_entries[] | select(.key | test("^nervix-[123]$")) | .value.environment] as $nodes
         | select(($nodes | length) == 3 and all($nodes[]; has("NERVIX_NODE_ID")))
-        | [$nodes[].NERVIX_RUNTIME_STATE_PUBLICATION_INTERVAL] | unique
-        | select(length == 1) | .[0] | capture("^(?<minutes>[0-9]+)m$") | .minutes
+        | ($nodes | map(select(.NERVIX_NODE_ID == $holder))) as $kept
+        | select(($kept | length) == 1
+            and ($kept[0] | has("NERVIX_RUNTIME_STATE_PUBLICATION_INTERVAL") | not))
+        | [$nodes[] | select(.NERVIX_NODE_ID != $holder) | .NERVIX_RUNTIME_STATE_PUBLICATION_INTERVAL]
+        | unique | select(length == 1) | .[0] | capture("^(?<minutes>[0-9]+)m$") | .minutes
     ' "${tmp_dir}/deployment.json"
 }
 
@@ -441,8 +446,9 @@ EOF
     # The steps while the node is lost, when it died before its partitions could tell their replicas
     # of another branch: ten minutes after 10:00:00.250.
     fault=claimant-loss
-    [[ "$((moved_branch_offer_interval_ms / 60000))" == "$(deployed_offer_minutes)" ]] \
-        || fail 'the nodes tell their replicas of new branches in another interval than the run counts on'
+    moved_branch_choose_holder "${case_dir}"
+    [[ "$((moved_branch_offer_interval_ms / 60000))" == "$(deployed_offer_minutes "${moved_branch_holder}")" ]] \
+        || fail 'the new partitions tell their replicas of new branches in another interval than the run counts on, or the former ones do not keep the default'
     moved_branch_dir="${case_dir}"
     moved_branch_offered_ms="${changed_ms}"
     mkdir -p "${case_dir}/loss"
