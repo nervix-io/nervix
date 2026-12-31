@@ -27,7 +27,8 @@ use nervix_models::{
     BackupArchiveSummary, ClusterNodeIdentity, CommandExecutionReference,
     CommandExecutionReferenceTimestampError, DomainName, DomainState, DropReport, MemoryWarnings,
     RestoreReport, Statement, StopReport, Timestamp, TransactionLifecycle,
-    TransactionOperationAdmission, TransactionPosition, TransactionPreviewIdentity, UserName,
+    TransactionOperationAdmission, TransactionPosition, TransactionPreviewIdentity, UserAccountId,
+    UserName,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -330,26 +331,38 @@ pub enum CommandExecutionEffect {
         decision: Box<crate::ReceivedLicenseDecision>,
         outcome: Option<LicensingCommandOutcome>,
     },
+    /// The admission write applies this user creation and records its result together.
     CreateUser {
         if_not_exists: bool,
         name: UserName,
         password_credential: nervix_models::PasswordCredential,
         labels: nervix_models::EntityLabels,
+        authenticated_at: nervix_models::CredentialRevision,
     },
     /// The admission write applies this change and records its result together.
     SetUserPassword {
         name: UserName,
+        expected_target: Option<UserAccountId>,
         password_credential: nervix_models::PasswordCredential,
         authenticated_at: nervix_models::CredentialRevision,
     },
     /// The admission write applies this access change and records its result together.
     SetUserAccess {
         name: UserName,
+        expected_target: Option<UserAccountId>,
         status: nervix_models::UserAccessStatus,
+        authenticated_at: nervix_models::CredentialRevision,
+    },
+    /// The admission write applies this permanent deletion and records its result together.
+    DeleteUser {
+        name: UserName,
+        expected_target: Option<UserAccountId>,
         authenticated_at: nervix_models::CredentialRevision,
     },
     EditAdministrativeLabels {
         target: nervix_models::AdministrativeLabelTarget,
+        target_account: Option<UserAccountId>,
+        authenticated_at: Option<nervix_models::CredentialRevision>,
         mutation: nervix_models::EntityLabelMutation,
         outcome: Option<Result<(), crate::EntityLabelWriteError>>,
     },
@@ -481,7 +494,7 @@ pub enum CommandExecutionRequestEvidence {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct CommandExecutionRequestIdentity {
-    owner: UserName,
+    owner: UserAccountId,
     domain: Option<DomainName>,
     expected_transaction_position: Option<TransactionPosition>,
     request_digest: [u8; 32],
@@ -493,7 +506,7 @@ pub struct CommandExecutionRequestIdentity {
 )]
 pub enum CommandExecutionState {
     Applying {
-        owner: UserName,
+        owner: UserAccountId,
         domain: Option<DomainName>,
         expected_transaction_position: Option<TransactionPosition>,
         request_digest: [u8; 32],
@@ -531,7 +544,7 @@ impl crate::records::StoredUnder<CommandExecutionReference> for CommandExecution
 impl CommandExecution {
     pub fn applying(
         reference: CommandExecutionReference,
-        owner: UserName,
+        owner: UserAccountId,
         domain: Option<DomainName>,
         request_digest: [u8; 32],
         admitted_at: Timestamp,
@@ -550,7 +563,7 @@ impl CommandExecution {
 
     pub fn applying_at_position(
         reference: CommandExecutionReference,
-        owner: UserName,
+        owner: UserAccountId,
         domain: Option<DomainName>,
         expected_transaction_position: Option<TransactionPosition>,
         request_digest: [u8; 32],
@@ -572,10 +585,10 @@ impl CommandExecution {
         }
     }
 
-    pub fn owner(&self) -> Option<&UserName> {
+    pub fn owner(&self) -> Option<UserAccountId> {
         match &self.state {
-            CommandExecutionState::Applying { owner, .. } => Some(owner),
-            CommandExecutionState::Finished { request, .. } => Some(&request.owner),
+            CommandExecutionState::Applying { owner, .. } => Some(*owner),
+            CommandExecutionState::Finished { request, .. } => Some(request.owner),
             CommandExecutionState::Expired => None,
         }
     }
@@ -705,6 +718,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::SetUserPassword { .. }
                 | CommandExecutionEffect::SetUserAccess { .. }
+                | CommandExecutionEffect::DeleteUser { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -733,6 +747,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::SetUserPassword { .. }
                 | CommandExecutionEffect::SetUserAccess { .. }
+                | CommandExecutionEffect::DeleteUser { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -801,6 +816,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::SetUserPassword { .. }
                 | CommandExecutionEffect::SetUserAccess { .. }
+                | CommandExecutionEffect::DeleteUser { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -842,6 +858,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::SetUserPassword { .. }
                 | CommandExecutionEffect::SetUserAccess { .. }
+                | CommandExecutionEffect::DeleteUser { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -879,6 +896,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::SetUserAccess { .. }
+                | CommandExecutionEffect::DeleteUser { .. }
                 | CommandExecutionEffect::DropNode { .. }
                 | CommandExecutionEffect::RotateContinuationSecret { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -899,7 +917,7 @@ impl CommandExecution {
 
     pub fn request_conflict(
         &self,
-        owner: &UserName,
+        owner: UserAccountId,
         domain: Option<&DomainName>,
         expected_transaction_position: Option<TransactionPosition>,
         request_digest: [u8; 32],
@@ -989,6 +1007,7 @@ impl CommandExecution {
             | CommandExecutionEffect::ResolveOperation { .. }
             | CommandExecutionEffect::StartDomain { .. }
             | CommandExecutionEffect::SetUserAccess { .. }
+            | CommandExecutionEffect::DeleteUser { .. }
             | CommandExecutionEffect::DropNode { .. }
             | CommandExecutionEffect::RotateContinuationSecret { .. }
             | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -1565,7 +1584,7 @@ mod tests {
     fn execution(index: u64) -> CommandExecution {
         CommandExecution::applying(
             reference(index),
-            UserName::parse("operator").assured("the test owner is a valid user name"),
+            UserAccountId::FIRST,
             None,
             [u8::try_from(index).assured("the test index fits in one byte"); 32],
             Timestamp::from_unix_nanos(1_700_000_010_000_000_000),
@@ -1578,6 +1597,7 @@ mod tests {
                     210000, [51; 16], [51; 64],
                 )
                 .assured("the fixed credential has a bounded iteration count"),
+                authenticated_at: nervix_models::CredentialRevision::at_revision(1),
             },
         )
     }

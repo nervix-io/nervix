@@ -58,7 +58,8 @@ use nervix_models::{
     ClusterSchedule, CommandExecutionReference, DomainName, DomainStatus, DomainStopCause,
     LicensingStopReason, ModelKind, NodeRef, PlacedNode, Restore, RestoreArchive, RestoreLifecycle,
     RestoreMode, RestoreReport, RestoreScope, RestoreState, RestoreStep, RestoreStepOutcome,
-    RestoreStepReport, RestoredDomain, RestoredUsers, SchemaFingerprint, Timestamp, Unit, UserName,
+    RestoreStepReport, RestoredDomain, RestoredUsers, SchemaFingerprint, Timestamp, Unit,
+    UserAccountId, UserName,
 };
 use nervix_primitives::sync::Arc;
 use tracing::{error, info};
@@ -153,7 +154,7 @@ impl SessionServiceImpl {
         }
         match request.restore.mode {
             RestoreMode::DryRun => {
-                self.dry_run_restore(authentication.user().clone(), request, parts)
+                self.dry_run_restore(authentication.account_id(), request, parts)
                     .await
             }
             RestoreMode::Apply => {
@@ -174,7 +175,7 @@ impl SessionServiceImpl {
     /// recorded, and the archive is released when the answer is built.
     async fn dry_run_restore<P, E>(
         &self,
-        user: UserName,
+        owner: UserAccountId,
         request: RestoreRequest,
         parts: P,
     ) -> Result<RestoreAnswer, E>
@@ -190,7 +191,7 @@ impl SessionServiceImpl {
             StagingOutcome::Refused(refusal) => return Ok(RestoreAnswer::Refused(refusal)),
             StagingOutcome::Transport(error) => return Err(error),
         };
-        let result = match self.plan_dry_run(&user, &request, staged).await {
+        let result = match self.plan_dry_run(owner, &request, staged).await {
             Ok(report) => {
                 let message = dry_run_message(&request.restore, &report);
                 CommandResult {
@@ -208,7 +209,7 @@ impl SessionServiceImpl {
     /// each domain's model run.
     async fn plan_dry_run(
         &self,
-        user: &UserName,
+        owner: UserAccountId,
         request: &RestoreRequest,
         staged: StagedRestoreArchive,
     ) -> Result<RestoreReport, Report<RestoreRefusal>> {
@@ -218,7 +219,7 @@ impl SessionServiceImpl {
             plan,
             model_runs,
         } = self
-            .plan_new_restore(user, &request.restore, verified)
+            .plan_new_restore(owner, &request.restore, verified)
             .await?;
         let mut domains = Vec::with_capacity(plan.domains.len());
         for (domain, planned_models) in plan.domains.values().zip(model_runs) {
@@ -274,7 +275,7 @@ impl SessionServiceImpl {
                 // later repetition returns its outcome.
                 ArchiveUse::HeldHere => {
                     let response = self
-                        .restore_still_applying(authentication.user(), &request)
+                        .restore_still_applying(authentication.account_id(), &request)
                         .await;
                     return Ok(RestoreAnswer::outcome(response));
                 }
@@ -300,11 +301,14 @@ impl SessionServiceImpl {
         // verified, planned and applied in a task of its own, which goes on when the caller
         // disconnects.
         let service = self.clone();
+        let owner = authentication.account_id();
         let user = authentication.user().clone();
         let command = authentication
             .while_current(|| {
                 self.inner.service_tasks.spawn(async move {
-                    service.admit_and_run_restore(user, request, staged).await
+                    service
+                        .admit_and_run_restore(owner, user, request, staged)
+                        .await
                 })
             })
             .ok_or_else(revoked)?;
@@ -345,6 +349,7 @@ impl SessionServiceImpl {
     /// waits for its turn before it holds any memory the call before it may need to end.
     async fn admit_and_run_restore(
         &self,
+        owner: UserAccountId,
         user: UserName,
         request: RestoreRequest,
         staged: Option<StagedRestoreArchive>,
@@ -372,7 +377,7 @@ impl SessionServiceImpl {
             };
             if existing.is_none() {
                 let planned = match self
-                    .plan_new_restore(&user, &request.restore, archive)
+                    .plan_new_restore(owner, &request.restore, archive)
                     .await
                 {
                     Ok(planned) => planned,
@@ -383,7 +388,7 @@ impl SessionServiceImpl {
             }
             verified = Some(archive);
         }
-        self.run_restore_command(user, request, targets, verified)
+        self.run_restore_command(owner, user, request, targets, verified)
             .await
     }
 
@@ -391,7 +396,7 @@ impl SessionServiceImpl {
     /// checked against the admitted restore, and its outcome is not known yet.
     async fn restore_still_applying(
         &self,
-        user: &UserName,
+        owner: UserAccountId,
         request: &RestoreRequest,
     ) -> CommandResponse {
         let persistent = match PersistentCommandRequest::restore(
@@ -403,7 +408,7 @@ impl SessionServiceImpl {
             Err(error) => return CommandResponse::executed(command_error(format!("{error:#}"))),
         };
         match self
-            .admit_persistent_command(request.reference.clone(), user.clone(), &persistent, None)
+            .admit_persistent_command(request.reference.clone(), owner, &persistent, None)
             .await
         {
             Ok(CommandAdmission::Admitted(_) | CommandAdmission::Existing(_)) => {
@@ -431,12 +436,12 @@ impl SessionServiceImpl {
     /// happens before the restore writes anything.
     async fn plan_new_restore(
         &self,
-        user: &UserName,
+        owner: UserAccountId,
         restore: &Restore,
         verified: VerifiedArchive,
     ) -> Result<PlannedRestore, Report<RestoreRefusal>> {
         self.refuse_resume_under_licensing_stop(restore)?;
-        self.plan_whole_restore(user, restore, verified).await
+        self.plan_whole_restore(owner, restore, verified).await
     }
 
     /// A restore that would run its domains is refused before admission while the licensing stop
@@ -458,6 +463,7 @@ impl SessionServiceImpl {
     /// for it, and runs it to its outcome. The caller owns the restore's execution reference.
     async fn run_restore_command(
         &self,
+        owner: UserAccountId,
         user: UserName,
         request: RestoreRequest,
         targets: BTreeSet<DomainName>,
@@ -472,7 +478,7 @@ impl SessionServiceImpl {
             Err(error) => return CommandResponse::executed(command_error(format!("{error:#}"))),
         };
         let admission = self
-            .admit_persistent_command(request.reference.clone(), user.clone(), &persistent, None)
+            .admit_persistent_command(request.reference.clone(), owner, &persistent, None)
             .await;
         let (execution, origin) = match admission {
             Ok(CommandAdmission::Admitted(execution)) => (execution, CommandOrigin::Executed),
@@ -494,7 +500,7 @@ impl SessionServiceImpl {
             };
             let retained = self.inner.restore_archives.retain(
                 request.reference.clone(),
-                user.clone(),
+                owner,
                 request.archive,
                 retained_until,
                 archive,
@@ -503,7 +509,7 @@ impl SessionServiceImpl {
                 return CommandResponse::executed(command_error(refusal.to_string()));
             }
         }
-        let mut subscriptions = SessionSubscriptions::for_user(user);
+        let mut subscriptions = SessionSubscriptions::for_user(owner, user);
         let result = self
             .complete_persistent_command_request(execution, &mut subscriptions)
             .await;
@@ -557,8 +563,7 @@ impl SessionServiceImpl {
         };
         let owner = execution
             .owner()
-            .verified("the reconciliation index contains only applying executions")
-            .clone();
+            .verified("the reconciliation index contains only applying executions");
         let digest = execution
             .request_digest()
             .verified("the reconciliation index contains only applying executions");
@@ -598,12 +603,11 @@ impl SessionServiceImpl {
     ) -> CommandResult {
         let owner = execution
             .owner()
-            .verified("an applying execution retains its owner")
-            .clone();
+            .verified("an applying execution retains its owner");
         let Some(retained) =
             self.inner
                 .restore_archives
-                .take(&execution.reference, &owner, &restore.archive)
+                .take(&execution.reference, owner, &restore.archive)
         else {
             return restore_failed_before_steps(format!(
                 "this leader no longer holds the archive of execution reference '{}'",
@@ -627,7 +631,7 @@ impl SessionServiceImpl {
         let applied = loop {
             nervix_primitives::task::consume_budget().await;
             let plan = match self
-                .plan_restore(&restore.restore, &archive, &recorded, Some(&owner))
+                .plan_restore(&restore.restore, &archive, &recorded, Some(owner))
                 .await
             {
                 Ok(plan) => plan,
@@ -1345,11 +1349,9 @@ mod archive_release_tests {
     fn applying_restore() -> CommandExecution {
         let reference = CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000001")
             .assured("the fixture reference is a UUIDv7");
-        let owner = UserName::parse("operator")
-            .assured("the fixture owner is an identifier-shaped literal");
         CommandExecution::applying(
             reference,
-            owner,
+            UserAccountId::FIRST,
             None,
             [1; 32],
             Timestamp::from_unix_nanos(1),

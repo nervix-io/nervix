@@ -42,7 +42,7 @@ fn seeded_bytes(seed: u64, length: usize) -> Vec<u8> {
 
 /// Every variant and shape of the transaction, commit plan, report and command execution records
 /// [`state_machine`] promises to reach, as [`RecordWalk`] names them.
-const EXPECTED_RECORDS: [&str; 66] = [
+const EXPECTED_RECORDS: [&str; 65] = [
     "ReplicatedTransaction::session",
     "ReplicatedTransaction::command",
     "ReplicatedTransaction::latest_preview",
@@ -83,7 +83,6 @@ const EXPECTED_RECORDS: [&str; 66] = [
     "CommandExecutionEffect::ResolveOperation::outcome",
     "CommandExecutionEffect::StartDomain",
     "CommandExecutionEffect::StartDomain::started_at",
-    "CommandExecutionEffect::CreateUser",
     "CommandExecutionEffect::ActivateLicense",
     "CommandExecutionEffect::RotateLicenseClusterKey",
     "CommandExecutionEffect::ReleaseLicense",
@@ -308,13 +307,16 @@ impl RecordWalk {
                 self.see("CommandExecutionEffect::ReleaseLicense")
             }
             CommandExecutionEffect::CreateUser { .. } => {
-                self.see("CommandExecutionEffect::CreateUser");
+                panic!("a user creation records its finished outcome during admission");
             }
             CommandExecutionEffect::SetUserPassword { .. } => {
                 panic!("a password replacement records its finished outcome during admission");
             }
             CommandExecutionEffect::SetUserAccess { .. } => {
                 panic!("a user access change records its finished outcome during admission");
+            }
+            CommandExecutionEffect::DeleteUser { .. } => {
+                panic!("a user deletion records its finished outcome during admission");
             }
             CommandExecutionEffect::DropNode { .. } => self.see("CommandExecutionEffect::DropNode"),
             CommandExecutionEffect::RotateContinuationSecret { rotated } => {

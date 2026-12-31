@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, num::NonZeroU64, time::Duration};
 use meticulous::ResultExt as _;
 use nervix_models::{
     ClusterNodeIncarnation, ClusterNodeName, ClusterParameterRecord, ClusterParameterValues,
-    CommandExecutionReference, DomainName, Timestamp, UserName,
+    CommandExecutionReference, DomainName, Timestamp, UserAccountId,
 };
 
 use crate::{
@@ -26,8 +26,7 @@ fn reference() -> CommandExecutionReference {
 }
 
 fn admit_execution(state: &mut StateMachineData) {
-    let owner =
-        UserName::parse("app_user").assured("the fixture owner is an identifier-shaped literal");
+    let owner = UserAccountId::FIRST;
     let policy = CommandExecutionAdmissionPolicy::at(
         Timestamp::from_unix_nanos(1_700_000_010_000_000_000),
         Duration::from_secs(60),

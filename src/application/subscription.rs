@@ -273,6 +273,7 @@ struct SubscriptionMatcher {
 
 pub(in crate::application) struct SessionSubscriptions {
     subscriptions: HashMap<SubscriptionName, SessionSubscription>,
+    pub(in crate::application) account_id: nervix_models::UserAccountId,
     pub(in crate::application) user: UserName,
     pub(in crate::application) session_id: String,
     transaction_id: Option<String>,
@@ -293,6 +294,7 @@ pub(in crate::application) struct SessionBinding<'a> {
 /// requests last left them.
 #[derive(Debug, Clone)]
 pub(in crate::application) struct SessionView {
+    pub(in crate::application) account_id: nervix_models::UserAccountId,
     pub(in crate::application) user: UserName,
     pub(in crate::application) session_id: String,
     pub(in crate::application) transaction_id: Option<String>,
@@ -309,6 +311,7 @@ impl SessionView {
 
     pub(in crate::application) fn inspecting(&self) -> InspectingSession<'_> {
         InspectingSession {
+            owner: self.account_id,
             user: &self.user,
             attached_transaction: self.transaction_id.as_deref(),
         }
@@ -453,13 +456,18 @@ impl SessionSubscriptions {
     #[cfg(test)]
     pub(in crate::application) fn new() -> Self {
         Self::for_user(
+            nervix_models::UserAccountId::FIRST,
             UserName::parse(DEFAULT_USER).expect("default user identifier must be valid"),
         )
     }
 
-    pub(in crate::application) fn for_user(user: UserName) -> Self {
+    pub(in crate::application) fn for_user(
+        account_id: nervix_models::UserAccountId,
+        user: UserName,
+    ) -> Self {
         Self {
             subscriptions: HashMap::new(),
+            account_id,
             user,
             session_id: uuid_v7().to_string(),
             transaction_id: None,
@@ -480,6 +488,7 @@ impl SessionSubscriptions {
 
     pub(in crate::application) fn inspecting(&self) -> InspectingSession<'_> {
         InspectingSession {
+            owner: self.account_id,
             user: &self.user,
             attached_transaction: self.transaction_id.as_deref(),
         }
@@ -495,6 +504,7 @@ impl SessionSubscriptions {
             .collect::<Vec<_>>();
         subscription_names.sort();
         SessionView {
+            account_id: self.account_id,
             user: self.user.clone(),
             session_id: self.session_id.clone(),
             transaction_id: self.transaction_id.clone(),
@@ -1765,7 +1775,7 @@ impl SessionServiceImpl {
 impl SessionServiceImpl {
     pub(in crate::application) async fn execute_durable_transaction_request(
         &self,
-        owner: UserName,
+        owner: nervix_models::UserAccountId,
         domain: DomainName,
         request: CommandExecutionTransactionRequest,
     ) -> CommandResult {
@@ -1796,7 +1806,7 @@ impl SessionServiceImpl {
                 .begin_identified_transaction(
                     transaction_id.clone(),
                     domain.clone(),
-                    owner.clone(),
+                    owner,
                     activity,
                 )
                 .await;
@@ -1824,7 +1834,7 @@ impl SessionServiceImpl {
                 CommandExecutionTransactionOperation::Queue(statement) => {
                     self.queue_identified_transaction_statement(
                         transaction_id.clone(),
-                        owner.clone(),
+                        owner,
                         domain.clone(),
                         *statement,
                         activity,
@@ -1834,19 +1844,15 @@ impl SessionServiceImpl {
                 CommandExecutionTransactionOperation::Commit { expected_preview } => {
                     self.commit_identified_transaction(
                         transaction_id.clone(),
-                        owner.clone(),
+                        owner,
                         activity,
                         expected_preview,
                     )
                     .await
                 }
                 CommandExecutionTransactionOperation::Revert => {
-                    self.revert_identified_transaction(
-                        transaction_id.clone(),
-                        owner.clone(),
-                        activity,
-                    )
-                    .await
+                    self.revert_identified_transaction(transaction_id.clone(), owner, activity)
+                        .await
                 }
             };
 
@@ -1894,7 +1900,7 @@ impl SessionServiceImpl {
                             let transaction = ReplicatedTransaction::open(
                                 id.clone(),
                                 domain,
-                                subscriptions.user.clone(),
+                                subscriptions.account_id,
                                 self.transaction_activity(),
                             );
                             match self

@@ -70,6 +70,13 @@
           "run": ["user-access", "--nodes", "3"]
         },
         {
+          "id": "user-deletion",
+          "shard": 1,
+          "budget_minutes": 7,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["user-deletion", "--nodes", "3"]
+        },
+        {
           "id": "lifetimes-fill-3-owner-crash",
           "shard": 1,
           "budget_minutes": 25,

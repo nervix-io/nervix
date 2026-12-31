@@ -257,3 +257,49 @@ async fn an_operation_that_called_its_room_in_is_given_it_without_waiting() {
     waiting.await.assured("the rest of the promise is over");
     drop(volume);
 }
+
+#[nervix_primitives::test]
+async fn waiters_counts_only_requests_that_park_for_room() {
+    let room = area(1);
+    let waiters = room.waiters();
+    assert_eq!(*waiters.borrow(), 0);
+
+    let held = room.file(blocks(1)).await.assured("the area is empty");
+    assert_eq!(
+        *waiters.borrow(),
+        0,
+        "an immediately granted request never parks"
+    );
+    assert!(
+        room.file_now(blocks(1))
+            .assured("one block is possible")
+            .is_none()
+    );
+    assert_eq!(
+        *waiters.borrow(),
+        0,
+        "a non-waiting probe never counts as a parked waiter"
+    );
+
+    let mut withdrawn = Box::pin(room.file(blocks(1)));
+    assert!(once(withdrawn.as_mut()).await.is_pending());
+    assert_eq!(*waiters.borrow(), 1);
+    drop(withdrawn);
+    assert_eq!(
+        *waiters.borrow(),
+        0,
+        "withdrawing a parked wait decrements the count"
+    );
+
+    let mut waiting = Box::pin(room.file(blocks(1)));
+    assert!(once(waiting.as_mut()).await.is_pending());
+    assert_eq!(*waiters.borrow(), 1);
+    drop(held);
+    let given = waiting.await.assured("the room became free");
+    assert_eq!(
+        *waiters.borrow(),
+        0,
+        "granting a parked wait decrements the count"
+    );
+    drop(given);
+}

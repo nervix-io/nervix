@@ -347,20 +347,31 @@ fn completion_leads_through_a_delete_and_leaks_no_clause_of_a_read() {
         assert_eq!(suggest_statement(input, input.len()), expected, "{input:?}");
     }
 
-    for head in ["DELETE ", "UPDATE "] {
-        assert_eq!(
-            suggest_statement(head, head.len()),
-            [
-                "CORRELATOR",
-                "DEDUPLICATOR",
-                "INFERENCER",
-                "RELAY",
-                "REORDERER",
-                "WINDOW PROCESSOR",
-            ],
-            "{head:?}"
-        );
-    }
+    assert_eq!(
+        suggest_statement("DELETE ", "DELETE ".len()),
+        [
+            "CORRELATOR",
+            "DEDUPLICATOR",
+            "INFERENCER",
+            "RELAY",
+            "REORDERER",
+            "USER",
+            "WINDOW PROCESSOR",
+        ],
+        "\"DELETE \""
+    );
+    assert_eq!(
+        suggest_statement("UPDATE ", "UPDATE ".len()),
+        [
+            "CORRELATOR",
+            "DEDUPLICATOR",
+            "INFERENCER",
+            "RELAY",
+            "REORDERER",
+            "WINDOW PROCESSOR",
+        ],
+        "\"UPDATE \""
+    );
 }
 
 /// `SET` is the one clause an update cannot do without, so nothing else follows the table's name.

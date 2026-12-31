@@ -2331,13 +2331,18 @@ impl SessionServiceImpl {
 
         match statement {
             Statement::CreateDomain(create) => self.create_domain(create).await,
-            Statement::CreateUser(create) => self.create_user(create).await,
+            Statement::CreateUser(_) => {
+                command_error("submit CREATE USER as a separate cluster command".to_owned())
+            }
             Statement::SetUserPassword(_) => command_error(
                 "submit ALTER USER SET PASSWORD as a separate cluster command".to_owned(),
             ),
             Statement::SetUserAccess(_) => command_error(
                 "submit ALTER USER DISABLE or ENABLE as a separate cluster command".to_owned(),
             ),
+            Statement::DeleteUser(_) => {
+                command_error("submit DELETE USER as a separate cluster command".to_owned())
+            }
             Statement::CreateResource(create) => {
                 self.create_resource(
                     domain.as_ref().verified(

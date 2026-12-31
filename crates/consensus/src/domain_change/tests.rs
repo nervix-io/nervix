@@ -1160,6 +1160,64 @@ fn a_change_is_refused_once_a_run_it_counts_on_ended() {
 }
 
 #[test]
+fn a_gate_participant_recorded_lost_accepts_the_lost_run_and_still_refuses_its_return() {
+    let state = cluster([relay("events", "node-1", &[])]);
+    let inputs = state.domain_planning_inputs(&tenant());
+    let moved = scheduled([relay("events", "node-2", &[])]);
+    let dependencies = ChangeDependencies {
+        runs: BTreeSet::from([node("node-4")]),
+        ..ChangeDependencies::default()
+    };
+    let mut dependent = inputs.depending_on(inputs.placement_change(Some(&moved)), &dependencies);
+    dependent.reads.record_run_lost(&node("node-4"));
+
+    // While node-4's recorded run stays lost, the switch commits.
+    let mut lost_state = state.clone();
+    lose(&mut lost_state, "node-4");
+    assert_eq!(
+        commit(&mut lost_state, &dependent),
+        ConsensusResponse::Applied,
+        "a gate participant recorded lost before holding the gate lets the switch commit"
+    );
+
+    // If node-4's loss is withdrawn, or node-4 restarts, or node-4 leaves membership, the switch
+    // is still refused because node-4 never held the gate.
+    let refused = [
+        Event {
+            name: "the loss was withdrawn",
+            happen: |_| {},
+        },
+        Event {
+            name: "the node restarted",
+            happen: |state| announce(state, "node-4", 2),
+        },
+        Event {
+            name: "the node left",
+            happen: |state| {
+                let left = ["node-1", "node-2", "node-3"];
+                set_membership(state, &left, &left);
+            },
+        },
+    ];
+    for event in refused {
+        let mut state = state.clone();
+        (event.happen)(&mut state);
+        let before = state.clone();
+        let response = commit(&mut state, &dependent);
+        assert_eq!(
+            read_conflict(&response),
+            &DomainReadConflict::Run {
+                domain: tenant(),
+                node: node("node-4"),
+            },
+            "{}",
+            event.name
+        );
+        assert_eq!(state, before, "{}", event.name);
+    }
+}
+
+#[test]
 fn a_reset_reads_every_unit_of_the_nodes_it_resets() {
     let state = cluster([
         relay("events", "node-1", &[]),
@@ -1905,8 +1963,7 @@ fn the_end_of_a_move_leaves_its_outcome_to_the_command_that_asked_for_it() {
         state.command_executions.insert_admitted(
             CommandExecution::applying(
                 reference.clone(),
-                nervix_models::UserName::parse("operator")
-                    .assured("the fixture user is a valid name"),
+                nervix_models::UserAccountId::FIRST,
                 Some(tenant()),
                 [0; 32],
                 admitted_at,

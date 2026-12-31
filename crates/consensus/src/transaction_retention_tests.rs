@@ -8,7 +8,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use meticulous::ResultExt as _;
-use nervix_models::{CommandExecutionReference, DomainName, Timestamp, UserName};
+use nervix_models::{CommandExecutionReference, DomainName, Timestamp, UserAccountId};
 
 use crate::{
     CommandExecution, CommandExecutionAdmissionPolicy, CommandExecutionDisposition,
@@ -20,15 +20,14 @@ use crate::{
 struct RetentionFixture {
     state: StateMachineData,
     reference: CommandExecutionReference,
-    owner: UserName,
+    owner: UserAccountId,
 }
 
 impl RetentionFixture {
     fn new(effect: CommandExecutionEffect) -> Self {
         let reference = CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000001")
             .assured("the fixture reference is a UUIDv7");
-        let owner = UserName::parse("app_user")
-            .assured("the fixture owner is an identifier-shaped literal");
+        let owner = UserAccountId::FIRST;
         let policy = CommandExecutionAdmissionPolicy::at(
             Timestamp::from_unix_nanos(1_700_000_010_000_000_000),
             Duration::from_secs(60),
@@ -37,7 +36,7 @@ impl RetentionFixture {
         let mut state = StateMachineData::default();
         let execution = CommandExecution::applying(
             reference.clone(),
-            owner.clone(),
+            owner,
             None,
             [1; 32],
             Timestamp::from_unix_nanos(1),
@@ -70,16 +69,14 @@ impl RetentionFixture {
             Some(reference) => ReplicatedTransaction::open_for_command(
                 id.to_string(),
                 domain,
-                self.owner.clone(),
+                self.owner,
                 activity,
                 reference,
             ),
-            None => {
-                ReplicatedTransaction::open(id.to_string(), domain, self.owner.clone(), activity)
-            }
+            None => ReplicatedTransaction::open(id.to_string(), domain, self.owner, activity),
         };
         transaction
-            .revert(&self.owner, activity, 1)
+            .revert(self.owner, activity, 1)
             .assured("the fixture transaction is open and belongs to this owner");
         self.state.transactions.insert(id.to_string(), transaction);
     }
@@ -98,7 +95,7 @@ impl RetentionFixture {
             &mut self.state,
             &ConsensusCommand::FinishCommandExecution {
                 reference: self.reference.clone(),
-                owner: self.owner.clone(),
+                owner: self.owner,
                 request_digest: [1; 32],
                 at: Timestamp::from_unix_nanos(11),
                 result: Box::new(CommandExecutionResult {

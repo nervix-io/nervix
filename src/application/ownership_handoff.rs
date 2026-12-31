@@ -130,12 +130,32 @@ impl PlannedOwnershipHandoff {
     /// `change`, which places the moved units where the move takes them, as the write that switches
     /// the move: it switches every unit the move places on a destination. The begin left every
     /// unit's generation as it was, so the change reads the units as its plan did.
+    ///
+    /// Any non-required gate-only participant that became lost before holding the move's gate has
+    /// its run read updated to lost while keeping the same run identity, so consensus accepts the
+    /// switch while that run stays lost and still refuses it if the node restarts or its loss is
+    /// withdrawn before commit.
     pub(in crate::application) fn switching(&self, mut change: DomainChange) -> DomainChange {
         for (unit, unit_move) in &self.switched {
             change
                 .writes
                 .moves
                 .insert(unit.clone(), MoveWrite::Switch(Box::new(unit_move.clone())));
+        }
+        let required_runs = self
+            .moves
+            .iter()
+            .flat_map(|moved| {
+                moved
+                    .source_nodes()
+                    .into_iter()
+                    .chain(moved.preparation_nodes())
+            })
+            .collect::<BTreeSet<_>>();
+        for node in self.gate.skipped_lost_participants() {
+            if !required_runs.contains(node) {
+                change.reads.record_run_lost(node);
+            }
         }
         change
     }

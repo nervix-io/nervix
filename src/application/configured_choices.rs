@@ -1004,8 +1004,8 @@ mod tests {
         ResourceName, ResourceUpload, ResourceUploadIdentity, ResourceUploadKey,
         ResourceUploadState, ResourceUploads, ResourceVersionCounter, ResourceVersionStatus,
         SchemaField, SchemaName, SignalingProtocolName, SignalingProtocolOnConnect, SignalingStep,
-        SignalingWireFormat, UserName, VhostName, WebsocketsIngestorEntity, WireSchemaField,
-        WireSchemaName, WireSchemaStrictness,
+        SignalingWireFormat, VhostName, WebsocketsIngestorEntity, WireSchemaField, WireSchemaName,
+        WireSchemaStrictness,
     };
     use sorted_vec::SortedVec;
 
@@ -2042,7 +2042,7 @@ mod tests {
         let resource = ResourceName::parse("proto_bundle").assured("valid resource");
         let key = |identity: &str| {
             ResourceUploadKey::new(
-                UserName::parse("operator").assured("valid user"),
+                nervix_models::UserAccountId::FIRST,
                 domain(),
                 resource.clone(),
                 ResourceUploadIdentity::parse(identity).assured("valid upload identity"),

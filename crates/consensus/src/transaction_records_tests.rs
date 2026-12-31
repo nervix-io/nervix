@@ -8,14 +8,14 @@
 use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{DomainName, Timestamp, UserName};
+use nervix_models::{DomainName, Timestamp, UserAccountId};
 
 use crate::{ReplicatedTransaction, TransactionActivity, transaction_records::TransactionRecords};
 
 const SECOND: i64 = 1_000_000_000;
 
-fn owner() -> UserName {
-    UserName::parse("app_user").assured("the fixture owner is an identifier-shaped literal")
+fn owner() -> UserAccountId {
+    UserAccountId::FIRST
 }
 
 fn activity(last_activity_seconds: i64, timeout: Duration) -> TransactionActivity {
@@ -45,7 +45,7 @@ fn finish(records: &mut TransactionRecords, id: &str, finished_seconds: i64) {
         .update(id, |transaction| {
             transaction
                 .revert(
-                    &owner(),
+                    owner(),
                     activity(finished_seconds, Duration::from_secs(60)),
                     1,
                 )

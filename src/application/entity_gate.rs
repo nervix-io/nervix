@@ -307,6 +307,9 @@ pub(in crate::application) struct ClusterEntityGate {
     /// Nodes whose gate engagement was attempted and not yet released. Membership decides both
     /// what still needs releasing and what a repeated attempt must not duplicate, so this is a set.
     nodes: BTreeSet<ClusterNodeName>,
+    /// Non-required participants omitted from the hold because their recorded run was lost or they
+    /// left the live set before engaging.
+    skipped_lost: BTreeSet<ClusterNodeName>,
     purpose: EntityGatePurpose,
     /// What a release of the gate's holds follows, or nothing while the holds of a recorded move
     /// end by the move's record: each participant ends its hold once it applies the move's end.
@@ -588,6 +591,7 @@ impl ClusterEntityGate {
             held_for,
             domain: domain.clone(),
             nodes: BTreeSet::new(),
+            skipped_lost: BTreeSet::new(),
             purpose,
             release,
             drain: EntityHoldDrain::Emptied,
@@ -643,6 +647,12 @@ impl ClusterEntityGate {
 
     pub(in crate::application) fn nodes(&self) -> Vec<ClusterNodeName> {
         self.nodes.iter().cloned().collect()
+    }
+
+    /// Non-required participants omitted from the hold because their recorded run was lost or they
+    /// left the live set before engaging.
+    pub(in crate::application) fn skipped_lost_participants(&self) -> &BTreeSet<ClusterNodeName> {
+        &self.skipped_lost
     }
 
     pub(in crate::application) const fn impact_attempt(&self) -> Option<QuiescenceAttempt> {
@@ -1368,22 +1378,29 @@ impl SessionServiceImpl {
         }
     }
 
-    /// The nodes a gate engages, in name order: the available nodes and the coordinator itself,
-    /// kept only where `participants` names them.
-    async fn entity_gate_nodes(
+    /// The nodes a gate engages, in name order — the available nodes and the coordinator itself,
+    /// kept only where `participants` names them — together with any named participant omitted
+    /// because its recorded run is already recorded lost.
+    async fn entity_gate_selection(
         &self,
         participants: EntityGateParticipants<'_>,
-    ) -> BTreeSet<ClusterNodeName> {
-        let mut nodes = self
-            .available_node_ids()
-            .await
-            .into_iter()
-            .collect::<BTreeSet<_>>();
+    ) -> (BTreeSet<ClusterNodeName>, BTreeSet<ClusterNodeName>) {
+        let topology = self.inner.consensus.schedule_topology();
+        let evidence = self.run_evidence().await;
+        let runs = super::member_runs::MemberRuns::of(&topology, &evidence);
+        let mut nodes = runs.members().cloned().collect::<BTreeSet<_>>();
         nodes.insert(self.inner.consensus.local_node_id().clone());
+        let mut skipped_lost = BTreeSet::new();
         if let EntityGateParticipants::AvailableAmong(participants) = participants {
             nodes.retain(|node| participants.contains(node));
+            for lost in topology.lost_runs() {
+                let node = lost.node_id();
+                if participants.contains(node) && !nodes.contains(node) {
+                    skipped_lost.insert(node.clone());
+                }
+            }
         }
-        nodes
+        (nodes, skipped_lost)
     }
 
     /// Engages one gate over the whole of `scope` on every node that takes part, one node after
@@ -1408,7 +1425,8 @@ impl SessionServiceImpl {
             carriers,
             engagement_order,
         } = scope;
-        let nodes = engagement_order.arrange(&self.entity_gate_nodes(participants).await, relays);
+        let (selected, skipped_lost) = self.entity_gate_selection(participants).await;
+        let nodes = engagement_order.arrange(&selected, relays);
         let held_for = match holder {
             GateHolder::Coordinator => GateOperation::Coordination(
                 self.inner
@@ -1426,6 +1444,7 @@ impl SessionServiceImpl {
         };
         let mut gate =
             ClusterEntityGate::new(self, held_for.clone(), domain, purpose, carriers.clone());
+        gate.skipped_lost.extend(skipped_lost);
         gate.impact_attempt = impact
             .as_ref()
             .map(|(impact, requirement)| impact.request(requirement.clone()));
@@ -1472,6 +1491,7 @@ impl SessionServiceImpl {
                 && !required_live_nodes.contains(node)
             {
                 gate.mark_released(node);
+                gate.skipped_lost.insert(node.clone());
                 continue;
             }
             if !matches!(engagement, EntityGateEngagementOutcome::Confirmed) {
@@ -1545,7 +1565,9 @@ impl SessionServiceImpl {
             engagement_order,
             ..
         } = scope;
-        let nodes = engagement_order.arrange(&self.entity_gate_nodes(participants).await, relays);
+        let (selected, skipped_lost) = self.entity_gate_selection(participants).await;
+        gate.skipped_lost.extend(skipped_lost);
+        let nodes = engagement_order.arrange(&selected, relays);
         let held_for = gate.held_for.clone();
         for node in &nodes {
             nervix_primitives::task::consume_budget().await;
@@ -1568,6 +1590,7 @@ impl SessionServiceImpl {
                 && !required_live_nodes.contains(node)
             {
                 gate.mark_released(node);
+                gate.skipped_lost.insert(node.clone());
                 continue;
             }
             if !matches!(engagement, EntityGateEngagementOutcome::Confirmed) {
@@ -1580,6 +1603,7 @@ impl SessionServiceImpl {
                     ),
                 }));
             }
+            gate.skipped_lost.remove(node);
         }
         Ok(())
     }

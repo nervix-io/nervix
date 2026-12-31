@@ -475,6 +475,16 @@ impl DomainReads {
         self
     }
 
+    /// Updates a gate-only run read from live to lost for `node`, which left before holding the
+    /// gate and is not a node the change places units on or moves them from. Keeping the same run
+    /// identity with `lost = true` accepts the commit while that run stays lost and still refuses
+    /// it if `node` restarts, its loss is withdrawn, or it leaves cluster membership.
+    pub fn record_run_lost(&mut self, node: &ClusterNodeName) {
+        if let Some(reading) = self.runs.get_mut(node) {
+            reading.lost = true;
+        }
+    }
+
     /// The first input `current` holds otherwise than these reads found it.
     fn conflict_with(&self, current: &Self) -> Option<DomainReadConflict> {
         let domain = &self.domain;

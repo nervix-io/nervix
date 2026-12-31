@@ -144,7 +144,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "3b35458882d9ef49", "_", $role)
+        concat!("raft_", "6bca24b44c7ae415", "_", $role)
     };
 }
 
@@ -350,6 +350,8 @@ struct StateMetadata {
     runtime_revision: u64,
     parameters: Option<nervix_models::ClusterParameterRecord>,
     password_work: Option<nervix_models::PasswordCost>,
+    user_directory_bootstrap: nervix_models::UserDirectoryBootstrap,
+    next_user_account_id: nervix_models::UserAccountId,
     command_retry_fence: Option<nervix_models::Timestamp>,
 }
 
@@ -362,6 +364,8 @@ struct StateMetadataRecord {
     runtime_revision: u64,
     parameters: Option<nervix_models::ClusterParameterRecord>,
     password_work: Option<nervix_models::PasswordCost>,
+    user_directory_bootstrap: nervix_models::UserDirectoryBootstrap,
+    next_user_account_id: nervix_models::UserAccountId,
     command_retry_fence: Option<nervix_models::Timestamp>,
 }
 
@@ -375,6 +379,8 @@ impl From<&StateMetadata> for StateMetadataRecord {
             runtime_revision: value.runtime_revision,
             parameters: value.parameters,
             password_work: value.password_work,
+            user_directory_bootstrap: value.user_directory_bootstrap,
+            next_user_account_id: value.next_user_account_id,
             command_retry_fence: value.command_retry_fence,
         }
     }
@@ -396,6 +402,8 @@ impl TryFrom<StateMetadataRecord> for StateMetadata {
             runtime_revision: value.runtime_revision,
             parameters: value.parameters,
             password_work: value.password_work,
+            user_directory_bootstrap: value.user_directory_bootstrap,
+            next_user_account_id: value.next_user_account_id,
             command_retry_fence: value.command_retry_fence,
         })
     }
@@ -414,6 +422,8 @@ impl From<&StateMachineData> for StateMetadata {
             runtime_revision: state.runtime_revision,
             parameters: state.parameters,
             password_work: state.password_work,
+            user_directory_bootstrap: state.user_directory_bootstrap,
+            next_user_account_id: state.next_user_account_id,
             command_retry_fence: state.command_executions.retry_fence(),
         }
     }
@@ -482,6 +492,35 @@ fn load_cluster_licensing(
     Ok((identity, licensing))
 }
 
+fn load_users(
+    sm: &Keyspace,
+    failures: &LocalDatabaseFailures,
+    user_directory_bootstrap: nervix_models::UserDirectoryBootstrap,
+    next_user_account_id: nervix_models::UserAccountId,
+) -> io::Result<(
+    Records<nervix_models::UserName, crate::CommittedUser>,
+    std::collections::BTreeMap<nervix_models::UserAccountId, nervix_models::UserName>,
+)> {
+    let users: Records<nervix_models::UserName, crate::CommittedUser> =
+        Records::load(b'u', sm, failures)?;
+    let mut user_accounts = std::collections::BTreeMap::new();
+    for (name, committed) in users.iter() {
+        if committed.account_id >= next_user_account_id
+            || user_accounts
+                .insert(committed.account_id, name.clone())
+                .is_some()
+        {
+            return Err(io::Error::other(StorageFailure::InvalidState));
+        }
+    }
+    if !user_accounts.is_empty()
+        && user_directory_bootstrap != nervix_models::UserDirectoryBootstrap::Initialized
+    {
+        return Err(io::Error::other(StorageFailure::InvalidState));
+    }
+    Ok((users, user_accounts))
+}
+
 impl StateMachineData {
     fn load(
         sm: &Keyspace,
@@ -497,6 +536,8 @@ impl StateMachineData {
             runtime_revision,
             parameters,
             password_work,
+            user_directory_bootstrap,
+            next_user_account_id,
             command_retry_fence,
         } = metadata;
         let (identity, licensing) = load_cluster_licensing(sm, failures, expected_identity)?;
@@ -508,6 +549,8 @@ impl StateMachineData {
         };
         let continuation_secret: Option<crate::continuation_secret::ContinuationSecretRecord> =
             read_key(sm, failures, STATE_MACHINE, KEY_CONTINUATION_SECRET)?;
+        let (users, user_accounts) =
+            load_users(sm, failures, user_directory_bootstrap, next_user_account_id)?;
         let state = Self {
             cluster_identity: identity.map(Arc::new),
             continuation_secret: continuation_secret.map(Arc::new),
@@ -519,10 +562,13 @@ impl StateMachineData {
             runtime_revision,
             parameters,
             password_work,
+            user_directory_bootstrap,
+            next_user_account_id,
             schedule: ScheduleRecords::load(sm, failures)?,
             domains: Records::load(b'd', sm, failures)?,
             domain_clock_authorities: Records::load(b'a', sm, failures)?,
-            users: Records::load(b'u', sm, failures)?,
+            users,
+            user_accounts,
             resources: ResourceRecords {
                 catalog: Records::load(b'c', sm, failures)?,
                 versions: Records::load(b'v', sm, failures)?,
@@ -548,24 +594,29 @@ impl StateMachineData {
                 command_retry_fence,
             )?,
         };
-        state.resources.check_recovered()?;
-        state.schedule.check_recovered()?;
-        state.check_recovered_entity_labels()?;
-        state.check_recovered_node_losses()?;
-        state.check_recovered_password_work()?;
+        state.check_recovered(sm, failures)?;
+        Ok(state)
+    }
+
+    fn check_recovered(&self, sm: &Keyspace, failures: &LocalDatabaseFailures) -> io::Result<()> {
+        self.resources.check_recovered()?;
+        self.schedule.check_recovered()?;
+        self.check_recovered_entity_labels()?;
+        self.check_recovered_node_losses()?;
+        self.check_recovered_password_work()?;
         // Every family above read only the keys under its own tag, so a record under any other
         // key would otherwise be left in place unread. The metadata record is the one other key.
         let stored = sm
             .len()
             .stop_on_failure(failures, STATE_MACHINE, LocalDatabaseOperation::Iterate)
             .map_err(io::Error::other)?;
-        let Some(recovered) = state.stored_records() else {
+        let Some(recovered) = self.stored_records() else {
             return Err(io::Error::other(StorageFailure::InvalidState));
         };
         if recovered.checked_add(1) != Some(stored) {
             return Err(io::Error::other(StorageFailure::InvalidState));
         }
-        Ok(state)
+        Ok(())
     }
 
     /// Checks every recovered label map under the recovered record's committed policy.
