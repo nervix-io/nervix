@@ -1209,7 +1209,7 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA seq_row UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR stop_pause FROM SCHEMA seq_row
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
-        RATE LIMIT 2 PER 4s BURST 2 PAUSE
+        RATE LIMIT 1 PER 1h BURST 2 PAUSE
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -1217,29 +1217,29 @@ Feature: Ingestor rate limits
       """
     And client "app" is connected to the leader node
     When within "30s" client "app" opens producer "before_stop" on ingestor "stop_pause" expecting fields "seq I64"
-    And producer "before_stop" submits batch "paused" with 6 sequential rows starting at 1
+    And producer "before_stop" submits batch "paused" with 4 sequential rows starting at 1
     Then within "30s" the relay subscription receives sequential "seq" values 1 through 2 in order
     And producer "before_stop" eventually reports admission "suspended"
     And within "30s" the leader node describes ingestor "stop_pause" with
       """
       outstanding batches: 0
       outstanding bytes: 0
-      nervix_ingestor_rate_limit_returned_total: 4
+      nervix_ingestor_rate_limit_returned_total: 2
       """
     When these Plexus commands are executed on the leader node
       """
       STOP;
       """
     Then producer "before_stop" eventually ends because "domain stopped"
-    And batch "paused" reports only rows 3 through 6 not taken
+    And batch "paused" reports only rows 3 through 4 not taken
     When these Plexus commands are executed on the leader node
       """
       START;
       """
     And within "30s" client "app" opens producer "after_start" on ingestor "stop_pause" expecting fields "seq I64"
-    And producer "after_start" submits batch "remaining" with 4 sequential rows starting at 3
+    And producer "after_start" submits batch "remaining" with 2 sequential rows starting at 3
     Then batch "remaining" completes
-    And within "30s" the relay subscription receives sequential "seq" values 3 through 6 in order
+    And within "30s" the relay subscription receives sequential "seq" values 3 through 4 in order
 
     Examples:
       | cluster_size |

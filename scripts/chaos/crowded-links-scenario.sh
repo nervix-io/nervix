@@ -6,30 +6,30 @@
 #
 # The domain chaos_links installs fixtures/crowded-links.plexus. Node-3 owns four observed paths, each
 # from a client ingestor through a relay to a client emitter, and the relays and the emitter of the
-# crowd, which node-2 sends. compose.crowded-links.yaml gives node-3 8 MiB for what other nodes send to
-# its relays. A relay of the crowd has a place for one batch, and its owner and the crowd's emitter take
-# one more each. Of the five batches node-2 sends to every relay, the later ones therefore wait on
-# node-3, each with the 2 to 3 MiB it was granted. The first few of them take all of the memory, and the
-# next ones wait in line for it.
+# crowd, which node-2 sends. node-launch.sh gives node-3 an 8 MiB Data limit with 1536 KiB encoded,
+# 1536 KiB decoded and 768 KiB scratch relay operation bounds. A relay of the crowd has a place for
+# one batch, and its owner and the crowd's emitter take one more each. Of the five batches node-2
+# sends to every relay, the later ones therefore wait on node-3 for room in Data.
 #
 # The client (crowded_links_client.py) runs in the prepared client image. Its session for the observed
 # paths is with node-1, so every confirmation and every batch crosses to node-3 on a link that stays
-# open, and node-3 charges each of them to that same memory before it reads it. The client holds the
-# deliveries of every path, sends the crowd, and waits until node-3's memory is full. For five seconds
-# it then confirms the held deliveries and submits further records, a few at a time. The links' own
-# heartbeats run every two seconds, so each link has something else to do while a confirmation or a
-# batch waits for memory. Then the client releases the crowd. The whole press stays below the ten
-# seconds after which a link that hears nothing ends.
+# open. Forwarded submissions reserve producer credit as DataKind::Source and wait behind arriving
+# batches when Data is crowded; confirmations travel on Transfer so they keep moving on a crowded
+# node. The client holds the deliveries of every path, sends the crowd, and waits until node-3's
+# Data memory is crowded. For five seconds it then confirms the held deliveries and submits further
+# records, a few at a time. The links' own heartbeats run every two seconds, so the link keeps
+# sending heartbeats while submissions wait for Data. Then the client releases the crowd. The whole
+# press stays below the ten seconds after which a link that hears nothing ends.
 #
 # Waiting for memory costs time only. The verdict (verify-crowded-links.jq) is strict: every
 # confirmation is answered confirmed, every submission completed, and every record of the client comes
-# out exactly once. A server that forgets a confirmation while it waits leaves it without an answer,
-# and hands the same records out again when the emitter's ACK TIMEOUT of a minute has passed, so the
-# client reads on for as long. A batch it forgets is never answered, and its record never comes out. A
-# failing verdict names its symptoms in results/symptoms.json, which an expected failure
-# (--expect-failure) matches. A run whose client was answered everything passes only if it pressed:
-# node-3's memory was full for most of the press, and a confirmation and a submission waited across a
-# heartbeat of their link.
+# out exactly once. A server that forgets a confirmation leaves it without an answer, and hands the
+# same records out again when the emitter's ACK TIMEOUT of a minute has passed, so the client reads
+# on for as long. A batch it forgets is never answered, and its record never comes out. A failing
+# verdict names its symptoms in results/symptoms.json, which an expected failure (--expect-failure)
+# matches. A run whose client was answered everything passes only if it pressed: node-3's Data memory
+# was crowded for most of the press, confirmations were sent during it, and a submission waited
+# across a heartbeat of its link.
 #
 # The baseline emitter runs on node-3 until its traffic is proven, and then moves to node-2, so node-3
 # carries nothing but the scenario.
@@ -46,8 +46,12 @@ crowded_links_crowd=6
 # Where each part runs: the crowded server owns the paths and the crowd's relays, and the crowd's
 # sources run on the node that has nothing else of the scenario.
 crowded_links_node='node-3'
+crowded_links_node_host='nervix-3'
 crowded_links_crowd_node='node-2'
 crowded_links_baseline_emitter_node='node-2'
+# What the crowded server may keep at most for Data. A larger limit would hold more of the crowd at
+# once, and the run would not exercise what it is for.
+crowded_links_most_memory=$((8 * 1024 * 1024))
 # The default --client-link-heartbeat-interval.
 crowded_links_heartbeat_ms=2000
 # The longest the client may run. It ends within half a minute when every answer comes, and gives an
@@ -56,6 +60,28 @@ crowded_links_client_bound=330
 
 crowded_links_fail() {
     recovery_fail "$@"
+}
+
+# What the metrics FILE of the crowded server says about its Data memory, as
+# {data_limit, held, waiting, waits, refused}.
+crowded_links_memory() {
+    awk '
+        /^#/ || NF < 2 { next }
+        /^nervix_data_limit_bytes / { data_limit += $2 }
+        /^nervix_held_memory_bytes / { held += $2 }
+        /^nervix_data_requests_waiting[{]/ && /kind="arriving"/ { waiting += $2 }
+        /^nervix_data_waits_total[{]/ && /kind="arriving"/ { waits += $2 }
+        /^nervix_interconnect_relay_grant_refusals_total[{]/ && /direction="inbound"/ && /reason="memory"/ { refused += $2 }
+        END {
+            printf "{\"data_limit\": %d, \"held\": %d, \"waiting\": %d, \"waits\": %d, \"refused\": %d}\n",
+                data_limit, held, waiting, waits, refused
+        }
+    ' "$1"
+}
+
+# True when MEMORY, a crowded_links_memory reading, is that of a server small enough to be crowded.
+crowded_links_small() {
+    jq -e --argjson most "${crowded_links_most_memory}" '.data_limit > 0 and .data_limit <= $most' <<<"$1" >/dev/null
 }
 
 # Every entity of the graph with the node it must run on, one "KIND NAME NODE" a line.
@@ -170,13 +196,25 @@ run_crowded_links() {
 
     phase 'crowded links: the client presses against a full memory'
     failure_category=controller
+    capture_all_metrics "${case_dir}/metrics-before" \
+        || crowded_links_fail controller 'the metrics before the press could not be read'
+    local before
+    before="$(crowded_links_memory "${case_dir}/metrics-before/metrics-${crowded_links_node_host}.txt")"
+    failure_category=injection
+    crowded_links_small "${before}" \
+        || crowded_links_fail injection "node-3 must keep at most ${crowded_links_most_memory} bytes for Data, but reports ${before}"
+    failure_category=controller
     crowded_links_run_client "${case_dir}"
     check_support_containers
 
     crowded_links_verify "${case_dir}"
     recovery_final_boundary
+    local after
+    after="$(crowded_links_memory "${case_dir}/metrics/metrics-${crowded_links_node_host}.txt")"
     jq --arg domain "${crowded_links_domain}" --argjson paths "${crowded_links_paths}" \
-        '{domain: $domain, paths: $paths, press, confirmations, submissions, verdict,
+        --argjson before "${before}" --argjson after "${after}" \
+        '{domain: $domain, paths: $paths, crowded_node: {before: $before, after: $after},
+          press, confirmations, submissions, verdict,
           symptoms: [.symptoms[].name],
           evidence: {client: "crowded-links/client.ndjson", verdict: "crowded-links/verdict.json",
                      delivery: "crowded-links/delivery.json", placement: "crowded-links/placement.txt",
