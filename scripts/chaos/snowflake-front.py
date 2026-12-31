@@ -43,8 +43,10 @@ statement or a value.
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
 import hashlib
+import hmac
 import http.client
 import http.server
 import itertools
@@ -84,6 +86,94 @@ IDLE_SECONDS = 120
 PASSED_HEADERS = ("Authorization", "X-Snowflake-Authorization-Token-Type", "Accept", "Accept-Encoding",
                   "Content-Type", "User-Agent")
 UNAVAILABLE_PAGE = b"<html><body><h1>503 Service Unavailable</h1></body></html>\n"
+# RFC 8017 / DER constants for independent stdlib RS256 verification.
+RSA_ENCRYPTION_OID = bytes.fromhex("2a864886f70d010101")
+SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
+JWT_MAX_LIFETIME_SECONDS = 3600
+JWT_CLOCK_SKEW_SECONDS = 60
+MIN_RSA_BITS = 2048
+
+
+def _b64url_decode(segment: str) -> bytes | None:
+    if not segment:
+        return None
+    padding = "=" * ((4 - len(segment) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode(segment + padding)
+    except ValueError:
+        return None
+
+
+def _read_der(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    if offset + 2 > len(data):
+        raise ValueError("truncated DER")
+    tag = data[offset]
+    first_len = data[offset + 1]
+    pos = offset + 2
+    if first_len < 0x80:
+        length = first_len
+    else:
+        num_bytes = first_len & 0x7F
+        if num_bytes == 0 or num_bytes > 4 or pos + num_bytes > len(data):
+            raise ValueError("invalid DER length")
+        length = int.from_bytes(data[pos:pos + num_bytes], "big")
+        pos += num_bytes
+    end = pos + length
+    if end > len(data):
+        raise ValueError("DER element past end")
+    return tag, data[pos:end], end
+
+
+def _parse_rsa_spki(spki_der: bytes) -> tuple[int, int]:
+    """Extracts (modulus, exponent) from an RSA DER SubjectPublicKeyInfo."""
+    tag, spki_body, end = _read_der(spki_der, 0)
+    if tag != 0x30 or end != len(spki_der):
+        raise ValueError("outer SPKI is not a SEQUENCE")
+    tag, alg_body, pos = _read_der(spki_body, 0)
+    if tag != 0x30:
+        raise ValueError("AlgorithmIdentifier is not a SEQUENCE")
+    oid_tag, oid_val, _ = _read_der(alg_body, 0)
+    if oid_tag != 0x06 or oid_val != RSA_ENCRYPTION_OID:
+        raise ValueError("SPKI algorithm is not rsaEncryption")
+    tag, bit_string, end = _read_der(spki_body, pos)
+    if tag != 0x03 or end != len(spki_body) or not bit_string or bit_string[0] != 0:
+        raise ValueError("SPKI subjectPublicKey is not a valid BIT STRING")
+    key_der = bit_string[1:]
+    tag, key_body, end = _read_der(key_der, 0)
+    if tag != 0x30 or end != len(key_der):
+        raise ValueError("RSAPublicKey is not a SEQUENCE")
+    tag, n_bytes, pos = _read_der(key_body, 0)
+    if tag != 0x02:
+        raise ValueError("RSA modulus is not an INTEGER")
+    tag, e_bytes, end = _read_der(key_body, pos)
+    if tag != 0x02 or end != len(key_body):
+        raise ValueError("RSA exponent is not an INTEGER")
+    n = int.from_bytes(n_bytes, "big")
+    e = int.from_bytes(e_bytes, "big")
+    if n.bit_length() < MIN_RSA_BITS or (n & 1) == 0 or e < 3 or (e & 1) == 0:
+        raise ValueError("RSA key parameters outside allowed profile")
+    return n, e
+
+
+def _verify_rs256(spki_der: bytes, signing_input: bytes, signature: bytes) -> bool:
+    """Verifies an RSASSA-PKCS1-v1_5 SHA-256 signature using pure Python stdlib."""
+    try:
+        n, e = _parse_rsa_spki(spki_der)
+    except ValueError:
+        return False
+    k = (n.bit_length() + 7) // 8
+    if len(signature) != k:
+        return False
+    sig_int = int.from_bytes(signature, "big")
+    if sig_int >= n:
+        return False
+    em = pow(sig_int, e, n).to_bytes(k, "big")
+    digest_info = SHA256_DIGEST_INFO_PREFIX + hashlib.sha256(signing_input).digest()
+    ps_len = k - len(digest_info) - 3
+    if ps_len < 8:
+        return False
+    expected = b"\x00\x01" + (b"\xff" * ps_len) + b"\x00" + digest_info
+    return hmac.compare_digest(em, expected)
 
 
 def wall_ms() -> int:
@@ -214,6 +304,8 @@ class Front:
         self.service: tuple[str, int] = (arguments.service_host, arguments.service_port)
         self.control = pathlib.Path(arguments.control)
         self.tokens = pathlib.Path(arguments.tokens)
+        self.public_keys = pathlib.Path(arguments.public_keys) if arguments.public_keys else None
+        self.subject = arguments.subject.upper() if arguments.subject else None
         self.inserts = {table: f'INSERT INTO "{arguments.database}"."{arguments.schema}"."{table}" '
                         for table in arguments.table}
         self.lock = threading.Lock()
@@ -236,6 +328,68 @@ class Front:
             if file.read_text(encoding="ascii").strip() == presented:
                 return file.name
         return None
+
+    def key_pair_name(self, authorization: str | None) -> str | None:
+        """Independently verifies a Snowflake RS256 KEYPAIR_JWT against registered SPKI DER keys
+        and returns the logical key name, or None if verification fails."""
+        if self.public_keys is None or authorization is None or not authorization.startswith("Bearer "):
+            return None
+        compact = authorization.removeprefix("Bearer ")
+        parts = compact.split(".")
+        if len(parts) != 3:
+            return None
+        header_b64, payload_b64, sig_b64 = parts
+        header_raw = _b64url_decode(header_b64)
+        payload_raw = _b64url_decode(payload_b64)
+        sig_bytes = _b64url_decode(sig_b64)
+        if header_raw is None or payload_raw is None or sig_bytes is None:
+            return None
+        try:
+            header = json.loads(header_raw)
+            claims = json.loads(payload_raw)
+        except ValueError:
+            return None
+        if not isinstance(header, dict) or not isinstance(claims, dict):
+            return None
+        if header.get("alg") != "RS256":
+            return None
+        typ = header.get("typ")
+        if typ is not None and typ != "JWT":
+            return None
+        iss = claims.get("iss")
+        sub = claims.get("sub")
+        iat = claims.get("iat")
+        exp = claims.get("exp")
+        if not (isinstance(iss, str) and isinstance(sub, str)
+                and isinstance(iat, int) and not isinstance(iat, bool)
+                and isinstance(exp, int) and not isinstance(exp, bool)):
+            return None
+        if self.subject is not None and sub != self.subject:
+            return None
+        if exp <= iat or (exp - iat) > JWT_MAX_LIFETIME_SECONDS:
+            return None
+        now = int(time.time())
+        if iat > now + JWT_CLOCK_SKEW_SECONDS or exp <= now:
+            return None
+        prefix = f"{sub}.SHA256:"
+        if not iss.startswith(prefix):
+            return None
+        claimed_fp = iss[len(prefix):]
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        for file in sorted(self.public_keys.glob("*.spki.der")):
+            spki_der = file.read_bytes()
+            fp = base64.b64encode(hashlib.sha256(spki_der).digest()).decode("ascii")
+            if hmac.compare_digest(fp, claimed_fp) and _verify_rs256(spki_der, signing_input, sig_bytes):
+                return file.name.removesuffix(".spki.der")
+        return None
+
+    def authenticate(self, authorization: str | None, token_type: str | None) -> tuple[str | None, bool, dict]:
+        """Authenticates a request by either KEYPAIR_JWT or PROGRAMMATIC_ACCESS_TOKEN."""
+        if token_type == "KEYPAIR_JWT":
+            key = self.key_pair_name(authorization)
+            return key, self.accepts(key), {"code": "390144", "message": "JWT token is invalid."}
+        token = self.token_name(authorization)
+        return token, self.accepts(token), {"code": "390303", "message": "Invalid OAuth access token."}
 
     def accepts(self, token: str | None) -> bool:
         accepted = (self.control / "accepted-tokens").read_text(encoding="ascii").split()
@@ -314,15 +468,18 @@ class Request(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         target = urllib.parse.urlsplit(self.path)
         operation = Operation.of(self.command, target, body, self.front.inserts)
-        token = self.front.token_name(self.headers.get("Authorization"))
+        token, accepted, refusal_body = self.front.authenticate(
+            self.headers.get("Authorization"),
+            self.headers.get("X-Snowflake-Authorization-Token-Type"),
+        )
         statement = self.front.statement(operation.handle)
         broken = None
         slow = False
         interrupted = None
         failure = None
         try:
-            if not self.front.accepts(token):
-                answer = Answer.of_json(401, {"code": "390303", "message": "Invalid OAuth access token."})
+            if not accepted:
+                answer = Answer.of_json(401, refusal_body)
             elif operation.kind == "submit":
                 broken = self.front.next_break(operation)
                 slow = broken is None and self.front.slows_down(operation)
@@ -448,6 +605,8 @@ def main() -> int:
     parser.add_argument("--table", action="append", required=True,
                         help="a table whose inserts the front may break; repeat it for each table")
     parser.add_argument("--tokens", required=True, help="a directory with one access token per file")
+    parser.add_argument("--public-keys", help="an optional directory with <name>.spki.der public keys for KEYPAIR_JWT")
+    parser.add_argument("--subject", help="optional expected Snowflake JWT sub (<ACCOUNT>.<USER>)")
     parser.add_argument("--control", required=True, help="the runner's control directory")
     arguments = parser.parse_args()
 

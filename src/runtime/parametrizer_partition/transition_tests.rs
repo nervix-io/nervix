@@ -748,12 +748,14 @@ impl TestNode {
 
     /// Runs one takeover pass of partition `unit`, as each of its scans does.
     async fn run_takeover(&self, unit: Unit) {
+        let service = self.service(unit);
         let clock = self
             .runtime
             .domain_clock_lifecycle(&domain("default"))
             .assured("this node has the domain");
+        self.runtime.claim_moved_keys(&service, &clock).await;
         self.runtime
-            .claim_moved_keys(&self.service(unit), &clock)
+            .finish_queued_partition_forgets_for_test(&service, &clock)
             .await;
     }
 
@@ -1008,6 +1010,7 @@ impl KeyToMove {
         PartitionTransitionRequest::Forget {
             subject: self.claim_subject(),
             keys: vec![PartitionCatalogKey::from(&self.key)],
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
         }
     }
 
@@ -1289,6 +1292,7 @@ async fn an_owner_that_ended_its_transition_holds_nothing_for_a_late_claimant() 
             .ask(PartitionTransitionRequest::Forget {
                 subject,
                 keys: vec![PartitionCatalogKey::from(&demanded)],
+                confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
             })
             .await;
         assert_eq!(forgotten, Ok(PartitionTransitionAnswer::Forgotten));
@@ -1521,6 +1525,7 @@ async fn a_repeated_forget_leaves_a_branch_that_began_after_the_claim() {
         first,
         "a branch keeps its incarnation as it moves"
     );
+    node.take_keys_over(moving.claimant).await;
     assert!(!node.holds(moving.holder, &moving.key).await);
     let late = moving.named_by_an_older_record();
     node.place(&late, at(3))
@@ -1716,6 +1721,7 @@ async fn a_restarted_new_partition_keeps_its_moved_key_when_an_older_record_arri
         .await
         .assured("the new partition claims the key");
     assert_eq!(moved, original);
+    node.take_keys_over(moving.claimant).await;
     assert!(
         !node.holds(moving.holder, &moving.key).await,
         "the former partition forgot the moved key"
@@ -2056,6 +2062,7 @@ async fn an_idle_inherited_branch_stays_while_its_partition_still_gives_others_a
     node.place(&inherited_tenant("acme", 5, &epoch), at(2))
         .await
         .assured("the partition takes the key over");
+    node.take_keys_over(Unit::partition(5)).await;
 
     let beta = inherited_tenant("beta", 1, &before);
     let passed = lifetimes_after(first_scan, 1);
@@ -2120,11 +2127,11 @@ async fn a_branch_taken_over_outlives_its_ttl_until_its_former_partition_forgot_
     .await;
 }
 
-/// The former partition can forget a branch while its answer is lost. Nothing is left to move then,
-/// so the change can end while the new partition still means to ask again. Nobody is left to ask,
-/// and the branch leaves with its TTL like any other.
+/// A claimant can answer its record while the former partition's follower has not accepted the
+/// deletion. The change stays open until that follower confirms it and the separate forget worker
+/// finishes. The claimant may then let the branch leave at its ordinary idle lifetime.
 #[nervix_primitives::test]
-async fn a_branch_whose_forget_was_never_confirmed_expires_once_its_transition_retired() {
+async fn a_branch_whose_forget_waits_for_a_follower_expires_after_confirmation() {
     let (node, moving) = KeyToMove::start().await;
     node.ask(moving.release())
         .await
@@ -2132,14 +2139,13 @@ async fn a_branch_whose_forget_was_never_confirmed_expires_once_its_transition_r
     let follower = node.follow_silently(moving.holder).await;
     let placed = follower.cut_short(node.place(&moving.key, at(2))).await;
     assert!(
-        placed.is_none(),
-        "the former partition answers before its follower knows that the branch left: {placed:?}"
+        matches!(placed, Some(Ok(_))),
+        "the claimant can take the branch before the former follower saves its removal: {placed:?}"
     );
-    assert!(!node.holds(moving.holder, &moving.key).await);
     assert_eq!(
         node.pending(&moving.epoch),
-        0,
-        "no partition holds a key to move"
+        1,
+        "the holder publishes the key until its follower confirms the deletion"
     );
 
     let passed = lifetimes_after(at(2), 1);
@@ -2150,6 +2156,14 @@ async fn a_branch_whose_forget_was_never_confirmed_expires_once_its_transition_r
         );
     })
     .await;
+    follower.answer_again();
+    node.take_keys_over(moving.claimant).await;
+    assert!(!node.holds(moving.holder, &moving.key).await);
+    assert_eq!(
+        node.pending(&moving.epoch),
+        0,
+        "the confirmed forget no longer holds the transition open"
+    );
     node.apply(&scheduled(&moving.epoch).with_partition_transition_retired(&by_tenant()))
         .await;
     node.owner(moving.claimant, |owner| {
@@ -2617,6 +2631,7 @@ async fn a_claim_that_evicts_a_branch_held_for_another_partition_withdraws_it() 
     node.place(&into_first, at(2))
         .await
         .assured("the first partition takes its key over");
+    node.take_keys_over(first).await;
 
     node.owner(first, |owner| {
         assert!(owner.registry.contains_key(&into_first));
@@ -2839,6 +2854,7 @@ async fn assert_node_installs_second_growth(
         moved_incarnation, quiet_incarnation,
         "claiming the quiet key preserves its branch lifetime"
     );
+    node.take_keys_over(Unit::partition(6)).await;
     assert_eq!(
         node.pending(&grown_again),
         0,

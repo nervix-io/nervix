@@ -75,6 +75,11 @@ async fn an_older_record_waits_for_no_replica_and_begins_a_branch_of_its_own() {
     node.replica_stored_registry(REPLICA, moving.claimant);
     node.take_keys_over(moving.claimant).await;
     assert_eq!(
+        node.pending(&moving.epoch),
+        0,
+        "the confirmed removal lets the transition settle"
+    );
+    assert_eq!(
         node.lifetime_of(moving.holder, &moving.key).await,
         began,
         "the forget is for the branch that moved"
@@ -123,6 +128,9 @@ async fn an_older_record_has_a_branch_taken_over_whose_claim_ended_early() {
         0,
         "neither branch is left to move"
     );
+    node.replica_stored_registry(REPLICA, moving.claimant);
+    node.take_keys_over(moving.claimant).await;
+    assert_eq!(node.pending(&moving.epoch), 0);
     assert_eq!(moving.is_asked_for(&node).await, released);
 }
 

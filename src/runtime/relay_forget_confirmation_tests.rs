@@ -21,8 +21,8 @@ use std::collections::BTreeSet;
 
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    PartitionCatalogKey, PartitionReleaseTime, PartitionTransitionAnswer,
-    PartitionTransitionRequest,
+    PartitionCatalogKey, PartitionForgetConfirmation, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionRequest,
 };
 
 use super::*;
@@ -133,6 +133,18 @@ impl StoredHolder {
             VmSchemaSensitivity::default(),
             test_parametrization(&[("tenant", ParseAsType::String)]),
         );
+        runtime.publish_unit_state_assignment(
+            read.placement().unit_ref(),
+            crate::runtime::ScheduledStateAssignment {
+                identity: crate::runtime::ScheduledStateIdentity {
+                    inferencer_model: None,
+                    schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+                    wasm_state_generations: None,
+                },
+                checkpoint_owners: None,
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+            },
+        );
         install_test_domain_revision(
             &runtime,
             &domain,
@@ -223,9 +235,19 @@ impl StoredHolder {
         &self,
         keys: Vec<PartitionCatalogKey>,
     ) -> JoinHandle<Result<PartitionTransitionAnswer, RemoteOperationFailure>> {
+        self.forget_keys_with_confirmation(keys, PartitionForgetConfirmation::Replicated)
+    }
+
+    /// Asks for a local save while older input waits, or for a replica-confirmed settlement.
+    fn forget_keys_with_confirmation(
+        &self,
+        keys: Vec<PartitionCatalogKey>,
+        confirmation: PartitionForgetConfirmation,
+    ) -> JoinHandle<Result<PartitionTransitionAnswer, RemoteOperationFailure>> {
         let request = PartitionTransitionRequest::Forget {
             subject: self.subject.clone(),
             keys,
+            confirmation,
         };
         let runtime = self.runtime.clone();
         spawn(async move { runtime.answer_partition_transition(request).await })
@@ -299,6 +321,84 @@ impl StoredHolder {
         }
         rows
     }
+}
+
+/// An older record may resume after a local save, before the claimant's replicas have the row.
+/// That save must not promptly offer the removal to the former holder's replicas. Once the
+/// claimant's replicas hold the row, a settlement request offers it.
+#[nervix_primitives::test]
+async fn an_older_record_offers_a_relay_removal_after_its_claim_settles() {
+    let holder = StoredHolder::start(single_worker_executor()).await;
+    let before = holder.read.offered_lsm();
+    let key = tenant("beta").assured("beta has a branch key");
+    let request = holder.forget_keys_with_confirmation(
+        vec![PartitionCatalogKey::from(&key)],
+        PartitionForgetConfirmation::Stored,
+    );
+
+    assert_eq!(
+        answer_of(request).await,
+        Ok(PartitionTransitionAnswer::Forgotten)
+    );
+    assert!(!holder.read.holds_row(&Some(key.clone())));
+    assert_eq!(holder.read.offered_lsm(), before);
+
+    let mut saves = holder.read.save_progress();
+    let settlement = holder.forget_keys_with_confirmation(
+        vec![PartitionCatalogKey::from(&key)],
+        PartitionForgetConfirmation::Replicated,
+    );
+    assert_eq!(
+        answer_of(settlement).await,
+        Ok(PartitionTransitionAnswer::Forgotten)
+    );
+    timeout(AT_ONCE, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if holder.read.offered_lsm() > before {
+                break;
+            }
+            saves
+                .changed()
+                .await
+                .assured("the holder's state announces each offered revision");
+        }
+    })
+    .await
+    .assured("settlement offers a safe removal before the periodic snapshot");
+}
+
+/// One relay snapshot holds every row. Settling another key cannot promptly offer the removal of
+/// an older record's key whose new partition may still lack a recoverable replica.
+#[nervix_primitives::test]
+async fn settling_another_key_does_not_promptly_offer_an_older_records_relay_removal() {
+    let holder = StoredHolder::start(single_worker_executor()).await;
+    let before = holder.read.offered_lsm();
+    let beta = tenant("beta").assured("beta has a branch key");
+    let zeta = tenant("zeta").assured("zeta has a branch key");
+
+    let older = holder.forget_keys_with_confirmation(
+        vec![PartitionCatalogKey::from(&beta)],
+        PartitionForgetConfirmation::Stored,
+    );
+    assert_eq!(
+        answer_of(older).await,
+        Ok(PartitionTransitionAnswer::Forgotten)
+    );
+    let settled = holder.forget_keys_with_confirmation(
+        vec![PartitionCatalogKey::from(&zeta)],
+        PartitionForgetConfirmation::Replicated,
+    );
+    assert_eq!(
+        answer_of(settled).await,
+        Ok(PartitionTransitionAnswer::Forgotten)
+    );
+    assert_eq!(holder.stored_rows().await, rows_of(&["gamma"]));
+    assert_eq!(
+        holder.read.offered_lsm(),
+        before,
+        "the holder must not offer a snapshot that also removes the older record's row"
+    );
 }
 
 /// A forget deletes a row at once, but a crash brings the row back until the node has stored the

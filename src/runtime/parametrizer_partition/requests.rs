@@ -130,14 +130,12 @@ impl Runtime {
             // The owner keeps its mark until every former copy is gone, so its maintenance asks
             // again, or for the first time where the partition's replicas have yet to store the
             // key.
-            nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "a claimed key is forgotten by its previous partition at most once per place \
-                 request during the current repartition epoch",
-                self.forget_claimed_partition_key(&service, &turn, key.key(), &owed),
-            )
-            .await
-            .reported("have a claimed key's former partition forget it");
+            self.queue_claimed_partition_forget(
+                &service,
+                key.key(),
+                &owed,
+                ForgetOrigin::TrackedKey,
+            );
         }
         Ok(placed)
     }
