@@ -277,6 +277,32 @@ their respective statement families. Each family owns those body alternatives, n
 `ALTER`, and both are referenced generically. They do not grant a new endpoint, codec or connector
 kind a body selector under a generic head.
 
+### Names inside option blocks
+
+The way you write a name depends on who defines it. In an HTTP client, `timeout_ms = 5000`
+sets a timeout that Nervix reads. Plexus checks the name when it parses the statement. In a Kafka client,
+`'bootstrap.servers' = 'kafka:9092'` supplies a property to the Kafka driver. Keep the quotes on
+that property name. Each client's declaration determines the names and written forms it accepts.
+For example, `token` is a Nervix setting on a NATS client, while `'token'` is a catalog property
+on an Iceberg REST client.
+
+Write a Plexus-word name defined by Nervix as a declared lexer token, without quotes, in its exact
+lower-case spelling. The rule applies to these blocks.
+
+| Block | Examples of names declared for the block |
+| --- | --- |
+| Client `CONFIG`, `INGESTOR`, `EMITTER` and `QUERY` | Each client declares its shared and use-specific settings, such as `endpoint` and `timeout_ms` for HTTP. `ALTER <CONNECTOR> CLIENT` selects the same declarations as `CREATE <CONNECTOR> CLIENT`. |
+| Protobuf `CONFIG` | `file`, `files`, `include` and `includes` on a codec or a signaling protocol. The vocabulary owns this list for both forms. |
+| Emitter `PROPERTIES` | `content_type` for RabbitMQ and MQTT, and `message_id` for RabbitMQ. |
+| Closed emitter `VALUES` | `severity_text` for OpenTelemetry logs and `value` for Prometheus exposition. The emitter and its selected signal or mapping shape determine the available names. |
+
+Use quoted strings for external or operator-defined names, including delegated driver properties,
+HTTP header names, SQL column names, and labels. HTTP clients also accept operator-defined
+`'secret.<name>'` keys. Iceberg REST accepts the quoted catalog property `'oauth2-server-uri'` and
+checks its URL value. Value syntax, required settings and validation follow each block's declared
+contract. The [connector contract](connector-contract.md#entity-declarations) explains how the
+parser, Models, console and reference use the same declarations.
+
 ### Adding a kind
 
 1. Define the kind and its valid semantic payload in the vocabulary. Keep kind-specific fields
@@ -285,12 +311,16 @@ kind a body selector under a generic head.
 2. Compose the full head from shared case-insensitive keyword tokens and phrase primitives. Give
    the kind its own body grammar, reusing focused shared clauses. Parsing converts once into its
    public semantic Model; runtime execution receives typed plans rather than executable text.
-3. Keep alterable properties in the body and add their supported alteration operations. Decide
+3. For each [option block](#names-inside-option-blocks), declare its names once with their owner
+   and written form. Give each new unquoted name a shared lexer token and use the declaration to
+   match its exact lower-case spelling. Use quoted keys for the block's permitted external or
+   operator-defined names.
+4. Keep alterable properties in the body and add their supported alteration operations. Decide
    whether the kind participates in identity before defining addressing and reference forms.
-4. Derive completion from the composed top-level grammar. Offer a complete head as one item and
+5. Derive completion from the composed top-level grammar. Offer a complete head as one item and
    restrict following clauses and references to that head. Canonical rendering and console
    previews use the same selected kind and body order.
-5. Cover parsing, cross-kind body boundaries, completion contexts and canonical/Model round
+6. Cover parsing, cross-kind body boundaries, completion contexts and canonical/Model round
    trips through their production owners; register changed representation properties. A command
    with application or runtime behavior also needs public scenarios. Update fixtures, examples,
    manuals and skill routing in the same change. Apply the alpha one-shape policy to every

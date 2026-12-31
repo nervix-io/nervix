@@ -1680,11 +1680,13 @@ A change that adds or alters a connector's buffers or network waits checks that:
 
 ## Entity declarations
 
-Every connector declares the names it defines — its client `CONFIG` keys and driver pass-through,
-its emitter `PROPERTIES` names and its closed emitter `VALUES` names — once in its driver-free
-declaration crate (`crates/connectors/<name>/declarations`) through `ConnectorDeclarations`
-(`ConnectorDefinedNames`). A kind of name a connector does not define is stated explicitly as empty
-(`&[]`), so no consumer writes a per-connector case. Every remaining connector entity fact — modes,
+Every connector declares its client configuration, emitter `PROPERTIES` names and closed emitter
+`VALUES` names once in its driver-free declaration crate (`crates/connectors/<name>/declarations`).
+It implements `ConnectorDeclarations` and exposes those lists through `ConnectorDefinedNames`.
+The client schema declares keys by `CONFIG`, `INGESTOR`, `EMITTER` or `QUERY` block. The written form
+comes from the key's owner and its spelling. The schema also declares which quoted driver properties
+or namespaces the client accepts. See [Names inside option blocks](architecture.md#names-inside-option-blocks)
+for examples. An unused list is explicitly empty (`&[]`). Every remaining connector entity fact — modes,
 quiesce modes, locators, options, headers, metadata, bounds, waits and host policy — lives once in
 its vocabulary declaration. Together, these declarations are the oracle the other layers read: the
 grammar takes client keys, property names, closed value fields and external-name completion labels
@@ -6651,11 +6653,18 @@ drain boundary. This chapter does not redefine those output formats.
    `nervix::connector(declaration)`, implementing `ConnectorDeclarations` (`ConnectorDefinedNames`)
    with its client `CONFIG` keys and driver pass-through, emitter `PROPERTIES` names and closed
    `VALUES` names (stating empty kinds explicitly as `&[]`), and wire it into
-   `ConnectorKind::defined_names` in `nervix-models`. Add every new unquoted Nervix-owned client
-   setting key (and any new emitter `PROPERTIES` or closed `VALUES` key) to `Identifier` in
-   `crates/plexus/src/lexer.rs` and `nervix_arbitrary::KEYWORDS` in `crates/arbitrary/src/text.rs`,
-   and regenerate the connector capabilities manual (`just connector-matrix`). Declare each entity it serves in the
-   vocabulary: one Model per entity with its [declaration](#entity-declarations), which states its
+   `ConnectorKind::defined_names` in `nervix-models`.
+
+   For each new client key, declare its block, readers, owner, value type, required or optional
+   presence, default when applicable, and confidentiality. Declare any driver pass-through in the
+   same schema. Add each new unquoted name to `Identifier` in `crates/plexus/src/lexer.rs` and
+   `nervix_arbitrary::KEYWORDS` in `crates/arbitrary/src/text.rs`. Read the setting through
+   `ClientConfigReader` and its declared `ClientConfigKey`. Cover the key's written form and block
+   in parse and completion conformance tests, update the owning manual and regenerate the
+   connector capabilities manual (`just connector-matrix`).
+
+   Declare each entity it serves in the vocabulary, with one Model and one
+   [declaration](#entity-declarations) per entity. That declaration states its
    modes, quiesce modes, locator, options, body, batching, connector events,
    [bounds](#bounds-and-deadlines), its [host policy](#declared-host-policy), its position class
    and acknowledgement confirmation as its transport gives them, and every other fact a statement
