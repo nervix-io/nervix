@@ -251,6 +251,18 @@ public final class CommandReportTests {
                     // What bounds a buffer is told only where nobody measures it.
                     assertEquals(buffer.heldBytes() == null, buffer.boundedBy() != null, buffer.buffer());
                 }
+                Nervix.ConnectorBuffer requestBuffer = buffers.get("request_body");
+                assertEquals("unknown", requestBuffer.accounting());
+                assertEquals(requestBuffer.boundedBy(), requestBuffer.declaredBound());
+                assertEquals("operation", requestBuffer.owner());
+                assertNull(requestBuffer.ownerCount());
+                assertNull(requestBuffer.sharedClient());
+                assertEquals(1, requestBuffer.limits().size());
+                Nervix.ConnectorBufferLimit requestLimit = requestBuffer.limits().getFirst();
+                assertEquals(1L, requestLimit.amount());
+                assertEquals("requests", requestLimit.unit());
+                assertEquals("per_owner", requestLimit.scope());
+                assertEquals("measured", buffers.get("response_body").accounting());
                 assertTrue(memory.totals().getFirst().held().bytes() >= kept.held().bytes());
                 assertReportAddsUp(memory);
             }

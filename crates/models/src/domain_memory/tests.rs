@@ -79,13 +79,17 @@ pub(super) fn buffer(name: &str, measurement: BufferMeasurement) -> BufferMemory
         entity: "TOPIC".to_owned(),
         buffer: name.to_owned(),
         measurement,
+        bound: "driver default, a receiver queue of 1000 messages".to_owned(),
+        owners: BufferOwners::Independent {
+            kind: crate::BufferOwner::TopicPartitionConsumer,
+            count: None,
+        },
+        limits: Vec::new(),
     }
 }
 
 pub(super) fn unknown() -> BufferMeasurement {
-    BufferMeasurement::Unknown {
-        bounded_by: "driver default, a receiver queue of 1000 messages".to_owned(),
-    }
+    BufferMeasurement::Unknown
 }
 
 pub(super) fn row(node: &NodeRef, holdings: NodeHoldings) -> GraphNodeHoldings {
@@ -286,7 +290,15 @@ fn a_queue_nobody_measures_leaves_a_part_and_an_empty_measured_one_does_not() {
 
 #[test]
 fn a_connectors_buffers_are_listed_by_what_its_entity_declares() {
-    let nothing = |_| 0;
+    let read = |buffer: &crate::DeclaredBuffer, bytes| BufferReading {
+        bytes,
+        owners: BufferOwners::Independent {
+            kind: buffer.owner,
+            count: None,
+        },
+        limits: Vec::new(),
+    };
+    let nothing = |buffer: &crate::DeclaredBuffer| read(buffer, 0);
     let pulsar = BufferMemory::of_ingestor(
         IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic),
         nothing,
@@ -298,25 +310,26 @@ fn a_connectors_buffers_are_listed_by_what_its_entity_declares() {
     assert!(pulsar.iter().all(BufferMemory::is_unknown), "{pulsar:?}");
 
     let listener = IngestorEntityKind::Syslog(SyslogIngestorEntity::Listener);
-    let syslog = BufferMemory::of_ingestor(listener, |name| {
-        if name == SYSLOG_FRAME_ASSEMBLY {
-            512
-        } else {
-            0
-        }
+    let syslog = BufferMemory::of_ingestor(listener, |buffer| {
+        read(
+            buffer,
+            if buffer.name == SYSLOG_FRAME_ASSEMBLY {
+                512
+            } else {
+                0
+            },
+        )
     });
-    let measured = |name: BufferName, bytes| BufferMemory {
-        connector: "SYSLOG".to_owned(),
-        entity: "LISTENER".to_owned(),
-        buffer: name.to_string(),
-        measurement: BufferMeasurement::Measured { bytes },
-    };
+    let measured: Vec<_> = syslog
+        .iter()
+        .filter_map(|buffer| Some((buffer.buffer.as_str(), buffer.measurement.bytes()?)))
+        .collect();
     assert_eq!(
-        syslog,
+        measured,
         [
-            measured(SYSLOG_DATAGRAMS, 0),
-            measured(SYSLOG_FRAME_ASSEMBLY, 512),
-            measured(SYSLOG_COMPLETED_FRAMES, 0),
+            (SYSLOG_DATAGRAMS.as_str(), 0),
+            (SYSLOG_FRAME_ASSEMBLY.as_str(), 512),
+            (SYSLOG_COMPLETED_FRAMES.as_str(), 0),
         ],
         "each buffer is listed once, an empty one as empty, and its connections hold no data"
     );
@@ -324,13 +337,26 @@ fn a_connectors_buffers_are_listed_by_what_its_entity_declares() {
     // The bytes of an endpoint's requests count with the rest its ingestor holds or belong to the
     // node's listener, so nothing about them is missing and none has a size of its own.
     let endpoint = IngestorEntityKind::Http(HttpIngestorEntity::Endpoint);
-    assert_eq!(BufferMemory::of_ingestor(endpoint, nothing), []);
+    let endpoint = BufferMemory::of_ingestor(endpoint, nothing);
+    assert!(!endpoint.is_empty());
+    assert!(
+        endpoint
+            .iter()
+            .all(|buffer| { !buffer.is_unknown() && buffer.measurement.bytes().is_none() })
+    );
 
-    let sentry =
-        BufferMemory::of_emitter(EmitterEntityKind::Otel(OtelEmitterEntity::Logs), |name| {
-            if name == OTEL_EXPORT_REQUEST { 7 } else { 0 }
+    let otel =
+        BufferMemory::of_emitter(EmitterEntityKind::Otel(OtelEmitterEntity::Logs), |buffer| {
+            read(
+                buffer,
+                if buffer.name == OTEL_EXPORT_REQUEST {
+                    7
+                } else {
+                    0
+                },
+            )
         });
-    let request = &sentry[0];
+    let request = &otel[0];
     assert_eq!(
         (request.connector.as_str(), request.entity.as_str()),
         ("OTEL", "LOGS")
@@ -339,6 +365,87 @@ fn a_connectors_buffers_are_listed_by_what_its_entity_declares() {
         request.measurement,
         BufferMeasurement::Measured { bytes: 7 }
     );
+}
+
+#[test]
+fn message_limits_leave_the_measured_subtotal_alone() {
+    let mut queue = buffer("receive_queue", unknown());
+    queue.owners = BufferOwners::Independent {
+        kind: crate::BufferOwner::TopicPartitionConsumer,
+        count: Some(1),
+    };
+    queue.limits.push(crate::BufferLimit {
+        amount: 1000,
+        unit: crate::BufferLimitUnit::Messages,
+        scope: crate::BufferLimitScope::PerOwner,
+    });
+    let receiver = NodeHoldings {
+        buffers: vec![queue],
+        ..NodeHoldings::NOTHING
+    };
+    let mut combined = NodeHoldings {
+        shared_bytes: 24 * MIB,
+        ..receiver.clone()
+    };
+    combined.absorb(&receiver);
+    assert_eq!(combined.buffers[0].owners.count(), Some(2));
+    assert_eq!(
+        combined.buffers[0].limits[0].unit,
+        crate::BufferLimitUnit::Messages
+    );
+    assert_eq!(combined.measured(), MeasuredMemory::AtLeast(24 * MIB));
+    combined.buffers[0].limits[0].amount = 2000;
+    assert_eq!(combined.measured(), MeasuredMemory::AtLeast(24 * MIB));
+}
+
+#[test]
+fn a_shared_pool_causes_one_measurement_gap_on_each_physical_server() {
+    let pool = BufferMemory {
+        connector: "POSTGRES".to_owned(),
+        entity: "TABLE".to_owned(),
+        buffer: "connection_pool".to_owned(),
+        measurement: BufferMeasurement::Unknown,
+        bound: "set by POOL SIZE MAX".to_owned(),
+        owners: BufferOwners::SharedClient {
+            client: crate::ClientName::parse("orders_db").expect("the test client name is valid"),
+            pools: Some(1),
+        },
+        limits: vec![crate::BufferLimit {
+            amount: 2,
+            unit: crate::BufferLimitUnit::Connections,
+            scope: crate::BufferLimitScope::PerOwner,
+        }],
+    };
+    let use_pool = |emitter, pool| {
+        row(
+            &node(ModelKind::Emitter, emitter),
+            NodeHoldings {
+                buffers: vec![pool],
+                ..NodeHoldings::NOTHING
+            },
+        )
+    };
+    let both_servers = report(
+        Vec::new(),
+        vec![
+            (
+                "a",
+                reported(
+                    MeasuredMemory::AtLeast(0),
+                    vec![
+                        use_pool("first", pool.clone()),
+                        use_pool("second", pool.clone()),
+                    ],
+                ),
+            ),
+            (
+                "b",
+                reported(MeasuredMemory::AtLeast(0), vec![use_pool("first", pool)]),
+            ),
+        ],
+    );
+    assert!(both_servers.total_text().contains("2 buffers not measured"));
+    assert_eq!(host_total(&both_servers), MeasuredMemory::AtLeast(0));
 }
 
 #[test]

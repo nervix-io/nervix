@@ -391,6 +391,7 @@ fn bounds(declared: DeclaredBounds) -> Value {
         .map(|buffer| {
             json!({
                 "name": buffer.name.as_str(), "counting": buffer.counting.meaning(),
+                "owner": buffer.owner.in_words(),
                 "holds": buffer.holds, "bound": buffer_bound(buffer.bound),
             })
         })

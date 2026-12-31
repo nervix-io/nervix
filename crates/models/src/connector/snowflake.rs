@@ -503,18 +503,20 @@ const SNOWFLAKE_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("statement_request"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::WithHolder,
             holds: "one statement request while it is sent: the insert's SQL text, its bound \
                     values and the statement's context as one JSON document, at most BATCH MAX \
                     SIZE bytes",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("BATCH MAX SIZE"),
+                capacity: BufferCapacity::BatchBytes(crate::BufferLimitScope::PerRequest),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
             name: BufferName::new("statement_answer"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::WithHolder,
             holds: "an answer of the SQL API, read as it arrives, including after decompression",
             bound: BufferBound::Bounded {

@@ -1320,6 +1320,14 @@ pub trait IngestorHostServices: crate::ConnectorEventProvider + Send + Sync + 's
     fn held_buffer_line(&self, _buffer: BufferName) -> Option<HeldLine> {
         None
     }
+    /// The host observation for the topic-partition consumers this instance holds.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(lifecycle, reason = "a connector resolves the tally as it opens")
+    )]
+    fn topic_partition_consumers(&self) -> Option<crate::BufferOwnerTally> {
+        None
+    }
     /// The node's resolver, or `None` on a node that runs without one.
     fn dns(&self) -> Option<DnsResolver>;
     /// The node's committed outward TLS policy.
@@ -1455,6 +1463,15 @@ impl IngestorHost {
     )]
     pub fn held_buffer_line(&self, buffer: BufferName) -> Option<HeldLine> {
         self.inner.services.held_buffer_line(buffer)
+    }
+
+    /// A tally for a connector whose buffer owner is a topic-partition consumer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(status, reason = "publishes the observed number of buffer owners")
+    )]
+    pub fn topic_partition_consumers(&self) -> Option<crate::BufferOwnerTally> {
+        self.inner.services.topic_partition_consumers()
     }
 
     /// The node's resolver, through which a connector dials every host it names.

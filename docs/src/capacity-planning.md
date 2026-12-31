@@ -449,15 +449,17 @@ The claim does not itself resize executor pools or memory budgets.
   entries, open windows, and buffered rows.
 - Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not
   reduce the cost of any branch that becomes live.
-- Connector driver buffers sit outside the node's held memory and are bounded by their client's
-  configuration. Each entity's manual lists them with the key that sets each one, and most bounds
-  apply per consumer, producer, connection or stream, so a node's worst case multiplies the bound by
-  how many of them it runs. For example, each Kafka consumer reads ahead up to its client's
-  `queued.max.messages.kbytes` (65,536 units of 1,000 bytes by default, about 62.5 MiB) and each
-  producer queues up to `queue.buffering.max.kbytes` (1,048,576 KiB by default, 1 GiB). Each HTTP/2
-  connection admits up to `http2_connection_window_bytes` of response data (5 MiB by default), and
-  each of its streams up to `http2_stream_window_bytes` (2 MiB). Lower these keys on a node that
-  runs many such entities.
+- [Connector Capabilities](connector-capabilities.md) lists the configured bounds and which buffers
+  Nervix measures. Apply each bound to its owner. Two Pulsar topic-partition consumers have two
+  receive queues. Two local emitters sharing a database client use one pool. An HTTP/2 connection's
+  `http2_connection_window_bytes` limits the response data its streams can hold together. Each
+  stream also has its own `http2_stream_window_bytes` limit within that allowance. Use the
+  connection allowance, 5 MiB by default, when sizing that part of the server. The stream limit
+  defaults to 2 MiB. A Kafka consumer's prefetch setting `queued.max.messages.kbytes` defaults to
+  65,536 units of 1,000 bytes, about 62.5 MiB. A fetch can arrive while the queue is near that
+  threshold and take it above the setting. Each producer's `queue.buffering.max.kbytes` defaults to
+  1,048,576 KiB, or 1 GiB. Use the [measured domain subtotal](memory-planning.md#read-what-a-graph-holds)
+  when checking current use.
 - Size a TCP or TLS Syslog listener's contribution to `ingest` using `max_connections` and
   `max_message_size` in the client's `INGESTOR` block. Each held connection can have an assembly
   buffer and a completed frame, and the listener can hold more completed frames in its shared

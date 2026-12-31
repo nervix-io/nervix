@@ -320,6 +320,17 @@ def test_a_memory_report_shows_what_a_graph_holds_beside_its_request_and_its_lim
                 assert (buffer.connector, buffer.entity) == ("HTTP", "REQUEST"), name
                 # What bounds a buffer is told only where nobody measures it.
                 assert (buffer.bounded_by is None) == (buffer.held_bytes is not None), name
+            request_body = buffers["request_body"]
+            assert request_body.accounting == "unknown"
+            assert request_body.declared_bound == request_body.bounded_by
+            assert request_body.owner == "operation"
+            assert request_body.owner_count is None and request_body.shared_client is None
+            (request_limit,) = request_body.limits
+            assert isinstance(request_limit, nx.ConnectorBufferLimit)
+            assert (request_limit.amount, request_limit.unit, request_limit.scope) == (
+                1, "requests", "per_owner"
+            )
+            assert buffers["response_body"].accounting == "measured"
 
             (total,) = memory.totals
             assert isinstance(total, nx.MemoryTotal)

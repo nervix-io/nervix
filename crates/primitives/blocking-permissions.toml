@@ -110,6 +110,13 @@ path = "src/runtime/source_readiness.rs"
 reason = "Thread creation is confined to this file's Shuttle test module, where model contenders exercise the production scalar owner; product readiness publication creates no thread."
 
 [[permission]]
+bound = "Two modeled threads per execution. One retires an owner-count lease and one adds a replacement lease. The test joins both before it returns."
+items = ["thread::spawn"]
+owner = "The connector host's buffer owner count and lease lifetime model."
+path = "crates/connector/src/buffer_owners.rs"
+reason = "Shuttle schedules both contenders directly so the test exercises the production count as the leases are added and retired."
+
+[[permission]]
 bound = "Two small files, read once for each resolver built and once for each file reload a node serves; a node builds one when it starts and serves one reload at a time."
 items = ["task::spawn_blocking"]
 owner = "The resolver's configuration load and reload in nervix-dns."

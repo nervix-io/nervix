@@ -531,6 +531,16 @@ test-memory-planning *args: build-deps build-test-cli
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/memory_planning.feature {{ quote(args) }}
 
+# Per-domain measurements, coverage and connector buffer limits on one or three servers.
+test-domain-memory *args: build-deps build-test-cli (test-domain-memory-run "tests/features/cluster/domain_memory.feature" args)
+
+[private]
+test-domain-memory-run feature *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(feature) }} {{ quote(args) }}
+
 # The native libraries a node loads before it serves: a node without ONNX Runtime refuses to start,
 # a FIPS server refuses a replacement library, and a ready server process's dynamic loader opens
 # no library while the node runs an inferencer.

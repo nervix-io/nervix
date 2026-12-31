@@ -628,6 +628,9 @@ impl Runtime {
         if let Ok(kind) = kind.to_ascii_lowercase().parse::<ModelKind>() {
             let node = NodeRef::new(kind, identifier.clone());
             lines.extend(self.describe_state_changes(domain, &node));
+            if matches!(kind, ModelKind::Ingestor | ModelKind::Emitter) {
+                lines.extend(self.describe_connector_buffers(domain, &node, None));
+            }
         }
         if kind.eq_ignore_ascii_case(ModelKind::Emitter.as_str()) {
             let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Emitter, identifier);
@@ -665,9 +668,13 @@ impl Runtime {
                 BTreeSet::from([unit])
             }
         };
-        self.inner
-            .metrics
-            .describe_global_units(domain, "INGESTOR", &identifier, &units)
+        let mut lines =
+            self.inner
+                .metrics
+                .describe_global_units(domain, "INGESTOR", &identifier, &units);
+        let node = NodeRef::new(ModelKind::Ingestor, identifier);
+        lines.extend(self.describe_connector_buffers(domain, &node, Some(unit)));
+        lines
     }
 
     /// What the live guests of each unit of `processor` this node executes hold now.
