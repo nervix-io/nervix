@@ -2910,6 +2910,7 @@ continuation.
 
 ```bash
 just chaos run repartition --image nervix:al2023 --fault holder-crash
+just chaos run repartition --image nervix:al2023 --fault holder-crash-after-claim
 just chaos run repartition --image nervix:al2023 --fault claimant-crash
 just chaos run repartition --image nervix:al2023 --fault holder-crash --state-replicas 0
 just chaos run repartition --image nervix:al2023 --partitioning inherited --fault holder-crash
@@ -2984,16 +2985,22 @@ and the boundaries, the partitioned output's end offset in each partition includ
 selects it:
 
 - `holder-crash` kills the holder node.
+- `holder-crash-after-claim` sends one record to a new partition and waits for every processor
+  claimant to report the claim and every holder of that branch to report zero held keys. It then
+  kills the holder node while the other branch still needs to move. It uses the declared partition
+  layout with one state replica. The run uses the ordinary 30-second snapshot interval at the
+  fault, after using a shorter interval to set up the starting checkpoints.
 - `claimant-crash` kills the claimant node.
 - `none` releases the load and kills nothing.
 
 `leader-crash` applies only to a [sequential growth](#sequential-growth).
 
-A node fault releases the load only once Docker's events prove the kill, so no claim begins before
-it. After a holder crash, the claimants receive the next records and their claims wait while the
+The `holder-crash` and `claimant-crash` faults release the load once Docker's events prove the
+kill. After a holder crash, the claimants receive the next records and their claims wait while the
 holder's units fail over, then claim each key from the unit that took its state over. After a
 claimant crash, the next records wait for the claimants' failover, and the promoted claimants claim
-every key from the live holders.
+every key from the live holders. With `holder-crash-after-claim`, the survivors must report that
+the promoted holders have no copy of the moved branch before the run releases the remaining load.
 
 While the node is down, the survivors must settle, every unit the node owned must run on a live node
 and report `transition_from=<node>`, and the outputs must advance. The same container then restarts.
@@ -3032,13 +3039,13 @@ then waits up to 180 seconds for the transition to retire, and judges:
   `reset` naming only the state no replica keeps, `emitter_uncommitted_records:no_replica`; neither
   is judged. The branches those resets name are the resets the processor verdicts read.
 - **The transition.** `verify-repartition-evidence.sh transition` requires the change to have begun
-  the epoch with both counts, every holding unit to still hold its moving key when the fault began
-  (a [sequential growth](#sequential-growth) judges its window instead), and then the retirement:
-  no `previous partitions`, every node's
-  `nervix_parametrizer_partition_epoch` at 2 and `nervix_parametrizer_partition_keys_pending` at 0,
-  a positive sum of `nervix_parametrizer_partition_keys_claimed_total`, a node log line
-  `retired a partition transition` for epoch 2 after the fault began, and both branches' rows in
-  `SHOW RELAY chaos_profiles MATERIALIZED STATE` at profile version 4 after the retirement.
+  the epoch with both counts and the expected held keys at the fault. With `holder-crash-after-claim`
+  only the other branch remains held. A [sequential growth](#sequential-growth) judges its window.
+  After retirement, `previous partitions` disappears. Every node reports
+  `nervix_parametrizer_partition_epoch` at 2 and `nervix_parametrizer_partition_keys_pending` at 0.
+  The sum of `nervix_parametrizer_partition_keys_claimed_total` is positive, a node logs
+  `retired a partition transition` for epoch 2 after the fault begins, and
+  `SHOW RELAY chaos_profiles MATERIALIZED STATE` returns profile version 4 for both branches.
 
 `repartition/verdict-*.json` keeps each verdict. A failing verdict is a product finding, and the run
 continues to the baseline ledger before it exits nonzero. `results/repartition-progress.json`
@@ -9810,6 +9817,7 @@ The `smoke` suite runs in seven shards:
 | 1 | `leader-crash-3` | `leader-crash --nodes 3` | 7 |
 | 1 | `partition-follower` | `partition-recovery --case follower` | 9 |
 | 1 | `credential-renewal` | `credential-renewal` | 8 |
+| 1 | `repartition-holder-crash-after-claim` | `repartition --fault holder-crash-after-claim` | 20 |
 | 1 | `lifetimes-fill-3-owner-crash` | `lifetimes --nodes 3 --fault owner-crash --fill-data` | 25 |
 | 2 | `endpoints-1` | `endpoints --nodes 1` | 10 |
 | 2 | `cbor-decimal-1` | `cbor-decimal --nodes 1 --records 15` | 6 |
@@ -10303,8 +10311,10 @@ A few soak entries need explanation:
   suite, with an estimated budget of 25 minutes before the first CI measurement. On a loaded developer
   worker, a run took about nine minutes without the verifier self-check, which a suite runs once for
   every entry.
-- **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
+- **The repartition entries.** The [repartition](#repartition) runs join smoke shards 1 and 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
+  `repartition-holder-crash-after-claim` keeps the promoted-holder regression in smoke shard 1
+  with a 20-minute budget estimated from the other holder crash until its first CI measurement.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20
   minutes. On a developer worker, where it took 3 percent less, `repartition-inherited-holder-crash`
   took as long and has 20 minutes, `repartition-group-claimant-crash` and
@@ -10676,15 +10686,13 @@ Its limits:
 - **State publication.** The stateful and repartition runs take the answer of a `SYNC` for the
   moment their state is safe. Regular snapshots continue between that answer and the fault, so
   these runs would not notice a `SYNC` that answered too early.
-- **Repartition.** The fault lands while every moving key still lies in its holding unit, before
-  any claim began, and the claims run during and after the outage. A kill inside one key's release,
-  installation and forget is left to the claim protocol's Cucumber and Shuttle checks. A holder
-  killed just after its keys' claims settled comes back from a replica that still holds them, and
-  the transition waits for their TTL ([Partition moves: keep no stale copy of a claimed key on a
-  promoted holder](https://app.clickup.com/t/1k5v1m772wz)). The
-  parametrizer's own units, which the scheduler places and `RELOCATE` cannot name, stay where they
-  were first placed, and `SHOW CLUSTER STATUS` does not list them, so whether a fault reached them is
-  not judged. The inherited variants grow both co-partitioned sources in one administration request,
+- **Repartition.** The holder and claimant crash variants kill a node before a claim begins, so
+  the claims run during and after the outage. The holder crash after a claim instead promotes a
+  replica after one branch moved and its claim settled. The claim protocol's Cucumber and Shuttle
+  checks exercise a kill during release, installation and forget. The parametrizer's own units,
+  which the scheduler places and `RELOCATE` cannot name, stay where they were first placed and are
+  absent from `SHOW CLUSTER STATUS`. The verdict uses the graph nodes the status lists. The
+  inherited variants grow both co-partitioned sources in one administration request,
   so the leader never observes them with different counts; sources grown one after the other leave
   their readers stopped ([Inherited partitions: publish the grown epoch once co-partitioned sources
   agree again](https://app.clickup.com/t/1k5v1m772ur)).
