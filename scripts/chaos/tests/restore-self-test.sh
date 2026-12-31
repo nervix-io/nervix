@@ -215,37 +215,42 @@ judge uncertain 1 '{"error":{"code":"RESTORE_FAILED","message":"command outcome 
     failed 'ended with status 1 and RESTORE_FAILED'
 judge without-report 137 '' failed 'and no JSON failure report'
 
-# The wait for the padded processor's saves reads one page of the typed state read: every branch's
-# newest save on its owner's disk and on every replica the deployment assigns.
+# The wait for the padded processor's saves: every branch's newest one on its owner's disk and on every
+# replica the deployment assigns.
+# shellcheck source=wasm-state-records-controls.sh
+source "${chaos_dir}/tests/wasm-state-records-controls.sh"
 CHAOS_REPLICA_COUNT=1
-jq -n '{outcome: "page", continuation: null, units: [{wasm: {
-    checkpoints: {total: 3, failed: 0},
-    branches: [range(0;3) | {branch: (. | tostring), recovery: null,
-        checkpoint: {generation: 1, published_revision: 4, persisted_revision: 4,
-                     replicas: [{node: "node-2", replicated_revision: 4}], latest_save_failed: false}}]}}]}' \
-    >"${tmp_dir}/padded-copied.json"
-cp "${tmp_dir}/padded-copied.json" "${tmp_dir}/padded-current.json"
+padded_saves="$(jq -nc '[$ARGS.positional[] | {branch_name: ., published_revision: 4, persisted_revision: 4,
+    confirmed_replicas: 1}]' --args "${restore_branches[@]}")"
+padded_answer="${tmp_dir}/padded-answer.json"
+padded_evidence="${tmp_dir}/padded-evidence.json"
+padded_status=0
 domain_cli_command() {
     [[ "$1" == 'SHOW WASM PROCESSOR chaos_padded STATE header FORMAT JSON;' \
         && "${2:-}" == "${tmp_dir}/padded-evidence.stderr" ]] || return 1
-    jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" "${tmp_dir}/padded-current.json"
+    cat "${padded_answer}"
+    return "${padded_status}"
 }
-restore_guest_saves_copied "${tmp_dir}/padded-evidence.json" \
-    || fail 'the wait for the padded saves refused three copied branches'
-# Requires the wait to refuse the copied saves changed by FILTER.
+wasm_header_answer "${padded_saves}" >"${padded_answer}"
+restore_guest_saves_copied "${padded_evidence}" \
+    || fail 'the wait for the padded saves refused branches whose saves were copied'
+# Requires the wait to refuse the copied saves changed by SAVES, in an answer changed by ANSWER.
 expect_padded_not_copied() {
     local case_name="$1"
-    local filter="$2"
-    jq "${filter}" "${tmp_dir}/padded-copied.json" >"${tmp_dir}/padded-current.json"
-    if restore_guest_saves_copied "${tmp_dir}/padded-evidence.json"; then
+    wasm_header_answer "$(jq -c "$2" <<<"${padded_saves}")" "${3:-.}" >"${padded_answer}"
+    if restore_guest_saves_copied "${padded_evidence}"; then
         fail "the wait for the padded saves accepted ${case_name}"
     fi
 }
 expect_padded_not_copied 'a branch whose newest save is in memory alone' \
-    '.units[0].wasm.branches[1].checkpoint.published_revision = 5'
-expect_padded_not_copied 'a page that left branch entries unread' \
-    '.continuation = "unread-entries" | .units[0].wasm.branches |= .[0:2]'
-expect_padded_not_copied 'a refused state read' \
-    '{entity: .entity, outcome: "rejected", rejection: "owner_unavailable"}'
+    '.[1] |= (.published_revision = 5 | .confirmed_replicas = 0)'
+expect_padded_not_copied 'a table that left branches unread' '.[:-1]' '.continuation = "more-branches"'
+wasm_header_answer "${padded_saves}" >"${padded_answer}"
+padded_status=1
+if restore_guest_saves_copied "${padded_evidence}"; then
+    fail 'the wait for the padded saves accepted a refused state read'
+fi
+padded_status=0
+check_unreadable_header_tables "${padded_answer}" restore_guest_saves_copied "${padded_evidence}"
 
 printf 'restore self-test passed\n'

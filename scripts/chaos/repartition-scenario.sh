@@ -512,7 +512,7 @@ repartition_milestone() {
     stateful_sync "${sync_level}" "${milestone_dir}/sync.txt" \
         || repartition_fail product "SYNC ${sync_level} did not reach its level at the milestone; see repartition/milestone/sync.txt"
     sync_answered_ms="$(epoch_ms)"
-    # The guest's own state page shows what the answer said of the guest. It counts a copy once the
+    # The guest's own header table shows what the answer said of the guest. It counts a copy once the
     # replica's report has reached the owner, which can be a moment after the answer.
     wait_for "the newest guest saves on the owner's disk and every replica" 60 \
         stateful_guest_saves_copied "${reader}" "${milestone_dir}/wasm-saves.json" \
