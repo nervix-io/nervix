@@ -2968,7 +2968,7 @@ return support), through `IngestorBatchRequest::max_messages` (while it still us
 budgets), and through the optional `IngestorReadHold` session-control hook, which the loop also
 drives while it waits for a step of its host.
 
-**Stop-and-return path (`KAFKA TOPIC`, `NATS STREAM`, `PULSAR TOPIC`, `SQS QUEUE`).** For a broker
+**Stop-and-return path (`KAFKA TOPIC`, `NATS STREAM`, `PULSAR TOPIC`, `RABBITMQ QUEUE`, `SQS QUEUE`).** For a broker
 entity that declares `RateLimitReturn::Return`,
 the host does not ask for a pre-read `read_budget`: every read asks for the delivery mode's full
 window (one message under `NO ACK` and `ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`). At intake,
@@ -2984,25 +2984,21 @@ answers only once the transport has taken the positions back. For `IngestorSettl
 entities, if settling the prefix fails or the graph rejects the prefix, the host runs
 `return_positions` before `reject` on the prefix so any partition appearing in both ends rewound to
 the earlier prefix offset rather than overwritten forward. For `IngestorSettlement::Individual`
-entities in `ACK PARALLEL` (such as `NATS STREAM`), the host returns the paused suffix immediately
+entities in `ACK PARALLEL` (such as `NATS STREAM` and `RABBITMQ QUEUE`), the host returns the
+paused suffix immediately
 after intake and settles each consumed prefix delivery independently through `IndividualBatch`, so
 one failed delivery never rejects a healthy sibling and only deliveries still in the graph remain
 pending on the broker. Once the return succeeds, the host waits on the refusing clause's declared
 pacing timer (`hold_for_allowance`), flushing its open ingest group on cadence and servicing
 `IngestorReadHold` maintenance; a quiesce change, `STOP`, move, or `ALTER` ends the wait
 immediately with no read underway. A failed `return_positions` call suspends the transport (for
-replayable transports) or invalidates the connector's pull so the loop resumes cleanly, and retries
-on the declared retry cadence before reading again, still without rejecting or charging
+replayable transports) or invalidates the connector's pull or consumer so the loop resumes cleanly,
+and retries on the declared retry cadence before reading again, still without rejecting or charging
 redeliveries.
 
-**Pre-read budget path (`RABBITMQ QUEUE`).** Entities
-that have not yet implemented `return_positions` continue to use `IngestorLoopServices::read_budget`
-before each broker read, lowering `IngestorBatchRequest::max_messages` to how many one-unit
-payloads counting `PAUSE` clauses admit now or returning `WaitUntil` while any counting `PAUSE`
-clause has no room. On `WaitUntil`, the loop holds before reading on the same timer, flushing its
-open ingest group and servicing maintenance; a quiesce change or a stop ends the hold, and every
-turn asks for the budget again. A source that cannot hold back reads within its delivery window and
-consumes excess `SKIP` payloads as `THROTTLED` errors. In both paths,
+**Pre-read budget path (transitional; no entity currently uses it).** Every pausing entity now
+declares `RateLimitReturn::Return`. The transitional `IngestorLoopServices::read_budget` path
+remains in the host until its dedicated removal task cleans it out. In both paths,
 `IngestorLoopServices::record_rate_limit_hold_started` counts each pause as it starts and
 `record_rate_limit_hold_ended` adds its length once it ends.
 
@@ -3021,6 +3017,15 @@ hands over first. It reads nothing further once that read-ahead is full. A trans
 read follows the broker loop's [retry cadence](#retry-cadence). A transport error beside a step
 judges nothing of the step, which goes on to its end: the loop reports the error and services the
 transport again on the same cadence.
+
+On RabbitMQ (`RABBITMQ QUEUE` in `ACK SEQUENTIAL` and `ACK PARALLEL`), `return_positions` first
+cancels the active AMQP consumer (`basic.cancel` with `nowait = false`, bounded by
+`connect_timeout_ms`) so the broker stops pushing deliveries, drains any unread deliveries already
+buffered in Lapin's consumer stream before `Basic.Cancel-Ok`, and negatively acknowledges each
+returned and unread delivery with `requeue = true` on its channel. The AMQP channel and connection
+remain open so already-accepted deliveries from the same batch still settle on that channel and
+heartbeats continue during the pause; the next read reopens `basic.consume` on that channel (or
+closes the session and lets the host reconnect if the broker closed it while paused).
 
 On Pulsar, `return_positions` pauses the consumer's flow permits so the driver sends no new
 `CommandFlow` permits while the host waits (including across reconnects) and sends one batched

@@ -1351,6 +1351,8 @@ pub(super) async fn run_processor_unit_with_relays(
                     )
                 );
                 match started {
+                    // A forgotten key stays published as held until the assigned replicas
+                    // confirm the saved removal.
                     HolderStepStart::Answered | HolderStepStart::Started => {}
                     HolderStepStart::Waits(request) => {
                         waiting = Some(ParkedCommand::behind_steps(
@@ -1359,6 +1361,27 @@ pub(super) async fn run_processor_unit_with_relays(
                         ));
                     }
                 }
+                continue;
+            }
+            ProcessorNodeCommand::PartitionForgetReplicated {
+                epoch,
+                revision,
+                held,
+                response,
+            } => {
+                let confirmed = match moves.as_mut() {
+                    Some(moves)
+                        if moves.transition().epoch == epoch
+                            && runtime_handle.is_still_held(&held) =>
+                    {
+                        moves.confirm_forgotten(revision);
+                        true
+                    }
+                    Some(_) | None => false,
+                };
+                response
+                    .send(confirmed)
+                    .means_peer_left("the claimant stopped waiting for its holder's replicas");
                 continue;
             }
             // A claim's progress and a retired transition change which branches the unit has, so

@@ -144,8 +144,9 @@ pub use observation::{
 };
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{
-    AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, KeyTakeover, PartitionCatalogKey,
-    PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimSubject,
+    AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, KeyTakeover,
+    PartitionCatalogEntry, PartitionCatalogKey, PartitionCatalogShard, PartitionCatalogStatus,
+    PartitionClaimOutcome, PartitionClaimSubject, PartitionForgetConfirmation,
     PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
     PartitionHoldingsResponse, PartitionKeyDemandRequest, PartitionKeyDemandResponse,
     PartitionKeyLocation, PartitionKeyOfferEnd, PartitionKeyOfferRequest,
@@ -2372,7 +2373,4 @@ pub use state_table_read::{
 };
 
 mod wasm_state_inspection;
-pub use wasm_state_inspection::{
-    DescribeWasmProcessorUnits, ReadWasmStatePage, WasmProcessorDescriptionFrame,
-    WasmStatePageFrame,
-};
+pub use wasm_state_inspection::{DescribeWasmProcessorUnits, WasmProcessorDescriptionFrame};

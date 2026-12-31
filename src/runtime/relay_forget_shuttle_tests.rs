@@ -36,7 +36,10 @@ use nervix_primitives::{
 };
 
 use super::*;
-use crate::runtime::{materialized_snapshot::MaterializedGeneration, test_fixtures::FreezingMove};
+use crate::runtime::{
+    materialized_snapshot::MaterializedGeneration,
+    test_fixtures::{FreezingMove, publish_unit_state_identity},
+};
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
@@ -86,6 +89,7 @@ impl HoldingNode {
         let request = PartitionTransitionRequest::Forget {
             subject: self.subject.clone(),
             keys: keys.clone(),
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
         };
         let answer = self.runtime.answer_partition_transition(request).await;
         if answer.is_ok() {
@@ -116,7 +120,11 @@ impl HoldingNode {
         let Ok(PartitionTransitionAnswer::CatalogShard(shard)) = answer else {
             panic!("a unit whose state task runs has a catalog: {answer:?}");
         };
-        shard.keys.iter().map(|key| key.fingerprint).collect()
+        shard
+            .keys
+            .iter()
+            .map(|entry| entry.key.fingerprint)
+            .collect()
     }
 
     /// Saves the holder's rows as they are now. Until the save ends a crash brings back the ones
@@ -227,6 +235,13 @@ impl RunningHolder {
             &domain,
             test_execution_revision(&domain, Vec::new()),
             DomainRoutingSnapshot::default(),
+        );
+        publish_unit_state_identity(
+            &runtime,
+            DomainNodeUnitRef::new(
+                NodeRef::new(ModelKind::Relay, &spec.relay).in_domain(&domain),
+                spec.unit,
+            ),
         );
         // The writer listens before the unit that asks for saves starts, as a node's does.
         let mut requested = persistence.requested_saves();

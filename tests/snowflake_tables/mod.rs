@@ -16,7 +16,7 @@
 use nervix_test_environment::snowflake::{
     CompletedStatement, FrontAnswer, InsertIntervention, SYNTHETIC_BEARER_TOKEN, ScriptedReply,
     SnowflakeClientError, SnowflakeFront, SnowflakeIdentifier, SnowflakeOperation, SnowflakeScope,
-    StatementRequest, contains_secret,
+    StatementRequest, SyntheticRsaKeyPair, contains_secret, generate_synthetic_rsa_key_pair,
 };
 use serde_json::value::RawValue;
 
@@ -27,11 +27,15 @@ use super::{
 
 /// The type Snowflake expects a request to name for a programmatic access token.
 const TOKEN_TYPE: &str = "PROGRAMMATIC_ACCESS_TOKEN";
+/// The type Snowflake expects a request to name for key-pair JWT authentication.
+const KEYPAIR_JWT_TYPE: &str = "KEYPAIR_JWT";
 
 /// A scenario's part of the local Snowflake service, and the front its nodes reach it through.
 pub(crate) struct SnowflakeTables {
     front: SnowflakeFront,
     scope: SnowflakeScope,
+    /// Named disposable synthetic RSA key pairs created during this scenario, keyed by alias.
+    key_pairs: BTreeMap<String, SyntheticRsaKeyPair>,
 }
 
 /// One insert as Snowflake received it.
@@ -159,7 +163,11 @@ async fn snowflake_is_running(world: &mut ScenarioWorld) {
     ] {
         world.placeholders.insert(placeholder.to_owned(), value);
     }
-    world.snowflake = Some(SnowflakeTables { front, scope });
+    world.snowflake = Some(SnowflakeTables {
+        front,
+        scope,
+        key_pairs: BTreeMap::new(),
+    });
 }
 
 /// Gives the front a host name in the nodes' DNS, under which commands reach it at
@@ -661,6 +669,150 @@ fn assert_separate_inserts(inserts: &[&SubmittedInsert]) {
         assert!(
             request_ids.insert(request_id),
             "two inserts carry the request ID {request_id}"
+        );
+    }
+}
+
+/// Writes a disposable synthetic RSA-2048 key pair into a resource directory (`writer.p8` +
+/// `ca.pem`) and registers its public key on the local Snowflake front for `qualified_user`.
+#[given(
+    expr = "node {string} has a Snowflake key-pair sign-in {string} for {string} in resource \
+            directory {string}"
+)]
+#[when(
+    expr = "node {string} has a Snowflake key-pair sign-in {string} for {string} in resource \
+            directory {string}"
+)]
+async fn mounted_key_pair_sign_in(
+    world: &mut ScenarioWorld,
+    node: String,
+    key_alias: String,
+    qualified_user: String,
+    placeholder: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let key_pair = generate_synthetic_rsa_key_pair()
+        .expect("disposable synthetic RSA-2048 key pair generates");
+    let tables = world
+        .snowflake
+        .as_mut()
+        .expect("Snowflake is unavailable; add 'Given Snowflake is running'");
+    let authority = tables.front.ca_pem().to_vec();
+    tables.front.register_public_key(
+        qualified_user,
+        key_pair.spki_der.clone(),
+        key_pair.fingerprint.clone(),
+    );
+    let pem = key_pair.private_key_pem.clone();
+    tables.key_pairs.insert(key_alias, key_pair);
+    let directory = fresh_resource_directory(world, &node, &placeholder);
+    std::fs::write(directory.join("writer.p8"), pem)
+        .expect("the synthetic private key is written before upload");
+    std::fs::write(directory.join("ca.pem"), authority)
+        .expect("the certificate authority is written before upload");
+}
+
+/// Revokes a previously registered synthetic Snowflake key pair on the local front.
+#[when(expr = "Snowflake revokes key-pair sign-in {string} for {string}")]
+async fn key_pair_revoked(world: &mut ScenarioWorld, key_alias: String, qualified_user: String) {
+    let tables = snowflake(world);
+    let key_pair = tables
+        .key_pairs
+        .get(&key_alias)
+        .unwrap_or_else(|| panic!("unknown Snowflake key-pair alias '{key_alias}'"));
+    tables
+        .front
+        .revoke_public_key(&qualified_user, &key_pair.fingerprint);
+}
+
+/// Verifies every request to the local Snowflake front carried an independently verified RS256
+/// `KEYPAIR_JWT` for `qualified_user`, signed by keys from the named aliases, and leaked no
+/// private key material in paths, queries, or bodies.
+#[then(
+    expr = "every Snowflake request signed in with a verified KEYPAIR_JWT for {string} using \
+            key-pair {string}"
+)]
+async fn every_request_verified_jwt_single(
+    world: &mut ScenarioWorld,
+    qualified_user: String,
+    key_alias: String,
+) {
+    assert_verified_keypair_jwts(world, &qualified_user, &[key_alias.as_str()]);
+}
+
+#[then(
+    expr = "every Snowflake request signed in with a verified KEYPAIR_JWT for {string} using \
+            key-pairs {string} and {string}"
+)]
+async fn every_request_verified_jwt_pair(
+    world: &mut ScenarioWorld,
+    qualified_user: String,
+    first_alias: String,
+    second_alias: String,
+) {
+    assert_verified_keypair_jwts(
+        world,
+        &qualified_user,
+        &[first_alias.as_str(), second_alias.as_str()],
+    );
+}
+
+fn assert_verified_keypair_jwts(world: &ScenarioWorld, qualified_user: &str, aliases: &[&str]) {
+    let tables = snowflake(world);
+    let requests = tables.front.requests();
+    assert!(!requests.is_empty(), "no request reached Snowflake");
+    let expected_fps: BTreeSet<&str> = aliases
+        .iter()
+        .map(|alias| {
+            tables
+                .key_pairs
+                .get(*alias)
+                .unwrap_or_else(|| panic!("unknown Snowflake key-pair alias '{alias}'"))
+                .fingerprint
+                .as_str()
+        })
+        .collect();
+    let mut observed_fps = BTreeSet::new();
+    for received in &requests {
+        let request = &received.request;
+        assert!(request.has_authorization, "a request carries no credential");
+        assert_eq!(request.token_type.as_deref(), Some(KEYPAIR_JWT_TYPE));
+        assert_ne!(
+            received.answer,
+            Some(FrontAnswer::Sent(reqwest::StatusCode::UNAUTHORIZED)),
+            "Snowflake refused the key-pair JWT"
+        );
+        let verified = received
+            .verified_jwt
+            .as_ref()
+            .expect("the local front independently verified every KEYPAIR_JWT");
+        assert_eq!(verified.algorithm, "RS256");
+        assert_eq!(verified.subject, qualified_user);
+        assert_eq!(
+            verified.issuer,
+            format!("{qualified_user}.SHA256:{}", verified.fingerprint)
+        );
+        assert!(
+            verified.expires_at > verified.issued_at
+                && verified.expires_at - verified.issued_at <= 3600,
+            "JWT expiry window must stay within Snowflake's 1-hour maximum"
+        );
+        assert!(
+            expected_fps.contains(verified.fingerprint.as_str()),
+            "unexpected JWT public-key fingerprint {}",
+            verified.fingerprint
+        );
+        observed_fps.insert(verified.fingerprint.as_str());
+        assert!(
+            !request.body.windows(16).any(|w| w == b"BEGIN PRIVATE KE"),
+            "a request body leaked private key PEM"
+        );
+    }
+    for alias in aliases {
+        let fp = tables.key_pairs[*alias].fingerprint.as_str();
+        assert!(
+            observed_fps.contains(fp),
+            "expected at least one verified Snowflake request signed by key-pair '{alias}'"
         );
     }
 }

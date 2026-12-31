@@ -333,16 +333,21 @@ Entities that declare `PAUSE` handle it in one of three ways:
   the refusing clause's allowance before reading again. Both counting and measured (`OF …`) `PAUSE`
   clauses work in every declared delivery mode (`NO ACK`, `ACK SEQUENTIAL`, and `ACK PARALLEL` on
   `KAFKA TOPIC` under both `OFFSET BY DOMAIN` and `OFFSET BY CONSUMER GROUP` and on `PULSAR TOPIC`;
-  `ACK SEQUENTIAL` and `ACK PARALLEL` on `NATS STREAM` and `SQS QUEUE`). Under `ACK PARALLEL MAX n`,
-  returning the suffix behind an accepted prefix sends back at most `n - 1` messages (or all `n`
-  when the first delivery of the batch is refused). On Kafka, returning costs only repeated fetches
-  when the pause ends. On `NATS STREAM`, each returned delivery is negatively acknowledged and
-  counts toward the consumer's `MaxDeliver` when its operator set one (see [NATS](#nats)). On
-  `PULSAR TOPIC`, the consumer pauses flow permits while waiting and asks the broker to redeliver
-  the unacknowledged suffix (after acknowledging any accepted or skipped prefix, including in `MODE
-  NO ACK`), and each return is a redelivery the broker counts; see
+  `ACK SEQUENTIAL` and `ACK PARALLEL` on `NATS STREAM`, `RABBITMQ QUEUE`, and `SQS QUEUE`). Under
+  `ACK PARALLEL MAX n`, returning the suffix behind an accepted prefix sends back at most `n - 1`
+  messages (or all `n` when the first delivery of the batch is refused). On Kafka, returning costs
+  only repeated fetches when the pause ends. On `NATS STREAM`, each returned delivery is negatively
+  acknowledged and counts toward the consumer's `MaxDeliver` when its operator set one (see
+  [NATS](#nats)). On `PULSAR TOPIC`, the consumer pauses flow permits while waiting and asks the
+  broker to redeliver the unacknowledged suffix (after acknowledging any accepted or skipped
+  prefix, including in `MODE NO ACK`), and each return is a redelivery the broker counts; see
   [Pulsar acknowledgements and recovery](#acknowledgements-and-recovery) for the cost under each
-  subscription `TYPE`. On `SQS QUEUE`, returning makes those messages visible again immediately via
+  subscription `TYPE`. On `RABBITMQ QUEUE` in `ACK SEQUENTIAL` and `ACK PARALLEL`, the ingestor
+  cancels its consumer before waiting so the broker does not push requeued messages straight back,
+  negatively acknowledges every returned delivery and any unread buffered delivery with requeue
+  while keeping the channel open for accepted deliveries and heartbeats, and starts consuming again
+  when the pause ends; see [RabbitMQ](#rabbitmq) for the redelivery and quorum-queue delivery-limit
+  cost. On `SQS QUEUE`, returning makes those messages visible again immediately via
   `ChangeMessageVisibilityBatch`, which counts as one receive toward any dead-letter rule on the
   queue.
 - **Per-row judgement and "not taken" return (`CLIENT PRODUCER`):** Rows are the messages and are
@@ -364,11 +369,6 @@ Entities that declare `PAUSE` handle it in one of three ways:
     `NotTaken`.
   - A row over a clause's `BURST` or whose measure fails keeps its `LIMIT` or `EVALUATION` error and
     receives the `Rejected` row result.
-- **Pre-read budget (`RABBITMQ QUEUE` in `ACK SEQUENTIAL` or `ACK PARALLEL`):** Counting `PAUSE`
-  clauses budget each read before reading so the ingestor reads no more messages than its `PAUSE`
-  clauses admit now, and pauses before reading while any `PAUSE` clause has no room. Measured
-  clauses (`OF …`) with `PAUSE` remain refused on these types until they can return already-read
-  messages.
 
 In broker paths, the transport keeps unread or returned records under its own rules while the host
 flushes its open ingest group on cadence, and a quiesce change, `STOP`, move, or `ALTER` ends the
@@ -2746,7 +2746,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | instances |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. Refuses `PAUSE` elsewhere: In NO ACK the broker deletes a delivery when it sends it, so it cannot take one back. |
+| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. Returns read messages on `PAUSE`: the consumer is cancelled so the broker stops pushing deliveries, every returned delivery and any unread buffered delivery is negatively acknowledged with requeue on the channel it arrived on, and the channel stays open for already-accepted deliveries and heartbeats. Refuses `PAUSE` elsewhere: In NO ACK the broker deletes a delivery when it sends it, so it cannot take one back. |
 | Metadata | metadata.exchange: STRING OPTIONAL<br>metadata.routing_key: STRING OPTIONAL<br>metadata.delivery_tag: U64 OPTIONAL<br>metadata.redelivered: BOOL OPTIONAL<br>metadata.content_type: STRING OPTIONAL<br>metadata.content_encoding: STRING OPTIONAL<br>metadata.message_id: STRING OPTIONAL<br>metadata.correlation_id: STRING OPTIONAL<br>metadata.reply_to: STRING OPTIONAL<br>metadata.type: STRING OPTIONAL<br>metadata.app_id: STRING OPTIONAL<br>metadata.user_id: STRING OPTIONAL<br>metadata.priority: U8 OPTIONAL<br>metadata.expiration: STRING OPTIONAL<br>metadata.timestamp: DATETIME OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -2756,7 +2756,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Acknowledgement confirmation | written |
 | External outcomes | `403`: misconfigured<br>`404`: misconfigured |
 | Buffers | `frame_buffers` (not measured): Lapin's receive and send buffers, each starting at 64 KiB and grown to hold one frame, up to the negotiated frame_max; frame_max is the smaller of the URI's frame_max query and the broker's (RabbitMQ's default is 131,072 bytes), and at most 16 MiB where the URI leaves it out: set by one frame_max each way, at least 64 KiB; when full, holds back what fills it<br>`delivery_assembly` (not measured): the body of one delivery Lapin assembles frame by frame; a delivery whose content header announces a larger body is read past without being held, one frame at a time, then rejected without requeue in an acknowledged mode and reported as a LIMIT failure: set by max_message_size; when full, drops and counts what does not fit<br>`receive_queue` (not measured): deliveries the broker sent that the host has not taken, in Lapin's consumer queue; broker prefetch bounds it in acknowledged modes, and under NO ACK Lapin stops reading the connection once the queue is full and reads again once half of it is taken: set by no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise; when full, holds back what fills it<br>`gathered_deliveries` (not measured): deliveries gathered for one host read: set by 1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535; when full, holds back what fills it |
-| Network waits | gathering further deliveries after the first under ACK PARALLEL; cancellation hands over every delivery already gathered: `BATCH TIMEOUT`<br>connection: name resolution, address attempts, TLS, the AMQP handshake, channel open and consume: `connect_timeout_ms`; 30s when omitted<br>closing or suspending the consumer: awaiting AMQP Connection.Close-Ok before shutting down the socket: `connect_timeout_ms`; 30s when omitted<br>a silent connection: driver default, twice the negotiated heartbeat |
+| Network waits | gathering further deliveries after the first under ACK PARALLEL; cancellation hands over every delivery already gathered: `BATCH TIMEOUT`<br>connection: name resolution, address attempts, TLS, the AMQP handshake, channel open and consume: `connect_timeout_ms`; 30s when omitted<br>closing or suspending the consumer: awaiting AMQP Connection.Close-Ok before shutting down the socket: `connect_timeout_ms`; 30s when omitted<br>cancelling or reopening the consumer around a RATE LIMIT PAUSE wait: `connect_timeout_ms`; 30s when omitted<br>a silent connection: driver default, twice the negotiated heartbeat |
 | Driver limits | Consumer prefetch is 1 under ACK SEQUENTIAL and ACK PARALLEL MAX under ACK PARALLEL, at most 65,535; the broker holds back deliveries beyond that window.<br>NO ACK has no prefetch window: while the deliveries Lapin holds wait for the host, Lapin reads nothing more from the connection, so TCP holds the broker back and what the broker has not sent stays in the queue. Heartbeats continue, and the unread connection does not count as a silent broker. What TCP and the broker's flow control hold in flight is lost with the connection, as every NO ACK delivery is.<br>A frame above the negotiated frame_max ends the connection.<br>AMQP lets a client decline no message body, so the body of a delivery above max_message_size still crosses the network: Lapin reads it, one frame at a time, before the next delivery. The broker drops a rejected delivery, or routes it to the queue's dead-letter exchange where one is configured. |
 | Stalled-peer checks | `STALLED PEER connect_timeout_ms` |
 
@@ -2838,6 +2838,22 @@ cannot overtake downstream work from that connection.
 A payload its codec refuses is consumed and acknowledged, and its decode rejection is offered to the
 ingestor's own error arms; see [When The Codec Refuses A
 Payload](#when-the-codec-refuses-a-payload).
+
+Under `RATE LIMIT … PAUSE` in `ACK SEQUENTIAL` or `ACK PARALLEL`, the ingestor always reads what its
+delivery mode asks for and judges each delivery in order. At the first delivery a `PAUSE` clause
+refuses, the batch stops: deliveries accepted before it continue through the graph and settle on the
+same open channel, while the ingestor cancels its AMQP consumer (so the broker does not push
+requeued messages straight back), drains any unread deliveries already buffered in the client, and
+negatively acknowledges every returned and unread delivery with requeue. Heartbeats continue on the
+open connection during the pause, and the ingestor starts consuming again on that channel once the
+pause ends (reconnecting if the broker closed the session while paused). Every returned delivery
+arrives again with `metadata.redelivered` set to `true`, can be delivered to another consumer of the
+queue, and can arrive out of order. A quorum queue counts each return toward its delivery limit,
+where one is set, and drops or dead-letters a message that reaches it, so operators consuming a
+quorum queue with `PAUSE` should choose `ACK SEQUENTIAL` or a small `MAX`. With
+`ACK PARALLEL MAX n`, a pause behind an accepted prefix can return up to `n - 1` deliveries (or all
+`n` when the first delivery of the batch is refused). `MODE NO ACK` refuses `PAUSE` because the
+broker deletes each delivery as soon as it sends it.
 
 #### Messages larger than the client allows
 

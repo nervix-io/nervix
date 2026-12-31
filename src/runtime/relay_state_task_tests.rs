@@ -43,6 +43,7 @@ use super::{
         lookup::StatePlace,
         moves::{RangeVisits, VisitedKeys},
     },
+    state_replication::HeldBy,
     stored_revision::StoredRevision,
     *,
 };
@@ -570,6 +571,7 @@ async fn forget_beta(
             claimant: subject.claimant,
             step: RowHolderStep::Forget {
                 keys: vec![PartitionCatalogKey::from(&beta)],
+                confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
                 reply,
             },
         })
@@ -674,6 +676,7 @@ impl HolderFixture {
                 claimant: self.subject.claimant,
                 step: RowHolderStep::Forget {
                     keys: forgotten,
+                    confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
                     reply,
                 },
             })
@@ -683,11 +686,27 @@ impl HolderFixture {
             .await
             .assured("the unit answers a forget at once")
             .assured("a unit in the claimant's epoch takes the forget");
+        let revision = stored.revision();
         assert!(
             timeout(budget, stored.reached())
                 .await
                 .assured("no forget waits for a save on a node without a state store"),
             "the claimant has nothing left to ask"
+        );
+        let (response, confirmed) = oneshot::channel();
+        self.task
+            .commands
+            .send(RelayStateCommand::ForgetReplicated {
+                epoch: self.subject.epoch,
+                revision,
+                held: HeldBy::Nobody,
+                response,
+            })
+            .await
+            .assured("the holder still runs");
+        assert!(
+            confirmed.await.assured("the holder still runs"),
+            "a node without replicas confirms its stored forget"
         );
     }
 

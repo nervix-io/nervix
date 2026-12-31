@@ -191,7 +191,11 @@ would store sensitive data in a non-sensitive output field; use leak_sensitive(.
 remove sensitivity`, while a `WHERE` clause, a deduplication or ordering key, or a subscription
 filter may read sensitive fields freely. `INHERIT <field> LEAK SENSITIVE`, written in an explicit
 field list, copies a field as `leak_sensitive(input.<field>)` does. Emitters apply their own rules to
-the values they send; see [Emitters](emitters.md).
+the values they send; see [Emitters](emitters.md). For WASM processors, Nervix passes each input
+field's sensitivity into the guest's `BranchInit` schema and redacts state-table columns the guest
+declares as `sensitive`; the guest's declared table schema is a trusted sensitivity boundary, so
+keeping sensitive input values out of non-sensitive guest state columns is the guest author's
+responsibility (see [WASM Processor Guests](wasm-processor-guests.md#sensitivity-boundary)).
 
 ## Errors
 

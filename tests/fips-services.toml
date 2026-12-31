@@ -223,6 +223,17 @@ sources = [
 ]
 
 [[operation]]
+id = "snowflake-keypair-jwt-signing"
+outcome = "customer-managed"
+owner = "Customer Snowflake deployment"
+reason = "Snowflake key-pair sign-in loads an operator-mounted unencrypted PKCS#8 PEM RSA key (>= 2048 bits), computes its DER SubjectPublicKeyInfo SHA-256 fingerprint, and signs per-request RS256 JWTs through nervix-crypto's AWS-LC-backed JWT provider. The customer deployment owns the registered public key, role grants and account configuration."
+scope = "Snowflake SQL API v2 key-pair JWT authentication and key rotation."
+sources = [
+  "crates/connectors/snowflake/src/key_pair.rs",
+  "crates/crypto/src/rsa.rs",
+]
+
+[[operation]]
 id = "rabbitmq-pkcs12"
 outcome = "customer-managed"
 owner = "Customer RabbitMQ deployment"

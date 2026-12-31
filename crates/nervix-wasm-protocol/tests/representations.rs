@@ -39,6 +39,7 @@ fn bolero_branch_metadata_preserves_every_type_and_field() {
                         name: format!("covered_{}", init.input_schema.fields.len()),
                         ty,
                         optional: values.entropy().flag(),
+                        sensitive: values.entropy().flag(),
                     });
                 }
             }
@@ -207,47 +208,108 @@ fn bolero_snapshots_preserve_opaque_state_and_init_bytes() {
 }
 
 #[test]
-fn bolero_state_descriptions_preserve_sections_schemas_and_rows() {
+fn bolero_state_tables_declaration_and_scan_preserve_schemas_flags_and_positions() {
     bolero::check!()
         .with_iterations(256)
         .with_max_len(2048)
         .for_each(|bytes| {
             let mut values = WasmValues::new(bytes);
-            let description = values.state_description();
-            for original in [description, StateDescription { sections: vec![] }] {
+            let declaration = values.state_tables_declaration();
+            for original in [declaration, StateTablesDeclaration { tables: vec![] }] {
                 let encoded = original.encode();
                 assert_eq!(
-                    StateDescription::decode(&encoded).assured("a valid state description decodes"),
+                    StateTablesDeclaration::decode(&encoded)
+                        .assured("a valid state tables declaration decodes"),
                     original
                 );
-                let view = StateDescriptionRef::decode(&encoded)
-                    .assured("a valid state description verifies");
-                assert_eq!(view.sections().len(), original.sections.len());
-                let frame_start = encoded.as_ptr().addr();
-                let frame_end = frame_start
-                    .checked_add(encoded.len())
-                    .assured("a frame held in memory ends within the address space");
-                for (section, expected) in view.sections().zip(&original.sections) {
-                    assert_eq!(
-                        section.schema().assured("a valid section schema decodes"),
-                        expected.schema
-                    );
-                    let rows = section.arrow_ipc_batch();
-                    assert_eq!(rows, expected.arrow_ipc_batch.as_slice());
-                    // The view lends the section's rows from the message instead of copying them.
-                    let rows_start = rows.as_ptr().addr();
-                    assert!(frame_start <= rows_start);
-                    assert!(
-                        rows_start
-                            .checked_add(rows.len())
-                            .assured("a borrowed vector ends within its frame")
-                            <= frame_end
-                    );
-                }
                 let mut builder = FlatBufferBuilder::with_capacity(1);
                 original.encode_in(&mut builder);
                 assert_eq!(builder.finished_data(), encoded);
             }
+            let request = values.state_scan_request();
+            for original in [
+                request,
+                StateScanRequest {
+                    table: "profiles".to_string(),
+                    position: None,
+                    max_rows: 0,
+                },
+                StateScanRequest {
+                    table: "profiles".to_string(),
+                    position: Some(vec![0xab; MAX_STATE_SCAN_POSITION_BYTES]),
+                    max_rows: u32::MAX,
+                },
+            ] {
+                let encoded = original.encode();
+                assert_eq!(
+                    StateScanRequest::decode(&encoded).assured("a valid scan request decodes"),
+                    original
+                );
+                let mut builder = FlatBufferBuilder::with_capacity(1);
+                original.encode_in(&mut builder);
+                assert_eq!(builder.finished_data(), encoded);
+            }
+            let oversized_req = StateScanRequest {
+                table: "profiles".to_string(),
+                position: Some(vec![0; MAX_STATE_SCAN_POSITION_BYTES + 1]),
+                max_rows: 1,
+            }
+            .encode();
+            assert!(matches!(
+                StateScanRequest::decode(&oversized_req)
+                    .expect_err("oversized scan request position is rejected")
+                    .current_context(),
+                ProtocolError::StateScanPositionTooLarge { .. }
+            ));
+            let reply = values.state_scan_reply();
+            for original in [
+                reply,
+                StateScanReply {
+                    arrow_ipc_batch: vec![],
+                    next_position: None,
+                },
+                StateScanReply {
+                    arrow_ipc_batch: vec![1, 2, 3],
+                    next_position: Some(vec![0xcd; MAX_STATE_SCAN_POSITION_BYTES]),
+                },
+            ] {
+                let encoded = original.encode();
+                assert_eq!(
+                    StateScanReply::decode(&encoded).assured("a valid scan reply decodes"),
+                    original
+                );
+                let view =
+                    StateScanReplyRef::decode(&encoded).assured("a valid scan reply verifies");
+                let frame_start = encoded.as_ptr().addr();
+                let frame_end = frame_start
+                    .checked_add(encoded.len())
+                    .assured("a frame held in memory ends within the address space");
+                let rows = view.arrow_ipc_batch();
+                assert_eq!(rows, original.arrow_ipc_batch.as_slice());
+                let rows_start = rows.as_ptr().addr();
+                assert!(frame_start <= rows_start);
+                assert!(
+                    rows_start
+                        .checked_add(rows.len())
+                        .assured("a borrowed vector ends within its frame")
+                        <= frame_end
+                );
+                assert_eq!(view.next_position(), original.next_position.as_deref());
+                let mut builder = FlatBufferBuilder::with_capacity(1);
+                original.encode_in(&mut builder);
+                assert_eq!(builder.finished_data(), encoded);
+            }
+            let oversized_reply = StateScanReply {
+                arrow_ipc_batch: vec![],
+                next_position: Some(vec![0; MAX_STATE_SCAN_POSITION_BYTES + 1]),
+            }
+            .encode();
+            assert!(matches!(
+                StateScanReply::decode(&oversized_reply)
+                    .expect_err("oversized scan reply position is rejected")
+                    .current_context(),
+                ProtocolError::StateScanPositionTooLarge { .. }
+            ));
         });
 }
 

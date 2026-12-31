@@ -677,6 +677,7 @@ impl Runtime {
                         tracing::debug!(?error, "replaced branch maintenance task ended");
                     }
                 }
+                drop(existing.forget_request.lock().take());
             }
         }
         let stage_for_swap = mode == PartitionInstallMode::Swap

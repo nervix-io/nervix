@@ -14,6 +14,7 @@
 use std::time::Duration;
 
 use nervix_execution::{ADMISSION_TOKEN_BYTES, CapacityWaits, GrowingCharge};
+use nervix_models::StateInspectionCounts;
 use nervix_primitives::{
     sync::{
         Arc,
@@ -453,7 +454,6 @@ fn page_with_token(token_bytes: usize) -> StateInspection {
             unit_count: 0,
             units: Vec::new(),
             continuation: Some("c".repeat(token_bytes)),
-            wasm_binding: None,
         }),
     }
 }

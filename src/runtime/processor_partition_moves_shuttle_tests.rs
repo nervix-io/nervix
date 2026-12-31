@@ -58,8 +58,10 @@ use crate::{
     runtime::{
         DomainRoutingSnapshot, ExecutionRevision, NodeQuiesceWorkGuard, RelayPartitioning,
         ScheduledStateAssignment, ScheduledStateIdentity,
+        claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
         parametrizer_partition::TestBranchPartition,
         processor_branch_task::{UnitRelays, shutdown_all_processor_branches},
+        state_replication::HeldBy,
         test_fixtures::{
             domain, holder_start, inherited_tenant_key, install_test_domain_revision,
             install_unpaced_test_domain, junction_branch_template, named, place_test_units,
@@ -1023,6 +1025,7 @@ impl HoldingUnit {
         let request = PartitionTransitionRequest::Forget {
             subject: self.claim(),
             keys: named.clone(),
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
         };
         let runtime = self.moving.context.runtime_handle.clone();
         let stored = Arc::clone(&self.stored);
@@ -1070,7 +1073,11 @@ impl HoldingUnit {
         let Ok(PartitionTransitionAnswer::CatalogShard(shard)) = answer else {
             panic!("a unit whose moves run has a catalog: {answer:?}");
         };
-        shard.keys.iter().map(|key| key.fingerprint).collect()
+        shard
+            .keys
+            .iter()
+            .map(|entry| entry.key.fingerprint)
+            .collect()
     }
 
     /// Replaces the stored lifecycle with a newer one. Until now a crash brought back the keys the
@@ -1191,22 +1198,37 @@ impl HoldingUnit {
 
     /// Takes what the unit's node was asked for.
     fn command(&mut self, command: Option<ProcessorNodeCommand>) {
-        let Some(ProcessorNodeCommand::PartitionKey(request)) = command else {
-            panic!("the model's claimants only ask the unit to release or to forget keys");
-        };
-        let started = begin_holder_step(
-            &self.moving.context,
-            &self.moving.template,
-            &mut self.parts,
-            &mut self.steps,
-            Some(&mut self.moves),
-            &self.clock,
-            request,
-        );
-        assert!(
-            matches!(started, HolderStepStart::Answered),
-            "neither a released key nor one a reset replaces has a branch to stop"
-        );
+        match command {
+            Some(ProcessorNodeCommand::PartitionKey(request)) => {
+                let started = begin_holder_step(
+                    &self.moving.context,
+                    &self.moving.template,
+                    &mut self.parts,
+                    &mut self.steps,
+                    Some(&mut self.moves),
+                    &self.clock,
+                    request,
+                );
+                assert!(
+                    matches!(started, HolderStepStart::Answered),
+                    "neither a released key nor one a reset replaces has a branch to stop"
+                );
+            }
+            Some(ProcessorNodeCommand::PartitionForgetReplicated {
+                epoch,
+                revision,
+                held,
+                response,
+            }) => {
+                assert_eq!(epoch, self.moving.transition.epoch);
+                assert_eq!(held, HeldBy::Nobody, "the model has no assigned replicas");
+                self.moves.confirm_forgotten(revision);
+                response
+                    .send(true)
+                    .assured("the claimant still waits for its holder's forget");
+            }
+            _ => panic!("the model's claimants only ask the unit to release or to forget keys"),
+        }
     }
 }
 

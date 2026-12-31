@@ -1329,6 +1329,49 @@ mod tests {
     }
 
     #[test]
+    fn a_snowflake_client_accepts_key_pair_settings_as_unquoted_keywords() {
+        let input = r#"
+            CREATE SNOWFLAKE CLIENT readings_writer MAX REQUESTS 4
+              MOUNT writer_identity VERSION 2
+              CONFIG { endpoint = 'https://example-test.snowflakecomputing.com',
+                       database = 'LAB', schema = 'PUBLIC', warehouse = 'COMPUTE_WH',
+                       role = 'READINGS_WRITER', account = 'EXAMPLE-TEST', user = 'DEVICE_WRITER',
+                       private_key_file = '{{ writer_identity }}/writer.p8',
+                       connect_timeout_ms = 5000, status_interval_ms = 250 }
+              EMITTER { timeout_ms = 30000 };
+        "#;
+
+        let tokens = to_tokens(input);
+        let parsed = create_client_snowflake_parser()
+            .then_ignore(end())
+            .parse(tokens.as_slice())
+            .into_result()
+            .expect("key-pair client parse should succeed");
+
+        let settings: Vec<[&str; 2]> = parsed
+            .config
+            .global
+            .iter()
+            .map(|entry| [entry.key.as_str(), entry.value.as_str()])
+            .collect();
+        assert_eq!(
+            settings,
+            [
+                ["endpoint", "https://example-test.snowflakecomputing.com"],
+                ["database", "LAB"],
+                ["schema", "PUBLIC"],
+                ["warehouse", "COMPUTE_WH"],
+                ["role", "READINGS_WRITER"],
+                ["account", "EXAMPLE-TEST"],
+                ["user", "DEVICE_WRITER"],
+                ["private_key_file", "{{ writer_identity }}/writer.p8"],
+                ["connect_timeout_ms", "5000"],
+                ["status_interval_ms", "250"],
+            ]
+        );
+    }
+
+    #[test]
     fn parses_client_postgres_config() {
         let input = r#"
             CREATE POSTGRES CLIENT postgres_main

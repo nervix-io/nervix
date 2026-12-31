@@ -22,6 +22,7 @@ pub mod ml_dsa;
 pub mod password;
 pub mod provider;
 pub mod random;
+pub mod rsa;
 pub mod secret;
 pub mod tls;
 
@@ -30,6 +31,9 @@ mod digest_tests;
 
 #[cfg(test)]
 mod ecdsa_tests;
+
+#[cfg(test)]
+mod rsa_tests;
 
 #[cfg(test)]
 mod symmetric_tests;

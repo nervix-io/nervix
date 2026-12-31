@@ -871,6 +871,22 @@ fn client(kind: ConnectorKind) -> Option<Value> {
             keys.join(", ")
         ));
     }
+    if let Some(groups) = config.required_key_groups() {
+        let formatted: Vec<String> = groups
+            .iter()
+            .map(|group| match group {
+                [single] => format!("`{single}`"),
+                many => {
+                    let quoted: Vec<String> = many.iter().map(|key| format!("`{key}`")).collect();
+                    format!("({})", quoted.join(" + "))
+                }
+            })
+            .collect();
+        constraints.push(format!(
+            "Required CONFIG choice (exactly one complete group): {}.",
+            formatted.join(" or ")
+        ));
+    }
     if let Some(uses) = config.single_use() {
         let uses: Vec<_> = uses.iter().map(|block| block.keyword()).collect();
         constraints.push(format!(
