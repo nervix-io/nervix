@@ -76,11 +76,12 @@ pub use nervix_client_wire::{
     RowSchema, SourceSpan, StateInspection, StateInspectionCounts, StateInspectionEntity,
     StateInspectionOrigin, StateInspectionPage, StateInspectionRefusal, StateInspectionRejection,
     StateInspectionResult, StateInspectionSection, StateInspectionStage, StateInspectionUnit,
-    StateRowFrame, StateTableColumn, StateTableColumnScope, StateTablePage, StateWatermarkColumns,
-    StatementDisposition, StatementOutcome, SubscriptionDeliveryLost, SubscriptionEnded,
-    SubscriptionHandle, SubscriptionOpened, SubscriptionRefusal, SubscriptionRows,
-    SubscriptionRowsSkipped, SuggestionKind, SuggestionStatus, TextEdit, UnknownOutcomeCause,
-    UploadFailure, WaitingOperation,
+    StateRowFrame, StateTableBranchFailure, StateTableBranchFailureReason, StateTableColumn,
+    StateTableColumnScope, StateTablePage, StateWatermarkColumns, StatementDisposition,
+    StatementOutcome, SubscriptionDeliveryLost, SubscriptionEnded, SubscriptionHandle,
+    SubscriptionOpened, SubscriptionRefusal, SubscriptionRows, SubscriptionRowsSkipped,
+    SuggestionKind, SuggestionStatus, TextEdit, UnknownOutcomeCause, UploadFailure,
+    WaitingOperation,
 };
 pub use nervix_models::{
     AckWindow, ArchiveDigest, BackupArchiveSummary, BackupDomainSummary, BackupResources,

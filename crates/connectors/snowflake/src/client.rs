@@ -23,6 +23,7 @@ use nervix_connector::{
     ConfiguredDeadline, HttpClientConfig, OfflineClientConfigError, OutwardTlsPolicy, TlsFile,
 };
 use nervix_connector_snowflake_declarations::{self as snowflake_decl, SnowflakeDeclarations};
+use nervix_crypto::rsa::MAX_PKCS8_PEM_BYTES;
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
 use nervix_models::{ClientConfigEntry, ClientDeadline, ConnectorKind};
@@ -32,8 +33,15 @@ use url::Url;
 
 use crate::{
     access_token::{AccessToken, AccessTokenError, MAX_FILE_BYTES},
+    key_pair::{KeyPairCredential, KeyPairError},
     sql_api::{Endpoint, SqlApi, StatementContext, StatementRunner},
 };
+
+/// The credential a Snowflake client uses on every SQL API request.
+pub(crate) enum SnowflakeCredential {
+    AccessToken(AccessToken),
+    KeyPair(Arc<KeyPairCredential>),
+}
 
 /// The connector this crate implements. Its vocabulary display, `SNOWFLAKE`, is the one name every
 /// diagnostic, failure and rejection of its entities gives it.
@@ -45,6 +53,8 @@ pub(crate) const SNOWFLAKE: ConnectorKind = ConnectorKind::Snowflake;
 pub(crate) enum ClientError {
     #[error("the client's {key} cannot be used")]
     Setting { key: &'static str },
+    #[error("the client mixes token_file with key-pair authentication settings")]
+    MixedCredentials,
     #[error("the client's HTTP connections cannot be set up")]
     Http,
 }
@@ -84,17 +94,63 @@ impl SnowflakeClient {
             warehouse: Self::required(reader, &snowflake_decl::WAREHOUSE)?.to_owned(),
             role: Self::required(reader, &snowflake_decl::ROLE)?.to_owned(),
         };
-        let token = AccessToken::read(Self::required(reader, &snowflake_decl::TOKEN_FILE)?)
-            .change_context(ClientError::setting(&snowflake_decl::TOKEN_FILE))?;
+        let credential = Self::credential(reader)?;
         let http = HttpClientConfig::new(reader, SNOWFLAKE.keyword(), dns, tls_policy)
             .with_connect_deadline(connect)
             .build_for_arriving_bodies()
             .change_context(ClientError::Http)?;
-        let api = SqlApi::new(http, Endpoint::at(origin), token, connect, executor);
+        let api = SqlApi::new(http, Endpoint::at(origin), credential, connect, executor);
         Ok(Self {
             statements: StatementRunner::new(api, timeout, status_interval),
             context: Arc::new(context),
         })
+    }
+
+    /// Reads the single complete credential choice declared in `reader`: either `token_file` or
+    /// `account`, `user` and `private_key_file` together. Never mixes or falls back between modes.
+    pub(crate) fn credential(
+        reader: ClientConfigReader<'_>,
+    ) -> error_stack::Result<SnowflakeCredential, ClientError> {
+        let token_file = reader.optional(&snowflake_decl::TOKEN_FILE);
+        let account = reader.optional(&snowflake_decl::ACCOUNT);
+        let user = reader.optional(&snowflake_decl::USER);
+        let private_key_file = reader.optional(&snowflake_decl::PRIVATE_KEY_FILE);
+        let has_key_pair = account.is_some() || user.is_some() || private_key_file.is_some();
+
+        match (token_file, has_key_pair) {
+            (Some(path), false) => {
+                let token = AccessToken::read(path)
+                    .change_context(ClientError::setting(&snowflake_decl::TOKEN_FILE))?;
+                Ok(SnowflakeCredential::AccessToken(token))
+            }
+            (None, true) => {
+                let account = Self::required(reader, &snowflake_decl::ACCOUNT)?;
+                let user = Self::required(reader, &snowflake_decl::USER)?;
+                let path = Self::required(reader, &snowflake_decl::PRIVATE_KEY_FILE)?;
+                let key_pair = match KeyPairCredential::read(account, user, path) {
+                    Ok(key_pair) => key_pair,
+                    Err(error) => {
+                        let key = match error.current_context() {
+                            KeyPairError::InvalidAccount => &snowflake_decl::ACCOUNT,
+                            KeyPairError::InvalidUser => &snowflake_decl::USER,
+                            KeyPairError::Unreadable
+                            | KeyPairError::TooLong { .. }
+                            | KeyPairError::InvalidPrivateKey(_) => {
+                                &snowflake_decl::PRIVATE_KEY_FILE
+                            }
+                        };
+                        return Err(error.change_context(ClientError::setting(key)));
+                    }
+                };
+                Ok(SnowflakeCredential::KeyPair(Arc::new(key_pair)))
+            }
+            (Some(_), true) => Err(Report::new(ClientError::MixedCredentials)),
+            (None, false) => Err(Report::new(ClientConfigError::MissingRequired {
+                connector: SNOWFLAKE,
+                key: snowflake_decl::TOKEN_FILE.name.to_owned(),
+            })
+            .change_context(ClientError::setting(&snowflake_decl::TOKEN_FILE))),
+        }
     }
 
     fn required<'a>(
@@ -136,23 +192,39 @@ impl SnowflakeClient {
 }
 
 /// Checks what can be known of a client's settings without a network, beyond what their
-/// declarations check: that the token file holds one access token, and the trust root a
-/// certificate.
+/// declarations check: that its credential file holds one valid access token or unencrypted PKCS#8
+/// PEM RSA private key (>= 2048 bits), and the trust root a certificate.
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
     let reader = ClientConfigReader::for_connector::<SnowflakeDeclarations>(config);
-    check_access_token(reader)?;
+    check_credential(reader)?;
     check_trust_root(reader)
 }
 
-fn check_access_token(
+fn check_credential(
     reader: ClientConfigReader<'_>,
 ) -> error_stack::Result<(), OfflineClientConfigError> {
+    let token_file = reader.optional(&snowflake_decl::TOKEN_FILE);
+    let account = reader.optional(&snowflake_decl::ACCOUNT);
+    let user = reader.optional(&snowflake_decl::USER);
+    let private_key_file = reader.optional(&snowflake_decl::PRIVATE_KEY_FILE);
+    let has_key_pair = account.is_some() || user.is_some() || private_key_file.is_some();
+
+    match (token_file, has_key_pair) {
+        (Some(path), false) => check_access_token(path),
+        (None, true) => check_key_pair(reader),
+        (Some(_), true) => Err(Report::new(OfflineClientConfigError::key(
+            snowflake_decl::TOKEN_FILE.name,
+        ))),
+        (None, false) => Err(Report::new(OfflineClientConfigError::key(
+            snowflake_decl::TOKEN_FILE.name,
+        ))),
+    }
+}
+
+fn check_access_token(path: &str) -> error_stack::Result<(), OfflineClientConfigError> {
     let key = &snowflake_decl::TOKEN_FILE;
-    let path = reader
-        .required_config(key)
-        .change_context(OfflineClientConfigError::key(key.name))?;
     let Err(error) = AccessToken::read(path) else {
         return Ok(());
     };
@@ -166,6 +238,71 @@ fn check_access_token(
         },
     };
     Err(error.change_context(refusal))
+}
+
+fn check_key_pair(
+    reader: ClientConfigReader<'_>,
+) -> error_stack::Result<(), OfflineClientConfigError> {
+    let account = reader
+        .required_config(&snowflake_decl::ACCOUNT)
+        .change_context(OfflineClientConfigError::key(snowflake_decl::ACCOUNT.name))?;
+    let user = reader
+        .required_config(&snowflake_decl::USER)
+        .change_context(OfflineClientConfigError::key(snowflake_decl::USER.name))?;
+    let key = &snowflake_decl::PRIVATE_KEY_FILE;
+    let path = reader
+        .required_config(key)
+        .change_context(OfflineClientConfigError::key(key.name))?;
+    let Err(error) = KeyPairCredential::read(account, user, path) else {
+        return Ok(());
+    };
+    let refusal = match error.current_context() {
+        KeyPairError::Unreadable => OfflineClientConfigError::key(key.name),
+        KeyPairError::InvalidAccount => OfflineClientConfigError::key(snowflake_decl::ACCOUNT.name),
+        KeyPairError::InvalidUser => OfflineClientConfigError::key(snowflake_decl::USER.name),
+        KeyPairError::TooLong { limit } => OfflineClientConfigError::NoRsaPrivateKey {
+            key: key.name.to_owned(),
+            limit: *limit,
+            reason: "the file exceeds the maximum allowed size",
+        },
+        KeyPairError::InvalidPrivateKey(reason) => OfflineClientConfigError::NoRsaPrivateKey {
+            key: key.name.to_owned(),
+            limit: MAX_PKCS8_PEM_BYTES,
+            reason: rsa_private_key_reason(*reason),
+        },
+    };
+    Err(error.change_context(refusal))
+}
+
+fn rsa_private_key_reason(reason: nervix_crypto::rsa::RsaPrivateKeyError) -> &'static str {
+    use nervix_crypto::rsa::RsaPrivateKeyError;
+    match reason {
+        RsaPrivateKeyError::InputTooLarge { .. } => "the private key input exceeds the byte bound",
+        RsaPrivateKeyError::MalformedPem => "the private key input is not valid RFC 7468 PEM",
+        RsaPrivateKeyError::EncryptedKeyUnsupported => {
+            "encrypted private keys are not supported; supply an unencrypted PKCS#8 PEM RSA key"
+        }
+        RsaPrivateKeyError::UnsupportedPemType => {
+            "unsupported PEM block type; expected an unencrypted PKCS#8 'PRIVATE KEY' RSA private \
+             key"
+        }
+        RsaPrivateKeyError::InvalidKey => {
+            "the private key is not a valid unencrypted PKCS#8 RSA key"
+        }
+        RsaPrivateKeyError::KeyTooSmall { .. } => {
+            "the RSA key modulus is smaller than the 2048-bit minimum"
+        }
+        RsaPrivateKeyError::KeyTooLarge { .. } => {
+            "the RSA key modulus exceeds the 8192-bit maximum"
+        }
+        RsaPrivateKeyError::FipsKeyRejected => {
+            "the RSA key is not approved by the active FIPS cryptography module"
+        }
+        RsaPrivateKeyError::ExportPublicKey => {
+            "failed to export the RSA public key as DER SubjectPublicKeyInfo"
+        }
+        RsaPrivateKeyError::GenerateKey => "failed to generate an RSA private key",
+    }
 }
 
 /// The connections add this file's certificates to the default roots. A file without one would

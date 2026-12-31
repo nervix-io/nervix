@@ -171,13 +171,14 @@ impl SessionServiceImpl {
                 Some(token)
             }
         };
-        let frames = reply.into_frames();
+        let (frames, branch_failures) = reply.into_parts();
         Ok(StateTablePage {
             table: statement.table.clone(),
             columns,
             rows: u64::try_from(frames.len()).assured("a count of rows in memory fits u64"),
             frames,
             continuation,
+            branch_failures,
         })
     }
 }
@@ -210,6 +211,9 @@ fn inspected_node(processor: &StateInspectedProcessor) -> NodeRef {
         }
         StateInspectedProcessor::WindowProcessor(name) => {
             NodeRef::new(ModelKind::WindowProcessor, name.clone())
+        }
+        StateInspectedProcessor::WasmProcessor(name) => {
+            NodeRef::new(ModelKind::WasmProcessor, name.clone())
         }
     }
 }

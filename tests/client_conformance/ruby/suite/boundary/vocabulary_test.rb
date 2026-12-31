@@ -25,6 +25,17 @@ module RubySuite
           NX::InspectionColumnScope::ORDERING_KEY => 4,
           NX::InspectionColumnScope::CORRELATION_KEY => 5,
         },
+        NX::InspectionBranchFailureReason => {
+          NX::InspectionBranchFailureReason::MODULE_COMPILATION => 1,
+          NX::InspectionBranchFailureReason::INSTANTIATION => 2,
+          NX::InspectionBranchFailureReason::INITIALIZATION => 3,
+          NX::InspectionBranchFailureReason::STATE_RESTORE => 4,
+          NX::InspectionBranchFailureReason::TRAP => 5,
+          NX::InspectionBranchFailureReason::LIMIT_EXCEEDED => 6,
+          NX::InspectionBranchFailureReason::INVALID_REPLY => 7,
+          NX::InspectionBranchFailureReason::GUEST_REFUSED => 8,
+          NX::InspectionBranchFailureReason::DEADLINE => 9,
+        },
         NX::InspectionStage => {
           NX::InspectionStage::LIVE => 1,
           NX::InspectionStage::STORED => 2,

@@ -53,7 +53,9 @@ CREATE SNOWFLAKE CLIENT chaos_appends_writer
     schema = 'APPENDS',
     warehouse = 'COMPUTE_WH',
     role = 'CHAOS_WRITER',
-    token_file = '{{ chaos_appends_identity }}/pat',
+    account = 'CHAOS-APPENDS',
+    user = 'CHAOS_WRITER',
+    private_key_file = '{{ chaos_appends_identity }}/writer.p8',
     tls_ca_file = '{{ chaos_appends_identity }}/ca.pem',
     connect_timeout_ms = '5000',
     status_interval_ms = '250'

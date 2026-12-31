@@ -366,7 +366,94 @@ func inputColumn(input *nervixwasm.ProcessorSchema, destination *nervixwasm.Proc
 }
 
 func sameFieldType(left *nervixwasm.ProcessorField, right *nervixwasm.ProcessorField) bool {
-	return left.Optional() == right.Optional() && sameProcessorType(left.Type(nil), right.Type(nil))
+	return left.Optional() == right.Optional() &&
+		left.Sensitive() == right.Sensitive() &&
+		sameProcessorType(left.Type(nil), right.Type(nil))
+}
+
+func encodeProgressStateTablesDeclaration() []byte {
+	builder := flatbuffers.NewBuilder(512)
+	fieldName := builder.CreateString("processed_rows")
+	nervixwasm.ProcessorTypeStart(builder)
+	nervixwasm.ProcessorTypeAddKind(builder, nervixwasm.ProcessorTypeKindU64)
+	u64Type := nervixwasm.ProcessorTypeEnd(builder)
+
+	nervixwasm.ProcessorFieldStart(builder)
+	nervixwasm.ProcessorFieldAddName(builder, fieldName)
+	nervixwasm.ProcessorFieldAddType(builder, u64Type)
+	nervixwasm.ProcessorFieldAddOptional(builder, false)
+	nervixwasm.ProcessorFieldAddSensitive(builder, false)
+	field := nervixwasm.ProcessorFieldEnd(builder)
+	fieldsVector := buildOffsetVector(builder, []flatbuffers.UOffsetT{field})
+
+	tableName := builder.CreateString("progress")
+	nervixwasm.ProcessorSchemaStart(builder)
+	nervixwasm.ProcessorSchemaAddName(builder, tableName)
+	nervixwasm.ProcessorSchemaAddFields(builder, fieldsVector)
+	schema := nervixwasm.ProcessorSchemaEnd(builder)
+
+	nervixwasm.StateTableDeclarationStart(builder)
+	nervixwasm.StateTableDeclarationAddSchema(builder, schema)
+	nervixwasm.StateTableDeclarationAddAllowsDelete(builder, false)
+	nervixwasm.StateTableDeclarationAddAllowsUpdate(builder, false)
+	table := nervixwasm.StateTableDeclarationEnd(builder)
+	tablesVector := buildOffsetVector(builder, []flatbuffers.UOffsetT{table})
+
+	nervixwasm.StateTablesDeclarationStart(builder)
+	nervixwasm.StateTablesDeclarationAddTables(builder, tablesVector)
+	declaration := nervixwasm.StateTablesDeclarationEnd(builder)
+	return finishMessage(builder, nervixwasm.MessagePayloadStateTablesDeclaration, declaration)
+}
+
+type stateScanRequest struct {
+	Table       string
+	HasPosition bool
+	Position    []byte
+	MaxRows     uint32
+}
+
+func decodeStateScanRequest(data []byte) (stateScanRequest, bool) {
+	message, ok := validFlatBufferMessage(data)
+	if !ok || message.PayloadType() != nervixwasm.MessagePayloadStateScanRequest {
+		return stateScanRequest{}, false
+	}
+	var payload flatbuffers.Table
+	if !message.Payload(&payload) {
+		return stateScanRequest{}, false
+	}
+	request := nervixwasm.StateScanRequest{}
+	request.Init(payload.Bytes, payload.Pos)
+	if request.TableName() == nil {
+		return stateScanRequest{}, false
+	}
+	posBytes := request.PositionBytes()
+	var position []byte
+	hasPosition := posBytes != nil
+	if hasPosition {
+		position = append([]byte(nil), posBytes...)
+	}
+	return stateScanRequest{
+		Table:       string(request.TableName()),
+		HasPosition: hasPosition,
+		Position:    position,
+		MaxRows:     request.MaxRows(),
+	}, true
+}
+
+func encodeStateScanReply(arrowIPC []byte, nextPosition []byte) []byte {
+	builder := flatbuffers.NewBuilder(len(arrowIPC) + len(nextPosition) + 128)
+	batchOffset := builder.CreateByteVector(arrowIPC)
+	var posOffset flatbuffers.UOffsetT
+	if nextPosition != nil {
+		posOffset = builder.CreateByteVector(nextPosition)
+	}
+	nervixwasm.StateScanReplyStart(builder)
+	nervixwasm.StateScanReplyAddArrowIpcBatch(builder, batchOffset)
+	if nextPosition != nil {
+		nervixwasm.StateScanReplyAddNextPosition(builder, posOffset)
+	}
+	reply := nervixwasm.StateScanReplyEnd(builder)
+	return finishMessage(builder, nervixwasm.MessagePayloadStateScanReply, reply)
 }
 
 func encodeSnapshot(snapshot guestSnapshot) []byte {

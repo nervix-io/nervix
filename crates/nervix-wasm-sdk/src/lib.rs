@@ -5,10 +5,10 @@
 //! WASM C ABI: the reusable linear-memory buffer, FlatBuffers envelope
 //! encoding and decoding, the emit queue, the global-error channel, panic
 //! conversion, error-state latching, guest snapshot plumbing, and the state
-//! description an operator's inspection reads. Processor code only sees typed
-//! inputs ([`InputBatch`]), typed outputs ([`OutputEnvelope`]), the description
-//! of its state ([`StateDescription`]), and the branch configuration
-//! ([`BranchContext`]).
+//! tables an operator's inspection reads. Processor code only sees typed
+//! inputs ([`InputBatch`]), typed outputs ([`OutputEnvelope`]), its declared
+//! state tables ([`StateTableSpec`] / [`StateScanBatch`]), and the branch
+//! configuration ([`BranchContext`]).
 //!
 //! ```ignore
 //! use error_stack::Result;
@@ -38,7 +38,7 @@
 //!
 //! - **Owns.** The complete guest half of the ABI: the reusable linear-memory buffer, envelope
 //!   encoding and decoding, the emit queue, error latching, panic conversion, snapshot plumbing
-//!   and the state description.
+//!   and the state tables declaration and scan exports.
 //! - **Depends on.** `nervix-wasm-protocol`, Arrow, and `error-stack`.
 //! - **Must not know.** The host, the server, the Models or Plexus. It is compiled into user guests
 //!   and ships on its own.
@@ -50,10 +50,10 @@
 
 pub mod abi;
 mod context;
-mod description;
 mod envelope;
 mod error;
 mod processor;
+mod state_tables;
 
 #[cfg(test)]
 mod snapshot_properties;
@@ -62,16 +62,18 @@ mod snapshot_properties;
 mod column_properties;
 
 pub use nervix_wasm_protocol::{
-    AckSidecar, AckToken, AckTokenSet, DecimalDigits, MessageErrorSet, NackSet, OutputColumnRef,
+    AckSidecar, AckToken, AckTokenSet, DecimalDigits, MAX_STATE_SCAN_POSITION_BYTES,
+    MAX_STATE_TABLE_COLUMNS, MAX_STATE_TABLES, MessageErrorSet, NackSet, OutputColumnRef,
     OutputRow, ProcessorField, ProcessorSchema, ProcessorType, StateResetRequestAnswer,
+    StateScanReply, StateScanRequest, StateTableDeclaration, StateTablesDeclaration,
 };
 
 pub use crate::{
     context::{BranchContext, DomainTime, GuestContext, TimeoutHandle},
-    description::StateDescription,
     envelope::{InputBatch, OutputEnvelope, ProcessorTypeArrow},
     error::GuestError,
     processor::Processor,
+    state_tables::{StateScanBatch, StateTableSpec},
 };
 
 /// Exports the complete Nervix WASM guest C ABI for one [`Processor`]
@@ -155,8 +157,13 @@ macro_rules! export_processor {
             }
 
             #[unsafe(no_mangle)]
-            pub extern "C" fn nervix_describe_state() -> i32 {
-                $crate::abi::describe_state(&INSTANCE)
+            pub extern "C" fn nervix_state_tables() -> i32 {
+                $crate::abi::state_tables::<$processor>()
+            }
+
+            #[unsafe(no_mangle)]
+            pub extern "C" fn nervix_scan_state_table(ptr: i32, size: i32) -> i32 {
+                $crate::abi::scan_state_table(&INSTANCE, ptr, size)
             }
         };
     };

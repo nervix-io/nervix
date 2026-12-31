@@ -597,10 +597,14 @@ Keys then move one at a time, when they are needed:
   one does not stays scheduled as a **holding unit**, which takes no input and needs no share of
   `MAX BRANCHES` once neither the current nor the previous count schedules it.
 - Every unit that keeps state per key publishes its **key catalog**: the keys it holds that the
-  current count places in another unit, a key it gave away included until it has saved that, the
-  keys it claimed in the epoch, the claims it has in flight and the keys whose input waits in it.
-  Claimants read catalogs page by page; `DESCRIBE PARAMETRIZER` and the leader read only their
-  counts.
+  current count places in another unit, the keys it claimed in the epoch, the claims it has in
+  flight and the keys whose input waits in it. A key removed in memory stays discoverable until
+  the holder stores that removal, because a crash could still restore its earlier copy. After
+  that save it stays in the held count and the catalog, marked as awaiting replica removal rather
+  than claimable, until the committed schedule's assigned replicas store the removal. A claimant
+  that resumes on another server can then finish the confirmation without trying to take a copy
+  the holder already removed. Claimants read catalogs page by page;
+  `DESCRIBE PARAMETRIZER` and the leader read only their counts.
 - A **claim** moves one key's state from the unit that holds it to the unit the current count places
   it in, the first time that unit receives one of the key's records. The record waits, and so do the
   key's later records, while the holder drains the key's pending work, checkpoints its state and
@@ -608,33 +612,44 @@ Keys then move one at a time, when they are needed:
   it. Then it runs the waiting records in arrival order. Until that save the holder's copy is the
   one a crash goes back to, and after it the claimant's is, so a server of either side that crashes
   and starts again loses nothing.
-- The holder keeps its copy until every replica of the claimant has the key too, which takes a
-  second or two with the default settings and holds up no record. Only then does the claimant tell
-  the holder to **forget** the key. So the key also survives when the claimant's server is lost for
-  good right after the move. A graph node that has a key's state already keeps it as well when only
-  the server of the key's parametrizer partition is lost: the partition takes the key over again
-  from its former partition. The holder confirms that it forgot the key only once it has saved that
-  as well, so its server never comes back with an outdated copy that nobody asks for any more. The
-  copies other nodes keep for the holder go with its next regular save, as when any other branch
-  ends, and not with the save the confirmation waits for. A holder that is itself being moved to
-  another node forgets no key until that move is over. Release and forget can be repeated. A forget
-  that comes late leaves a key that an older record has brought back to its former unit since.
+- In an ordinary claim, the holder keeps its copy until every replica of the claimant has the key
+  too, which takes a second or two with the default settings and holds up no record. If an older
+  record waits in the holder after a transport partition grew, the claimant asks once its own node
+  stored the key so that record and the ones behind it can continue. Then the claimant tells the
+  holder to **forget** the key. In an ordinary claim, this also protects the key when the claimant's
+  server is lost for good right after the move. A graph node that has a key's state already keeps
+  it as well when only the server of the key's parametrizer partition is lost: the partition takes
+  the key over again from its former partition. An older record waiting at the holder can continue
+  once that holder stores the removal locally. Settling the claim waits until the holder and its
+  assigned replicas have stored it, so a promoted replica never resumes an outdated copy that
+  nobody asks for any more. A settled forget offers the removal to processor and relay replicas
+  promptly, even when the holder already removed the key locally; an older record's local-only
+  forget starts a separate settlement request or waits for the regular snapshot. A parametrizer
+  partition publishes its saved branch list. It answers the waiting record after that publication;
+  the final forget runs one at a time in the background, so a holder replica that cannot confirm
+  removal does not stop other keys from being claimed.
+  A holder that is itself being moved to another node forgets no key until that move is over.
+  If the claimant already has an outdated copy of the key, it first saves the removal of that copy
+  on its own node, then installs the newer copy without waiting for its replica. The former holder
+  still keeps the newer copy until the claimant's replicas can restore it.
+  Release and forget can be repeated. A forget that comes late leaves a key that an older record
+  has brought back to its former unit since.
 - A server deletes the state of a key that it finds in no partition any more. So with `PARTITIONS n`
-  the former partition also keeps a key until every server that may have such state has learned
-  where the key is now. These servers run the units of the key's former and new partition for the
-  graph nodes that keep state per key. While one of them is out of reach, only this last step of the
-  claim waits: the key and its records go on in the new partition, and so do all other keys. The
+  the former partition waits before it forgets a key until every server that may keep its state has
+  confirmed the new partition's table. A server out of reach has confirmed none. Only this last
+  claim step waits: the key and its records go on in the new partition, and so do all other keys. The
   step is taken once the server is back, or once its units run on another server that knows where
   the key is. No time limit ends the wait. Nobody waits for a server that only brings records in,
   runs graph nodes without such state or keeps replicas.
-- With inherited partitions this last step waits only for the servers within reach (and for the
-  claimant's replicas). Older records of a key can still be unread in the Kafka or Pulsar partition
-  it came from, and its former partition takes them only after the step, when they begin a new branch
-  there. Until then everything the same ingestor instance reads after them waits too, which is the
-  whole topic with one instance, the default. So nobody waits there for a server out of reach. When
-  that server is back, it can hear that the key left its former partition before it hears where the
-  key went. It then [asks the partitions' owners](#guarantees-and-failures) and keeps the key's
-  state until they have answered.
+- With inherited partitions the table-confirmation part of this last step waits only for servers
+  within reach. The claim still waits for its claimant and holder replicas. Older records of a key
+  can still be unread in the Kafka or Pulsar partition it came from, and its former partition takes
+  them after its local removal is stored, when they
+  begin a new branch there. Until then everything the same ingestor instance reads after them waits
+  too, which is the whole topic with one instance, the default. So nobody waits there for a server
+  out of reach. When that server is back, it can hear that the key left its former partition before
+  it hears where the key went. It then [asks the partitions' owners](#guarantees-and-failures) and
+  keeps the key's state until they have answered.
 - After a topic grew, older records of a key can still arrive in its former partition while newer ones
   already go to another. Only a record read from a partition after the change — carrying the
   partition's current epoch — decides where the key's branch goes on; the first such record either

@@ -342,6 +342,10 @@ fn an_older_record_meets_the_claim_of_its_key() {
 
         for service in [&current.service, &topic.former] {
             topic.runtime.claim_moved_keys(service, &topic.clock).await;
+            topic
+                .runtime
+                .finish_queued_partition_forgets_for_test(service, &topic.clock)
+                .await;
         }
         let continued = topic
             .hand_over(&current.service, &current.acme)
@@ -420,6 +424,10 @@ fn two_partitions_ask_for_one_branch() {
             topic
                 .runtime
                 .claim_moved_keys(&partition.service, &topic.clock)
+                .await;
+            topic
+                .runtime
+                .finish_queued_partition_forgets_for_test(&partition.service, &topic.clock)
                 .await;
             assert_eq!(
                 topic.goes_on_with(&partition.service).await,

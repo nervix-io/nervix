@@ -4767,7 +4767,8 @@ CREATE SNOWFLAKE CLIENT readings_writer MAX REQUESTS 4
   CONFIG {
     endpoint = 'https://example-test.snowflakecomputing.com',
     database = 'LAB', schema = 'PUBLIC', warehouse = 'COMPUTE_WH', role = 'READINGS_WRITER',
-    token_file = '{{ writer_identity }}/pat',
+    account = 'EXAMPLE-TEST', user = 'DEVICE_WRITER',
+    private_key_file = '{{ writer_identity }}/writer.p8',
     connect_timeout_ms = 5000, status_interval_ms = 250
   }
   EMITTER { timeout_ms = 30000 };
@@ -4789,7 +4790,9 @@ delivered only after Snowflake has confirmed them.
 
 Nervix never creates a table, so create it first. Give the role that the client names only what it
 needs: `USAGE` on the database, the schema and the warehouse, `INSERT` on the table to add rows, and
-`REFERENCES` on the table to read its definition, which lets the role read no data.
+`REFERENCES` on the table to read its definition, which lets the role read no data. An
+administrator owns public-key registration, role grants, secondary roles and inherited rights;
+Nervix never registers keys or changes grants.
 
 ```sql
 CREATE TABLE LAB.PUBLIC."Measurements" ("Device" NUMBER(19, 0), "Value" NUMBER(6, 2));
@@ -4798,44 +4801,64 @@ GRANT USAGE ON DATABASE LAB TO ROLE READINGS_WRITER;
 GRANT USAGE ON SCHEMA LAB.PUBLIC TO ROLE READINGS_WRITER;
 GRANT USAGE ON WAREHOUSE COMPUTE_WH TO ROLE READINGS_WRITER;
 GRANT INSERT, REFERENCES ON TABLE LAB.PUBLIC."Measurements" TO ROLE READINGS_WRITER;
-
-ALTER USER READINGS_SERVICE ADD PROGRAMMATIC ACCESS TOKEN NERVIX_WRITER
-  ROLE_RESTRICTION = 'READINGS_WRITER' DAYS_TO_EXPIRY = 90;
 ```
 
-The client signs in with such a [programmatic access
-token](https://docs.snowflake.com/en/user-guide/programmatic-access-tokens). By default Snowflake
-accepts the token of a service user only if a network policy covers that user, so let the policy
-admit the addresses your Nervix nodes connect from.
+A Snowflake client uses **exactly one** complete sign-in method — never both and never a partial
+combination (including across `ALTER SNOWFLAKE CLIENT`):
 
-Keep `AUTOCOMMIT` at its default, `TRUE`, for that user. [The SQL API needs
+1. **Key-pair JWT (`account`, `user`, `private_key_file`) — recommended for service rotation.**
+   Register the user's RSA public key in Snowflake (`ALTER USER DEVICE_WRITER SET RSA_PUBLIC_KEY = '...'`)
+   and mount the matching **unencrypted PKCS#8 PEM** (`-----BEGIN PRIVATE KEY-----`) RSA private key
+   of at least **2048 bits** (at most 16 KiB) inside the resource named by `MOUNT`. Encrypted PEMs,
+   PKCS#1 `RSA PRIVATE KEY` blocks, non-RSA keys and keys below 2048 bits are refused offline.
+   `account` must be an explicit Snowflake account identifier independent of `endpoint` (so private
+   and local origins work): `ORG-ACCOUNT`, `ORG.ACCOUNT` (normalized to uppercase `ORG-ACCOUNT`),
+   or a bare account locator — URLs, hostnames, region suffixes and cloud suffixes are refused.
+   `user` is normalized to uppercase ASCII without periods, spaces or quotes. Nervix signs a fresh
+   short-lived `RS256` JWT on demand for every HTTP call (60-second validity, bounded by Snowflake's
+   one-hour maximum) from the node UTC clock, sending `Authorization: Bearer <jwt>` and
+   `X-Snowflake-Authorization-Token-Type: KEYPAIR_JWT`. No background timer runs, generated tokens
+   are never persisted, and key material is cleared on drop. On failure, Nervix never falls back to
+   another authentication method.
+2. **Programmatic access token (`token_file`).**
+   Issue a [programmatic access
+   token](https://docs.snowflake.com/en/user-guide/programmatic-access-tokens) restricted to the
+   emitter's role (`ALTER USER READINGS_SERVICE ADD PROGRAMMATIC ACCESS TOKEN NERVIX_WRITER
+   ROLE_RESTRICTION = 'READINGS_WRITER' DAYS_TO_EXPIRY = 90;`), save the token alone as one line of
+   visible ASCII characters (at most 8 KiB, with or without a trailing newline), and mount it via
+   `token_file = '{{ writer_identity }}/pat'`. By default Snowflake accepts a service user's token
+   only if a network policy admits the addresses your Nervix nodes connect from.
+
+Keep `AUTOCOMMIT` at its default, `TRUE`, for the client's user. [The SQL API needs
 it](https://docs.snowflake.com/en/developer-guide/sql-api/intro): with `FALSE`, Snowflake keeps the
 rows of an insert only once they are committed, and the emitter sends no `COMMIT`. If your account
 turns the setting off, turn it on for this user with
-`ALTER USER READINGS_SERVICE SET AUTOCOMMIT = TRUE;`.
+`ALTER USER DEVICE_WRITER SET AUTOCOMMIT = TRUE;`.
 
-Save the token's secret alone in a file: one line of visible ASCII characters, at most 8 KiB, with
-or without a line break at its end. Upload the file as part of a resource. `token_file` must name a
-file in the resource the client itself mounts with `MOUNT`, so the token always comes from the
-resource version the client is pinned to. A statement cannot hold the token itself.
+Both `private_key_file` and `token_file` must name a file in the resource the client itself mounts
+with `MOUNT`, so credentials always come from the resource version the client is pinned to. A
+statement never embeds inline private key bytes or token text.
 
-A token expires after 15 days unless its creator sets another term, and Snowflake refuses it from
-then on. Replace it before that:
+Rotate a signing key (or an expiring token) without interrupting a pending write:
 
-1. Rotate the token in Snowflake. By default the old secret stays valid for another 24 hours.
-2. Upload the new secret as a new version of the resource.
-3. Bind that version: `REBIND RESOURCE writer_identity TO VERSION 2 FOR CLIENT readings_writer;`
+1. Register the next public key in Snowflake alongside the current one (`ALTER USER DEVICE_WRITER SET RSA_PUBLIC_KEY_2 = '...'`), or rotate the access token while both secrets remain valid.
+2. Upload the new credential file as a new version of the resource.
+3. Rebind the client: `REBIND RESOURCE writer_identity TO VERSION 2 FOR CLIENT readings_writer;`
+4. Once `REBIND RESOURCE` returns, retire the previous public key (`UNSET RSA_PUBLIC_KEY` / swap to `RSA_PUBLIC_KEY`) or revoke the old token in Snowflake.
 
-Nervix checks the new files before it switches, and goes on with the old ones if they cannot be
-used. The switch pauses the domain for a moment: the emitter first writes the rows it holds, still
-with the old token. If Snowflake already refuses that token while rows are waiting, the emitter
-cannot write them, and the rebind fails and changes nothing. In that case `STOP` the domain, rebind,
-and `START` it again. A source that waits for acknowledgements sends the unwritten rows once more.
+Nervix checks the new files offline before it switches, and leaves the prior client untouched if
+they cannot be used. The rebind pauses the domain briefly so pending writes drain cleanly under
+their captured settings without changing their request ID, statement body or destination. If
+Snowflake already refuses the old credential, a grant is missing, or the node clock is skewed while
+rows are waiting, the rows are preserved and the emitter exposes the safe typed refusal cause;
+after repairing the grant/clock or stopping, rebinding and starting the domain, the emitter
+recovers and writes the rows.
 
-The client sends the token only to its own `endpoint` and follows no redirect. Inspection shows
-`token_file` as `********`, and no log, error or metric holds the token. A
-[backup](backup-and-restore.md) that includes resources does hold it, so protect such an archive
-like the token itself.
+The client sends credentials only to its own `endpoint` and follows no redirect. Inspection shows
+`private_key_file` and `token_file` as `********`, and no log, error, metric or console response
+holds the private key, token or generated JWT. A [backup](backup-and-restore.md#protecting-secret-material-in-archives)
+that includes resources contains the uploaded credential files, so protect such archives like the
+signing key itself.
 
 #### Snowflake client settings
 
