@@ -158,6 +158,7 @@ impl<'a> ConfiguredQuery<'a> {
             | ChoiceTarget::EmitterClickHouseTableReference
             | ChoiceTarget::EmitterBigQueryTableReference
             | ChoiceTarget::EmitterElasticsearchIndexReference
+            | ChoiceTarget::EmitterElasticsearchDataStreamReference
             | ChoiceTarget::EmitterPostgresTableReference
             | ChoiceTarget::EmitterMySqlTableReference
             | ChoiceTarget::EmitterMongoDbCollectionReference

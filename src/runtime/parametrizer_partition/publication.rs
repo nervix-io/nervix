@@ -385,21 +385,31 @@ impl FollowerNews for Runtime {
         };
         match dispatcher.request(follower, news).await {
             Ok(response) => response.result,
-            Err(error) => {
-                let failure = match error.current_context() {
-                    nervix_interconnect::RequestError::TargetLeft { .. }
-                    | nervix_interconnect::RequestError::ShuttingDown { .. } => {
-                        RemoteOperationFailure::unavailable(subject)
-                    }
-                    nervix_interconnect::RequestError::RemoteRejected { failure, .. }
-                        if failure.later_send_may_avoid() =>
-                    {
-                        RemoteOperationFailure::not_ready(subject)
-                    }
-                    _ => RemoteOperationFailure::failed(subject, format!("{error:#}")),
-                };
-                Err(BranchExchangeRefusal::Operation(failure))
-            }
+            Err(error) => match error.current_context() {
+                // A restarting peer opens its interconnect before initial parameter discovery and
+                // handler registration, so it runs no graph yet and holds no stale branch view.
+                // Treating it as without graphs keeps healthy owners' activity reports from
+                // stalling during the restart while maintenance and the next change still bring it
+                // the complete table once it runs graphs.
+                nervix_interconnect::RequestError::RemoteRejected {
+                    failure: nervix_interconnect::RemoteRequestFailure::HandlerNotRegistered,
+                    ..
+                } => Err(BranchExchangeRefusal::RunsNoGraph),
+                nervix_interconnect::RequestError::TargetLeft { .. }
+                | nervix_interconnect::RequestError::ShuttingDown { .. } => Err(
+                    BranchExchangeRefusal::Operation(RemoteOperationFailure::unavailable(subject)),
+                ),
+                nervix_interconnect::RequestError::RemoteRejected { failure, .. }
+                    if failure.later_send_may_avoid() =>
+                {
+                    Err(BranchExchangeRefusal::Operation(
+                        RemoteOperationFailure::not_ready(subject),
+                    ))
+                }
+                _ => Err(BranchExchangeRefusal::Operation(
+                    RemoteOperationFailure::failed(subject, format!("{error:#}")),
+                )),
+            },
         }
     }
 }

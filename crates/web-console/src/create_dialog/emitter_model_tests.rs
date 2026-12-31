@@ -136,6 +136,15 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
                 .unwrap_or_default();
             draft.values = mappings(&value.values);
         }
+        EmitterEntity::Elasticsearch(ElasticsearchEmitter::DataStream(value)) => {
+            draft.locator = value.stream.to_string();
+            draft.document_id = value
+                .document_id
+                .as_ref()
+                .map(|id| expression(id.expression()))
+                .unwrap_or_default();
+            draft.values = mappings(&value.values);
+        }
         EmitterEntity::Postgres(PostgresEmitter::Table(value)) => {
             draft.locator = value.table.to_string();
             draft.values = mappings(&value.values);

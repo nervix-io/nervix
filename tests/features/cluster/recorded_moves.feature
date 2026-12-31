@@ -375,7 +375,7 @@ Feature: Recorded moves of runtime units
     # The units run on node-1, and node-3 leads and runs the move.
     When leadership is transferred to node "node-3"
     Then node "node-3" eventually observes a stable leader
-    And these Plexus commands are executed on the leader node
+    When these Plexus commands are executed on the leader node
       """
       SHOW CLUSTER STATUS;
       """

@@ -23,21 +23,21 @@ use super::{
 };
 use crate::{
     BigQueryEmitter, ClickHouseEmitter, ClientProducerIngestor, ElasticsearchEmitter,
-    ElasticsearchIndexEmitter, EmitterEntity, EmitterEntityKind, EmitterReference, HttpEmitter,
-    HttpEndpointIngestor, HttpIngestor, HttpRequestHeader, HttpRequestHeaderValue,
-    HttpRequestIngestor, IcebergCatalog, IcebergEmitter, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorEntity, IngestorEntityBody, IngestorEntityKind,
-    IngestorEntityModel, IngestorInput, KafkaEmitter, KafkaIngestor, KafkaOffsetMode,
-    KafkaTopicIngestor, LocatorDeclaration, MongoDbEmitter, MqttEmitter, MqttIngestor,
-    MqttTopicIngestor, MySqlEmitter, NatsEmitter, NatsIngestor, NatsStreamIngestor,
-    NatsSubjectIngestor, OptionDeclaration, OptionPresence, OtelEmitter, OtelMetric,
-    OtelMetricKind, OtelScope, PostgresEmitter, PrometheusEmitter, PrometheusExpositionEmitter,
-    PrometheusIngestor, PrometheusQueryIngestor, PulsarEmitter, PulsarIngestor, PulsarSubscription,
-    PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarTopicIngestor, RabbitMqEmitter,
-    RabbitMqIngestor, RabbitMqQueueIngestor, RedisEmitter, RedisIngestor, RedisPubSubIngestor,
-    SentryEmitter, SnowflakeEmitter, SqsEmitter, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
-    SyslogListenerIngestor, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor,
-    WebsocketsIngestor, WebsocketsUpgradeHeader, ZeroMqIngestor, ZeroMqPullIngestor,
+    EmitterEntity, EmitterEntityKind, EmitterReference, HttpEmitter, HttpEndpointIngestor,
+    HttpIngestor, HttpRequestHeader, HttpRequestHeaderValue, HttpRequestIngestor, IcebergCatalog,
+    IcebergEmitter, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntity,
+    IngestorEntityBody, IngestorEntityKind, IngestorEntityModel, IngestorInput, KafkaEmitter,
+    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, LocatorDeclaration, MongoDbEmitter,
+    MqttEmitter, MqttIngestor, MqttTopicIngestor, MySqlEmitter, NatsEmitter, NatsIngestor,
+    NatsStreamIngestor, NatsSubjectIngestor, OptionDeclaration, OptionPresence, OtelEmitter,
+    OtelMetric, OtelMetricKind, OtelScope, PostgresEmitter, PrometheusEmitter,
+    PrometheusExpositionEmitter, PrometheusIngestor, PrometheusQueryIngestor, PulsarEmitter,
+    PulsarIngestor, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
+    PulsarTopicIngestor, RabbitMqEmitter, RabbitMqIngestor, RabbitMqQueueIngestor, RedisEmitter,
+    RedisIngestor, RedisPubSubIngestor, SentryEmitter, SnowflakeEmitter, SqsEmitter, SqsIngestor,
+    SqsQueueIngestor, SyslogIngestor, SyslogListenerIngestor, WebsocketsConnectionIngestor,
+    WebsocketsEndpointIngestor, WebsocketsIngestor, WebsocketsUpgradeHeader, ZeroMqIngestor,
+    ZeroMqPullIngestor,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -743,9 +743,7 @@ impl EmitterEntity {
             Self::BigQuery(BigQueryEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str())
             }
-            Self::Elasticsearch(ElasticsearchEmitter::Index(entity)) => {
-                presentation.elasticsearch_index_options(entity)?;
-            }
+            Self::Elasticsearch(entity) => presentation.elasticsearch_options(entity)?,
             Self::Postgres(PostgresEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str());
                 presentation.conflict = entity.conflict_action.conflict_clause();
@@ -807,17 +805,25 @@ impl RabbitMqEmitter {
 }
 
 impl EntityPresentation {
-    fn elasticsearch_index_options(
+    fn elasticsearch_options(
         &mut self,
-        entity: &ElasticsearchIndexEmitter,
+        emitter: &ElasticsearchEmitter,
     ) -> error_stack::Result<(), CanonicalPlexusError> {
-        self.external_locator(entity.index.as_str());
+        let (locator, document_id) = match emitter {
+            ElasticsearchEmitter::Index(entity) => {
+                (entity.index.as_str(), entity.document_id.as_ref())
+            }
+            ElasticsearchEmitter::DataStream(entity) => {
+                (entity.stream.as_str(), entity.document_id.as_ref())
+            }
+        };
+        self.external_locator(locator);
         let provisioned = self.declaration("PROVISIONED");
         self.options.insert(
             provisioned.keywords,
             PresentedOption::WrittenInFull(provisioned.keywords.to_owned()),
         );
-        let document_id = match &entity.document_id {
+        let document_id = match document_id {
             Some(id) => Some(expression_to_plexus(id.expression())?),
             None => None,
         };
