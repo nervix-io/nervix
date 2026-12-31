@@ -324,6 +324,15 @@ impl IngestMetadataProjection {
 )]
 const RESERVED_VALUE_BYTES: usize = 0;
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a growing metadata builder starts empty and allocates memory only as rows arrive"
+    )
+)]
+const GROWING_ROW_CAPACITY: usize = 0;
+
 /// The Arrow builder of one read metadata field, of the field's declared type.
 enum IngestMetadataColumnBuilder {
     String(StringBuilder),
@@ -397,16 +406,56 @@ impl IngestMetadataColumnBuilder {
 
     fn finish(&mut self) -> ArrayRef {
         match self {
-            Self::String(builder) => StdArc::new(builder.finish()),
-            Self::Bytes(builder) => StdArc::new(builder.finish()),
-            Self::Bool(builder) => StdArc::new(builder.finish()),
-            Self::U8(builder) => StdArc::new(builder.finish()),
-            Self::U16(builder) => StdArc::new(builder.finish()),
-            Self::U32(builder) => StdArc::new(builder.finish()),
-            Self::I32(builder) => StdArc::new(builder.finish()),
-            Self::I64(builder) => StdArc::new(builder.finish()),
-            Self::U64(builder) => StdArc::new(builder.finish()),
-            Self::Datetime(builder) => StdArc::new(builder.finish().with_timezone("+00:00")),
+            Self::String(builder) => {
+                let mut array = builder.finish();
+                array.shrink_to_fit();
+                StdArc::new(array)
+            }
+            Self::Bytes(builder) => {
+                let mut array = builder.finish();
+                array.shrink_to_fit();
+                StdArc::new(array)
+            }
+            Self::Bool(builder) => {
+                let mut array = builder.finish();
+                array.shrink_to_fit();
+                StdArc::new(array)
+            }
+            Self::U8(builder) => {
+                let mut array = builder.finish();
+                array.shrink_to_fit();
+                StdArc::new(array)
+            }
+            Self::U16(builder) => {
+                let mut array = builder.finish();
+                array.shrink_to_fit();
+                StdArc::new(array)
+            }
+            Self::U32(builder) => {
+                let mut array = builder.finish();
+                array.shrink_to_fit();
+                StdArc::new(array)
+            }
+            Self::I32(builder) => {
+                let mut array = builder.finish();
+                array.shrink_to_fit();
+                StdArc::new(array)
+            }
+            Self::I64(builder) => {
+                let mut array = builder.finish();
+                array.shrink_to_fit();
+                StdArc::new(array)
+            }
+            Self::U64(builder) => {
+                let mut array = builder.finish();
+                array.shrink_to_fit();
+                StdArc::new(array)
+            }
+            Self::Datetime(builder) => {
+                let mut array = builder.finish().with_timezone("+00:00");
+                array.shrink_to_fit();
+                StdArc::new(array)
+            }
         }
     }
 }
@@ -756,11 +805,24 @@ impl IngestMetadataBuilders {
         Self {
             projection,
             columns,
-            header_names: ListBuilder::new(StringBuilder::new()).with_field(item_field()),
-            header_values: ListBuilder::new(StringBuilder::new()).with_field(item_field()),
+            header_names: ListBuilder::with_capacity(
+                StringBuilder::with_capacity(GROWING_ROW_CAPACITY, RESERVED_VALUE_BYTES),
+                GROWING_ROW_CAPACITY,
+            )
+            .with_field(item_field()),
+            header_values: ListBuilder::with_capacity(
+                StringBuilder::with_capacity(GROWING_ROW_CAPACITY, RESERVED_VALUE_BYTES),
+                GROWING_ROW_CAPACITY,
+            )
+            .with_field(item_field()),
             rows: 0,
             refusals: BTreeMap::new(),
         }
+    }
+
+    /// Opens a builder set whose columns start empty and grow as rows arrive.
+    pub(super) fn growing(projection: Arc<IngestMetadataProjection>) -> Self {
+        Self::new(projection, GROWING_ROW_CAPACITY)
     }
 
     // Keep Arrow's builder machinery behind this boundary. Inlining it into the ingestor collector
@@ -832,8 +894,12 @@ impl IngestMetadataBuilders {
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )
         .change_context(IngestMetadataError::BuildIntegrationColumns)?;
-        let header_names: ArrayRef = StdArc::new(self.header_names.finish());
-        let header_values: ArrayRef = StdArc::new(self.header_values.finish());
+        let mut header_names = self.header_names.finish();
+        header_names.shrink_to_fit();
+        let header_names: ArrayRef = StdArc::new(header_names);
+        let mut header_values = self.header_values.finish();
+        header_values.shrink_to_fit();
+        let header_values: ArrayRef = StdArc::new(header_values);
         let refusals = std::mem::take(&mut self.refusals);
         if header_names.len() != rows || header_values.len() != rows {
             return Err(Report::new(IngestMetadataError::HeaderRowCountMismatch {
@@ -1536,7 +1602,7 @@ mod tests {
         let topic = "metering_events";
         let headers = TestIngestHeaders(&[("route", "primary")]);
         let codec = metering_value_codec();
-        let mut group = PendingIngestGroup::new(reading_all_metadata(kafka_declared()), 8);
+        let mut group = PendingIngestGroup::new(reading_all_metadata(kafka_declared()));
 
         INGEST_METADATA_BUILDER_SETS_OPENED.with(|count| count.set(0));
         INGEST_METADATA_COLUMN_SETS_BUILT.with(|count| count.set(0));
@@ -2012,6 +2078,27 @@ mod tests {
             .await
             .expect("top FILTER WHERE must execute")
             .is_some()
+        );
+    }
+
+    #[test]
+    fn growing_metadata_builders_keep_compact_buffers_for_small_groups_without_headers() {
+        let mut builders = IngestMetadataBuilders::growing(reading_all_metadata(kafka_declared()));
+        let metadata = kafka_metadata("orders", 1, 42);
+        builders
+            .append(&row(&metadata, &NoIngestHeaders), None)
+            .expect("one metadata row must append");
+        let finished = builders.finish().expect("metadata builders must finish");
+
+        let mut backings = crate::runtime_schema::ArrowBackings::default();
+        backings.include_batch(&finished.columns.integration_fields);
+        backings.include_column(&finished.columns.header_names);
+        backings.include_column(&finished.columns.header_values);
+        let allocated = backings.bytes();
+        assert!(
+            allocated < 512,
+            "a single-row metadata batch without headers must not retain 1,024-row columns or \
+             default 10 KiB header buffers: allocated={allocated}"
         );
     }
 }

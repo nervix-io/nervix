@@ -894,12 +894,18 @@ impl CompiledSchema {
             builders: self
                 .fields
                 .iter()
-                .map(|field| make_builder(&field.ty.arrow_data_type(), capacity))
+                .map(|field| make_column_builder(&field.ty.arrow_data_type(), capacity))
                 .collect(),
             keep: Vec::with_capacity(capacity),
             abandoned: 0,
             next_column: 0,
         }
+    }
+
+    /// Opens one builder that starts empty and grows as rows arrive, for groups whose final row
+    /// count is not known upfront.
+    pub(crate) fn growing_batch_builder(&self) -> RuntimeRecordBatchBuilder {
+        self.batch_builder(GROWING_ROW_CAPACITY)
     }
 
     #[cfg(test)]
@@ -960,6 +966,96 @@ impl CompiledSchema {
         }
         Ok(())
     }
+}
+
+/// A text or binary value is as long as its message makes it, so column builders start without
+/// preallocated value bytes and grow only as decoded bytes arrive.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a text or byte value is as long as its message makes it, so a builder opens \
+                  without preallocated value bytes"
+    )
+)]
+const RESERVED_VALUE_BYTES: usize = 0;
+
+/// Initial row capacity for a builder that grows on demand as rows arrive up to a declared bound.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a growing builder starts empty and allocates memory only as rows arrive"
+    )
+)]
+const GROWING_ROW_CAPACITY: usize = 0;
+
+/// Opens one Arrow array builder for `data_type` with initial row capacity `capacity`.
+///
+/// Unlike [`arrow_array::builder::make_builder`], `Utf8` and `Binary` builders open with zero
+/// preallocated value bytes so small and empty batches do not retain Arrow's 1,024-byte default.
+fn make_column_builder(data_type: &ArrowDataType, capacity: usize) -> Box<dyn ArrayBuilder> {
+    match data_type {
+        ArrowDataType::UInt8 => Box::new(UInt8Builder::with_capacity(capacity)),
+        ArrowDataType::Int8 => Box::new(Int8Builder::with_capacity(capacity)),
+        ArrowDataType::UInt16 => Box::new(UInt16Builder::with_capacity(capacity)),
+        ArrowDataType::Int16 => Box::new(Int16Builder::with_capacity(capacity)),
+        ArrowDataType::UInt32 => Box::new(UInt32Builder::with_capacity(capacity)),
+        ArrowDataType::Int32 => Box::new(Int32Builder::with_capacity(capacity)),
+        ArrowDataType::UInt64 => Box::new(UInt64Builder::with_capacity(capacity)),
+        ArrowDataType::Int64 => Box::new(Int64Builder::with_capacity(capacity)),
+        ArrowDataType::Float32 => Box::new(Float32Builder::with_capacity(capacity)),
+        ArrowDataType::Float64 => Box::new(Float64Builder::with_capacity(capacity)),
+        ArrowDataType::Boolean => Box::new(BooleanBuilder::with_capacity(capacity)),
+        ArrowDataType::Utf8 => {
+            Box::new(StringBuilder::with_capacity(capacity, RESERVED_VALUE_BYTES))
+        }
+        ArrowDataType::Binary => {
+            Box::new(BinaryBuilder::with_capacity(capacity, RESERVED_VALUE_BYTES))
+        }
+        ArrowDataType::Timestamp(ArrowTimeUnit::Nanosecond, timezone) => Box::new(
+            TimestampNanosecondBuilder::with_capacity(capacity).with_data_type(
+                ArrowDataType::Timestamp(ArrowTimeUnit::Nanosecond, timezone.clone()),
+            ),
+        ),
+        ArrowDataType::Duration(ArrowTimeUnit::Nanosecond) => {
+            Box::new(DurationNanosecondBuilder::with_capacity(capacity))
+        }
+        ArrowDataType::Decimal128(precision, scale) => Box::new(
+            Decimal128Builder::with_capacity(capacity)
+                .with_data_type(ArrowDataType::Decimal128(*precision, *scale)),
+        ),
+        ArrowDataType::Decimal256(precision, scale) => Box::new(
+            Decimal256Builder::with_capacity(capacity)
+                .with_data_type(ArrowDataType::Decimal256(*precision, *scale)),
+        ),
+        ArrowDataType::List(field) => {
+            let values = make_column_builder(field.data_type(), capacity);
+            Box::new(ListBuilder::with_capacity(values, capacity).with_field(field.clone()))
+        }
+        ArrowDataType::FixedSizeList(field, size) => {
+            let element_count = usize::try_from(*size)
+                .assured("a compiled schema's fixed-size list length is non-negative");
+            let element_capacity = capacity
+                .checked_mul(element_count)
+                .assured("a batch builder's fixed-size list capacity fits usize");
+            let values = make_column_builder(field.data_type(), element_capacity);
+            Box::new(
+                FixedSizeListBuilder::with_capacity(values, *size, capacity)
+                    .with_field(field.clone()),
+            )
+        }
+        _ => make_builder(data_type, capacity),
+    }
+}
+
+/// Releases unused growth capacity on a freshly built, exclusively owned column array.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "Arrow arrays shrink their own exclusively owned buffers")
+)]
+fn shrink_column(column: &mut ArrayRef) {
+    column.shrink_to_fit();
 }
 
 #[cfg(test)]
@@ -2501,7 +2597,7 @@ impl RuntimeRecordBatchBuilder {
             .iter_mut()
             .map(|builder| builder.finish())
             .collect::<Vec<_>>();
-        let columns = if self.abandoned == 0 {
+        let mut columns = if self.abandoned == 0 {
             columns
         } else {
             // An abandoned row was closed with nulls so the columns stayed whole. Dropping it here
@@ -2515,6 +2611,9 @@ impl RuntimeRecordBatchBuilder {
                     RuntimeSchemaError::arrow(RuntimeSchemaOperation::DropAbandonedRows, source)
                 })?
         };
+        for column in &mut columns {
+            shrink_column(column);
+        }
         let batch = if columns.is_empty() {
             RecordBatch::try_new_with_options(
                 self.schema.clone(),

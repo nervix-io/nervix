@@ -987,7 +987,7 @@ impl Runtime {
     ) -> EndpointRequestOutcome {
         let intake = &graph.intake;
         let context = &intake.context;
-        let mut collector = intake.collector(self, context.output_routes.metadata.clone(), 1);
+        let mut collector = intake.collector(self, context.output_routes.metadata.clone());
         let (root, completion) = context.handles.tracked_root();
         let mut root = PayloadRoot::new(root);
         // The listener reserved the body as new work from a source before it read it, and holds
@@ -1116,9 +1116,9 @@ impl Runtime {
     ) -> EndpointNoAckIntake {
         let intake = &graph.intake;
         let context = &intake.context;
-        // One request's builders are sized for the single payload this intake decodes; a payload
-        // that unfolds into several messages grows them.
-        let mut collector = intake.collector(self, context.output_routes.metadata.clone(), 1);
+        // The collector grows its builders as rows arrive, whether one payload yields one message
+        // or unfolds into several.
+        let mut collector = intake.collector(self, context.output_routes.metadata.clone());
         // The listener reserved the message as new work from a source before it read it, and
         // holds that room until the message is answered: its decoding is accepted work.
         let mut decoding = BatchDecoding::new(

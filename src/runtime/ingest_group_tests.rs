@@ -259,7 +259,6 @@ async fn a_batch_hands_on_the_bytes_of_the_value_its_codec_refused() {
     let new_collector = || {
         IngestRouteCollector::new(
             IngestMetadataProjection::none(),
-            8,
             grouped_event_ingestor_metrics(),
             nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
         )
@@ -388,7 +387,6 @@ fn parametrized_input(tenant: &str, value: i64) -> RelayRecordBatch {
 fn routed_interleaved_keys_keep_the_two_a_records_in_one_branch_batch() {
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -423,7 +421,6 @@ fn routed_interleaved_keys_keep_the_two_a_records_in_one_branch_batch() {
 fn interleaved_output_relays_keep_a_consecutive_run_for_each_relay() {
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -464,7 +461,6 @@ async fn ingest_group_builds_one_record_column_set_for_all_of_its_messages() {
     let codec = grouped_event_codec();
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -522,7 +518,6 @@ async fn ingest_group_accepts_exactly_the_runs_it_decoded() {
     let codec = grouped_event_codec();
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        3,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -584,7 +579,6 @@ async fn a_batch_keeps_decoding_after_its_codec_refuses_a_payload() {
     let codec = grouped_event_codec();
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -646,7 +640,6 @@ async fn a_batch_the_node_cannot_unfold_now_waits_for_a_data_path_permit() {
     let codec = unfolding_event_codec(".");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -690,7 +683,6 @@ async fn ingest_group_gives_every_unfolded_message_its_payload_metadata_and_an_a
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        1,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -825,7 +817,6 @@ async fn a_payload_decoded_whole_appends_every_value_or_fails_at_the_value_it_ca
 fn decoding_collector() -> IngestRouteCollector {
     IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     )
@@ -970,7 +961,6 @@ async fn a_payload_that_fills_its_group_goes_on_into_the_next_one() {
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        2,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1029,7 +1019,6 @@ async fn a_payload_that_unfolds_into_no_messages_leaves_no_run() {
     let codec = unfolding_event_codec(".[] | select(.keep)");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        1,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1063,7 +1052,6 @@ async fn ingest_group_keeps_the_messages_before_a_failure_part_way_through_a_pay
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1126,7 +1114,6 @@ async fn ingest_group_releases_the_rows_a_rejected_payload_abandoned_in_an_empty
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1171,7 +1158,7 @@ fn pending_ingest_group_accepts_exactly_the_rows_it_decoded() {
     let headers = NoIngestHeaders;
     let no_metadata = nervix_connector::NoIngestMetadata(0);
     let ingested_at = Timestamp::from_unix_nanos(1);
-    let mut pending = PendingIngestGroup::new(IngestMetadataProjection::none(), 1);
+    let mut pending = PendingIngestGroup::new(IngestMetadataProjection::none());
 
     let undecoded = expect_failure(
         pending.accept_runs(
@@ -1195,7 +1182,7 @@ fn pending_ingest_group_accepts_exactly_the_rows_it_decoded() {
 
 #[test]
 fn pending_ingest_group_reports_structural_close_errors() {
-    let mut timestamp_mismatch = PendingIngestGroup::new(IngestMetadataProjection::none(), 1);
+    let mut timestamp_mismatch = PendingIngestGroup::new(IngestMetadataProjection::none());
     timestamp_mismatch.acks.push(AckSet::empty());
     let timestamp_error = expect_failure(
         timestamp_mismatch.into_rows(),
@@ -1210,7 +1197,7 @@ fn pending_ingest_group_reports_structural_close_errors() {
     ));
 
     let missing_metadata = expect_failure(
-        PendingIngestGroup::new(IngestMetadataProjection::none(), 1).into_rows(),
+        PendingIngestGroup::new(IngestMetadataProjection::none()).into_rows(),
         "a closed group must have opened metadata builders",
     );
     assert!(matches!(
@@ -1218,7 +1205,7 @@ fn pending_ingest_group_reports_structural_close_errors() {
         IngestGroupError::MissingMetadataBuilders
     ));
 
-    let mut missing_records = PendingIngestGroup::new(IngestMetadataProjection::none(), 1);
+    let mut missing_records = PendingIngestGroup::new(IngestMetadataProjection::none());
     missing_records.metadata = Some(IngestMetadataBuilders::new(
         IngestMetadataProjection::none(),
         1,
@@ -1232,7 +1219,7 @@ fn pending_ingest_group_reports_structural_close_errors() {
         IngestGroupError::MissingRecordBuilder
     ));
 
-    let mut metadata_mismatch = PendingIngestGroup::new(IngestMetadataProjection::none(), 1);
+    let mut metadata_mismatch = PendingIngestGroup::new(IngestMetadataProjection::none());
     let mut metadata = IngestMetadataBuilders::new(IngestMetadataProjection::none(), 1);
     metadata
         .append(
@@ -1253,7 +1240,7 @@ fn pending_ingest_group_reports_structural_close_errors() {
         }
     ));
 
-    let mut decoded_mismatch = PendingIngestGroup::new(IngestMetadataProjection::none(), 1);
+    let mut decoded_mismatch = PendingIngestGroup::new(IngestMetadataProjection::none());
     let mut metadata = IngestMetadataBuilders::new(IngestMetadataProjection::none(), 1);
     metadata
         .append(
@@ -1348,7 +1335,6 @@ async fn ingest_route_collector_reports_identity_and_unaccepted_rows() {
     let codec = grouped_event_codec();
     let mut unaccepted = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        1,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1365,7 +1351,6 @@ async fn ingest_route_collector_reports_identity_and_unaccepted_rows() {
 
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        2,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1436,7 +1421,6 @@ async fn ingest_collector_flush_reports_missing_route_dependencies() {
 
     let mut missing_schema_collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        1,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1471,7 +1455,6 @@ async fn ingest_collector_flush_reports_missing_route_dependencies() {
         }));
     let mut missing_entrypoint_collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        1,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -1522,7 +1505,6 @@ async fn ingest_collector_flush_hands_on_what_it_routed_before_its_open_group_fa
     senders.insert(relay.clone(), entrypoint);
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -2753,7 +2735,6 @@ async fn an_unfolding_payload_runs_behind_the_data_path_semaphore() {
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -2801,7 +2782,6 @@ async fn a_node_without_room_to_unfold_a_payload_holds_it_until_a_permit_frees()
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -2886,7 +2866,6 @@ async fn a_message_whose_read_metadata_value_its_type_cannot_hold_is_refused_bef
     let routing = DomainRoutingSnapshot::default();
     let mut collector = IngestRouteCollector::new(
         projection,
-        2,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
@@ -2960,7 +2939,6 @@ async fn an_open_ingest_group_reports_what_its_builder_holds_until_it_closes() {
     let codec = grouped_event_codec();
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
-        8,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     )
@@ -2988,6 +2966,301 @@ async fn an_open_ingest_group_reports_what_its_builder_holds_until_it_closes() {
         open,
         rows.batch.held_bytes(),
         "the builder reported exactly what its batch carries"
+    );
+}
+
+/// A two-column `(tenant STRING, seq I64)` codec matching the small-group memory reproduction.
+fn tenant_seq_codec() -> Arc<CompiledCodec> {
+    let schema = Arc::new(compile_schema(&CreateSchema {
+        labels: Default::default(),
+        name: named("tenant_seq"),
+        fields: vec![
+            SchemaField {
+                name: named("tenant"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: false,
+            },
+            SchemaField {
+                name: named("seq"),
+                ty: ParseAsType::I64,
+                optional: false,
+                sensitive: false,
+            },
+        ],
+    }));
+    compile_codec(
+        &CreateCodec {
+            labels: Default::default(),
+            name: named("tenant_seq_codec"),
+            wire_format: CodecWireFormat::Json {
+                wire_schema: named("tenant_seq_wire"),
+            },
+            schema: named("tenant_seq"),
+            encoding_rules: Vec::new(),
+        },
+        schema,
+        ResolvedCodecWireFormat::Json(
+            (&CreateWireSchema {
+                labels: Default::default(),
+                name: named("tenant_seq_wire"),
+                strictness: Default::default(),
+                fields: vec![
+                    WireSchemaField {
+                        name: named("tenant"),
+                        ty: JsonType::String,
+                        optional: false,
+                    },
+                    WireSchemaField {
+                        name: named("seq"),
+                        ty: JsonType::Integer,
+                        optional: false,
+                    },
+                ],
+            })
+                .into(),
+        ),
+    )
+    .expect("the tenant-seq codec should compile")
+}
+
+/// Closing many single-message groups with a 1,024-row group bound keeps memory proportional to
+/// their actual rows, and the node total agrees with the ingest line for both open and closed
+/// groups apart from Arrow's alignment and leading-offset overhead.
+#[nervix_primitives::test]
+async fn small_closed_ingest_groups_keep_memory_proportional_to_their_rows() {
+    let runtime = Runtime::default();
+    let memory = runtime.executor().held_memory().clone();
+    let held_report = || {
+        let report = memory.report();
+        (
+            report
+                .bytes_of(nervix_models::HeldMemoryHolder::Ingest)
+                .assured("a report lists every kind of holder"),
+            report.total_bytes,
+        )
+    };
+    let groups = 80_usize;
+    let codec = tenant_seq_codec();
+    let held = IngestHeld::of(runtime.executor());
+    let mut collector = IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    )
+    .held_in(runtime.executor());
+
+    let mut closed_groups = Vec::with_capacity(groups);
+    for seq in 0..groups {
+        let payload = format!(r#"{{"tenant":"tenant-{seq:04}","seq":{seq}}}"#);
+        let (ingest_before, total_before) = held_report();
+        decode_batch(&runtime, &mut collector, &codec, &[payload.as_bytes()]).await;
+        accept_runs(&mut collector, vec![(1, AckSet::empty())])
+            .expect("the decoded payload should be accepted");
+        let (ingest_open, total_open) = held_report();
+        let open_ingest_delta = ingest_open
+            .checked_sub(ingest_before)
+            .expect("opening a group increases the ingest line");
+        let open_total_delta = total_open
+            .checked_sub(total_before)
+            .expect("opening a group increases total held bytes");
+        assert!(open_ingest_delta > 0, "the open group holds one row");
+        assert_eq!(
+            open_total_delta, open_ingest_delta,
+            "an open group's total and ingest line must agree"
+        );
+
+        let (_, rows) = collector
+            .take_pending()
+            .expect("the group must close")
+            .expect("the group holds one row");
+        let guard = held.hold_rows(&rows);
+        let (ingest_closed, total_closed) = held_report();
+        let closed_ingest_delta = ingest_closed
+            .checked_sub(ingest_before)
+            .expect("holding a closed group increases the ingest line");
+        let closed_total_delta = total_closed
+            .checked_sub(total_before)
+            .expect("holding a closed group increases total held bytes");
+        assert!(
+            closed_total_delta <= closed_ingest_delta + 64,
+            "a closed single-row group must not keep 1,024-row buffer capacity: \
+             total_delta={closed_total_delta}, ingest_delta={closed_ingest_delta}"
+        );
+        closed_groups.push((rows, guard));
+    }
+
+    let (ingest_all, total_all) = held_report();
+    assert!(
+        total_all <= ingest_all + u64::try_from(groups).expect("80 fits in u64") * 64,
+        "80 closed single-row groups must keep memory proportional to their rows: \
+         total={total_all}, ingest={ingest_all}"
+    );
+    assert!(
+        total_all < 4_096,
+        "80 small single-row groups should hold only a few kilobytes, not ~1 MiB: \
+         total={total_all}"
+    );
+    drop(closed_groups);
+    assert_eq!(held_report(), (0, 0));
+}
+
+/// A full 1,024-row group agrees between total held memory and the ingest line both while open and
+/// after closing into a claimed batch.
+#[nervix_primitives::test]
+async fn full_ingest_group_agrees_between_total_and_ingest_line() {
+    let runtime = Runtime::default();
+    let memory = runtime.executor().held_memory().clone();
+    let held_report = || {
+        let report = memory.report();
+        (
+            report
+                .bytes_of(nervix_models::HeldMemoryHolder::Ingest)
+                .assured("a report lists every kind of holder"),
+            report.total_bytes,
+        )
+    };
+    let codec = tenant_seq_codec();
+    let held = IngestHeld::of(runtime.executor());
+    let mut collector = IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    )
+    .held_in(runtime.executor());
+
+    let row_count = 1_024_usize;
+    let payloads: Vec<String> = (0..row_count)
+        .map(|seq| format!(r#"{{"tenant":"tenant-{:04}","seq":{seq}}}"#, seq % 64))
+        .collect();
+    let slices: Vec<&[u8]> = payloads.iter().map(String::as_bytes).collect();
+    decode_batch(&runtime, &mut collector, &codec, &slices).await;
+    accept_runs(&mut collector, vec![(row_count, AckSet::empty())])
+        .expect("all 1,024 decoded rows should be accepted");
+
+    let (open_ingest, open_total) = held_report();
+    assert_eq!(open_total, open_ingest);
+    assert!(open_total > 0);
+
+    let (_, rows) = collector
+        .take_pending()
+        .expect("the full group must close")
+        .expect("the full group holds 1,024 rows");
+    assert_eq!(rows.len(), row_count);
+    assert_eq!(open_ingest, rows.batch.held_bytes());
+
+    let guard = held.hold_rows(&rows);
+    let (closed_ingest, closed_total) = held_report();
+    // Closed total counts each claimed allocation once (including the 4-byte leading string offset
+    // and one shared watermark buffer), while the ingest line counts carried batch bytes plus both
+    // watermark columns.
+    assert!(
+        closed_total <= closed_ingest + 64,
+        "a closed full group should not retain extra unused capacity: \
+         closed_total={closed_total}, closed_ingest={closed_ingest}"
+    );
+    assert!(
+        closed_total >= rows.batch.held_bytes(),
+        "claimed total must at least cover the batch's carried bytes"
+    );
+    drop(guard);
+    drop(rows);
+    assert_eq!(held_report(), (0, 0));
+}
+
+/// Multi-type builders (including text, bytes, decimal, boolean, fixed-size arrays, variable lists,
+/// optional nulls, and dropped abandoned rows) shrink down to buffers proportional to their kept
+/// rows instead of retaining Arrow's 1,024-byte string/binary floors or growth slack.
+#[test]
+fn multi_type_small_batch_builder_keeps_compact_buffers() {
+    use std::num::NonZeroU32;
+
+    let schema = compile_schema(&CreateSchema {
+        labels: Default::default(),
+        name: named("multi_type_compact"),
+        fields: vec![
+            SchemaField {
+                name: named("text"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: false,
+            },
+            SchemaField {
+                name: named("raw"),
+                ty: ParseAsType::Bytes,
+                optional: true,
+                sensitive: false,
+            },
+            SchemaField {
+                name: named("flag"),
+                ty: ParseAsType::Bool,
+                optional: false,
+                sensitive: false,
+            },
+            SchemaField {
+                name: named("note"),
+                ty: ParseAsType::String,
+                optional: true,
+                sensitive: false,
+            },
+            SchemaField {
+                name: named("tags"),
+                ty: ParseAsType::Vec {
+                    element: Box::new(ParseAsType::String),
+                },
+                optional: false,
+                sensitive: false,
+            },
+            SchemaField {
+                name: named("embedding"),
+                ty: ParseAsType::Array {
+                    element: Box::new(ParseAsType::F32),
+                    len: NonZeroU32::new(4).expect("4 is non-zero"),
+                },
+                optional: false,
+                sensitive: false,
+            },
+        ],
+    });
+
+    let mut builder = schema.growing_batch_builder();
+    let row_values = [
+        Some(RuntimeValue::String("acme".to_string())),
+        None,
+        Some(RuntimeValue::Bool(true)),
+        None,
+        Some(RuntimeValue::Vec(vec![RuntimeValue::String(
+            "t1".to_string(),
+        )])),
+        Some(RuntimeValue::Array(vec![
+            RuntimeValue::F32(ordered_float::OrderedFloat(1.0)),
+            RuntimeValue::F32(ordered_float::OrderedFloat(2.0)),
+            RuntimeValue::F32(ordered_float::OrderedFloat(3.0)),
+            RuntimeValue::F32(ordered_float::OrderedFloat(4.0)),
+        ])),
+    ];
+    for value in &row_values {
+        builder
+            .append(value.as_ref())
+            .expect("valid value must append");
+    }
+    builder.finish_row().expect("first row must finish");
+    // Start a second row and abandon it to cover the post-filter shrink path too.
+    builder
+        .append(Some(&RuntimeValue::String("discarded".to_string())))
+        .expect("partial row field must append");
+    builder.abandon_row();
+
+    let batch = builder.finish().expect("builder must finish");
+    assert_eq!(batch.batch().num_rows(), 1);
+    let mut backings = crate::runtime_schema::ArrowBackings::default();
+    backings.include_batch(batch.batch());
+    let allocated = backings.bytes();
+    assert!(
+        allocated < 512,
+        "a single-row multi-type batch must not retain 1,024-byte text/binary floors or growth \
+         slack: allocated={allocated}, carried={}",
+        batch.held_bytes()
     );
 }
 
