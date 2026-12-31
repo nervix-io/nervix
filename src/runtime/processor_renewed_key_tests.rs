@@ -25,11 +25,13 @@ use nervix_interconnect::{
     BranchDecisionKind, PartitionCatalogKey, PartitionClaimSubject, PartitionTransitionAnswer,
     PartitionTransitionRequest, ReleasedBranch, ReleasedKey,
 };
+use nervix_primitives::sync::oneshot;
 
 use super::*;
 use crate::runtime::{
     parametrizer_partition::TestBranchPartition,
     partition_key_handover::{EndedHandover, HandoverEnd},
+    state_replication::HeldBy,
     test_fixtures::{
         attach_loopback_cluster, inherited_tenant_key, scheduled_unit_without_reads,
         test_repartitioning_revision,
@@ -271,11 +273,26 @@ impl FormerUnit {
         );
         let forgotten = self
             .unit
-            .answer_claimant(&self.processor, &self.beta, HolderStep::Forget)
+            .answer_claimant(&self.processor, &self.beta, |reply| HolderStep::Forget {
+                confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
+                reply,
+            })
             .await;
+        let stored = forgotten.assured("the unit forgets the branch it gave away");
+        let (response, confirmed) = oneshot::channel();
+        self.processor
+            .commands
+            .send(ProcessorNodeCommand::PartitionForgetReplicated {
+                epoch: self.unit.transition.epoch,
+                revision: stored.revision(),
+                held: HeldBy::Nobody,
+                response,
+            })
+            .await
+            .assured("the holder still runs");
         assert!(
-            forgotten.is_ok(),
-            "the unit forgets the branch it gave away"
+            confirmed.await.assured("the holder still runs"),
+            "a node without replicas confirms its forget"
         );
     }
 
@@ -670,6 +687,7 @@ async fn a_third_partition_cannot_take_or_forget_a_branch_that_belongs_to_the_se
         .answer_partition_transition(PartitionTransitionRequest::Forget {
             subject: third_subject.clone(),
             keys: vec![PartitionCatalogKey::from(&former.beta)],
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
         })
         .await
         .expect("the holder answers the third partition's forget");

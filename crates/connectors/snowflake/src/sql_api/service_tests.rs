@@ -679,3 +679,161 @@ fn reading_an_answer_takes_no_more_than_the_room_for_its_length() {
         );
     }
 }
+
+#[nervix_primitives::test]
+async fn key_pair_signs_fresh_jwt_across_pages_retries_status_and_cancel_even_after_expiry() {
+    use nervix_primitives::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+    let t0_secs: u64 = 1_796_515_200;
+    let server_clock = Arc::new(AtomicU64::new(t0_secs));
+    let client_clock = Arc::new(AtomicI64::new(
+        i64::try_from(t0_secs * 1_000).expect("fits i64"),
+    ));
+
+    let first = vec![cells(&["1", "one"])];
+    let second = vec![cells(&["2", "two"])];
+    let answer = result(&["ID", "NAME"], &first, &[1]);
+    let part = ScriptedReply::json(StatusCode::OK, json!({"data": second}));
+
+    // 1. Submit (running), 2. Status (finished with 1 further part), 3. Further part (after JWT
+    //    from t0 expired!), 4. Cancel, 5. Retry submit after Disconnect and another expiry window.
+    let (account, key_pair) = TestAccount::answering_key_pair(
+        vec![
+            running(),
+            ScriptedReply::json(StatusCode::OK, answer),
+            part,
+            cancelling(),
+            ScriptedReply::Disconnect,
+            running(),
+        ],
+        Arc::clone(&server_clock),
+    )
+    .await;
+    let settings = account.key_pair_settings();
+    let executor = Executor::default();
+    let api = account
+        .api(&settings, &executor)
+        .with_test_clock(Arc::clone(&client_clock));
+    let mut room = room(&executor, INLINE_JOB_BYTES).await;
+    let mut time = AttemptTime::start(settings.timeout());
+
+    // Submit at t0.
+    let news = api
+        .ask::<Table>(&submission(Submission::First), &mut room, &mut time)
+        .await
+        .expect("submit succeeds with valid KEYPAIR_JWT");
+    assert!(matches!(news, StatementNews::Running(_)));
+
+    // Advance 30s -> Status succeeds with fresh JWT.
+    let t1_secs = t0_secs + 30;
+    server_clock.store(t1_secs, Ordering::Relaxed);
+    client_clock.store(
+        i64::try_from(t1_secs * 1_000).expect("i64"),
+        Ordering::Relaxed,
+    );
+    let news = api
+        .ask::<Table>(&StatementQuestion::Status(handle()), &mut room, &mut time)
+        .await
+        .expect("status succeeds with refreshed JWT");
+    let StatementNews::Finished(statement) = news else {
+        panic!("expected finished statement: {news:?}");
+    };
+
+    // Advance 90s past t1 (so both t0 and t1 JWTs are strictly expired!) -> reading further part
+    // signs a fresh valid JWT on demand.
+    let t2_secs = t1_secs + 90;
+    server_clock.store(t2_secs, Ordering::Relaxed);
+    client_clock.store(
+        i64::try_from(t2_secs * 1_000).expect("i64"),
+        Ordering::Relaxed,
+    );
+    let table = api
+        .complete(statement, &mut room, &mut time)
+        .await
+        .expect("further result part signs fresh JWT after previous token expired");
+    assert_eq!(table.0, [first, second].concat());
+
+    // Cancel also signs a fresh KEYPAIR_JWT.
+    let t3_secs = t2_secs + 75;
+    server_clock.store(t3_secs, Ordering::Relaxed);
+    client_clock.store(
+        i64::try_from(t3_secs * 1_000).expect("i64"),
+        Ordering::Relaxed,
+    );
+    let cancelled = api
+        .cancel(&handle(), &mut room, &mut time)
+        .await
+        .expect("cancel succeeds with KEYPAIR_JWT");
+    assert!(matches!(cancelled, CancellationAnswer::Requested));
+
+    // Retry after disconnect and expiry preserves requestId and body while refreshing JWT.
+    let first_attempt = api
+        .ask::<Table>(&submission(Submission::First), &mut room, &mut time)
+        .await
+        .expect_err("disconnect fails attempt");
+    assert_eq!(*first_attempt.current_context(), RequestError::Interrupted);
+
+    let t4_secs = t3_secs + 120;
+    server_clock.store(t4_secs, Ordering::Relaxed);
+    client_clock.store(
+        i64::try_from(t4_secs * 1_000).expect("i64"),
+        Ordering::Relaxed,
+    );
+    let retry_news = api
+        .ask::<Table>(&submission(Submission::Again), &mut room, &mut time)
+        .await
+        .expect("retry succeeds with fresh KEYPAIR_JWT");
+    assert!(matches!(retry_news, StatementNews::Running(_)));
+
+    let requests = account.requests();
+    assert_eq!(requests.len(), 6);
+    let expected_iats = [t0_secs, t1_secs, t2_secs, t3_secs, t3_secs, t4_secs];
+    for (req, expected_iat) in requests.iter().zip(expected_iats) {
+        assert!(req.has_authorization);
+        assert_eq!(req.token_type.as_deref(), Some("KEYPAIR_JWT"));
+        let jwt = req
+            .verified_jwt
+            .as_ref()
+            .expect("independent AWS-LC verifier checked signature");
+        assert_eq!(jwt.algorithm, "RS256");
+        assert_eq!(jwt.subject, "EXAMPLE-TEST.DEVICE_WRITER");
+        assert_eq!(jwt.fingerprint, key_pair.fingerprint);
+        assert_eq!(
+            jwt.issuer,
+            format!("EXAMPLE-TEST.DEVICE_WRITER.SHA256:{}", key_pair.fingerprint)
+        );
+        assert_eq!(jwt.issued_at, expected_iat);
+        assert_eq!(jwt.expires_at, expected_iat + 60);
+    }
+    // Verify retry preserved requestId and body exactly.
+    let sent = "requestId=00000000-0000-0000-0000-000000000007&async=true";
+    assert_eq!(requests[4].query.as_deref(), Some(sent));
+    assert_eq!(requests[5].query, Some(format!("{sent}&retry=true")));
+    assert_eq!(requests[4].body, requests[5].body);
+}
+
+#[nervix_primitives::test]
+async fn key_pair_clock_error_fails_before_sending_without_leaking_secrets() {
+    use nervix_primitives::sync::atomic::{AtomicI64, AtomicU64};
+
+    let server_clock = Arc::new(AtomicU64::new(1_796_515_200));
+    let (account, key_pair) = TestAccount::answering_key_pair(vec![running()], server_clock).await;
+    let settings = account.key_pair_settings();
+    let executor = Executor::default();
+    // Pre-epoch node clock triggers typed local clock failure before any HTTP request is sent.
+    let pre_epoch_clock = Arc::new(AtomicI64::new(-10_000));
+    let api = account
+        .api(&settings, &executor)
+        .with_test_clock(pre_epoch_clock);
+    let mut room = room(&executor, INLINE_JOB_BYTES).await;
+    let mut time = AttemptTime::start(settings.timeout());
+    let err = api
+        .ask::<Table>(&submission(Submission::First), &mut room, &mut time)
+        .await
+        .expect_err("pre-epoch clock must fail signing");
+    assert_eq!(*err.current_context(), RequestError::NotSigned);
+    assert!(account.requests().is_empty());
+    let rendered = format!("{err:#}\n{err:?}");
+    assert!(!rendered.contains(&key_pair.private_key_pem), "{rendered}");
+    assert!(!rendered.contains("BEGIN PRIVATE KEY"), "{rendered}");
+}

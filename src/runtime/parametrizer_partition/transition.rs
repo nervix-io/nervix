@@ -355,15 +355,6 @@ impl OwnerTransition {
         self.inherited_catalog.is_finished()
     }
 
-    #[cfg(test)]
-    pub(super) fn has_finished_catalogs(&self) -> bool {
-        self.inherited_catalog.is_finished()
-            && self
-                .catalogs
-                .values()
-                .all(|catalog| matches!(catalog, ClaimCatalog::Finished { .. }))
-    }
-
     /// Follows a newly applied schedule that keeps this owner. From now on `keepers` may keep state
     /// of the branches, and nobody waits any longer for a node that runs none of their parts.
     pub(super) fn reschedule(&mut self, keepers: Arc<BranchStateKeepers>) {
@@ -457,7 +448,7 @@ impl OwnerTransition {
             asked_for: asked_with.inherited_origin(),
         };
         if self.holdings.gave(asked_with, given) {
-            self.holdings.publish(0, 0);
+            self.holdings.publish_key(asked_with, 0, 0);
             true
         } else {
             false
@@ -531,7 +522,7 @@ impl OwnerTransition {
         if !self.unit.shows_place_here(key) {
             self.holdings
                 .hold_unplaced(key, InheritedCopyStanding::Claimed);
-            self.holdings.publish(0, 0);
+            self.holdings.publish_key(key, 0, 0);
         }
     }
 
@@ -539,6 +530,25 @@ impl OwnerTransition {
     /// their place.
     pub(super) fn withdraw(&mut self, keys: &[BranchKey]) {
         if self.holdings.withdraw(keys) {
+            self.holdings.publish(0, 0);
+        }
+    }
+
+    /// Keep a forgotten key in the published holdings until the saved registry without it reaches
+    /// every replica assigned to this partition.
+    pub(super) fn forgot(&mut self, registry: &BranchRegistry<BranchKey, BranchWasmStates>) {
+        self.holdings
+            .leave_once_replicated(registry.version(), |key| registry.contains_key(key));
+    }
+
+    /// The partition's store no longer names any forgotten key at or before `revision`.
+    pub(super) fn stored_forgets(&self, revision: u64) {
+        self.holdings.observe_stored(revision);
+    }
+
+    /// A saved registry without the forgotten keys reached the partition's assigned replicas.
+    pub(super) fn confirmed_forgets(&mut self, revision: u64) {
+        if self.holdings.observe_replicated(revision) {
             self.holdings.publish(0, 0);
         }
     }
@@ -692,7 +702,11 @@ impl ParametrizerPartition {
             }
         }
         if gave {
-            transition.holdings.publish(0, 0);
+            // Every key comes from this partition's table. Publishing them in one pass also keeps
+            // removals waiting for replica confirmation visible across the continuing transition.
+            transition
+                .holdings
+                .publish_keys(former.table.branches.keys(), 0, 0);
         }
     }
 
@@ -1047,7 +1061,7 @@ impl Runtime {
                 PartitionClaimStep::Release => {
                     PartitionTransitionAnswer::Claim(PartitionClaimOutcome::NotHeld)
                 }
-                PartitionClaimStep::Forget => PartitionTransitionAnswer::Forgotten,
+                PartitionClaimStep::Forget(_) => PartitionTransitionAnswer::Forgotten,
             });
         };
         if transition.unit.epoch != subject.epoch || !owner.may_give(&key, subject.claimant) {
@@ -1079,8 +1093,13 @@ impl Runtime {
                 }
                 Ok(PartitionTransitionAnswer::Claim(outcome))
             }
-            PartitionClaimStep::Forget => {
-                self.forget_moved_key(&service, owner, &key).await?;
+            PartitionClaimStep::Forget(confirmation) => {
+                let forgotten = self.forget_moved_key(&service, owner, &key).await?;
+                drop(installed);
+                if confirmation == nervix_interconnect::PartitionForgetConfirmation::Replicated {
+                    self.confirm_parametrizer_forget(&service, forgotten)
+                        .await?;
+                }
                 Ok(PartitionTransitionAnswer::Forgotten)
             }
         }

@@ -42,7 +42,11 @@ impl Runtime {
             owner.last_save = Some(RegistrySave::Superseded);
             return Ok(RegistrySave::Superseded);
         }
-        if owner.registry.version() <= owner.last_persisted_lsm {
+        let lsm = owner.registry.version();
+        if lsm <= owner.last_persisted_lsm {
+            if let Some(transition) = owner.transition.as_ref() {
+                transition.stored_forgets(lsm);
+            }
             return Ok(RegistrySave::Stored);
         }
         let placement = self.owner_registry_placement(owner)?;
@@ -69,6 +73,9 @@ impl Runtime {
         }
         let placement = self.owner_registry_placement(owner)?;
         if lsm <= owner.last_persisted_lsm && self.publishes_branch_list(&placement, lsm) {
+            if let Some(transition) = owner.transition.as_ref() {
+                transition.stored_forgets(lsm);
+            }
             return Ok(RegistrySave::Stored);
         }
         self.store_partition_registry(owner, placement)
@@ -97,6 +104,9 @@ impl Runtime {
         let saved = match self.persist_branch_lru_snapshot(placement, registry) {
             Ok(()) => {
                 owner.last_persisted_lsm = lsm;
+                if let Some(transition) = owner.transition.as_ref() {
+                    transition.stored_forgets(lsm);
+                }
                 RegistrySave::Stored
             }
             Err(error) => {

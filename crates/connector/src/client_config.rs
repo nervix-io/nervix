@@ -57,6 +57,16 @@ pub enum OfflineClientConfigError {
          line of visible ASCII characters, in at most {limit} bytes"
     )]
     NoAccessToken { key: String, limit: usize },
+    /// The cause beneath says what is wrong with the key file, and nothing repeats what it holds.
+    #[error(
+        "client config key '{key}' names a file that does not hold one unencrypted PKCS#8 PEM RSA \
+         signing key of at least 2048 bits (in at most {limit} bytes): {reason}"
+    )]
+    NoRsaPrivateKey {
+        key: String,
+        limit: usize,
+        reason: &'static str,
+    },
     #[error(
         "client config parameter '{key}' sizes the connection pool; declare POOL SIZE MIN ... MAX \
          ... on the client"

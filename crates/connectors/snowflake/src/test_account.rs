@@ -17,9 +17,13 @@ use nervix_connector_snowflake_declarations::SnowflakeDeclarations;
 use nervix_dns::{DnsConfiguration, DnsResolver, DnsSettings, NameServers};
 use nervix_execution::{DataLimits, ExecutionConfig, Executor};
 use nervix_models::ClientConfigEntry;
+use nervix_primitives::sync::{Arc, atomic::AtomicU64};
 use nervix_test_environment::{
     dns_authority::DnsAuthority,
-    snowflake::{CapturedRequest, ScriptedReply, ScriptedSnowflakeServer},
+    snowflake::{
+        CapturedRequest, ScriptedReply, ScriptedSnowflakeServer, SyntheticRsaKeyPair,
+        generate_synthetic_rsa_key_pair,
+    },
 };
 use serde_json::{Value as Json, json};
 use tempfile::TempDir;
@@ -27,13 +31,16 @@ use ubyte::ByteUnit;
 use url::Url;
 
 use crate::{
-    access_token::AccessToken,
     client::{SNOWFLAKE, SnowflakeClient},
     sql_api::{Endpoint, SqlApi},
 };
 
 /// The token in the mounted file. No message may ever show it.
 pub(crate) const TOKEN: &str = "snowflake-token-of-a-unit-test";
+/// The account identifier used by key-pair unit tests.
+pub(crate) const KEY_PAIR_ACCOUNT: &str = "EXAMPLE-TEST";
+/// The Snowflake login name used by key-pair unit tests.
+pub(crate) const KEY_PAIR_USER: &str = "DEVICE_WRITER";
 /// The statement every scripted answer is about.
 pub(crate) const HANDLE: &str = "01b8f2a1-0000-1111-2222-333344445555";
 /// A name the peer's certificate does not hold and the resolver knows.
@@ -55,11 +62,43 @@ impl TestAccount {
         let peer = ScriptedSnowflakeServer::start(replies)
             .await
             .expect("a loopback port is available");
+        Self::with_peer(peer, None).await
+    }
+
+    /// An account that independently verifies `KEYPAIR_JWT` signatures at `now_secs` before
+    /// giving `replies`, one to each request, in order.
+    pub(crate) async fn answering_key_pair(
+        replies: Vec<ScriptedReply>,
+        now_secs: Arc<AtomicU64>,
+    ) -> (Self, SyntheticRsaKeyPair) {
+        let key_pair = generate_synthetic_rsa_key_pair().expect("synthetic RSA-2048 key generates");
+        let peer = ScriptedSnowflakeServer::start_verifying_keypair(
+            replies,
+            KEY_PAIR_ACCOUNT,
+            KEY_PAIR_USER,
+            &key_pair.fingerprint,
+            key_pair.spki_der.clone(),
+            now_secs,
+        )
+        .await
+        .expect("a loopback port is available");
+        let account = Self::with_peer(peer, Some(&key_pair.private_key_pem)).await;
+        (account, key_pair)
+    }
+
+    async fn with_peer(peer: ScriptedSnowflakeServer, private_key_pem: Option<&str>) -> Self {
         let files = tempfile::tempdir().expect("a temporary directory can be created");
         let write = |name: &str, content: &[u8]| {
             std::fs::write(files.path().join(name), content).expect("the directory is writable");
         };
         write("pat", format!("{TOKEN}\n").as_bytes());
+        if let Some(pem) = private_key_pem {
+            write("writer.p8", pem.as_bytes());
+        } else {
+            let synthetic =
+                generate_synthetic_rsa_key_pair().expect("synthetic RSA-2048 key generates");
+            write("writer.p8", synthetic.private_key_pem.as_bytes());
+        }
         write("ca.pem", peer.ca_pem());
         write(
             "resolv.conf",
@@ -119,6 +158,16 @@ impl TestAccount {
             .with("warehouse", "COMPUTE_WH")
     }
 
+    /// Every setting of a key-pair client that reaches the peer.
+    pub(crate) fn key_pair_settings(&self) -> Settings {
+        let path = |name: &str| self.file(name).to_string_lossy().into_owned();
+        self.settings()
+            .without("token_file")
+            .with("account", KEY_PAIR_ACCOUNT)
+            .with("user", KEY_PAIR_USER)
+            .with("private_key_file", path("writer.p8"))
+    }
+
     /// The client these settings describe.
     pub(crate) fn open(&self, settings: &Settings, executor: &Executor) -> SnowflakeClient {
         SnowflakeClient::open(
@@ -144,8 +193,15 @@ impl TestAccount {
         .build_for_arriving_bodies()
         .expect("the settings describe an HTTP client");
         let origin = Url::parse(settings.get("endpoint")).expect("the endpoint is a URL");
-        let token = AccessToken::read(settings.get("token_file")).expect("the file has a token");
-        SqlApi::new(http, Endpoint::at(origin), token, connect, executor.clone())
+        let credential =
+            SnowflakeClient::credential(reader).expect("the settings carry a credential");
+        SqlApi::new(
+            http,
+            Endpoint::at(origin),
+            credential,
+            connect,
+            executor.clone(),
+        )
     }
 
     /// Every request the peer read, in order. It does not record those it answers with a part of a
