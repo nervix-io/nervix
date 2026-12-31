@@ -1267,6 +1267,8 @@ pub struct ClientConfigSchema {
     /// The prefix of the secret keys an operator names on this client, when it declares them.
     secret_key_prefix: Option<&'static str>,
     mutually_exclusive: Option<&'static [&'static str]>,
+    /// Groups of keys of which a configuration must write exactly one complete group.
+    required_key_groups: Option<&'static [&'static [&'static str]]>,
     /// The clauses of which a client writes exactly one, when it is written for one use.
     single_use: Option<&'static [ClientConfigBlock]>,
 }
@@ -1290,6 +1292,13 @@ pub enum ClientConfigSchemaError {
     },
     #[error("missing required client config key '{key}'")]
     MissingRequired { key: &'static str },
+    #[error(
+        "missing required client config choice: write {}",
+        key_group_list(.groups)
+    )]
+    MissingKeyGroup {
+        groups: &'static [&'static [&'static str]],
+    },
     #[error("client config key '{key}' must be lowercase")]
     KeyCase { key: String },
     #[error("invalid client config key '{key}': expected {expected}")]
@@ -1405,6 +1414,40 @@ fn use_list(uses: &[ClientConfigBlock]) -> String {
     named.join(" or ")
 }
 
+fn key_group_list(groups: &[&[&str]]) -> String {
+    let parts: Vec<String> = groups
+        .iter()
+        .map(|group| match group {
+            [single] => format!("'{single}'"),
+            many => {
+                let quoted: Vec<String> = many.iter().map(|k| format!("'{k}'")).collect();
+                format!("all of {}", quoted.join(", "))
+            }
+        })
+        .collect();
+    parts.join(" or ")
+}
+
+const fn const_opt_key_groups_eq(left: Option<&[&[&str]]>, right: Option<&[&[&str]]>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(l), Some(r)) => {
+            if l.len() != r.len() {
+                return false;
+            }
+            let mut i = 0;
+            while i < l.len() {
+                if !const_str_slice_eq(l[i], r[i]) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 impl ClientConfigSchema {
     pub const fn const_eq(&self, other: &Self) -> bool {
         if self.keys.len() != other.keys.len()
@@ -1414,6 +1457,7 @@ impl ClientConfigSchema {
             || self.aliases.len() != other.aliases.len()
             || !const_opt_str_eq(self.secret_key_prefix, other.secret_key_prefix)
             || !const_opt_str_slice_eq(self.mutually_exclusive, other.mutually_exclusive)
+            || !const_opt_key_groups_eq(self.required_key_groups, other.required_key_groups)
             || !Self::same_uses(self.single_use, other.single_use)
         {
             return false;
@@ -1492,6 +1536,7 @@ impl ClientConfigSchema {
             stripped_prefix: None,
             secret_key_prefix: None,
             mutually_exclusive: None,
+            required_key_groups: None,
             single_use: None,
         }
     }
@@ -1558,6 +1603,50 @@ impl ClientConfigSchema {
     /// The declared group from which a client may set at most one key.
     pub const fn mutually_exclusive_keys(self) -> Option<&'static [&'static str]> {
         self.mutually_exclusive
+    }
+
+    /// Declares disjoint groups of optional global keys of which an authored or rendered
+    /// configuration must supply exactly one complete group.
+    pub const fn with_required_key_groups(
+        mut self,
+        groups: &'static [&'static [&'static str]],
+    ) -> Self {
+        assert!(groups.len() >= 2, "a choice names at least two key groups");
+        let mut group_idx = 0;
+        while group_idx < groups.len() {
+            let group = groups[group_idx];
+            assert!(!group.is_empty(), "every key group names at least one key");
+            let mut key_idx = 0;
+            while key_idx < group.len() {
+                assert!(
+                    Self::declares(self.keys, group[key_idx]),
+                    "every group key is declared"
+                );
+                if key_idx > 0 {
+                    assert!(
+                        Self::name_precedes(group[key_idx - 1], group[key_idx]),
+                        "keys within a group are sorted and unique"
+                    );
+                }
+                let mut prior_group = 0;
+                while prior_group < group_idx {
+                    assert!(
+                        !Self::holds_name(groups[prior_group], group[key_idx]),
+                        "required key groups must be disjoint"
+                    );
+                    prior_group += 1;
+                }
+                key_idx += 1;
+            }
+            group_idx += 1;
+        }
+        self.required_key_groups = Some(groups);
+        self
+    }
+
+    /// The declared groups of which a client must supply exactly one complete group.
+    pub const fn required_key_groups(self) -> Option<&'static [&'static [&'static str]]> {
+        self.required_key_groups
     }
 
     /// Declares that a client of this connector is written for one use: it writes exactly one of
@@ -1631,6 +1720,13 @@ impl ClientConfigSchema {
         self.keys
             .iter()
             .any(|key| key.mounted && matches!(key.presence, ClientConfigPresence::Required))
+            || self.required_key_groups.is_some_and(|groups| {
+                groups.iter().all(|group| {
+                    group
+                        .iter()
+                        .any(|name| self.key(name).is_some_and(|key| key.mounted))
+                })
+            })
     }
 
     /// Declares the reserved keys a statement sets: `keys`, sorted by key, each one reserved.
@@ -2322,6 +2418,7 @@ impl ClientConfigSchema {
             }
         }
         self.validate_exclusion(&values)?;
+        self.validate_required_key_groups(&values)?;
         self.validate_identity_pair(&values)?;
         self.validate_conditional_presence(&values, stage)?;
         self.validate_query_presence(&values, stage)?;
@@ -2380,6 +2477,42 @@ impl ClientConfigSchema {
                 }));
             }
             selected = Some(key);
+        }
+        Ok(())
+    }
+
+    fn validate_required_key_groups(
+        self,
+        values: &BTreeMap<&str, &str>,
+    ) -> Result<(), Report<ClientConfigSchemaError>> {
+        let Some(groups) = self.required_key_groups else {
+            return Ok(());
+        };
+        let mut chosen: Option<(&'static [&'static str], &'static str)> = None;
+        for &group in groups {
+            let Some(&first_present) = group.iter().find(|&&key| values.contains_key(key)) else {
+                continue;
+            };
+            if let Some((_, prior_key)) = chosen {
+                return Err(Report::new(ClientConfigSchemaError::MutuallyExclusive {
+                    first: prior_key,
+                    second: first_present,
+                }));
+            }
+            chosen = Some((group, first_present));
+        }
+        let Some((group, first_present)) = chosen else {
+            return Err(Report::new(ClientConfigSchemaError::MissingKeyGroup {
+                groups,
+            }));
+        };
+        for &key in group {
+            if !values.contains_key(key) {
+                return Err(Report::new(ClientConfigSchemaError::RequiresKey {
+                    key: first_present,
+                    required: key,
+                }));
+            }
         }
         Ok(())
     }

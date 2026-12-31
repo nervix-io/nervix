@@ -38,7 +38,7 @@ pub enum JwsError {
 // state and must survive distinct model executions just as that external process default does.
 static INSTALLED: OnceLock<bool> = OnceLock::new();
 
-fn ensure_provider() -> Result<(), Report<JwsError>> {
+pub(crate) fn ensure_provider() -> Result<(), Report<JwsError>> {
     let installed = INSTALLED.get_or_init(|| {
         jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER
             .install_default()
