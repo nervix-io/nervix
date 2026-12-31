@@ -1203,6 +1203,7 @@ impl Runtime {
         Some(nervix_primitives::task::spawn(async move {
             runtime.say_ready_if_declined(&primary_node, replica.placement());
             let mut initial_sync_pending = true;
+            let mut on_disk = None;
             loop {
                 nervix_primitives::task::consume_budget().await;
                 if !runtime
@@ -1221,11 +1222,12 @@ impl Runtime {
                     .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                         &primary_node,
                         &shutdown_rx,
-                        || runtime.follow_relay_rows(&primary_node, &replica),
+                        || runtime.follow_relay_rows(&primary_node, &replica, on_disk),
                     )
                     .await;
                 match confirmable {
                     Ok(Some(stored)) => {
+                        on_disk = on_disk.max(Some(stored));
                         runtime
                             .acknowledge_replica_copy(
                                 &primary_node,

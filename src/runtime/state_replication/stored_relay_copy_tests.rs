@@ -3,8 +3,9 @@
 //! Layer: test harness.
 //! - **Owns.** Tests that a replica confirms the rows of a relay only once its store has them for
 //!   good: when its power fails right after, when a write failed, when rows reached its memory
-//!   alone and when its memory is ahead of what it stores. Also that it writes each copy once, as
-//!   the rows' owner sent it.
+//!   alone, when its memory is ahead of what it stores, when something else left a newer copy in
+//!   its store and when rows of its own would replace the copy. Also that it writes each copy
+//!   once, as the rows' owner sent it, and forces it to disk once.
 //! - **Depends on.** The two connected nodes, the production tasks that save, offer and copy a
 //!   relay's rows, the wait of a unit for its replicas, and the nodes' state stores.
 //! - **Must not know.** Which unit gives a row up once such a wait has ended, or how a failover
@@ -42,7 +43,8 @@ use crate::{
     runtime::{
         CheckpointMetadata, CheckpointWriter, MaterializedRelaySnapshotInstaller,
         MaterializedRelayStateAssignment, MaterializedRelayStateOriginator,
-        MaterializedRelayStatePersistence, MaterializedRelayStateRead, UnitCopies,
+        MaterializedRelayStatePersistence, MaterializedRelayStateRead, PersistedRuntimeStateEntry,
+        UnitCopies,
         state_store::copies::ReceivedCopy,
         test_fixtures::{domain, named, test_schema},
     },
@@ -51,6 +53,9 @@ use crate::{
 
 /// The owner's run in which the relay takes its rows.
 const RUN: CheckpointLineage = CheckpointLineage::new(10);
+
+/// The run a promotion of the replica's node begins.
+const LATER_RUN: CheckpointLineage = CheckpointLineage::new(11);
 
 /// The latest row of one relay on the node that owns it and on the node that replicates it.
 ///
@@ -213,6 +218,67 @@ impl CopiedRelay {
         );
     }
 
+    /// The next revision the replica confirms to the rows' owner.
+    async fn next_confirmation(&mut self) -> CheckpointRevision {
+        timeout(PATIENCE, self.pair.observed_acks.recv())
+            .await
+            .expect("the replica says what it has of the rows")
+            .assured("the owner's node hears of confirmations until the test ends")
+    }
+
+    /// The replica's part in the relay, for a test that takes the place of the replica's task.
+    fn replica(&self) -> RelayReplica {
+        RelayReplica::new(
+            &self.pair.replica_runtime,
+            self.copied_rows.clone(),
+            self.copy.clone(),
+        )
+    }
+
+    /// Makes one round of the replica's task, whose earlier rounds confirmed `on_disk`. Returns
+    /// what the task would confirm next.
+    async fn make_a_round(
+        &self,
+        on_disk: Option<CheckpointRevision>,
+    ) -> Option<CheckpointRevision> {
+        self.pair
+            .replica_runtime
+            .follow_relay_rows(&self.pair.owner, &self.replica(), on_disk)
+            .await
+            .assured("the rows' owner answers its replica")
+    }
+
+    /// Has the replica's node own the relay in [`LATER_RUN`] and then replicate it again, as a
+    /// server does whose promotion failed once the schedule for it was committed. The rows in its
+    /// memory belong to that run from here on.
+    fn fail_a_promotion(&mut self) {
+        let placement = self.copy.read().placement().clone();
+        placement.checkpoint_lineage.store(LATER_RUN);
+        let owner = &self.pair.owner;
+        let replica = &self.pair.replica;
+        let bind = |primary: &ClusterNodeName, replicating: &ClusterNodeName| {
+            self.pair
+                .replica_runtime
+                .replicated_materialized_stream_state(
+                    placement.clone(),
+                    Self::schema(),
+                    Some(primary.clone()),
+                    vec![replicating.clone()],
+                    Some(replica),
+                )
+        };
+        let promoted = bind(replica, owner);
+        assert!(
+            promoted.originator.is_some(),
+            "the promoted node owns the relay"
+        );
+        let demoted = bind(owner, replica);
+        self.copy = demoted
+            .installer
+            .assured("the relay's replica installs copies");
+        self.copied_rows = demoted.persistence;
+    }
+
     /// Ends the replica's task, so nothing but its writer changes its store from here on.
     async fn stop_copying(&mut self) {
         self.stop.send_replace(true);
@@ -270,22 +336,35 @@ impl CopiedRelay {
         Self::stored_copy(&self.pair.owner_runtime, self.rows.read())
     }
 
+    /// The copy the owner's store has, with every byte of it.
+    fn stored_by_the_owner(&self) -> PersistedRuntimeStateEntry {
+        let selected = Self::store_of(&self.pair.owner_runtime)
+            .selected_copy(self.rows.read().placement())
+            .assured("the owner's store reads back")
+            .assured("the owner stored the row it offered");
+        let revision = selected.metadata.revision();
+        let mut reader = selected.reader;
+        let mut payload = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut payload).assured("the owner's copy is whole");
+        PersistedRuntimeStateEntry {
+            lineage: revision.lineage,
+            lsm: revision.lsm,
+            payload,
+        }
+    }
+
     /// The copy the owner's store has, received into the replica's store up to its last byte, but
     /// not selected there yet.
     async fn received_from_the_owner(&self) -> ReceivedCopy {
-        let placement = self.rows.read().placement();
-        let selected = Self::store_of(&self.pair.owner_runtime)
-            .selected_copy(placement)
-            .assured("the owner's store reads back")
-            .assured("the owner stored the row it offered");
-        let metadata = selected.metadata;
-        let mut reader = selected.reader;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut reader, &mut bytes).assured("the owner's copy is whole");
-        let mut copy = RuntimeStateStore::receive_copy(self.replica_store(), placement, metadata)
-            .await
-            .assured("the replica's store begins the copy");
-        copy.write(&bytes)
+        let sent = self.stored_by_the_owner();
+        let mut copy = RuntimeStateStore::receive_copy(
+            self.replica_store(),
+            self.rows.read().placement(),
+            CheckpointMetadata::of(&sent),
+        )
+        .await
+        .assured("the replica's store begins the copy");
+        copy.write(&sent.payload)
             .await
             .assured("the replica's store writes the copy");
         copy.finish()
@@ -423,16 +502,11 @@ async fn a_replica_confirms_what_it_stored_while_its_memory_is_ahead() {
     let received = relay.received_from_the_owner().await;
     let newer = relay.take_row(20).await;
     assert_eq!(relay.refresh_the_replicas_memory().await, Some(newer));
-    let replica = RelayReplica::new(
-        &relay.pair.replica_runtime,
-        relay.copied_rows.clone(),
-        relay.copy.clone(),
-    );
 
     let confirmable = relay
         .pair
         .replica_runtime
-        .take_relay_copy(relay.replica_store(), &replica, received)
+        .take_relay_copy(relay.replica_store(), &relay.replica(), received)
         .await
         .assured("the replica's store takes the copy");
 
@@ -442,6 +516,103 @@ async fn a_replica_confirms_what_it_stored_while_its_memory_is_ahead() {
         .assured("the replica stored the row it may confirm");
     assert_eq!(copy.revision(), stored);
     assert_eq!(relay.copy.read().current_revision(), newer);
+    relay.shut_down().await;
+}
+
+/// A planned move of the relay has the replica's store select the copy it prepared, and forces it
+/// to disk only then. The replica's task can look at its store between the two. It finds a newer
+/// copy there than the one it has just stored, and a power failure would still take that one away,
+/// so the task forces it to disk before it says that it has it.
+#[nervix_primitives::test]
+async fn a_copy_that_something_else_left_in_the_store_is_on_disk_before_it_is_confirmed() {
+    let mut relay = CopiedRelay::placed().await;
+    relay
+        .replica_store()
+        .watch_disk(relay.pair.replica_directory());
+    let offered = relay.take_row(10).await;
+    relay.until_offered(offered).await;
+    let forced = relay
+        .received_from_the_owner()
+        .await
+        .install_if_newer()
+        .await
+        .assured("the replica's store takes the copy");
+    assert_eq!(forced, Some(offered));
+    let newer = relay.take_row(20).await;
+    relay.until_offered(newer).await;
+    let selected = relay
+        .replica_store()
+        .persist_captured_snapshot(relay.copy.read().placement(), &relay.stored_by_the_owner())
+        .assured("the replica's store takes the newer copy");
+    assert!(selected, "the replica's store selects the newer copy");
+
+    let confirmable = relay
+        .pair
+        .replica_runtime
+        .take_selected_rows(relay.replica_store(), &relay.replica(), offered, forced)
+        .await
+        .assured("the copy the replica's store selects opens");
+
+    assert_eq!(confirmable, Some(newer));
+    let disk = relay.replica_store().after_power_failure();
+    assert_eq!(relay.value_left_on(disk.path()).await, Some(20));
+    relay.shut_down().await;
+}
+
+/// A server whose promotion failed replicates the relay again, with rows in its memory that belong
+/// to its own, later run. When the relay's owner goes on in the run before that, the server stores
+/// the owner's next row. But its own writer then puts the rows from its memory in the place of that
+/// copy, because theirs is the later run, and they lack the row. So the server never says that it
+/// has it, neither in the round that brings the row nor in a later one.
+#[nervix_primitives::test]
+async fn a_replica_says_nothing_of_a_copy_that_its_own_later_rows_replace() {
+    let mut relay = CopiedRelay::placed().await;
+    let first = relay.take_row(10).await;
+    relay.until_offered(first).await;
+    assert_eq!(relay.make_a_round(None).await, Some(first));
+    relay.fail_a_promotion();
+    let next = relay.take_row(20).await;
+    relay.until_offered(next).await;
+
+    assert_eq!(relay.make_a_round(Some(first)).await, None);
+    assert_eq!(relay.make_a_round(Some(first)).await, None);
+
+    let stored = relay
+        .replica_copy()
+        .assured("the replica stored the owner's next row");
+    assert_eq!(stored.revision(), next);
+    relay.end_replica_writer().await;
+    let replaced = relay
+        .replica_copy()
+        .assured("the replica's writer stored the rows from its memory");
+    assert_eq!(
+        replaced.revision(),
+        CheckpointRevision::new(LATER_RUN, first.lsm)
+    );
+    relay.shut_down().await;
+}
+
+/// A replica that is asked again for rows it confirmed says so again, and that costs it no write.
+/// Only a task that has just started forces them to disk once: its server can have found them in its
+/// store after a restart, and the run before can have ended before anything forced them there.
+#[nervix_primitives::test]
+async fn a_replica_forces_rows_it_already_has_to_its_disk_once() {
+    let mut relay = CopiedRelay::placed().await;
+    let taken = relay.take_row(10).await;
+    relay.until_offered(taken).await;
+    // The task makes one round for this row and then waits, so the next one is the test's own.
+    forget_earlier_wakeups(relay.copy.read().replication());
+    relay.start_copying();
+    assert_eq!(relay.next_confirmation().await, taken);
+    let forced = relay.replica_store().synchronizations();
+
+    relay.copy.read().replication().announced();
+    assert_eq!(relay.next_confirmation().await, taken);
+    relay.stop_copying().await;
+    assert_eq!(relay.replica_store().synchronizations(), forced);
+
+    assert_eq!(relay.make_a_round(None).await, Some(taken));
+    assert_eq!(relay.replica_store().synchronizations(), forced + 1);
     relay.shut_down().await;
 }
 

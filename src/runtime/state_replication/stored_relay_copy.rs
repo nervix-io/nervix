@@ -68,6 +68,15 @@ impl RelayReplica {
         self.rows.last_persisted_revision()
     }
 
+    /// Whether this node may say that it has `held`, which its store has.
+    ///
+    /// A relay without a row has nothing to confirm. And memory can have rows of a later run than
+    /// the owner's, which this node applied before a promotion failed. The relay's checkpoint
+    /// writer puts those in the place of `held` in the store, and they can lack a row of it.
+    fn may_confirm(&self, held: CheckpointRevision) -> bool {
+        held.lsm > 0 && held.lineage == self.rows.read().rows_lineage()
+    }
+
     fn persist_failed(&self, lsm: u64) -> StateReplicationError {
         StateReplicationError::Persist {
             placement: self.placement().clone(),
@@ -173,14 +182,15 @@ impl Runtime {
 
     /// One round of a relay's replica: store what `owner` holds of the rows beyond this node's
     /// stored copy, and take what the store then has into memory. Returns the revision this node
-    /// may confirm, or `None` when it has nothing to confirm.
+    /// may confirm, or `None` when it has nothing to confirm. `on_disk` is the newest revision an
+    /// earlier round returned, which nothing has to force to disk again.
     ///
-    /// A relay without a row has nothing to confirm. Neither has a node without a state store,
-    /// which only unit tests construct: it copies no rows.
+    /// A node without a state store, which only unit tests construct, copies no rows.
     pub(super) async fn follow_relay_rows(
         &self,
         owner: &ClusterNodeName,
         replica: &RelayReplica,
+        on_disk: Option<CheckpointRevision>,
     ) -> error_stack::Result<Option<CheckpointRevision>, StateReplicationError> {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
@@ -197,29 +207,30 @@ impl Runtime {
                 target: owner.clone(),
                 placement: replica.placement().clone(),
             })?;
-        let confirmable = match received {
-            Some(received) => self.take_relay_copy(store, replica, received).await?,
-            // An owner that has nothing newer may not know that this node holds its rows. The
-            // acknowledgement of an earlier replica task can have ended with that task, and an
-            // owner that opened the relay again keeps no record of earlier ones. The store can
-            // have selected the copy before anything forced it to disk.
-            None => {
-                store
-                    .synchronize()
-                    .await
-                    .change_context_lazy(|| replica.persist_failed(after.lsm))?;
-                Some(after)
-            }
-        };
-        Ok(confirmable.filter(|confirmable| confirmable.lsm > 0))
+        if let Some(received) = received {
+            let stored = self.take_relay_copy(store, replica, received).await?;
+            return Ok(stored.filter(|stored| replica.may_confirm(*stored)));
+        }
+        // An owner that has nothing newer may not know that this node holds its rows. The
+        // acknowledgement of an earlier replica task can have ended with that task, and an owner
+        // that opened the relay again keeps no record of earlier ones.
+        if !replica.may_confirm(after) {
+            return Ok(None);
+        }
+        // This node may have found the copy in its store when it started, and the run before can
+        // have ended before anything forced the copy to disk.
+        if on_disk < Some(after) {
+            store
+                .synchronize()
+                .await
+                .change_context_lazy(|| replica.persist_failed(after.lsm))?;
+        }
+        Ok(Some(after))
     }
 
-    /// Have `store` select `received` and force it to disk, take the copy the store then selects
-    /// into memory, and return its revision.
-    ///
-    /// The rows are opened before their revision counts as stored here, so a copy this node cannot
-    /// open is asked for again. It counts as stored before the rows are in memory, so the relay's
-    /// checkpoint writer never finds them unsaved.
+    /// Have `store` select `received` and force it to disk, and take the copy the store then
+    /// selects into memory. Returns the revision of that copy, or `None` when it is not one the
+    /// owner that offered `received` may count on.
     pub(super) async fn take_relay_copy(
         &self,
         store: &Arc<RuntimeStateStore>,
@@ -227,18 +238,28 @@ impl Runtime {
         received: ReceivedCopy,
     ) -> error_stack::Result<Option<CheckpointRevision>, StateReplicationError> {
         let offered = received.metadata().revision();
-        let persist_failed = || replica.persist_failed(offered.lsm);
-        let selected = received
+        let forced = received
             .install_if_newer()
             .await
-            .change_context_lazy(persist_failed)?;
-        if selected.is_none() {
-            // The store kept a copy it had selected before, which nothing may have forced to disk.
-            store
-                .synchronize()
-                .await
-                .change_context_lazy(persist_failed)?;
-        }
+            .change_context_lazy(|| replica.persist_failed(offered.lsm))?;
+        self.take_selected_rows(store, replica, offered, forced)
+            .await
+    }
+
+    /// Take the copy `store` selects by now into memory and return its revision, once it is on
+    /// disk. `forced` is the revision this task had the store select and force to disk for the
+    /// owner's offer of `offered`, or `None` when the store kept what it had.
+    ///
+    /// The rows are opened before their revision counts as stored here, so a copy this node cannot
+    /// open is asked for again. It counts as stored before the rows are in memory, so the relay's
+    /// checkpoint writer never finds them unsaved.
+    pub(super) async fn take_selected_rows(
+        &self,
+        store: &Arc<RuntimeStateStore>,
+        replica: &RelayReplica,
+        offered: CheckpointRevision,
+        forced: Option<CheckpointRevision>,
+    ) -> error_stack::Result<Option<CheckpointRevision>, StateReplicationError> {
         let open_failed = || StateReplicationError::OpenStoredCopy {
             placement: replica.placement().clone(),
         };
@@ -264,6 +285,14 @@ impl Runtime {
         // neither copy is one the owner that offered this one may count on.
         if stored.lineage != offered.lineage || stored < offered {
             return Ok(None);
+        }
+        // Another task can have had the store select this copy, and forces it to disk only then, as
+        // a planned move does with the copies it prepared.
+        if forced != Some(stored) {
+            store
+                .synchronize()
+                .await
+                .change_context_lazy(|| replica.persist_failed(stored.lsm))?;
         }
         replica.rows.record_persisted(stored, stored.lineage);
         replica.take_into_memory(rows)?;
