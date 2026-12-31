@@ -38,6 +38,7 @@ mod reader;
 
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     fmt,
     num::{NonZeroU16, NonZeroUsize},
     time::Duration,
@@ -49,10 +50,12 @@ use lapin::{
     Acker, Channel, Connection, Consumer,
     message::{Delivery, OversizedDelivery},
     options::{
-        BasicAckOptions, BasicConsumeOptions, BasicNackOptions, BasicQosOptions, BasicRejectOptions,
+        BasicAckOptions, BasicCancelOptions, BasicConsumeOptions, BasicNackOptions,
+        BasicQosOptions, BasicRejectOptions,
     },
     types::{AMQPValue, FieldTable, ShortString},
 };
+use meticulous::OptionExt as _;
 use nervix_connector::{
     BrokerIngestorConnector, ClientConfigReader, ClientConfigReaderExt as _, ConfiguredDeadline,
     ConnectorDeclarations, ConnectorDefinedNames, IngestMessageHeaders, IngestMessageMetadata,
@@ -105,6 +108,21 @@ pub enum RabbitMqQueueIngestorError {
     Acknowledge,
     #[error("failed to requeue a {connector} delivery", connector = crate::CONNECTOR)]
     Requeue,
+    #[error(
+        "failed to cancel the {connector} consumer for a rate-limit pause",
+        connector = crate::CONNECTOR
+    )]
+    Cancel,
+    #[error(
+        "timed out waiting for {connector} to confirm cancelling the consumer",
+        connector = crate::CONNECTOR
+    )]
+    CancelTimeout,
+    #[error(
+        "timed out waiting for {connector} to reopen consumer on queue '{queue}'",
+        connector = crate::CONNECTOR
+    )]
+    ReopenTimeout { queue: String },
     /// The consumer refused a delivery of `queue` whose content header announced a body of
     /// `bytes` bytes, larger than the client's `max_message_size`: Lapin read the body past
     /// without assembling it.
@@ -232,8 +250,14 @@ struct RabbitMqConsumer {
     connection: Connection,
     socket: CloseSocket,
     close_timeout: ConfiguredDeadline,
-    _channel: Channel,
-    reader: RabbitMqBatchReader<Consumer>,
+    channel: Channel,
+    consumer_tag: ShortString,
+    /// Active consumer stream on `channel`; absent while paused after `return_positions`
+    /// cancelled the consumer until the next `next_batch` reopens it.
+    reader: Option<RabbitMqBatchReader<Consumer>>,
+    /// Oversized deliveries deferred during a read or drained when cancelling the consumer for a
+    /// rate-limit pause, settled and reported on the next read.
+    pending_refused: VecDeque<OversizedDelivery>,
 }
 
 impl RabbitMqConsumer {
@@ -258,8 +282,90 @@ impl RabbitMqConsumer {
             Ok(Err(_)) | Err(_) => self.socket.shutdown(),
         }
         drop(self.reader);
-        drop(self._channel);
+        drop(self.channel);
         drop(self.connection);
+    }
+
+    /// Cancels the active consumer on the open channel and drains every unread delivery or
+    /// oversized refusal Lapin already buffered before `Basic.Cancel-Ok`. Leaves the channel and
+    /// connection open so already-accepted deliveries settle on this channel and heartbeats run.
+    async fn cancel_and_drain(&mut self) -> RabbitMqQueueIngestorResult<Vec<Acker>> {
+        let Some(reader) = self.reader.take() else {
+            return Ok(Vec::new());
+        };
+        let cancelled = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait for RabbitMQ to confirm cancelling the consumer for a rate-limit \
+             pause",
+            nervix_primitives::time::timeout(
+                self.close_timeout.bound(),
+                self.channel.basic_cancel(
+                    self.consumer_tag.clone(),
+                    BasicCancelOptions { nowait: false },
+                ),
+            )
+        )
+        .await;
+        match cancelled {
+            Ok(Ok(())) => {}
+            Ok(Err(source)) => {
+                return Err(BrokerAnswer::cause_beneath(
+                    source,
+                    RabbitMqQueueIngestorError::Cancel,
+                ));
+            }
+            Err(_) => {
+                return Err(Report::new(RabbitMqQueueIngestorError::CancelTimeout));
+            }
+        }
+        let drained = reader.drain_after_cancel().await?;
+        self.pending_refused.extend(drained.refused);
+        Ok(drained
+            .deliveries
+            .into_iter()
+            .map(|delivery| delivery.acker)
+            .collect())
+    }
+
+    /// Starts `basic.consume` again on the open channel after a rate-limit pause ends, bounded by
+    /// the client's `connect_timeout_ms`.
+    async fn reopen(
+        &mut self,
+        queue: &RabbitMqQueueName,
+        no_ack: bool,
+    ) -> RabbitMqQueueIngestorResult<()> {
+        let consumer = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait for RabbitMQ to reopen a paused consumer",
+            nervix_primitives::time::timeout(
+                self.close_timeout.bound(),
+                self.channel.basic_consume(
+                    queue.as_str().into(),
+                    self.consumer_tag.clone(),
+                    BasicConsumeOptions {
+                        no_ack,
+                        ..BasicConsumeOptions::default()
+                    },
+                    FieldTable::default(),
+                ),
+            )
+        )
+        .await;
+        match consumer {
+            Ok(Ok(consumer)) => {
+                self.reader = Some(RabbitMqBatchReader::new(consumer));
+                Ok(())
+            }
+            Ok(Err(source)) => Err(BrokerAnswer::cause_beneath(
+                source,
+                RabbitMqQueueIngestorError::Consume {
+                    queue: queue.as_str().to_string(),
+                },
+            )),
+            Err(_) => Err(Report::new(RabbitMqQueueIngestorError::ReopenTimeout {
+                queue: queue.as_str().to_string(),
+            })),
+        }
     }
 }
 
@@ -334,12 +440,13 @@ impl RabbitMqQueueIngestorPlan {
                 false
             }
         };
+        let consumer_tag: ShortString = format!("{}-{instance_index}", self.consumer_tag).into();
         let consumer = opening
             .within_budget(
                 "starting the consumer",
                 channel.basic_consume(
                     self.queue.as_str().into(),
-                    format!("{}-{instance_index}", self.consumer_tag).into(),
+                    consumer_tag.clone(),
                     BasicConsumeOptions {
                         no_ack,
                         ..BasicConsumeOptions::default()
@@ -358,8 +465,10 @@ impl RabbitMqQueueIngestorPlan {
             connection,
             socket,
             close_timeout,
-            _channel: channel,
-            reader: RabbitMqBatchReader::new(consumer),
+            channel,
+            consumer_tag,
+            reader: Some(RabbitMqBatchReader::new(consumer)),
+            pending_refused: VecDeque::new(),
         })
     }
 
@@ -688,7 +797,42 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
         let Some(consumer) = self.consumer.as_mut() else {
             return Ok(IngestorBatch::ResumeRequired);
         };
-        let read = match consumer.reader.read(request, cancellation).await {
+        if let Some(refused) = consumer.pending_refused.pop_front() {
+            return match self.refuse(refused).await {
+                Ok(batch) => Ok(batch),
+                Err(failure) => {
+                    self.close_consumer().await;
+                    Err(RabbitMqQueueIngestorError::beneath_operation(
+                        failure,
+                        IngestorError::Read {
+                            connector: crate::CONNECTOR.keyword(),
+                        },
+                    ))
+                }
+            };
+        }
+        if consumer.reader.is_none() {
+            if cancellation.is_cancelled() {
+                return Ok(IngestorBatch::Interrupted {
+                    gathered: Vec::new(),
+                });
+            }
+            let no_ack = matches!(self.plan.mode, RabbitMqConsumerMode::NoAck { .. });
+            if let Err(failure) = consumer.reopen(&self.plan.queue, no_ack).await {
+                self.close_consumer().await;
+                return Err(RabbitMqQueueIngestorError::beneath_operation(
+                    failure,
+                    IngestorError::Read {
+                        connector: crate::CONNECTOR.keyword(),
+                    },
+                ));
+            }
+        }
+        let reader = consumer
+            .reader
+            .as_mut()
+            .verified("consumer reader is open after reopening");
+        let read = match reader.read(request, cancellation).await {
             Ok(RabbitMqRead::Batch(batch)) => return Ok(batch),
             Ok(RabbitMqRead::Refused(refused)) => self.refuse(*refused).await,
             Err(failure) => Err(failure),
@@ -771,6 +915,64 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
         }
         Ok(())
     }
+
+    /// Returns deliveries that a `RATE LIMIT … PAUSE` clause refused by cancelling the active
+    /// AMQP consumer first so the broker does not push requeued deliveries straight back, draining
+    /// any unread deliveries already buffered in Lapin, and negatively acknowledging each returned
+    /// and unread delivery with requeue on its channel. Keeps the channel and connection open so
+    /// already-accepted deliveries settle on this channel and heartbeats continue through the
+    /// pause.
+    async fn return_positions(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        if positions.is_empty() || matches!(self.plan.mode, RabbitMqConsumerMode::NoAck { .. }) {
+            return Ok(());
+        }
+        let return_error = IngestorError::Return {
+            connector: crate::CONNECTOR.keyword(),
+        };
+        let Some(consumer) = self.consumer.as_mut() else {
+            return Err(Report::new(RabbitMqQueueIngestorError::ConsumerClosed)
+                .change_context(return_error));
+        };
+        let unread_ackers = match consumer.cancel_and_drain().await {
+            Ok(ackers) => ackers,
+            Err(failure) => {
+                self.close_consumer().await;
+                return Err(RabbitMqQueueIngestorError::beneath_operation(
+                    failure,
+                    return_error,
+                ));
+            }
+        };
+        for acker in positions
+            .iter()
+            .map(|position| &position.acker)
+            .chain(unread_ackers.iter())
+        {
+            nervix_primitives::task::consume_budget().await;
+            let settled = match acker
+                .nack(BasicNackOptions {
+                    multiple: false,
+                    requeue: true,
+                })
+                .await
+            {
+                Ok(settled) => settled,
+                Err(source) => {
+                    self.close_consumer().await;
+                    return Err(RabbitMqQueueIngestorError::beneath_operation(
+                        BrokerAnswer::cause_beneath(source, RabbitMqQueueIngestorError::Requeue),
+                        return_error,
+                    ));
+                }
+            };
+            if !settled {
+                self.close_consumer().await;
+                return Err(Report::new(RabbitMqQueueIngestorError::DeliverySettled)
+                    .change_context(return_error));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl RabbitMqQueueIngestor {
@@ -822,7 +1024,7 @@ mod tests {
         BasicProperties, ChannelState, ErrorKind,
         protocol::{AMQPError, basic},
     };
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::ResultExt as _;
     use nervix_connector::{
         EntityVerificationError, RetainedIngestMetadata, RetainedIngestMetadataValue as Value,
     };
@@ -830,7 +1032,7 @@ mod tests {
     use super::*;
     use crate::{
         RABBITMQ,
-        stand_in_broker::{LiteralAddressResolver, Script, StandInBroker, Step},
+        stand_in_broker::{LiteralAddressResolver, Script, ServedEvent, StandInBroker, Step},
     };
 
     /// A delivery of the `orders.exchange` exchange with routing key `orders.created`, tag 7,
@@ -1984,5 +2186,375 @@ mod tests {
             let served = broker.every_connection_ended().await;
             assert_eq!(served.close_requests, 1);
         }
+    }
+
+    /// Returning excess deliveries on `RATE LIMIT … PAUSE` cancels the consumer first so the
+    /// broker does not push requeued deliveries straight back, drains any unread deliveries
+    /// already buffered in Lapin and requeues them with the returned suffix, leaves the AMQP
+    /// channel and connection open so already-accepted deliveries are acknowledged on the same
+    /// channel, and reopens `basic.consume` on that channel when the next read begins.
+    #[nervix_primitives::test]
+    async fn returning_positions_cancels_consumer_requeues_returned_and_unread_and_keeps_channel_open()
+     {
+        let resolver = LiteralAddressResolver::load().await;
+        let script = Script {
+            deliveries: &[b"m1", b"m2", b"m3", b"m4"],
+            reopen_deliveries: &[b"m2", b"m3", b"m4"],
+            ..Script::ACCEPTING
+        };
+        let broker = StandInBroker::start(vec![script]).await;
+        let host = nervix_connector_fake::FakeIngestorHost::default()
+            .with_dns(resolver.dns.clone())
+            .host();
+        let plan = RabbitMqQueueIngestorPlan::new(
+            limited_to(broker.client(), MAX_MESSAGE_SIZE),
+            RabbitMqQueueName::parse("orders").assured("a fixed queue name is valid"),
+            "orders".to_string(),
+            RabbitMqConsumerMode::Ack {
+                prefetch: NonZeroU16::new(4).assured("four is not zero"),
+            },
+        );
+        let mut ingestor = RabbitMqQueueIngestor::open(plan, &host, 0)
+            .await
+            .assured("opening connects nothing");
+        let resumed = ingestor.resume(&host).await;
+        assert!(matches!(resumed, Ok(IngestorResume::Ready)));
+        let cancellation = IngestorReadCancellation::new();
+
+        // Read 3 of the 4 delivered messages so delivery 4 remains unread in Lapin's queue.
+        let Ok(IngestorBatch::Messages(batch)) = ingestor
+            .next_batch(
+                &host,
+                IngestorBatchRequest {
+                    max_messages: NonZeroUsize::new(3).assured("three is not zero"),
+                    batch_timeout: Some(Duration::from_secs(30)),
+                },
+                &cancellation,
+            )
+            .await
+        else {
+            panic!("the first read delivers three messages");
+        };
+        assert_eq!(batch.len(), 3);
+        let accepted = batch[0].position().clone();
+        let returned = vec![batch[1].position().clone(), batch[2].position().clone()];
+        drop(batch);
+
+        // Return deliveries 2 and 3 while delivery 1 is still in flight in the graph.
+        ingestor
+            .return_positions(&returned)
+            .await
+            .assured("returning positions cancels the consumer and requeues suffix plus unread");
+        assert!(
+            !ingestor.needs_resume(),
+            "pausing keeps the AMQP connection and channel open"
+        );
+
+        // Delivery 1 finishes in the graph and acknowledges on the same open channel.
+        ingestor
+            .acknowledge(std::slice::from_ref(&accepted))
+            .await
+            .assured("accepted delivery still settles on the open channel after basic.cancel");
+
+        // After the pause, the next read reopens the consumer on the existing channel.
+        let Ok(IngestorBatch::Messages(redelivered)) = ingestor
+            .next_batch(
+                &host,
+                IngestorBatchRequest {
+                    max_messages: NonZeroUsize::new(3).assured("three is not zero"),
+                    batch_timeout: Some(Duration::from_secs(30)),
+                },
+                &cancellation,
+            )
+            .await
+        else {
+            panic!("reopening after a pause reads the redelivered messages");
+        };
+        assert_eq!(
+            redelivered
+                .iter()
+                .map(IngestorMessage::payload)
+                .collect::<Vec<_>>(),
+            [b"m2".as_slice(), b"m3".as_slice(), b"m4".as_slice()]
+        );
+        let redelivered_positions: Vec<_> = redelivered
+            .iter()
+            .map(|message| message.position().clone())
+            .collect();
+        ingestor
+            .acknowledge(&redelivered_positions)
+            .await
+            .assured("redelivered messages acknowledge on the reopened consumer's channel");
+        ingestor.close().await.assured("closing ends the session");
+        drop((redelivered, ingestor));
+
+        let served = broker.every_connection_ended().await;
+        assert_eq!(
+            served.qos_requests, 1,
+            "reopen reuses the single connection"
+        );
+        assert_eq!(served.consume_requests, 2);
+        assert_eq!(served.cancel_requests.len(), 1);
+        assert_eq!(
+            served.events,
+            vec![
+                ServedEvent::Consume,
+                ServedEvent::Cancel,
+                ServedEvent::Nack {
+                    delivery_tag: 2,
+                    requeue: true,
+                },
+                ServedEvent::Nack {
+                    delivery_tag: 3,
+                    requeue: true,
+                },
+                ServedEvent::Nack {
+                    delivery_tag: 4,
+                    requeue: true,
+                },
+                ServedEvent::Ack { delivery_tag: 1 },
+                ServedEvent::Consume,
+                ServedEvent::Ack { delivery_tag: 5 },
+                ServedEvent::Ack { delivery_tag: 6 },
+                ServedEvent::Ack { delivery_tag: 7 },
+            ]
+        );
+    }
+
+    /// If the broker drops the connection while the consumer is paused, the next read fails on
+    /// reopen, drops the dead session so `needs_resume()` becomes true, and a subsequent `resume()`
+    /// reconnects and delivers the remaining messages.
+    #[nervix_primitives::test]
+    async fn reopening_after_broker_loss_during_pause_fails_read_and_reconnects() {
+        let resolver = LiteralAddressResolver::load().await;
+        let first_connection = Script {
+            deliveries: &[b"m1", b"m2"],
+            hang_up_after_nacks: Some(1),
+            ..Script::ACCEPTING
+        };
+        let second_connection = Script {
+            deliveries: &[b"m2"],
+            ..Script::ACCEPTING
+        };
+        let broker = StandInBroker::start(vec![first_connection, second_connection]).await;
+        let host = nervix_connector_fake::FakeIngestorHost::default()
+            .with_dns(resolver.dns.clone())
+            .host();
+        let plan = RabbitMqQueueIngestorPlan::new(
+            limited_to(broker.client(), MAX_MESSAGE_SIZE),
+            RabbitMqQueueName::parse("orders").assured("a fixed queue name is valid"),
+            "orders".to_string(),
+            RabbitMqConsumerMode::Ack {
+                prefetch: NonZeroU16::new(2).assured("two is not zero"),
+            },
+        );
+        let mut ingestor = RabbitMqQueueIngestor::open(plan, &host, 0)
+            .await
+            .assured("opening connects nothing");
+        assert!(matches!(
+            ingestor.resume(&host).await,
+            Ok(IngestorResume::Ready)
+        ));
+        let cancellation = IngestorReadCancellation::new();
+        let Ok(IngestorBatch::Messages(batch)) = ingestor
+            .next_batch(
+                &host,
+                IngestorBatchRequest {
+                    max_messages: NonZeroUsize::new(2).assured("two is not zero"),
+                    batch_timeout: Some(Duration::from_secs(30)),
+                },
+                &cancellation,
+            )
+            .await
+        else {
+            panic!("first read returns two messages");
+        };
+        let returned = vec![batch[1].position().clone()];
+        drop(batch);
+
+        ingestor
+            .return_positions(&returned)
+            .await
+            .assured("return writes cancel and nack before the broker hangs up");
+
+        // Give the broker loop a moment to close the TCP connection after observing the nack.
+        let reopen_err = nervix_primitives::time::timeout(Duration::from_secs(5), async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                if let Err(error) = ingestor
+                    .next_batch(
+                        &host,
+                        IngestorBatchRequest {
+                            max_messages: NonZeroUsize::MIN,
+                            batch_timeout: None,
+                        },
+                        &cancellation,
+                    )
+                    .await
+                {
+                    return error;
+                }
+            }
+        })
+        .await
+        .assured("reopening on a closed connection reports a read failure");
+        assert_eq!(
+            *reopen_err.current_context(),
+            IngestorError::Read {
+                connector: RABBITMQ
+            }
+        );
+        assert!(
+            ingestor.needs_resume(),
+            "failed reopen drops the dead session"
+        );
+
+        assert!(matches!(
+            ingestor.resume(&host).await,
+            Ok(IngestorResume::Ready)
+        ));
+        let Ok(IngestorBatch::Messages(recovered)) = ingestor
+            .next_batch(
+                &host,
+                IngestorBatchRequest {
+                    max_messages: NonZeroUsize::MIN,
+                    batch_timeout: None,
+                },
+                &cancellation,
+            )
+            .await
+        else {
+            panic!("reconnected consumer reads the remaining message");
+        };
+        assert_eq!(recovered[0].payload(), b"m2");
+        ingestor
+            .acknowledge(std::slice::from_ref(recovered[0].position()))
+            .await
+            .assured("recovered message acknowledges");
+        ingestor.close().await.assured("closing ends the session");
+        drop((recovered, ingestor));
+
+        let served = broker.every_connection_ended().await;
+        assert_eq!(served.consume_requests, 2);
+        assert_eq!(served.acknowledged.len(), 1);
+    }
+
+    /// `close()` and `suspend()` while the consumer is paused still send `Connection.Close` and
+    /// await `Connection.Close-Ok` cleanly.
+    #[nervix_primitives::test]
+    async fn close_and_suspend_while_paused_close_the_connection_cleanly() {
+        let resolver = LiteralAddressResolver::load().await;
+        for close_in_place in [true, false] {
+            let script = Script {
+                deliveries: &[b"m1"],
+                ..Script::ACCEPTING
+            };
+            let broker = StandInBroker::start(vec![script]).await;
+            let host = nervix_connector_fake::FakeIngestorHost::default()
+                .with_dns(resolver.dns.clone())
+                .host();
+            let mut ingestor = ingestor_on(broker.client(), &host).await;
+            assert!(matches!(
+                ingestor.resume(&host).await,
+                Ok(IngestorResume::Ready)
+            ));
+            let cancellation = IngestorReadCancellation::new();
+            let Ok(IngestorBatch::Messages(batch)) = ingestor
+                .next_batch(
+                    &host,
+                    IngestorBatchRequest {
+                        max_messages: NonZeroUsize::MIN,
+                        batch_timeout: None,
+                    },
+                    &cancellation,
+                )
+                .await
+            else {
+                panic!("first read returns one message");
+            };
+            let returned = vec![batch[0].position().clone()];
+            drop(batch);
+            ingestor
+                .return_positions(&returned)
+                .await
+                .assured("returning pauses the consumer");
+            if close_in_place {
+                ingestor
+                    .close()
+                    .await
+                    .assured("close succeeds while paused");
+            } else {
+                ingestor
+                    .suspend()
+                    .await
+                    .assured("suspend succeeds while paused");
+            }
+            assert!(ingestor.needs_resume());
+            drop(ingestor);
+            let served = broker.every_connection_ended().await;
+            assert_eq!(served.cancel_requests.len(), 1);
+            assert_eq!(served.close_requests, 1);
+        }
+    }
+
+    /// If a silent broker ignores `Basic.Cancel`, `return_positions` bounds the wait by
+    /// `connect_timeout_ms`, closes the session, and reports `IngestorError::Return`.
+    #[nervix_primitives::test]
+    async fn returning_positions_bounds_wait_when_broker_ignores_basic_cancel() {
+        let resolver = LiteralAddressResolver::load().await;
+        let script = Script {
+            deliveries: &[b"m1"],
+            cancel: Step::Ignore,
+            close: Step::Ignore,
+            ..Script::ACCEPTING
+        };
+        let broker = StandInBroker::start(vec![script]).await;
+        let mut config = broker.client();
+        config.push(ClientConfigEntry {
+            key: "connect_timeout_ms".to_string(),
+            value: "100".to_string(),
+        });
+        let host = nervix_connector_fake::FakeIngestorHost::default()
+            .with_dns(resolver.dns.clone())
+            .host();
+        let mut ingestor = ingestor_on(config, &host).await;
+        assert!(matches!(
+            ingestor.resume(&host).await,
+            Ok(IngestorResume::Ready)
+        ));
+        let cancellation = IngestorReadCancellation::new();
+        let Ok(IngestorBatch::Messages(batch)) = ingestor
+            .next_batch(
+                &host,
+                IngestorBatchRequest {
+                    max_messages: NonZeroUsize::MIN,
+                    batch_timeout: None,
+                },
+                &cancellation,
+            )
+            .await
+        else {
+            panic!("first read returns one message");
+        };
+        let returned = vec![batch[0].position().clone()];
+        drop(batch);
+
+        let error = nervix_primitives::time::timeout(
+            Duration::from_secs(5),
+            ingestor.return_positions(&returned),
+        )
+        .await
+        .assured("return_positions bounds a silent basic.cancel")
+        .expect_err("a timed-out basic.cancel fails return_positions");
+        assert_eq!(
+            *error.current_context(),
+            IngestorError::Return {
+                connector: RABBITMQ
+            }
+        );
+        assert!(ingestor.needs_resume());
+        drop(ingestor);
+        let served = broker.every_connection_ended().await;
+        assert_eq!(served.cancel_requests.len(), 1);
     }
 }

@@ -1580,7 +1580,7 @@ mod tests {
         rabbitmq
             .build()
             .assured("a RABBITMQ QUEUE in NO ACK accepts SKIP");
-        rabbitmq.rate_limits = vec![pause_clause];
+        rabbitmq.rate_limits = vec![pause_clause.clone()];
         let error = rabbitmq
             .build()
             .expect_err("a RABBITMQ QUEUE in NO ACK refuses PAUSE");
@@ -1594,10 +1594,17 @@ mod tests {
         rabbitmq.delivery = Some(IngestDeliveryKind::AckSequential);
         assert!(rabbitmq.rate_limits_enabled());
         assert!(rabbitmq.rate_limit_behavior_enabled(RateLimitBehavior::Pause, false));
-        assert!(!rabbitmq.rate_limit_behavior_enabled(RateLimitBehavior::Pause, true));
+        assert!(rabbitmq.rate_limit_behavior_enabled(RateLimitBehavior::Pause, true));
         rabbitmq
             .build()
             .assured("a RABBITMQ QUEUE in ACK SEQUENTIAL accepts counting PAUSE");
+        rabbitmq.rate_limits = vec![super::RateLimitDraft {
+            measure: "payload.bytes".into(),
+            ..pause_clause
+        }];
+        rabbitmq
+            .build()
+            .assured("a RABBITMQ QUEUE in ACK SEQUENTIAL accepts measured PAUSE");
     }
 
     #[test]

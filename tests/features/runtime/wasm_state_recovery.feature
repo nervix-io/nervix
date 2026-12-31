@@ -166,9 +166,9 @@ Feature: Recovery from a rejected WASM guest snapshot
       """
       {"tenant":"alpha","message":"alpha-after-limit"}
       """
-    Then within "30s" SHOW WASM PROCESSOR "recovering_guest" STATE on the leader node contains
+    Then within "30s" SHOW WASM PROCESSOR "recovering_guest" STATE header on the leader node contains
       """
-      application state rejected, recovered
+      "state.recovery_rejection":"application state rejected","state.recovery_outcome":"recovered"
       """
     When http payload is posted to host "wasm-recovery-{{test_id}}.example.com" path "/events"
       """
@@ -262,9 +262,9 @@ Feature: Recovery from a rejected WASM guest snapshot
       """
       wasm processor 'recovering_guest' rejected-state recovery failed
       """
-    And within "30s" SHOW WASM PROCESSOR "recovering_guest" STATE on the leader node contains
+    And within "30s" SHOW WASM PROCESSOR "recovering_guest" STATE header on the leader node contains
       """
-      application state rejected, failed
+      "state.recovery_rejection":"application state rejected","state.recovery_outcome":"failed"
       """
     When fresh WASM reset guest initialization succeeds again on every node
     And the cluster is restarted
@@ -289,9 +289,9 @@ Feature: Recovery from a rejected WASM guest snapshot
       """
       "tenant":"alpha"
       """
-    And within "20s" SHOW WASM PROCESSOR "recovering_guest" STATE on the leader node contains
+    And within "20s" SHOW WASM PROCESSOR "recovering_guest" STATE header on the leader node contains
       """
-      application state rejected, failed
+      "state.recovery_rejection":"application state rejected","state.recovery_outcome":"failed"
       """
 
     Examples:

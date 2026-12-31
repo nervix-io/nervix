@@ -46,6 +46,10 @@ const COUNT_PLACEHOLDER: i64 = 0x5c6d_7e8f_1a2b_3c4d;
 /// count, the acknowledgement tokens the guest keeps, and the host's input buffer each own a
 /// disjoint range below and above the first page boundary.
 pub const ENVELOPE_ADDRESS: usize = 1024;
+#[allow(dead_code)]
+pub const STATE_TABLES_ADDRESS: usize = 2048;
+#[allow(dead_code)]
+pub const SCAN_REPLY_ADDRESS: usize = 2560;
 pub const STATE_ADDRESS: usize = 4096;
 pub const TOKENS_ADDRESS: usize = 8192;
 const INPUT_ADDRESS: usize = 65536;
@@ -77,6 +81,7 @@ fn processor_field(name: &str, ty: WasmProcessorType) -> WasmProcessorField {
         name: name.to_string(),
         ty,
         optional: false,
+        sensitive: false,
     }
 }
 
@@ -209,6 +214,91 @@ impl OutputEnvelope {
             carried_token_address: ENVELOPE_ADDRESS + token_offsets[0],
             source_token_address: ENVELOPE_ADDRESS + token_offsets[1],
             count_address: ENVELOPE_ADDRESS + count_offsets[0],
+        }
+    }
+}
+
+/// The state-tables declaration (`counters (branch_count I64)`) and 1-row scan reply template
+/// for the branch-counting guest, encoded once by the current guest ABI.
+#[allow(dead_code)]
+pub struct StateTableFixture {
+    pub declaration_text: String,
+    pub declaration_len: usize,
+    pub scan_reply_text: String,
+    pub scan_reply_len: usize,
+    pub scan_count_address: usize,
+}
+
+#[allow(dead_code)]
+impl StateTableFixture {
+    pub fn counters() -> Self {
+        let declaration = nervix_wasm_protocol::StateTablesDeclaration {
+            tables: vec![nervix_wasm_protocol::StateTableDeclaration {
+                schema: nervix_wasm_protocol::ProcessorSchema {
+                    name: "counters".to_owned(),
+                    fields: vec![nervix_wasm_protocol::ProcessorField {
+                        name: COUNT_FIELD.to_owned(),
+                        ty: nervix_wasm_protocol::ProcessorType::I64,
+                        optional: false,
+                        sensitive: false,
+                    }],
+                },
+                allows_delete: false,
+                allows_update: false,
+            }],
+        }
+        .encode();
+        assert!(
+            STATE_TABLES_ADDRESS + declaration.len() <= SCAN_REPLY_ADDRESS,
+            "state-tables declaration must fit before scan reply"
+        );
+
+        let schema = StdArc::new(Schema::new(vec![Field::new(
+            COUNT_FIELD,
+            DataType::Int64,
+            false,
+        )]));
+        let column = StdArc::new(Int64Array::from(vec![COUNT_PLACEHOLDER]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![column])
+            .assured("one Int64 column matches its one-field schema");
+        let mut ipc = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut ipc, &schema)
+                .assured("an in-memory IPC writer accepts a one-field schema");
+            writer
+                .write(&batch)
+                .assured("an in-memory IPC writer accepts a batch of its schema");
+            writer
+                .finish()
+                .assured("an in-memory IPC writer finishes its stream");
+        }
+        let scan_reply = nervix_wasm_protocol::StateScanReply {
+            arrow_ipc_batch: ipc,
+            next_position: None,
+        }
+        .encode();
+        assert!(
+            SCAN_REPLY_ADDRESS + scan_reply.len() <= STATE_ADDRESS,
+            "scan reply must fit before saved state"
+        );
+        let count_offsets = offsets_of(&scan_reply, COUNT_PLACEHOLDER.to_le_bytes());
+        assert_eq!(
+            count_offsets.len(),
+            1,
+            "the count placeholder appears once in the scan reply Arrow IPC batch"
+        );
+        Self {
+            declaration_text: declaration
+                .iter()
+                .map(|byte| format!("\\{byte:02x}"))
+                .collect(),
+            declaration_len: declaration.len(),
+            scan_reply_text: scan_reply
+                .iter()
+                .map(|byte| format!("\\{byte:02x}"))
+                .collect(),
+            scan_reply_len: scan_reply.len(),
+            scan_count_address: SCAN_REPLY_ADDRESS + count_offsets[0],
         }
     }
 }

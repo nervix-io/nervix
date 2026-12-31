@@ -15,7 +15,7 @@ inspection_families=(
     'window|SHOW WINDOW PROCESSOR chaos_window STATE rows'
     'reorderer|SHOW REORDERER chaos_reorderer STATE pending'
     'correlator|SHOW CORRELATOR chaos_correlator STATE left'
-    'wasm|SHOW WASM PROCESSOR chaos_counter STATE'
+    'wasm|SHOW WASM PROCESSOR chaos_counter STATE header'
     'inferencer|SHOW INFERENCER chaos_running STATE header'
 )
 # The default row bound, for a read that has to name its limit. A continuation follows a LIMIT.
@@ -76,11 +76,7 @@ inspection_read() {
     if [[ -n "${clauses}" ]]; then
         text+=" ${clauses}"
     fi
-    if [[ "${family}" == wasm ]]; then
-        text+=" FORMAT JSONL;"
-    else
-        text+=" FORMAT JSON;"
-    fi
+    text+=" FORMAT JSON;"
     rm -f "${output}.txt" "${output}.stderr" "${output}.document.json" "${output}.json" \
         "${output}.reader-error.txt"
     local previous_host="${cli_host}"
@@ -91,16 +87,8 @@ inspection_read() {
     domain_cli_command "${text}" "${output}.stderr" >"${output}.txt" || status=$?
     cli_host="${previous_host}"
     finished="$(epoch_ms)"
-    if [[ "${family}" == wasm ]]; then
-        {
-            sed -n '/^{.*}$/p' "${output}.txt"
-            inspection_stderr_refusal "${output}.stderr"
-        } | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' \
-            >"${output}.document.json" 2>/dev/null || : >"${output}.document.json"
-    else
-        sed -n '/^{/,$p' "${output}.txt" | jq -c -n 'input' >"${output}.document.json" 2>/dev/null \
-            || : >"${output}.document.json"
-    fi
+    sed -n '/^{/,$p' "${output}.txt" | jq -c -n 'input' >"${output}.document.json" 2>/dev/null \
+        || : >"${output}.document.json"
     if ! jq -n --slurpfile document "${output}.document.json" \
         --arg family "${family}" --arg phase "${read_phase}" --arg host "${host}" --arg statement "${text}" \
         --arg started "${started}" --arg finished "${finished}" --arg status "${status}" \

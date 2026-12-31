@@ -207,22 +207,7 @@ impl GuestSave {
     pub(super) fn guest(&self) -> &[u8] {
         self.opened().guest
     }
-
-    /// The save of `guest` at `revision` by a branch of `lifetime`, which an owner test reads
-    /// without a branch around it.
-    pub(super) fn saved_at(revision: NonZeroU64, lifetime: BranchLifetime, guest: Vec<u8>) -> Self {
-        Self {
-            revision,
-            state: Arc::new(SavedGuestState::new(
-                SealedGuestSave::new(lifetime, guest).encode(),
-                lifetime,
-                None,
-                None,
-            )),
-        }
-    }
 }
-
 impl<'a> RestorableGuestState<'a> {
     /// The guest state and host-scheduled timeouts a transferred snapshot carries, whichever
     /// lifetime saved it, for a proof that it restores at all: `None` when the guest had saved

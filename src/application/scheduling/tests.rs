@@ -956,14 +956,16 @@ fn planned_schedule_move_prefers_the_former_owner_for_the_first_replica_slot() {
         Vec::new(),
     );
 
+    let live = [
+        ClusterNodeName::parse("node-1").expect("valid name"),
+        ClusterNodeName::parse("node-2").expect("valid name"),
+        ClusterNodeName::parse("node-3").expect("valid name"),
+    ];
     prefer_former_owners_as_replicas(
         Some(&current),
         &mut planned,
-        &[
-            ClusterNodeName::parse("node-1").expect("valid name"),
-            ClusterNodeName::parse("node-2").expect("valid name"),
-            ClusterNodeName::parse("node-3").expect("valid name"),
-        ],
+        &live,
+        &super::UnitTargets::unconstrained(live.iter().cloned().collect()),
     );
 
     assert_eq!(
@@ -1003,13 +1005,15 @@ fn merge_existing_schedule_data_prefers_policy_target_when_primary_dies() {
         Vec::new(),
     );
 
+    let live = [
+        ClusterNodeName::parse("node-1").expect("valid name"),
+        ClusterNodeName::parse("node-3").expect("valid name"),
+    ];
     SessionServiceImpl::merge_existing_schedule_data(
         &mut next,
         Some(&existing),
-        &[
-            ClusterNodeName::parse("node-1").expect("valid name"),
-            ClusterNodeName::parse("node-3").expect("valid name"),
-        ],
+        &live,
+        &super::UnitTargets::unconstrained(live.iter().cloned().collect()),
     );
 
     assert_eq!(
@@ -1045,10 +1049,12 @@ fn merge_existing_schedule_data_falls_back_to_fresh_assignment_without_live_repl
         Vec::new(),
     );
 
+    let live = [ClusterNodeName::parse("node-1").expect("valid name")];
     SessionServiceImpl::merge_existing_schedule_data(
         &mut next,
         Some(&existing),
-        &[ClusterNodeName::parse("node-1").expect("valid name")],
+        &live,
+        &super::UnitTargets::unconstrained(live.iter().cloned().collect()),
     );
 
     assert_eq!(
@@ -1082,14 +1088,16 @@ fn merge_existing_schedule_data_preserves_matching_ingestor_assignment() {
         Vec::new(),
     );
 
+    let live = [
+        ClusterNodeName::parse("node-1").expect("valid name"),
+        ClusterNodeName::parse("node-2").expect("valid name"),
+        ClusterNodeName::parse("node-3").expect("valid name"),
+    ];
     SessionServiceImpl::merge_existing_schedule_data(
         &mut next,
         Some(&existing),
-        &[
-            ClusterNodeName::parse("node-1").expect("valid name"),
-            ClusterNodeName::parse("node-2").expect("valid name"),
-            ClusterNodeName::parse("node-3").expect("valid name"),
-        ],
+        &live,
+        &super::UnitTargets::unconstrained(live.iter().cloned().collect()),
     );
 
     assert_eq!(
@@ -1118,10 +1126,12 @@ impl ReplicaMerge {
     /// The assignment that is published while all three servers are live.
     fn published(&self) -> Vec<ClusterNodeName> {
         let mut next = Self::schedule(self.desired);
+        let live = ["node-1", "node-2", "node-3"].map(node_named);
         SessionServiceImpl::merge_existing_schedule_data(
             &mut next,
             Some(&Self::schedule(self.existing)),
-            &["node-1", "node-2", "node-3"].map(node_named),
+            &live,
+            &super::UnitTargets::unconstrained(live.iter().cloned().collect()),
         );
         let unit = single_unit(&next, 0);
         assert_eq!(
@@ -1270,7 +1280,13 @@ fn server_intakes_follow_live_membership_through_schedule_reconciliation() {
     ];
     for predecessor in [None, Some(&desired)] {
         let mut next = desired.clone();
-        SessionServiceImpl::merge_existing_schedule_data(&mut next, predecessor, &live);
+        let all_targets = super::UnitTargets::unconstrained(live.iter().cloned().collect());
+        SessionServiceImpl::merge_existing_schedule_data(
+            &mut next,
+            predecessor,
+            &live,
+            &all_targets,
+        );
         assert_eq!(single_unit(&next, 0).assigned_nodes, live);
         let intake = next
             .nodes()
@@ -1278,7 +1294,13 @@ fn server_intakes_follow_live_membership_through_schedule_reconciliation() {
             .expect("the fixture schedules its ingestor");
         assert!(live.iter().all(|node| intake.executes_on(node)));
         let previous = next.clone();
-        SessionServiceImpl::merge_existing_schedule_data(&mut next, Some(&previous), &live[..2]);
+        let two_targets = super::UnitTargets::unconstrained(live[..2].iter().cloned().collect());
+        SessionServiceImpl::merge_existing_schedule_data(
+            &mut next,
+            Some(&previous),
+            &live[..2],
+            &two_targets,
+        );
         assert_eq!(single_unit(&next, 0).assigned_nodes, live[..2]);
     }
 }
@@ -1307,14 +1329,16 @@ fn merge_existing_schedule_data_rejects_a_split_require_group() {
         vec![placement_group(members)],
     );
 
+    let live = [
+        ClusterNodeName::parse("node-1").expect("valid name"),
+        ClusterNodeName::parse("node-2").expect("valid name"),
+        ClusterNodeName::parse("node-3").expect("valid name"),
+    ];
     SessionServiceImpl::merge_existing_schedule_data(
         &mut next,
         Some(&existing),
-        &[
-            ClusterNodeName::parse("node-1").expect("valid name"),
-            ClusterNodeName::parse("node-2").expect("valid name"),
-            ClusterNodeName::parse("node-3").expect("valid name"),
-        ],
+        &live,
+        &super::UnitTargets::unconstrained(live.iter().cloned().collect()),
     );
 
     assert!(
@@ -1350,13 +1374,15 @@ fn merge_existing_schedule_data_preserves_an_intact_require_group() {
         vec![placement_group(members)],
     );
 
+    let live = [
+        ClusterNodeName::parse("node-1").expect("valid name"),
+        ClusterNodeName::parse("node-2").expect("valid name"),
+    ];
     SessionServiceImpl::merge_existing_schedule_data(
         &mut next,
         Some(&existing),
-        &[
-            ClusterNodeName::parse("node-1").expect("valid name"),
-            ClusterNodeName::parse("node-2").expect("valid name"),
-        ],
+        &live,
+        &super::UnitTargets::unconstrained(live.iter().cloned().collect()),
     );
 
     assert!(
@@ -1729,10 +1755,12 @@ fn merge_existing_schedule_data_continues_guest_state_lifetimes() {
         Vec::new(),
     );
 
+    let live = [node_named("node-1")];
     SessionServiceImpl::merge_existing_schedule_data(
         &mut next,
         Some(&existing),
-        &[node_named("node-1")],
+        &live,
+        &super::UnitTargets::unconstrained(live.iter().cloned().collect()),
     );
 
     assert_eq!(
@@ -1766,10 +1794,12 @@ fn merge_existing_schedule_data_starts_a_new_lifetime_for_a_rebound_module() {
     rebound.resource_version = 2;
     let mut next = ScheduledDomain::new(domain, vec![rebound_node], Vec::new());
 
+    let live = [node_named("node-1")];
     SessionServiceImpl::merge_existing_schedule_data(
         &mut next,
         Some(&existing),
-        &[node_named("node-1")],
+        &live,
+        &super::UnitTargets::unconstrained(live.iter().cloned().collect()),
     );
 
     let mut replaced = WasmStateGenerations::first();
@@ -1801,10 +1831,12 @@ fn merge_existing_schedule_data_keeps_lifetimes_through_a_limits_change() {
     tightened.limits.max_fuel = nonzero!(500_000u64);
     let mut next = ScheduledDomain::new(domain, vec![tightened_node], Vec::new());
 
+    let live = [node_named("node-1")];
     SessionServiceImpl::merge_existing_schedule_data(
         &mut next,
         Some(&existing),
-        &[node_named("node-1")],
+        &live,
+        &super::UnitTargets::unconstrained(live.iter().cloned().collect()),
     );
 
     assert_eq!(
@@ -1899,5 +1931,520 @@ fn failover_promotes_live_replica_before_policy_target() {
             named::<ClusterNodeName>("node-3"),
             named::<ClusterNodeName>("node-1")
         ]
+    );
+}
+
+#[cfg(test)]
+fn tagged_node_records(
+    entries: &[(&str, &[&str])],
+) -> std::collections::BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord> {
+    use meticulous::ResultExt as _;
+
+    let names = entries
+        .iter()
+        .map(|(name, _)| node_named(name))
+        .collect::<Vec<_>>();
+    let mut records = crate::registry::uniform_records(&names);
+    for (name, tags) in entries {
+        let record = records
+            .get_mut(&node_named(name))
+            .expect("uniform_records populates every requested node");
+        record.record.tags = nervix_models::NodeTags::from_assignments(tags.iter().copied())
+            .assured("fixture tags are valid");
+    }
+    records
+}
+
+#[cfg(test)]
+fn active_graph_from_plexus(source: &str) -> (DomainName, crate::registry::ActiveGraph) {
+    use meticulous::ResultExt as _;
+
+    let statements = nervix_plexus::client_statement::parse_client_statement_sources(source)
+        .expect("fixture Plexus statements must parse");
+    let mut domain = named::<DomainName>("rules");
+    let mut mutations = Vec::new();
+    for parsed in statements {
+        if let nervix_plexus::client_statement::ClientStatement::Server(statement) =
+            parsed.statement
+        {
+            match statement {
+                nervix_models::Statement::CreateDomain(create) => domain = create.body.id,
+                nervix_models::Statement::Create(create) => {
+                    let pinned = (*create.body)
+                        .try_map_resource_versions(|resource, requested| match requested {
+                            nervix_models::RequestedResourceVersion::Number(version) => Ok(version),
+                            nervix_models::RequestedResourceVersion::Latest => {
+                                Err(resource.clone())
+                            }
+                        })
+                        .expect("fixture uses no unpinned resources");
+                    mutations.push(crate::registry::RegistryMutation::Create(Box::new(pinned)));
+                }
+                other => panic!("unexpected fixture statement: {other:?}"),
+            }
+        }
+    }
+    let registry = crate::registry::Registry::new();
+    let planned = registry
+        .plan_mutations(&domain, &mutations)
+        .assured("the fixture validates");
+    registry.publish_planned(&domain, &planned);
+    let graph = registry
+        .view()
+        .expect("published view exists")
+        .active_graph(&domain)
+        .expect("the fixture installs its graph");
+    (domain, graph)
+}
+
+#[test]
+fn reconciliation_does_not_promote_forbidden_replica_when_require_owner_is_lost() {
+    use meticulous::ResultExt as _;
+
+    let (domain, graph) = active_graph_from_plexus(
+        "
+        CREATE UNPACED DOMAIN rules;
+        CREATE SCHEMA rule_event ( id I64 );
+        CREATE RELAY incoming SCHEMA rule_event UNPARAMETRIZED;
+        CREATE RELAY outgoing SCHEMA rule_event UNPARAMETRIZED;
+        CREATE JUNCTION held_far FROM incoming UNPARAMETRIZED
+          TO outgoing INHERIT ALL FLUSH IMMEDIATE;
+        CREATE PLACEMENT far_only FOR held_far REQUIRE NODES WHERE node.name = 'node-2';
+        ",
+    );
+
+    let all_records = tagged_node_records(&[("node-1", &[]), ("node-2", &[]), ("node-3", &[])]);
+    let mut existing = graph
+        .schedule_for_domain(
+            &domain,
+            &[
+                node_named("node-1"),
+                node_named("node-2"),
+                node_named("node-3"),
+            ],
+            1,
+            None,
+            &all_records,
+        )
+        .assured("initial schedule resolves");
+    let held_far_ref = nervix_models::NodeRef::new(
+        ModelKind::Junction,
+        named::<nervix_models::ModelName>("held_far"),
+    );
+    let held_far_unit = nervix_models::NodeUnitRef::new(held_far_ref, nervix_models::Unit::SINGLE);
+    let held_far_existing = existing
+        .placement
+        .unit_mut(&held_far_unit)
+        .expect("held_far is scheduled");
+    held_far_existing.primary_node = Some(node_named("node-2"));
+    held_far_existing.assigned_nodes = vec![node_named("node-2"), node_named("node-1")];
+
+    // node-2 crashes, node-3 is cordoned, leaving only forbidden node-1 schedulable.
+    let live_voters = vec![node_named("node-1"), node_named("node-3")];
+    let live_voter_set = live_voters.iter().cloned().collect::<BTreeSet<_>>();
+    let schedulable = vec![node_named("node-1")];
+    let schedulable_set = schedulable.iter().cloned().collect::<BTreeSet<_>>();
+    let live_records = tagged_node_records(&[("node-1", &[]), ("node-3", &[])]);
+
+    let mut schedule = graph
+        .schedule_for_domain(&domain, &schedulable, 1, Some(&existing), &live_records)
+        .assured("reconcile schedule resolves");
+    let targets = super::UnitTargets::of_graph(&graph, &domain, &live_records, schedulable_set)
+        .assured("node rules judge cleanly");
+    let mut failover_existing = existing.clone();
+    let failover_moves = SessionServiceImpl::failover_unavailable_scheduled_nodes(
+        &mut failover_existing,
+        Some(&schedule),
+        &live_voter_set,
+        &targets,
+    );
+    SessionServiceImpl::merge_existing_schedule_data(
+        &mut schedule,
+        Some(&failover_existing),
+        &live_voters,
+        &targets,
+    );
+
+    assert!(
+        !failover_moves
+            .iter()
+            .any(|moved| moved.label.contains("held_far")),
+        "no admitted node exists for held_far: {failover_moves:?}"
+    );
+    let reconciled = schedule
+        .placement
+        .unit(&held_far_unit)
+        .expect("held_far remains scheduled");
+    assert_eq!(
+        reconciled.primary_node.as_ref(),
+        Some(&node_named("node-2")),
+        "reconciliation must not promote forbidden replica node-1"
+    );
+    assert_eq!(
+        reconciled.assigned_nodes,
+        vec![node_named("node-2")],
+        "forbidden live replica node-1 must be dropped while held_far waits for node-2"
+    );
+}
+
+#[test]
+fn reconciliation_drops_forbidden_live_replica_and_keeps_cordoned_admitted_replica() {
+    use meticulous::ResultExt as _;
+
+    let (domain, graph) = active_graph_from_plexus(
+        "
+        CREATE UNPACED DOMAIN rules;
+        CREATE SCHEMA rule_event ( id I64 );
+        CREATE RELAY incoming SCHEMA rule_event UNPARAMETRIZED;
+        CREATE RELAY outgoing SCHEMA rule_event UNPARAMETRIZED;
+        CREATE JUNCTION held_far FROM incoming UNPARAMETRIZED
+          TO outgoing INHERIT ALL FLUSH IMMEDIATE;
+        CREATE PLACEMENT eu_only FOR held_far REQUIRE NODES WHERE tag('zone') = 'eu';
+        ",
+    );
+
+    let held_far_unit = nervix_models::NodeUnitRef::new(
+        nervix_models::NodeRef::new(
+            ModelKind::Junction,
+            named::<nervix_models::ModelName>("held_far"),
+        ),
+        nervix_models::Unit::SINGLE,
+    );
+    let live_all = vec![
+        node_named("node-1"),
+        node_named("node-2"),
+        node_named("node-3"),
+    ];
+
+    // Case 1: only node-2 is tagged zone=eu; node-1 (untagged) is a forbidden live replica.
+    let one_eu_records =
+        tagged_node_records(&[("node-1", &[]), ("node-2", &["zone=eu"]), ("node-3", &[])]);
+    let mut existing = graph
+        .schedule_for_domain(&domain, &live_all, 1, None, &one_eu_records)
+        .assured("initial schedule resolves");
+    {
+        let unit = existing
+            .placement
+            .unit_mut(&held_far_unit)
+            .expect("held_far is scheduled");
+        unit.primary_node = Some(node_named("node-2"));
+        unit.assigned_nodes = vec![node_named("node-2"), node_named("node-1")];
+    }
+    let live_all_set = live_all.iter().cloned().collect::<BTreeSet<_>>();
+    let one_eu_targets =
+        super::UnitTargets::of_graph(&graph, &domain, &one_eu_records, live_all_set.clone())
+            .assured("node rules judge cleanly");
+    let mut next = graph
+        .schedule_for_domain(&domain, &live_all, 1, Some(&existing), &one_eu_records)
+        .assured("reconcile schedule resolves");
+    SessionServiceImpl::merge_existing_schedule_data(
+        &mut next,
+        Some(&existing),
+        &live_all,
+        &one_eu_targets,
+    );
+    let unit = next
+        .placement
+        .unit(&held_far_unit)
+        .expect("held_far remains scheduled");
+    assert_eq!(unit.primary_node.as_ref(), Some(&node_named("node-2")));
+    assert_eq!(
+        unit.assigned_nodes,
+        vec![node_named("node-2")],
+        "forbidden live replica node-1 must be dropped when no other admitted node exists"
+    );
+
+    // Case 2: node-2 and node-3 are tagged zone=eu; forbidden replica node-1 is replaced by node-3.
+    let two_eu_records = tagged_node_records(&[
+        ("node-1", &[]),
+        ("node-2", &["zone=eu"]),
+        ("node-3", &["zone=eu"]),
+    ]);
+    let two_eu_targets =
+        super::UnitTargets::of_graph(&graph, &domain, &two_eu_records, live_all_set)
+            .assured("node rules judge cleanly");
+    let mut next_replaced = graph
+        .schedule_for_domain(&domain, &live_all, 1, Some(&existing), &two_eu_records)
+        .assured("reconcile schedule resolves");
+    SessionServiceImpl::merge_existing_schedule_data(
+        &mut next_replaced,
+        Some(&existing),
+        &live_all,
+        &two_eu_targets,
+    );
+    let unit = next_replaced
+        .placement
+        .unit(&held_far_unit)
+        .expect("held_far remains scheduled");
+    assert_eq!(unit.primary_node.as_ref(), Some(&node_named("node-2")));
+    assert_eq!(
+        unit.assigned_nodes,
+        vec![node_named("node-2"), node_named("node-3")],
+        "forbidden live replica node-1 must be replaced by admitted node-3"
+    );
+
+    // Case 3: node-3 is cordoned (not in schedulable) yet still tagged zone=eu -> replica stays.
+    let existing_admitted = next_replaced;
+    let schedulable_without_3 = vec![node_named("node-1"), node_named("node-2")];
+    let cordoned_targets = super::UnitTargets::of_graph(
+        &graph,
+        &domain,
+        &two_eu_records,
+        schedulable_without_3.iter().cloned().collect(),
+    )
+    .assured("node rules judge cleanly");
+    let mut next_cordoned = graph
+        .schedule_for_domain(
+            &domain,
+            &schedulable_without_3,
+            1,
+            Some(&existing_admitted),
+            &two_eu_records,
+        )
+        .assured("reconcile schedule resolves");
+    SessionServiceImpl::merge_existing_schedule_data(
+        &mut next_cordoned,
+        Some(&existing_admitted),
+        &live_all,
+        &cordoned_targets,
+    );
+    let unit = next_cordoned
+        .placement
+        .unit(&held_far_unit)
+        .expect("held_far remains scheduled");
+    assert_eq!(
+        unit.assigned_nodes,
+        vec![node_named("node-2"), node_named("node-3")],
+        "a cordoned server still admitted by REQUIRE must keep its existing replica"
+    );
+}
+
+#[test]
+fn placement_group_reconciliation_drops_forbidden_live_replica_and_never_promotes_it() {
+    use meticulous::ResultExt as _;
+
+    let (domain, graph) = active_graph_from_plexus(
+        "
+        CREATE UNPACED DOMAIN rules;
+        CREATE SCHEMA rule_event ( id I64 );
+        CREATE RELAY incoming SCHEMA rule_event UNPARAMETRIZED;
+        CREATE RELAY middle SCHEMA rule_event UNPARAMETRIZED;
+        CREATE RELAY outgoing SCHEMA rule_event UNPARAMETRIZED;
+        CREATE JUNCTION alpha FROM incoming UNPARAMETRIZED
+          TO middle INHERIT ALL FLUSH IMMEDIATE;
+        CREATE JUNCTION beta FROM middle UNPARAMETRIZED
+          TO outgoing INHERIT ALL FLUSH IMMEDIATE;
+        CREATE PLACEMENT together FROM alpha TO beta REQUIRE COLOCATION;
+        CREATE PLACEMENT eu_only FOR alpha REQUIRE NODES WHERE tag('zone') = 'eu';
+        ",
+    );
+    let alpha = nervix_models::NodeUnitRef::new(
+        nervix_models::NodeRef::new(
+            ModelKind::Junction,
+            named::<nervix_models::ModelName>("alpha"),
+        ),
+        nervix_models::Unit::SINGLE,
+    );
+    let beta = nervix_models::NodeUnitRef::new(
+        nervix_models::NodeRef::new(
+            ModelKind::Junction,
+            named::<nervix_models::ModelName>("beta"),
+        ),
+        nervix_models::Unit::SINGLE,
+    );
+    let all_nodes = vec![
+        node_named("node-1"),
+        node_named("node-2"),
+        node_named("node-3"),
+    ];
+    let records_live =
+        tagged_node_records(&[("node-1", &[]), ("node-2", &["zone=eu"]), ("node-3", &[])]);
+    let mut existing = graph
+        .schedule_for_domain(&domain, &all_nodes, 1, None, &records_live)
+        .assured("initial schedule resolves");
+    for member in [&alpha, &beta] {
+        let unit = existing
+            .placement
+            .unit_mut(member)
+            .expect("group member is scheduled");
+        unit.primary_node = Some(node_named("node-2"));
+        unit.assigned_nodes = vec![node_named("node-2"), node_named("node-1")];
+    }
+
+    // While node-2 is live, forbidden live replica node-1 is dropped from the whole group.
+    let targets_live = super::UnitTargets::of_graph(
+        &graph,
+        &domain,
+        &records_live,
+        all_nodes.iter().cloned().collect(),
+    )
+    .assured("node rules judge cleanly");
+    let mut merged_live = graph
+        .schedule_for_domain(&domain, &all_nodes, 1, Some(&existing), &records_live)
+        .assured("reconcile schedule resolves");
+    SessionServiceImpl::merge_existing_schedule_data(
+        &mut merged_live,
+        Some(&existing),
+        &all_nodes,
+        &targets_live,
+    );
+    for member in [&alpha, &beta] {
+        let unit = merged_live
+            .placement
+            .unit(member)
+            .expect("group member remains scheduled");
+        assert_eq!(unit.primary_node.as_ref(), Some(&node_named("node-2")));
+        assert_eq!(unit.assigned_nodes, vec![node_named("node-2")]);
+    }
+
+    // When node-2 is lost, forbidden live replica node-1 is neither promoted nor kept.
+    let live_without_2 = vec![node_named("node-1"), node_named("node-3")];
+    let records_without_2 = tagged_node_records(&[("node-1", &[]), ("node-3", &[])]);
+    let targets_without_2 = super::UnitTargets::of_graph(
+        &graph,
+        &domain,
+        &records_without_2,
+        live_without_2.iter().cloned().collect(),
+    )
+    .assured("node rules judge cleanly");
+    let mut failover_existing = existing.clone();
+    let mut merged_lost = graph
+        .schedule_for_domain(
+            &domain,
+            &live_without_2,
+            1,
+            Some(&existing),
+            &records_without_2,
+        )
+        .assured("reconcile schedule resolves");
+    SessionServiceImpl::failover_unavailable_scheduled_nodes(
+        &mut failover_existing,
+        Some(&merged_lost),
+        &live_without_2.iter().cloned().collect(),
+        &targets_without_2,
+    );
+    SessionServiceImpl::merge_existing_schedule_data(
+        &mut merged_lost,
+        Some(&failover_existing),
+        &live_without_2,
+        &targets_without_2,
+    );
+    for member in [&alpha, &beta] {
+        let unit = merged_lost
+            .placement
+            .unit(member)
+            .expect("group member remains scheduled");
+        assert_eq!(unit.primary_node.as_ref(), Some(&node_named("node-2")));
+        assert_eq!(unit.assigned_nodes, vec![node_named("node-2")]);
+    }
+}
+
+#[test]
+fn drain_and_former_owner_preference_drop_a_former_owner_disallowed_by_require() {
+    use meticulous::ResultExt as _;
+
+    let (domain, graph) = active_graph_from_plexus(
+        "
+        CREATE UNPACED DOMAIN rules;
+        CREATE SCHEMA rule_event ( id I64 );
+        CREATE RELAY incoming SCHEMA rule_event UNPARAMETRIZED;
+        CREATE RELAY outgoing SCHEMA rule_event UNPARAMETRIZED;
+        CREATE JUNCTION held_far FROM incoming UNPARAMETRIZED
+          TO outgoing INHERIT ALL FLUSH IMMEDIATE;
+        CREATE PLACEMENT eu_only FOR held_far REQUIRE NODES WHERE tag('zone') = 'eu';
+        ",
+    );
+    let held_far_unit = nervix_models::NodeUnitRef::new(
+        nervix_models::NodeRef::new(
+            ModelKind::Junction,
+            named::<nervix_models::ModelName>("held_far"),
+        ),
+        nervix_models::Unit::SINGLE,
+    );
+    let live = vec![
+        node_named("node-1"),
+        node_named("node-2"),
+        node_named("node-3"),
+    ];
+    let records = tagged_node_records(&[
+        ("node-1", &[]),
+        ("node-2", &["zone=eu"]),
+        ("node-3", &["zone=eu"]),
+    ]);
+    let targets = super::UnitTargets::of_graph(
+        &graph,
+        &domain,
+        &records,
+        BTreeSet::from([node_named("node-2"), node_named("node-3")]),
+    )
+    .assured("node rules judge cleanly");
+
+    // Draining violating node-1 onto admitted node-2 must not keep forbidden node-1 as replica.
+    let mut draining = graph
+        .schedule_for_domain(&domain, &live, 1, None, &records)
+        .assured("initial schedule resolves");
+    {
+        let unit = draining
+            .placement
+            .unit_mut(&held_far_unit)
+            .expect("held_far is scheduled");
+        unit.primary_node = Some(node_named("node-1"));
+        unit.assigned_nodes = vec![node_named("node-1"), node_named("node-3")];
+    }
+    let desired = graph
+        .schedule_for_domain(
+            &domain,
+            &[node_named("node-2"), node_named("node-3")],
+            1,
+            None,
+            &records,
+        )
+        .assured("desired schedule resolves");
+    let moved = SessionServiceImpl::move_next_scheduled_node_for_drain(
+        &mut draining,
+        &desired,
+        &node_named("node-1"),
+        &live.iter().cloned().collect(),
+        &targets,
+    );
+    assert!(moved.is_some());
+    let drained_unit = draining
+        .placement
+        .unit(&held_far_unit)
+        .expect("held_far remains scheduled");
+    assert!(
+        !drained_unit.assigned_nodes.contains(&node_named("node-1")),
+        "forbidden former owner node-1 must not remain as replica: {:?}",
+        drained_unit.assigned_nodes
+    );
+
+    // prefer_former_owners_as_replicas must also skip forbidden former owner node-1.
+    let mut planned = desired.clone();
+    {
+        let unit = planned
+            .placement
+            .unit_mut(&held_far_unit)
+            .expect("held_far is scheduled");
+        unit.primary_node = Some(node_named("node-2"));
+        unit.assigned_nodes = vec![node_named("node-2"), node_named("node-3")];
+    }
+    let mut current_on_1 = desired;
+    {
+        let unit = current_on_1
+            .placement
+            .unit_mut(&held_far_unit)
+            .expect("held_far is scheduled");
+        unit.primary_node = Some(node_named("node-1"));
+        unit.assigned_nodes = vec![node_named("node-1"), node_named("node-3")];
+    }
+    prefer_former_owners_as_replicas(Some(&current_on_1), &mut planned, &live, &targets);
+    let preferred_unit = planned
+        .placement
+        .unit(&held_far_unit)
+        .expect("held_far remains scheduled");
+    assert_eq!(
+        preferred_unit.assigned_nodes,
+        vec![node_named("node-2"), node_named("node-3")],
+        "forbidden former owner node-1 must not replace admitted replica node-3"
     );
 }
