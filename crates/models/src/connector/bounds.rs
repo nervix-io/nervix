@@ -26,9 +26,11 @@
 
 use std::{collections::BTreeSet, fmt, time::Duration};
 
-use strum::AsRefStr;
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use serde::{Deserialize, Serialize};
+use strum::{AsRefStr, Display};
 
-use crate::ClientConfigKey;
+use crate::{ClientConfigKey, ClientConfigPresence};
 
 /// How much one entity's connector holds and how long it waits, whatever its statement says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,12 +101,24 @@ impl DeclaredBounds {
 /// connection. Over HTTP/1.1 the socket's own buffers hold the sender back.
 pub(crate) const HTTP2_RESPONSE_WINDOW: DeclaredBuffer = DeclaredBuffer {
     name: BufferName::new("response_window"),
+    owner: crate::BufferOwner::Operation,
     counting: BufferCounting::Unknown,
     holds: "response data HTTP/2 flow control admits before the client reads it: \
             http2_stream_window_bytes of each response, within http2_connection_window_bytes of \
             its connection",
     bound: BufferBound::Bounded {
-        capacity: BufferCapacity::Setting("http2_stream_window_bytes"),
+        capacity: BufferCapacity::Within {
+            capacity: &BufferCapacity::client(
+                &ClientConfigKey::HTTP2_STREAM_WINDOW,
+                BufferLimitUnit::Bytes,
+                BufferLimitScope::PerStream,
+            ),
+            enclosing: &BufferCapacity::client(
+                &ClientConfigKey::HTTP2_CONNECTION_WINDOW,
+                BufferLimitUnit::Bytes,
+                BufferLimitScope::PerConnection,
+            ),
+        },
         overflow: BufferOverflow::Backpressure,
     },
 };
@@ -117,10 +131,208 @@ pub struct DeclaredBuffer {
     pub name: BufferName,
     /// Whether a node knows how many bytes the buffer holds, and where it counts them.
     pub counting: BufferCounting,
+    /// The lifetime that owns the allocation.
+    pub owner: BufferOwner,
     /// What the buffer holds, as the matrix names it.
     pub holds: &'static str,
     /// How much it holds, and what happens to more.
     pub bound: BufferBound,
+}
+
+/// The owner whose lifetime creates and releases a connector buffer.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+    AsRefStr,
+    Display,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum BufferOwner {
+    Instance,
+    Operation,
+    TopicPartitionConsumer,
+    Consumer,
+    Connection,
+    ClientPool,
+    ClientSession,
+    Listener,
+}
+
+impl BufferOwner {
+    pub const fn in_words(self) -> &'static str {
+        match self {
+            Self::Instance => "connector instance",
+            Self::Operation => "operation",
+            Self::TopicPartitionConsumer => "topic-partition consumer",
+            Self::Consumer => "consumer",
+            Self::Connection => "connection",
+            Self::ClientPool => "client pool",
+            Self::ClientSession => "client session",
+            Self::Listener => "listener",
+        }
+    }
+}
+
+/// The unit of a configured limit. Only a byte observation contributes to measured memory.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+    AsRefStr,
+    Display,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum BufferLimitUnit {
+    Bytes,
+    Kilobytes,
+    Kibibytes,
+    Messages,
+    FlowPermits,
+    Connections,
+    Commands,
+    Rows,
+    Batches,
+    Frames,
+    Headers,
+    Packets,
+    Records,
+    Requests,
+    Positions,
+    Reports,
+    Jobs,
+    Lists,
+    Receipts,
+    Series,
+    Samples,
+    Discards,
+}
+
+impl BufferLimitUnit {
+    pub const fn in_words(self) -> &'static str {
+        match self {
+            Self::Bytes => "bytes",
+            Self::Kilobytes => "kilobytes",
+            Self::Kibibytes => "kibibytes",
+            Self::Messages => "messages",
+            Self::FlowPermits => "flow permits",
+            Self::Connections => "connections",
+            Self::Commands => "commands",
+            Self::Rows => "rows",
+            Self::Batches => "batches",
+            Self::Frames => "frames",
+            Self::Headers => "headers",
+            Self::Packets => "packets",
+            Self::Records => "records",
+            Self::Requests => "requests",
+            Self::Positions => "positions",
+            Self::Reports => "reports",
+            Self::Jobs => "jobs",
+            Self::Lists => "lists",
+            Self::Receipts => "receipts",
+            Self::Series => "series",
+            Self::Samples => "samples",
+            Self::Discards => "discards",
+        }
+    }
+}
+
+/// The part of a buffer or group of buffers to which a limit applies.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+    AsRefStr,
+    Display,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum BufferLimitScope {
+    PerOwner,
+    PerFrame,
+    PerRequest,
+    PerConnection,
+    PerMessage,
+    PerPoll,
+    PerResponse,
+    PerStream,
+    PerServer,
+    PerValue,
+    PerPacket,
+    PerListener,
+    FetchThreshold,
+    PerDatabaseServer,
+    PerProducerGrant,
+}
+
+/// A declared quantity whose value and unit are known. This is a bound, never a measurement.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct BufferLimit {
+    pub amount: u64,
+    pub unit: BufferLimitUnit,
+    pub scope: BufferLimitScope,
+}
+
+impl BufferLimit {
+    pub fn text(self, owner: BufferOwner) -> String {
+        let scope = match self.scope {
+            BufferLimitScope::PerOwner => owner.in_words(),
+            BufferLimitScope::PerFrame => "frame",
+            BufferLimitScope::PerRequest => "request",
+            BufferLimitScope::PerConnection => "connection",
+            BufferLimitScope::PerMessage => "message",
+            BufferLimitScope::PerPoll => "poll",
+            BufferLimitScope::PerResponse => "response",
+            BufferLimitScope::PerStream => "stream",
+            BufferLimitScope::PerServer => "physical server",
+            BufferLimitScope::PerValue => "decoded value",
+            BufferLimitScope::PerPacket => "packet",
+            BufferLimitScope::PerListener => "listener",
+            BufferLimitScope::FetchThreshold => {
+                return format!(
+                    "{} {} before fetching more",
+                    self.amount,
+                    self.unit.in_words()
+                );
+            }
+            BufferLimitScope::PerDatabaseServer => "database server",
+            BufferLimitScope::PerProducerGrant => "producer grant",
+        };
+        format!("{} {} per {scope}", self.amount, self.unit.in_words())
+    }
 }
 
 /// The short name one entity gives a buffer: the word a memory report and a metric label use for
@@ -206,7 +418,11 @@ impl BufferBound {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferCapacity {
     /// A fixed number of items, `count` of `unit`, that Nervix sets.
-    Items { count: u64, unit: &'static str },
+    Items {
+        count: u64,
+        unit: BufferLimitUnit,
+        detail: &'static str,
+    },
     /// A fixed number of bytes that Nervix sets.
     Bytes(u64),
     /// The statement clause or client key that sets it, as a statement writes it.
@@ -219,9 +435,92 @@ pub enum BufferCapacity {
     ClusterParameter(crate::ClusterParameterKey),
     /// The driver's own default, which no Nervix key sets, as the matrix states it.
     Driver(&'static str),
+    /// A driver default that has a known quantity and unit.
+    DriverLimit {
+        description: &'static str,
+        limit: BufferLimit,
+    },
+    /// A limit whose effective value comes from a declared client key.
+    ClientLimit {
+        key: &'static ClientConfigKey,
+        unit: BufferLimitUnit,
+        scope: BufferLimitScope,
+        /// The pinned driver's own default where Nervix leaves the key unset.
+        driver_default: Option<u64>,
+        /// An extra allowance the driver adds around the configured payload size.
+        overhead: u64,
+    },
+    /// The maximum number of connections declared by the named client's pool.
+    PoolConnections(BufferLimitScope),
+    /// The configured emitter batch size applies to one encoded operation.
+    BatchBytes(BufferLimitScope),
+    /// The smaller of the configured emitter batch size and the protocol's per-request ceiling.
+    CappedBatchBytes(u64),
+    /// The configured number of messages in an emitter batch.
+    BatchMessages(BufferLimitScope),
+    /// The size of a body or decoded value, with the clause that sets it.
+    ResponseBody(&'static str),
+    /// The configured bytes an ingestor may keep during an `ON QUIESCE BUFFER` pause.
+    QuiesceBytes,
+    /// The maximum number of retained Prometheus series.
+    Series,
+    /// The protocol's batch ceiling on one CLIENT PRODUCER grant.
+    ProducerBatches,
+    /// A pipeline limited by the operating mode's acknowledgement window.
+    Acknowledgements {
+        description: &'static str,
+        unit: BufferLimitUnit,
+        scope: BufferLimitScope,
+        additional: u64,
+    },
+    /// A message limit set by the acknowledgement window or by the unacknowledged mode.
+    DeliveryMessages {
+        description: &'static str,
+        no_ack: &'static BufferCapacity,
+    },
+    /// A configured limit applies to a part of the surrounding storage.
+    Scoped {
+        capacity: &'static BufferCapacity,
+        scope: BufferLimitScope,
+    },
+    /// A capacity that also shares a single enclosing limit with other buffers.
+    Within {
+        capacity: &'static BufferCapacity,
+        enclosing: &'static BufferCapacity,
+    },
 }
 
 impl BufferCapacity {
+    pub const fn client(
+        key: &'static ClientConfigKey,
+        unit: BufferLimitUnit,
+        scope: BufferLimitScope,
+    ) -> Self {
+        Self::ClientLimit {
+            key,
+            unit,
+            scope,
+            driver_default: None,
+            overhead: 0,
+        }
+    }
+
+    pub const fn driver(
+        description: &'static str,
+        amount: u64,
+        unit: BufferLimitUnit,
+        scope: BufferLimitScope,
+    ) -> Self {
+        Self::DriverLimit {
+            description,
+            limit: BufferLimit {
+                amount,
+                unit,
+                scope,
+            },
+        }
+    }
+
     /// The node setting that sets the capacity, where one does.
     pub fn node_setting(&self) -> Option<&'static str> {
         match self {
@@ -230,7 +529,21 @@ impl BufferCapacity {
             | Self::Bytes(_)
             | Self::Setting(_)
             | Self::ClusterParameter(_)
-            | Self::Driver(_) => None,
+            | Self::Driver(_)
+            | Self::DriverLimit { .. }
+            | Self::ClientLimit { .. }
+            | Self::PoolConnections(_)
+            | Self::BatchBytes(_)
+            | Self::CappedBatchBytes(_)
+            | Self::BatchMessages(_)
+            | Self::ResponseBody(_)
+            | Self::QuiesceBytes
+            | Self::Series
+            | Self::ProducerBatches
+            | Self::Acknowledgements { .. }
+            | Self::DeliveryMessages { .. }
+            | Self::Within { .. } => None,
+            Self::Scoped { capacity, .. } => capacity.node_setting(),
         }
     }
 }
@@ -238,9 +551,18 @@ impl BufferCapacity {
 impl fmt::Display for BufferCapacity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Items { count, unit } => write!(formatter, "at most {count} {unit}"),
+            Self::Items { count, detail, .. } => write!(formatter, "at most {count} {detail}"),
             Self::Bytes(bytes) => write!(formatter, "at most {bytes} bytes"),
-            Self::Setting(setting) => write!(formatter, "set by {setting}"),
+            Self::Setting(setting)
+            | Self::ResponseBody(setting)
+            | Self::DeliveryMessages {
+                description: setting,
+                ..
+            }
+            | Self::Acknowledgements {
+                description: setting,
+                ..
+            } => write!(formatter, "set by {setting}"),
             Self::NodeSetting(setting) => write!(formatter, "set by node setting `--{setting}`"),
             Self::ClusterParameter(parameter) => write!(
                 formatter,
@@ -248,6 +570,61 @@ impl fmt::Display for BufferCapacity {
                 parameter.keyword()
             ),
             Self::Driver(default) => write!(formatter, "driver default, {default}"),
+            Self::DriverLimit { description, .. } => {
+                write!(formatter, "driver default, {description}")
+            }
+            Self::ClientLimit {
+                key,
+                unit,
+                scope,
+                driver_default,
+                overhead,
+            } => {
+                write!(formatter, "set by {}", key.name)?;
+                if *overhead > 0 {
+                    write!(formatter, " plus {overhead} bytes")?;
+                }
+                if *scope == BufferLimitScope::PerFrame {
+                    formatter.write_str(" per frame")?;
+                }
+                if *overhead == 0
+                    && let ClientConfigPresence::Defaulted(default) = key.presence
+                {
+                    write!(formatter, ", {default} {} when omitted", unit.in_words())?;
+                }
+                if let Some(default) = driver_default {
+                    write!(formatter, ", driver default {default} {}", unit.in_words())?;
+                }
+                Ok(())
+            }
+            Self::PoolConnections(BufferLimitScope::PerDatabaseServer) => {
+                formatter.write_str("set by POOL SIZE MAX per database server")
+            }
+            Self::PoolConnections(_) => formatter.write_str("set by POOL SIZE MAX"),
+            Self::BatchBytes(_) => formatter.write_str("set by BATCH MAX SIZE for one request"),
+            Self::CappedBatchBytes(cap) => {
+                write!(
+                    formatter,
+                    "set by BATCH MAX SIZE for one request, up to {cap} bytes"
+                )
+            }
+            Self::BatchMessages(_) => {
+                formatter.write_str("set by BATCH MAX MESSAGES for one request")
+            }
+            Self::QuiesceBytes => formatter.write_str("set by ON QUIESCE BUFFER MAX SIZE"),
+            Self::Series => formatter.write_str("set by MAX SERIES"),
+            Self::ProducerBatches => write!(
+                formatter,
+                "at most {} batches per producer grant",
+                crate::MAX_CLIENT_PRODUCER_BATCHES,
+            ),
+            Self::Scoped { capacity, .. } => capacity.fmt(formatter),
+            Self::Within {
+                capacity,
+                enclosing,
+            } => {
+                write!(formatter, "{capacity}, within the limit {enclosing}")
+            }
         }
     }
 }
@@ -479,6 +856,7 @@ mod tests {
         const UNKEYED: DeclaredBounds = DeclaredBounds {
             buffers: &[DeclaredBuffer {
                 name: BufferName::new("read_ahead"),
+                owner: crate::BufferOwner::Instance,
                 counting: BufferCounting::Unknown,
                 holds: "messages read ahead",
                 bound: BufferBound::Unbounded,
@@ -515,6 +893,7 @@ mod tests {
             buffers: &[
                 DeclaredBuffer {
                     name: BufferName::new("request_body"),
+                    owner: crate::BufferOwner::Instance,
                     counting: BufferCounting::WithHolder,
                     holds: "a request body",
                     bound: BufferBound::Bounded {
@@ -526,6 +905,7 @@ mod tests {
                 },
                 DeclaredBuffer {
                     name: BufferName::new("unresolved_requests"),
+                    owner: crate::BufferOwner::Instance,
                     counting: BufferCounting::NoData,
                     holds: "unresolved requests",
                     bound: BufferBound::Bounded {
@@ -535,6 +915,7 @@ mod tests {
                 },
                 DeclaredBuffer {
                     name: BufferName::new("read_ahead"),
+                    owner: crate::BufferOwner::Instance,
                     counting: BufferCounting::Unknown,
                     holds: "frames read ahead",
                     bound: BufferBound::Unbounded,

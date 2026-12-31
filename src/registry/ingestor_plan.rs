@@ -307,6 +307,15 @@ pub(crate) enum EndpointRequestPlan {
 }
 
 impl EndpointRequestPlan {
+    fn buffer_acknowledgements(&self) -> Option<u64> {
+        match self {
+            Self::NoAck => None,
+            Self::Ack { max, .. } => {
+                Some(u64::try_from(max.get()).verified("a checked endpoint request limit fits u64"))
+            }
+        }
+    }
+
     fn decide(
         ingestor: &IngestorName,
         mode: &EndpointIngestMode,
@@ -522,6 +531,57 @@ pub(crate) enum IngestorConnectorPlan {
     Sqs(SqsIngestorStartPlan),
     Websockets(WebsocketsIngestorStartPlan),
     Syslog(SyslogIngestorStartPlan),
+}
+
+impl IngestorConnectorPlan {
+    /// The client settings a buffer declaration may refer to.
+    pub(crate) fn buffer_client(&self) -> Option<&IngestorClientSpec> {
+        Some(match self {
+            Self::Http(HttpIngestorStartPlan::Request(plan)) => &plan.client,
+            Self::Kafka(KafkaIngestorStartPlan::Topic(plan)) => &plan.client,
+            Self::Pulsar(PulsarIngestorStartPlan::Topic(plan)) => &plan.client,
+            Self::Mqtt(MqttIngestorStartPlan::Topic(plan)) => &plan.client,
+            Self::Nats(NatsIngestorStartPlan::Subject(plan)) => &plan.client,
+            Self::Nats(NatsIngestorStartPlan::Stream(plan)) => &plan.client,
+            Self::RabbitMq(RabbitMqIngestorStartPlan::Queue(plan)) => &plan.client,
+            Self::Redis(RedisIngestorStartPlan::PubSub(plan)) => &plan.client,
+            Self::Prometheus(PrometheusIngestorStartPlan::Query(plan)) => &plan.client,
+            Self::ZeroMq(ZeroMqIngestorStartPlan::Pull(plan)) => &plan.client,
+            Self::Sqs(SqsIngestorStartPlan::Queue(plan)) => &plan.client,
+            Self::Websockets(WebsocketsIngestorStartPlan::Connection(plan)) => &plan.client,
+            Self::Syslog(SyslogIngestorStartPlan::Listener(plan)) => &plan.client,
+            Self::Http(HttpIngestorStartPlan::Endpoint(_))
+            | Self::Websockets(WebsocketsIngestorStartPlan::Endpoint(_)) => return None,
+        })
+    }
+
+    /// How many unsettled deliveries the checked plan permits.
+    pub(crate) fn buffer_acknowledgements(&self) -> Option<u64> {
+        let broker = match self {
+            Self::Kafka(KafkaIngestorStartPlan::Topic(plan)) => plan.acknowledgement.as_ref(),
+            Self::Pulsar(PulsarIngestorStartPlan::Topic(plan)) => plan.acknowledgement.as_ref(),
+            Self::Mqtt(MqttIngestorStartPlan::Topic(plan)) => plan.acknowledgement.as_ref(),
+            Self::Nats(NatsIngestorStartPlan::Stream(plan)) => Some(&plan.acknowledgement),
+            Self::Sqs(SqsIngestorStartPlan::Queue(plan)) => Some(&plan.acknowledgement),
+            Self::RabbitMq(RabbitMqIngestorStartPlan::Queue(plan)) => {
+                return plan.acknowledgement.as_ref().map(|mode| match mode {
+                    BrokerAcknowledgement::Sequential { .. } => 1,
+                    BrokerAcknowledgement::Parallel { max, .. } => u64::from(max.get()),
+                });
+            }
+            Self::Http(HttpIngestorStartPlan::Endpoint(plan)) => {
+                return plan.0.mode.buffer_acknowledgements();
+            }
+            Self::Websockets(WebsocketsIngestorStartPlan::Endpoint(plan)) => {
+                return plan.0.mode.buffer_acknowledgements();
+            }
+            _ => return None,
+        };
+        broker.map(|mode| match mode {
+            BrokerAcknowledgement::Sequential { .. } => 1,
+            BrokerAcknowledgement::Parallel { max, .. } => max.get(),
+        })
+    }
 }
 
 impl IngestorStartPlan {

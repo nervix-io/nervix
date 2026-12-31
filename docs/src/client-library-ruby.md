@@ -302,6 +302,9 @@ alone. `shared_bytes` are data it keeps by reference, which other graph nodes ca
 `LimitedUse` in `limits` has the `limit_bytes` of one running copy beside the `copies` that run, the
 `used_bytes` of all of them and the `fullest_bytes` of the fullest one. Each `ConnectorBuffer` in
 `buffers` has its `held_bytes`, or says in `bounded_by` what bounds it where nobody measures it.
+Read `accounting` for the measurement state and `declared_bound` for the bound in words. `owner`
+names the physical owner and `owner_count` is `nil` when the count is unavailable. `shared_client`
+identifies a common database pool. Each entry in `limits` has an `amount`, `unit` and `scope`.
 
 `servers` lists each server with a `reading`, or with the reason it is `unavailable`. A `ServerReading`
 has the `held_bytes` of all domains, the `data_limit_bytes`, the `room` that is left and, in `memories`,

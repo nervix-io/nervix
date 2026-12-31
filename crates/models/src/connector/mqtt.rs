@@ -263,36 +263,48 @@ const MQTT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("receive_frame"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "each raw MQTT frame, bounded by the Maximum Packet Size advertised at CONNECT",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Bytes(MQTT_MAXIMUM_PACKET_BYTES),
+                capacity: BufferCapacity::Scoped {
+                    capacity: &BufferCapacity::Bytes(MQTT_MAXIMUM_PACKET_BYTES),
+                    scope: crate::BufferLimitScope::PerPacket,
+                },
                 overflow: BufferOverflow::PeerDiscards,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("decoded_packet"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "one decoded incoming packet, whose publish is taken only for an active read",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
-                    unit: "packet per driver read",
+                    unit: crate::BufferLimitUnit::Packets,
+                    detail: "packet per driver read",
                 },
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("read_reply"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "the ingestor read's single reply, with admitted topic, payload and headers",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_packet_size, 10240 bytes when omitted"),
+                capacity: BufferCapacity::client(
+                    &nervix_connector_mqtt_declarations::MAX_PACKET_SIZE,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerPacket,
+                ),
                 overflow: BufferOverflow::DropAndCount,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("unanswered_outcomes"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::NoData,
             holds: "QoS 1 and QoS 2 outcomes the broker can have in flight; the driver tracks \
                     these by MQTT packet identifier without retaining their payloads",
@@ -306,18 +318,21 @@ const MQTT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("discarded_packet"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::NoData,
             holds: "a deferred or in-progress size rejection retained across reads",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
-                    unit: "discard",
+                    unit: crate::BufferLimitUnit::Discards,
+                    detail: "discard",
                 },
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("acknowledgement_requests"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::NoData,
             holds: "SUBSCRIBE, PUBACK and PUBREC requests for the connection",
             bound: BufferBound::Bounded {
@@ -384,17 +399,23 @@ const MQTT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("publish_queue"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "publishes queued for the driver",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    "1 under NO ACK and ACK SEQUENTIAL, ACK PARALLEL MAX under ACK PARALLEL",
-                ),
+                capacity: BufferCapacity::Acknowledgements {
+                    description: "1 under NO ACK and ACK SEQUENTIAL, ACK PARALLEL MAX under ACK \
+                                  PARALLEL",
+                    unit: crate::BufferLimitUnit::Messages,
+                    scope: crate::BufferLimitScope::PerOwner,
+                    additional: 0,
+                },
                 overflow: BufferOverflow::FailPublish,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("unanswered_publishes"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "QOS 1 and 2 publishes the driver keeps, whole, until the broker answers them, \
                     also after ACK TIMEOUT ended the emitter's wait",
@@ -407,6 +428,7 @@ const MQTT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("receive_packet"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "each packet the broker sends the emitter, decoded whole: an acknowledgement, \
                     ping or disconnect, within the Maximum Packet Size its CONNECT advertises",

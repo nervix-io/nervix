@@ -396,50 +396,55 @@ const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
             name: HTTP_RESPONSE_BODY,
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Measured,
             holds: "the response body, with a codec that reads it whole",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
+                capacity: BufferCapacity::ResponseBody("MAX BODY SIZE"),
                 overflow: BufferOverflow::FailPoll,
             },
         },
         DeclaredBuffer {
             name: HTTP_RESPONSE_BODY,
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Measured,
             holds: "the response body, read whole for either codec where the ON RESPONSE arms \
                     test it with WHERE JAQ",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
+                capacity: BufferCapacity::ResponseBody("MAX BODY SIZE"),
                 overflow: BufferOverflow::RefuseUnjudged,
             },
         },
         DeclaredBuffer {
             name: HTTP_RESPONSE_BODY,
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Measured,
             holds: "one value of the response body and the bytes the transport delivered after \
                     it, with a codec that reads it value by value",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
+                capacity: BufferCapacity::ResponseBody("MAX BODY SIZE"),
                 overflow: BufferOverflow::RejectValue,
             },
         },
         DeclaredBuffer {
             name: HTTP_RESPONSE_BODY,
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Measured,
             holds: "the body of an answer the ON RESPONSE arms refuse, read whole for its error's \
                     payload, with either codec",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
+                capacity: BufferCapacity::ResponseBody("MAX BODY SIZE"),
                 overflow: BufferOverflow::OmitPayload,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("pause_buffer"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::WithHolder,
             holds: "response bodies retained during a BUFFER pause, per node and ingestor, a body \
                     read value by value read whole while it fits",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("ON QUIESCE BUFFER MAX SIZE"),
+                capacity: BufferCapacity::QuiesceBytes,
                 overflow: BufferOverflow::DropAndCount,
             },
         },
@@ -483,6 +488,7 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("request_head"),
+            owner: crate::BufferOwner::Listener,
             counting: BufferCounting::SharedListener,
             holds: "a request head",
             bound: BufferBound::Bounded {
@@ -492,6 +498,7 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("header_lines"),
+            owner: crate::BufferOwner::Listener,
             counting: BufferCounting::SharedListener,
             holds: "the header lines of a request head",
             bound: BufferBound::Bounded {
@@ -501,6 +508,7 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("request_body"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::WithHolder,
             holds: "a request body",
             bound: BufferBound::Bounded {
@@ -510,6 +518,7 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("connection_input"),
+            owner: crate::BufferOwner::Listener,
             counting: BufferCounting::SharedListener,
             holds: "the request input of every HTTP endpoint connection on the node together, \
                     read buffers included",
@@ -520,20 +529,27 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredBuffer {
             name: BufferName::new("unresolved_requests"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::NoData,
             holds: "unresolved requests under MODE ACK, per node and ingestor",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("MODE ACK MAX"),
+                capacity: BufferCapacity::Acknowledgements {
+                    description: "MODE ACK MAX",
+                    unit: crate::BufferLimitUnit::Requests,
+                    scope: crate::BufferLimitScope::PerOwner,
+                    additional: 0,
+                },
                 overflow: BufferOverflow::RefuseRequest,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("pause_buffer"),
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::WithHolder,
             holds: "request bodies and their metadata retained during a pause, per node and \
                     ingestor",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("ON QUIESCE BUFFER MAX SIZE"),
+                capacity: BufferCapacity::QuiesceBytes,
                 overflow: BufferOverflow::RefuseRequest,
             },
         },
@@ -575,12 +591,14 @@ const HTTP_REQUEST_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("request_body"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "the request of one record, held whole while it is sent",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
-                    unit: "record's request per attempt",
+                    unit: crate::BufferLimitUnit::Requests,
+                    detail: "record's request per attempt",
                 },
                 overflow: BufferOverflow::Backpressure,
             },
@@ -588,11 +606,12 @@ const HTTP_REQUEST_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
             name: HTTP_RESPONSE_BODY,
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Measured,
             holds: "the body of one answer the ON RESPONSE arms test with WHERE JAQ, held whole \
                     until they judge it, per instance",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(HTTP_MAX_RESPONSE_SIZE_CLAUSE),
+                capacity: BufferCapacity::ResponseBody(HTTP_MAX_RESPONSE_SIZE_CLAUSE),
                 overflow: BufferOverflow::RefuseUnjudged,
             },
         },
@@ -1496,14 +1515,19 @@ mod tests {
         assert_eq!(
             unresolved.bound,
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("MODE ACK MAX"),
+                capacity: BufferCapacity::Acknowledgements {
+                    description: "MODE ACK MAX",
+                    unit: crate::BufferLimitUnit::Requests,
+                    scope: crate::BufferLimitScope::PerOwner,
+                    additional: 0
+                },
                 overflow: BufferOverflow::RefuseRequest,
             }
         );
         assert_eq!(
             retained.bound,
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("ON QUIESCE BUFFER MAX SIZE"),
+                capacity: BufferCapacity::QuiesceBytes,
                 overflow: BufferOverflow::RefuseRequest,
             }
         );

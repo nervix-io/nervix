@@ -587,14 +587,21 @@ fn topic_ingestion_bounds_its_connection_by_the_keep_alive_but_not_its_suback() 
     assert_eq!(
         ingest.bounds.buffers[0].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Bytes(MQTT_MAXIMUM_PACKET_BYTES),
+            capacity: BufferCapacity::Scoped {
+                capacity: &BufferCapacity::Bytes(MQTT_MAXIMUM_PACKET_BYTES),
+                scope: crate::BufferLimitScope::PerPacket,
+            },
             overflow: BufferOverflow::PeerDiscards,
         }
     );
     assert_eq!(
         ingest.bounds.buffers[2].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("max_packet_size, 10240 bytes when omitted"),
+            capacity: BufferCapacity::client(
+                &nervix_connector_mqtt_declarations::MAX_PACKET_SIZE,
+                crate::BufferLimitUnit::Bytes,
+                crate::BufferLimitScope::PerPacket
+            ),
             overflow: BufferOverflow::DropAndCount,
         }
     );
@@ -603,7 +610,8 @@ fn topic_ingestion_bounds_its_connection_by_the_keep_alive_but_not_its_suback() 
         BufferBound::Bounded {
             capacity: BufferCapacity::Items {
                 count: 1,
-                unit: "packet per driver read"
+                unit: crate::BufferLimitUnit::Packets,
+                detail: "packet per driver read",
             },
             overflow: BufferOverflow::Backpressure,
         }
@@ -619,9 +627,13 @@ fn topic_emission_bounds_broker_answers_by_its_ack_timeout_clause() {
     assert_eq!(
         emit.bounds.buffers[0].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting(
-                "1 under NO ACK and ACK SEQUENTIAL, ACK PARALLEL MAX under ACK PARALLEL",
-            ),
+            capacity: BufferCapacity::Acknowledgements {
+                description: "1 under NO ACK and ACK SEQUENTIAL, ACK PARALLEL MAX under ACK \
+                              PARALLEL",
+                unit: crate::BufferLimitUnit::Messages,
+                scope: crate::BufferLimitScope::PerOwner,
+                additional: 0,
+            },
             overflow: BufferOverflow::FailPublish,
         }
     );
@@ -704,16 +716,26 @@ fn the_admitted_publish_buffer_names_the_client_key_and_the_default_it_states() 
     let ClientConfigPresence::Defaulted(default) = declared.presence else {
         panic!("max_packet_size has a declared default");
     };
-    let expected = format!("max_packet_size, {default} bytes when omitted");
-    assert!(
-        ingest.bounds.buffers.iter().any(|buffer| matches!(
-            buffer.bound,
-            BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(setting),
-                overflow: BufferOverflow::DropAndCount,
-            } if setting == expected
-        )),
-        "the MQTT ingestor declares the admitted publish limit as {expected}"
+    let reply = ingest
+        .bounds
+        .buffers
+        .iter()
+        .find(|buffer| buffer.name == BufferName::new("read_reply"))
+        .assured("the MQTT ingestor declares the admitted publish limit");
+    assert_eq!(
+        reply.bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::client(
+                declared,
+                crate::BufferLimitUnit::Bytes,
+                crate::BufferLimitScope::PerPacket,
+            ),
+            overflow: BufferOverflow::DropAndCount,
+        }
+    );
+    assert_eq!(
+        reply.bound.capacity_in_words(),
+        format!("set by max_packet_size, {default} bytes when omitted")
     );
 }
 

@@ -131,6 +131,11 @@ never read either as zero. Lines of graph nodes that share memory need not add u
 Holds](../../../docs/src/memory-planning.md#read-what-a-graph-holds) explains. `physical memory:` lists the
 server's RAM and its GPUs, each by a permanent identity; a listed GPU is not proof that a model can run on
 it.
+Read a connector's configured limit with its unit and owner. A Pulsar receive queue is limited in
+messages per topic-partition consumer. Emitters using the same database client on one server share
+its pool. Use the measured byte subtotal to describe current memory use.
+Use `DESCRIBE INGESTOR` and `DESCRIBE EMITTER` for one connector's details. In a scrape, check each
+limit's `unit` and `scope` and read the matching owner metric before interpreting its value.
 
 For applications submitting Plexus, use [Client Libraries](../../../docs/src/client-libraries.md)
 to select the host guide; Python programs follow [Python Client Library](../../../docs/src/client-library-python.md),

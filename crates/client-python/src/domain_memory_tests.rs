@@ -71,11 +71,16 @@ def holds(holdings):
     for buffer in holdings.buffers:
         assert isinstance(buffer, nx.ConnectorBuffer)
         fact('buffer', buffer.connector, buffer.entity, buffer.buffer)
-        assert (buffer.held_bytes is None) != (buffer.bounded_by is None)
-        if buffer.held_bytes is None:
-            fact('buffer bounded by', buffer.bounded_by)
-        else:
+        if buffer.held_bytes is not None:
             fact('buffer holds', buffer.held_bytes)
+        elif buffer.bounded_by is not None:
+            fact('buffer bounded by', buffer.bounded_by)
+        fact('buffer accounting', buffer.accounting)
+        fact('buffer declaration', buffer.declared_bound)
+        fact('buffer owner', buffer.owner, buffer.owner_count, buffer.shared_client)
+        for limit in buffer.limits:
+            assert isinstance(limit, nx.ConnectorBufferLimit)
+            fact('buffer limit', limit.amount, limit.unit, limit.scope)
 
 def graph_node(node):
     assert isinstance(node, nx.GraphNodeMemory)

@@ -1269,10 +1269,33 @@ public final class Nervix {
      * @param buffer the buffer's name, such as receive_queue
      * @param heldBytes the bytes in the buffer, or null when nobody measures it
      * @param boundedBy what bounds a buffer nobody measures, in words, or null for a measured one
+     * @param accounting how this buffer's bytes are accounted for
+     * @param declaredBound the bound in words, including any conditions
+     * @param owner the kind of physical owner
+     * @param ownerCount the observed number of owners, or null when unavailable
+     * @param sharedClient the named client that owns a shared pool, or null for independent storage
+     * @param limits the configured quantities in their original units and scopes
      */
-    public record ConnectorBuffer(String connector, String entity, String buffer, Long heldBytes, String boundedBy) {
+    public record ConnectorBuffer(
+        String connector, String entity, String buffer, Long heldBytes, String boundedBy,
+        String accounting, String declaredBound, String owner, Long ownerCount, String sharedClient,
+        List<ConnectorBufferLimit> limits
+    ) {
         ConnectorBuffer(Object[] fields) {
-            this((String) fields[0], (String) fields[1], (String) fields[2], (Long) fields[3], (String) fields[4]);
+            this(
+                (String) fields[0], (String) fields[1], (String) fields[2], (Long) fields[3],
+                (String) fields[4], (String) fields[5], (String) fields[6], (String) fields[7],
+                (Long) fields[8], (String) fields[9],
+                Arrays.stream((Object[]) fields[10])
+                    .map(limit -> new ConnectorBufferLimit((Object[]) limit)).toList()
+            );
+        }
+    }
+
+    /** A connector buffer's configured amount, unit and scope. The amount retains unsigned bits. */
+    public record ConnectorBufferLimit(long amount, String unit, String scope) {
+        ConnectorBufferLimit(Object[] fields) {
+            this((Long) fields[0], (String) fields[1], (String) fields[2]);
         }
     }
     /**
