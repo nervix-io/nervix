@@ -11,10 +11,12 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+#[cfg(test)]
+use meticulous::ResultExt as _;
 use nervix_interconnect::MemberReturns;
 
 use super::{
-    owed_forgets::{CatalogedOutcome, WithheldForgets},
+    owed_forgets::{CatalogedOutcome, FormerPartitionForget, WithheldForgets},
     transition::DueCatalog,
     *,
 };
@@ -29,6 +31,40 @@ enum MaintenanceWake {
     Event(MaintenanceEvent),
 }
 
+#[cfg(test)]
+impl Runtime {
+    /// Drives the same completion event as installed maintenance after a test calls one takeover
+    /// pass directly. These fixtures install partition services without maintenance tasks.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a test drives each final-forget worker started by its takeover pass"
+        )
+    )]
+    pub(super) async fn finish_queued_partition_forgets_for_test(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        clock: &DomainClockLifecycle,
+    ) {
+        let mut finished = service.forget_finished.subscribe();
+        loop {
+            let pending = service.forget_request.lock().is_some();
+            if !pending {
+                return;
+            }
+            if !service.has_completed_forget() {
+                finished
+                    .changed()
+                    .await
+                    .assured("the test keeps the partition's completion sender");
+            }
+            self.answer_maintenance_event(service, clock, MaintenanceEvent::ForgetFinished)
+                .await;
+        }
+    }
+}
+
 /// What the maintenance of a partition answers as soon as it hears of it, whenever its next tick is
 /// due.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,8 +74,10 @@ enum MaintenanceEvent {
     /// Keys are left to take over: this node's capture held them back until now, or another
     /// partition still has one that this partition's owner lost on its way here.
     TakeOver,
-    /// The partition's replicas have what a forget was withheld for.
-    Forget,
+    /// The partition's replicas have the saved registry revision a forget needed.
+    Forget(u64),
+    /// A former partition answered one final forget, or the attempt was withheld or failed.
+    ForgetFinished,
     /// Membership lists nodes again that it did not list before. Followers may be among them.
     MembersReturned,
 }
@@ -280,7 +318,7 @@ impl Runtime {
     async fn retry_claimed_key_forgets(
         &self,
         service: &ParametrizerPartitionService,
-        turn: &MutexGuard<'_, ()>,
+        _turn: &MutexGuard<'_, ()>,
         table: &BranchTable,
     ) {
         for key in table.branches.keys() {
@@ -291,14 +329,7 @@ impl Runtime {
             let Some(owed) = &entry.pending_forget else {
                 continue;
             };
-            let forgotten = nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "a moved key is forgotten only after its claimant and the claimant's replicas \
-                 have the branch lifetime; a failed attempt retries on the next maintenance tick",
-                self.forget_claimed_partition_key(service, turn, key, owed),
-            )
-            .await;
-            forgotten.reported("have a claimed key's former partition forget it again");
+            self.queue_claimed_partition_forget(service, key, owed, ForgetOrigin::TrackedKey);
         }
     }
 
@@ -607,11 +638,99 @@ impl Runtime {
                 }
             }
             MaintenanceEvent::TakeOver => self.claim_moved_keys(service, clock).await,
-            MaintenanceEvent::Forget => self.forget_confirmed_keys(service, clock).await,
+            MaintenanceEvent::Forget(since) => {
+                let held = self.registry_replicas_holding(&service.subject, since);
+                let mut installed = nervix_primitives::expect_lint!(
+                    nervix::sync_acquisition,
+                    "one replica-confirmation event checks the partition's saved removals",
+                    service.owner.lock().await,
+                );
+                match held {
+                    Some(held) if self.is_still_held(&held) => {
+                        if let Some(owner) = installed.as_mut()
+                            && let Some(transition) = owner.transition.as_mut()
+                        {
+                            transition.confirmed_forgets(since);
+                        }
+                    }
+                    Some(_) | None => service.await_replicas(since),
+                }
+                drop(installed);
+                self.forget_confirmed_keys(service, clock).await;
+            }
             MaintenanceEvent::MembersReturned => {
                 self.tell_returned_followers(service).await;
                 // A former partition may keep a key until such a node knows where it is.
                 self.forget_confirmed_keys(service, clock).await;
+            }
+            MaintenanceEvent::ForgetFinished => {
+                let Some(request) = service.take_completed_forget() else {
+                    return;
+                };
+                match request.task.await {
+                    Ok(FormerPartitionForget::Confirmed) => {
+                        if request.origin == ForgetOrigin::CatalogedEndedKey {
+                            self.claim_moved_keys(service, clock).await;
+                            return;
+                        }
+                        let next = {
+                            let installed = nervix_primitives::expect_lint!(
+                                nervix::sync_acquisition,
+                                "one completed forget reads the partition owner to choose the \
+                                 next owed key",
+                                service.owner.lock().await,
+                            );
+                            let Some(owner) = installed.as_ref() else {
+                                return;
+                            };
+                            if let Some(owed) = owner.table.owed_forget(&request.key) {
+                                Some((request.key.clone(), owed.clone()))
+                            } else {
+                                owner.table.next_owed_forget_after(&request.key)
+                            }
+                        };
+                        if let Some((key, owed)) = next {
+                            self.queue_claimed_partition_forget(
+                                service,
+                                &key,
+                                &owed,
+                                ForgetOrigin::TrackedKey,
+                            );
+                        } else {
+                            self.claim_moved_keys(service, clock).await;
+                        }
+                    }
+                    Ok(FormerPartitionForget::Withheld) => {
+                        // A replica or capture can hold back this key without holding back the
+                        // others. The next maintenance tick starts at the first key again.
+                        let next = {
+                            let installed = nervix_primitives::expect_lint!(
+                                nervix::sync_acquisition,
+                                "one withheld forget reads the partition owner to choose the next \
+                                 owed key",
+                                service.owner.lock().await,
+                            );
+                            let Some(owner) = installed.as_ref() else {
+                                return;
+                            };
+                            owner.table.next_owed_forget_after(&request.key)
+                        };
+                        if let Some((key, owed)) = next {
+                            self.queue_claimed_partition_forget(
+                                service,
+                                &key,
+                                &owed,
+                                ForgetOrigin::TrackedKey,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            ?error,
+                            "partition forget worker ended before confirmation"
+                        );
+                    }
+                }
             }
         }
     }
@@ -662,6 +781,10 @@ impl Runtime {
         let finished = service.finished.clone();
         let mut withheld = WithheldForgets::of(self, service);
         let mut takeovers = service.takeovers.subscribe();
+        let mut forget_finished = service.forget_finished.subscribe();
+        // A worker publishes its identity just before it returns. A maintenance restart can
+        // subscribe in that gap, after the notification but before the task is finished.
+        let resume_forget = service.has_completed_forget();
         #[cfg_attr(
             nervix_lint,
             nervix::context(
@@ -673,6 +796,7 @@ impl Runtime {
         let task = nervix_primitives::task::spawn(async move {
             let _offers = offers;
             let _notices = notices;
+            let mut resume_forget = resume_forget;
             let mut node_save = runtime.inner.node_save.subscribe();
             let mut next_expiration_scan = Instant::now() + scan_interval;
             let mut next_snapshot = Instant::now() + snapshot_interval;
@@ -686,7 +810,11 @@ impl Runtime {
                 // A tick is due one interval after the last one ended. Any other wake leaves it due
                 // when it was.
                 let due = *next_tick.get_or_insert_with(|| Instant::now() + maintenance_interval);
-                let wake = nervix_primitives::select! {
+                let wake = if resume_forget {
+                    resume_forget = false;
+                    MaintenanceWake::Event(MaintenanceEvent::ForgetFinished)
+                } else {
+                    nervix_primitives::select! {
                     () = nervix_primitives::declare_timer!(
                         cadence,
                         "Wake for the partition's branch expiry scan or state snapshot",
@@ -703,10 +831,16 @@ impl Runtime {
                         MaintenanceWake::Event(MaintenanceEvent::TakeOver)
                     },
                     _ = takeovers.changed() => MaintenanceWake::Event(MaintenanceEvent::TakeOver),
-                    () = withheld.released() => MaintenanceWake::Event(MaintenanceEvent::Forget),
+                    _ = forget_finished.changed() => {
+                        MaintenanceWake::Event(MaintenanceEvent::ForgetFinished)
+                    },
+                    since = withheld.released() => {
+                        MaintenanceWake::Event(MaintenanceEvent::Forget(since))
+                    },
                     () = members_returned(&mut member_returns) => {
                         MaintenanceWake::Event(MaintenanceEvent::MembersReturned)
                     },
+                    }
                 };
                 if node_save.borrow().is_saving() {
                     break;
