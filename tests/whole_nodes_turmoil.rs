@@ -1079,6 +1079,22 @@ fn whole_nodes_read_filtered_state_table_from_remote_owner() {
 }
 
 #[test]
+fn whole_nodes_read_wasm_guest_state_table_from_remote_owner() {
+    Scenario {
+        name: "a WASM guest-declared state table is read through another node",
+        fault_plan: "place a parametrized counting WASM processor on a non-leader node, feed two \
+                     branches, and run SHOW WASM PROCESSOR ... STATE header and guest table \
+                     queries filtered by branch and state columns from the non-owner leader node",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::WasmGuestStateTable)
+    });
+}
+
+#[test]
 fn whole_nodes_keep_a_branch_until_the_answer_it_waits_for_arrives_from_another_node() {
     Scenario {
         name: "a branch's TTL counts from the delayed answer of another node",
@@ -1278,6 +1294,7 @@ enum Check {
     RestartedOwnerHistory,
     FormerOwnerHistory,
     GuestReplica,
+    WasmGuestStateTable,
     BranchFollowing,
     DelayedAnswer,
     SlowLink,
@@ -1562,7 +1579,7 @@ impl Fixture {
             fs::write(resource_dir.join("content.bin"), vec![b'r'; 1024 * 1024])
                 .assured("the resource fixture content is written");
         }
-        if check == Check::GuestReplica {
+        if matches!(check, Check::GuestReplica | Check::WasmGuestStateTable) {
             guest_replica::stage_guest(&resource_dir)
                 .assured("the guest is written into its resource directory");
         }
@@ -1651,6 +1668,7 @@ impl Fixture {
             | Check::RestartedOwnerHistory
             | Check::FormerOwnerHistory
             | Check::GuestReplica
+            | Check::WasmGuestStateTable
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
@@ -1783,7 +1801,7 @@ impl Fixture {
         if let Check::BrokenTransfer(_) = check {
             settings.peer_receive.bulk_window_bytes = Some(broken_transfer::ACCEPTED_AHEAD);
         }
-        if check == Check::GuestReplica {
+        if matches!(check, Check::GuestReplica | Check::WasmGuestStateTable) {
             // The engine's preemption quantum passes in real time. Within the scenario it never
             // does, so a guest call yields at the same points in both runs of a seed.
             settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
@@ -2058,6 +2076,15 @@ async fn exercise(
                 trace,
                 [&first, &second, &third],
                 &faults,
+                &leader,
+                &resource_dir,
+            )
+            .await;
+        }
+        Check::WasmGuestStateTable => {
+            return guest_replica::wasm_guest_state_table_plan(
+                trace,
+                [&first, &second, &third],
                 &leader,
                 &resource_dir,
             )

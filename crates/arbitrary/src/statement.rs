@@ -32,11 +32,11 @@ use nervix_models::{
     RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, SetUserAccess, SetUserPassword,
     ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowOperations,
     ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
-    ShowWasmProcessorState, SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
+    SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
     StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
     SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
-    TransactionOperationNumber, UncordonNode, UploadResource, WaitLimit, WasmStateInspectionFormat,
-    WebsocketsIngestorEntity, ZeroMqIngestorEntity, defined_names,
+    TransactionOperationNumber, UncordonNode, UploadResource, WaitLimit, WebsocketsIngestorEntity,
+    ZeroMqIngestorEntity, defined_names,
 };
 use strum::IntoEnumIterator as _;
 
@@ -99,13 +99,6 @@ const RESOURCE_BINDING_KINDS: [ModelKind; 7] = [
     ModelKind::Lookup,
     ModelKind::Client,
 ];
-
-/// The clauses a generated state inspection statement takes after its head.
-struct StateInspectionClauses {
-    selection: Option<StateBranchSelection>,
-    page: Option<nervix_models::StateInspectionPageRequest>,
-    format: InspectionFormat,
-}
 
 /// Every variant of [`Statement`], so a property reaches each form as often as any other and a
 /// coverage check can ask for each one.
@@ -175,7 +168,6 @@ pub enum StatementVariant {
     ShowPlacements,
     ShowRelayMaterializedState,
     ShowProcessorState,
-    ShowWasmProcessorState,
     ShowClusterStatus,
     ShowTransactions,
     DescribeTransaction,
@@ -286,7 +278,6 @@ impl StatementVariant {
             Statement::ShowPlacements(_) => Self::ShowPlacements,
             Statement::ShowRelayMaterializedState(_) => Self::ShowRelayMaterializedState,
             Statement::ShowProcessorState(_) => Self::ShowProcessorState,
-            Statement::ShowWasmProcessorState(_) => Self::ShowWasmProcessorState,
             Statement::ChangeState(_) => Self::ChangeState,
             Statement::ShowClusterStatus(_) => Self::ShowClusterStatus,
             Statement::ShowNodes(_) => Self::ShowNodes,
@@ -1007,19 +998,6 @@ impl Arbitrary<'_> {
                     format,
                 })
             }
-            StatementVariant::ShowWasmProcessorState => {
-                let processor = self.name();
-                let clauses = self.state_inspection_clauses();
-                Statement::ShowWasmProcessorState(ShowWasmProcessorState {
-                    processor,
-                    selection: clauses.selection,
-                    page: clauses.page,
-                    format: match clauses.format {
-                        InspectionFormat::Text => WasmStateInspectionFormat::Text,
-                        InspectionFormat::Json => WasmStateInspectionFormat::Jsonl,
-                    },
-                })
-            }
             StatementVariant::ChangeState => {
                 let target = self.state_table_target();
                 let table = self.state_table_name(target.model_kind());
@@ -1153,12 +1131,13 @@ impl Arbitrary<'_> {
 
     /// A stateful processor of any kind whose state tables a statement names.
     pub(crate) fn state_inspected_processor(&mut self) -> StateInspectedProcessor {
-        match self.entropy.byte() % 5 {
+        match self.entropy.byte() % 6 {
             0 => StateInspectedProcessor::Reorderer(self.name()),
             1 => StateInspectedProcessor::Correlator(self.name()),
             2 => StateInspectedProcessor::Deduplicator(self.name()),
             3 => StateInspectedProcessor::WindowProcessor(self.name()),
-            _ => StateInspectedProcessor::Inferencer(self.name()),
+            4 => StateInspectedProcessor::Inferencer(self.name()),
+            _ => StateInspectedProcessor::WasmProcessor(self.name()),
         }
     }
 
@@ -1263,29 +1242,6 @@ impl Arbitrary<'_> {
                 ))),
             },
             _ => self.expression(),
-        }
-    }
-
-    /// The clauses every state inspection statement takes after its head, drawn in their order.
-    fn state_inspection_clauses(&mut self) -> StateInspectionClauses {
-        let selection = self.entropy.flag().then(|| self.state_branch_selection());
-        let page = if self.entropy.flag() {
-            Some(nervix_models::StateInspectionPageRequest {
-                limit: self.positive_u64(),
-                after: self.entropy.flag().then(|| self.non_empty_string()),
-            })
-        } else {
-            None
-        };
-        let format = if self.entropy.flag() {
-            InspectionFormat::Text
-        } else {
-            InspectionFormat::Json
-        };
-        StateInspectionClauses {
-            selection,
-            page,
-            format,
         }
     }
 

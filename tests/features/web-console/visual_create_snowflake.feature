@@ -120,3 +120,98 @@ Feature: Web Console creation of a Snowflake table writer
       """
       7 | 20.25
       """
+
+  @visual_snowflake
+  Scenario: The console creates a key-pair Snowflake client with redacted private_key_file and stores a row
+    Given Snowflake is running
+    And a 1 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And Snowflake table "Visual.KeyPairMeasurements" exists with columns
+      | name   | type         |
+      | Device | NUMBER(19,0) |
+      | Value  | NUMBER(6,2)  |
+    And node "node-1" has a Snowflake key-pair sign-in "first" for "EXAMPLE-TEST.DEVICE_WRITER" in resource directory "writer_identity_path"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE writer_identity;
+      CREATE SCHEMA reading ( device I64, value DECIMAL< 6, 2 > );
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR measurements FROM SCHEMA reading
+        MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE writer_identity VERSION "{{writer_identity_path}}";
+      """
+    When the web console is opened on the leader node
+    Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
+    When selector ".create-menu-button" is clicked
+    And selector ".create-menu [data-create-kind='client']" is clicked
+    And selector ".create-name" is filled with "visual_keypair_writer"
+    And selector ".create-client-type [data-client-type='snowflake-client']" is clicked
+    And selector ".create-client-max-requests" is filled with "4"
+    And selector ".create-client-resource .create-choice-search" is filled with "writer_identity"
+    Then selector ".create-client-resource [data-value='writer_identity']" exists
+    When selector ".create-client-resource [data-value='writer_identity']" is clicked
+    Then selector ".create-client-version [data-value='1']" exists
+    When selector ".create-client-version [data-value='1']" is clicked
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(1) .create-client-config-key" is filled with "endpoint"
+    And selector ".create-client-config-entry:nth-of-type(1) .create-client-config-value" is filled with "{{snowflake_endpoint}}"
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(2) .create-client-config-key" is filled with "database"
+    And selector ".create-client-config-entry:nth-of-type(2) .create-client-config-value" is filled with "{{snowflake_database}}"
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(3) .create-client-config-key" is filled with "schema"
+    And selector ".create-client-config-entry:nth-of-type(3) .create-client-config-value" is filled with "{{snowflake_schema}}"
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(4) .create-client-config-key" is filled with "warehouse"
+    And selector ".create-client-config-entry:nth-of-type(4) .create-client-config-value" is filled with "COMPUTE_WH"
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(5) .create-client-config-key" is filled with "role"
+    And selector ".create-client-config-entry:nth-of-type(5) .create-client-config-value" is filled with "READINGS_WRITER"
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(6) .create-client-config-key" is filled with "account"
+    And selector ".create-client-config-entry:nth-of-type(6) .create-client-config-value" is filled with "EXAMPLE-TEST"
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(7) .create-client-config-key" is filled with "user"
+    And selector ".create-client-config-entry:nth-of-type(7) .create-client-config-value" is filled with "DEVICE_WRITER"
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(8) .create-client-config-key" is filled with "private_key_file"
+    And selector ".create-client-config-entry:nth-of-type(8) .create-client-config-value" is filled with "{{ writer_identity }}/writer.p8"
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(9) .create-client-config-key" is filled with "tls_ca_file"
+    And selector ".create-client-config-entry:nth-of-type(9) .create-client-config-value" is filled with "{{ writer_identity }}/ca.pem"
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(10) .create-client-config-key" is filled with "connect_timeout_ms"
+    And selector ".create-client-config-entry:nth-of-type(10) .create-client-config-value" is filled with "5000"
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(11) .create-client-config-key" is filled with "status_interval_ms"
+    And selector ".create-client-config-entry:nth-of-type(11) .create-client-config-value" is filled with "250"
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(12) .create-client-config-key" is filled with "timeout_ms"
+    And selector ".create-client-config-entry:nth-of-type(12) .create-client-config-value" is filled with "30000"
+    Then selector ".create-preview" contains "CREATE SNOWFLAKE CLIENT visual_keypair_writer MAX REQUESTS 4"
+    And selector ".create-preview" contains "private_key_file = '********'"
+    And selector ".create-preview" does not contain "/writer.p8"
+    When selector ".create-submit" is clicked
+    Then selector ".create-status" contains "Completed"
+    When selector ".create-close" is clicked
+    And selector ".prompt-row input" is filled with "CREATE SNOWFLAKE TABLE EMITTER visual_keypair_output FROM readings TO visual_keypair_writer TABLE 'Visual.KeyPairMeasurements' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'Device' = input.device, 'Value' = input.value } BATCH MAX MESSAGES 4 MAX SIZE 512KiB FLUSH IMMEDIATE;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    And selector ".prompt-row input" is filled with "START;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Given client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "device I64, value DECIMAL< 6, 2 >"
+    And producer "measurements" submits batch "from keypair console" with rows
+      | device | value |
+      | 9      | 19.75 |
+    Then batch "from keypair console" completes
+    And the Snowflake table "Visual.KeyPairMeasurements" eventually holds exactly these rows of "Device, Value"
+      """
+      9 | 19.75
+      """
+    And every Snowflake request signed in with a verified KEYPAIR_JWT for "EXAMPLE-TEST.DEVICE_WRITER" using key-pair "first"

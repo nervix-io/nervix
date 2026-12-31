@@ -148,3 +148,61 @@ async fn the_token_file_is_checked_before_a_client_is_stored() {
         "{refused:?}"
     );
 }
+
+#[nervix_primitives::test]
+async fn a_key_pair_client_validates_pkcs8_rsa_key_and_rejects_bad_or_mixed_configs() {
+    let account = TestAccount::answering(Vec::new()).await;
+    let settings = account.key_pair_settings();
+    validate_client_configuration(&settings.0).expect("valid synthetic RSA-2048 key validates");
+    opened(&account, &settings).expect("valid key-pair client opens");
+
+    // Mixing token_file with key-pair keys is refused by both validation and open.
+    let mixed = settings
+        .clone()
+        .with("token_file", account.file("pat").to_string_lossy());
+    assert!(validate_client_configuration(&mixed.0).is_err());
+    assert!(opened(&account, &mixed).is_err());
+
+    // Malformed, encrypted, and PKCS#1 PEMs are refused with NoRsaPrivateKey without leaking bytes.
+    for (label, content) in [
+        ("empty", &b""[..]),
+        (
+            "encrypted",
+            b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nSECRET_ENC_PAYLOAD\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        ),
+        (
+            "pkcs1",
+            b"-----BEGIN RSA PRIVATE KEY-----\nSECRET_PKCS1_PAYLOAD\n-----END RSA PRIVATE KEY-----\n",
+        ),
+        (
+            "corrupt",
+            b"-----BEGIN PRIVATE KEY-----\nSECRET_CORRUPT_PAYLOAD\n-----END PRIVATE KEY-----\n",
+        ),
+    ] {
+        std::fs::write(account.file("writer.p8"), content).expect("writable");
+        let refused = validate_client_configuration(&settings.0)
+            .expect_err("invalid private key must be rejected");
+        assert!(
+            matches!(
+                refused.current_context(),
+                OfflineClientConfigError::NoRsaPrivateKey { key, .. } if key == "private_key_file"
+            ),
+            "{label}: {refused:#}"
+        );
+        let rendered = format!("{refused:#}\n{refused:?}");
+        assert!(!rendered.contains("SECRET_"), "{label}: {rendered}");
+    }
+
+    // Missing private key file is refused without leaking path.
+    std::fs::remove_file(account.file("writer.p8")).expect("present");
+    let refused = validate_client_configuration(&settings.0).expect_err("missing key file");
+    assert!(
+        matches!(
+            refused.current_context(),
+            OfflineClientConfigError::InvalidKey { key } if *key == "private_key_file"
+        ),
+        "{refused:?}"
+    );
+    let rendered = format!("{refused:#}\n{refused:?}");
+    assert!(!rendered.contains("writer.p8"), "{rendered}");
+}

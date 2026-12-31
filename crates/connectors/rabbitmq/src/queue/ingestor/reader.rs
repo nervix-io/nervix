@@ -38,6 +38,12 @@ pub(super) enum RabbitMqRead {
     Refused(Box<OversizedDelivery>),
 }
 
+/// What draining a cancelled consumer stream yielded before its `None` terminator.
+pub(super) struct DrainedConsumer {
+    pub(super) deliveries: Vec<Delivery>,
+    pub(super) refused: Vec<OversizedDelivery>,
+}
+
 /// What the consumer yielded next: a delivery, or the refusal Lapin yields in place of one.
 #[expect(
     clippy::large_enum_variant,
@@ -161,6 +167,38 @@ where
             }
         }
         IngestorBatch::Messages(gathered)
+    }
+
+    /// Drains every delivery or oversized refusal already queued in the consumer stream after
+    /// `basic.cancel` completed, stopping at the stream's `None` terminator.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "drains the cancelled connector-owned consumer stream until \
+                                   its end-of-stream marker so no unread delivery sits in Lapin \
+                                   while paused")
+    )]
+    pub(super) async fn drain_after_cancel(
+        mut self,
+    ) -> RabbitMqQueueIngestorResult<DrainedConsumer> {
+        let mut deliveries = Vec::new();
+        let mut refused = Vec::new();
+        if let Some(stashed) = self.refused.take() {
+            refused.push(*stashed);
+        }
+        if let Some(failure) = self.failure.take() {
+            return Err(failure);
+        }
+        while let Some(item) = self.stream.next().await {
+            nervix_primitives::task::consume_budget().await;
+            match Self::received(Some(item))? {
+                Received::Delivery(delivery) => deliveries.push(delivery),
+                Received::Refused(oversized) => refused.push(*oversized),
+            }
+        }
+        Ok(DrainedConsumer {
+            deliveries,
+            refused,
+        })
     }
 
     /// What the consumer yielded: a delivery, the refusal Lapin yields in place of a delivery

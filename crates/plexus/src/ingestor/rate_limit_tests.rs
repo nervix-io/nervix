@@ -232,20 +232,6 @@ fn disallowed_pause_is_refused_at_the_pause_word_with_its_entity_reason() {
             "ZEROMQ PULL ingestors do not support RATE LIMIT PAUSE: A message that was read \
              cannot go back to its sender",
         ),
-        (
-            "CREATE RABBITMQ QUEUE INGESTOR r FROM broker QUEUE 'q' MODE ACK SEQUENTIAL ACK \
-             TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 OF payload.bytes PER 1s \
-             BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH \
-             IMMEDIATE;",
-            "RABBITMQ QUEUE ingestors cannot return a read message yet, so a measured RATE LIMIT \
-             clause cannot use PAUSE",
-        ),
-        (
-            "ALTER RABBITMQ QUEUE INGESTOR r SET RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 \
-             PAUSE;",
-            "RABBITMQ QUEUE ingestors cannot return a read message yet, so a measured RATE LIMIT \
-             clause cannot use PAUSE",
-        ),
     ] {
         let Err(error) = parse_statement(statement) else {
             panic!("the grammar must refuse {statement}");
@@ -372,6 +358,11 @@ fn completion_walks_a_clause_keyword_by_keyword() {
         "CREATE RABBITMQ QUEUE INGESTOR limited FROM broker QUEUE 'orders' MODE ACK SEQUENTIAL \
          ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 OF payload.bytes PER 1s \
          BURST 10 ",
+        &["PAUSE", "SKIP"],
+    );
+    assert_offers_exactly(
+        "CREATE RABBITMQ QUEUE INGESTOR limited FROM broker QUEUE 'orders' MODE NO ACK RATE LIMIT \
+         10 OF payload.bytes PER 1s BURST 10 ",
         &["SKIP"],
     );
     assert_offers_exactly(
@@ -511,6 +502,35 @@ fn sqs_accepts_measured_pause_in_create_and_alter() {
     let altered = "ALTER SQS QUEUE INGESTOR limited SET RATE LIMIT 1KiB OF payload.bytes PER 1s \
                    BURST 2KiB PAUSE;";
     let parsed_alter = parse_statement(altered).expect("SQS accepts measured PAUSE on ALTER");
+    assert_reads_back_canonically(&parsed_alter);
+}
+
+#[test]
+fn rabbitmq_accepts_measured_pause_in_create_and_alter() {
+    for mode in [
+        "ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s",
+        "ACK PARALLEL MAX 8 BATCH TIMEOUT 100ms ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s",
+    ] {
+        let created = format!(
+            "CREATE RABBITMQ QUEUE INGESTOR limited FROM rabbit_main QUEUE 'orders' MODE {mode} \
+             RATE LIMIT 1KiB OF payload.bytes PER 1s BURST 2KiB PAUSE ON QUIESCE SUSPEND DECODE \
+             USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
+        );
+        let parsed = parse_statement(&created)
+            .expect("RabbitMQ acknowledged modes accept measured PAUSE on CREATE");
+        assert_reads_back_canonically(&parsed);
+        let limits = rate_limits(&created);
+        assert_eq!(limits.clauses().len(), 1);
+        assert_eq!(
+            limits.clauses()[0].behavior,
+            nervix_models::RateLimitBehavior::Pause
+        );
+        assert!(limits.clauses()[0].measure.is_some());
+    }
+
+    let altered = "ALTER RABBITMQ QUEUE INGESTOR limited SET RATE LIMIT 1KiB OF payload.bytes PER \
+                   1s BURST 2KiB PAUSE;";
+    let parsed_alter = parse_statement(altered).expect("RabbitMQ accepts measured PAUSE on ALTER");
     assert_reads_back_canonically(&parsed_alter);
 }
 

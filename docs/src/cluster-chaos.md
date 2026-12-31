@@ -100,7 +100,7 @@ Bolero obligation, and none of those discharges a suite.
 | `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client, the posts of the [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [iceberg-commit-drop](#iceberg-commit-drop), [snowflake-appends](#snowflake-appends) and [hostname-handover](#hostname-handover) scenarios and the [kept-connections](#kept-connections) scenario's connections and posts, which run inside the pinned Python image and write their ledgers to their logs |
 | `prometheus-answers.py` | The [stopped-poll](#stopped-poll) scenario's Prometheus server, which runs inside the pinned Python image, gives each answer to one poll and writes its ledger to its log |
 | `iceberg-catalog.py` | The [iceberg-commit-drop](#iceberg-commit-drop) scenario's Iceberg REST catalog client, which runs inside the pinned Python image: the catalog's readiness, the namespace and table the run provisions, and what the table's current snapshot holds |
-| `snowflake-front.py`, `snowflake-tables.py` | The [snowflake-appends](#snowflake-appends) scenario's HTTPS front, which checks access tokens, breaks the answers about inserts or slows inserts down on the run's word and writes its ledger to its log, and the client that creates that scenario's tables and reads their rows. Both run inside the pinned Python image |
+| `snowflake-front.py`, `snowflake-tables.py` | The [snowflake-appends](#snowflake-appends) scenario's HTTPS front, which independently verifies RS256 `KEYPAIR_JWT` signatures and access tokens, breaks the answers about inserts or slows inserts down on the run's word and writes its ledger to its log, and the client that creates that scenario's tables and reads their rows. Both run inside the pinned Python image |
 | `endpoint-statements.sh` | What the [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [snowflake-appends](#snowflake-appends), [kept-connections](#kept-connections) and [kept-records](#kept-records) scenarios share: a client's ledger and its end, one statement at a time with its record, when the domain began to stop, the restarts of an ingestor in the node logs and the output at rest |
 | `endpoint-answers.jq` | What an HTTP endpoint's answer says about the request of a post, as the [stopped-requests](#stopped-requests) and [snowflake-appends](#snowflake-appends) scenarios read it |
 | `kept-connections-frames.jq` | What became of every connection, frame and post of the [kept-connections](#kept-connections) scenario's client |
@@ -116,20 +116,20 @@ Bolero obligation, and none of those discharges a suite.
 | `sessions.sh` | The sessions in which a controller starts its runs and its verifier self-check, and the end of what such a session leaves |
 | `cleanup.sh` | Removal of one run's labeled resources, with optional evidence capture |
 | `suite.sh`, `suites.json`, `suite-report.jq` | The suites: catalog, shard budgets, runs, verdict records, summaries and suite cleanup |
-| `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml`, `compose.iceberg-commit-drop.yaml`, `compose.hourly-scan.yaml`, `compose.claimant-loss.yaml`, `compose.restarted-replica.yaml`, `compose.stopped-owner.yaml`, `compose.bound-group-stop.yaml`, `compose.full-staging.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, which also gives a lifetimes run its [full node](#a-full-node), the two [database-failure](#database-failure) overlays, the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination, the overlay of [replaced-owner](#replaced-owner), [returned-replica](#returned-replica), [missed-move](#missed-move) and [lost-list-owner](#lost-list-owner), which spaces the branch expiration scans of every node an hour apart, the overlay of [moved-branch](#moved-branch) runs with `--fault claimant-loss`, whose partitions tell their replicas of new branches at most once every ten minutes, the [restarted-replica](#restarted-replica) overlay, which has every node log what the replicas of its states answer to its offers, the [stopped-owner](#stopped-owner) overlay, which gives every stopping node 30 seconds to move its units and keeps the schedule revisions it publishes out of its log, the [bound-group-stop](#bound-group-stop) overlay, which tags each node with its own zone (`zone-1`, `zone-2`, `zone-3`) and gives every stopping node 30 seconds to move its units, and the [full-staging](#full-staging) overlay, which gives each node a small snapshot staging area |
+| `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml`, `compose.iceberg-commit-drop.yaml`, `compose.hourly-scan.yaml`, `compose.claimant-loss.yaml`, `compose.restarted-replica.yaml`, `compose.stopped-owner.yaml`, `compose.bound-group-stop.yaml`, `compose.full-staging.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, which also gives a lifetimes run its [full node](#a-full-node) and sizes the small-Data nodes of [crowded-relays](#crowded-relays), [many-rows](#many-rows), [crowded-sender](#crowded-sender) and [crowded-links](#crowded-links), the two [database-failure](#database-failure) overlays, the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination, the overlay of [replaced-owner](#replaced-owner), [returned-replica](#returned-replica), [missed-move](#missed-move) and [lost-list-owner](#lost-list-owner), which spaces the branch expiration scans of every node an hour apart, the overlay of [moved-branch](#moved-branch) runs with `--fault claimant-loss`, whose partitions tell their replicas of new branches at most once every ten minutes, the [restarted-replica](#restarted-replica) overlay, which has every node log what the replicas of its states answer to its offers, the [stopped-owner](#stopped-owner) overlay, which gives every stopping node 30 seconds to move its units and keeps the schedule revisions it publishes out of its log, the [bound-group-stop](#bound-group-stop) overlay, which tags each node with its own zone (`zone-1`, `zone-2`, `zone-3`) and gives every stopping node 30 seconds to move its units, and the [full-staging](#full-staging) overlay, which gives each node a small snapshot staging area |
 | `compose.kept-records.yaml` | The overlay that starts the [kept-records](#kept-records) scenario's MQTT broker, its load and its observer |
 | `compose.snowflake-appends.yaml` | The overlay that starts the [snowflake-appends](#snowflake-appends) scenario's Snowflake service, the HTTPS front before it, the client of its tables and its posts |
 | `compose.elasticsearch.yaml` | The secured Elasticsearch fixture and the [elasticsearch-rollover](#elasticsearch-rollover) scenario's HTTP producer |
 | `compose.capability-roll.yaml` | The [capability-roll](#capability-roll) overlay, which limits the memory of every node's container |
-| `compose.acknowledgements.yaml`, `compose.small-node.yaml`, `compose.crowded-sender.yaml` | The overlays that make nodes small: node-2 for [acknowledgements](#acknowledgements), node-3 for [crowded-relays](#crowded-relays) and [many-rows](#many-rows), and node-2 and node-3 for [crowded-sender](#crowded-sender) |
-| `compose.crowded-links.yaml` | The [crowded-links](#crowded-links) overlay, which gives node-3 little memory for what other nodes send to its relays and starts the scenario's client |
+| `compose.acknowledgements.yaml` | The overlay that gives node-2 1 GiB of node memory for [acknowledgements](#acknowledgements) |
+| `compose.crowded-links.yaml` | The [crowded-links](#crowded-links) overlay, which starts the scenario's client container |
 | `compose.slow-replica.yaml` | The [slow-replica](#slow-replica) overlay, which gives each node's node database a filesystem of its own and keeps its consensus database and resource store on ordinary volumes |
 | `name-server.sh`, `compose.name-server.yaml`, `fixtures/name-server.corefile` | The [name server of its own](#network-and-addresses) that a [moved-branch](#moved-branch) run deploys when it crashes all three nodes: its overlay and its answers, the nodes it told that a name does not exist, and the [restart whose last node comes late](#process-faults) |
-| `node-launch.sh` | The launcher a node-settings run and a lifetimes run with [a full node](#a-full-node) start every node through, which applies the settings the controller chose for that node's next process |
+| `node-launch.sh` | The launcher used by node-settings runs, lifetimes runs with [a full node](#a-full-node), and the small-Data soak scenarios ([crowded-relays](#crowded-relays), [many-rows](#many-rows), [crowded-sender](#crowded-sender), [crowded-links](#crowded-links)), which applies the settings the controller chose for each node's next process |
 | `lifetimes-fill.sh` | [A full node](#a-full-node) in the [lifetimes](#lifetimes) scenario: the load that fills it, what its metrics say about its memory, and its release |
 | `compose.fresh-cluster.yaml`, `compose.fresh-cluster.diagnostic.yaml` | The second cluster that a [fresh-cluster restore](#restore-into-a-fresh-cluster) starts, and its diagnostic overlay |
 | `fixtures/` | The Plexus graphs, record generators, the WASM guests, the ONNX model and an explicit mixed plan |
-| `tests/` | The runner's self-tests |
+| `tests/` | The runner's self-tests and `check_product_references.py`, which refuses stale `NERVIX_*` settings, `nervix_*` metrics, `MemoryClass` labels and `DataKind` labels under `scripts/chaos/` |
 | `.github/workflows/chaos.yaml`; the `chaos-*` and `build-diagnostic` jobs of `.github/workflows/docker-build.yaml` | CI |
 
 ## Images
@@ -570,16 +570,16 @@ inspection where a verdict depends on them:
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
 | Interconnect relay receive bound | The executor's encoded relay limit | 8,192 bytes, node by node, for `capability-roll` |
 | Snapshot staging area | The smaller of 128 GiB and the temporary volume | 6 MiB for `full-staging` |
-| Node memory | What the node detects | 1 GiB, on node-2 for `acknowledgements`, on node-3 for `crowded-relays` and `many-rows`, and on node-2 and node-3 for `crowded-sender` |
-| Memory for what other nodes send to a node's relays | A sixteenth of the node's memory | 8 MiB on node-3 for `crowded-links` |
+| Node memory | What the node detects | 1 GiB, on node-2 for `acknowledgements` |
 | Memory limit of the node's container | None | 4 GiB on every node, for `capability-roll` |
-| Data, the limit on what a node's graphs hold | 56% of the node's memory | 1 MiB on the ingestors' node for `lifetimes --fill-data`, with the smaller relay operations, HTTP bodies and listener buffers that [fit it](#a-full-node) |
+| Data, the limit on what a node's graphs hold | 56% of the node's memory | 1 MiB on the ingestors' node for `lifetimes --fill-data` (with 64 KiB WebSocket frame/message bounds seeded on node-1); 64 MiB (with 11 MiB encoded, 11 MiB decoded, 5 MiB scratch relay bounds, 4 MiB HTTP body, 64 KiB HTTP/1 buffer, and 4 MiB WebSocket frame/message bounds on node-1) on node-3 for `crowded-relays` and `many-rows` and on node-2 and node-3 for `crowded-sender`; 8 MiB (with 1536 KiB encoded, 1536 KiB decoded, 768 KiB scratch relay bounds, 1 MiB HTTP body, 32 KiB HTTP/1 buffer, and 1 MiB WebSocket frame/message bounds on node-1) on node-3 for `crowded-links` |
 
 The nodes of a [drained-expiry](#drained-expiry) run scan for expired branches every second, so the
 moment a branch expires tells when its `TTL` began.
 
-The [node-settings](#node-setting-changes) scenarios and a lifetimes run with [a full
-node](#a-full-node) add `compose.node-settings.yaml`, which starts every node through
+The [node-settings](#node-setting-changes) scenarios, a lifetimes run with [a full
+node](#a-full-node), and the small-Data soak scenarios (`crowded-relays`, `many-rows`,
+`crowded-sender`, `crowded-links`) add `compose.node-settings.yaml`, which starts every node through
 `node-launch.sh` so the controller can choose the settings of each node's next process. A setting
 chosen that way is not in Docker inspection: those runs read what each process runs from its own
 public description or its metrics, and from the line the launcher logs for every setting it applies.
@@ -1437,7 +1437,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `stopped-confirmations` | 3 | None; four `STOP`s of a domain whose emitter delivers on one node while the Kafka source that waits for the outcome runs on another, with 180 ms on the link the acknowledgements return over | 1 s, and a burst of twelve records before each round | 180, 1,200 s |
 | `stopped-retry` | 3 | None; four `STOP`s of a domain whose HTTP emitter retries behind a 503 destination on one node while the acknowledged Kafka source runs on another, with 280 ms from the leader to the emitter's node while the destination recovers during teardown | 1 s, and a burst of one record before each round | 180, 1,200 s |
 | `iceberg-commit-drop` | 1 or 3 | A [storage stall](#storage-stalls) of the Iceberg emitter's node, during which the catalog applies the commit of every record and `DROP EMITTER` follows | 1 s, and eight HTTP posts at once, each sent once and waiting for the table | 300, 1,200 s |
-| `snowflake-appends` | 1 or 3 | Lost, cut, refused and late answers about the inserts of two Snowflake emitters, and slow inserts, while the run moves and alters them, gives their client another access token, makes three `STOP`s and, on three nodes, stops and starts their node in order | 1 s, and HTTP posts from sixteen senders, each sent once and waiting for both tables | 1,000, 1,200 s |
+| `snowflake-appends` | 1 or 3 | Lost, cut, refused and late answers about the inserts of two Snowflake emitters, and slow inserts, while the run moves and alters them, rotates their client's RSA signing key via `REBIND RESOURCE` during a pending write, makes three `STOP`s and, on three nodes, stops and starts their node in order | 1 s, and HTTP posts from sixteen senders, each sent once and waiting for both tables | 1,000, 1,200 s |
 | `elasticsearch-rollover` | 3 | A planned move of an attached Elasticsearch stream emitter overlaps a rollover of its stream | 1 s, and 512 HTTP posts that each wait for their write to settle | 1,000, 1,200 s |
 | `full-staging` | 1 or 3 | An orderly stop and start of the node that owns a materialized relay, whose saved copies need more room than the node's snapshot staging area has | 1 s, and three steps of rows and lookups of 32 branches, the lookups from a source without acknowledgements | 180, 1,800 s |
 | `paused-subscriber` | 3 | A ten-second pause of the node a client subscribes through, while the relay it follows runs on another node | 1 s, and `subscribed-load` at 200 ms | 180, 1,200 s |
@@ -1718,7 +1718,7 @@ The deployment keeps one state replica, so every guest save stages on an owner a
 The run prepares the restore in order:
 
 1. It starts the load, publishes one record for each of the three branches to
-   `chaos_padded_input`, and waits until `SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSONL`
+   `chaos_padded_input`, and waits until `SHOW WASM PROCESSOR chaos_padded STATE header FORMAT JSON`
    lists every branch on one page, with its newest save on its owner's disk and on its replica.
 2. It takes a quiesced backup under the load and verifies it offline, as in
    [Backup Under Load](#backup-under-load). The archive must also hold a 2 MiB guest save of every
@@ -2707,7 +2707,7 @@ the Kafka consumers in place.
    of each partition hold the state on their disks. One node keeps no replica, so there it calls
    `SYNC DURABLE TO OWNER`.
 5. The guest's own page has to agree with that answer.
-   `SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL` has to list both branches on one page, each
+   `SHOW WASM PROCESSOR chaos_counter STATE header FORMAT JSON` has to list both branches on one page, each
    with its newest save on its owner's disk and on every assigned replica. The outputs have to be
    unchanged still.
 
@@ -2910,6 +2910,7 @@ continuation.
 
 ```bash
 just chaos run repartition --image nervix:al2023 --fault holder-crash
+just chaos run repartition --image nervix:al2023 --fault holder-crash-after-claim
 just chaos run repartition --image nervix:al2023 --fault claimant-crash
 just chaos run repartition --image nervix:al2023 --fault holder-crash --state-replicas 0
 just chaos run repartition --image nervix:al2023 --partitioning inherited --fault holder-crash
@@ -2984,16 +2985,22 @@ and the boundaries, the partitioned output's end offset in each partition includ
 selects it:
 
 - `holder-crash` kills the holder node.
+- `holder-crash-after-claim` sends one record to a new partition and waits for every processor
+  claimant to report the claim and every holder of that branch to report zero held keys. It then
+  kills the holder node while the other branch still needs to move. It uses the declared partition
+  layout with one state replica. The run uses the ordinary 30-second snapshot interval at the
+  fault, after using a shorter interval to set up the starting checkpoints.
 - `claimant-crash` kills the claimant node.
 - `none` releases the load and kills nothing.
 
 `leader-crash` applies only to a [sequential growth](#sequential-growth).
 
-A node fault releases the load only once Docker's events prove the kill, so no claim begins before
-it. After a holder crash, the claimants receive the next records and their claims wait while the
+The `holder-crash` and `claimant-crash` faults release the load once Docker's events prove the
+kill. After a holder crash, the claimants receive the next records and their claims wait while the
 holder's units fail over, then claim each key from the unit that took its state over. After a
 claimant crash, the next records wait for the claimants' failover, and the promoted claimants claim
-every key from the live holders.
+every key from the live holders. With `holder-crash-after-claim`, the survivors must report that
+the promoted holders have no copy of the moved branch before the run releases the remaining load.
 
 While the node is down, the survivors must settle, every unit the node owned must run on a live node
 and report `transition_from=<node>`, and the outputs must advance. The same container then restarts.
@@ -3032,13 +3039,13 @@ then waits up to 180 seconds for the transition to retire, and judges:
   `reset` naming only the state no replica keeps, `emitter_uncommitted_records:no_replica`; neither
   is judged. The branches those resets name are the resets the processor verdicts read.
 - **The transition.** `verify-repartition-evidence.sh transition` requires the change to have begun
-  the epoch with both counts, every holding unit to still hold its moving key when the fault began
-  (a [sequential growth](#sequential-growth) judges its window instead), and then the retirement:
-  no `previous partitions`, every node's
-  `nervix_parametrizer_partition_epoch` at 2 and `nervix_parametrizer_partition_keys_pending` at 0,
-  a positive sum of `nervix_parametrizer_partition_keys_claimed_total`, a node log line
-  `retired a partition transition` for epoch 2 after the fault began, and both branches' rows in
-  `SHOW RELAY chaos_profiles MATERIALIZED STATE` at profile version 4 after the retirement.
+  the epoch with both counts and the expected held keys at the fault. With `holder-crash-after-claim`
+  only the other branch remains held. A [sequential growth](#sequential-growth) judges its window.
+  After retirement, `previous partitions` disappears. Every node reports
+  `nervix_parametrizer_partition_epoch` at 2 and `nervix_parametrizer_partition_keys_pending` at 0.
+  The sum of `nervix_parametrizer_partition_keys_claimed_total` is positive, a node logs
+  `retired a partition transition` for epoch 2 after the fault begins, and
+  `SHOW RELAY chaos_profiles MATERIALIZED STATE` returns profile version 4 for both branches.
 
 `repartition/verdict-*.json` keeps each verdict. A failing verdict is a product finding, and the run
 continues to the baseline ledger before it exits nonzero. `results/repartition-progress.json`
@@ -3451,9 +3458,8 @@ the metrics pages behind them. The accepted fill records are in
 `traffic/chaos_life_fill.json`.
 
 The life records wait at their source when the owner dies, so only the run without `--fill-data`
-crashes the owner under a flowing life load. No fill record is larger than half of Data. A source
-counts a record it has read and then waits for the same room again to decode it, so a larger one
-would wait for itself, which [Node Memory 42](https://app.clickup.com/t/1k5v1m79dhg) repairs.
+crashes the owner under a flowing life load. Each fill record is larger than half of Data, so the
+run also verifies that a source admits a record once and never waits on room held by its own read.
 
 ### Domain Time
 
@@ -8833,11 +8839,13 @@ many as its memory for deliveries holds, and each of them then waited for a litt
 memory before it could finish. None of it came free, so the server took nothing more, and every
 delivery failed once its time was over.
 
-**The small server.** `compose.small-node.yaml` gives node-3 1 GiB of memory. It keeps a
-sixteenth of that, 64 MiB, for what other nodes send to its relays. A delivery reserves about 16 MiB
-of it before its rows are sent, for the rows and the most that decoding them may take, so three fit
-at a time and every other one waits. The run reads the 64 MiB from node-3's metrics, and more than
-that fails it as an injection failure.
+**The small server.** `compose.node-settings.yaml` and `node-launch.sh` set node-3's Data limit
+(`--execution-data-memory-bytes`) to 64 MiB, with 11 MiB encoded, 11 MiB decoded and 5 MiB scratch
+relay operation bounds, a 4 MiB HTTP request body bound and a 64 KiB HTTP/1 buffer bound so Data's
+startup checks hold. An arriving delivery reserves its encoded, decoded and scratch bounds from
+Data before its rows are sent (up to 27 MiB), so two fit at a time and every other one waits. The
+run reads `nervix_data_limit_bytes` from node-3's metrics, and more than 64 MiB (or no limit) fails
+it as an injection failure.
 
 **The graph.** `fixtures/crowded-relays.plexus` runs in its own domain, `chaos_crowded`. Node-3 owns
 its sixteen unparametrized relays and the emitter that reads them all. An acknowledged Kafka source
@@ -8854,14 +8862,17 @@ from `DESCRIBE`.
 2. While the domain is stopped, each source gets a [burst](#burst-loads) of 128 records, eight for
    every relay. `START` follows, so 32 deliveries ask node-3 for memory at the same moment.
 3. Within 120 seconds the output must hold all 256 records and stand still for three observations
-   about five seconds apart. Each observation also keeps what node-3 reports: the memory its
-   deliveries hold, how often it turned one away for want of room, and how many it took.
+   about five seconds apart. Each observation also keeps what node-3 reports: its Data limit and
+   held bytes, how many arriving batches are waiting (`nervix_data_requests_waiting{kind="arriving"}`),
+   how many waited (`nervix_data_waits_total{kind="arriving"}`), how often it refused an inbound
+   grant for memory, and how many deliveries it admitted.
 
 **The verdict.** The [strict verdict](#the-strict-verdict) covers both sources and their
 [negative-outcome counters](#negative-acknowledgements): every record arrives exactly once, and no
 source is told that a record failed. A run that delivered everything must also have been crowded:
-node-3 took at least 32 deliveries from the other nodes, one from each source for every relay. A run
-without them fails as an observation failure.
+node-3 admitted at least 32 deliveries from the other nodes, one from each source for every relay,
+and its metrics show at least one arriving Data wait or inbound memory grant refusal during the
+burst. A run without that fails as an observation failure.
 
 **On the base revision.** Two runs lost records of the source without acknowledgements, 104 of its
 128 in one and all 128 in the other. Node-3's 64 MiB were full from the first observation after
@@ -8893,21 +8904,22 @@ batch did not travel at all:
 
 - **The description.** Before a node sends a batch to another one, it describes every row of it in
   at least 48 bytes: when the row was ingested, and where its acknowledgement goes. Neither node
-  takes a description that is longer than a sixth of the memory it keeps for deliveries.
+  takes a description that is longer than its encoded relay operation bound.
 - **The records.** The node that sends a batch keeps a record of every row until the row's outcome
-  is reported. A record takes 88 bytes and the name of the other node, from the same memory.
+  is reported. A record takes 88 bytes and the name of the other node, from Data.
 - **The rows.** The node that takes a batch holds the rows themselves, and takes no more of them at
-  once than fit into another sixth. The sending node cuts the batch until a part fits. It counted the
-  lists of the whole batch in every part, so a batch with lists that was too large to be taken at once
-  had no part that was small enough.
+  once than fit into its decoded relay operation bound. The sending node cuts the batch until a part
+  fits. It counted the lists of the whole batch in every part, so a batch with lists that was too
+  large to be taken at once had no part that was small enough.
 
-**The small server.** `compose.small-node.yaml` gives node-3 1 GiB of memory. It keeps a sixteenth
-of that, 64 MiB, for deliveries. So it can describe about 233,000 rows at once, follow about 714,000
-rows that it sent to node-1, and take about 10,900 rows that hold a list of 128 numbers each. The
-run reads the 64 MiB from node-3's metrics, and more than that fails it as an injection failure.
-Node-3 sends one large batch and takes two others in the same seconds. Its emitters need some of
-those 64 MiB to write out the rows it took, so a batch on its way out that waited for most of them
-at once would stop both, and the run would find records missing.
+**The small server.** `compose.node-settings.yaml` and `node-launch.sh` set node-3's Data limit to
+64 MiB, with 11 MiB encoded, 11 MiB decoded and 5 MiB scratch relay operation bounds, a 4 MiB HTTP
+request body bound and a 64 KiB HTTP/1 buffer bound. So it can describe 240,298 rows at once
+(`11 MiB / 48`), follow 713,924 rows that it sent to node-1 (`64 MiB / 94`), and take 11,220 rows
+that hold a list of 128 numbers each (`11 MiB / 1028`). The run reads `nervix_data_limit_bytes`
+from node-3's metrics, and more than 64 MiB (or no limit) fails it as an injection failure. Node-3
+sends one large batch and takes two others in the same seconds, and each observation records Data
+held bytes, arriving waits and inbound memory grant refusals.
 
 **The graph.** `fixtures/many-rows.plexus` runs in its own domain, `chaos_many_rows`, and holds three
 paths, one for each limit:
@@ -8942,8 +8954,8 @@ Each relay's emitter runs beside it. Each source collects for 20 seconds, up to 
 [negative-outcome counters](#negative-acknowledgements): every record arrives exactly once, and no
 source is told that a record failed. A run that delivered everything must also have been exercised:
 by their own metrics, each source handed on batches of more rows on average than node-3 can handle
-at once. That is 713,924 rows for the source it sends for, the most it can follow, 233,016 rows for
-the acknowledged source, the most it can describe, and 10,880 rows for the source with lists, the
+at once. That is 713,924 rows for the source it sends for, the most it can follow, 240,298 rows for
+the acknowledged source, the most it can describe, and 11,220 rows for the source with lists, the
 most it can take. A run without them fails as an observation failure.
 
 **On the base revision.** The defects fail the run in the same way, `missing-records`, and hit
@@ -8988,8 +9000,11 @@ arrived whenever the link had something else to do during the wait, such as its 
 whose confirmation was forgotten got no answer, and a minute later the emitter handed out the records
 it had confirmed once more. A forgotten batch was neither answered nor delivered.
 
-**The small server.** `compose.crowded-links.yaml` sets the memory node-3 keeps for what other nodes
-send to its relays to 8 MiB.
+**The small server.** `compose.node-settings.yaml` and `node-launch.sh` set node-3's Data limit to
+8 MiB, with 1536 KiB encoded, 1536 KiB decoded and 768 KiB scratch relay operation bounds, a 1 MiB
+HTTP request body bound and a 32 KiB HTTP/1 buffer bound. `compose.crowded-links.yaml` starts the
+scenario's client container. The run checks `nervix_data_limit_bytes <= 8 MiB` on node-3 before
+starting the client, and more than that (or no limit) fails it as an injection failure.
 
 **The graph.** `fixtures/crowded-links.plexus` runs in its own domain, `chaos_links`. Node-3 runs four
 observed paths. Each leads from a client ingestor over a relay to a client emitter, which hands out
@@ -9008,13 +9023,15 @@ so each of their confirmations and batches crosses to node-3.
 2. The client submits 14 records to each observed path and holds their deliveries.
 3. It sends the crowd, five batches of 1 MiB to each of its six ingestors, and holds the first
    delivery of it. A relay of the crowd, its owner and the emitter take in three or four of its
-   batches. The others wait on node-3 for a place, with the memory they were granted, or in line for
-   that memory. The client goes on once node-3's metrics have shown the memory full three times in a
-   row.
+   batches. The others wait on node-3 for room in Data (`nervix_data_requests_waiting{kind="arriving"} > 0`).
+   The client goes on once node-3's metrics have shown Data crowded three times in a row.
 4. For five seconds it confirms one held delivery and submits one more record on every path each
-   350 ms, and looks at node-3's memory each time. The links send a heartbeat every two seconds and
-   end after ten without one, so the press outlasts a heartbeat and stays far below that end. All 56
-   confirmations fit into the 64 requests a session may have in flight, even while none is answered.
+   350 ms, and looks at node-3's Data metrics each time. Forwarded submissions reserve producer
+   credit as `DataKind::Source` and wait behind arriving batches while Data is crowded; forwarded
+   confirmations travel on `DataKind::Transfer` (with Transfer Extra) so acknowledgements keep
+   moving on a full server. The links send a heartbeat every two seconds and end after ten without
+   one, so the press outlasts a heartbeat and stays far below that end. All 56 confirmations fit
+   into the 64 requests a session may have in flight, even while none is answered.
 5. It releases the crowd. It waits up to two minutes for every answer, and reads on until nothing has
    arrived for five seconds. An answer that never came therefore outlasts the emitter's minute, and
    the client sees what is handed out again.
@@ -9022,9 +9039,10 @@ so each of their confirmations and batches crosses to node-3.
 **The verdict.** Waiting for memory costs time and nothing else. Every confirmation must be answered
 as confirmed, or it counts as `lost-confirmations`. Every batch must be answered as completed, or it
 counts as `lost-submissions`. The [strict verdict](#the-strict-verdict) covers every record the client
-submitted: it arrives exactly once. A run in which every answer came must also have pressed. Node-3's
-memory was full in at least half of the looks at it, and a confirmation and a batch each waited two
-seconds or longer for their answer, across a heartbeat of their link. A run without that fails as an
+submitted: it arrives exactly once. A run in which every answer came must also have pressed:
+node-3's Data memory was crowded (`waiting > 0` or `held >= data_limit`) in at least half of the
+looks at it, confirmations were sent during the press, and a forwarded submission waited two
+seconds or longer for its answer, across a heartbeat of its link. A run without that fails as an
 observation failure.
 
 **On the base revision.** Two runs on a developer worker, one against a debug build and one against
@@ -9055,16 +9073,18 @@ the fix every delivery it held back kept its encoded batch, and each question it
 few more KiB of the same memory, behind a batch that waited for more than was free. None of it came
 free, so the server never asked again, and every delivery it held failed once its time was over.
 
-**The two small servers.** `compose.crowded-sender.yaml` gives node-2 and node-3 1 GiB of memory
-each. Each keeps a sixteenth of that, 64 MiB, for relay deliveries. Node-2, the sender, takes one
-charge for each delivery it has on its way, for its encoded body of about 9.6 MB, the records of its
-rows and its question to the receiver, and keeps it until the receiver takes the delivery, so it has
-about six of the scenario's batches on their way at a time. Node-3, the receiver, charges each
-delivery its body, the largest batch it decodes and the room to decode it, about 26 MB, from its
-grant until the delivery's rows are in, so it has room for two at a time. A delivery that waits for
-room longer than its sender waits between two asks at most, 2.5 seconds, is turned away and held
-back. The run reads both 64 MiB from the nodes' metrics, and more than that fails it as an injection
-failure, as does a burst that node-2's memory for deliveries could hold at once.
+**The two small servers.** `compose.node-settings.yaml` and `node-launch.sh` set both node-2's and
+node-3's Data limit to 64 MiB, with 11 MiB encoded, 11 MiB decoded and 5 MiB scratch relay
+operation bounds, a 4 MiB HTTP request body bound and a 64 KiB HTTP/1 buffer bound. Node-2, the
+sender, takes one charge for each delivery it has on its way, for its encoded body of about 9.6 MB,
+the records of its rows and its question to the receiver, and keeps it until the receiver takes the
+delivery, so it has about six of the scenario's batches on their way at a time. Node-3, the
+receiver, charges each delivery its body, the largest batch it decodes and the room to decode it,
+up to 27 MiB, from its grant until the delivery's rows are in, so it has room for two at a time. A
+delivery that waits for room longer than its sender waits between two asks at most, 2.5 seconds, is
+turned away and held back. The run reads both 64 MiB `nervix_data_limit_bytes` figures from the
+nodes' metrics, and more than that (or no limit) fails it as an injection failure, as does a burst
+that node-2's Data limit could hold at once.
 
 **The slowed link.** Over a link at full speed a delivery's rows are in within milliseconds of its
 grant, so node-3 never keeps a delivery waiting for 2.5 seconds. While the burst crosses it, the run
@@ -9824,6 +9844,7 @@ The `smoke` suite runs in seven shards:
 | 1 | `leader-crash-3` | `leader-crash --nodes 3` | 7 |
 | 1 | `partition-follower` | `partition-recovery --case follower` | 9 |
 | 1 | `credential-renewal` | `credential-renewal` | 8 |
+| 1 | `repartition-holder-crash-after-claim` | `repartition --fault holder-crash-after-claim` | 20 |
 | 1 | `lifetimes-fill-3-owner-crash` | `lifetimes --nodes 3 --fault owner-crash --fill-data` | 25 |
 | 2 | `endpoints-1` | `endpoints --nodes 1` | 10 |
 | 2 | `cbor-decimal-1` | `cbor-decimal --nodes 1 --records 15` | 6 |
@@ -10317,8 +10338,10 @@ A few soak entries need explanation:
   suite, with an estimated budget of 25 minutes before the first CI measurement. On a loaded developer
   worker, a run took about nine minutes without the verifier self-check, which a suite runs once for
   every entry.
-- **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
+- **The repartition entries.** The [repartition](#repartition) runs join smoke shards 1 and 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
+  `repartition-holder-crash-after-claim` keeps the promoted-holder regression in smoke shard 1
+  with a 20-minute budget estimated from the other holder crash until its first CI measurement.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20
   minutes. On a developer worker, where it took 3 percent less, `repartition-inherited-holder-crash`
   took as long and has 20 minutes, `repartition-group-claimant-crash` and
@@ -10690,15 +10713,13 @@ Its limits:
 - **State publication.** The stateful and repartition runs take the answer of a `SYNC` for the
   moment their state is safe. Regular snapshots continue between that answer and the fault, so
   these runs would not notice a `SYNC` that answered too early.
-- **Repartition.** The fault lands while every moving key still lies in its holding unit, before
-  any claim began, and the claims run during and after the outage. A kill inside one key's release,
-  installation and forget is left to the claim protocol's Cucumber and Shuttle checks. A holder
-  killed just after its keys' claims settled comes back from a replica that still holds them, and
-  the transition waits for their TTL ([Partition moves: keep no stale copy of a claimed key on a
-  promoted holder](https://app.clickup.com/t/1k5v1m772wz)). The
-  parametrizer's own units, which the scheduler places and `RELOCATE` cannot name, stay where they
-  were first placed, and `SHOW CLUSTER STATUS` does not list them, so whether a fault reached them is
-  not judged. The inherited variants grow both co-partitioned sources in one administration request,
+- **Repartition.** The holder and claimant crash variants kill a node before a claim begins, so
+  the claims run during and after the outage. The holder crash after a claim instead promotes a
+  replica after one branch moved and its claim settled. The claim protocol's Cucumber and Shuttle
+  checks exercise a kill during release, installation and forget. The parametrizer's own units,
+  which the scheduler places and `RELOCATE` cannot name, stay where they were first placed and are
+  absent from `SHOW CLUSTER STATUS`. The verdict uses the graph nodes the status lists. The
+  inherited variants grow both co-partitioned sources in one administration request,
   so the leader never observes them with different counts; sources grown one after the other leave
   their readers stopped ([Inherited partitions: publish the grown epoch once co-partitioned sources
   agree again](https://app.clickup.com/t/1k5v1m772ur)).
@@ -10734,7 +10755,6 @@ These limits are tracked as open work:
 | The runner's own budgets and fixtures for a loaded worker | [Cluster Chaos 53](https://app.clickup.com/t/86bcdkckc) |
 | A leader spins more than one CPU while a voter is unreachable | [Cluster Chaos 54](https://app.clickup.com/t/86bcdkcm8) |
 | Every load record opens its own broker connection | [Cluster Chaos 55](https://app.clickup.com/t/86bcdkcpu) |
-| No record that fills a node is larger than half of its Data | [Node Memory 42](https://app.clickup.com/t/1k5v1m79dhg) |
 
 ## Qualification Evidence
 

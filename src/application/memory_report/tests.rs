@@ -526,9 +526,13 @@ fn a_domain_without_a_plan_shows_only_what_a_server_still_holds_for_it() {
                 connector: "PULSAR".to_string(),
                 entity: "TOPIC".to_string(),
                 buffer: "receive_queue".to_string(),
-                measurement: BufferMeasurement::Unknown {
-                    bounded_by: "a queue of 1000 messages".to_string(),
+                measurement: BufferMeasurement::Unknown,
+                bound: "a queue of 1000 messages".to_string(),
+                owners: nervix_models::BufferOwners::Independent {
+                    kind: nervix_models::BufferOwner::TopicPartitionConsumer,
+                    count: None,
                 },
+                limits: Vec::new(),
             }],
             ..NodeHoldings::NOTHING
         },
@@ -549,7 +553,8 @@ fn a_domain_without_a_plan_shows_only_what_a_server_still_holds_for_it() {
         [
             "memory now:",
             "  ingestor orders: holds at least 1MiB",
-            "    PULSAR TOPIC receive_queue: not measured, a queue of 1000 messages",
+            "    PULSAR TOPIC receive_queue: not measured, a queue of 1000 messages, \
+             topic-partition consumer count unavailable",
             "  server node-1: all domains hold 12MiB, room 1012MiB limited by data",
             "    this domain holds at least 1MiB in RAM",
             "  its servers together hold at least 1MiB in RAM: 1 buffer not measured",

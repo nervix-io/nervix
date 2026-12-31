@@ -1621,6 +1621,24 @@ name, and then the mark too, only where they state one buffer under different se
 `nervix-models` holds every entity to that. [Connector Capabilities](connector-capabilities.md) lists the
 name and the mark of each buffer.
 
+Locate each buffer at the owner that creates it and releases it. A receiver queue can belong to a
+transport consumer, a frame buffer to a connection, and several emitters can lease one pool from
+the same named client on their server. A configured limit uses the owner's unit, such as messages
+per consumer or connections per pool. The domain's measured subtotal uses observations of the bytes
+that are actually held. It counts each physical allocation once.
+
+An instance owns its buffer from start to teardown. An operation owns its buffer from request
+preparation until its result is consumed or discarded. A connection or consumer owns its buffers
+until it closes. A client session owns its buffers until the session ends. A named client's pool
+lasts until the last local lease is released. The node owns its shared listeners.
+
+Pulsar's driver exposes the IDs of its active consumers. The connector records the number when the
+subscription opens and refreshes it during its normal poll when a report asks for a sample. Each
+subscription releases its contribution on close, replacement or cancellation. The driver keeps its
+receive-queue bytes private, so the report shows the message limit and consumer count with partial
+byte coverage. The shared database client registry supplies the pool's identity and configured
+ceiling. Internal driver storage and any owner count the driver cannot observe appear as unavailable.
+
 A connector takes the line of each buffer it measures once, when it opens, with
 `held_buffer_line(buffer)`. The bytes on it count for the entity, for its domain and in the node's held
 memory, under `ingest` for an ingestor and `emitters` for an emitter. The current owner of the storage
@@ -1630,7 +1648,8 @@ buffers are measured today:
 - the frame assembly, the completed frames and the datagrams of a `SYSLOG LISTENER`;
 - the response bodies of `HTTP REQUEST` and `PROMETHEUS QUERY` ingestors, as their storage grows, and those
   the `HTTP REQUEST` emitter reads for its `ON RESPONSE` arms;
-- the Export requests of the OTLP emitters while they prepare and send them, and the answers they read.
+- the Export requests of the OTLP emitters while they prepare and send them, and the answers they read;
+- the serialized rows of a `BIGQUERY TABLE` emitter while it sizes, packs and sends an AppendRows request.
 
 A mark states what the code does, so changing how a buffer is counted changes its mark in the same change.
 `Measured` means that all the buffer holds is counted: a number of messages, a capacity or an estimate is no
@@ -1680,11 +1699,13 @@ A change that adds or alters a connector's buffers or network waits checks that:
 
 ## Entity declarations
 
-Every connector declares the names it defines — its client `CONFIG` keys and driver pass-through,
-its emitter `PROPERTIES` names and its closed emitter `VALUES` names — once in its driver-free
-declaration crate (`crates/connectors/<name>/declarations`) through `ConnectorDeclarations`
-(`ConnectorDefinedNames`). A kind of name a connector does not define is stated explicitly as empty
-(`&[]`), so no consumer writes a per-connector case. Every remaining connector entity fact — modes,
+Every connector declares its client configuration, emitter `PROPERTIES` names and closed emitter
+`VALUES` names once in its driver-free declaration crate (`crates/connectors/<name>/declarations`).
+It implements `ConnectorDeclarations` and exposes those lists through `ConnectorDefinedNames`.
+The client schema declares keys by `CONFIG`, `INGESTOR`, `EMITTER` or `QUERY` block. The written form
+comes from the key's owner and its spelling. The schema also declares which quoted driver properties
+or namespaces the client accepts. See [Names inside option blocks](architecture.md#names-inside-option-blocks)
+for examples. An unused list is explicitly empty (`&[]`). Every remaining connector entity fact — modes,
 quiesce modes, locators, options, headers, metadata, bounds, waits and host policy — lives once in
 its vocabulary declaration. Together, these declarations are the oracle the other layers read: the
 grammar takes client keys, property names, closed value fields and external-name completion labels
@@ -2962,7 +2983,7 @@ return support), through `IngestorBatchRequest::max_messages` (while it still us
 budgets), and through the optional `IngestorReadHold` session-control hook, which the host also
 drives while a payload it took waits for a data-path permit.
 
-**Stop-and-return path (`KAFKA TOPIC`, `NATS STREAM`, `PULSAR TOPIC`, `SQS QUEUE`).** For a broker
+**Stop-and-return path (`KAFKA TOPIC`, `NATS STREAM`, `PULSAR TOPIC`, `RABBITMQ QUEUE`, `SQS QUEUE`).** For a broker
 entity that declares `RateLimitReturn::Return`,
 the host does not ask for a pre-read `read_budget`: every read asks for the delivery mode's full
 window (one message under `NO ACK` and `ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`). At intake,
@@ -2978,25 +2999,21 @@ answers only once the transport has taken the positions back. For `IngestorSettl
 entities, if settling the prefix fails or the graph rejects the prefix, the host runs
 `return_positions` before `reject` on the prefix so any partition appearing in both ends rewound to
 the earlier prefix offset rather than overwritten forward. For `IngestorSettlement::Individual`
-entities in `ACK PARALLEL` (such as `NATS STREAM`), the host returns the paused suffix immediately
+entities in `ACK PARALLEL` (such as `NATS STREAM` and `RABBITMQ QUEUE`), the host returns the
+paused suffix immediately
 after intake and settles each consumed prefix delivery independently through `IndividualBatch`, so
 one failed delivery never rejects a healthy sibling and only deliveries still in the graph remain
 pending on the broker. Once the return succeeds, the host waits on the refusing clause's declared
 pacing timer (`hold_for_allowance`), flushing its open ingest group on cadence and servicing
 `IngestorReadHold` maintenance; a quiesce change, `STOP`, move, or `ALTER` ends the wait
 immediately with no read underway. A failed `return_positions` call suspends the transport (for
-replayable transports) or invalidates the connector's pull so the loop resumes cleanly, and retries
-on the declared retry cadence before reading again, still without rejecting or charging
+replayable transports) or invalidates the connector's pull or consumer so the loop resumes cleanly,
+and retries on the declared retry cadence before reading again, still without rejecting or charging
 redeliveries.
 
-**Pre-read budget path (`RABBITMQ QUEUE`).** Entities
-that have not yet implemented `return_positions` continue to use `IngestorLoopServices::read_budget`
-before each broker read, lowering `IngestorBatchRequest::max_messages` to how many one-unit
-payloads counting `PAUSE` clauses admit now or returning `WaitUntil` while any counting `PAUSE`
-clause has no room. On `WaitUntil`, the loop holds before reading on the same timer, flushing its
-open ingest group and servicing maintenance; a quiesce change or a stop ends the hold, and every
-turn asks for the budget again. A source that cannot hold back reads within its delivery window and
-consumes excess `SKIP` payloads as `THROTTLED` errors. In both paths,
+**Pre-read budget path (transitional; no entity currently uses it).** Every pausing entity now
+declares `RateLimitReturn::Return`. The transitional `IngestorLoopServices::read_budget` path
+remains in the host until its dedicated removal task cleans it out. In both paths,
 `IngestorLoopServices::record_rate_limit_hold_started` counts each pause as it starts and
 `record_rate_limit_hold_ended` adds its length once it ends.
 
@@ -3009,6 +3026,15 @@ read hands over first. It reads nothing further once that read-ahead is full. A 
 before a read follows the broker loop's [retry cadence](#retry-cadence). During intake the host
 reports and retries transport maintenance on the same cadence while admitted work continues to
 settlement.
+
+On RabbitMQ (`RABBITMQ QUEUE` in `ACK SEQUENTIAL` and `ACK PARALLEL`), `return_positions` first
+cancels the active AMQP consumer (`basic.cancel` with `nowait = false`, bounded by
+`connect_timeout_ms`) so the broker stops pushing deliveries, drains any unread deliveries already
+buffered in Lapin's consumer stream before `Basic.Cancel-Ok`, and negatively acknowledges each
+returned and unread delivery with `requeue = true` on its channel. The AMQP channel and connection
+remain open so already-accepted deliveries from the same batch still settle on that channel and
+heartbeats continue during the pause; the next read reopens `basic.consume` on that channel (or
+closes the session and lets the host reconnect if the broker closed it while paused).
 
 On Pulsar, `return_positions` pauses the consumer's flow permits so the driver sends no new
 `CommandFlow` permits while the host waits (including across reconnects) and sends one batched
@@ -6651,11 +6677,18 @@ drain boundary. This chapter does not redefine those output formats.
    `nervix::connector(declaration)`, implementing `ConnectorDeclarations` (`ConnectorDefinedNames`)
    with its client `CONFIG` keys and driver pass-through, emitter `PROPERTIES` names and closed
    `VALUES` names (stating empty kinds explicitly as `&[]`), and wire it into
-   `ConnectorKind::defined_names` in `nervix-models`. Add every new unquoted Nervix-owned client
-   setting key (and any new emitter `PROPERTIES` or closed `VALUES` key) to `Identifier` in
-   `crates/plexus/src/lexer.rs` and `nervix_arbitrary::KEYWORDS` in `crates/arbitrary/src/text.rs`,
-   and regenerate the connector capabilities manual (`just connector-matrix`). Declare each entity it serves in the
-   vocabulary: one Model per entity with its [declaration](#entity-declarations), which states its
+   `ConnectorKind::defined_names` in `nervix-models`.
+
+   For each new client key, declare its block, readers, owner, value type, required or optional
+   presence, default when applicable, and confidentiality. Declare any driver pass-through in the
+   same schema. Add each new unquoted name to `Identifier` in `crates/plexus/src/lexer.rs` and
+   `nervix_arbitrary::KEYWORDS` in `crates/arbitrary/src/text.rs`. Read the setting through
+   `ClientConfigReader` and its declared `ClientConfigKey`. Cover the key's written form and block
+   in parse and completion conformance tests, update the owning manual and regenerate the
+   connector capabilities manual (`just connector-matrix`).
+
+   Declare each entity it serves in the vocabulary, with one Model and one
+   [declaration](#entity-declarations) per entity. That declaration states its
    modes, quiesce modes, locator, options, body, batching, connector events,
    [bounds](#bounds-and-deadlines), its [host policy](#declared-host-policy), its position class
    and acknowledgement confirmation as its transport gives them, and every other fact a statement

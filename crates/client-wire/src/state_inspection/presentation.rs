@@ -178,9 +178,6 @@ impl StateInspection {
             "branches: {}\nrows: {}\nbytes: {}\nunits: {}\n",
             page.counts.branches, page.counts.rows, page.counts.bytes, page.unit_count
         ))?;
-        if let Some(binding) = &page.wasm_binding {
-            output.put(format_args!("{}\n", super::wasm::binding_line(binding)))?;
-        }
         for unit in &page.units {
             write_page_unit(unit, &mut output)?;
         }
@@ -243,13 +240,6 @@ fn write_page_unit(
             memory.private_bytes, memory.shared_input_bytes
         ))?;
     }
-    if let Some(state) = &unit.wasm {
-        let mut lines = super::wasm::wasm_unit_summary_lines(state);
-        lines.extend(super::wasm::entry_lines(state));
-        for line in lines {
-            output.put(format_args!("{line}\n"))?;
-        }
-    }
     for section in &unit.sections {
         output.put(format_args!(
             "section: {} omitted_rows={}\n",
@@ -301,6 +291,22 @@ fn state_table_text(
         for row in batch.rows() {
             let line = crate::row_text::render_state_table_row(row, &columns);
             output.put(format_args!("{line}\n"))?;
+        }
+    }
+    for failure in &table.branch_failures {
+        let branch = match &failure.branch_fingerprint {
+            Some(fingerprint) => fingerprint.to_string(),
+            None => "unparametrized".to_string(),
+        };
+        match &failure.detail {
+            Some(detail) => output.put(format_args!(
+                "branch failure: branch={branch} reason={}: {detail}\n",
+                failure.reason.as_ref()
+            ))?,
+            None => output.put(format_args!(
+                "branch failure: branch={branch} reason={}\n",
+                failure.reason.as_ref()
+            ))?,
         }
     }
     if let Some(continuation) = &table.continuation {
@@ -484,9 +490,6 @@ impl Serialize for StateInspection {
                 output.serialize_entry("unit_count", &page.unit_count)?;
                 output.serialize_entry("units", &page.units)?;
                 output.serialize_entry("continuation", &page.continuation)?;
-                if let Some(binding) = &page.wasm_binding {
-                    output.serialize_entry("wasm_binding", &super::wasm::BindingJson(binding))?;
-                }
             }
             StateInspectionResult::Table(table) => {
                 output.serialize_entry("outcome", "table")?;
@@ -495,6 +498,9 @@ impl Serialize for StateInspection {
                 output.serialize_entry("frames", &table.frames)?;
                 output.serialize_entry("rows", &table.rows)?;
                 output.serialize_entry("continuation", &table.continuation)?;
+                if !table.branch_failures.is_empty() {
+                    output.serialize_entry("branch_failures", &table.branch_failures)?;
+                }
             }
             StateInspectionResult::Rejected(refusal) => {
                 output.serialize_entry("outcome", "rejected")?;

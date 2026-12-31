@@ -3,7 +3,7 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Counting a batch's raw payloads as read and held, taking the batch in under the
+//! - **Owns.** Recording a batch's raw payloads as read, taking the batch in under the
 //!   ingestor's acknowledgement mode, which ends the read that returned it, waiting for its
 //!   acknowledgement trees, and confirming or rejecting its positions, with what a failed
 //!   settlement leaves pending for the loop.
@@ -41,8 +41,6 @@ where
     }
     let bytes = raw_payload_bytes(messages.iter().map(|message| message.payload()));
     host.record_read_payloads(messages.len(), bytes);
-    // The batch's payloads are held, undecoded, until this batch is settled.
-    let _payloads = host.hold_read_payloads(bytes);
     let settlement = BatchSettlement {
         position_class: policy.position_class,
         retry,
@@ -72,6 +70,7 @@ where
                 .intake_unacknowledged(intake_messages, connector.hold_maintenance())
                 .await;
             host.end_read();
+            drop(messages);
             if let Err(error) = intake {
                 if error.current_context().stopped() {
                     settlement.record_unconfirmed_stop(host, positions.len());
@@ -88,6 +87,7 @@ where
                 .intake_acknowledged(intake_messages, connector.hold_maintenance())
                 .await;
             host.end_read();
+            drop(messages);
             let acknowledgement = match intake {
                 Ok(acknowledgement) => acknowledgement,
                 Err(error) => {
@@ -260,7 +260,6 @@ where
 {
     let bytes = raw_payload_bytes(messages.iter().map(|message| message.payload()));
     host.record_read_payloads(messages.len(), bytes);
-    let held_payloads = host.hold_read_payloads(bytes);
     let settlement = BatchSettlement {
         position_class: policy.position_class,
         retry,
@@ -268,15 +267,8 @@ where
     if let (IngestorSettlement::Individual, IngestorAckPolicy::Parallel { timeout, .. }) =
         (C::SETTLEMENT, policy.acknowledgement)
     {
-        return handle_individual_splitting_batch(
-            connector,
-            host,
-            settlement,
-            timeout,
-            messages,
-            held_payloads,
-        )
-        .await;
+        return handle_individual_splitting_batch(connector, host, settlement, timeout, messages)
+            .await;
     }
     let mut positions = messages
         .iter()
@@ -296,7 +288,6 @@ where
                 .await;
             host.end_read();
             drop(messages);
-            drop(held_payloads);
             let split = match intake {
                 Ok(split) => split,
                 Err(error) => {
@@ -333,7 +324,6 @@ where
                 .await;
             host.end_read();
             drop(messages);
-            drop(held_payloads);
             let SplitAcknowledgedIntake {
                 split,
                 acknowledgement,
@@ -498,7 +488,6 @@ async fn handle_individual_splitting_batch<C>(
     settlement: BatchSettlement,
     timeout: Duration,
     messages: Vec<C::Message>,
-    held_payloads: Option<nervix_execution::HeldBytes>,
 ) -> BatchDisposition<C::Position>
 where
     C: BrokerIngestorConnector,
@@ -519,7 +508,6 @@ where
         .await;
     host.end_read();
     drop(messages);
-    drop(held_payloads);
     let SplitIndividualIntake { split, outcomes } = match intake {
         Ok(intake) => intake,
         Err(error) => {

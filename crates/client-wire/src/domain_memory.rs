@@ -20,10 +20,11 @@ use std::collections::BTreeSet;
 use error_stack::{Report, ResultExt as _};
 use flatbuffers::WIPOffset;
 use nervix_models::{
-    BufferMeasurement, BufferMemory, ClusterNodeName, DomainHoldings, DomainMemory, GpuUuid,
-    GraphNodeHoldings, LimitedResource, LimitedUse, LiveBranchCount, LiveBranches, MeasuredMemory,
-    NodeHoldings, NodeMemoryReading, PhysicalHoldings, PhysicalMemoryId, ServerDomainMemory,
-    Uncounted, UncountedPartitions,
+    BufferLimit, BufferLimitScope, BufferLimitUnit, BufferMeasurement, BufferMemory, BufferOwner,
+    BufferOwners, ClusterNodeName, DomainHoldings, DomainMemory, GpuUuid, GraphNodeHoldings,
+    LimitedResource, LimitedUse, LiveBranchCount, LiveBranches, MeasuredMemory, NodeHoldings,
+    NodeMemoryReading, PhysicalHoldings, PhysicalMemoryId, ServerDomainMemory, Uncounted,
+    UncountedPartitions,
 };
 
 use crate::{
@@ -39,6 +40,20 @@ wire_enum!(ALL_LIMITED_RESOURCES: LimitedResource => wire::LimitedResource {
     CarriedState,
     GuestMemory,
     GuestTables,
+});
+
+wire_enum!(ALL_BUFFER_OWNERS: BufferOwner => wire::BufferOwner {
+    Instance, Operation, TopicPartitionConsumer, Consumer, Connection, ClientPool, ClientSession, Listener,
+});
+
+wire_enum!(ALL_BUFFER_LIMIT_UNITS: BufferLimitUnit => wire::BufferLimitUnit {
+    Bytes, Kilobytes, Kibibytes, Messages, FlowPermits, Connections, Commands, Rows, Batches, Frames, Headers, Packets,
+    Records, Requests, Positions, Reports, Jobs, Lists, Receipts, Series, Samples, Discards,
+});
+
+wire_enum!(ALL_BUFFER_LIMIT_SCOPES: BufferLimitScope => wire::BufferLimitScope {
+    PerOwner, PerFrame, PerRequest, PerConnection, PerMessage, PerPoll, PerResponse, PerStream,
+    PerServer, PerValue, PerPacket, PerListener, FetchThreshold, PerDatabaseServer, PerProducerGrant,
 });
 
 /// Encodes the report a described domain carries.
@@ -585,6 +600,28 @@ fn encode_connector_buffer<'fbb>(
     let connector = encoder.text("ConnectorBuffer.connector", &buffer.connector)?;
     let entity = encoder.text("ConnectorBuffer.entity", &buffer.entity)?;
     let name = encoder.text("ConnectorBuffer.buffer", &buffer.buffer)?;
+    let bound = encoder.text("ConnectorBuffer.bound", &buffer.bound)?;
+    let shared_client = encoder.optional_text(
+        "ConnectorBuffer.shared_client",
+        buffer
+            .owners
+            .client()
+            .map(nervix_models::ClientName::as_str),
+    )?;
+    let limits = encoder.table_vector(
+        "ConnectorBuffer.limits",
+        &buffer.limits,
+        |limit, encoder| {
+            Ok(wire::BufferLimit::create(
+                encoder.fbb(),
+                &wire::BufferLimitArgs {
+                    amount: limit.amount,
+                    unit: Some(limit.unit.into()),
+                    scope: Some(limit.scope.into()),
+                },
+            ))
+        },
+    )?;
     let measurement = match &buffer.measurement {
         BufferMeasurement::Measured { bytes } => EncodedUnion::new(
             wire::BufferMeasurement::MeasuredBuffer,
@@ -593,15 +630,19 @@ fn encode_connector_buffer<'fbb>(
                 &wire::MeasuredBufferArgs { bytes: *bytes },
             ),
         ),
-        BufferMeasurement::Unknown { bounded_by } => {
-            let bounded_by = encoder.text("UnmeasuredBuffer.bounded_by", bounded_by)?;
+        unmeasured => {
+            let kind = match unmeasured {
+                BufferMeasurement::Unknown => wire::UnmeasuredBufferKind::Unknown,
+                BufferMeasurement::IncludedInNode => wire::UnmeasuredBufferKind::IncludedInNode,
+                BufferMeasurement::SharedListener => wire::UnmeasuredBufferKind::SharedListener,
+                BufferMeasurement::NoData => wire::UnmeasuredBufferKind::NoData,
+                BufferMeasurement::Measured { .. } => unreachable!("encoded with its byte count"),
+            };
             EncodedUnion::new(
                 wire::BufferMeasurement::UnmeasuredBuffer,
                 wire::UnmeasuredBuffer::create(
                     encoder.fbb(),
-                    &wire::UnmeasuredBufferArgs {
-                        bounded_by: Some(bounded_by),
-                    },
+                    &wire::UnmeasuredBufferArgs { kind: Some(kind) },
                 ),
             )
         }
@@ -614,6 +655,11 @@ fn encode_connector_buffer<'fbb>(
             buffer: Some(name),
             measurement_type: measurement.discriminant,
             measurement: Some(measurement.value),
+            bound: Some(bound),
+            owner: Some(buffer.owners.kind().into()),
+            owner_count: buffer.owners.count(),
+            shared_client,
+            limits: Some(limits),
         },
     ))
 }
@@ -627,19 +673,53 @@ fn decode_connector_buffer(
             bytes: measured.bytes(),
         }
     } else if let Some(unmeasured) = buffer.measurement_as_unmeasured_buffer() {
-        BufferMeasurement::Unknown {
-            bounded_by: decoder.text("UnmeasuredBuffer.bounded_by", unmeasured.bounded_by())?,
+        match decoder.required("UnmeasuredBuffer.kind", unmeasured.kind())? {
+            wire::UnmeasuredBufferKind::Unknown => BufferMeasurement::Unknown,
+            wire::UnmeasuredBufferKind::IncludedInNode => BufferMeasurement::IncludedInNode,
+            wire::UnmeasuredBufferKind::SharedListener => BufferMeasurement::SharedListener,
+            wire::UnmeasuredBufferKind::NoData => BufferMeasurement::NoData,
+            unknown => {
+                return Err(Report::new(WireDecodeError::UnknownEnumValue {
+                    field: "UnmeasuredBuffer.kind",
+                    value: unknown.0,
+                }));
+            }
         }
     } else {
         return Err(
             decoder.unknown_union("ConnectorBuffer.measurement", buffer.measurement_type().0)
         );
     };
+    let owner = decoder.required_enumeration("ConnectorBuffer.owner", buffer.owner())?;
+    let count = buffer.owner_count();
+    let owners = match buffer.shared_client() {
+        Some(client) if owner == BufferOwner::ClientPool => BufferOwners::SharedClient {
+            client: decoder.name("ConnectorBuffer.shared_client", client)?,
+            pools: count,
+        },
+        Some(_) => {
+            return Err(Report::new(WireDecodeError::InvalidValue {
+                field: "ConnectorBuffer.shared_client",
+                kind: "name of a shared pool owner",
+            }));
+        }
+        None => BufferOwners::Independent { kind: owner, count },
+    };
+    let limits = decoder.table_vector("ConnectorBuffer.limits", buffer.limits(), |limit| {
+        Ok(BufferLimit {
+            amount: limit.amount(),
+            unit: decoder.required_enumeration("BufferLimit.unit", limit.unit())?,
+            scope: decoder.required_enumeration("BufferLimit.scope", limit.scope())?,
+        })
+    })?;
     Ok(BufferMemory {
         connector: decoder.text("ConnectorBuffer.connector", buffer.connector())?,
         entity: decoder.text("ConnectorBuffer.entity", buffer.entity())?,
         buffer: decoder.text("ConnectorBuffer.buffer", buffer.buffer())?,
         measurement,
+        bound: decoder.text("ConnectorBuffer.bound", buffer.bound())?,
+        owners,
+        limits,
     })
 }
 

@@ -32,6 +32,7 @@ pub use encoding::{
 use error_stack::Result as StackResult;
 pub use front::{
     FrontAnswer, FrontRequest, InsertIntervention, SnowflakeFront, SnowflakeOperation,
+    SyntheticRsaKeyPair, VerifiedKeyPairJwt, generate_synthetic_rsa_key_pair,
 };
 pub use readiness::SnowflakeReadiness;
 pub use scope::SnowflakeScope;

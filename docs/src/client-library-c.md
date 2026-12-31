@@ -305,6 +305,9 @@ for was not measured. What has no figure at all is told by a function that retur
 `nx_domain_memory_holdings_buffer_held` writes 0 and returns true for a buffer that was measured and is
 empty. It returns false for one that nobody measures, and `nx_domain_memory_holdings_buffer_bounded_by`
 then says what bounds the buffer.
+`nx_domain_memory_holdings_buffer_details` reads the accounting state, declared bound, physical owner,
+optional owner count and any shared client name. Use its returned limit count with
+`nx_domain_memory_holdings_buffer_limit` to read each configured amount, unit and scope.
 
 `nx_domain_memory_graph_node` reads a graph node that has a plan or holds something: its kind as Plexus
 names it, its name, and how many memory classes and servers it has figures for.
@@ -376,9 +379,10 @@ same `nx_inspection_table*` accessors. A field declared sensitive is a redacted 
 field's cell is redacted when any input or branch-key field is sensitive. See
 [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
-`SHOW WASM PROCESSOR <processor> STATE` returns the same inspection handle. Its units have no
-sections; the JSON document carries the processor's pinned module as `wasm_binding` and each unit's
-lifetimes, counts and branch entries as `wasm`.
+`SHOW WASM PROCESSOR <processor> STATE <table>` returns the same flat `StateTablePage` through the
+same `nx_inspection_table*` accessors (for `header` and every guest-declared table), plus
+`nx_inspection_table_branch_failure_count` and `nx_inspection_table_branch_failure` to read any
+per-branch guest scan failures reported alongside healthy rows.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:inspection}}

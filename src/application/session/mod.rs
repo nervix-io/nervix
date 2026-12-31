@@ -370,7 +370,6 @@ impl SessionShared {
         use nervix_models::StateInspectionRejection;
 
         let body = match record {
-            CommandRecord::WasmState(record) => ReplyBody::WasmStateRecord(Box::new(record)),
             CommandRecord::Describe(record) => ReplyBody::DescribeRecord(Box::new(record)),
         };
         let reply = Reply { request_id, body };
@@ -545,12 +544,6 @@ impl SessionShared {
         state_format: Option<nervix_models::InspectionFormat>,
     ) -> Result<ReplyDelivery, ReplyEncodingFailure> {
         let carries_report = match &reply.body {
-            ReplyBody::WasmStateRecord(record) => {
-                matches!(
-                    record.as_ref(),
-                    nervix_client_wire::WasmStateRecord::Branch { .. }
-                )
-            }
             ReplyBody::DescribeRecord(record) => matches!(
                 record.as_ref(),
                 nervix_client_wire::DescribeRecord::ParametrizerOwner { .. }

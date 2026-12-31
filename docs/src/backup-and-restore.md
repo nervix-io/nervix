@@ -158,6 +158,27 @@ only the owner may read and write (`0600`), and replaces the destination only on
 arrived and matched the archive's size and BLAKE3 digest. A destination never holds a partial or
 foreign archive.
 
+### Protecting Secret Material In Archives
+
+A resource-inclusive backup (the default, without `WITHOUT RESOURCES`) stores the raw bytes of
+every uploaded resource version, including mounted secret material such as TLS private keys,
+programmatic access tokens, and Snowflake RSA signing private keys (`private_key_file`). Treat
+those archives with the same sensitivity as the private keys themselves:
+
+- **Archive protection.** Keep archive files owner-only (`0600`), encrypt them at rest in backup
+  storage, restrict who may read or download them, and delete superseded archives promptly. If a
+  backup does not need secret payloads, take it with `WITHOUT RESOURCES` and upload fresh versions
+  into the target cluster before restoring or starting domains.
+- **Key rotation.** Rotate any mounted signing key or access token if an archive that contains it
+  is exposed, copied to a less-trusted environment, or retained past the key's intended lifetime.
+  Before retiring a key in an external service (such as Snowflake), register the replacement key,
+  upload a new resource version, and rebind every client with `REBIND RESOURCE`.
+- **Access to restored versions.** Restoring a resource-inclusive archive imports every archived
+  resource version onto the target cluster and validates pinned client credentials before the
+  domain can start. Restrict cluster and filesystem access on the target nodes to operators
+  authorized to hold those credentials, and rebind restored clients to environment-specific keys
+  whenever cloning a domain into a staging or secondary cluster.
+
 ## From The Command Line
 
 `nervix-cli backup` runs one backup and exits:

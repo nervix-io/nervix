@@ -391,6 +391,7 @@ fn bounds(declared: DeclaredBounds) -> Value {
         .map(|buffer| {
             json!({
                 "name": buffer.name.as_str(), "counting": buffer.counting.meaning(),
+                "owner": buffer.owner.in_words(),
                 "holds": buffer.holds, "bound": buffer_bound(buffer.bound),
             })
         })
@@ -869,6 +870,22 @@ fn client(kind: ConnectorKind) -> Option<Value> {
         constraints.push(format!(
             "Mutually exclusive CONFIG keys: {}.",
             keys.join(", ")
+        ));
+    }
+    if let Some(groups) = config.required_key_groups() {
+        let formatted: Vec<String> = groups
+            .iter()
+            .map(|group| match group {
+                [single] => format!("`{single}`"),
+                many => {
+                    let quoted: Vec<String> = many.iter().map(|key| format!("`{key}`")).collect();
+                    format!("({})", quoted.join(" + "))
+                }
+            })
+            .collect();
+        constraints.push(format!(
+            "Required CONFIG choice (exactly one complete group): {}.",
+            formatted.join(" or ")
         ));
     }
     if let Some(uses) = config.single_use() {

@@ -79,16 +79,20 @@ pub enum GuestError {
     ArrowIpc(#[from] ArrowError),
     #[error("envelope protocol violation")]
     Protocol,
-    #[error("state section '{section}' declares {fields} fields but carries {columns} columns")]
-    StateSectionShape {
-        section: String,
+    #[error("state table '{table}' is not declared by this processor")]
+    UnknownStateTable { table: String },
+    #[error("state table '{table}' declares {fields} fields but carries {columns} columns")]
+    StateTableShape {
+        table: String,
         fields: usize,
         columns: usize,
     },
-    #[error("state section '{section}' carries a column of another type than field '{field}'")]
-    StateSectionColumnType { section: String, field: String },
-    #[error("state section '{section}' holds a null in field '{field}', which is not optional")]
-    StateSectionNulls { section: String, field: String },
+    #[error("state table '{table}' carries a column of another type than field '{field}'")]
+    StateTableColumnType { table: String, field: String },
+    #[error("state table '{table}' holds a null in field '{field}', which is not optional")]
+    StateTableNulls { table: String, field: String },
+    #[error("state scan position is {size} bytes, exceeding the {limit}-byte bound")]
+    StateScanPositionTooLarge { size: usize, limit: usize },
     #[error("{reason}")]
     Failed { reason: String },
 }
@@ -105,14 +109,14 @@ impl GuestError {
 
     pub(crate) const fn abi_code(&self) -> i32 {
         match self {
-            Self::InvalidSize => ERR_INVALID_SIZE,
+            Self::InvalidSize | Self::StateScanPositionTooLarge { .. } => ERR_INVALID_SIZE,
             Self::OutOfBounds => ERR_OUT_OF_BOUNDS,
             Self::NotInitialized => ERR_NOT_INITIALIZED,
             Self::ArrowIpc(_)
-            | Self::StateSectionShape { .. }
-            | Self::StateSectionColumnType { .. }
-            | Self::StateSectionNulls { .. } => ERR_ARROW_IPC,
-            Self::Protocol => ERR_ENVELOPE,
+            | Self::StateTableShape { .. }
+            | Self::StateTableColumnType { .. }
+            | Self::StateTableNulls { .. } => ERR_ARROW_IPC,
+            Self::Protocol | Self::UnknownStateTable { .. } => ERR_ENVELOPE,
             Self::Failed { .. } => ERR_ERROR_STATE,
         }
     }

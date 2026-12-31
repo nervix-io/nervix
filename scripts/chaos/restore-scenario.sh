@@ -66,10 +66,9 @@ restore_guest_saves_copied() {
     local output="$1"
     # A refused read (an owner failing over, a deadline) fails the command and is sampled again. The
     # records come from the CLI's stdout alone, apart from its stderr.
-    domain_cli_command 'SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSONL;' "${output%.json}.stderr" \
+    domain_cli_command 'SHOW WASM PROCESSOR chaos_padded STATE header FORMAT JSON;' "${output%.json}.stderr" \
         >"${output%.json}.txt" || return 1
-    sed -n '/^{.*}$/p' "${output%.json}.txt" \
-        | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' >"${output}"
+    sed -n '/^{/,$p' "${output%.json}.txt" | jq -c -n 'input' >"${output}"
     jq -e -L "${script_dir}" --argjson branches "${#restore_branches[@]}" --argjson replicas "${CHAOS_REPLICA_COUNT:-0}" \
         'include "wasm-state-records"; wasm_saves_copied($branches; $replicas)' "${output}" >/dev/null 2>&1
 }

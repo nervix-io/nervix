@@ -148,6 +148,19 @@ impl HolderBeside {
             })
             .assured("the fixture registers each handler once");
     }
+
+    /// Expects the separate request that settles a holder's replicas after its local save has
+    /// released older input. Consume it before the next key asks the holder for its local forget.
+    async fn settlement_after_local_save(&mut self) {
+        let request = match timeout(WAIT, self.forgets.recv()).await {
+            Ok(Some(request)) => request,
+            Ok(None) => panic!("the holder stopped before replica settlement was requested"),
+            Err(_) => {
+                panic!("the claimant did not request replica settlement after the local save")
+            }
+        };
+        assert_eq!(request, ProcessorForgetRequest::NAME);
+    }
 }
 
 impl DrivenClaims<'_> {
@@ -436,6 +449,7 @@ async fn the_forget_that_a_holders_records_wait_for_travels_with_the_releases() 
         ProcessorClaimRequest::NAME,
         "the holder's records came before the claim"
     );
+    holder.settlement_after_local_save().await;
 
     assert!(claims.admit(&gamma, 30).is_none());
     claims.demand(&gamma);
@@ -445,6 +459,7 @@ async fn the_forget_that_a_holders_records_wait_for_travels_with_the_releases() 
         ProcessorClaimRequest::NAME,
         "the holder's records came while a record of this unit waited for the claim"
     );
+    holder.settlement_after_local_save().await;
 
     claims.demand(&alpha);
     assert_eq!(
@@ -452,6 +467,7 @@ async fn the_forget_that_a_holders_records_wait_for_travels_with_the_releases() 
         ProcessorClaimRequest::NAME,
         "the holder's records came after the claim"
     );
+    holder.settlement_after_local_save().await;
 
     assert!(claims.admit(&delta, 40).is_none());
     assert_eq!(claims.take_over_demanded(&delta).await, vec![40]);

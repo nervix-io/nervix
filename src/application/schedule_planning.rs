@@ -271,10 +271,18 @@ impl DomainSchedulePlanningSnapshot {
                     topology,
                     restored,
                 )?;
+                let schedulable_set = self.cluster_nodes.iter().cloned().collect::<BTreeSet<_>>();
+                let targets = crate::application::scheduling::UnitTargets::of_graph(
+                    &graph,
+                    domain,
+                    &self.records,
+                    schedulable_set,
+                )?;
                 preserve_existing_schedule_for_change(
                     current,
                     &mut schedule,
                     &self.live_voters,
+                    &targets,
                     self.executing && restored.is_none(),
                 );
                 if self.executing {
@@ -663,14 +671,16 @@ fn preserve_existing_schedule_for_change(
     current: Option<&ScheduledDomain>,
     planned: &mut ScheduledDomain,
     live_voters: &[ClusterNodeName],
+    targets: &crate::application::scheduling::UnitTargets,
     defer_replica_repairs: bool,
 ) {
     SessionServiceImpl::merge_existing_schedule_data_leaving_lost_owners_to_failover(
         planned,
         current,
         live_voters,
+        targets,
     );
-    prefer_former_owners_as_replicas(current, planned, live_voters);
+    prefer_former_owners_as_replicas(current, planned, live_voters, targets);
     leave_lost_assignments_to_failover(current, planned, live_voters, defer_replica_repairs);
 }
 
@@ -1186,7 +1196,10 @@ mod tests {
         let mut planned = schedule("node-1", "node-3");
         let live = [node_named("node-1"), node_named("node-3")];
 
-        preserve_existing_schedule_for_change(Some(&current), &mut planned, &live, true);
+        let targets = crate::application::scheduling::UnitTargets::unconstrained(
+            live.iter().cloned().collect(),
+        );
+        preserve_existing_schedule_for_change(Some(&current), &mut planned, &live, &targets, true);
 
         assert_eq!(single_unit(&planned, 0), single_unit(&current, 0));
         assert_eq!(
@@ -1220,7 +1233,10 @@ mod tests {
         let mut planned = ScheduledDomain::new(domain, vec![rebound], Vec::new());
         let live = [node_named("node-1"), node_named("node-3")];
 
-        preserve_existing_schedule_for_change(Some(&current), &mut planned, &live, true);
+        let targets = crate::application::scheduling::UnitTargets::unconstrained(
+            live.iter().cloned().collect(),
+        );
+        preserve_existing_schedule_for_change(Some(&current), &mut planned, &live, &targets, true);
 
         let mut expected_generations = WasmStateGenerations::first();
         expected_generations.begin_every_branch();
@@ -1266,7 +1282,10 @@ mod tests {
         );
         let live = [node_named("node-1"), node_named("node-3")];
 
-        preserve_existing_schedule_for_change(Some(&current), &mut planned, &live, true);
+        let targets = crate::application::scheduling::UnitTargets::unconstrained(
+            live.iter().cloned().collect(),
+        );
+        preserve_existing_schedule_for_change(Some(&current), &mut planned, &live, &targets, true);
 
         assert_eq!(single_unit(&planned, 0), single_unit(&current, 0));
     }
@@ -1328,7 +1347,10 @@ mod tests {
         let mut planned = ScheduledDomain::new(domain, vec![planned_node], Vec::new());
         let live = [node_named("node-1"), node_named("node-3")];
 
-        preserve_existing_schedule_for_change(Some(&current), &mut planned, &live, true);
+        let targets = crate::application::scheduling::UnitTargets::unconstrained(
+            live.iter().cloned().collect(),
+        );
+        preserve_existing_schedule_for_change(Some(&current), &mut planned, &live, &targets, true);
 
         assert_eq!(
             planned.placement.of(&identity),

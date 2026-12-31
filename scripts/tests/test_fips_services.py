@@ -458,7 +458,8 @@ evidence = "artifacts/readelf.txt#crypto-symbols"
         inventory = fips_services.parse_inventory((ROOT / fips_services.INVENTORY).read_text(encoding="utf-8"))
         customer_operations = (
             "configured-connector-tls", "database-password-mechanisms", "kafka-native-credentials",
-            "nats-nonce-signing", "rabbitmq-pkcs12", "cloud-request-signing", "iceberg-parquet-encryption",
+            "nats-nonce-signing", "snowflake-keypair-jwt-signing", "rabbitmq-pkcs12",
+            "cloud-request-signing", "iceberg-parquet-encryption",
             "kafka-native-curl-cryptography", "storage-metadata-aws-kms",
         )
         for operation in customer_operations:

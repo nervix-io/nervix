@@ -881,6 +881,16 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_inspection_column_scope, NX_INSPECTION_COLUMN_PARTITION, NX_INSPECTION_COLUMN_BRANCH,
         NX_INSPECTION_COLUMN_STATE, NX_INSPECTION_COLUMN_ORDERING_KEY,
         NX_INSPECTION_COLUMN_CORRELATION_KEY);
+    DOMAIN(nx_inspection_branch_failure_reason,
+        NX_INSPECTION_BRANCH_FAILURE_MODULE_COMPILATION,
+        NX_INSPECTION_BRANCH_FAILURE_INSTANTIATION,
+        NX_INSPECTION_BRANCH_FAILURE_INITIALIZATION,
+        NX_INSPECTION_BRANCH_FAILURE_STATE_RESTORE,
+        NX_INSPECTION_BRANCH_FAILURE_TRAP,
+        NX_INSPECTION_BRANCH_FAILURE_LIMIT_EXCEEDED,
+        NX_INSPECTION_BRANCH_FAILURE_INVALID_REPLY,
+        NX_INSPECTION_BRANCH_FAILURE_GUEST_REFUSED,
+        NX_INSPECTION_BRANCH_FAILURE_DEADLINE);
     DOMAIN(nx_settlement, NX_SETTLEMENT_CONFIRMED, NX_SETTLEMENT_STALE_REFERENCE,
         NX_SETTLEMENT_WRONG_CONSUMER, NX_SETTLEMENT_INVALID_REASON, NX_SETTLEMENT_CONSUMER_ENDED);
     DOMAIN(nx_discarded_work_kind, NX_DISCARDED_UNDELIVERED_RECORDS, NX_DISCARDED_HELD_ROWS,
@@ -2259,7 +2269,15 @@ static void test_memory_report_shows_what_a_graph_holds_beside_its_request_and_i
                                                        &planned_at_least));
     REQUIRE(planned == 6 * mebibyte && !planned_at_least);
     REQUIRE(!nx_domain_memory_graph_node_request(memory, reorderer, &request));
+    size_t request_index = buffers;
     for (size_t index = 0; index < buffers; ++index) {
+        const uint8_t *name = NULL;
+        size_t name_len = 0;
+        REQUIRE(nx_domain_memory_holdings_buffer(memory, emitter, 0, 0, index, NULL, NULL,
+                                                 NULL, NULL, &name, &name_len));
+        if (suite_equal(name, name_len, "request_body")) {
+            request_index = index;
+        }
         const uint8_t *bounded_by = NULL;
         size_t bounded_by_len = 0;
         /* What bounds a buffer is told only where nobody measures it. */
@@ -2269,6 +2287,28 @@ static void test_memory_report_shows_what_a_graph_holds_beside_its_request_and_i
     }
     REQUIRE(!nx_domain_memory_holdings_buffer(memory, emitter, 0, 0, buffers, NULL, NULL, NULL, NULL,
                                               NULL, NULL));
+
+    /* The driver keeps the request's bytes private. The declaration counts requests. */
+    const uint8_t *accounting = NULL, *bound = NULL, *owner_kind = NULL, *shared_client = NULL;
+    size_t accounting_len = 0, bound_len = 0, owner_kind_len = 0, shared_client_len = 1;
+    size_t request_limits = 0;
+    bool count_known = true;
+    uint64_t owner_count = UINT64_MAX;
+    REQUIRE(nx_domain_memory_holdings_buffer_details(
+        memory, emitter, 0, 0, request_index, &accounting, &accounting_len, &bound, &bound_len,
+        &owner_kind, &owner_kind_len, &count_known, &owner_count, &shared_client, &shared_client_len,
+        &request_limits));
+    REQUIRE(suite_equal(accounting, accounting_len, "unknown"));
+    REQUIRE(bound != NULL && bound_len > 0);
+    REQUIRE(suite_equal(owner_kind, owner_kind_len, "operation") && shared_client_len == 0);
+    REQUIRE(!count_known && owner_count == UINT64_MAX && request_limits == 1);
+    uint64_t amount = 0;
+    const uint8_t *unit = NULL, *scope = NULL;
+    size_t unit_len = 0, scope_len = 0;
+    REQUIRE(nx_domain_memory_holdings_buffer_limit(memory, emitter, 0, 0, request_index, 0,
+                                                    &amount, &unit, &unit_len, &scope, &scope_len));
+    REQUIRE(amount == 1 && suite_equal(unit, unit_len, "requests"));
+    REQUIRE(suite_equal(scope, scope_len, "per_owner"));
     suite_memory_report_adds_up(memory);
     suite_drop(producer);
 }
@@ -2770,6 +2810,15 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
     suite_kind(nx_inspection_table_row_frame(inspection, 1, &frame, &frame_len),
                NX_ERROR_INVALID_ARGUMENT);
     suite_kind(nx_inspection_table_column(inspection, 13, &scope, &col_name, &col_name_len),
+               NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(nx_inspection_table_branch_failure_count(inspection) == 0);
+    const uint8_t *failure_fp = NULL;
+    size_t failure_fp_len = 0;
+    nx_inspection_branch_failure_reason failure_reason = NX_INSPECTION_BRANCH_FAILURE_TRAP;
+    const uint8_t *failure_detail = NULL;
+    size_t failure_detail_len = 0;
+    suite_kind(nx_inspection_table_branch_failure(inspection, 0, &failure_fp, &failure_fp_len,
+                   &failure_reason, &failure_detail, &failure_detail_len),
                NX_ERROR_INVALID_ARGUMENT);
     suite_drop(inspection);
     size_t fields = 0;

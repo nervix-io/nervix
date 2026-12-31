@@ -16,8 +16,9 @@ use std::collections::BTreeMap;
 
 use nervix_interconnect::{
     BranchClaimRequest, BranchExchangeRefusal, BranchOwnershipAnswer, BranchOwnershipRequest,
-    BranchOwnershipResponse, KeyTakeover, PartitionCatalogKey, PartitionCatalogShard,
-    PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse,
+    BranchOwnershipResponse, KeyTakeover, PartitionCatalogEntry, PartitionCatalogKey,
+    PartitionCatalogShard, PartitionCatalogStatus, PartitionTransitionAnswer,
+    PartitionTransitionRequest, PartitionTransitionResponse,
 };
 use nervix_models::Unit;
 
@@ -100,7 +101,10 @@ impl ClaimAnswers {
                             .get(&(subject.holder, subject.claimant))
                             .into_iter()
                             .flatten()
-                            .map(PartitionCatalogKey::from)
+                            .map(|key| PartitionCatalogEntry {
+                                key: PartitionCatalogKey::from(key),
+                                status: PartitionCatalogStatus::Claimable,
+                            })
                             .collect();
                         Ok(PartitionTransitionAnswer::CatalogShard(
                             PartitionCatalogShard { keys, next: None },

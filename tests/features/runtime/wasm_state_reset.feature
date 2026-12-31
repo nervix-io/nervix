@@ -703,7 +703,7 @@ Feature: Coordinated WASM processor state reset
       """
     When client "owner" executes these Plexus commands
       """
-      SHOW WASM PROCESSOR counting_guest STATE;
+      SHOW WASM PROCESSOR counting_guest STATE header;
       """
     Then the last client outcome reports WASM reset phase "READY" at generation 2
     And the last command output does not contain
@@ -712,14 +712,15 @@ Feature: Coordinated WASM processor state reset
       """
     When client "owner" executes these Plexus commands
       """
-      SHOW WASM PROCESSOR counting_guest STATE FORMAT JSONL;
+      SHOW WASM PROCESSOR counting_guest STATE header FORMAT JSON;
       """
-    Then the last WASM state read contains these facts
+    Then the last command output contains
       """
-      /wasm_binding/version = 1
-      /units/0/unit = "Single"
-      /units/0/wasm/reset/readiness = "ready"
-      /units/0/wasm/reset/reason = "transaction"
+      "outcome": "table"
+      """
+    And the last command output contains
+      """
+      "table": "header"
       """
     And the last command output does not contain
       """

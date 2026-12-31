@@ -29,6 +29,8 @@ meticulous = { workspace = true }
 nervix-crypto-policy = { workspace = true }
 nervix-primitives = { workspace = true }
 nervix-recovery = { workspace = true }
+pem-rfc7468 = { workspace = true }
+pkcs8 = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 signal-hook = { workspace = true }

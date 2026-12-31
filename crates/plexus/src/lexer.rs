@@ -628,6 +628,7 @@ pub enum Identifier {
     Delivered,
     // Client configuration setting keywords (lower-case only in client blocks).
     AccessKeyId,
+    Account,
     AccountKey,
     AccountName,
     Addr,
@@ -673,6 +674,7 @@ pub enum Identifier {
     PoolMaintenanceIntervalMs,
     PoolMaxLifetimeMs,
     PoolTestBeforeAcquire,
+    PrivateKeyFile,
     Project,
     Proxy,
     Region,

@@ -14,10 +14,11 @@
 
 use std::num::NonZeroU64;
 
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     BranchKeyFingerprint, CreateSchema, Model, NodeParametrization, ParametrizerName, ParseAsType,
-    ResolvedParametrizerPartitions, ScheduledDomain, SchemaField, WasmCheckpointCounts,
-    WasmCheckpointState, WasmReplicaProgress, WasmStateGeneration,
+    ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain, SchemaField,
+    WasmCheckpointCounts, WasmCheckpointState, WasmReplicaProgress, WasmStateGeneration,
 };
 use nonzero_ext::nonzero;
 

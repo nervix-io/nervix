@@ -41,15 +41,39 @@ configured_client!(
     Snowflake: required_request_limit, CreateClientSnowflake => SnowflakeConfigEntry
 );
 
-/// Holds a Snowflake client to the rule of every Snowflake name its settings give, in addition to
-/// the declared key and value schema. Validation happens after configuration templates and resource
-/// mounts have been rendered.
+/// Holds a Snowflake client to the rule of every Snowflake name, account identifier and user
+/// identifier its settings give, in addition to the declared key and value schema. Validation
+/// happens after configuration templates and resource mounts have been rendered.
 pub fn validate_snowflake_client_config(
     entries: &[ClientConfigEntry],
 ) -> Result<(), Report<ClientConfigSchemaError>> {
-    use nervix_connector_snowflake_declarations::{NAMES, SNOWFLAKE_NAME_FORM};
+    use nervix_connector_snowflake_declarations::{
+        ACCOUNT, NAMES, SNOWFLAKE_ACCOUNT_FORM, SNOWFLAKE_NAME_FORM, SNOWFLAKE_USER_FORM, USER,
+    };
 
     for entry in entries {
+        if entry.key == ACCOUNT.name {
+            if let Err(refusal) = normalize_snowflake_account(&entry.value) {
+                return Err(Report::new(refusal).change_context(
+                    ClientConfigSchemaError::InvalidValue {
+                        key: entry.key.clone(),
+                        expected: SNOWFLAKE_ACCOUNT_FORM,
+                    },
+                ));
+            }
+            continue;
+        }
+        if entry.key == USER.name {
+            if let Err(refusal) = normalize_snowflake_user(&entry.value) {
+                return Err(Report::new(refusal).change_context(
+                    ClientConfigSchemaError::InvalidValue {
+                        key: entry.key.clone(),
+                        expected: SNOWFLAKE_USER_FORM,
+                    },
+                ));
+            }
+            continue;
+        }
         // Four declared settings give a name, which bounds this scan.
         if !NAMES.iter().any(|key| key.name == entry.key) {
             continue;
@@ -66,6 +90,138 @@ pub fn validate_snowflake_client_config(
     CreateClientSnowflake::<u64>::DECLARATION
         .config
         .validate_rendered(entries)
+}
+
+/// Validates and normalizes a Snowflake account identifier for SQL API key-pair JWT claims
+/// (`iss` and `sub`).
+///
+/// Follows Snowflake's documented SQL API JWT rules: uppercase ASCII spelling, replacing a single
+/// organization-account separator period (`ORG.ACCOUNT`) with a hyphen (`ORG-ACCOUNT`), while
+/// rejecting URLs, hostnames, region/cloud suffixes and ambiguous punctuation.
+pub fn normalize_snowflake_account(raw: &str) -> Result<String, ExternalNameError> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "a Snowflake account identifier holds at most 255 ASCII characters"
+        )
+    )]
+    const MAX_ACCOUNT_CHARACTERS: usize = 255;
+
+    if raw.is_empty() {
+        return Err(ExternalNameError::Empty);
+    }
+    let characters = raw.chars().count();
+    if characters > MAX_ACCOUNT_CHARACTERS {
+        return Err(ExternalNameError::TooManyCharacters {
+            max: MAX_ACCOUNT_CHARACTERS,
+            actual: characters,
+        });
+    }
+    refuse_control_characters(raw)?;
+    if !raw.is_ascii() {
+        return Err(ExternalNameError::InvalidSequence {
+            sequence: "non-ASCII characters",
+        });
+    }
+    if raw
+        .to_ascii_lowercase()
+        .ends_with(".snowflakecomputing.com")
+    {
+        return Err(ExternalNameError::InvalidSequence {
+            sequence: "a Snowflake domain name instead of an account identifier",
+        });
+    }
+    let dot_count = raw.bytes().filter(|&b| b == b'.').count();
+    if dot_count > 1 {
+        return Err(ExternalNameError::InvalidSequence {
+            sequence: "multiple periods (omit region, cloud provider and domain suffixes)",
+        });
+    }
+    if dot_count == 1 {
+        let Some((org, account)) = raw.split_once('.') else {
+            return Err(ExternalNameError::InvalidSequence {
+                sequence: "an invalid dotted account identifier",
+            });
+        };
+        if !is_snowflake_account_segment(org) || !is_snowflake_account_segment(account) {
+            return Err(ExternalNameError::InvalidSequence {
+                sequence: "an ambiguous dotted account identifier (use ORG-ACCOUNT or bare \
+                           locator)",
+            });
+        }
+        if matches!(
+            account.to_ascii_lowercase().as_str(),
+            "global" | "aws" | "azure" | "gcp"
+        ) {
+            return Err(ExternalNameError::InvalidSequence {
+                sequence: "a region or cloud suffix after a period",
+            });
+        }
+        return Ok(format!(
+            "{}-{}",
+            org.to_ascii_uppercase(),
+            account.to_ascii_uppercase()
+        ));
+    }
+    let hyphen_count = raw.bytes().filter(|&b| b == b'-').count();
+    if hyphen_count > 1 {
+        return Err(ExternalNameError::InvalidSequence {
+            sequence: "multiple hyphens (use ORG-ACCOUNT or a bare account locator)",
+        });
+    }
+    if !raw.split('-').all(is_snowflake_account_segment) {
+        return Err(ExternalNameError::InvalidSequence {
+            sequence: "characters outside ASCII letters, digits, '_' and a single '-' separator",
+        });
+    }
+    Ok(raw.to_ascii_uppercase())
+}
+
+fn is_snowflake_account_segment(segment: &str) -> bool {
+    let mut bytes = segment.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric() && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Validates and normalizes a Snowflake user name for SQL API key-pair JWT claims (`iss` and
+/// `sub`), returning its uppercase spelling and rejecting ambiguous delimiters (periods, quotes,
+/// colons, whitespace or non-ASCII).
+pub fn normalize_snowflake_user(raw: &str) -> Result<String, ExternalNameError> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "a Snowflake user identifier holds at most 255 ASCII characters"
+        )
+    )]
+    const MAX_USER_CHARACTERS: usize = 255;
+
+    if raw.is_empty() {
+        return Err(ExternalNameError::Empty);
+    }
+    let characters = raw.chars().count();
+    if characters > MAX_USER_CHARACTERS {
+        return Err(ExternalNameError::TooManyCharacters {
+            max: MAX_USER_CHARACTERS,
+            actual: characters,
+        });
+    }
+    refuse_control_characters(raw)?;
+    let mut bytes = raw.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(ExternalNameError::Empty);
+    };
+    let valid_first = first.is_ascii_alphanumeric() || first == b'_';
+    let valid_rest = bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'-'));
+    if !(valid_first && valid_rest) {
+        return Err(ExternalNameError::InvalidSequence {
+            sequence: "characters outside an unquoted ASCII Snowflake user identifier",
+        });
+    }
+    Ok(raw.to_ascii_uppercase())
 }
 
 /// The native type each mapped value of a `SNOWFLAKE TABLE` insert is written as, including the
@@ -347,18 +503,20 @@ const SNOWFLAKE_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: BufferName::new("statement_request"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::WithHolder,
             holds: "one statement request while it is sent: the insert's SQL text, its bound \
                     values and the statement's context as one JSON document, at most BATCH MAX \
                     SIZE bytes",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("BATCH MAX SIZE"),
+                capacity: BufferCapacity::BatchBytes(crate::BufferLimitScope::PerRequest),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
             name: BufferName::new("statement_answer"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::WithHolder,
             holds: "an answer of the SQL API, read as it arrives, including after decompression",
             bound: BufferBound::Bounded {

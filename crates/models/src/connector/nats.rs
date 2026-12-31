@@ -155,11 +155,14 @@ pub struct NatsSubjectIngestor {
 /// The same receive buffer serves subscriptions, emitter replies and the connection handshake.
 const NATS_CONNECTION_RECEIVE_BUFFER: DeclaredBuffer = DeclaredBuffer {
     name: BufferName::new("receive_frame"),
+    owner: crate::BufferOwner::Connection,
     counting: BufferCounting::Unknown,
     holds: "one incoming NATS protocol frame, including its line, headers and terminators",
     bound: BufferBound::Bounded {
-        capacity: BufferCapacity::Setting(
-            nervix_connector_nats_declarations::MAX_MESSAGE_SIZE.name,
+        capacity: BufferCapacity::client(
+            &nervix_connector_nats_declarations::MAX_MESSAGE_SIZE,
+            crate::BufferLimitUnit::Bytes,
+            crate::BufferLimitScope::PerFrame,
         ),
         overflow: BufferOverflow::StopClient,
     },
@@ -177,10 +180,16 @@ const NATS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         NATS_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
             name: BufferName::new("receive_queue"),
+            owner: crate::BufferOwner::Consumer,
             counting: BufferCounting::Unknown,
             holds: "messages the subscription holds ahead of the host",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("65,536 messages"),
+                capacity: BufferCapacity::driver(
+                    "65,536 messages",
+                    65_536,
+                    crate::BufferLimitUnit::Messages,
+                    crate::BufferLimitScope::PerOwner,
+                ),
                 overflow: BufferOverflow::DropUncounted,
             },
         },
@@ -214,10 +223,16 @@ const NATS_SUBJECT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         NATS_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
             name: BufferName::new("command_queue"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "commands queued for the connection",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("2048 commands"),
+                capacity: BufferCapacity::driver(
+                    "2048 commands",
+                    2048,
+                    crate::BufferLimitUnit::Commands,
+                    crate::BufferLimitScope::PerOwner,
+                ),
                 overflow: BufferOverflow::Backpressure,
             },
         },
@@ -251,19 +266,31 @@ const NATS_STREAM_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         NATS_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
             name: BufferName::new("command_queue"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::Unknown,
             holds: "commands queued for the connection",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("2048 commands"),
+                capacity: BufferCapacity::driver(
+                    "2048 commands",
+                    2048,
+                    crate::BufferLimitUnit::Commands,
+                    crate::BufferLimitScope::PerOwner,
+                ),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("unsettled_answers"),
+            owner: crate::BufferOwner::Connection,
             counting: BufferCounting::NoData,
             holds: "PubAck answers awaiting settlement",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
+                capacity: BufferCapacity::Acknowledgements {
+                    description: "ACK PARALLEL MAX, 1 under ACK SEQUENTIAL",
+                    unit: crate::BufferLimitUnit::Receipts,
+                    scope: crate::BufferLimitScope::PerOwner,
+                    additional: 0,
+                },
                 overflow: BufferOverflow::Backpressure,
             },
         },
@@ -466,25 +493,32 @@ const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         NATS_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
             name: BufferName::new("pulled_messages"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "deliveries a pull request brought ahead of the host, including the original \
                     subject, acknowledgement subject, serialized headers and payload",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    nervix_connector_nats_declarations::MAX_PULL_BYTES.name,
+                capacity: BufferCapacity::client(
+                    &nervix_connector_nats_declarations::MAX_PULL_BYTES,
+                    crate::BufferLimitUnit::Bytes,
+                    crate::BufferLimitScope::PerRequest,
                 ),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("pulled_messages"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "the pull's inbox subscription, which holds one request's deliveries and two \
                     completion statuses",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(
-                    "ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL",
-                ),
+                capacity: BufferCapacity::Acknowledgements {
+                    description: "ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL",
+                    unit: crate::BufferLimitUnit::Messages,
+                    scope: crate::BufferLimitScope::PerRequest,
+                    additional: 2,
+                },
                 overflow: BufferOverflow::Backpressure,
             },
         },

@@ -98,6 +98,7 @@ fn forget() -> StateClaimRequest {
             fingerprint: BranchKeyFingerprint::new([7; 32]),
             key: key(),
         }],
+        confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
     })
 }
 

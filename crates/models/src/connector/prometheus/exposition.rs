@@ -415,11 +415,12 @@ const LABELS_OPTION: OptionDeclaration = OptionDeclaration {
 const PROMETHEUS_EXPOSITION_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
         name: BufferName::new("exposed_series"),
+        owner: crate::BufferOwner::Instance,
         counting: BufferCounting::Unknown,
         holds: "the series held for exposition (for histograms, MAX SERIES × (buckets + 3) \
                 samples)",
         bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("MAX SERIES"),
+            capacity: BufferCapacity::Series,
             overflow: BufferOverflow::RejectNewSeries,
         },
     }],

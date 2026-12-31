@@ -977,10 +977,10 @@ read files, such as TLS material.
 ```plexus,ignore
 CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>
   [MOUNT <resource> VERSION <n>|LATEST]
-  CONFIG { <key> = '<value>' [, ...] }
-  [INGESTOR { <key> = '<value>' [, ...] }]
-  [EMITTER { <key> = '<value>' [, ...] }]
-  [QUERY { <key> = '<value>' [, ...] }];
+  CONFIG { <key> = <value> [, ...] }
+  [INGESTOR { <key> = <value> [, ...] }]
+  [EMITTER { <key> = <value> [, ...] }]
+  [QUERY { <key> = <value> [, ...] }];
 ```
 
 Nervix-owned setting names that are Plexus words are written without quotes in exact lower case
@@ -989,7 +989,8 @@ properties, delegated driver namespaces (every `KAFKA` key; `s3.*`, `client.*`, 
 `adls.*`, `header.*`), `HTTP` `'secret.<name>'` keys, and non-word keys (`'oauth2-server-uri'`)
 stay quoted. Writing an unknown name, another letter case, a key in the wrong block, a repeated
 unquoted name, or a disallowed quoted key (including a quoted Nervix key) is a syntax error at
-that key.
+that key. Write each value in a form its setting accepts. See [Names inside option
+blocks](architecture.md#names-inside-option-blocks) for the rule shared with codecs and emitters.
 
 A Kafka client can give an ingestor a fetch size and an emitter a queue limit while both use
 the same broker address and reply size limit.

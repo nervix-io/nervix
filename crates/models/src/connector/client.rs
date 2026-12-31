@@ -100,12 +100,15 @@ const CLIENT_ACK_PARALLEL: DeclaredDelivery = DeclaredDelivery {
 const PRODUCER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
         name: BufferName::new("submitted_batches"),
+        owner: crate::BufferOwner::ClientSession,
         counting: BufferCounting::WithHolder,
         holds: "batches one producer submits ahead of their outcomes",
         bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Items {
-                count: 1024,
-                unit: "batches, within 32 MiB, per producer grant",
+            capacity: BufferCapacity::Within {
+                capacity: &BufferCapacity::ProducerBatches,
+                enclosing: &BufferCapacity::ClusterParameter(
+                    crate::ClusterParameterKey::ClientProducerSessionBytes,
+                ),
             },
             overflow: BufferOverflow::Backpressure,
         },
@@ -121,10 +124,14 @@ const PRODUCER_BOUNDS: DeclaredBounds = DeclaredBounds {
 const CONSUMER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
         name: BufferName::new("retained_batches"),
+        owner: crate::BufferOwner::ClientSession,
         counting: BufferCounting::WithHolder,
-        holds: "batches retained for consumers on a node",
+        holds: "unacknowledged batches retained by one consumer session, until acknowledged or \
+                the session ends",
         bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Bytes(134217728),
+            capacity: BufferCapacity::ClusterParameter(
+                crate::ClusterParameterKey::ClientConsumerSessionBytes,
+            ),
             overflow: BufferOverflow::Backpressure,
         },
     }],

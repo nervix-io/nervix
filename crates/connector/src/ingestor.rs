@@ -892,11 +892,6 @@ pub trait IngestorLoopServices: Send + 'static {
     fn record_read(&self, outcome: IngestorReadOutcome);
     /// Counts raw transport payloads before decoding or graph admission, never internal replay.
     fn record_read_payloads(&self, payloads: usize, bytes: u64);
-    /// Counts `bytes` of raw payloads the loop holds before decoding in its node's held memory,
-    /// for as long as the returned guard lives. A host that reports to no node counts nothing.
-    fn hold_read_payloads(&self, _bytes: u64) -> Option<nervix_execution::HeldBytes> {
-        None
-    }
     /// Takes in a batch whose positions nothing downstream acknowledges.
     async fn intake_unacknowledged(
         &mut self,
@@ -1101,10 +1096,6 @@ impl IngestorLoopHost {
         self.services.record_read_payloads(payloads, bytes);
     }
 
-    /// Counts `bytes` of raw payloads the loop holds before decoding, until the guard is dropped.
-    pub fn hold_read_payloads(&self, bytes: u64) -> Option<nervix_execution::HeldBytes> {
-        self.services.hold_read_payloads(bytes)
-    }
     pub fn new(services: impl IngestorLoopServices) -> Self {
         Self {
             services: Box::new(services),
@@ -1314,6 +1305,14 @@ pub trait IngestorHostServices: crate::ConnectorEventProvider + Send + Sync + 's
     fn held_buffer_line(&self, _buffer: BufferName) -> Option<HeldLine> {
         None
     }
+    /// The host observation for the topic-partition consumers this instance holds.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(lifecycle, reason = "a connector resolves the tally as it opens")
+    )]
+    fn topic_partition_consumers(&self) -> Option<crate::BufferOwnerTally> {
+        None
+    }
     /// The node's resolver, or `None` on a node that runs without one.
     fn dns(&self) -> Option<DnsResolver>;
     /// The node's committed outward TLS policy.
@@ -1449,6 +1448,15 @@ impl IngestorHost {
     )]
     pub fn held_buffer_line(&self, buffer: BufferName) -> Option<HeldLine> {
         self.inner.services.held_buffer_line(buffer)
+    }
+
+    /// A tally for a connector whose buffer owner is a topic-partition consumer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(status, reason = "publishes the observed number of buffer owners")
+    )]
+    pub fn topic_partition_consumers(&self) -> Option<crate::BufferOwnerTally> {
+        self.inner.services.topic_partition_consumers()
     }
 
     /// The node's resolver, through which a connector dials every host it names.

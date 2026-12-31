@@ -36,7 +36,10 @@ use nervix_connector::{
 };
 use nervix_connector_bigquery_declarations::BigQueryDeclarations;
 use nervix_dns::DnsResolver;
-use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_models::{
+    BIGQUERY_APPEND_STREAM_REQUESTS, BIGQUERY_HTTP2_CONNECTION_WINDOW_BYTES,
+    BIGQUERY_HTTP2_STREAM_WINDOW_BYTES, ClientConfigEntry, ConnectorKind,
+};
 use nervix_primitives::{sync::mpsc, time::timeout};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use prost_types::DescriptorProto;
@@ -68,27 +71,6 @@ const BIGQUERY: ConnectorKind = ConnectorKind::BigQuery;
 )]
 const ROUTING_HEADER: &str = "x-goog-request-params";
 
-/// Bounded HTTP/2 initial stream flow-control window for BigQuery gRPC and REST transports.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "256 KiB HTTP/2 stream receive window bounds memory while handling table \
-                  metadata and AppendRowsResponse messages cleanly"
-    )
-)]
-const HTTP2_STREAM_WINDOW_BYTES: u32 = 256 * 1024;
-
-/// Bounded HTTP/2 initial connection flow-control window.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "512 KiB HTTP/2 connection receive window bounds receive memory per connection"
-    )
-)]
-const HTTP2_CONNECTION_WINDOW_BYTES: u32 = 512 * 1024;
-
 /// Maximum REST `tables.get` response body size accepted by the emitter.
 #[cfg_attr(
     nervix_lint,
@@ -118,16 +100,6 @@ const _: () = assert!(
     nervix_models::BIGQUERY_GRPC_RESPONSE_BYTES == 4 * 1024 * 1024,
     "gRPC response decoding limit must match DeclaredBounds"
 );
-
-/// Maximum bounded queue depth for a strictly sequential bidirectional `AppendRows` stream.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "holds the initial queued request plus one sequential in-flight AppendRows frame"
-    )
-)]
-const APPEND_STREAM_QUEUE_CAPACITY: usize = 2;
 
 /// Why a REST `tables.get` call failed before receiving a valid JSON table schema.
 #[derive(Debug, Error)]
@@ -222,6 +194,10 @@ impl BigQueryTransport {
         let base_tls = RustlsClientConfigProvider::new(reader, tls_policy)
             .build_with_default_roots()
             .map_err(invalid_configuration)?;
+        let stream_window = u32::try_from(BIGQUERY_HTTP2_STREAM_WINDOW_BYTES)
+            .assured("the BigQuery HTTP/2 stream window fits u32");
+        let connection_window = u32::try_from(BIGQUERY_HTTP2_CONNECTION_WINDOW_BYTES)
+            .assured("the BigQuery HTTP/2 connection window fits u32");
 
         // REST HTTP client: explicit HTTPS, no proxy, no redirects, no driver retry, node DNS,
         // connect_timeout_ms + timeout_ms.
@@ -233,8 +209,8 @@ impl BigQueryTransport {
             .no_proxy()
             .redirect(redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .http2_initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
-            .http2_initial_connection_window_size(HTTP2_CONNECTION_WINDOW_BYTES)
+            .http2_initial_stream_window_size(stream_window)
+            .http2_initial_connection_window_size(connection_window)
             .tls_backend_preconfigured(rest_tls)
             .build()
             .map_err(|err| invalid_configuration(Report::new(err.without_url())))?;
@@ -254,8 +230,8 @@ impl BigQueryTransport {
             .map_err(|err| invalid_configuration(Report::new(err)))?
             .connect_timeout(settings.connect_timeout)
             .tcp_nodelay(true)
-            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
-            .initial_connection_window_size(HTTP2_CONNECTION_WINDOW_BYTES);
+            .initial_stream_window_size(stream_window)
+            .initial_connection_window_size(connection_window);
         let mut http_connector = HttpConnector::new_with_resolver(dns);
         http_connector.enforce_http(false);
         http_connector.set_nodelay(true);
@@ -487,7 +463,9 @@ impl BigQueryTransport {
         };
 
         if opening_fresh {
-            let (tx, rx) = mpsc::channel::<AppendRowsRequest>(APPEND_STREAM_QUEUE_CAPACITY);
+            let queue_capacity = usize::try_from(BIGQUERY_APPEND_STREAM_REQUESTS)
+                .assured("the two-request AppendRows queue fits usize");
+            let (tx, rx) = mpsc::channel::<AppendRowsRequest>(queue_capacity);
             // Queue the first request before initiating the bidi RPC so tonic writes headers +
             // first message promptly and a connection failure is clearly observed.
             tx.send(request)

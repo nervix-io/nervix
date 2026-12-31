@@ -145,13 +145,19 @@ impl RuntimeIngestorHost {
             return Ok(false);
         };
         let row_bound = self.group_row_bound();
+        // The pause buffer already counts this retained payload in the node's total until
+        // delivery finishes, so its decoding is accepted work and does not reserve its raw bytes
+        // a second time.
         let mut decoding = BatchDecoding::new(
             &self.codec,
             retained.payload().kept_payloads(),
             row_bound,
             self.refused_bytes(),
         )
-        .with_value_limit(self.intake.value_limit);
+        .with_value_limit(self.intake.value_limit)
+        .reserving_as(nervix_execution::DataKind::Completion)
+        .already_held()
+        .held_in(self.held_payloads.clone());
         let mut decoded = Vec::new();
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -174,6 +180,24 @@ impl RuntimeIngestorHost {
                     return Err(refusal.change_context(IngestorIntakeError::Stopped));
                 }
             };
+            if matches!(event, DecodeEvent::GroupFull)
+                && !decoded
+                    .iter()
+                    .any(|seen| matches!(seen, DecodeEvent::Run { .. }))
+            {
+                // Flush rows already held in the shared open collector from earlier payloads
+                // before retrying this retained payload, without marking it in motion yet.
+                self.runtime
+                    .flush_ingest_collector(
+                        &self.domain,
+                        &self.ingestor,
+                        &self.parametrized_senders,
+                        &mut self.collector,
+                    )
+                    .await
+                    .change_context(IngestorIntakeError::Flush)?;
+                continue;
+            }
             let starts = decoding.in_motion_after(&event);
             decoded.push(event);
             if starts {

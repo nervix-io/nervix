@@ -24,9 +24,19 @@ use nervix_interconnect::{HandoffRelease, KeyTakeover, MemberReturns, RetryEnd};
 
 use super::*;
 use crate::runtime::{
+    RuntimeStatePlacement,
     handoff_releases::ReleaseWatch,
     partition_claims::{CatalogedKey, PartitionClaimError, ReadCatalog, revision_changed},
+    state_replication::HeldBy,
 };
+
+/// The registry revision in which this partition no longer holds a claimed branch, and the owner
+/// run that saved it. The request waits for its replicas after releasing the partition's lock.
+pub(super) struct ForgottenPartition {
+    placement: Option<RuntimeStatePlacement>,
+    revision: u64,
+    start: HolderStart,
+}
 
 /// Result of checking this node's confirmed views for any `Released` branch absent from `own` and
 /// not kept by any other partition at the same incarnation.
@@ -52,10 +62,10 @@ impl Runtime {
     /// `claimant`, once that one has the branch. A record of the key waits here meanwhile.
     ///
     /// The external partition an inherited key left can hold older records of it, and its reader
-    /// hands out one record after another. The claimant has the copy forgotten only once its
-    /// replicas have the branch. The record, and all that its reader has behind it, does not wait
-    /// for that. While either partition rests for a move, whoever has the record waits for the end
-    /// of that move.
+    /// hands out one record after another. Once the claimant stored the branch, this partition
+    /// removes its local copy so the record can continue. It keeps the removal in its published
+    /// holdings until its assigned replicas confirm it and the claimant's later forget settles.
+    /// While either partition rests for a move, whoever has the record waits for that move to end.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -74,7 +84,16 @@ impl Runtime {
         match self.partition_owner_readiness(service).await {
             OwnerReadiness::Decides(mut owner) => {
                 if owner.given_to(key) == Some(claimant) {
-                    self.forget_moved_key(service, &mut owner, key).await?;
+                    let forgotten = self.forget_moved_key(service, &mut owner, key).await?;
+                    if forgotten.placement.is_some() {
+                        // The older input may continue after the local save. Maintenance clears
+                        // the published removal when this partition's replicas store it, even if
+                        // the claimant has since stopped asking for a forget.
+                        service.await_replicas(forgotten.revision);
+                    } else if let Some(transition) = owner.transition.as_mut() {
+                        // A transient runtime has no saved copy another node can promote.
+                        transition.confirmed_forgets(forgotten.revision);
+                    }
                 }
                 Ok(())
             }
@@ -131,7 +150,7 @@ impl Runtime {
         service: &ParametrizerPartitionService,
         owner: &mut ParametrizerPartition,
         key: &BranchKey,
-    ) -> Result<(), RemoteOperationFailure> {
+    ) -> Result<ForgottenPartition, RemoteOperationFailure> {
         let subject = &service.subject;
         if owner.table.is_released(key) && owner.owes_forget(key) {
             // This entry is all that remembers an older copy in a third partition. The owner's
@@ -151,6 +170,66 @@ impl Runtime {
             self.settle_claim_step(service, owner, change.as_ref())
                 .await?;
         }
+        let placement = if self.inner.state_store.is_some() {
+            let mut placement = self
+                .partition_registry_placement(subject)
+                .map_err(|_| RemoteOperationFailure::not_ready(subject_failure(subject)))?;
+            placement.checkpoint_lineage = owner.checkpoint_lineage.clone();
+            Some(placement)
+        } else {
+            None
+        };
+        let revision = owner.registry.version();
+        if let Some(placement) = placement.as_ref() {
+            self.announce_stored_checkpoint(placement, revision);
+        }
+        let Some(transition) = owner.transition.as_ref() else {
+            return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
+        };
+        let start = transition.start();
+        Ok(ForgottenPartition {
+            placement,
+            revision,
+            start,
+        })
+    }
+
+    /// Finish the forget only after each replica assigned to this partition stored the registry
+    /// without the claimed key. The owner lock is free throughout that wait.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a holder checks the assigned replicas once per forgotten branch key during \
+                      a repartition epoch"
+        )
+    )]
+    pub(super) async fn confirm_parametrizer_forget(
+        &self,
+        service: &ParametrizerPartitionService,
+        forgotten: ForgottenPartition,
+    ) -> Result<(), RemoteOperationFailure> {
+        let subject = subject_failure(&service.subject);
+        let held = match forgotten.placement {
+            Some(placement) => {
+                self.wait_for_holder_replicas(subject.clone(), placement, forgotten.revision)
+                    .await?
+            }
+            None => HeldBy::Nobody,
+        };
+        let mut installed = service.owner.lock().await;
+        let Some(owner) = installed.as_mut() else {
+            return Err(RemoteOperationFailure::not_ready(subject));
+        };
+        let Some(transition) = owner.transition.as_mut() else {
+            // The partition already retired this transition while the replica wait ran. Its
+            // claimant no longer needs a pending holding from this owner.
+            return Ok(());
+        };
+        if transition.start() != forgotten.start || !self.is_still_held(&held) {
+            return Err(RemoteOperationFailure::not_ready(subject));
+        }
+        transition.confirmed_forgets(forgotten.revision);
         Ok(())
     }
 

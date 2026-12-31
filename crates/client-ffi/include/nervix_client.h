@@ -1049,6 +1049,19 @@ typedef enum nx_inspection_column_scope {
     NX_INSPECTION_COLUMN_CORRELATION_KEY = 5
 } nx_inspection_column_scope;
 
+/* Why one branch's WASM guest state-table scan failed while healthy branches were read. */
+typedef enum nx_inspection_branch_failure_reason {
+    NX_INSPECTION_BRANCH_FAILURE_MODULE_COMPILATION = 1,
+    NX_INSPECTION_BRANCH_FAILURE_INSTANTIATION = 2,
+    NX_INSPECTION_BRANCH_FAILURE_INITIALIZATION = 3,
+    NX_INSPECTION_BRANCH_FAILURE_STATE_RESTORE = 4,
+    NX_INSPECTION_BRANCH_FAILURE_TRAP = 5,
+    NX_INSPECTION_BRANCH_FAILURE_LIMIT_EXCEEDED = 6,
+    NX_INSPECTION_BRANCH_FAILURE_INVALID_REPLY = 7,
+    NX_INSPECTION_BRANCH_FAILURE_GUEST_REFUSED = 8,
+    NX_INSPECTION_BRANCH_FAILURE_DEADLINE = 9
+} nx_inspection_branch_failure_reason;
+
 /* Retain the typed state envelope independently of outcome. Free with nx_inspection_free. */
 nx_error *nx_outcome_inspection(const nx_outcome *outcome, nx_inspection **out);
 /* One lossless typed JSON document; borrowed until the inspection handle is freed. */
@@ -1072,6 +1085,10 @@ nx_error *nx_inspection_table_column(const nx_inspection *inspection, size_t ind
 nx_error *nx_inspection_table_schema(const nx_inspection *inspection, nx_schema **out);
 /* A verified NXRB RowBatch frame of a flat state table; borrowed until inspection is freed. */
 nx_error *nx_inspection_table_row_frame(const nx_inspection *inspection, size_t frame, const uint8_t **data, size_t *len);
+/* Number of branches whose guest table scan failed; zero for native tables or refusals. */
+size_t nx_inspection_table_branch_failure_count(const nx_inspection *inspection);
+/* One failed branch of a flat state table; fingerprint (32 bytes or NULL) and detail (UTF-8 or NULL) borrow inspection. */
+nx_error *nx_inspection_table_branch_failure(const nx_inspection *inspection, size_t index, const uint8_t **fingerprint, size_t *fingerprint_len, nx_inspection_branch_failure_reason *reason, const uint8_t **detail, size_t *detail_len);
 void nx_inspection_free(nx_inspection *inspection);
 
 /* ---- Drop, stop and sync reports ---------------------------------------------------------- */
@@ -1432,6 +1449,20 @@ bool nx_domain_memory_holdings_buffer_bounded_by(const nx_domain_memory *memory,
                                                  size_t server, size_t holdings, size_t index,
                                                  const uint8_t **bounded_by,
                                                  size_t *bounded_by_len);
+/* A buffer's accounting state, declared bound, physical owner and observed owner count. The count
+   is written only when count_known is true. An empty shared_client identifies an independent
+   buffer. limits is the number of configured quantities. */
+bool nx_domain_memory_holdings_buffer_details(
+    const nx_domain_memory *memory, size_t graph_node, size_t server, size_t holdings, size_t index,
+    const uint8_t **accounting, size_t *accounting_len, const uint8_t **declared_bound,
+    size_t *declared_bound_len, const uint8_t **owner, size_t *owner_len,
+    bool *count_known, uint64_t *count, const uint8_t **shared_client, size_t *shared_client_len,
+    size_t *limits);
+/* One configured quantity in the buffer's declared unit and scope. */
+bool nx_domain_memory_holdings_buffer_limit(
+    const nx_domain_memory *memory, size_t graph_node, size_t server, size_t holdings, size_t buffer,
+    size_t index, uint64_t *amount, const uint8_t **unit, size_t *unit_len, const uint8_t **scope,
+    size_t *scope_len);
 /* The live branches of each parametrizer, in name order. */
 size_t nx_domain_memory_branches_count(const nx_domain_memory *memory);
 /* One parametrizer's name, its MAX BRANCHES, whether the domain runs, how many of its branches live,

@@ -550,6 +550,7 @@ impl CompletionContext {
 struct CompletionSnapshot<'a> {
     domain: Option<&'a DomainName>,
     models: &'a ModelIndex<RequestedResourceVersion>,
+    scheduled: Option<&'a nervix_models::ScheduledDomain>,
     resources: &'a ResourceVersionStatus,
     domains: &'a [DomainName],
     users: &'a [UserName],
@@ -687,6 +688,9 @@ impl CompletionSnapshot<'_> {
             }
             SemanticReference::StateTableColumn { target, table } => {
                 self.state_table_column_candidates(&target, &table, &prefix)
+            }
+            SemanticReference::WasmStateTable(processor) => {
+                self.wasm_state_table_candidates(&processor, &prefix)
             }
             SemanticReference::StateTableOrderingKeyField(reorderer) => {
                 self.state_table_ordering_key_candidates(&reorderer, &prefix)
@@ -1635,6 +1639,15 @@ impl SessionServiceImpl {
             } else {
                 ModelIndex::new()
             };
+            let runtime_state = if selected_exists {
+                Some(self.inner.consensus.current_runtime_state().await)
+            } else {
+                None
+            };
+            let scheduled = match (domain.as_ref(), runtime_state.as_ref()) {
+                (Some(selected), Some(state)) => state.schedule.domain(selected),
+                _ => None,
+            };
             let resources = self.inner.consensus.current_resources().await;
             let domain_names = domains.into_keys().collect::<Vec<_>>();
             let users = if references.contains(&SemanticReference::User) {
@@ -1653,6 +1666,7 @@ impl SessionServiceImpl {
                     None
                 },
                 models: &models,
+                scheduled,
                 resources: &resources,
                 domains: &domain_names,
                 users: &users,
@@ -1807,7 +1821,6 @@ impl SessionServiceImpl {
                         | Statement::DescribeParametrizer(_)
                         | Statement::ShowRelayMaterializedState(_)
                         | Statement::ShowProcessorState(_)
-                        | Statement::ShowWasmProcessorState(_)
                 )
             )
         });

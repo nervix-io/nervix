@@ -165,10 +165,11 @@ pub enum MongoDbConflictAction {
 const MONGODB_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
         name: BufferName::new("connection_pool"),
+        owner: crate::BufferOwner::ClientPool,
         counting: BufferCounting::Unknown,
-        holds: "connections the pool holds",
+        holds: "connections held in a separate pool for each database server known to the driver",
         bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("POOL SIZE MAX"),
+            capacity: BufferCapacity::PoolConnections(crate::BufferLimitScope::PerDatabaseServer),
             overflow: BufferOverflow::Backpressure,
         },
     }],
