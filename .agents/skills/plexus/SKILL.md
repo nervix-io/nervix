@@ -1206,12 +1206,15 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   and `FLUSH`. Write the table and every column exactly as Snowflake stores them: upper case, unless
   the name was created in double quotes. There is no conflict action and no loss action.
   A named `SNOWFLAKE CLIENT` requires `MAX REQUESTS`, a `MOUNT`, an HTTPS `endpoint`, `database`,
-  `schema`, `warehouse`, `role`, a mounted `token_file` with a programmatic access token,
-  `connect_timeout_ms`, `status_interval_ms` and `EMITTER { timeout_ms = ... }`. The token's user
-  needs Snowflake's default `AUTOCOMMIT = TRUE`. Replace an expiring token with a new resource
-  version and `REBIND RESOURCE`. A lost answer is asked about again under the same request ID, but a
-  crash or a stop can still add a row twice, so map a key of your own where that matters. See
-  [Snowflake emission](../../../docs/src/emitters.md#snowflake) for column types, grants and
+  `schema`, `warehouse`, `role`, `connect_timeout_ms`, `status_interval_ms`, `EMITTER { timeout_ms = ... }`,
+  and **exactly one** complete mounted credential choice: either `token_file` (programmatic access
+  token) or `account`, `user`, and `private_key_file` together (unencrypted PKCS#8 PEM RSA key
+  >= 2048 bits for on-demand `RS256` `KEYPAIR_JWT` sign-in; `account` is explicit and independent of
+  `endpoint`). Never mix both credential choices on `CREATE` or `ALTER`. The client's user needs
+  Snowflake's default `AUTOCOMMIT = TRUE`. Rotate a signing key or expiring token with a new
+  resource version and `REBIND RESOURCE`. A lost answer is asked about again under the same request
+  ID, but a crash or a stop can still add a row twice, so map a key of your own where that matters.
+  See [Snowflake emission](../../../docs/src/emitters.md#snowflake) for column types, grants and
   outcomes.
 - Write a supported emitter's optional `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` after the complete
   emitter clause and route construction, before `FLUSH`; it is required for CLIENT, ClickHouse,

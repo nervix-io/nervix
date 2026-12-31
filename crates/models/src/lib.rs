@@ -358,9 +358,9 @@ pub use connector::{
     ZeroMqIngestMode, ZeroMqIngestor, ZeroMqIngestorEntity, ZeroMqPullIngestor,
     ZeroMqPullIngestorAlteration, ZeroMqPullIngestorChange, ZeroMqPushEmitter,
     ZeroMqPushEmitterChange, ZeroMqPushEmitterMode, ZeroMqPushPublishingMode,
-    admits_elasticsearch_document_id_size, defined_names, rate_limit_batch_measure_refusal,
-    validate_clickhouse_client_config, validate_snowflake_client_config,
-    validate_syslog_client_config, value_rule_admits_literal,
+    admits_elasticsearch_document_id_size, defined_names, normalize_snowflake_account,
+    normalize_snowflake_user, rate_limit_batch_measure_refusal, validate_clickhouse_client_config,
+    validate_snowflake_client_config, validate_syslog_client_config, value_rule_admits_literal,
 };
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
 pub use decimal_type::{

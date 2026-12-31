@@ -1606,24 +1606,27 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 
 | Key | Written | Block | Readers | Presence | Value | Owner | Confidential | File role |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `account` | without quotes | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
 | `connect_timeout_ms` | without quotes | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 | `database` | without quotes | `CONFIG` | every use of this block | required | string | Nervix; strict | no | none |
 | `endpoint` | without quotes | `CONFIG` | every use of this block | required | origin URL with only a scheme, host and optional port (https) | Nervix; strict | no | none |
 | `http2_connection_window_bytes` | without quotes | `CONFIG` | every use of this block | optional; default `5242880` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
 | `http2_stream_window_bytes` | without quotes | `CONFIG` | every use of this block | optional; default `2097152` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
+| `private_key_file` | without quotes | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | yes | TLS private key; requires tls_cert_file; only from the resource the client mounts with MOUNT |
 | `role` | without quotes | `CONFIG` | every use of this block | required | string | Nervix; strict | no | none |
 | `schema` | without quotes | `CONFIG` | every use of this block | required | string | Nervix; strict | no | none |
 | `status_interval_ms` | without quotes | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 | `timeout_ms` | without quotes | `EMITTER` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 | `tls_ca_file` | without quotes | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy; only from the resource the client mounts with MOUNT |
-| `token_file` | without quotes | `CONFIG` | every use of this block | required | file path, with resource mount templates resolved before use | Nervix; strict | yes | access token; one line and nothing else; only from the resource the client mounts with MOUNT |
+| `token_file` | without quotes | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | yes | access token; one line and nothing else; only from the resource the client mounts with MOUNT |
+| `user` | without quotes | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
 | `warehouse` | without quotes | `CONFIG` | every use of this block | required | string | Nervix; strict | no | none |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
 | Capability | Declaration |
 | --- | --- |
-| Additional declared constraints | database, role, schema and warehouse each name one object exactly as Snowflake stores it, upper and lower case included<br>a Snowflake name of 1 through 255 characters, without a control character, two double quotes in a row or a backslash before a double quote<br>Written for one use, with exactly one of these blocks: EMITTER. |
+| Additional declared constraints | database, role, schema and warehouse each name one object exactly as Snowflake stores it, upper and lower case included<br>a Snowflake name of 1 through 255 characters, without a control character, two double quotes in a row or a backslash before a double quote<br>an explicit Snowflake account identifier of 1 through 255 ASCII characters (ORG-ACCOUNT, ORG.ACCOUNT or a bare account locator without a URL, region, cloud suffix or domain name)<br>an explicit Snowflake user name of 1 through 255 ASCII characters starting with a letter, digit or '_', using only letters, digits, '_', '$' or '-' (no periods, spaces or quotes)<br>Required CONFIG choice (exactly one complete group): `token_file` or (`account` + `private_key_file` + `user`).<br>Written for one use, with exactly one of these blocks: EMITTER. |
 
 ### S3 client
 

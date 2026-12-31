@@ -356,6 +356,8 @@ class InventoryTests(unittest.TestCase):
             "crypto-aes256-gcm-random-nonce",
             "crypto-aes256-key-wrap",
             "crypto-kbkdf-hmac",
+            "crypto-rsa-pkcs8-malformed",
+            "crypto-rsa-spki-rs256-claims",
             "storage-keys-selector-encoding",
             "storage-keys-document-limits",
             "storage-keys-replacement-classes",
@@ -741,6 +743,9 @@ class InventoryTests(unittest.TestCase):
             "snowflake-malformed-answers",
             "snowflake-error-outcomes",
             "snowflake-access-tokens",
+            "snowflake-account-user-normalization",
+            "snowflake-keypair-malformed-pem",
+            "snowflake-keypair-claim-window",
             "snowflake-table-emitter-plan",
         })
         self.assertEqual({target.package for target in inventory.targets}, {

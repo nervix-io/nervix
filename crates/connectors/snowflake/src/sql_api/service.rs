@@ -27,7 +27,7 @@ use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use http::{
     HeaderName, HeaderValue, StatusCode,
-    header::{ACCEPT, CONTENT_TYPE, USER_AGENT},
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT},
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{BackoffHint, ConfiguredDeadline, physical_time::actual_utc_now};
@@ -35,16 +35,18 @@ use nervix_dns::DnsLookupError;
 use nervix_execution::{
     AdmissionError, BudgetedBuffer, BufferGrowthError, CpuForm, CpuSemaphore, Executor, Reservation,
 };
-use nervix_models::SNOWFLAKE_ANSWER_BYTES;
+use nervix_models::{SNOWFLAKE_ANSWER_BYTES, Timestamp};
+use nervix_primitives::sync::Arc;
 use reqwest::{Client as HttpClient, RequestBuilder, Response};
 use thiserror::Error;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::{
     AnswerError, CancellationAnswer, Endpoint, OutcomeCodes, Question, ResultRows, StatementAnswer,
     StatementHandle, StatementResult, Submission,
 };
-use crate::{access_token::AccessToken, attempt_time::AttemptTime, held_bytes::HeldBytes};
+use crate::{attempt_time::AttemptTime, client::SnowflakeCredential, held_bytes::HeldBytes};
 
 const JSON: HeaderValue = HeaderValue::from_static("application/json");
 /// The API requires each client to name itself and its version.
@@ -53,6 +55,7 @@ const NERVIX: HeaderValue = HeaderValue::from_static(concat!("nervix/", env!("CA
 const TOKEN_TYPE: HeaderName = HeaderName::from_static("x-snowflake-authorization-token-type");
 const PROGRAMMATIC_ACCESS_TOKEN: HeaderValue =
     HeaderValue::from_static("PROGRAMMATIC_ACCESS_TOKEN");
+const KEYPAIR_JWT: HeaderValue = HeaderValue::from_static("KEYPAIR_JWT");
 
 /// How much room is taken for each byte of an answer: for the byte itself, for what is read from
 /// it, and for the copies a list makes as it grows. An output that holds more is still charged in
@@ -75,6 +78,10 @@ pub(crate) enum RequestError {
     /// of its host, or the transport's error with the connection's deadline where that passed.
     #[error("no connection could be made")]
     NotSent,
+    /// Signing the request failed before sending, so Snowflake does not have the request. Beneath
+    /// is the typed signing or clock failure.
+    #[error("the request could not be signed")]
+    NotSigned,
     /// The transport's error is beneath. Snowflake may have the request.
     #[error("the connection ended before the answer was complete")]
     Interrupted,
@@ -250,27 +257,51 @@ struct Answer {
 pub(crate) struct SqlApi {
     http: HttpClient,
     endpoint: Endpoint,
-    token: AccessToken,
+    credential: SnowflakeCredential,
     /// How long a connection may take to make. The HTTP client enforces it.
     connect: ConfiguredDeadline,
     executor: Executor,
+    /// Test-only controllable UTC clock (milliseconds since Unix epoch) for verifying per-call
+    /// token renewal and clock-error handling without sleeping.
+    #[cfg(test)]
+    test_clock_millis: Option<Arc<nervix_primitives::sync::atomic::AtomicI64>>,
 }
 
 impl SqlApi {
     pub(crate) fn new(
         http: HttpClient,
         endpoint: Endpoint,
-        token: AccessToken,
+        credential: SnowflakeCredential,
         connect: ConfiguredDeadline,
         executor: Executor,
     ) -> Self {
         Self {
             http,
             endpoint,
-            token,
+            credential,
             connect,
             executor,
+            #[cfg(test)]
+            test_clock_millis: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_clock(
+        mut self,
+        clock_millis: Arc<nervix_primitives::sync::atomic::AtomicI64>,
+    ) -> Self {
+        self.test_clock_millis = Some(clock_millis);
+        self
+    }
+
+    fn utc_now(&self) -> Timestamp {
+        #[cfg(test)]
+        if let Some(clock) = &self.test_clock_millis {
+            let millis = clock.load(nervix_primitives::sync::atomic::Ordering::Relaxed);
+            return Timestamp::from_unix_nanos(millis.saturating_mul(1_000_000));
+        }
+        actual_utc_now()
     }
 
     /// Asks `question` and reads what Snowflake says about the statement.
@@ -353,6 +384,44 @@ impl SqlApi {
         self.read(answer, room, CancellationAnswer::read).await
     }
 
+    /// Builds the `Authorization` and `X-Snowflake-Authorization-Token-Type` headers for one HTTP
+    /// call. Key-pair credentials sign a fresh short-lived RS256 JWT on demand behind the data-path
+    /// CPU semaphore using the node UTC clock owner.
+    async fn authorization_headers(
+        &self,
+        room: &mut AnswerRoom,
+    ) -> error_stack::Result<(HeaderValue, HeaderValue), RequestError> {
+        match &self.credential {
+            SnowflakeCredential::AccessToken(token) => {
+                let bearer = Zeroizing::new(format!("Bearer {}", token.as_str()));
+                let mut value = HeaderValue::from_str(&bearer)
+                    .assured("a validated access token holds visible ASCII characters");
+                value.set_sensitive(true);
+                Ok((value, PROGRAMMATIC_ACCESS_TOKEN))
+            }
+            SnowflakeCredential::KeyPair(key_pair) => {
+                let now = self.utc_now();
+                let key_pair = Arc::clone(key_pair);
+                let form = CpuForm::Behind(CpuSemaphore::DataPath);
+                let ran = self
+                    .executor
+                    .run(form, room.lend(), move |charge, _cancellation| {
+                        let signed = key_pair.sign_at(now);
+                        (signed, charge)
+                    })
+                    .await;
+                let (signed, charge) = ran.change_context(RequestError::Stopped)?;
+                room.give_back(charge);
+                let jwt = signed.change_context(RequestError::NotSigned)?;
+                let bearer = Zeroizing::new(format!("Bearer {}", jwt.as_str()));
+                let mut value = HeaderValue::from_str(&bearer)
+                    .assured("a compact JWT holds visible ASCII characters");
+                value.set_sensitive(true);
+                Ok((value, KEYPAIR_JWT))
+            }
+        }
+    }
+
     /// Sends `request`, signed, and reads its answer into `room`.
     async fn exchange(
         &self,
@@ -361,9 +430,10 @@ impl SqlApi {
         room: &mut AnswerRoom,
         time: &mut AttemptTime,
     ) -> error_stack::Result<Answer, RequestError> {
+        let (authorization, token_type) = self.authorization_headers(room).await?;
         let request = request
-            .bearer_auth(self.token.as_str())
-            .header(TOKEN_TYPE, PROGRAMMATIC_ACCESS_TOKEN)
+            .header(AUTHORIZATION, authorization)
+            .header(TOKEN_TYPE, token_type)
             .header(ACCEPT, JSON)
             .header(CONTENT_TYPE, JSON)
             .header(USER_AGENT, NERVIX);
@@ -373,7 +443,7 @@ impl SqlApi {
             Err(elapsed) => return Err(elapsed.change_context(RequestError::OutOfTime)),
         };
         let status = response.status();
-        let hint = BackoffHint::slow_down(status, response.headers(), actual_utc_now());
+        let hint = BackoffHint::slow_down(status, response.headers(), self.utc_now());
         let mut body = BudgetedBuffer::with_limit(room.lend(), SNOWFLAKE_ANSWER_BYTES);
         let arrived = self.arrive(response, purpose, &mut body, room, time).await;
         // The room goes back whole, whatever arrived, for the next answer.
