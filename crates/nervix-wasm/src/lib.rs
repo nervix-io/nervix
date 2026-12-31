@@ -2498,6 +2498,11 @@ pub struct CompiledWasmProcessor {
     max_guest_buffer_bytes: usize,
 }
 
+struct RestoredBranchInputs<'a> {
+    state: Option<&'a [u8]>,
+    timeouts: WasmScheduledTimeouts,
+}
+
 impl CompiledWasmProcessor {
     /// Instantiates and initializes the guest for a branch. When `restored_state` holds saved state,
     /// it restores the guest too. A failure names the operation that failed.
@@ -2534,8 +2539,10 @@ impl CompiledWasmProcessor {
             limits,
             init,
             context,
-            restored_state,
-            restored_timeouts,
+            RestoredBranchInputs {
+                state: restored_state,
+                timeouts: restored_timeouts,
+            },
             None,
         )
         .await
@@ -2555,8 +2562,10 @@ impl CompiledWasmProcessor {
             limits,
             init,
             context,
-            restored_state,
-            WasmScheduledTimeouts::default(),
+            RestoredBranchInputs {
+                state: restored_state,
+                timeouts: WasmScheduledTimeouts::default(),
+            },
             emitted_batch_sender,
         )
         .await
@@ -2568,8 +2577,7 @@ impl CompiledWasmProcessor {
         limits: WasmProcessorLimits,
         init: WasmBranchInit,
         context: WasmExecutionContext,
-        restored_state: Option<&[u8]>,
-        restored_timeouts: WasmScheduledTimeouts,
+        restored: RestoredBranchInputs<'_>,
         emitted_batch_sender: Option<mpsc::UnboundedSender<WasmEnvelope>>,
     ) -> StackResult<BranchWasmGuest, WasmGuestError> {
         let instantiation = INVOCATION_NOW
@@ -2588,8 +2596,8 @@ impl CompiledWasmProcessor {
             }
         };
         branch.init(init, context).await?;
-        branch.restore_scheduled_timeouts(restored_timeouts);
-        if let Some(restored_state) = restored_state {
+        branch.restore_scheduled_timeouts(restored.timeouts);
+        if let Some(restored_state) = restored.state {
             branch.load_state(restored_state, context).await?;
         }
         Ok(branch)
