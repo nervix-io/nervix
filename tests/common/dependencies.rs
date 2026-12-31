@@ -229,6 +229,26 @@ impl TestDependencies {
         started
     }
 
+    /// Starts the suite's local BigQuery service on a runtime worker. Testcontainers removes a
+    /// network or incomplete container via an inner `block_on` in `Drop`, which on the Cucumber
+    /// runner thread swallows wake-ups owed to other scenarios and stalls the suite.
+    pub(crate) async fn start_bigquery(&mut self, scope: &str) -> io::Result<()> {
+        let suite = suite_dependencies(scope);
+        let dependencies = observe_off_the_runner(async move {
+            let mut environment = suite.lock().await;
+            if let Err(error) = environment.start_bigquery().await {
+                environment.reset_dependency("bigquery");
+                return Err(error);
+            }
+            let mut dependencies = Self::default();
+            dependencies.refresh_from(&environment);
+            Ok(dependencies)
+        })
+        .await?;
+        *self = dependencies;
+        Ok(())
+    }
+
     /// Share the suite's service and open a fault proxy for this scenario. Testcontainers can
     /// wait synchronously for Docker while dropping an incomplete startup. A runtime worker
     /// owns that wait so the Cucumber runner can keep polling the other scenarios.
@@ -337,6 +357,44 @@ impl TestDependencies {
                  running'",
             )
         })
+    }
+
+    pub(crate) async fn bigquery_authority(&self) -> io::Result<Vec<u8>> {
+        let suite = SUITE_DEPENDENCIES.get().ok_or_else(|| {
+            io::Error::other(
+                "BigQuery test container is unavailable; add 'Given BigQuery is running'",
+            )
+        })?;
+        Ok(suite.lock().await.bigquery()?.authority().to_vec())
+    }
+
+    pub(crate) async fn bigquery_rest(
+        &self,
+    ) -> io::Result<nervix_test_environment::bigquery::RestClient> {
+        let suite = SUITE_DEPENDENCIES.get().ok_or_else(|| {
+            io::Error::other(
+                "BigQuery test container is unavailable; add 'Given BigQuery is running'",
+            )
+        })?;
+        suite.lock().await.bigquery()?.rest()
+    }
+
+    pub(crate) async fn bigquery_prepare_default_stream(
+        &self,
+        dataset: &str,
+        table: &str,
+    ) -> io::Result<nervix_test_environment::bigquery::PreparedDefaultStream> {
+        let suite = SUITE_DEPENDENCIES.get().ok_or_else(|| {
+            io::Error::other(
+                "BigQuery test container is unavailable; add 'Given BigQuery is running'",
+            )
+        })?;
+        suite
+            .lock()
+            .await
+            .bigquery()?
+            .prepare_default_stream(dataset, table)
+            .await
     }
 
     pub(crate) async fn shutdown_suite() -> Result<(), TeardownFailures> {

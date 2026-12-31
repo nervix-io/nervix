@@ -5,7 +5,7 @@ types are `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS`. Every client of those typ
 minimum and a maximum connection count as part of its definition.
 
 The four client types above use `POOL SIZE` to control connections. `HTTP` and `CLICKHOUSE`
-clients can limit active requests with [`MAX REQUESTS`](#limiting-active-requests), and
+clients can limit active requests with [`MAX REQUESTS`](#limiting-active-requests), and `BIGQUERY`,
 `ELASTICSEARCH` and `SNOWFLAKE` clients must. Other client types use their transport's connection
 policy. [ClickHouse connections](#clickhouse-connections) describes how a ClickHouse emitter reuses
 its connections.
@@ -453,9 +453,9 @@ describes the client's keys.
 ## Limiting active requests
 
 Set `MAX REQUESTS` on an `HTTP` or `CLICKHOUSE` client to limit concurrent requests per named
-client, per domain, per Nervix node. The clause goes after the name and before an optional
-`MOUNT`. It takes a positive whole number as large as 4,294,967,295. Omit it to leave concurrent
-requests uncapped. An `ELASTICSEARCH` or `SNOWFLAKE` client always sets it.
+client, per domain, per Nervix node. The clause goes after the name and before an optional `MOUNT`.
+It takes a positive whole number as large as 4,294,967,295. Omit it to leave concurrent requests
+uncapped. A `BIGQUERY`, `ELASTICSEARCH` or `SNOWFLAKE` client always sets it.
 
 ```plexus
 CREATE HTTP CLIENT partner MAX REQUESTS 2 CONFIG {

@@ -91,11 +91,12 @@ pub enum ModelVariant {
     Udf,
     ClientElasticsearch,
     ClientSnowflake,
+    ClientBigQuery,
 }
 
 impl ModelVariant {
     /// Every variant, in declaration order.
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::Schema,
         Self::WireJsonSchema,
         Self::WireCborSchema,
@@ -144,6 +145,7 @@ impl ModelVariant {
         Self::Udf,
         Self::ClientElasticsearch,
         Self::ClientSnowflake,
+        Self::ClientBigQuery,
     ];
 
     /// The variant `model` is. The match is exhaustive, so a new Model family does not compile
@@ -170,6 +172,7 @@ impl ModelVariant {
             Model::ClientWebsockets(_) => Self::ClientWebsockets,
             Model::ClientSyslog(_) => Self::ClientSyslog,
             Model::ClientClickHouse(_) => Self::ClientClickHouse,
+            Model::ClientBigQuery(_) => Self::ClientBigQuery,
             Model::ClientPostgres(_) => Self::ClientPostgres,
             Model::ClientMySql(_) => Self::ClientMySql,
             Model::ClientMongoDb(_) => Self::ClientMongoDb,
@@ -251,6 +254,12 @@ impl Arbitrary<'_> {
                     max_requests = self.client_max_requests()
                 )
             }
+            ModelVariant::ClientBigQuery => unpooled_client!(
+                self,
+                ClientBigQuery,
+                CreateClientBigQuery,
+                max_requests = self.client_request_count()
+            ),
             ModelVariant::ClientElasticsearch => unpooled_client!(
                 self,
                 ClientElasticsearch,

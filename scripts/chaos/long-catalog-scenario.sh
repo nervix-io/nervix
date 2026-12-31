@@ -39,9 +39,7 @@ long_catalog_deduplicator=long_catalog_dedup
 long_catalog_parametrizer=by_catalog_customer
 long_catalog_customers=64
 long_catalog_sentinels=(1 20 40 64)
-# Let the owner's 1-second publication interval persist and catalog every branch before the graph
-# goes quiet, and let the replacement replica read all 5 catalog pages with no incoming input.
-long_catalog_publish_seconds=3
+# Let the replacement replica read all five catalog pages with no incoming input.
 long_catalog_follow_seconds=10
 long_catalog_outage_seconds=5
 # External bounds, in seconds.
@@ -362,7 +360,9 @@ run_long_catalog() {
     long_catalog_negative_snapshot "${case_dir}" before
     long_catalog_phase 'the payments the deduplicator sees first'
     long_catalog_send "${case_dir}" first "${long_catalog_customers}"
-    sleep "${long_catalog_publish_seconds}"
+    long_catalog_cli 'SYNC DURABLE TO OWNER CANCEL AFTER 60s;' \
+        >"${case_dir}/sync-first.txt" 2>&1 \
+        || recovery_fail product 'the owner did not save the initial branch catalog. See long-catalog/sync-first.txt'
     long_catalog_observe "${case_dir}" first
 
     long_catalog_replace_replica "${case_dir}"
