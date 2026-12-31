@@ -1,0 +1,14 @@
+[package]
+description = "Driver-free declaration contract for the BigQuery connector"
+edition.workspace = true
+license-file.workspace = true
+name = "nervix-connector-bigquery-declarations"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+error-stack = { workspace = true }
+nervix-connector-declarations = { workspace = true }
+url = { workspace = true }

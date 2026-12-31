@@ -24,9 +24,9 @@
 
 use crate::{
     AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CreateClientAzureBlob,
-    CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientBigQuery, CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator,
@@ -639,6 +639,13 @@ impl<Version> Model<Version> {
                 config: _,
             })
             | Self::ClientClickHouse(CreateClientClickHouse {
+                labels: _,
+                name: _,
+                max_requests: _,
+                mount: _,
+                config: _,
+            })
+            | Self::ClientBigQuery(CreateClientBigQuery {
                 labels: _,
                 name: _,
                 max_requests: _,
