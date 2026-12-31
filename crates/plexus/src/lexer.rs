@@ -338,6 +338,7 @@ pub enum Identifier {
     Kafka,
     Pulsar,
     Clickhouse,
+    Bigquery,
     Elasticsearch,
     Index,
     Document,
@@ -643,6 +644,7 @@ pub enum Identifier {
     CredentialsFile,
     CredentialsJson,
     Database,
+    Dataset,
     Disable,
     DisableConfigLoad,
     DisableEc2Metadata,
@@ -673,6 +675,7 @@ pub enum Identifier {
     PoolMaxLifetimeMs,
     PoolTestBeforeAcquire,
     PrivateKeyFile,
+    Project,
     Proxy,
     Region,
     Role,
@@ -697,6 +700,7 @@ pub enum Identifier {
     Username,
     Warehouse,
     WriteBufferSize,
+    WriteEndpoint,
 }
 
 impl Identifier {

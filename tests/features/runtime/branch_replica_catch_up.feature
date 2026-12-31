@@ -165,6 +165,8 @@ Feature: Replica catch-up of branch-keyed state
     # Once the replica takes offers again, it tells the owner so, and the owner offers it the
     # entity's changes, which its next round catches up.
     When runtime state replicas take offers again
+    # Wait for the regular catch-up after offers resume. A SYNC would ask the replica to fetch
+    # the copy and could hide a failure in that catch-up.
     And physical time passes for "3s"
     And node "{{failed_owner}}" is stopped
     Then node "{{promoted_replica}}" eventually observes a stable leader

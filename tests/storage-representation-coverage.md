@@ -94,8 +94,8 @@ that read a body, and the required `ANY` action. The expression generator
 draws each conversion function, and each `JSON_VALUE` and `TRY_JSON_VALUE` read, with and without
 a written result type. Archive and canonical
 properties compare the complete expression, including the presence of that argument. The Model and canonical
-Plexus properties preserve `MAX REQUESTS` on HTTP, ClickHouse and Snowflake clients, a Snowflake
-table emitter's exact table and column names, and the statement
+Plexus properties preserve `MAX REQUESTS` on HTTP, ClickHouse, BigQuery, Elasticsearch and Snowflake
+clients, a Snowflake table emitter's exact table and column names, and the statement
 properties preserve connector-kinded `ALTER <CONNECTOR> CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
 declared entity that defines a parametrization, the ordered `RATE LIMIT` clauses an
 ingestor body writes, including NATS subjects, Redis pub/sub and WebSocket connections,
