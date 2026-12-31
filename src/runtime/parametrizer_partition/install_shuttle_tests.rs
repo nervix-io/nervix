@@ -172,6 +172,12 @@ fn a_look_racing_a_schedule_that_brings_a_key_back() {
         runtime
             .finish_queued_partition_forgets_for_test(&current, &clock)
             .await;
+        // An earlier look can start a forget before the replacement holder is installed. Its
+        // worker then finishes withheld; the next maintenance look retries after installation.
+        runtime.claim_moved_keys(&current, &clock).await;
+        runtime
+            .finish_queued_partition_forgets_for_test(&current, &clock)
+            .await;
 
         let former = runtime
             .branch_partition_service(&former)
