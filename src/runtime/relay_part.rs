@@ -61,8 +61,18 @@ use super::{
 };
 
 /// One branch's part of a relay on this node, or the one part of an unparametrized relay.
-#[derive(Debug, Clone)]
-pub(in crate::runtime) struct RelayPart(Arc<PartInner>);
+///
+/// The inner [`PartInner`] is erased behind `dyn Any + Send + Sync` to break the recursive
+/// `Send`/`Sync` auto-trait cycle between `RelayPart`, `PartUse`, `RelayUnit`, and
+/// `ParametrizerPartitionService`, avoiding exponential trait-solver work in `rustc`.
+#[derive(Clone)]
+pub(in crate::runtime) struct RelayPart(StdArc<dyn std::any::Any + Send + Sync>);
+
+impl std::fmt::Debug for RelayPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RelayPart").field(self.inner()).finish()
+    }
+}
 
 #[derive(Debug)]
 struct PartInner {
@@ -387,13 +397,13 @@ impl PartUse {
 
 impl Clone for PartUse {
     fn clone(&self) -> Self {
-        self.0.0.contents.lock().begin_use(&self.0)
+        self.0.inner().contents.lock().begin_use(&self.0)
     }
 }
 
 impl Drop for PartUse {
     fn drop(&mut self) {
-        let retired = self.0.0.contents.lock().end_use();
+        let retired = self.0.inner().contents.lock().end_use();
         let Some(retired) = retired else {
             return;
         };
@@ -660,7 +670,7 @@ impl RelayPart {
         earlier: Option<RelayPart>,
         uses: usize,
     ) -> Self {
-        Self(Arc::new(PartInner {
+        let inner = StdArc::new(PartInner {
             places: Places::new(unit.relay().capacity()),
             unit,
             branch,
@@ -677,25 +687,33 @@ impl RelayPart {
                 ingress: None,
                 metrics: None,
             }),
-        }))
+        });
+        Self(inner)
+    }
+
+    #[inline]
+    fn inner(&self) -> &PartInner {
+        self.0
+            .downcast_ref::<PartInner>()
+            .assured("RelayPart always holds PartInner")
     }
 
     /// Whether both handles name the same part.
     pub(super) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        std::ptr::eq(self.inner(), other.inner())
     }
 
     pub(super) fn unit(&self) -> &Arc<RelayUnit> {
-        &self.0.unit
+        &self.inner().unit
     }
 
     pub(super) fn key(&self) -> Option<&BranchKey> {
-        self.0.branch.as_ref().map(|branch| &branch.key)
+        self.inner().branch.as_ref().map(|branch| &branch.key)
     }
 
     /// What a fence of single branches knows the branch of `batch`, a batch this part takes, by.
     pub(super) fn fingerprint_of(&self, batch: &RelayRecordBatch) -> Option<BranchKeyFingerprint> {
-        match &self.0.branch {
+        match &self.inner().branch {
             Some(branch) => Some(branch.fingerprint),
             None => batch.key.as_ref().map(BranchKey::fingerprint),
         }
@@ -704,18 +722,21 @@ impl RelayPart {
     /// Whether a producer of `key` can keep the part for all its batches. The part for branches this
     /// node knows nothing of is shared by their keys, so their producers look for one each time.
     pub(super) fn is_dedicated_to(&self, key: &Option<BranchKey>) -> bool {
-        self.0.branch.is_some() == key.is_some()
+        self.inner().branch.is_some() == key.is_some()
     }
 
     /// Which lifetime of its branch the part belongs to.
     #[cfg(test)]
     pub(super) fn incarnation(&self) -> Option<u64> {
-        self.0.branch.as_ref().map(|branch| branch.incarnation)
+        self.inner()
+            .branch
+            .as_ref()
+            .map(|branch| branch.incarnation)
     }
 
     /// Uses the part, unless it has already left its branch.
     pub(super) fn begin_use(&self) -> Option<PartUse> {
-        let mut contents = self.0.contents.lock();
+        let mut contents = self.inner().contents.lock();
         if contents.lifetime == PartLifetime::Retired {
             return None;
         }
@@ -725,21 +746,21 @@ impl RelayPart {
     /// How the relay ends here, once the part takes nothing more. A sender that finds the line
     /// closed reads it.
     pub(super) fn ended(&self) -> Option<RelayEnd> {
-        self.0.contents.lock().ending.for_senders()
+        self.inner().contents.lock().ending.for_senders()
     }
 
     /// Takes a place if one is free and no other sender waits for it.
     pub(super) fn try_take_turn(&self) -> TryTake {
-        self.0.places.try_take()
+        self.inner().places.try_take()
     }
 
     /// Waits in line for a place. Dropping the wait leaves the line.
     pub(super) async fn take_turn(&self) -> Result<Reserved, PlacesClosed> {
-        self.0.places.take().await
+        self.inner().places.take().await
     }
 
     pub(super) fn usage(&self) -> PlacesUsage {
-        self.0.places.usage()
+        self.inner().places.usage()
     }
 
     /// Gives the part as many places as the relay's `CAPACITY` says now. Whoever puts a new part
@@ -749,7 +770,9 @@ impl RelayPart {
     /// capacity under the line's own lock applies it in one step, so the one that read the former
     /// capacity never has the last word and no outer lock is nested over the line.
     pub(super) fn adopt_capacity(&self) {
-        self.0.places.resize_with(|| self.0.unit.relay().capacity());
+        self.inner()
+            .places
+            .resize_with(|| self.inner().unit.relay().capacity());
     }
 
     /// Stores `batch`, whose content counts in `hold`, for `audience` and gives every reader its
@@ -772,7 +795,7 @@ impl RelayPart {
         sender: Sender<'_>,
         audience: Audience<'_>,
     ) -> Result<RunsToStart, NotEntered> {
-        let unit = &self.0.unit;
+        let unit = &self.inner().unit;
         let relay = unit.relay();
         let place = place.occupy();
         let mut runs = RunsToStart::default();
@@ -780,7 +803,7 @@ impl RelayPart {
         let stored;
         let session_stored;
         {
-            let mut contents = self.0.contents.lock();
+            let mut contents = self.inner().contents.lock();
             if let Some(end) = contents.ending.for_senders() {
                 return Err(NotEntered::RelayEnded(end));
             }
@@ -858,7 +881,7 @@ impl RelayPart {
                     hand_over,
                     session_stored,
                     &place,
-                    &self.0.places,
+                    &self.inner().places,
                 );
             }
             if let (Audience::Everyone { subscribers }, Some(remote)) = (audience, &remote) {
@@ -889,7 +912,7 @@ impl RelayPart {
         hold: Arc<RelayMessageHold>,
         subscribers: &[ClusterNodeName],
     ) -> RunsToStart {
-        let relay = self.0.unit.relay();
+        let relay = self.inner().unit.relay();
         let sessions = relay.subscriptions().sessions();
         if sessions.is_empty() && subscribers.is_empty() {
             return RunsToStart::default();
@@ -903,7 +926,7 @@ impl RelayPart {
             let mut session_shared = session_batch;
             session_shared.relay_hold = Some(hold);
             session_shared.claimed = true;
-            let mut contents = self.0.contents.lock();
+            let mut contents = self.inner().contents.lock();
             if contents.ending.for_senders().is_none() {
                 let stored = StoredBatch::new(session_shared, Some(contents.begin_use(self)));
                 for subscriber in subscribers {
@@ -934,9 +957,9 @@ impl RelayPart {
         hold: Arc<RelayMessageHold>,
         sender: Sender<'_>,
     ) -> Result<(), NotEntered> {
-        let relay = self.0.unit.relay();
+        let relay = self.inner().unit.relay();
         {
-            let mut contents = self.0.contents.lock();
+            let mut contents = self.inner().contents.lock();
             if let Some(end) = contents.ending.for_senders() {
                 return Err(NotEntered::RelayEnded(end));
             }
@@ -989,7 +1012,10 @@ impl RelayPart {
 
     /// What the unread batches of the branch this part belongs to are known by.
     fn branch_fingerprint(&self) -> Option<BranchKeyFingerprint> {
-        self.0.branch.as_ref().map(|branch| branch.fingerprint)
+        self.inner()
+            .branch
+            .as_ref()
+            .map(|branch| branch.fingerprint)
     }
 
     /// Attaches a task that reads this branch for the graph node `reader`, whose `registration` the
@@ -1007,12 +1033,12 @@ impl RelayPart {
         registration: &Arc<ReaderRegistration>,
     ) -> Arc<BranchInbox> {
         let branch = self.branch_fingerprint();
-        let attached = self
-            .0
-            .contents
-            .lock()
-            .branch_readers
-            .attach(reader, registration, branch);
+        let attached =
+            self.inner()
+                .contents
+                .lock()
+                .branch_readers
+                .attach(reader, registration, branch);
         // Answering a batch may end a use of this part, so the lock is released by now.
         if let Some(former) = attached.former {
             former.give_up(former.give_back());
@@ -1035,7 +1061,7 @@ impl RelayPart {
         registration: &Arc<ReaderRegistration>,
     ) -> bool {
         let branch = self.branch_fingerprint();
-        self.0
+        self.inner()
             .contents
             .lock()
             .branch_readers
@@ -1053,7 +1079,12 @@ impl RelayPart {
     )]
     pub(super) fn detach_branch_reader(&self, inbox: &Arc<BranchInbox>) {
         let branch = self.branch_fingerprint();
-        let left = self.0.contents.lock().branch_readers.detach(inbox, branch);
+        let left = self
+            .inner()
+            .contents
+            .lock()
+            .branch_readers
+            .detach(inbox, branch);
         inbox.give_up(left);
     }
 
@@ -1072,7 +1103,7 @@ impl RelayPart {
         registration: &Arc<ReaderRegistration>,
     ) -> Vec<UnreadBatch> {
         let ended = self
-            .0
+            .inner()
             .contents
             .lock()
             .branch_readers
@@ -1093,17 +1124,17 @@ impl RelayPart {
         )
     )]
     pub(super) fn hold_up_until_read(&self, wait: &TaskTracker) {
-        self.0.contents.lock().branch_readers.hold_up(wait);
+        self.inner().contents.lock().branch_readers.hold_up(wait);
     }
 
     /// The metric series this branch records into while this node owns the relay's unit. A branch
     /// that ended records into the unit's series alone.
     pub(super) fn metrics(&self, runtime_metrics: &RuntimeMetrics) -> Option<RelayMetricsHandle> {
-        let owned = self.0.unit.owned_metrics()?;
-        let Some(branch) = &self.0.branch else {
+        let owned = self.inner().unit.owned_metrics()?;
+        let Some(branch) = &self.inner().branch else {
             return Some(owned.unit.clone());
         };
-        let mut contents = self.0.contents.lock();
+        let mut contents = self.inner().contents.lock();
         match contents.lifetime {
             PartLifetime::Kept(BranchStanding::Ended) | PartLifetime::Retired => {
                 return Some(owned.unit.clone());
@@ -1123,7 +1154,7 @@ impl RelayPart {
             runtime_metrics.resolve_relay_metrics(
                 &owned.domain,
                 &owned.relay,
-                self.0.unit.unit(),
+                self.inner().unit.unit(),
                 owned.node.as_ref(),
                 RELAY_BUFFER_DIRECTION_CONCRETE,
                 Some(branch.fingerprint),
@@ -1139,13 +1170,13 @@ impl RelayPart {
     /// Releases this part's cached per-branch metric series when this node no longer owns its relay
     /// unit, so held-memory accounting for those series drops immediately.
     pub(super) fn clear_metrics(&self) {
-        self.0.contents.lock().metrics = None;
+        self.inner().contents.lock().metrics = None;
     }
 
     /// The channel this branch's batches take to the owner `route` names. Every sender of the branch
     /// on this node shares it, and takes its turn on it.
     pub(super) fn ingress(&self, route: &StdArc<OwnerRoute>) -> StdArc<RelayOutboundSlot> {
-        let mut contents = self.0.contents.lock();
+        let mut contents = self.inner().contents.lock();
         if let Some(ingress) = &contents.ingress
             && ingress.route.is_same_way(route)
         {
@@ -1155,7 +1186,7 @@ impl RelayPart {
         // A sender that read the route before another one replaced it may come after a sender that
         // follows the new one. The channel it gets ends with its route, and must not take the place
         // of the one the others share.
-        if self.0.unit.is_current_route(route) {
+        if self.inner().unit.is_current_route(route) {
             contents.ingress = Some(IngressChannel {
                 route: route.clone(),
                 slot: slot.clone(),
@@ -1167,7 +1198,7 @@ impl RelayPart {
     /// Whether any attached batch waits in this part's forwarding queue for `target` behind the
     /// delivery currently under way.
     pub(super) fn has_waiting_keepalive(&self, target: &ForwardTarget) -> bool {
-        let contents = self.0.contents.lock();
+        let contents = self.inner().contents.lock();
         let Some(queue) = contents.forwarding.get(target) else {
             return false;
         };
@@ -1179,7 +1210,7 @@ impl RelayPart {
     /// Reports every attached batch waiting in this part's forwarding queue for `target` alive to
     /// its sources while an earlier batch of the same branch is still on its way.
     pub(super) fn keep_alive_waiting(&self, target: &ForwardTarget) {
-        let contents = self.0.contents.lock();
+        let contents = self.inner().contents.lock();
         let Some(queue) = contents.forwarding.get(target) else {
             return;
         };
@@ -1196,7 +1227,7 @@ impl RelayPart {
     /// delivers leaves its place, and is the run's until the other node took it.
     pub(super) fn next_forward(&self, target: &ForwardTarget) -> NextForward {
         let (forward, place) = {
-            let mut contents = self.0.contents.lock();
+            let mut contents = self.inner().contents.lock();
             let contents = &mut *contents;
             let Some(queue) = contents.forwarding.get_mut(target) else {
                 return NextForward::Nothing;
@@ -1231,7 +1262,7 @@ impl RelayPart {
                 .pop_front()
                 .verified("the queue's head was read above under the same lock");
             queue.under_way = batch.stored.batch().key.clone();
-            let slot = queue.channel_for(&batch, &self.0.unit);
+            let slot = queue.channel_for(&batch, &self.inner().unit);
             let place = batch.place.take();
             let forward = Forward {
                 batch,
@@ -1248,7 +1279,7 @@ impl RelayPart {
     pub(super) fn return_forward(&self, target: &ForwardTarget, batch: ForwardedBatch) {
         let mut batch = batch;
         let end = {
-            let mut contents = self.0.contents.lock();
+            let mut contents = self.inner().contents.lock();
             match contents.ending {
                 PartEnding::Ended(end) => end,
                 PartEnding::Running | PartEnding::Stopping => {
@@ -1268,7 +1299,7 @@ impl RelayPart {
     /// Whether this part, or one before it, still has a batch of `key` for `target`. What comes back
     /// ends when batches next leave that queue, which is when to look again.
     fn on_its_way(&self, target: &ForwardTarget, key: &BranchKey) -> Option<CancellationToken> {
-        let mut contents = self.0.contents.lock();
+        let mut contents = self.inner().contents.lock();
         if let Some(queue) = contents.forwarding.get_mut(target)
             && queue.has_batch_of(key)
         {
@@ -1286,7 +1317,7 @@ impl RelayPart {
     fn skip_retired(earlier: &mut Option<RelayPart>) {
         while let Some(part) = earlier {
             let before = {
-                let contents = part.0.contents.lock();
+                let contents = part.inner().contents.lock();
                 if contents.lifetime != PartLifetime::Retired {
                     return;
                 }
@@ -1316,12 +1347,12 @@ impl RelayPart {
         remote: &RemoteReaders,
         subscribers: &[ClusterNodeName],
     ) {
-        let unit = &self.0.unit;
+        let unit = &self.inner().unit;
         let by_reader = remote.by_reader();
         // Outlives the lock below: a batch without a reader left ends a use of this part.
         let mut settled = Vec::new();
         {
-            let mut contents = self.0.contents.lock();
+            let mut contents = self.inner().contents.lock();
             let of_relay = unit.relay().readers().load();
             let of_unit = unit.readers().load();
             let hand_over = contents.session_hand_over();
@@ -1481,14 +1512,14 @@ impl RelayPart {
         remote: &RemoteReaders,
         subscribers: &[ClusterNodeName],
     ) -> RunsToStart {
-        let unit = &self.0.unit;
+        let unit = &self.inner().unit;
         let relay = unit.relay();
         let by_reader = remote.by_reader();
         let mut runs = RunsToStart::default();
         // Outlives the lock below: dropping a stored batch may end a use of this part.
         let mut settled = Vec::new();
         {
-            let mut contents = self.0.contents.lock();
+            let mut contents = self.inner().contents.lock();
             if contents.held_unplaced.is_empty() || matches!(contents.ending, PartEnding::Ended(_))
             {
                 return runs;
@@ -1564,7 +1595,7 @@ impl RelayPart {
         place: &Option<Place>,
         runs: &mut RunsToStart,
     ) {
-        let unit = &self.0.unit;
+        let unit = &self.inner().unit;
         let relay = unit.relay();
         let mut readers = Vec::new();
         readers.extend(of_relay.readers());
@@ -1580,7 +1611,7 @@ impl RelayPart {
                 hand_over,
                 stored,
                 place,
-                &self.0.places,
+                &self.inner().places,
             );
         } else {
             for session in relay.subscriptions().sessions().values() {
@@ -1638,7 +1669,7 @@ impl RelayPart {
         place: &Option<Place>,
         runs: &mut RunsToStart,
     ) {
-        let unit = &self.0.unit;
+        let unit = &self.inner().unit;
         let mut elsewhere = BTreeMap::<&ClusterNodeName, ReassignedReaders<'_>>::new();
         let mut here = Vec::new();
         let mut lost_a_reader = false;
@@ -1712,7 +1743,7 @@ impl RelayPart {
     )]
     pub(super) fn take_idle_runs(&self) -> RunsToStart {
         let mut runs = RunsToStart::default();
-        let mut contents = self.0.contents.lock();
+        let mut contents = self.inner().contents.lock();
         for (target, queue) in &mut contents.forwarding {
             if !queue.running && !queue.items.is_empty() {
                 queue.running = true;
@@ -1772,7 +1803,7 @@ impl RelayPart {
         let mut waiting = Vec::new();
         let metrics;
         {
-            let mut contents = self.0.contents.lock();
+            let mut contents = self.inner().contents.lock();
             if sequence < contents.standing_sequence {
                 return;
             }
@@ -1802,7 +1833,9 @@ impl RelayPart {
         for slot in waiting {
             slot.cancellation().cancel();
         }
-        if remove_branch_metrics && let (Some(branch), Some(metrics)) = (&self.0.branch, metrics) {
+        if remove_branch_metrics
+            && let (Some(branch), Some(metrics)) = (&self.inner().branch, metrics)
+        {
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "retires a branch's relay metric series once when a partition table decision ends \
@@ -1810,7 +1843,7 @@ impl RelayPart {
                 metrics.owned.metrics.remove_relay_branch(
                     &metrics.owned.domain,
                     &metrics.owned.relay,
-                    self.0.unit.unit(),
+                    self.inner().unit.unit(),
                     metrics.owned.node.as_ref(),
                     RELAY_BUFFER_DIRECTION_CONCRETE,
                     branch.fingerprint,
@@ -1823,10 +1856,10 @@ impl RelayPart {
     /// Takes the part out of its branch, where nothing uses it any more.
     fn leave_branch(&self, retired: RetiredContents) {
         drop(retired);
-        let Some(branches) = self.0.unit.branches() else {
+        let Some(branches) = self.inner().unit.branches() else {
             return;
         };
-        match &self.0.branch {
+        match &self.inner().branch {
             Some(branch) => nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a part whose last use ended leaves its branch once",
@@ -1849,7 +1882,7 @@ impl RelayPart {
     )]
     pub(super) fn stop_taking(&self) {
         let waiting = {
-            let mut contents = self.0.contents.lock();
+            let mut contents = self.inner().contents.lock();
             match contents.ending {
                 PartEnding::Running => contents.ending = PartEnding::Stopping,
                 PartEnding::Stopping | PartEnding::Ended(_) => return,
@@ -1857,7 +1890,7 @@ impl RelayPart {
             contents.let_go_of_sessions_elsewhere()
         };
         // A sender the closed line sends away reads how the relay ends, so that is set before.
-        self.0.places.close();
+        self.inner().places.close();
         for slot in waiting {
             slot.cancellation().cancel();
         }
@@ -1879,7 +1912,7 @@ impl RelayPart {
         let sessions;
         let branch_readers;
         {
-            let mut contents = self.0.contents.lock();
+            let mut contents = self.inner().contents.lock();
             contents.ending = PartEnding::Ended(end);
             contents.metrics = None;
             forwarding = std::mem::take(&mut contents.forwarding);
@@ -1887,12 +1920,12 @@ impl RelayPart {
             sessions = std::mem::take(&mut contents.sessions);
             branch_readers = std::mem::take(&mut contents.branch_readers);
         }
-        self.0
+        self.inner()
             .unit
             .relay()
             .remove_held_unplaced(held_unplaced.len());
         // A sender the closed line sends away reads how the relay ended, so that is set before.
-        self.0.places.close();
+        self.inner().places.close();
         drop(sessions);
         branch_readers.end(end);
         for held in held_unplaced {

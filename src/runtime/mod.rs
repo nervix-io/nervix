@@ -709,7 +709,7 @@ use message_error_program::MessageErrorProgramScope;
 use nervix_connector::DomainOffsetPosition;
 pub(in crate::runtime) use nervix_models::IngestorMetadataDeclaration;
 use nervix_models::{DeduplicatorName, ReingestorName};
-pub(in crate::runtime) use node::{RuntimeInner, WeakRuntime};
+pub(in crate::runtime) use node::{RuntimeInner, RuntimeInnerHandle, WeakRuntime};
 use node_drop::NodeDrop;
 use planning::{
     ProcessorPlanBindingContext, bind_published_processor_plans,

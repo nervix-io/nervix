@@ -272,7 +272,7 @@ impl Runtime {
             );
         let memory_accounts = MemoryAccounts::of_node(executor.held_memory());
         Ok(Self {
-            inner: StdArc::new(RuntimeInner {
+            inner: RuntimeInnerHandle::new(RuntimeInner {
                 data_plane: settings.data_plane,
                 connector_host: settings.connector_host,
                 listener_accept_retry_delay,

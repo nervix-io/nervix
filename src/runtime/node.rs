@@ -18,20 +18,46 @@ use super::*;
 
 pub const DEFAULT_TEMP_DIR: &str = "/tmp";
 
+/// Type-erased handle to [`RuntimeInner`].
+///
+/// Erasing the pointee behind `dyn Any + Send + Sync` proves `RuntimeInner: Send + Sync` once at
+/// construction instead of re-traversing its full field graph at every `#[async_trait]` and
+/// auto-trait check across the crate.
+#[derive(Clone)]
+pub(in crate::runtime) struct RuntimeInnerHandle(StdArc<dyn std::any::Any + Send + Sync>);
+
+impl RuntimeInnerHandle {
+    pub(in crate::runtime) fn new(inner: RuntimeInner) -> Self {
+        let arc = StdArc::new(inner);
+        Self(arc)
+    }
+}
+
+impl std::ops::Deref for RuntimeInnerHandle {
+    type Target = RuntimeInner;
+
+    #[inline]
+    fn deref(&self) -> &RuntimeInner {
+        self.0
+            .downcast_ref::<RuntimeInner>()
+            .assured("RuntimeInnerHandle always holds RuntimeInner")
+    }
+}
+
 /// The handle every task, ingestor, emitter, and connector carries. It is one `Arc` over the
 /// node's state, so passing the runtime into a spawned task costs a single refcount rather than
 /// one per piece of state the node owns. It is the standard `Arc` because an owner the node's state
 /// itself holds refers back to it weakly, through a [`WeakRuntime`].
 #[derive(Clone)]
 pub struct Runtime {
-    pub(in crate::runtime) inner: StdArc<RuntimeInner>,
+    pub(in crate::runtime) inner: RuntimeInnerHandle,
 }
 
 impl Runtime {
     /// A handle to this runtime that does not keep the node's state alive.
     pub(in crate::runtime) fn downgrade(&self) -> WeakRuntime {
         WeakRuntime {
-            inner: StdArc::downgrade(&self.inner),
+            inner: StdArc::downgrade(&self.inner.0),
         }
     }
 }
@@ -41,13 +67,15 @@ impl Runtime {
 /// a strong handle there would be a cycle, and the node's state, its database included, would
 /// outlive the node.
 pub(in crate::runtime) struct WeakRuntime {
-    inner: StdWeak<RuntimeInner>,
+    inner: StdWeak<dyn std::any::Any + Send + Sync>,
 }
 
 impl WeakRuntime {
     /// The runtime, unless the node's state has ended.
     pub(in crate::runtime) fn upgrade(&self) -> Option<Runtime> {
-        self.inner.upgrade().map(|inner| Runtime { inner })
+        self.inner.upgrade().map(|inner| Runtime {
+            inner: RuntimeInnerHandle(inner),
+        })
     }
 }
 
