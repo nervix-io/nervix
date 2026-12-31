@@ -35,11 +35,12 @@ use nervix_interconnect::{
     PartitionTransitionRequest, PartitionTransitionResponse, RequestError, Transport,
 };
 use nervix_models::{
-    AckMode, ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
-    CreateSchema, DataPlaneSettings, DomainState, EntityGateTargets, Model, NodeSchedule,
-    NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerPartitionEpoch,
-    ParametrizerPartitions, ParseAsType, PartitionTransition, RelayName, ResolvedParametrization,
-    ResolvedParametrizerPartitions, ScheduledDomain, SchemaField,
+    AckMode, ClusterNodeIncarnation, ClusterSchedule, CreateParametrizer, CreateSchema,
+    DataPlaneSettings, DomainState, EntityGateTargets, GateOperation, Model, MoveId, MoveStep,
+    NodeSchedule, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipTransition,
+    ParametrizerPartitionEpoch, ParametrizerPartitions, ParseAsType, PartitionTransition,
+    RelayName, ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain,
+    SchemaField,
 };
 use nervix_primitives::{
     sync::{mpsc, oneshot},
@@ -54,7 +55,7 @@ use super::super::{
 };
 use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_interconnect},
-    registry::{EntitySwapExecution, OwnershipFingerprints, StateLeftBehind, SwapStopOrder},
+    registry::{EntitySwapExecution, StateLeftBehind, SwapStopOrder},
     runtime::{
         BranchTemplate, DomainExecution, EntityGateLease, ProcessorRuntimeContext,
         ProcessorUnitRead, RelayDispatchGate, RelayRecordBatch, RuntimeEnvironment,
@@ -341,7 +342,8 @@ struct PlannedMove {
     declaration: Declaration,
     /// The partition the move takes.
     moving: Unit,
-    coordination: CoordinationIdentity,
+    /// The step of the recorded move whose hold this node keeps for the move.
+    held_for: GateOperation,
     _directory: tempfile::TempDir,
 }
 
@@ -385,7 +387,12 @@ impl PlannedMove {
             runtime,
             declaration,
             moving,
-            coordination: CoordinationIdentity::new(named("node-1"), 11, 1),
+            held_for: GateOperation::Move(MoveStep {
+                id: MoveId::from_u128(11),
+                leader: named("node-1"),
+                term: 1,
+                recorded_at: 1,
+            }),
             _directory: directory,
         };
         planned.install(declaration.schedule(None)).await;
@@ -724,7 +731,7 @@ impl PlannedMove {
         let targets = EntityGateTargets::Units(vec![self.unit()]);
         self.runtime
             .engage_entity_gate_operation(
-                &self.coordination,
+                &self.held_for,
                 &domain("default"),
                 &[],
                 &targets,
@@ -739,11 +746,12 @@ impl PlannedMove {
         assert!(
             self.runtime
                 .entity_gate_operation_drain_status(
-                    &self.coordination,
+                    &self.held_for,
                     &domain("default"),
                     &[],
                     &targets,
                     EntityGatePurpose::OwnershipHandoff,
+                    nervix_interconnect::EntityDrainStep::Settle,
                 )
                 .expect("the node reports its hold")
                 .is_drained(),
@@ -755,16 +763,14 @@ impl PlannedMove {
     /// to. Returns what `node-2` will start from.
     async fn copy(&self) -> Registry {
         self.hold().await;
-        let base = OwnershipFingerprints::of(&self.declaration.schedule(None))
-            .expect("the installed schedule has ownership fingerprints")
-            .base(&self.unit());
         self.runtime
             .capture_selected_ownership_handoff_state(
-                &self.coordination,
+                self.held_for
+                    .move_step()
+                    .expect("the fixture holds the partition for a recorded move"),
                 &domain("default"),
                 &self.entity(),
                 self.moving,
-                base,
                 OwnershipHandoffSelection::Unit,
             )
             .await
@@ -791,7 +797,7 @@ impl PlannedMove {
     /// Ends the hold without a new schedule, as the node does when the move cannot be committed.
     async fn give_up(&self) {
         self.runtime
-            .release_entity_gate_operation(&self.coordination, &domain("default"))
+            .release_entity_gate_operation(&self.held_for, &domain("default"))
             .await
             .expect("the node ends its hold");
     }
@@ -1968,7 +1974,7 @@ async fn a_key_that_is_being_taken_over_when_the_copy_is_asked_for_is_in_it() {
         "the partition asks for the key and waits for its holder"
     );
     let mut copying = pin!(planned.runtime.copy_parametrizer_partition_for_move(
-        &planned.coordination,
+        &planned.held_for,
         &default,
         &entity,
         planned.moving,
@@ -2532,7 +2538,7 @@ async fn a_move_copies_no_owner_that_was_replaced_while_the_copy_waited() {
     let entity = planned.entity();
     let deciding = replaced.service.owner.lock().await;
     let mut copying = pin!(planned.runtime.copy_parametrizer_partition_for_move(
-        &planned.coordination,
+        &planned.held_for,
         &default,
         &entity,
         planned.moving,

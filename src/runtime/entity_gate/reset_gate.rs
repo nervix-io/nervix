@@ -62,7 +62,7 @@ impl Runtime {
         #[cfg(test)]
         let capacity = {
             let mut capacity = 0_usize;
-            for relay in operation.scope.relays.iter() {
+            for relay in operation.scope().relays.iter() {
                 let relay = DomainNodeRef::node_in(
                     unit.entity.domain.clone(),
                     ModelKind::Relay,

@@ -6237,6 +6237,12 @@ test-chaos-correctness-harness:
 test-chaos-alteration-handover:
     exec bash scripts/chaos/tests/alteration-handover-self-test.sh
 
+# Run the relocate-leader-loss option checks, its fixture generator, kill plan, schedule reading,
+# placement off the leader, window and round verdicts, and the shared harness's counter lifetimes,
+# declared observer gaps and observer restart without the other external harness checks.
+test-chaos-relocate-leader-loss:
+    exec bash scripts/chaos/tests/relocate-leader-loss-self-test.sh
+
 # Run the acknowledgements observations with only the required run tools on the PATH, and the setup
 # error of a wait that needs any other program, without the other external harness checks.
 test-chaos-acknowledgements:

@@ -117,7 +117,7 @@ impl RunningUnit {
         ScheduledNodeTask::checkpoint_via(
             &self.commands,
             UnitCheckpointPurpose::OwnershipHandoff {
-                coordination: coordination(),
+                coordination: nervix_models::GateOperation::Coordination(coordination()),
             },
         )
         .await
@@ -426,7 +426,7 @@ impl MovingWindowUnits {
             .assured("the monotonic clock represents two years ahead");
         self.runtime
             .engage_entity_gate_operation(
-                &coordination(),
+                &nervix_models::GateOperation::Coordination(coordination()),
                 &self.domain,
                 &[],
                 &EntityGateTargets::Units(vec![self.unit_ref(unit)]),
@@ -442,7 +442,7 @@ impl MovingWindowUnits {
             .runtime
             .entity_drain(&EntityDrainRequest {
                 coordination: coordination(),
-                gate: coordination(),
+                operation: nervix_models::GateOperation::Coordination(coordination()),
                 domain: self.domain.clone(),
                 step: EntityDrainStep::Settle,
             })
@@ -457,7 +457,10 @@ impl MovingWindowUnits {
 
     async fn lift_freeze(&self) {
         self.runtime
-            .release_entity_gate_operation(&coordination(), &self.domain)
+            .release_entity_gate_operation(
+                &nervix_models::GateOperation::Coordination(coordination()),
+                &self.domain,
+            )
             .await
             .assured("the runtime releases the unit hold");
     }

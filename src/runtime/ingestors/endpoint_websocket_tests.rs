@@ -241,8 +241,12 @@ impl WebsocketDomain {
     }
 
     /// Holds the ingestor as the statement that alters it does before it changes anything.
-    async fn hold(&self) -> CoordinationIdentity {
-        let hold = CoordinationIdentity::new(named("coordinator"), 1, 1);
+    async fn hold(&self) -> nervix_models::GateOperation {
+        let hold = nervix_models::GateOperation::Coordination(CoordinationIdentity::new(
+            named("coordinator"),
+            1,
+            1,
+        ));
         self.runtime
             .engage_entity_gate_operation(
                 &hold,
@@ -264,7 +268,7 @@ impl WebsocketDomain {
     }
 
     /// Ends `hold` on this node, as its deadline does.
-    async fn end_hold(&self, hold: &CoordinationIdentity) {
+    async fn end_hold(&self, hold: &nervix_models::GateOperation) {
         self.runtime
             .release_entity_gate_operation(hold, &self.domain)
             .await

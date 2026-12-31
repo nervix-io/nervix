@@ -43,15 +43,16 @@ impl Runtime {
         for entry in self.inner.entity_gate_holds.iter() {
             let hold = entry.value();
             let scope = hold.scope();
-            if scope.purpose != EntityGatePurpose::OwnershipHandoff || &scope.domain != domain {
+            if !scope.purpose.is_ownership_handoff() || &scope.domain != domain {
                 continue;
             }
             let held = scope.targets.entities();
             if held.iter().any(|node| graph_nodes.contains(node)) {
-                holds.push(hold.clone());
+                holds.push((entry.key().clone(), hold.clone()));
             }
         }
-        for hold in holds {
+        holds.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for (_, hold) in holds {
             nervix_primitives::task::consume_budget().await;
             hold.wait_until_let_go().await;
         }
@@ -88,10 +89,16 @@ impl Runtime {
         let Some(execution) = self.inner.executions.get(domain) else {
             return held;
         };
-        for entry in self.inner.entity_gate_holds.iter() {
-            let operation = entry.value();
+        let mut operations = self
+            .inner
+            .entity_gate_holds
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect::<Vec<_>>();
+        operations.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for (_, operation) in operations {
             let scope = operation.scope();
-            if scope.purpose != EntityGatePurpose::OwnershipHandoff
+            if !scope.purpose.is_ownership_handoff()
                 || &scope.domain != domain
                 || !operation.is_held()
                 || operation.has_ended()

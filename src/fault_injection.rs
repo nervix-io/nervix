@@ -100,11 +100,13 @@ mod live_targets;
 mod live_view_gap;
 #[cfg(test)]
 mod live_view_gap_tests;
+mod lost_handoff_copy;
 mod materialized_fetch_hold;
 mod materialized_reads;
 mod materialized_row_boundaries;
 mod membership_limit;
 mod model_publication;
+mod move_end;
 mod node_memory_answer;
 mod node_record_announcement;
 mod orphaned_domain_pause;
@@ -125,7 +127,6 @@ mod relay_reads;
 mod relay_slicing;
 mod room_fill;
 pub use relay_slicing::RelayCapabilityRefusal;
-mod proposal_barrier;
 pub(crate) mod relocation_commit;
 mod remote_acknowledgement_hold;
 pub use remote_acknowledgement_hold::RemoteAcknowledgementStep;
@@ -197,7 +198,7 @@ use live_view_gap::{LiveViewGap, LiveViewGapState};
 use materialized_reads::DelayedMaterializedReads;
 use model_publication::ModelPublicationRefusal;
 pub use model_publication::ModelPublicationRefusalKind;
-pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
+pub use ownership_handoff_commit::ObservedRecordedMoveApplications;
 pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
 use partition_observation::PartitionObservationFaults;
 use pause::TestPause;
@@ -357,7 +358,6 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next relocation commit, each keeping whether
     /// it was delivered.
     refused_relocation_commits: DashMap<DomainName, RelocationCommitRefusal, RandomState>,
-    proposal_barrier: proposal_barrier::ProposalBarrierFaults,
     partition_observation: PartitionObservationFaults,
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
@@ -524,13 +524,10 @@ struct FaultInjectionState {
     held_relay_reads: watch::Sender<relay_reads::HeldRelayReads>,
     /// The owner pauses one buffered batch before it acquires a dispatch permit and loads routes.
     owner_relay_fanout_pauses: DashMap<String, Arc<TestPause>, RandomState>,
-    /// The owner of one partition of one relay pauses its first buffered batch the same way, while
-    /// the owners of the relay's other partitions fan out as usual.
-    owner_relay_partition_fanout_pauses: DashMap<
-        relay_partition_fanout::OwnerRelayPartitionFanoutPauseKey,
-        Arc<TestPause>,
-        RandomState,
-    >,
+    /// The owner of one unit of one relay pauses its first buffered batch the same way, while the
+    /// owners of the relay's other units fan out as usual.
+    owner_relay_unit_fanout_pauses:
+        DashMap<relay_partition_fanout::OwnerRelayUnitFanoutPauseKey, Arc<TestPause>, RandomState>,
     /// The owner waits this long before it fans out each buffered batch of a domain's relays, so
     /// the rows its sources admitted reach their consumers slowly, as on a loaded node.
     owner_relay_fanout_delays: DashMap<String, Duration, RandomState>,
@@ -559,10 +556,14 @@ struct FaultInjectionState {
     /// response, reproducing an ambiguous prepare RPC outcome.
     ownership_handoff_prepare_response_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// What each observed node's ownership-handoff preparation reconciliations did.
-    ownership_handoff_reconciliations: ownership_handoff_commit::ObservedReconciliationsByNode,
+    recorded_move_applications: ownership_handoff_commit::ObservedMoveApplicationsByNode,
     ownership_handoff_release: watch::Sender<Option<ownership_handoff_release::ObservedRelease>>,
     /// Nodes that hold back the announcement of their record.
     held_node_record_announcements: node_record_announcement::HeldRecordAnnouncements,
+    /// Nodes that lose the next copy of a domain's state a planned move prepared on them.
+    lost_handoff_copies: lost_handoff_copy::LostHandoffCopies,
+    /// The refusals armed for the ends of each domain's recorded moves.
+    refused_move_ends: move_end::MoveEndRefusals,
     /// The largest membership a scenario lowered.
     lowered_membership: membership_limit::LoweredMembership,
     forced_recovery_pauses:
@@ -757,7 +758,6 @@ impl Default for FaultInjection {
                 handoff_engagement_transport_failures: DashMap::default(),
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
-                proposal_barrier: proposal_barrier::ProposalBarrierFaults::default(),
                 partition_observation: PartitionObservationFaults::default(),
                 refused_model_publications: DashMap::default(),
                 entity_drain: EntityDrainFaults::default(),
@@ -820,7 +820,7 @@ impl Default for FaultInjection {
                 room_fill_executors: DashMap::default(),
                 held_relay_reads: watch::channel(relay_reads::HeldRelayReads::default()).0,
                 owner_relay_fanout_pauses: DashMap::default(),
-                owner_relay_partition_fanout_pauses: DashMap::default(),
+                owner_relay_unit_fanout_pauses: DashMap::default(),
                 owner_relay_fanout_delays: DashMap::default(),
                 ownership_handoff_checkpoint_read_delays: DashMap::default(),
                 stop_delays: DashMap::default(),
@@ -831,9 +831,11 @@ impl Default for FaultInjection {
                 payload_decoding_holds: DashMap::default(),
                 ownership_handoff_preparation_pauses: DashMap::default(),
                 ownership_handoff_prepare_response_pauses: DashMap::default(),
-                ownership_handoff_reconciliations: Default::default(),
+                recorded_move_applications: Default::default(),
                 ownership_handoff_release: watch::channel(None).0,
                 held_node_record_announcements: Default::default(),
+                lost_handoff_copies: Default::default(),
+                refused_move_ends: Default::default(),
                 lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),

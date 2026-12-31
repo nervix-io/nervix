@@ -26,7 +26,7 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     AckMode, CheckpointLineage, CoordinationIdentity, DomainNodeRef, EntityGateTargets,
-    ParametrizerName, PartitionEpochNumber, ResolvedParametrizerPartitions,
+    GateOperation, ParametrizerName, PartitionEpochNumber, ResolvedParametrizerPartitions,
 };
 
 use super::*;
@@ -509,7 +509,7 @@ impl ChangedWindow {
             .assured("the monotonic clock represents the check's instants");
         self.node
             .engage_entity_gate_operation(
-                &coordination(),
+                &GateOperation::Coordination(coordination()),
                 &self.domain,
                 &[],
                 &EntityGateTargets::Units(vec![self.unit().clone()]),
@@ -525,7 +525,7 @@ impl ChangedWindow {
             .node
             .entity_drain(&EntityDrainRequest {
                 coordination: coordination(),
-                gate: coordination(),
+                operation: GateOperation::Coordination(coordination()),
                 domain: self.domain.clone(),
                 step: EntityDrainStep::Settle,
             })
@@ -542,7 +542,7 @@ impl ChangedWindow {
     async fn copy(&self) -> PersistedRuntimeStateEntry {
         let hand_over =
             OwnershipHandoffFreezeWatch::for_unit(&self.node, self.fixture.unit(&self.domain))
-                .begin_hand_over(&coordination())
+                .begin_hand_over(&GateOperation::Coordination(coordination()))
                 .assured("the check copies the window while its move freezes the unit");
         let (response, published) = oneshot::channel();
         self.branch()
@@ -574,9 +574,12 @@ impl ChangedWindow {
         let node = self.node.clone();
         let domain = self.domain.clone();
         async move {
-            node.release_entity_gate_operation(&coordination(), &domain)
-                .await
-                .assured("the node releases the hold it has, if it has one");
+            node.release_entity_gate_operation(
+                &GateOperation::Coordination(coordination()),
+                &domain,
+            )
+            .await
+            .assured("the node releases the hold it has, if it has one");
         }
     }
 

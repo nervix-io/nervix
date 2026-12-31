@@ -355,16 +355,12 @@ impl RuntimeRecordBatch {
         estimate.min(ArrowBodyCarriage::Relay(DataKind::Transfer).encoded_limit(executor))
     }
 
-    /// The most relay memory encoding this batch as one relay body takes, counted from its rows:
-    /// room of so many bytes always holds the whole body, unless the body is longer than the body
-    /// limit, which bounds this too. [`Self::arrow_ipc_estimate`] counts the buffers behind the rows
-    /// instead, which a slice shares with the batch it was cut from, and which hold nothing of the
-    /// body's framing. The count takes one step for each array, whatever the number of rows.
-    pub fn arrow_ipc_bound(&self, executor: &Executor) -> Result<u64, Report<ArrowBodyError>> {
+    /// The most memory encoding this batch as one Arrow IPC stream takes under `limit`, counted
+    /// from its rows and schema framing.
+    fn encoded_body_bound(&self, limit: u64) -> Result<u64, Report<ArrowBodyError>> {
         let layout = RowsLayout::of_batch(&self.batch).change_context(ArrowBodyError::Uncounted)?;
         // One writer writes both carriages, so a relay body frames its rows as a section does.
         let framing = Self::empty_snapshot_section_length(self.schema_ref())?;
-        let limit = ArrowBodyCarriage::Relay(DataKind::Transfer).encoded_limit(executor);
         let Some(body) = layout.body_bytes() else {
             return Ok(limit);
         };
@@ -372,6 +368,16 @@ impl RuntimeRecordBatch {
             Some(bound) => Ok(bound.min(limit)),
             None => Ok(limit),
         }
+    }
+
+    /// The most relay memory encoding this batch as one relay body takes, counted from its rows:
+    /// room of so many bytes always holds the whole body, unless the body is longer than the body
+    /// limit, which bounds this too. [`Self::arrow_ipc_estimate`] counts the buffers behind the rows
+    /// instead, which a slice shares with the batch it was cut from, and which hold nothing of the
+    /// body's framing. The count takes one step for each array, whatever the number of rows.
+    pub fn arrow_ipc_bound(&self, executor: &Executor) -> Result<u64, Report<ArrowBodyError>> {
+        let limit = ArrowBodyCarriage::Relay(DataKind::Transfer).encoded_limit(executor);
+        self.encoded_body_bound(limit)
     }
 
     /// Encode this batch into one relay body in `room`, relay memory its delivery already holds
@@ -549,15 +555,21 @@ impl RuntimeRecordBatch {
         carriage: ArrowBodyCarriage,
     ) -> Result<ChargedBytes, Report<ArrowBodyError>> {
         let limit = carriage.encoded_limit(executor);
-        // Charge what the columns already occupy, bounded by the body limit, before the writer
-        // allocates anything. It grows from there while the carriage's class can back it, and
-        // otherwise runs again under the charge it needs once the class has room for it.
-        let estimate: u64 = self.batch.get_array_memory_size().arch_into();
+        // Charge the rows' framing-aware IPC bound upfront so compact batches do not under-reserve
+        // and force a second admission grant while writing the schema and record-batch headers.
+        // Fall back to column buffer memory only for types `RowsLayout` does not cover.
+        let initial = match self.encoded_body_bound(limit) {
+            Ok(bound) => bound,
+            Err(_) => {
+                let estimate: u64 = self.batch.get_array_memory_size().arch_into();
+                estimate.min(limit)
+            }
+        };
         executor
             .run_growing(
                 carriage.form(),
                 carriage.charge(executor),
-                estimate.min(limit),
+                initial,
                 self.batch.clone(),
                 move |batch, charge, cancellation| {
                     if let Err(cancelled) = cancellation.check() {

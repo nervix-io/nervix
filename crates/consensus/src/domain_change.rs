@@ -21,8 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use error_stack::Report;
 use nervix_models::{
     ChangeDependencies, ClusterNodeIncarnation, ClusterNodeName, ClusterParameterRecord,
-    CommittedNodeRecord, DomainName, DomainPlacement, DomainSchedule, DomainState, DomainStatus,
-    DomainWrites, EntityLabels, HostnameClaim, ModelKind, ModelsWrite, NodeRef, NodeUnitRef,
+    CommandExecutionReference, CommittedNodeRecord, DomainName, DomainPlacement, DomainSchedule,
+    DomainState, DomainStatus, DomainWrites, EndedMove, EndedMoveUnit, EntityLabels, HostnameClaim,
+    ModelKind, ModelsWrite, MoveConclusion, MoveId, MovePhase, MoveWrite, NodeRef, NodeUnitRef,
     PlacementGroup, RecordGeneration, ResourceName, ScheduledDomain, ScheduledNode, UnitWrite,
     VhostName,
 };
@@ -165,6 +166,16 @@ impl DomainPlanningInputs {
                 UnitWrite::Remove => {
                     self.generations.units.remove(unit);
                 }
+            }
+        }
+        // A unit whose move the change writes takes its next generation once, with its placement
+        // when the change places it too.
+        for unit in writes.moves.keys() {
+            if writes.units.contains_key(unit) {
+                continue;
+            }
+            if let Some(generation) = self.generations.units.get_mut(unit) {
+                *generation = generation.next();
             }
         }
         self
@@ -372,6 +383,12 @@ pub enum DomainReadConflict {
     },
 }
 
+/// What one move a change ends leaves the command that asked for it.
+struct EndedOrigin {
+    origin: CommandExecutionReference,
+    ended: EndedMove,
+}
+
 /// One change of a domain's schedule: what it depends on and what it writes.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
@@ -393,11 +410,31 @@ impl DomainChange {
             ModelsWrite::Keep | ModelsWrite::Replace(_) => false,
         }
     }
+
+    /// Whether the change only records the beginning of planned moves, without changing Models,
+    /// unit placements or ending any move. Recording a move's beginning alters nothing the runtime
+    /// installs or discards, so it notifies move observers without advancing `runtime_revision`.
+    pub(crate) fn records_move_begin_only(&self) -> bool {
+        matches!(self.writes.models, ModelsWrite::Keep)
+            && self.writes.units.is_empty()
+            && !self.writes.moves.is_empty()
+            && self
+                .writes
+                .moves
+                .values()
+                .all(|write| matches!(write, MoveWrite::Begin(_)))
+    }
 }
 
 impl DomainReads {
     pub fn domain(&self) -> &DomainName {
         &self.domain
+    }
+
+    /// The generation at which the change read the record of `unit`, absent for a unit it did not
+    /// read.
+    pub fn unit_generation(&self, unit: &NodeUnitRef) -> Option<RecordGeneration> {
+        self.units.get(unit).copied()
     }
 
     pub fn state(&self) -> Option<&DomainState> {
@@ -436,6 +473,16 @@ impl DomainReads {
             state.status = DomainStatus::Paused;
         }
         self
+    }
+
+    /// Updates a gate-only run read from live to lost for `node`, which left before holding the
+    /// gate and is not a node the change places units on or moves them from. Keeping the same run
+    /// identity with `lost = true` accepts the commit while that run stays lost and still refuses
+    /// it if `node` restarts, its loss is withdrawn, or it leaves cluster membership.
+    pub fn record_run_lost(&mut self, node: &ClusterNodeName) {
+        if let Some(reading) = self.runs.get_mut(node) {
+            reading.lost = true;
+        }
     }
 
     /// The first input `current` holds otherwise than these reads found it.
@@ -782,6 +829,19 @@ impl DomainPlanningInputs {
         reads
     }
 
+    /// The step of recorded moves that makes `writes`, which reads the domain and exactly the units
+    /// it writes: an end, or what a switched move's state became, depends on nothing else.
+    pub fn move_step_change(&self, writes: DomainWrites) -> DomainChange {
+        let written = writes.units.keys().chain(writes.moves.keys());
+        DomainChange {
+            reads: DomainReads {
+                units: self.read_generations(written),
+                ..self.domain_reads()
+            },
+            writes,
+        }
+    }
+
     /// The change that gives the domain the Models and the placement of `after`, planned from
     /// everything [`Self::placement_change`] reads and from the domain's resources.
     pub fn model_change(&self, after: Option<&ScheduledDomain>) -> DomainChange {
@@ -990,7 +1050,8 @@ impl StateMachineData {
             let cause = conflict.current_context().clone();
             return Err(conflict.change_context(ConsensusConflict::DomainReads { cause }));
         }
-        for unit in change.writes.units.keys() {
+        let written = change.writes.units.keys().chain(change.writes.moves.keys());
+        for unit in written {
             if !change.reads.units.contains_key(unit) && self.schedule.unit(domain, unit).is_some()
             {
                 return Err(Report::new(ConsensusConflict::DomainReads {
@@ -1025,6 +1086,46 @@ impl StateMachineData {
         }
     }
 
+    /// Why `change` cannot be a step of recorded moves, or nothing when it can. A step writes no
+    /// Models and begins or switches no move. It ends moves, and it may write a unit only while the
+    /// unit's record holds a switched move, to record what became of the move's state: the write
+    /// keeps the unit where the move placed it, under the move's transition.
+    pub(super) fn move_step_refusal(&self, change: &DomainChange) -> Option<ConsensusConflict> {
+        let refusal = || ConsensusConflict::DomainWrites {
+            cause: crate::schedule_records::DomainWriteError::NotAMoveStep {
+                domain: change.domain().clone(),
+            },
+        };
+        let writes = &change.writes;
+        if !matches!(writes.models, ModelsWrite::Keep) {
+            return Some(refusal());
+        }
+        let begins_or_switches = writes
+            .moves
+            .values()
+            .any(|write| !matches!(write, MoveWrite::End { .. }));
+        if begins_or_switches {
+            return Some(refusal());
+        }
+        for (unit, write) in &writes.units {
+            let UnitWrite::Place(placed) = write else {
+                return Some(refusal());
+            };
+            let Some(record) = self.schedule.unit(change.domain(), unit) else {
+                return Some(refusal());
+            };
+            let switched = record.moving.as_ref().is_some_and(|recorded| {
+                recorded.phase == MovePhase::Switched
+                    && recorded.unit_move.places_on_destination(placed)
+                    && placed.assigned_nodes == record.actual.assigned_nodes
+            });
+            if !switched {
+                return Some(refusal());
+            }
+        }
+        None
+    }
+
     /// The first hostname `change` gives the vhosts of its domain while a vhost of another domain
     /// serves it. A hostname the domain served before is no claim, and a change that writes no vhost
     /// reads no other domain.
@@ -1044,13 +1145,67 @@ impl StateMachineData {
             .first_claim(before, vhosts_of(after))
     }
 
-    /// Makes `change`, or none of it.
+    /// Makes `change`, or none of it. Every move it ends leaves what it moved to the command that
+    /// asked for it, while that command applies.
     pub(super) fn apply_domain_change(
         &mut self,
         change: &DomainChange,
     ) -> error_stack::Result<(), ConsensusConflict> {
+        let ended = self.moves_ended_by(change);
         self.schedule = self.changed_schedule(change)?;
+        for EndedOrigin { origin, ended } in ended {
+            self.command_executions.record_ended_move(&origin, ended);
+        }
         Ok(())
+    }
+
+    /// What every move `change` ends leaves the command that asked for it, read from the records
+    /// before the change: whether the move had switched, and where each of its units runs.
+    fn moves_ended_by(&self, change: &DomainChange) -> Vec<EndedOrigin> {
+        let domain = change.domain();
+        let mut ended: BTreeMap<MoveId, EndedOrigin> = BTreeMap::new();
+        for (unit, write) in &change.writes.moves {
+            let MoveWrite::End { id, .. } = write else {
+                continue;
+            };
+            let Some(record) = self.schedule.unit(domain, unit) else {
+                continue;
+            };
+            let Some(recorded) = &record.moving else {
+                continue;
+            };
+            let Some(origin) = &recorded.unit_move.origin else {
+                continue;
+            };
+            if recorded.unit_move.id != *id {
+                continue;
+            }
+            let conclusion = match recorded.phase {
+                MovePhase::Switched => MoveConclusion::Switched,
+                MovePhase::Preparing => MoveConclusion::NotSwitched,
+            };
+            let moved = EndedMoveUnit {
+                unit: unit.clone(),
+                node: record.actual.primary_node.clone(),
+            };
+            match ended.get_mut(id) {
+                Some(entry) => entry.ended.units.push(moved),
+                None => {
+                    ended.insert(
+                        *id,
+                        EndedOrigin {
+                            origin: origin.clone(),
+                            ended: EndedMove {
+                                id: *id,
+                                conclusion,
+                                units: vec![moved],
+                            },
+                        },
+                    );
+                }
+            }
+        }
+        ended.into_values().collect()
     }
 
     /// Leaves `domain` scheduled as `after`, as a change that read the current state would.

@@ -823,7 +823,7 @@ pub(super) fn apply_test_domain_status(
 pub(super) struct TestUnitFreeze {
     state: Arc<OwnershipHandoffFreezeState>,
     watch: OwnershipHandoffFreezeWatch,
-    holder: nervix_models::CoordinationIdentity,
+    holder: nervix_models::GateOperation,
 }
 
 impl TestUnitFreeze {
@@ -835,7 +835,9 @@ impl TestUnitFreeze {
             .entry(unit)
             .or_default()
             .clone();
-        let holder = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+        let holder = nervix_models::GateOperation::Coordination(
+            nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1),
+        );
         state.insert(holder.clone());
         Self {
             state,
@@ -1862,7 +1864,7 @@ fn install_test_execution(
 /// A planned move that has frozen the unit it moves, as a move does before it captures the unit's
 /// state for the next owner.
 pub(super) struct FreezingMove {
-    coordination: CoordinationIdentity,
+    coordination: nervix_models::GateOperation,
     freeze: Arc<OwnershipHandoffFreezeState>,
     watch: OwnershipHandoffFreezeWatch,
 }
@@ -1880,7 +1882,11 @@ impl FreezingMove {
         unit: &DomainNodeUnitRef,
         relays: &[RelayName],
     ) -> Option<Self> {
-        let coordination = CoordinationIdentity::new(named("coordinator"), 1, 1);
+        let coordination = nervix_models::GateOperation::Coordination(CoordinationIdentity::new(
+            named("coordinator"),
+            1,
+            1,
+        ));
         let member = NodeUnitRef::new(unit.entity.node.clone(), unit.unit);
         let drained = runtime.freeze_drained_ownership_handoff(
             &coordination,
@@ -1949,6 +1955,7 @@ pub(super) fn schedule_parametrizer(runtime: &Runtime, domain: &DomainName) {
 }
 
 /// What a handoff of the single unit of `node` is planned against while `scheduled` is committed.
+#[cfg(all(not(feature = "loom"), not(feature = "shuttle")))]
 pub(super) fn single_unit_base(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
     crate::registry::OwnershipFingerprints::of(scheduled)
         .assured("the fixture schedule has ownership fingerprints")

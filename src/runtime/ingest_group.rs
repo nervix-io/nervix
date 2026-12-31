@@ -300,11 +300,9 @@ impl RequestIntake {
         &self,
         runtime: &Runtime,
         metadata: Arc<IngestMetadataProjection>,
-        row_bound: usize,
     ) -> IngestRouteCollector {
         IngestRouteCollector::new(
             metadata,
-            row_bound,
             self.metrics.clone(),
             runtime.inner.data_plane.ingest_group_idle_flush(),
         )
@@ -492,8 +490,6 @@ pub(super) struct IngestGroupRows {
 pub(super) struct PendingIngestGroup {
     /// Which declared metadata fields the ingestor's programs read, so its builders build those.
     pub(super) projection: Arc<IngestMetadataProjection>,
-    /// The number of rows the group is expected to reach, used to size its builders.
-    pub(super) row_bound: usize,
     pub(super) records: Option<RuntimeRecordBatchBuilder>,
     decoder: JsonDecoder,
     pub(super) metadata: Option<IngestMetadataBuilders>,
@@ -540,10 +536,9 @@ impl IngestHeld {
 }
 
 impl PendingIngestGroup {
-    pub(super) fn new(projection: Arc<IngestMetadataProjection>, row_bound: usize) -> Self {
+    pub(super) fn new(projection: Arc<IngestMetadataProjection>) -> Self {
         Self {
             projection,
-            row_bound,
             records: None,
             decoder: JsonDecoder::default(),
             metadata: None,
@@ -572,11 +567,11 @@ impl PendingIngestGroup {
         held.resize(bytes);
     }
 
-    /// The group's record builder, opened for `codec`'s schema with the group's first message.
+    /// The group's record builder, opened empty for `codec`'s schema with the group's first
+    /// message so memory grows only as rows arrive.
     fn records(&mut self, codec: &CompiledCodec) -> &mut RuntimeRecordBatchBuilder {
-        let row_bound = self.row_bound;
         self.records
-            .get_or_insert_with(|| codec.schema().batch_builder(row_bound))
+            .get_or_insert_with(|| codec.schema().growing_batch_builder())
     }
 
     /// Drops the record builder once a failed payload left it without any row, so the rows a
@@ -595,10 +590,9 @@ impl PendingIngestGroup {
         codec: &CompiledCodec,
         payload: &[u8],
     ) -> error_stack::Result<(), CodecError> {
-        let row_bound = self.row_bound;
         let records = self
             .records
-            .get_or_insert_with(|| codec.schema().batch_builder(row_bound));
+            .get_or_insert_with(|| codec.schema().growing_batch_builder());
         let decoded = decode_with_codec(codec, payload, &mut self.decoder, records);
         if decoded.is_err() {
             self.drop_empty_records();
@@ -688,10 +682,7 @@ impl PendingIngestGroup {
             return Ok(());
         }
         if self.metadata.is_none() {
-            self.metadata = Some(IngestMetadataBuilders::new(
-                self.projection.clone(),
-                self.row_bound,
-            ));
+            self.metadata = Some(IngestMetadataBuilders::growing(self.projection.clone()));
         }
         let builders = self
             .metadata
@@ -885,8 +876,6 @@ pub(super) struct IngestorMessageError<'a> {
 /// opens builds the same columns.
 pub(super) struct IngestRouteCollector {
     pub(super) projection: Arc<IngestMetadataProjection>,
-    /// The number of rows a group is expected to reach, used to size its metadata builders.
-    pub(super) row_bound: usize,
     pub(super) context: Option<IngestGroupContext>,
     metrics: MessageMetricsHandle,
     routing: Option<DomainRoutingCache>,
@@ -913,22 +902,17 @@ pub(super) struct IngestRouteCollector {
 }
 
 impl IngestRouteCollector {
-    /// Opens a collector whose groups build the metadata columns `projection` reads and close at
-    /// `row_bound` rows.
-    ///
-    /// Ingestors that flush one group per message or per poll pass their own bound so a
-    /// short group does not size its builders for a streaming one.
+    /// Opens a collector whose groups build the metadata columns `projection` reads and grow their
+    /// record and metadata builders as rows arrive.
     pub(super) fn new(
         projection: Arc<IngestMetadataProjection>,
-        row_bound: usize,
         metrics: MessageMetricsHandle,
         idle_flush: Duration,
     ) -> Self {
         Self {
             idle_flush,
-            pending: PendingIngestGroup::new(projection.clone(), row_bound),
+            pending: PendingIngestGroup::new(projection.clone()),
             projection,
-            row_bound,
             context: None,
             metrics,
             routing: None,
@@ -946,7 +930,7 @@ impl IngestRouteCollector {
         let held = IngestHeld::of(executor);
         let pending = std::mem::replace(
             &mut self.pending,
-            PendingIngestGroup::new(self.projection.clone(), self.row_bound),
+            PendingIngestGroup::new(self.projection.clone()),
         );
         self.pending = pending.held_in(Some(&held));
         self.held = Some(held);
@@ -1077,8 +1061,7 @@ impl IngestRouteCollector {
         );
         let pending = std::mem::replace(
             &mut self.pending,
-            PendingIngestGroup::new(self.projection.clone(), self.row_bound)
-                .held_in(self.held.as_ref()),
+            PendingIngestGroup::new(self.projection.clone()).held_in(self.held.as_ref()),
         );
         Ok(Some((context, pending.into_rows()?)))
     }
@@ -2538,7 +2521,7 @@ impl RequestIntake {
             ingest_metadata,
             acks,
         };
-        let mut collector = self.collector(runtime, IngestMetadataProjection::none(), row_count);
+        let mut collector = self.collector(runtime, IngestMetadataProjection::none());
         let domain = &self.context.domain;
         let routing = collector.routing_snapshot(runtime, domain).change_context(
             IngestGroupError::Routing {

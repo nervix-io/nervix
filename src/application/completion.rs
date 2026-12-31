@@ -60,8 +60,9 @@ use observation::{
 #[cfg(test)]
 pub(in crate::application) use progress::record_authoritative_progress;
 pub(in crate::application) use progress::{
-    ApplicationProgressState, RunsWithoutGraphs, register_application_progress_report_handler,
-    spawn_application_progress_reporting, spawn_authoritative_progress_recording,
+    ApplicationProgressObserver, ApplicationProgressState, RunsWithoutGraphs,
+    register_application_progress_report_handler, spawn_application_progress_reporting,
+    spawn_authoritative_progress_recording,
 };
 pub(in crate::application) use rounds::{CompletionRounds, FirstRound, Round, Rounds};
 

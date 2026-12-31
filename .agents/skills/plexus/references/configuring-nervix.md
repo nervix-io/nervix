@@ -1034,7 +1034,10 @@ Choose checks relevant to the configured graph:
 - `SHOW CLUSTER STATUS;` checks cluster topology before diagnosing a graph as unavailable. Follow
   [the membership status contract](https://docs.nervix.io/consensus-storage-and-replication.html#follower-catch-up-and-learner-promotion)
   when deciding whether an observed voter list has converged; a joint configuration's union is
-  insufficient.
+  insufficient. A `[schedule]` row with `move=<id> move_kind=planned move_phase=…` names a recorded
+  move that is still running; read
+  [The Record Of A Move](../../../../docs/src/control-plane.md#the-record-of-a-move) before treating
+  its held traffic or its `state_recovery=reset` as a fault.
 - Its `[graphs]` section says which revision's graphs the answering node has loaded.
   `loaded_revision=none` means that this node runs no graph, for example after an upgrade to a
   version that refuses a stored one; `[warnings]` then names the domain and the reason. Ask the node

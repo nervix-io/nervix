@@ -50,6 +50,8 @@ Usage:
   just chaos run slow-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-result --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run cbor-decimal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run relocate-leader-loss --image IMAGE [--seed N] [--outage-seconds N]
+      [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run drained-expiry --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -149,6 +151,8 @@ Run `just chaos run stopped-intake --help` for the symptoms an expected failure 
 Run `just chaos run drained-expiry --help` for the symptoms an expected failure can name.
 Run `just chaos run stopped-poll --help` for the symptoms an expected failure can name.
 Run `just chaos run key-failures --help` for the symptoms an expected failure can name.
+Run `just chaos run relocate-leader-loss --help` for its seed, its rounds and the symptoms an expected
+failure can name.
 Run `just chaos run credential-renewal --help` for the symptoms an expected failure can name.
 Run `just chaos suite --help` for the smoke and soak suites that CI runs.
 
@@ -328,6 +332,13 @@ window-result  A failed window calculation beside a good result, with exact outp
 cbor-decimal   A CBOR payment and its float readings cross a Kafka relay unchanged
 inferencer-errors  Good and invalid model inputs from two Kafka sources on three nodes.
                    Both score destinations and the inferencer's own error ledger are exact.
+relocate-leader-loss  A deduplicator and a window processor relocated between two followers,
+                      round after round, while bursts from an acknowledged and an unacknowledged
+                      Kafka source are in motion and the leader that executes each move is killed at
+                      a seeded point of it, judged strictly: every record exactly once, every record
+                      named once by the window results, no negative acknowledgement, no error event,
+                      and every RELOCATE answered once with an answer that matches where its units
+                      ended (three-node)
 state-defaults  Readings from an acknowledged and an unacknowledged Kafka source that take the
                 defaults two junctions declare for a materialized state: numbers that fill U8 and F32
                 fields, and unreadable text that leaves a null, judged strictly: both results of
@@ -661,7 +672,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | binding-rate-limit-pause | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | rate-limit-pause | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | full-staging | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | relay-holds | traded-keys | new-keys | late-switch | failed-swap | grown-topic | grown-topic-timers | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | wasm-change-before-failover | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | binding-rate-limit-pause | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | rate-limit-pause | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | relocate-leader-loss | moved-branch | full-staging | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | relay-holds | traded-keys | new-keys | late-switch | failed-swap | grown-topic | grown-topic-timers | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | wasm-change-before-failover | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog | snowflake-appends | elasticsearch-rollover)

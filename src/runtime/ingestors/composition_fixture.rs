@@ -538,7 +538,11 @@ impl ComposingNode {
         let hold = UnitHold {
             runtime: self.runtime.clone(),
             domain: self.domain.clone(),
-            coordination: CoordinationIdentity::new(named("coordinator"), 1, 1),
+            held_for: GateOperation::Coordination(CoordinationIdentity::new(
+                named("coordinator"),
+                1,
+                1,
+            )),
         };
         let deadline = Instant::now()
             .checked_add(period)
@@ -546,7 +550,7 @@ impl ComposingNode {
         let held = self
             .runtime
             .engage_entity_gate_operation(
-                &hold.coordination,
+                &hold.held_for,
                 &hold.domain,
                 &[],
                 &EntityGateTargets::Units(vec![NodeUnitRef::new(unit.entity.node, unit.unit)]),
@@ -828,7 +832,7 @@ impl ComposingNode {
 pub(super) struct UnitHold {
     runtime: Runtime,
     domain: DomainName,
-    coordination: CoordinationIdentity,
+    held_for: GateOperation,
 }
 
 impl UnitHold {
@@ -836,7 +840,7 @@ impl UnitHold {
     pub(super) async fn end(self) {
         let ended = self
             .runtime
-            .release_entity_gate_operation(&self.coordination, &self.domain)
+            .release_entity_gate_operation(&self.held_for, &self.domain)
             .await;
         if let Err(report) = ended {
             panic!("the node ends the hold: {report:#}");

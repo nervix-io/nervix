@@ -122,7 +122,7 @@ async fn codec_request(runtime: &Runtime, binding: &EndpointIngestBinding) -> Ac
     let body_size = NoIngestMetadata(payload.len());
     let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &body_size);
     let (root, completion) = intake.context.handles.tracked_root();
-    let mut collector = intake.collector(runtime, intake.context.output_routes.metadata.clone(), 1);
+    let mut collector = intake.collector(runtime, intake.context.output_routes.metadata.clone());
     let mut decoding = BatchDecoding::new(
         &graph.codec,
         [BatchPayload::Lent(&payload)],

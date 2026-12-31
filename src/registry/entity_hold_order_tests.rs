@@ -1789,6 +1789,79 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
     }
 }
 
+/// A planned move keeps one hold, which grows phase by phase: each scope holds every relay and unit
+/// of the phases up to it and drains as its phase does, and the last is the move's whole hold,
+/// which drains as the whole hold does.
+#[test]
+fn a_growing_hold_adds_each_phase_to_the_ones_before_it_and_ends_with_the_whole_hold() {
+    let first = node(ModelKind::Junction, "first");
+    let second = node(ModelKind::Junction, "second");
+    let third = node(ModelKind::Junction, "third");
+    let mut relays_only = move_phase(&["middle"], std::slice::from_ref(&second));
+    relays_only.drain = EntityHoldDrain::RelaysEmptied;
+    let order = EntityHoldOrder::of_phases(
+        vec![move_phase(&[], std::slice::from_ref(&first)), relays_only],
+        EntityHoldDrain::EmptiedOnceHandedOn,
+    );
+    let whole = EntityGateTargets::Units(single_units(&[
+        third.clone(),
+        second.clone(),
+        first.clone(),
+    ]));
+
+    let scopes = order.growing_scopes(&relays(&["result", "middle"]), &whole);
+
+    let mut second_scope = move_phase(&["middle"], &[first.clone(), second.clone()]);
+    second_scope.drain = EntityHoldDrain::RelaysEmptied;
+    let mut whole_scope = move_phase(&["middle", "result"], &[first.clone(), second, third]);
+    whole_scope.drain = EntityHoldDrain::EmptiedOnceHandedOn;
+    assert_eq!(
+        scopes,
+        vec![
+            move_phase(&[], std::slice::from_ref(&first)),
+            second_scope,
+            whole_scope,
+        ]
+    );
+}
+
+/// A scope that adds nothing to the one before it is not a step of its own: when the last phase
+/// already holds everything, the whole hold follows it with nothing to add.
+#[test]
+fn a_growing_hold_leaves_out_a_scope_that_adds_nothing() {
+    let first = node(ModelKind::Junction, "first");
+    let second = node(ModelKind::Junction, "second");
+    let order = EntityHoldOrder::of_phases(
+        vec![
+            move_phase(&[], std::slice::from_ref(&first)),
+            move_phase(&["middle"], std::slice::from_ref(&second)),
+        ],
+        EntityHoldDrain::Emptied,
+    );
+    let whole = EntityGateTargets::Units(single_units(&[second.clone(), first.clone()]));
+
+    let scopes = order.growing_scopes(&relays(&["middle"]), &whole);
+
+    assert_eq!(
+        scopes,
+        vec![
+            move_phase(&[], std::slice::from_ref(&first)),
+            move_phase(&["middle"], &[first, second]),
+        ]
+    );
+
+    let unordered = EntityHoldOrder::default().growing_scopes(&relays(&["middle"]), &whole);
+    assert_eq!(
+        unordered,
+        vec![EntityHoldPhase {
+            relays: relays(&["middle"]),
+            targets: whole.normalized(),
+            drain: EntityHoldDrain::Emptied,
+        }],
+        "a hold without phases takes on its whole scope at once"
+    );
+}
+
 /// A partitioned graph without a loop (with 2 or 3 partitions, partitioned junctions — some with
 /// error arms — generators, and cross-partition reingestors) in which individual units are chosen
 /// independently to move or stay and placed on any of three cluster nodes.

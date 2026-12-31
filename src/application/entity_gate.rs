@@ -26,7 +26,6 @@ use arch_into::ArchInto;
 use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use meticulous::OptionExt as _;
-use nervix_consensus::LeaderTenure;
 use nervix_interconnect::{
     DomainDrainStatusEnvelope, DomainRestEnvelope, EmitterPublishingDrainStateEnvelope,
     EmitterPublishingDrainStatusEnvelope, EntityDrainRequest, EntityDrainStatusEnvelope,
@@ -36,8 +35,8 @@ use nervix_interconnect::{
     ExchangeDeadline, RemoteOperationFailure, RemoteOperationSubject, RequestError, RetryEnd,
 };
 use nervix_models::{
-    ClusterNodeName, CoordinationIdentity, DomainName, EntityGateTargets, PauseRequirement,
-    QuiesceSubgraph, RelayName, UnitKind,
+    ClusterNodeName, CoordinationIdentity, DomainName, EntityGateTargets, GateOperation, MoveStep,
+    PauseRequirement, QuiesceSubgraph, RelayName, UnitKind,
 };
 use nervix_primitives::{
     sync::{CancellationToken, watch},
@@ -45,7 +44,6 @@ use nervix_primitives::{
 };
 use tracing::{debug, warn};
 
-use self::move_settlement::ProposingNode;
 use super::{
     AppError,
     domain_lifecycle::DomainAlterError,
@@ -65,7 +63,6 @@ use crate::{
 
 mod drain_exchange;
 mod hold_endings;
-mod move_settlement;
 mod record_delivery;
 pub(super) use drain_exchange::{
     AskAgain, AskedDrain, AskedPeer, DrainAskError, DrainPeers, UnansweredDrain,
@@ -96,8 +93,11 @@ pub(in crate::application) enum EntityGateControlError {
     LocalRelease { domain: DomainName },
     #[error("server stopped while releasing entity gates in domain '{domain}'")]
     ReleaseInterrupted { domain: DomainName },
-    #[error("failed to record the barrier that follows what this node proposed")]
-    ProposalBarrier,
+    #[error(
+        "the holds of a recorded move in domain '{domain}' end by the move's record, not by a \
+         release"
+    )]
+    EndsByRecord { domain: DomainName },
 }
 
 /// What a paused domain's drain still waited for when its ceiling passed.
@@ -269,35 +269,9 @@ fn emitter_publishing_drain_status_envelope(
     }
 }
 
-/// What is known of the planned move a cluster gate was engaged for, which its participants end
-/// their holds by.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::application) enum HoldSettlement {
-    /// No schedule depends on the hold: none was proposed under it, or the proposed one was
-    /// refused. Each participant ends its hold as soon as it is released.
-    Unproposed,
-    /// A schedule that moves what the hold keeps was proposed under this leadership and may still
-    /// be recorded, so no participant may end its hold yet.
-    Proposed(LeaderTenure),
-    /// What became of the move is settled at this revision. Each participant ends its hold once it
-    /// has applied the revision and runs the held units where the committed schedule places them.
-    SettledAt(u64),
-}
-
-impl HoldSettlement {
-    /// What a release of the gate's holds follows, or nothing while its move may still be recorded.
-    const fn release(&self) -> Option<HoldRelease> {
-        match self {
-            Self::Unproposed => Some(HoldRelease::AtOnce),
-            Self::Proposed(_) => None,
-            Self::SettledAt(revision) => Some(HoldRelease::SettledAt(*revision)),
-        }
-    }
-}
-
 /// What a participant's release of its hold follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HoldRelease {
+pub(in crate::application) enum HoldRelease {
     /// Nothing: the hold ends as soon as it is released.
     AtOnce,
     /// The revision what became of the hold's planned move is settled at.
@@ -314,19 +288,37 @@ impl HoldRelease {
     }
 }
 
+/// Why a node holds an entity gate, as the leader names it to the node.
+fn engagement_reason(purpose: EntityGatePurpose) -> &'static str {
+    match purpose {
+        EntityGatePurpose::ModelAlteration => "leader-orchestrated entity alteration",
+        EntityGatePurpose::PartitionChange => "leader-orchestrated partition count change",
+        EntityGatePurpose::OwnershipHandoff => "leader-orchestrated ownership handoff",
+        EntityGatePurpose::IngestorLayoutChange => "leader-orchestrated ingestor layout change",
+        EntityGatePurpose::DepartingIngestorUnits => "leader-orchestrated departing ingestor drain",
+        EntityGatePurpose::WasmStateReset(_) => "leader-orchestrated WASM guest-state reset",
+    }
+}
+
 pub(in crate::application) struct ClusterEntityGate {
-    pub(in crate::application) coordination: CoordinationIdentity,
+    /// What the gate's holds are kept for.
+    pub(in crate::application) held_for: GateOperation,
     pub(in crate::application) domain: DomainName,
     /// Nodes whose gate engagement was attempted and not yet released. Membership decides both
     /// what still needs releasing and what a repeated attempt must not duplicate, so this is a set.
     nodes: BTreeSet<ClusterNodeName>,
+    /// Non-required participants omitted from the hold because their recorded run was lost or they
+    /// left the live set before engaging.
+    skipped_lost: BTreeSet<ClusterNodeName>,
     purpose: EntityGatePurpose,
+    /// What a release of the gate's holds follows, or nothing while the holds of a recorded move
+    /// end by the move's record: each participant ends its hold once it applies the move's end.
+    release: Option<HoldRelease>,
     /// When the gate has drained.
     drain: EntityHoldDrain,
     /// Where the records the gate's ingestors wait for can be. These nodes hold nothing for the
     /// gate unless they are among `nodes` too.
     carriers: RecordCarriers,
-    settlement: HoldSettlement,
     /// Nodes the caller no longer waits for, whose release is sent again until they confirm it.
     background_releases: BTreeSet<ClusterNodeName>,
     impact_attempt: Option<QuiescenceAttempt>,
@@ -339,6 +331,7 @@ pub(in crate::application) struct ClusterEntityGate {
 
 enum EntityGateEngagementOutcome {
     Confirmed,
+    TargetLeft(String),
     Rejected(String),
     Uncertain(String),
 }
@@ -347,16 +340,18 @@ impl EntityGateEngagementOutcome {
     fn message(&self) -> &str {
         match self {
             Self::Confirmed => "entity gate engagement confirmed",
-            Self::Rejected(message) | Self::Uncertain(message) => message,
+            Self::TargetLeft(message) | Self::Rejected(message) | Self::Uncertain(message) => {
+                message
+            }
         }
     }
 }
 
 struct PendingClusterEntityGateRelease {
-    coordination: CoordinationIdentity,
+    held_for: GateOperation,
     domain: DomainName,
     nodes: BTreeSet<ClusterNodeName>,
-    settlement: HoldSettlement,
+    release: HoldRelease,
 }
 
 /// What became of one node's release while the caller waited for it.
@@ -382,7 +377,7 @@ enum AwaitedOutcome {
 /// paths consume the same value, so the two cannot describe different gates.
 #[derive(Clone, Copy)]
 struct EntityGateEngagement<'a> {
-    coordination: &'a CoordinationIdentity,
+    held_for: &'a GateOperation,
     domain: &'a DomainName,
     relays: &'a [RelayName],
     targets: &'a EntityGateTargets,
@@ -403,20 +398,34 @@ pub(in crate::application) enum EntityGateParticipants<'a> {
 }
 
 /// What one cluster-wide entity gate holds: the relays and entities of a domain it fences, why,
-/// which nodes it asks to hold them and in which order, and where the records it waits for can be.
+/// what its holds are kept for, which nodes it asks to hold them and in which order, and where the
+/// records it waits for can be.
 #[derive(Clone, Copy)]
 pub(in crate::application) struct ClusterEntityGateScope<'a> {
     pub(in crate::application) domain: &'a DomainName,
     pub(in crate::application) relays: &'a [RelayName],
     pub(in crate::application) targets: &'a EntityGateTargets,
     pub(in crate::application) purpose: EntityGatePurpose,
+    pub(in crate::application) holder: GateHolder<'a>,
     pub(in crate::application) participants: EntityGateParticipants<'a>,
+    /// Participants whose departure from the cluster must fail the engagement rather than dropping
+    /// them from the hold, such as the former owners of a planned move's units.
+    pub(in crate::application) required_live_nodes: &'a [ClusterNodeName],
     /// Where the records of the ingestors the gate holds can wait to be finished. These nodes are
     /// asked to deliver them for as long as a participant waits for their acknowledgements.
     pub(in crate::application) carriers: &'a RecordCarriers,
     /// The order in which the gate engages the nodes that hold it: a node that owns none of the
     /// relays the gate closes goes before their owners.
     pub(in crate::application) engagement_order: &'a EntityGateEngagementOrder,
+}
+
+/// What the holds of one cluster-wide entity gate are kept for.
+#[derive(Clone, Copy)]
+pub(in crate::application) enum GateHolder<'a> {
+    /// An operation this coordinator runs, under a coordination identity the gate draws.
+    Coordinator,
+    /// A step of a recorded move, whose holds end by the move's record.
+    Move(&'a MoveStep),
 }
 
 /// What one phase of a hold, an alteration's or a planned move's, engages of the subgraph pause
@@ -561,21 +570,32 @@ impl ClusterEntityGate {
         self.purpose
     }
 
+    /// Drains the gate as `drain` says from now on: a planned move's hold drains each scope it grows
+    /// to as that scope's phase does.
+    pub(in crate::application) fn drains_as(&mut self, drain: EntityHoldDrain) {
+        self.drain = drain;
+    }
+
     fn new(
         service: &SessionServiceImpl,
-        coordination: CoordinationIdentity,
+        held_for: GateOperation,
         domain: &DomainName,
         purpose: EntityGatePurpose,
         carriers: RecordCarriers,
     ) -> Self {
+        let release = match &held_for {
+            GateOperation::Coordination(_) => Some(HoldRelease::AtOnce),
+            GateOperation::Move(_) => None,
+        };
         Self {
-            coordination,
+            held_for,
             domain: domain.clone(),
             nodes: BTreeSet::new(),
+            skipped_lost: BTreeSet::new(),
             purpose,
+            release,
             drain: EntityHoldDrain::Emptied,
             carriers,
-            settlement: HoldSettlement::Unproposed,
             background_releases: BTreeSet::new(),
             impact_attempt: None,
             release_owner: Some(service.clone()),
@@ -594,9 +614,18 @@ impl ClusterEntityGate {
         self.nodes.remove(node);
     }
 
-    /// Records what is known of the gate's planned move, which its participants end their holds by.
-    pub(in crate::application) fn settle(&mut self, settlement: HoldSettlement) {
-        self.settlement = settlement;
+    /// Records that the recorded move the gate holds for ended at `revision`, so each participant
+    /// may end its hold once it applied that revision and runs the held units where the committed
+    /// schedule places them.
+    pub(in crate::application) fn settle_at(&mut self, revision: u64) {
+        self.release = Some(HoldRelease::SettledAt(revision));
+    }
+
+    /// The coordination identity of a gate a coordinator engaged for its own operation.
+    pub(in crate::application) fn coordination(&self) -> &CoordinationIdentity {
+        self.held_for
+            .coordination()
+            .verified("only a gate engaged for a coordinator's operation is asked for its identity")
     }
 
     /// Takes a node that cannot confirm its release off the releases the caller waits for.
@@ -620,6 +649,12 @@ impl ClusterEntityGate {
         self.nodes.iter().cloned().collect()
     }
 
+    /// Non-required participants omitted from the hold because their recorded run was lost or they
+    /// left the live set before engaging.
+    pub(in crate::application) fn skipped_lost_participants(&self) -> &BTreeSet<ClusterNodeName> {
+        &self.skipped_lost
+    }
+
     pub(in crate::application) const fn impact_attempt(&self) -> Option<QuiescenceAttempt> {
         self.impact_attempt
     }
@@ -630,14 +665,19 @@ impl ClusterEntityGate {
         };
         let mut nodes = std::mem::take(&mut self.nodes);
         nodes.append(&mut self.background_releases);
+        // The holds of a recorded move that may still switch end by the move's record on every
+        // participant.
+        let Some(release) = self.release else {
+            return;
+        };
         if nodes.is_empty() {
             return;
         }
         owner.schedule_cluster_entity_gate_release(PendingClusterEntityGateRelease {
-            coordination: self.coordination.clone(),
+            held_for: self.held_for.clone(),
             domain: self.domain.clone(),
             nodes,
-            settlement: self.settlement.clone(),
+            release,
         });
     }
 }
@@ -652,21 +692,22 @@ impl SessionServiceImpl {
     #[cfg(test)]
     pub(in crate::application) fn local_entity_drain_status(
         &self,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
         relays: &[RelayName],
         targets: &EntityGateTargets,
         purpose: EntityGatePurpose,
+        step: EntityDrainStep,
     ) -> Result<EntityDrainStatusEnvelope, RemoteOperationFailure> {
-        // A drained reading takes the hold of a planned move up, after which no deadline ends the
-        // hold, so only the node that leads may read it.
+        // A drained reading takes the hold of a recorded move up, after which no deadline ends the
+        // hold, so only the leadership this node sees leading may read it.
         if purpose.is_ownership_handoff() {
-            self.require_leading_coordinator(coordination, domain)?;
+            self.require_leading_move_holder(held_for, domain)?;
         }
         let status = self
             .inner
             .runtime
-            .entity_gate_operation_drain_status(coordination, domain, relays, targets, purpose)
+            .entity_gate_operation_drain_status(held_for, domain, relays, targets, purpose, step)
             .map_err(|error| {
                 error
                     .current_context()
@@ -686,9 +727,9 @@ impl SessionServiceImpl {
             .runtime
             .drain_held_entity_gate(
                 hold,
-                |purpose, coordination, domain| {
+                |purpose, held_for, domain| {
                     if purpose.is_ownership_handoff() {
-                        self.require_leading_coordinator(coordination, domain)?;
+                        self.require_leading_move_holder(held_for, domain)?;
                     }
                     Ok(())
                 },
@@ -748,7 +789,7 @@ impl SessionServiceImpl {
                     RemoteEntityGateReleaseResponse {
                         result: service
                             .release_local_entity_gate(
-                                &request.coordination,
+                                &request.operation,
                                 &request.domain,
                                 request.settled_at,
                             )
@@ -781,7 +822,7 @@ impl SessionServiceImpl {
         engagement: EntityGateEngagement<'_>,
     ) -> EntityGateEngagementOutcome {
         let EntityGateEngagement {
-            coordination,
+            held_for,
             domain,
             relays,
             targets,
@@ -794,7 +835,7 @@ impl SessionServiceImpl {
                 .inner
                 .runtime
                 .engage_entity_gate_operation(
-                    coordination,
+                    held_for,
                     domain,
                     relays,
                     targets,
@@ -844,6 +885,9 @@ impl SessionServiceImpl {
         };
         let response = match response {
             Ok(response) => response,
+            Err(error) if matches!(error.current_context(), RequestError::TargetLeft { .. }) => {
+                return EntityGateEngagementOutcome::TargetLeft(error.to_string());
+            }
             Err(error) => return EntityGateEngagementOutcome::Uncertain(error.to_string()),
         };
         match response.result {
@@ -861,7 +905,7 @@ impl SessionServiceImpl {
         engagement: EntityGateEngagement<'_>,
     ) -> error_stack::Result<nervix_interconnect::EntityGateResponse, RequestError> {
         let EntityGateEngagement {
-            coordination,
+            held_for,
             domain,
             relays,
             targets,
@@ -931,7 +975,7 @@ impl SessionServiceImpl {
             .request_by(
                 node_id,
                 RemoteEntityGateRequest {
-                    coordination: coordination.clone(),
+                    operation: held_for.clone(),
                     domain: domain.clone(),
                     relays: relays.to_vec(),
                     targets: targets.clone(),
@@ -961,7 +1005,7 @@ impl SessionServiceImpl {
         mut observe: impl FnMut(EntityDrainStatusEnvelope) + Send,
     ) -> error_stack::Result<EntityDrainStatusEnvelope, EntityGateControlError> {
         tracing::trace!(
-            domain = %request.domain, %node, gate = %request.gate, step = ?request.step,
+            domain = %request.domain, %node, operation = %request.operation, step = ?request.step,
             "entity drain question issued"
         );
         let observe = |status: EntityDrainStatusEnvelope| {
@@ -1001,13 +1045,13 @@ impl SessionServiceImpl {
     async fn release_entity_gate_on_node(
         &self,
         node_id: &ClusterNodeName,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
         release: HoldRelease,
     ) -> error_stack::Result<(), EntityGateControlError> {
         if node_id == self.inner.consensus.local_node_id() {
             return self
-                .release_local_entity_gate(coordination, domain, release.settled_at())
+                .release_local_entity_gate(held_for, domain, release.settled_at())
                 .await
                 .change_context(EntityGateControlError::LocalRelease {
                     domain: domain.clone(),
@@ -1030,7 +1074,7 @@ impl SessionServiceImpl {
             .request(
                 node_id,
                 RemoteEntityGateReleaseRequest {
-                    coordination: coordination.clone(),
+                    operation: held_for.clone(),
                     domain: domain.clone(),
                     settled_at: release.settled_at(),
                 },
@@ -1070,16 +1114,13 @@ impl SessionServiceImpl {
 
     /// Delivers the release of every hold `pending` names, each node's release on its own.
     async fn deliver_cluster_entity_gate_release(&self, pending: PendingClusterEntityGateRelease) {
-        let Some(release) = self.settled_release(&pending.settlement).await else {
-            return;
-        };
         let mut deliveries = FuturesUnordered::new();
         for node in &pending.nodes {
             deliveries.push(self.deliver_entity_gate_release(
                 node,
-                &pending.coordination,
+                &pending.held_for,
                 &pending.domain,
-                release,
+                pending.release,
             ));
         }
         while deliveries.next().await.is_some() {
@@ -1087,14 +1128,14 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Delivers the release of the hold `coordination` keeps on `node`. It ends once the node
-    /// answers, once committed membership no longer lists it, since a node that left the cluster
-    /// holds nothing a release could end, or once this node stops. While the live set does not list
-    /// the node, the release waits for it to return.
+    /// Delivers the release of the hold `held_for` keeps on `node`. It ends once the node answers,
+    /// once committed membership no longer lists it, since a node that left the cluster holds
+    /// nothing a release could end, or once this node stops. While the live set does not list the
+    /// node, the release waits for it to return.
     async fn deliver_entity_gate_release(
         &self,
         node: &ClusterNodeName,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
         release: HoldRelease,
     ) {
@@ -1104,7 +1145,7 @@ impl SessionServiceImpl {
             consensus: &self.inner.consensus,
         };
         let owed = owed_request::deliver(&presence, &self.inner.drain_support_shutdown, || {
-            self.send_entity_gate_release_round(node, coordination, domain, release)
+            self.send_entity_gate_release_round(node, held_for, domain, release)
         })
         .await;
         match owed {
@@ -1125,7 +1166,7 @@ impl SessionServiceImpl {
             }
             Owed::Ended(error) => warn!(
                 domain = domain.as_str(),
-                %coordination,
+                held_for = %held_for,
                 %node,
                 error = %format_args!("{error:#}"),
                 "an entity gate release ended unconfirmed: every later release meets the same \
@@ -1139,12 +1180,12 @@ impl SessionServiceImpl {
     async fn send_entity_gate_release_round(
         &self,
         node: &ClusterNodeName,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
         release: HoldRelease,
     ) -> Sent<(), Report<EntityGateControlError>> {
         let released = if node == self.inner.consensus.local_node_id() {
-            self.release_entity_gate_on_node(node, coordination, domain, release)
+            self.release_entity_gate_on_node(node, held_for, domain, release)
                 .await
         } else {
             self.inner
@@ -1152,7 +1193,7 @@ impl SessionServiceImpl {
                 .retry::<RemoteEntityGateReleaseRequest>(node)
                 .until_answered(|| async {
                     let released = self
-                        .release_entity_gate_on_node(node, coordination, domain, release)
+                        .release_entity_gate_on_node(node, held_for, domain, release)
                         .await;
                     #[cfg(feature = "testing")]
                     if release.settled_at().is_some()
@@ -1178,7 +1219,7 @@ impl SessionServiceImpl {
                 if let Some(RetryEnd::MemberLeft) = RetryEnd::of(&error) {
                     debug!(
                         domain = domain.as_str(),
-                        %coordination,
+                        held_for = %held_for,
                         %node,
                         error = %format_args!("{error:#}"),
                         "an entity gate release waits for its node to return to the live set"
@@ -1189,69 +1230,6 @@ impl SessionServiceImpl {
             }
         }
     }
-
-    /// What a release of holds under `settlement` follows, once their move can no longer be
-    /// recorded later, or nothing when this node stops first.
-    async fn settled_release(&self, settlement: &HoldSettlement) -> Option<HoldRelease> {
-        if let HoldSettlement::Proposed(tenure) = settlement {
-            let revision = self.settle_proposed_move(tenure).await?;
-            return Some(HoldRelease::SettledAt(revision));
-        }
-        settlement.release()
-    }
-
-    /// Waits until what became of a schedule proposed under `tenure` is settled, and answers a
-    /// revision it is settled at: one that follows every entry of it that is ever recorded. Answers
-    /// nothing when this node stops first.
-    ///
-    /// The leader of `tenure` records a barrier after what it proposed. Once another leadership
-    /// follows, its first entry is that barrier, on this node as on every other.
-    pub(super) async fn settle_proposed_move(&self, tenure: &LeaderTenure) -> Option<u64> {
-        // Subscribed before the settlement reads consensus, so an entry applied or a change of
-        // leadership after a read wakes the wait that follows it.
-        let mut applied = self.inner.consensus.subscribe_applied();
-        let mut leadership = self.inner.consensus.subscribe_topology();
-        let proposing = ProposingNode {
-            service: self,
-            tenure,
-        };
-        move_settlement::settle(
-            &proposing,
-            &mut applied,
-            &mut leadership,
-            &self.inner.drain_support_shutdown,
-        )
-        .await
-    }
-
-    /// Records an entry that changes nothing and follows whatever this node proposed before, and
-    /// answers its revision.
-    pub(super) async fn record_proposal_barrier(
-        &self,
-    ) -> error_stack::Result<u64, EntityGateControlError> {
-        // A test build can make this node refuse the barrier as a leader whose lease lapsed does.
-        #[cfg(feature = "testing")]
-        if self
-            .inner
-            .runtime
-            .fault_injection()
-            .propose_settlement_barrier()
-        {
-            return Err(Report::new(self.inner.consensus.lapsed_lease_refusal())
-                .change_context(EntityGateControlError::ProposalBarrier));
-        }
-        let authority = self
-            .inner
-            .interconnect
-            .next_coordination_identity()
-            .change_context(EntityGateControlError::ProposalBarrier)?;
-        self.inner
-            .consensus
-            .establish_ownership_handoff_reconciliation(authority)
-            .await
-            .change_context(EntityGateControlError::ProposalBarrier)
-    }
-
     /// Engages a hold that closes its relays in `order`: an alteration's, or a planned move's.
     ///
     /// Each phase of the order closes its relays, or suspends its ingestors, and then waits until
@@ -1368,7 +1346,7 @@ impl SessionServiceImpl {
                 scope.relays,
                 scope.targets,
                 scope.purpose,
-                &[],
+                scope.required_live_nodes,
                 deadline,
             )
             .await
@@ -1400,22 +1378,29 @@ impl SessionServiceImpl {
         }
     }
 
-    /// The nodes a gate engages, in name order: the available nodes and the coordinator itself,
-    /// kept only where `participants` names them.
-    async fn entity_gate_nodes(
+    /// The nodes a gate engages, in name order — the available nodes and the coordinator itself,
+    /// kept only where `participants` names them — together with any named participant omitted
+    /// because its recorded run is already recorded lost.
+    async fn entity_gate_selection(
         &self,
         participants: EntityGateParticipants<'_>,
-    ) -> BTreeSet<ClusterNodeName> {
-        let mut nodes = self
-            .available_node_ids()
-            .await
-            .into_iter()
-            .collect::<BTreeSet<_>>();
+    ) -> (BTreeSet<ClusterNodeName>, BTreeSet<ClusterNodeName>) {
+        let topology = self.inner.consensus.schedule_topology();
+        let evidence = self.run_evidence().await;
+        let runs = super::member_runs::MemberRuns::of(&topology, &evidence);
+        let mut nodes = runs.members().cloned().collect::<BTreeSet<_>>();
         nodes.insert(self.inner.consensus.local_node_id().clone());
+        let mut skipped_lost = BTreeSet::new();
         if let EntityGateParticipants::AvailableAmong(participants) = participants {
             nodes.retain(|node| participants.contains(node));
+            for lost in topology.lost_runs() {
+                let node = lost.node_id();
+                if participants.contains(node) && !nodes.contains(node) {
+                    skipped_lost.insert(node.clone());
+                }
+            }
         }
-        nodes
+        (nodes, skipped_lost)
     }
 
     /// Engages one gate over the whole of `scope` on every node that takes part, one node after
@@ -1434,29 +1419,32 @@ impl SessionServiceImpl {
             relays,
             targets,
             purpose,
+            holder,
             participants,
+            required_live_nodes,
             carriers,
             engagement_order,
         } = scope;
-        let nodes = engagement_order.arrange(&self.entity_gate_nodes(participants).await, relays);
-        let coordination = self
-            .inner
-            .interconnect
-            .next_coordination_identity()
-            .map_err(|error| {
-                Report::new(DomainAlterError::EntityGate {
-                    domain: domain.clone(),
-                    operation: purpose.operation_name(),
-                    reason: format!("failed to allocate coordination identity: {error}"),
-                })
-            })?;
-        let mut gate = ClusterEntityGate::new(
-            self,
-            coordination.clone(),
-            domain,
-            purpose,
-            carriers.clone(),
-        );
+        let (selected, skipped_lost) = self.entity_gate_selection(participants).await;
+        let nodes = engagement_order.arrange(&selected, relays);
+        let held_for = match holder {
+            GateHolder::Coordinator => GateOperation::Coordination(
+                self.inner
+                    .interconnect
+                    .next_coordination_identity()
+                    .map_err(|error| {
+                        Report::new(DomainAlterError::EntityGate {
+                            domain: domain.clone(),
+                            operation: purpose.operation_name(),
+                            reason: format!("failed to allocate coordination identity: {error}"),
+                        })
+                    })?,
+            ),
+            GateHolder::Move(step) => GateOperation::Move(step.clone()),
+        };
+        let mut gate =
+            ClusterEntityGate::new(self, held_for.clone(), domain, purpose, carriers.clone());
+        gate.skipped_lost.extend(skipped_lost);
         gate.impact_attempt = impact
             .as_ref()
             .map(|(impact, requirement)| impact.request(requirement.clone()));
@@ -1480,16 +1468,7 @@ impl SessionServiceImpl {
                 reason: reason.to_string(),
             }));
         }
-        let reason = match purpose {
-            EntityGatePurpose::ModelAlteration => "leader-orchestrated entity alteration",
-            EntityGatePurpose::PartitionChange => "leader-orchestrated partition count change",
-            EntityGatePurpose::OwnershipHandoff => "leader-orchestrated ownership handoff",
-            EntityGatePurpose::IngestorLayoutChange => "leader-orchestrated ingestor layout change",
-            EntityGatePurpose::DepartingIngestorUnits => {
-                "leader-orchestrated departing ingestor drain"
-            }
-            EntityGatePurpose::WasmStateReset(_) => "leader-orchestrated WASM guest-state reset",
-        };
+        let reason = engagement_reason(purpose);
         let mut engaged_node = false;
         for node in &nodes {
             nervix_primitives::task::consume_budget().await;
@@ -1498,7 +1477,7 @@ impl SessionServiceImpl {
                 .engage_entity_gate_on_node(
                     node,
                     EntityGateEngagement {
-                        coordination: &coordination,
+                        held_for: &held_for,
                         domain,
                         relays,
                         targets,
@@ -1508,6 +1487,13 @@ impl SessionServiceImpl {
                     },
                 )
                 .await;
+            if matches!(engagement, EntityGateEngagementOutcome::TargetLeft(_))
+                && !required_live_nodes.contains(node)
+            {
+                gate.mark_released(node);
+                gate.skipped_lost.insert(node.clone());
+                continue;
+            }
             if !matches!(engagement, EntityGateEngagementOutcome::Confirmed) {
                 if let (Some((impact, _)), Some(attempt)) = (impact.as_ref(), gate.impact_attempt())
                 {
@@ -1518,6 +1504,7 @@ impl SessionServiceImpl {
                             engagement.message(),
                         ),
                         EntityGateEngagementOutcome::Rejected(_)
+                        | EntityGateEngagementOutcome::TargetLeft(_)
                         | EntityGateEngagementOutcome::Uncertain(_) => impact.uncertain(
                             attempt,
                             nervix_models::ImpactDiagnosticKind::Quiescence,
@@ -1527,7 +1514,11 @@ impl SessionServiceImpl {
                     }
                 }
                 let may_have_engaged = engaged_node
-                    || matches!(&engagement, EntityGateEngagementOutcome::Uncertain(_));
+                    || matches!(
+                        &engagement,
+                        EntityGateEngagementOutcome::Uncertain(_)
+                            | EntityGateEngagementOutcome::TargetLeft(_)
+                    );
                 let error_message = engagement.message().to_string();
                 let attempt = gate.impact_attempt();
                 let released = self.release_cluster_entity_gates(gate).await;
@@ -1553,13 +1544,77 @@ impl SessionServiceImpl {
         Ok(gate)
     }
 
+    /// Extends the hold of a planned move by the move's next phase. Every participant of the phase
+    /// is asked to hold the phase's whole scope: a node the hold already holds adds the relays and
+    /// units the phase adds, and a node the phase adds engages the hold as it stands with it. The
+    /// move's record ends the hold on every node it reached, so a phase that fails releases nothing
+    /// of its own.
+    pub(in crate::application) async fn extend_cluster_ownership_gate(
+        &self,
+        gate: &mut ClusterEntityGate,
+        scope: ClusterEntityGateScope<'_>,
+        deadline: nervix_primitives::time::Instant,
+    ) -> Result<(), Report<DomainAlterError>> {
+        let ClusterEntityGateScope {
+            domain,
+            relays,
+            targets,
+            purpose,
+            participants,
+            required_live_nodes,
+            engagement_order,
+            ..
+        } = scope;
+        let (selected, skipped_lost) = self.entity_gate_selection(participants).await;
+        gate.skipped_lost.extend(skipped_lost);
+        let nodes = engagement_order.arrange(&selected, relays);
+        let held_for = gate.held_for.clone();
+        for node in &nodes {
+            nervix_primitives::task::consume_budget().await;
+            gate.record_attempt(node.clone());
+            let engagement = self
+                .engage_entity_gate_on_node(
+                    node,
+                    EntityGateEngagement {
+                        held_for: &held_for,
+                        domain,
+                        relays,
+                        targets,
+                        purpose,
+                        deadline,
+                        reason: engagement_reason(purpose),
+                    },
+                )
+                .await;
+            if matches!(engagement, EntityGateEngagementOutcome::TargetLeft(_))
+                && !required_live_nodes.contains(node)
+            {
+                gate.mark_released(node);
+                gate.skipped_lost.insert(node.clone());
+                continue;
+            }
+            if !matches!(engagement, EntityGateEngagementOutcome::Confirmed) {
+                return Err(Report::new(DomainAlterError::EntityGate {
+                    domain: domain.clone(),
+                    operation: purpose.operation_name(),
+                    reason: format!(
+                        "failed to extend the ownership-handoff hold on node '{node}': {}",
+                        engagement.message()
+                    ),
+                }));
+            }
+            gate.skipped_lost.remove(node);
+        }
+        Ok(())
+    }
+
     /// Waits until `gate` has drained, which freezes what a planned move takes. It takes every
     /// participant through the steps of the drain, each once all of them reached the one before, and
     /// all of them within `deadline`.
     ///
     /// An ingestor's part is drained once its records are finished, and another node can hold them.
     /// While a participant's newest reading shows it waiting for acknowledgements, every node the
-    /// gate's record carriers name therefore keeps delivering what it holds of them. The drain ends
+    /// gate's record carriers name therefore keeps delivering what it holds of them. Each step ends
     /// with the participants' answers alone.
     pub(in crate::application) async fn wait_for_cluster_entity_drain(
         &self,
@@ -1616,7 +1671,7 @@ impl SessionServiceImpl {
             })?;
         let request = EntityDrainRequest {
             coordination,
-            gate: gate.coordination.clone(),
+            operation: gate.held_for.clone(),
             domain: domain.clone(),
             step,
         };
@@ -1828,12 +1883,11 @@ impl SessionServiceImpl {
         mut gate: ClusterEntityGate,
     ) -> bool {
         let domain = gate.domain.clone();
-        let Some(release) = gate.settlement.release() else {
-            warn!(
+        let Some(release) = gate.release else {
+            debug!(
                 domain = domain.as_str(),
-                coordination = %gate.coordination,
-                "a planned move's schedule may still be recorded; its hold is released once that \
-                 is settled"
+                held_for = %gate.held_for,
+                "the holds of a recorded move end by the move's record"
             );
             gate.schedule_remaining_releases();
             return false;
@@ -1841,7 +1895,7 @@ impl SessionServiceImpl {
         for node in gate.nodes.clone() {
             nervix_primitives::task::consume_budget().await;
             match self
-                .release_entity_gate_on_node(&node, &gate.coordination, &domain, release)
+                .release_entity_gate_on_node(&node, &gate.held_for, &domain, release)
                 .await
             {
                 Ok(()) => gate.mark_released(&node),
@@ -1890,13 +1944,13 @@ impl SessionServiceImpl {
         &self,
         mut gate: ClusterEntityGate,
     ) -> error_stack::Result<bool, EntityGateControlError> {
-        let Some(release) = self.settled_release(&gate.settlement).await else {
-            return Err(Report::new(EntityGateControlError::ReleaseInterrupted {
+        let Some(release) = gate.release else {
+            return Err(Report::new(EntityGateControlError::EndsByRecord {
                 domain: gate.domain.clone(),
             }));
         };
         let local = self.inner.consensus.local_node_id().clone();
-        let coordination = gate.coordination.clone();
+        let held_for = gate.held_for.clone();
         let domain = gate.domain.clone();
         // Subscribed before availability is read, so a node that becomes unavailable after the read
         // wakes the wait for its release.
@@ -1918,13 +1972,7 @@ impl SessionServiceImpl {
             }
             let withdrawn = CancellationToken::new();
             withdrawals.insert(node.clone(), withdrawn.clone());
-            releases.push(self.release_while_awaited(
-                node,
-                &coordination,
-                &domain,
-                release,
-                withdrawn,
-            ));
+            releases.push(self.release_while_awaited(node, &held_for, &domain, release, withdrawn));
         }
         while !releases.is_empty() {
             nervix_primitives::task::consume_budget().await;
@@ -1963,7 +2011,7 @@ impl SessionServiceImpl {
                 AwaitedOutcome::Refused(error) => {
                     warn!(
                         domain = domain.as_str(),
-                        %coordination,
+                        held_for = %held_for,
                         %node,
                         error = %format_args!("{error:#}"),
                         "an entity gate release ended unconfirmed: every later release meets the \
@@ -1983,13 +2031,13 @@ impl SessionServiceImpl {
         Ok(every_release_confirmed)
     }
 
-    /// Releases the hold of `coordination` on `node` while the caller waits for it: the release
-    /// goes again whenever the link to `node` can carry it, until the node answers, the live set no
+    /// Releases the hold of `held_for` on `node` while the caller waits for it: the release goes
+    /// again whenever the link to `node` can carry it, until the node answers, the live set no
     /// longer lists it, or `withdrawn` is cancelled because the node became unavailable.
     async fn release_while_awaited(
         &self,
         node: ClusterNodeName,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
         release: HoldRelease,
         withdrawn: CancellationToken,
@@ -1997,14 +2045,14 @@ impl SessionServiceImpl {
         let sends = async {
             if node == *self.inner.consensus.local_node_id() {
                 return self
-                    .release_entity_gate_on_node(&node, coordination, domain, release)
+                    .release_entity_gate_on_node(&node, held_for, domain, release)
                     .await;
             }
             self.inner
                 .interconnect
                 .retry::<RemoteEntityGateReleaseRequest>(&node)
                 .until_answered(|| {
-                    self.release_entity_gate_on_node(&node, coordination, domain, release)
+                    self.release_entity_gate_on_node(&node, held_for, domain, release)
                 })
                 .await
         };
@@ -2070,6 +2118,23 @@ mod tests {
         *,
     };
 
+    /// A step of a recorded move under the leadership the test service sees leading: its own.
+    fn leading_move_step(service: &SessionServiceImpl) -> MoveStep {
+        use meticulous::OptionExt as _;
+
+        let tenure = service
+            .inner
+            .consensus
+            .current_leader_tenure()
+            .assured("the test service leads its one-node cluster");
+        MoveStep {
+            id: nervix_models::MoveId::from_u128(1),
+            leader: tenure.leader_id().clone(),
+            term: tenure.term(),
+            recorded_at: 0,
+        }
+    }
+
     #[test]
     fn the_drain_summary_names_the_instance_of_an_emitter_that_runs_several() {
         use super::super::test_fixtures::named;
@@ -2118,17 +2183,18 @@ mod tests {
         // Membership lists this node alone: the participant left the cluster, so every exchange
         // with it ends, whether or not it names a ceiling.
         super::super::test_fixtures::publish_membership_of_this_node_alone(&service);
-        let coordination = service
+        let question = service
             .inner
             .interconnect
             .next_coordination_identity()
             .expect("the test transport has coordination capacity");
+        let coordination = GateOperation::Coordination(question.clone());
         let error = service
             .ask_entity_drain(
                 &peer,
                 &EntityDrainRequest {
-                    coordination: coordination.clone(),
-                    gate: coordination.clone(),
+                    coordination: question,
+                    operation: coordination.clone(),
                     domain: domain.clone(),
                     step: EntityDrainStep::Settle,
                 },
@@ -2180,14 +2246,15 @@ mod tests {
         let domain: DomainName = named("accounts");
         let wrong_domain: DomainName = named("payments");
         let local = service.inner.consensus.local_node_id();
-        let coordination = service
+        let identity = service
             .inner
             .interconnect
             .next_coordination_identity()
             .expect("the test transport has coordination capacity");
+        let coordination = GateOperation::Coordination(identity.clone());
         let question = EntityDrainRequest {
-            coordination: coordination.clone(),
-            gate: coordination.clone(),
+            coordination: identity.clone(),
+            operation: coordination.clone(),
             domain: domain.clone(),
             step: EntityDrainStep::Settle,
         };
@@ -2285,11 +2352,13 @@ mod tests {
         let mut coordinations = Vec::new();
         let mut gates = Vec::new();
         for relays in [vec![], vec![relay]] {
-            let coordination = service
-                .inner
-                .interconnect
-                .next_coordination_identity()
-                .assured("the test interconnect has coordination capacity");
+            let coordination = GateOperation::Coordination(
+                service
+                    .inner
+                    .interconnect
+                    .next_coordination_identity()
+                    .assured("the test interconnect has coordination capacity"),
+            );
             service
                 .inner
                 .runtime
@@ -2373,11 +2442,12 @@ mod tests {
             .interconnect
             .next_coordination_identity()
             .assured("the test interconnect has coordination capacity");
+        let held_for = GateOperation::Coordination(coordination);
         service
             .inner
             .runtime
             .engage_entity_gate_operation(
-                &coordination,
+                &held_for,
                 &domain,
                 &[],
                 &EntityGateTargets::Entities(vec![ingestor]),
@@ -2391,7 +2461,7 @@ mod tests {
             .assured("this node holds the change it coordinates");
         let mut gate = ClusterEntityGate::new(
             &service,
-            coordination.clone(),
+            held_for.clone(),
             &domain,
             EntityGatePurpose::ModelAlteration,
             RecordCarriers::default(),
@@ -2406,7 +2476,7 @@ mod tests {
             while service
                 .inner
                 .runtime
-                .entity_gate_operation_is_held(&coordination)
+                .entity_gate_operation_is_held(&held_for)
             {
                 nervix_primitives::task::consume_budget().await;
                 nervix_primitives::task::yield_now().await;
@@ -2445,7 +2515,9 @@ mod tests {
                     relays: &[],
                     targets: &EntityGateTargets::default(),
                     purpose: EntityGatePurpose::OwnershipHandoff,
+                    holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::AvailableAmong(&elsewhere),
+                    required_live_nodes: &[],
                     carriers: &RecordCarriers::default(),
                     engagement_order: &EntityGateEngagementOrder::default(),
                 },
@@ -2459,7 +2531,7 @@ mod tests {
             !service
                 .inner
                 .runtime
-                .entity_gate_operation_is_held(&gate.coordination)
+                .entity_gate_operation_is_held(&gate.held_for)
         );
 
         let coordinator_and_elsewhere = BTreeSet::from([coordinator.clone(), unavailable_peer]);
@@ -2470,9 +2542,11 @@ mod tests {
                     relays: &[],
                     targets: &EntityGateTargets::default(),
                     purpose: EntityGatePurpose::OwnershipHandoff,
+                    holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::AvailableAmong(
                         &coordinator_and_elsewhere,
                     ),
+                    required_live_nodes: &[],
                     carriers: &RecordCarriers::default(),
                     engagement_order: &EntityGateEngagementOrder::default(),
                 },
@@ -2486,7 +2560,7 @@ mod tests {
             service
                 .inner
                 .runtime
-                .entity_gate_operation_is_held(&gate.coordination)
+                .entity_gate_operation_is_held(&gate.held_for)
         );
         service
             .release_cluster_entity_gates_and_wait_recording(gate, None)
@@ -2518,6 +2592,9 @@ mod tests {
         let started = nervix_primitives::time::Instant::now();
         let deadline = started + Duration::from_secs(30);
 
+        // The hold of an ownership handoff is kept for a step of a recorded move, from the
+        // leadership the participants see leading: the test service's own.
+        let step = leading_move_step(&service);
         let only_the_coordinator = BTreeSet::from([coordinator.clone()]);
         let mut gate = service
             .engage_cluster_entity_gates(
@@ -2526,7 +2603,9 @@ mod tests {
                     relays: &[],
                     targets: &EntityGateTargets::default(),
                     purpose: EntityGatePurpose::OwnershipHandoff,
+                    holder: GateHolder::Move(&step),
                     participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                    required_live_nodes: &[],
                     carriers: &RecordCarriers::default(),
                     engagement_order: &EntityGateEngagementOrder::default(),
                 },
@@ -2556,12 +2635,60 @@ mod tests {
             "the drain waited out the gate's deadline for a participant that left"
         );
 
-        // The departed peer's hold ended with it; the coordinator releases its own.
+        // The departed peer's hold ended with it; the coordinator releases its own, which the
+        // revision it already applied settles.
         gate.nodes.remove(&departed_peer);
+        gate.settle_at(service.inner.consensus.current_runtime_revision().await);
         service
             .release_cluster_entity_gates_and_wait_recording(gate, None)
             .await
             .assured("the coordinator releases the gate it holds on itself");
+
+        drop(service);
+        drop(registry);
+        std::fs::remove_dir_all(path).assured("the test database is removed after the test");
+    }
+
+    /// Engaging a peer that already left the cluster reports `TargetLeft` rather than an uncertain
+    /// transport failure, so an engagement whose scope does not require that peer drops it cleanly.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn engaging_a_departed_peer_reports_target_left() {
+        use meticulous::ResultExt as _;
+
+        use super::super::test_fixtures::named;
+
+        let TestService {
+            service,
+            registry,
+            path,
+        } = build_test_service(false).await;
+        let domain: DomainName = named("default");
+        let departed_peer: ClusterNodeName = named("departed_peer");
+        let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(30);
+        let step = leading_move_step(&service);
+        let held_for = GateOperation::Move(step);
+        let targets = EntityGateTargets::default();
+        super::super::test_fixtures::publish_membership_of_this_node_alone(&service);
+
+        let outcome = service
+            .engage_entity_gate_on_node(
+                &departed_peer,
+                EntityGateEngagement {
+                    held_for: &held_for,
+                    domain: &domain,
+                    relays: &[],
+                    targets: &targets,
+                    purpose: EntityGatePurpose::OwnershipHandoff,
+                    deadline,
+                    reason: "test",
+                },
+            )
+            .await;
+        assert!(
+            matches!(outcome, EntityGateEngagementOutcome::TargetLeft(_)),
+            "a peer absent from interconnect membership must report TargetLeft, got: {}",
+            outcome.message()
+        );
 
         drop(service);
         drop(registry);
@@ -2590,6 +2717,9 @@ mod tests {
         let coordinator = service.inner.consensus.local_node_id().clone();
         let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(30);
 
+        // The hold of an ownership handoff is kept for a step of a recorded move, from the
+        // leadership the participants see leading: the test service's own.
+        let step = leading_move_step(&service);
         let only_the_coordinator = BTreeSet::from([coordinator.clone()]);
         let gate = service
             .engage_cluster_entity_gates(
@@ -2598,7 +2728,9 @@ mod tests {
                     relays: &[],
                     targets: &EntityGateTargets::default(),
                     purpose: EntityGatePurpose::OwnershipHandoff,
+                    holder: GateHolder::Move(&step),
                     participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                    required_live_nodes: &[],
                     carriers: &RecordCarriers::default(),
                     engagement_order: &EntityGateEngagementOrder::default(),
                 },
@@ -2641,6 +2773,8 @@ mod tests {
         .await
         .assured("the drain leaves this node's gossip state free for its other readers");
 
+        let mut gate = gate;
+        gate.settle_at(service.inner.consensus.current_runtime_revision().await);
         service
             .release_cluster_entity_gates_and_wait_recording(gate, None)
             .await
@@ -2776,7 +2910,9 @@ mod tests {
                     relays: &relays,
                     targets: &targets,
                     purpose: EntityGatePurpose::ModelAlteration,
+                    holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                    required_live_nodes: &[],
                     carriers: &RecordCarriers::default(),
                     engagement_order: &EntityGateEngagementOrder::default(),
                 },
@@ -2815,7 +2951,7 @@ mod tests {
             service
                 .inner
                 .runtime
-                .entity_gate_operation_is_held(&gate.coordination)
+                .entity_gate_operation_is_held(&gate.held_for)
         );
 
         service

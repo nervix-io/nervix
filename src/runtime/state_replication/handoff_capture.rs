@@ -25,31 +25,29 @@ use super::*;
 impl Runtime {
     pub(crate) async fn capture_selected_ownership_handoff_state(
         &self,
-        coordination: &CoordinationIdentity,
+        step: &MoveStep,
         domain: &DomainName,
         entity: &NodeRef,
         unit: nervix_models::Unit,
-        base_schedule_fingerprint: [u8; 32],
         selection: nervix_interconnect::OwnershipHandoffSelection,
     ) -> OwnershipHandoffResult<Vec<nervix_interconnect::OwnershipHandoffCheckpoint>> {
         let member = NodeUnitRef::new(entity.clone(), unit);
+        let held_for = GateOperation::Move(step.clone());
         if !self.entity_gate_operation_owns_unit(
-            coordination,
+            &held_for,
             domain,
             &member,
             EntityGatePurpose::OwnershipHandoff,
         ) {
             return Err(OwnershipHandoffError::participant(format!(
-                "coordination identity '{coordination}' does not hold the ownership gate for {} \
-                 '{}'",
+                "{step} does not hold the ownership gate for {} '{}'",
                 entity.kind.as_str(),
                 entity.identifier.as_str()
             )));
         }
-        self.verify_local_handoff_schedule(domain, &member, base_schedule_fingerprint)?;
         match selection {
             nervix_interconnect::OwnershipHandoffSelection::Unit => {
-                self.capture_frozen_ownership_handoff_state(coordination, domain, entity, unit)
+                self.capture_frozen_ownership_handoff_state(&held_for, domain, entity, unit)
                     .await
             }
             nervix_interconnect::OwnershipHandoffSelection::IngestorUnits {
@@ -70,7 +68,7 @@ impl Runtime {
 
     async fn capture_frozen_ownership_handoff_state(
         &self,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
         entity: &NodeRef,
         unit: nervix_models::Unit,
@@ -92,7 +90,7 @@ impl Runtime {
                 None
             } else {
                 Some(
-                    self.copy_parametrizer_partition_for_move(coordination, domain, entity, unit)
+                    self.copy_parametrizer_partition_for_move(held_for, domain, entity, unit)
                         .await
                         .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
                 )
@@ -125,7 +123,7 @@ impl Runtime {
                     ScheduledNodeTask::checkpoint_via(
                         &commands,
                         UnitCheckpointPurpose::OwnershipHandoff {
-                            coordination: coordination.clone(),
+                            coordination: held_for.clone(),
                         },
                     )
                     .await?,

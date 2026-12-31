@@ -32,8 +32,17 @@ use crate::{
     runtime::{relay_sending::Reached, relay_transit::RelayTransitStay},
 };
 
-fn coordination(coordinator: &str, process_epoch: u64, sequence: u64) -> CoordinationIdentity {
-    CoordinationIdentity::new(named(coordinator), process_epoch, sequence)
+fn coordination(coordinator: &str, process_epoch: u64, sequence: u64) -> GateOperation {
+    GateOperation::Coordination(CoordinationIdentity::new(
+        named(coordinator),
+        process_epoch,
+        sequence,
+    ))
+}
+
+/// The identity of a drain question, apart from the hold it asks about.
+fn question_identity() -> CoordinationIdentity {
+    CoordinationIdentity::new(named("coordinator-a"), 7, 99)
 }
 
 #[nervix_primitives::test]
@@ -81,7 +90,7 @@ async fn releasing_an_ended_unit_leaves_its_prepared_replacement_and_sibling_ins
         &runtime.inner.handoff_releases,
         &domain,
         EntityAlterHold {
-            coordination: coordination("coordinator", 1, 1),
+            held_for: coordination("coordinator", 1, 1),
             gates: EntityGateHold {
                 gates: Vec::new(),
                 branch_gates: Vec::new(),
@@ -119,7 +128,7 @@ async fn releasing_an_ended_unit_leaves_its_prepared_replacement_and_sibling_ins
 fn bolero_freeze_sequences_publish_exact_coordination_owners() {
     /// A hand-over that has not ended, and the move the unit's branches hand over to.
     struct BegunHandOver {
-        owner: CoordinationIdentity,
+        owner: GateOperation,
         hand_over: HandOver,
     }
 
@@ -484,7 +493,7 @@ async fn entity_gate_operation_releases_when_its_lease_deadline_expires() {
 /// up, and returns the relay's gate.
 async fn engage_ownership_hold(
     runtime: &Runtime,
-    coordination: &CoordinationIdentity,
+    coordination: &GateOperation,
     domain: &DomainName,
     relay: &RelayName,
     deadline: Instant,
@@ -515,7 +524,7 @@ async fn engage_ownership_hold(
 /// Reads the drain of the hold `coordination` keeps on one relay, as its coordinator does.
 fn read_ownership_drain(
     runtime: &Runtime,
-    coordination: &CoordinationIdentity,
+    coordination: &GateOperation,
     domain: &DomainName,
     relay: &RelayName,
 ) -> Result<EntityDrainStatus, Report<EntityGateOperationError>> {
@@ -525,6 +534,7 @@ fn read_ownership_drain(
         std::slice::from_ref(relay),
         &EntityGateTargets::Entities(Vec::new()),
         EntityGatePurpose::OwnershipHandoff,
+        EntityDrainStep::Settle,
     )
 }
 
@@ -635,7 +645,7 @@ async fn an_ending_hold_stays_until_its_release_and_is_not_taken_up_again() {
     assert_eq!(
         runtime.ownership_holds(),
         vec![OwnershipHold {
-            coordination: coordination.clone(),
+            held_for: coordination.clone(),
             domain: domain.clone(),
             targets: EntityGateTargets::Entities(Vec::new()),
         }]
@@ -702,6 +712,7 @@ async fn reading_the_drain_of_an_alteration_leaves_its_hold_deadline_bound() {
             std::slice::from_ref(&relay),
             &targets,
             EntityGatePurpose::ModelAlteration,
+            EntityDrainStep::Settle,
         )
         .assured("the alteration reads its drain");
     assert!(runtime.ownership_holds().is_empty());
@@ -1162,6 +1173,7 @@ async fn retries_require_the_same_scope_and_stale_operations_cannot_observe_or_r
             std::slice::from_ref(&held_relay),
             &nervix_models::EntityGateTargets::Entities(Vec::new()),
             EntityGatePurpose::ModelAlteration,
+            EntityDrainStep::Settle,
         )
         .expect("the exact operation and scope should report status");
     assert!(
@@ -1172,6 +1184,7 @@ async fn retries_require_the_same_scope_and_stale_operations_cannot_observe_or_r
                 std::slice::from_ref(&held_relay),
                 &nervix_models::EntityGateTargets::Entities(Vec::new()),
                 EntityGatePurpose::ModelAlteration,
+                EntityDrainStep::Settle,
             )
             .is_err()
     );
@@ -1238,6 +1251,7 @@ async fn releasing_one_coordinator_preserves_an_overlapping_ownership_freeze() {
                     &[],
                     &targets,
                     EntityGatePurpose::OwnershipHandoff,
+                    EntityDrainStep::Settle,
                 )
                 .expect("each exact hold reports its drain and installs its freeze")
                 .is_drained()
@@ -1506,7 +1520,7 @@ fn ownership_handoff_keeps_internal_moved_group_relays_open() {
 struct MovedPair {
     runtime: Runtime,
     domain: DomainName,
-    gate: CoordinationIdentity,
+    gate: GateOperation,
     held: [RelayName; 1],
     targets: EntityGateTargets,
     incoming: RelayBoundaryFanout,
@@ -1637,6 +1651,7 @@ impl MovedPair {
                 &self.held,
                 &self.targets,
                 EntityGatePurpose::OwnershipHandoff,
+                EntityDrainStep::Settle,
             )
             .assured("the hold is engaged")
     }
@@ -1644,8 +1659,8 @@ impl MovedPair {
     /// Drains the hold up to `step`, as a participant asked for it does.
     async fn drain(&self, step: EntityDrainStep) -> EntityDrainStatus {
         let question = EntityDrainRequest {
-            coordination: coordination("leader-a", 10, 2),
-            gate: self.gate.clone(),
+            coordination: question_identity(),
+            operation: self.gate.clone(),
             domain: self.domain.clone(),
             step,
         };
@@ -1853,8 +1868,8 @@ async fn only_the_last_step_waits_for_the_acknowledgements_of_a_moved_ingestor()
         .assured("the planned move's hold engages");
     let drain = async |step| {
         let question = EntityDrainRequest {
-            coordination: coordination("leader-a", 10, 2),
-            gate: gate.clone(),
+            coordination: question_identity(),
+            operation: gate.clone(),
             domain: domain.clone(),
             step,
         };
@@ -1959,6 +1974,7 @@ async fn ownership_handoff_expiry_reopens_gates_after_an_unfinished_local_flush(
             std::slice::from_ref(&relay),
             &nervix_models::EntityGateTargets::Entities((std::slice::from_ref(&entity)).to_vec()),
             EntityGatePurpose::OwnershipHandoff,
+            EntityDrainStep::Settle,
         )
         .expect("the engaged operation reports its pending flush");
     assert_eq!(status.node_work_items, 1);
@@ -2019,8 +2035,8 @@ async fn a_held_gate_flushes_a_batch_its_ingestor_hands_on_after_the_flush() {
             .assured("the hold of one ingestor engages");
         let held = runtime
             .entity_drain(&EntityDrainRequest {
-                coordination: coordination.clone(),
-                gate: coordination,
+                coordination: question_identity(),
+                operation: coordination,
                 domain,
                 step: EntityDrainStep::Settle,
             })
@@ -2093,8 +2109,8 @@ async fn a_held_gate_flushes_a_record_its_graph_node_took_in_after_the_flush() {
             .assured("the hold of an ingestor and the guest behind it engages");
         let held = runtime
             .entity_drain(&EntityDrainRequest {
-                coordination: coordination.clone(),
-                gate: coordination,
+                coordination: question_identity(),
+                operation: coordination,
                 domain,
                 step: EntityDrainStep::Settle,
             })
@@ -2132,10 +2148,111 @@ async fn a_held_gate_flushes_a_record_its_graph_node_took_in_after_the_flush() {
     }
 }
 
+/// A planned move's next phase extends the hold it keeps: the relays the phase adds hold back their
+/// producers, a repeated engagement of either phase observes the hold, a scope that is neither is
+/// refused, and the release ends every phase's hold.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_moves_next_phase_extends_its_hold_by_the_relays_and_units_it_adds() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let held_for = coordination("leader-a", 7, 1);
+    let mut gates = Vec::new();
+    for name in ["first", "second"] {
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
+        gates.push(fanout.dispatch_gate());
+        runtime.inner.relay_boundary_fanouts.insert(
+            DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, named::<RelayName>(name)),
+            fanout,
+        );
+    }
+    let (_, first_units) = moved_units("upstream");
+    let (downstream, _) = moved_units("downstream");
+    let EntityGateTargets::Units(mut both_units) = first_units.clone() else {
+        unreachable!("the move holds units");
+    };
+    both_units.push(NodeUnitRef::new(downstream, Unit::SINGLE));
+    let both_units = EntityGateTargets::Units(both_units);
+    let first_phase = [named::<RelayName>("first")];
+    let both_phases = [named::<RelayName>("first"), named::<RelayName>("second")];
+    let engage = |relays: &'static [&'static str], targets: EntityGateTargets| {
+        let runtime = runtime.clone();
+        let domain = domain.clone();
+        let held_for = held_for.clone();
+        async move {
+            let relays = relays
+                .iter()
+                .map(|name| named::<RelayName>(name))
+                .collect::<Vec<_>>();
+            runtime
+                .engage_entity_gate_operation(
+                    &held_for,
+                    &domain,
+                    &relays,
+                    &targets,
+                    EntityGatePurpose::OwnershipHandoff,
+                    EntityGateLease {
+                        deadline: Instant::now() + Duration::from_secs(60),
+                        reason: "a planned move's phase",
+                    },
+                )
+                .await
+        }
+    };
+
+    engage(&["first"], first_units.clone())
+        .await
+        .assured("the move's first phase engages");
+    assert!(gates[0].is_closed());
+    assert!(!gates[1].is_closed(), "the second phase's relay stays open");
+
+    engage(&["first", "second"], both_units.clone())
+        .await
+        .assured("the move's second phase extends its hold");
+    assert!(gates[1].is_closed(), "the second phase holds its relay");
+    engage(&["first"], first_units.clone())
+        .await
+        .assured("a repeated engagement of the first phase observes the hold");
+    assert!(
+        engage(&["third"], first_units.clone()).await.is_err(),
+        "a scope that is no phase of the hold is refused"
+    );
+    let read = |relays: &[RelayName], targets: &EntityGateTargets| {
+        runtime.entity_gate_operation_drain_status(
+            &held_for,
+            &domain,
+            relays,
+            targets,
+            EntityGatePurpose::OwnershipHandoff,
+            EntityDrainStep::Settle,
+        )
+    };
+    assert!(
+        read(&first_phase, &first_units).is_err(),
+        "the hold is read by the scope it keeps since its second phase"
+    );
+    read(&both_phases, &both_units).assured("the extended hold reports its drain");
+
+    runtime
+        .release_entity_gate_operation(&held_for, &domain)
+        .await
+        .assured("the move's release ends its hold");
+    assert!(
+        gates.iter().all(|gate| !gate.is_closed()),
+        "the release reopens the relays of every phase"
+    );
+}
+
+/// The units of one moved deduplicator, held by a planned move.
+fn moved_units(name: &str) -> (NodeRef, EntityGateTargets) {
+    let entity = NodeRef::new(ModelKind::Deduplicator, named::<ModelName>(name));
+    let targets = EntityGateTargets::Units(vec![NodeUnitRef::new(entity.clone(), Unit::SINGLE)]);
+    (entity, targets)
+}
+
 /// Has `coordinator` hold `relays` around `processor` for `purpose`, until 30 seconds from now.
 async fn hold_processor(
     runtime: &Runtime,
-    coordinator: &CoordinationIdentity,
+    coordinator: &GateOperation,
     domain: &DomainName,
     relays: &[RelayName],
     processor: &NodeRef,

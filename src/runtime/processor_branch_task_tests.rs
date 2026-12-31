@@ -1107,7 +1107,9 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
         .entry(DomainNodeUnitRef::single(junction.in_domain(&domain)))
         .or_default()
         .clone();
-    let gate = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+    let gate = nervix_models::GateOperation::Coordination(
+        nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1),
+    );
     freeze.insert(gate.clone());
     let intake = BranchIntake::new(branch.domain_clock.clone(), 1, counters.clone());
     let (commands, command_rx) = mpsc::channel(1);
@@ -1223,7 +1225,9 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
         .entry(unit)
         .or_default()
         .clone();
-    let gate = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+    let gate = nervix_models::GateOperation::Coordination(
+        nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1),
+    );
     let intake = BranchIntake::new(branch.domain_clock.clone(), 1, counters.clone());
     let reading = intake.offer();
     let (commands, command_rx) = mpsc::channel(1);

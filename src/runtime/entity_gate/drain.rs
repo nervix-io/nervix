@@ -154,14 +154,14 @@ impl Runtime {
         // The question's own identity ends with the exchange that carried it here.
         let EntityDrainRequest {
             coordination: _,
-            gate: coordination,
+            operation: held_for,
             domain,
             step,
         } = request;
         let operation = {
-            let Some(hold) = self.inner.entity_gate_holds.get(coordination) else {
+            let Some(hold) = self.inner.entity_gate_holds.get(held_for) else {
                 return Err(EntityGateOperationError::NotHeld {
-                    coordination: coordination.clone(),
+                    held_for: held_for.clone(),
                 }
                 .as_remote_failure(RemoteOperationSubject::domain(domain)));
             };
@@ -170,14 +170,14 @@ impl Runtime {
         let scope = operation.scope();
         if &scope.domain != domain {
             return Err(EntityGateOperationError::DomainMismatch {
-                coordination: coordination.clone(),
+                held_for: held_for.clone(),
                 actual: scope.domain.clone(),
                 requested: domain.clone(),
             }
             .as_remote_failure(RemoteOperationSubject::domain(domain)));
         }
         Ok(HeldEntityDrain {
-            coordination: coordination.clone(),
+            held_for: held_for.clone(),
             operation,
             step: *step,
         })
@@ -191,13 +191,13 @@ impl Runtime {
         hold: HeldEntityDrain,
         mut require_authority: impl FnMut(
             EntityGatePurpose,
-            &CoordinationIdentity,
+            &GateOperation,
             &DomainName,
         ) -> Result<(), RemoteOperationFailure>,
         mut progress: impl FnMut(EntityDrainStatus),
     ) -> Result<EntityDrainStatus, RemoteOperationFailure> {
         let HeldEntityDrain {
-            coordination,
+            held_for,
             operation,
             step,
         } = &hold;
@@ -209,7 +209,7 @@ impl Runtime {
             })
         };
         let purpose = scope.purpose;
-        require_authority(purpose, coordination, domain)?;
+        require_authority(purpose, held_for, domain)?;
         let mut installed = self.inner.applied_runtime_revisions.subscribe();
         let mut previous = None;
         loop {
@@ -221,7 +221,7 @@ impl Runtime {
             let flush_progress = flushes
                 .as_ref()
                 .map(|flushes| flushes.observe_completions());
-            let owners = self.entity_drain_owners(scope, *step);
+            let owners = self.entity_drain_owners(&scope, *step);
             let mut last_flush = None;
             let counts = owners.observe(purpose);
             loop {
@@ -235,7 +235,7 @@ impl Runtime {
                     .map(|count| count.signal().notified())
                     .collect::<FuturesUnordered<_>>();
 
-                require_authority(purpose, coordination, domain)?;
+                require_authority(purpose, held_for, domain)?;
                 // Pair each notification with its owner's read-modify-write before taking the
                 // ordered snapshot. A release that already happened is visible here, or its
                 // publisher can see the registration and wake the wait.
@@ -243,21 +243,21 @@ impl Runtime {
                     count.synchronize();
                 }
                 let status = {
-                    let current = self.inner.entity_gate_holds.get(coordination);
+                    let current = self.inner.entity_gate_holds.get(held_for);
                     let Some(current) = current.filter(|entry| {
                         Arc::ptr_eq(entry.value(), operation) && !entry.has_ended()
                     }) else {
                         return Err(remote_failure(EntityGateOperationError::LeaseEnded {
-                            coordination: coordination.clone(),
+                            held_for: held_for.clone(),
                         }));
                     };
                     // Holding the registry entry joins the drained observation to the freeze
                     // and take-up of this exact lease while its release waits for the entry.
-                    self.read_held_entity_gate(coordination, current.value(), *step)
+                    self.read_held_entity_gate(held_for, current.value(), *step)
                         .map_err(|error| remote_failure(error.current_context().clone()))?
                 };
                 if status.is_drained() {
-                    tracing::trace!(%domain, %coordination, ?step, "entity gate drained");
+                    tracing::trace!(%domain, %held_for, ?step, "entity gate drained");
                     return Ok(status);
                 }
                 let motion = owners.motion(&status);
@@ -268,7 +268,7 @@ impl Runtime {
                         .as_ref()
                         .is_some_and(|flushes| flushes.request_for_drain())
                 {
-                    tracing::trace!(%domain, %coordination, "entity gate requested a force flush");
+                    tracing::trace!(%domain, %held_for, "entity gate requested a force flush");
                     last_flush = Some(motion);
                 }
                 if let Some(flushes) = &flushes {
@@ -276,7 +276,7 @@ impl Runtime {
                 }
                 if previous.as_ref() != Some(&status) {
                     tracing::trace!(
-                        %domain, %coordination,
+                        %domain, %held_for,
                         relay_batches = status.buffered_relay_batches,
                         work_items = status.node_work_items,
                         outstanding_acks = status.outstanding_acks,
@@ -301,7 +301,10 @@ impl Runtime {
 
     fn entity_drain_owners(&self, scope: &EntityGateScope, step: EntityDrainStep) -> DrainOwners {
         let mut owners = DrainOwners::default();
-        if scope.purpose == EntityGatePurpose::OwnershipHandoff {
+        if matches!(
+            scope.purpose,
+            EntityGatePurpose::OwnershipHandoff | EntityGatePurpose::IngestorLayoutChange
+        ) {
             let revision = self
                 .inner
                 .executions
@@ -331,7 +334,12 @@ impl Runtime {
             EntityDrainStep::EmptyRelays => false,
             EntityDrainStep::HandOn | EntityDrainStep::Settle => true,
         };
-        if reads_units && scope.purpose == EntityGatePurpose::OwnershipHandoff {
+        if reads_units
+            && matches!(
+                scope.purpose,
+                EntityGatePurpose::OwnershipHandoff | EntityGatePurpose::IngestorLayoutChange
+            )
+        {
             let mut wasm_units = units.clone();
             wasm_units.retain(|unit| unit.node.kind == ModelKind::WasmProcessor);
             owners.guest_units = self.quiesce_counters_of(&scope.domain, &wasm_units);

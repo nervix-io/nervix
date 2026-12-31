@@ -397,9 +397,31 @@ impl FollowerNews for Runtime {
             {
                 Err(FollowerTellRefusal::LeftCluster)
             }
-            Err(error) => Err(FollowerTellRefusal::Operation(
-                RemoteOperationFailure::failed(subject, format!("{error:#}")),
-            )),
+            Err(error) => match error.current_context() {
+                // A restarting peer opens its interconnect before initial parameter discovery and
+                // handler registration, so it runs no graph yet and holds no stale branch view.
+                // Treating it as without graphs keeps healthy owners' activity reports from
+                // stalling during the restart while maintenance and the next change still bring it
+                // the complete table once it runs graphs.
+                nervix_interconnect::RequestError::RemoteRejected {
+                    failure: nervix_interconnect::RemoteRequestFailure::HandlerNotRegistered,
+                    ..
+                } => Err(FollowerTellRefusal::RunsNoGraph),
+                nervix_interconnect::RequestError::TargetLeft { .. }
+                | nervix_interconnect::RequestError::ShuttingDown { .. } => Err(
+                    FollowerTellRefusal::Operation(RemoteOperationFailure::unavailable(subject)),
+                ),
+                nervix_interconnect::RequestError::RemoteRejected { failure, .. }
+                    if failure.later_send_may_avoid() =>
+                {
+                    Err(FollowerTellRefusal::Operation(
+                        RemoteOperationFailure::not_ready(subject),
+                    ))
+                }
+                _ => Err(FollowerTellRefusal::Operation(
+                    RemoteOperationFailure::failed(subject, format!("{error:#}")),
+                )),
+            },
         }
     }
 }

@@ -254,7 +254,7 @@ impl ApplicationProgressState {
         self.inner.local.borrow().runs_no_graph()
     }
 
-    /// Whether this incarnation has prepared at least one runtime revision and so runs graphs.
+    /// Whether this incarnation has prepared its first runtime revision and runs graphs.
     pub(in crate::application) fn runs_graphs(&self) -> bool {
         self.inner.local.borrow().runs_graphs()
     }

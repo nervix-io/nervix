@@ -564,10 +564,12 @@ that are in no save ([Data-Plane
 Concurrency](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze)). The source sends
 the destination a small revision, length and digest description for each branch. The destination
 fetches each exact checkpoint that capture retained in the source's stable storage through the bulk
-stream and verifies it before restoring the guest. A fetch or restore failure ends the handoff
-before the schedule changes. The replacement instances then restore the transferred checkpoints. See
-[Planned Ownership Handoffs And
-Failover](./control-plane.md#planned-ownership-handoffs-and-failover).
+stream and verifies it before restoring the guest. A fetch or restore failure ends the move without
+switching it, before the schedule changes. The replacement instances then restore the transferred
+checkpoints. The destination keeps the checkpoints it prepared, under the identity of the move, for
+as long as the move is recorded, and installs them when it applies the move's switch, whichever
+leader wrote it; a move that ends without switching discards them on every node that applies its
+end. See [The Record Of A Move](./control-plane.md#the-record-of-a-move).
 
 ### Forced Recovery
 
@@ -657,9 +659,11 @@ again:
   gap](#branches-that-are-moving);
 - a replica records what it holds of each placement apart, and its report counts only toward the
   placement it names, so a checkpoint of a replaced generation never speaks for the current one;
-- a handoff or forced-recovery preparation is bound to the fingerprint of the unit's target
-  ownership, which covers every generation the unit's record names, so a preparation staged before a
-  transition cannot activate after it;
+- a handoff preparation activates only through the switch of the recorded move that prepared it,
+  which the move's begin and switch fence against every change of the unit's record and the
+  domain's Models since the move was planned, so a preparation staged before a transition cannot
+  activate after it; a forced-recovery preparation is bound to the fingerprint of the unit's target
+  ownership, which covers every generation the unit's record names;
 - a restarted former owner is inert until it has applied the committed schedule, and a save of a
   branch whose generation moved on is refused before the guest is asked for it;
 - every save names the lifetime of the branch that made it, and a guest continues only from a save of

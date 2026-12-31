@@ -144,8 +144,12 @@ impl CoveredUnit {
     }
 
     /// Closes the unit's relay for a reset of `scope`.
-    async fn close_for(&self, scope: WasmStateResetScope) -> CoordinationIdentity {
-        let gate = CoordinationIdentity::new(named("node-1"), 1, 1);
+    async fn close_for(&self, scope: WasmStateResetScope) -> nervix_models::GateOperation {
+        let gate = nervix_models::GateOperation::Coordination(CoordinationIdentity::new(
+            named("node-1"),
+            1,
+            1,
+        ));
         self.runtime
             .engage_entity_gate_operation(
                 &gate,

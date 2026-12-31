@@ -569,19 +569,19 @@ fn an_earlier_decision_sequence_never_overwrites_a_newer_branch_standing() {
     // An older decision from before this part was created cannot mark it Ended.
     part.follow_at(BranchStanding::Ended, 4);
     assert_eq!(
-        part.0.contents.lock().lifetime,
+        part.inner().contents.lock().lifetime,
         PartLifetime::Kept(BranchStanding::Held)
     );
     // A newer decision updates standing, and an older one arriving afterwards is ignored.
     part.follow_at(BranchStanding::Draining, 7);
     part.follow_at(BranchStanding::Held, 6);
     assert_eq!(
-        part.0.contents.lock().lifetime,
+        part.inner().contents.lock().lifetime,
         PartLifetime::Kept(BranchStanding::Draining)
     );
     part.follow_at(BranchStanding::Ended, 8);
     assert_eq!(
-        part.0.contents.lock().lifetime,
+        part.inner().contents.lock().lifetime,
         PartLifetime::Kept(BranchStanding::Ended)
     );
 }
@@ -592,7 +592,7 @@ fn an_earlier_decision_sequence_never_overwrites_a_newer_branch_standing() {
 fn a_part_forgets_the_subscribers_that_left() {
     let unit = undivided_unit(2);
     let part = part_of(&unit, "acme", 1, None);
-    let queues = || part.0.contents.lock().forwarding.len();
+    let queues = || part.inner().contents.lock().forwarding.len();
     for value in 1..=256 {
         let subscriber = format!("node-{value}");
         store_for(&part, "acme", value, &[named(&subscriber)]);
@@ -790,7 +790,7 @@ impl BatchesOnTheirWay {
         let current = self.lifetimes.len() - 1;
         for (lifetime, part) in self.lifetimes.iter().enumerate() {
             assert_eq!(part.usage().taken, 0);
-            assert!(part.0.contents.lock().forwarding.len() <= Self::NODES.len());
+            assert!(part.inner().contents.lock().forwarding.len() <= Self::NODES.len());
             assert_eq!(
                 part.begin_use().is_some(),
                 lifetime == current,

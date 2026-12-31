@@ -708,7 +708,9 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
         )
         .await;
     assert_eq!(counters.admitted_work(), 1);
-    let coordination = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+    let coordination = nervix_models::GateOperation::Coordination(
+        nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1),
+    );
     let entity = NodeRef::new(ModelKind::Ingestor, ingestor.clone());
     let engagement = {
         let runtime = runtime.clone();
@@ -770,6 +772,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
                     (std::slice::from_ref(&entity)).to_vec(),
                 ),
                 EntityGatePurpose::OwnershipHandoff,
+                nervix_interconnect::EntityDrainStep::Settle,
             )
             .expect("the exact handoff scope reports its drain")
             .is_drained()
@@ -824,7 +827,9 @@ async fn a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_hol
         .entry(DomainNodeUnitRef::single(entity.in_domain(&domain)))
         .or_default()
         .clone();
-    let gate = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+    let gate = nervix_models::GateOperation::Coordination(
+        nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1),
+    );
     freeze.insert(gate.clone());
     let (branch_sender, mut branch_output) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);

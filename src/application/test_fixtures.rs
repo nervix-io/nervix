@@ -455,7 +455,6 @@ fn test_session_service(
         inner: Arc::new(SessionServiceInner {
             licensing,
             raft_timings: RaftTimings::default(),
-            gossip_interval: crate::cluster::MembershipSettings::default().gossip_interval(),
             operational: nervix_models::NodeOperationalCapabilities::default(),
             session_limits: nervix_client_wire::SessionLimits::from(
                 nervix_models::SessionCapabilities::default().bounds(),
@@ -515,6 +514,7 @@ fn test_session_service(
             transaction_executions: DashMap::with_hasher(RandomState::new()),
             transaction_recovery: Default::default(),
             ownership_handoff_operations: nervix_primitives::sync::Mutex::new(()),
+            move_runs: Default::default(),
             resource_upload_executions: Default::default(),
             resource_replication_executions: DashMap::with_hasher(RandomState::new()),
             retained_backups: Default::default(),

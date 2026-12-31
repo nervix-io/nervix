@@ -383,19 +383,15 @@ pub(super) async fn exercise_pause_partition(
     }
     assert_eq!(received_seqs, vec![1, 2]);
 
-    // Wait until the producer observes Suspended admission, the owner has answered the initial
-    // burst (so `outstanding batches: 0`), and that NotTaken reply has had time to cross the
-    // owner -> serving -> client links (each <= 100ms simulated latency) while admission is still
-    // suspended by the 2-per-2s PAUSE allowance.
+    // Wait until the owning node finishes acknowledging the initial burst (and queues the
+    // NotTaken Rows reply), then fence the shared ordered forwarding link and client session by
+    // opening and closing a probe producer through the serving node so the NotTaken Rows reply is
+    // guaranteed to have reached the client before we sever the link.
     timeout(READY, async {
-        while producer.admission() != nervix_models::ClientProducerAdmission::Suspended {
-            sleep(POLL).await;
-        }
         loop {
-            if command(owner_client, "DESCRIBE INGESTOR paced_in;")
-                .await?
-                .message
-                .contains("outstanding batches: 0")
+            let output = command(owner_client, "DESCRIBE INGESTOR paced_in;").await?;
+            if output.message.contains("outstanding batches: 0")
+                && producer.admission() == nervix_models::ClientProducerAdmission::Suspended
             {
                 return Ok::<(), io::Error>(());
             }
@@ -404,16 +400,28 @@ pub(super) async fn exercise_pause_partition(
     })
     .await
     .map_err(|_| {
-        io::Error::other(
-            "the producer never observed suspended admission and the NotTaken settlement during \
-             PAUSE",
-        )
+        io::Error::other("the initial burst never settled into suspended admission during PAUSE")
     })??;
-    sleep(Duration::from_millis(250)).await;
+    let probe = serving_client
+        .open_ingestor(
+            domain(),
+            "paced_in".parse().assured("a literal ingestor name"),
+            vec![field],
+            ClientProducerLimits {
+                batches: NonZeroU32::MIN,
+                bytes,
+            },
+        )
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    probe
+        .close()
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
     assert_eq!(
         producer.admission(),
         nervix_models::ClientProducerAdmission::Suspended,
-        "admission must still be suspended when the partition severs the link"
+        "admission must still be suspended when the partition begins"
     );
 
     trace.record(

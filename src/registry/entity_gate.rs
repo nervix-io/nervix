@@ -613,10 +613,11 @@ impl<'a> PlannedMove<'a> {
 }
 
 /// The nodes an ownership-handoff gate holds: every node on which the base or the target schedule
-/// runs an affected entity, one of the gated relays, or an entity that writes rows into one of them
-/// in whichever way. Only those nodes can admit work into the moved scope, hold work of the moved
-/// units themselves, or run them once the handoff activates, so no other node has anything for the
-/// gate to hold.
+/// runs an affected entity, a relay the hold drains, or an entity that writes rows into one of the
+/// gated relays in whichever way. The hold drains the gated relays and every other relay an
+/// affected entity reads, which only affected entities write and the hold leaves open so the work
+/// on them can drain. Only those nodes can admit work into the moved scope, hold work it must
+/// drain, or run it once the handoff activates, so no other node has anything for the gate to hold.
 ///
 /// Another node can still hold records a moved ingestor admitted, which the gate waits for through
 /// the ingestor's acknowledgements. [`EntityGatePlan::record_carriers`] names those nodes; they are
@@ -629,20 +630,25 @@ pub(crate) fn ownership_handoff_gate_participants(
 ) -> BTreeSet<ClusterNodeName> {
     let affected = affected_entities.iter().cloned().collect::<HashSet<_>>();
     let gated_relays = relays.iter().cloned().collect::<HashSet<_>>();
+    let mut drained_relays = gated_relays.clone();
+    drained_relays.extend(entity_pause_relays_for_schedule(
+        &base.schedule,
+        affected_entities,
+    ));
     let mut participants = BTreeSet::new();
     for scheduled in [base, target] {
         for placed in scheduled.nodes() {
             let identity = placed.identity();
             let is_affected = affected.contains(&identity);
-            let is_gated_relay = identity.kind == ModelKind::Relay
-                && gated_relays.contains(&RelayName::from(&identity.identifier));
+            let is_drained_relay = identity.kind == ModelKind::Relay
+                && drained_relays.contains(&RelayName::from(&identity.identifier));
             let mut writes_gated_relay = false;
             for write in placed.node.config.relay_access().writes {
                 if gated_relays.contains(write.relay) {
                     writes_gated_relay = true;
                 }
             }
-            if is_affected || is_gated_relay || writes_gated_relay {
+            if is_affected || is_drained_relay || writes_gated_relay {
                 participants.extend(placed.execution_nodes());
             }
         }

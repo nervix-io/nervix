@@ -844,11 +844,14 @@ Feature: State reads in key order
       SHOW RELAY events MATERIALIZED STATE record FORMAT JSON;
       """
     Then a reply is held before it asks for the page of partition 1 of RELAY "events"
-    When runtime installation on node "node-2" is paused
-    And these Plexus commands begin executing in the background as "move"
+    Given ownership handoff for domain "{{domain}}" pauses before its schedule commit
+    When these Plexus commands begin executing in the background as "move"
       """
       RELOCATE RELAY events PARTITION 1 ONTO NODE node-2 IGNORE PREFERENCES;
       """
+    Then the ownership handoff commit pause for domain "{{domain}}" is reached
+    When runtime installation on node "node-2" is paused
+    And the ownership handoff commit pause for domain "{{domain}}" is released
     Then node "node-2" reaches its runtime installation pause
     Given client "observer" is connected to node "<reader>"
     When client "observer" runs this DESCRIBE in the background

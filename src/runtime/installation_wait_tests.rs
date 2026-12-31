@@ -76,7 +76,7 @@ impl EndingUnit {
     }
 
     /// Engages the hold a coordinator has on the unit while it changes the graph.
-    async fn hold(&self, coordination: &CoordinationIdentity) {
+    async fn hold(&self, coordination: &nervix_models::GateOperation) {
         self.runtime
             .engage_entity_gate_operation(
                 coordination,
@@ -166,7 +166,11 @@ async fn a_unit_whose_work_nothing_counts_has_some_in_hand_unless_a_coordinator_
         "nobody stopped or flushed the unit"
     );
 
-    let coordination = CoordinationIdentity::new(named("leader"), 7, 1);
+    let coordination = nervix_models::GateOperation::Coordination(CoordinationIdentity::new(
+        named("leader"),
+        7,
+        1,
+    ));
     ending.hold(&coordination).await;
     assert!(!ending.has_work_in_hand());
     let work = NodeQuiesceWorkGuard::begin(ending.counters());

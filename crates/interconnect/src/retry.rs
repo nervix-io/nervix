@@ -223,6 +223,7 @@ impl RemoteRequestFailure {
             | Self::PayloadTooLarge { .. }
             | Self::MemoryBudgetExceeded { .. }
             | Self::CoordinationIdentityMismatch
+            | Self::MoveStepLeaderMismatch
             | Self::PreconditionChanged => false,
         }
     }

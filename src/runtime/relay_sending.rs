@@ -273,7 +273,7 @@ impl<'part> Entrance<'part, '_> {
             let faults = &self.runtime.inner.fault_injection;
             faults.pause_owner_relay_fanout_if_armed(self.domain).await;
             faults
-                .pause_owner_relay_partition_fanout_if_armed(self.domain, self.relay, unit.unit())
+                .pause_owner_relay_unit_fanout_if_armed(self.domain, self.relay, unit.unit())
                 .await;
         }
         loop {

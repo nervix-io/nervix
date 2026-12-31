@@ -639,9 +639,10 @@ Feature: Relocating runtime nodes onto a named cluster node
       {"audited_id":"txn-1","tenant":"acme"} | key={"tenant":"acme"}
       {"audited_id":"txn-1","tenant":"beta"} | key={"tenant":"beta"}
       """
-    # The move commits with node-2 as the deduplicator's owner, and node-2 restarts before the
-    # coordinator asks it to activate the move. The restarted node-2 runs the moved deduplicator
-    # from the state the move prepared, and refuses the request, which names its earlier run.
+    # The move switches with node-2 as the deduplicator's owner, and node-2 restarts before the
+    # move's executor asks it to activate the move. The restarted node-2 kept the copy the move
+    # prepared while the move is recorded, runs the moved deduplicator from it, and answers the
+    # activation, so the move ends and its command answers once with the move it made.
     Given ownership handoff for domain "{{domain}}" pauses before activation
     When these Plexus commands begin executing in the background
       """
@@ -655,9 +656,11 @@ Feature: Relocating runtime nodes onto a named cluster node
     And every other node's gossip eventually lists a run of node "node-2" that is not terminating
     And within "60s" node "node-1" eventually describes the current run of node "node-2" as recorded
     When the ownership handoff activation pause for domain "{{domain}}" is released
-    # A leader that cannot record the coordinator's outcome runs the relocation again, and that
-    # later run finds the deduplicator already on node-2's new run.
-    Then the background Plexus execution either fails with "ownership state activation did not complete" or succeeds with "relocated 0 of 1 execution unit(s) onto node 'node-2'"
+    Then the background Plexus execution succeeds
+    And the last command output contains
+      """
+      relocated 1 of 1 execution unit(s) onto node 'node-2'
+      """
     # Read the status apart from the session that holds both subscriptions, which stays open
     # wherever leadership has gone.
     When this Plexus command request is executed on the leader node
@@ -693,10 +696,10 @@ Feature: Relocating runtime nodes onto a named cluster node
     And the relay subscription does not receive a payload within "5s"
 
   # The destination restarts after it confirmed its copy of the deduplicator's state and before
-  # the move is committed. Its new run's record is not committed yet, so the move's commit can
-  # still pass, as when a restarted node's announcement is slow to commit. The leader reconciles
-  # preparations when it sees the destination's new run, and only then does the held commit go
-  # ahead.
+  # the move switches. Its new run's record is not committed yet, so the move's switch can still
+  # pass, as when a restarted node's announcement is slow to commit. The restarted destination keeps
+  # the copy it reloaded while the move is recorded. Once its new run is recorded, it applies the
+  # switch and runs the moved deduplicator from that copy.
   @ownership-state-handoff @shutdown_qualification
   Scenario: A destination that restarts between confirming a move and its commit starts the moved deduplicator with its state
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
@@ -780,24 +783,29 @@ Feature: Relocating runtime nodes onto a named cluster node
     Then the ownership handoff commit pause for domain "{{domain}}" is reached
     When node "node-2" is stopped
     And node "node-2" holds back the announcement of its node record
-    And ownership handoff preparation reconciliations of node "node-2" are observed
+    And the recorded moves node "node-2" applies are observed
     And node "node-2" is started
     Then node "node-1" eventually reports interconnect to "node-2" as "connected"
     And node "node-2" eventually reports interconnect to "node-1" as "connected"
-    And node "node-2" eventually reconciles its ownership handoff preparations
     Given command finalization on node "node-1" pauses before its outcome is recorded
     When the ownership handoff commit pause for domain "{{domain}}" is released
     Then within "30s" node "node-1" eventually reports status containing "- domain={{domain}} kind=deduplicator name=dedup_txns owner=node-2"
     When node "node-2" announces its node record again
+    # A node applies the committed state only once its own run is recorded.
+    Then node "node-2" eventually applies the recorded moves
     # A leader that cannot record the coordinator's outcome runs the relocation again. The outcome
     # waits until node-2's new run is recorded, so a later run finds the deduplicator on node-2
     # rather than node-2 without a committed record.
     Then the command finalization pause on node "node-1" is reached
     And within "60s" node "node-1" eventually describes the current run of node "node-2" as recorded
     When the command finalization pause on node "node-1" is released
-    Then the background Plexus execution either fails with "ownership state activation did not complete" or succeeds with "relocated 0 of 1 execution unit(s) onto node 'node-2'"
-    # The refused activation releases the move's hold once each node runs the move, so fresh
-    # transactions show when records reach the moved deduplicator again before repeats are checked.
+    # The move switched and its executor activated it on node-2's new run, which kept the copy, so
+    # the relocation answers once with the move it made, whichever run of the command answers.
+    Then the background Plexus execution succeeds
+    And the last command output contains
+      """
+      relocated 1 of 1 execution unit(s) onto node 'node-2'
+      """
     And node "node-2" observability metric "nervix_graph_node_private_state_bytes" with labels eventually reaches at least 1
       """
       domain="{{domain}}"
@@ -810,6 +818,8 @@ Feature: Relocating runtime nodes onto a named cluster node
       kind="deduplicator"
       node="dedup_txns"
       """
+    # The move's end releases its hold once each node runs the move, so fresh transactions show
+    # when records reach the moved deduplicator again before repeats are checked.
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/relocate"
       """
       {"tenant":"acme","transaction_id":"txn-probe","amount":3}
@@ -1307,7 +1317,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
 
   @ownership-state-handoff @shutdown_qualification @slots_2
-  Scenario: A lost prepare response is reconciled before a later relocation
+  Scenario: A lost prepare response ends its move before a later relocation
     Given runtime replication is configured with replica count 0 and snapshot interval "1h"
     And entity gate deadline is configured as "1s"
     And the production sticky scheduler is configured
@@ -1402,7 +1412,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
 
   @ownership-state-handoff @shutdown_qualification @slots_12
-  Scenario: A new leader reconciles preparation left before schedule commit
+  Scenario: A new leader ends a move left before its switch, and a later relocation moves the unit
     Given runtime replication is configured with replica count 0 and snapshot interval "1h"
     And entity gate deadline is configured as "1s"
     And the production sticky scheduler is configured
@@ -1684,6 +1694,116 @@ Feature: Relocating runtime nodes onto a named cluster node
       {"tenant":"acme","transaction_id":"txn-2","amount":11}
       """
     Then the relay subscription does not receive a payload within "5s"
+
+  # A junction that stays sits between the units a relocation moves: it reads the relay the moved
+  # ingestor writes and writes the relay a moved junction reads. The relocation holds that relay
+  # only once the moved units upstream of it drained, so a record still on its way through the
+  # junction that stays reaches the moved junction, the ingestor commits its offset, and the
+  # relocation completes rather than waiting for a record its own hold stops.
+  @ownership-state-handoff
+  Scenario: A relocation holds a relay a staying unit writes only once the moved units upstream of it drained
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And entity gate deadline is configured as "20s"
+    And a 3 node nervix cluster is started
+    And Kafka topic "phases_in_{{test_id}}" exists with 1 partitions
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually observes a stable leader
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA phase_event ( event_id STRING, sequence I64 );
+      CREATE WIRE JSON SCHEMA phase_wire MODE STRICT ( event_id string, sequence integer );
+      CREATE WIRE JSON CODEC phase_codec FROM WIRE SCHEMA phase_wire TO SCHEMA phase_event;
+      CREATE RELAY fed SCHEMA phase_event UNPARAMETRIZED;
+      CREATE RELAY copied SCHEMA phase_event UNPARAMETRIZED;
+      CREATE RELAY passed SCHEMA phase_event UNPARAMETRIZED;
+      CREATE RELAY delivered SCHEMA phase_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT phases_kafka CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      };
+      CREATE KAFKA TOPIC INGESTOR phases_source
+        FROM phases_kafka TOPIC 'phases_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'phases_group_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND DECODE USING phase_codec
+        TO fed INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE JUNCTION copy FROM fed UNPARAMETRIZED TO copied INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION stay FROM fed UNPARAMETRIZED TO passed INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION deliver FROM passed UNPARAMETRIZED TO delivered INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION delivered_seen TO delivered;
+      """
+    When Kafka message is published to topic "phases_in_{{test_id}}"
+      """
+      {"event_id":"before","sequence":1}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "event_id":"before"
+      """
+    And within "30s" Kafka consumer group "phases_group_{{test_id}}" next offset for topic "phases_in_{{test_id}}" partition 0 is "at least 1"
+    # The next record waits on the relay the moved ingestor writes while the relocation engages.
+    Given relay owner fan-out of relay "fed" in domain "{{domain}}" is paused before dispatch
+    When Kafka message is published to topic "phases_in_{{test_id}}"
+      """
+      {"event_id":"in_flight","sequence":2}
+      """
+    Then the relay owner fan-out pause of relay "fed" in domain "{{domain}}" is reached
+    Given the entity gate for domain "{{domain}}" pauses after engagement
+    When these Plexus commands begin executing in the background
+      """
+      RELOCATE INGESTOR phases_source, JUNCTION copy, JUNCTION deliver ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then the entity gate pause for domain "{{domain}}" is reached
+    When the relay owner fan-out pause of relay "fed" in domain "{{domain}}" is released
+    And the entity gate pause for domain "{{domain}}" is released
+    Then the background Plexus execution succeeds
+    And the last command output contains
+      """
+      onto node 'node-2'
+      """
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "event_id":"in_flight"
+      """
+    And within "30s" Kafka consumer group "phases_group_{{test_id}}" next offset for topic "phases_in_{{test_id}}" partition 0 is "at least 2"
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      - domain={{domain}} kind=junction name=deliver owner=node-2
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=junction name=stay owner=node-1
+      """
+    When Kafka message is published to topic "phases_in_{{test_id}}"
+      """
+      {"event_id":"after","sequence":3}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "event_id":"after"
+      """
+    And within "30s" Kafka consumer group "phases_group_{{test_id}}" next offset for topic "phases_in_{{test_id}}" partition 0 is "at least 3"
 
   Scenario: A corridor selection moves every covered runtime node in one relocation
     Given the production sticky scheduler is configured
