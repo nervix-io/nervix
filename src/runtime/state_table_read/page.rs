@@ -249,6 +249,16 @@ pub(crate) struct StateTablePage {
     pub(crate) memory: Option<StateTablePageMemory>,
 }
 
+/// Accumulated rows, positions and per-branch failures from scanning a WASM guest state table.
+pub(super) struct GuestScanPageParts {
+    pub(super) runs: Vec<StateTableRun>,
+    pub(super) positions: StateTableRowPositions,
+    pub(super) reached: StateTableReach,
+    pub(super) batches: Vec<RecordBatch>,
+    pub(super) branch_failures: Vec<StateTableBranchFailure>,
+    pub(super) row_bytes: u64,
+}
+
 impl StateTablePage {
     /// Wraps the rows, positions and per-branch failures produced by a WASM guest table scan with
     /// the bulk-memory reply reservation required when sending the page to another node.
@@ -256,13 +266,16 @@ impl StateTablePage {
         executor: &Executor,
         reply: StateTableReply,
         layout: &StdArc<Schema>,
-        runs: Vec<StateTableRun>,
-        positions: StateTableRowPositions,
-        reached: StateTableReach,
-        batches: Vec<RecordBatch>,
-        branch_failures: Vec<StateTableBranchFailure>,
-        row_bytes: u64,
+        parts: GuestScanPageParts,
     ) -> ReadResult<Self> {
+        let GuestScanPageParts {
+            runs,
+            positions,
+            reached,
+            batches,
+            branch_failures,
+            row_bytes,
+        } = parts;
         let memory = match reply {
             StateTableReply::Local => None,
             StateTableReply::Remote(remote_reply) => {

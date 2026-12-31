@@ -50,10 +50,12 @@ pub(crate) enum WasmStateTableDeclarationError {
     ColumnType { table: FieldName, column: FieldName },
     #[error("the node's data-path semaphore did not run state table validation")]
     Execution,
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
     #[error("state table validation could not start its scheduler behind the data-path semaphore")]
     Scheduler,
     #[error("state table validation could not reserve scratch guest memory")]
     Admission,
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
     #[error("state table validation was cancelled")]
     Cancelled,
 }

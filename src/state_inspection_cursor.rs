@@ -967,7 +967,7 @@ mod shuttle_tests {
     use nervix_model_harness::shuttle::check_interleavings;
     use nervix_models::{
         BranchKeyPosition, StateTableBranchPosition, StateTableBranchRows, StateTableLane,
-        StateTableReach,
+        StateTableReach, Unit,
     };
     use nervix_primitives::{
         sync::{Arc, Mutex as SecretCell},

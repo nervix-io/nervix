@@ -164,7 +164,7 @@ pub(super) async fn wasm_guest_state_table_plan(
         .assured("the leader is one of the simulated nodes");
     start_counting(client, coordinator, resource_dir).await?;
 
-    let mut rows = CountedRows::open(client, BTreeMap::new()).await?;
+    let rows = CountedRows::open(client, BTreeMap::new()).await?;
     // Feed alpha twice (count=2) and beta once (count=1).
     let outcome = timeout(READY, rows.send("alpha", 1))
         .await

@@ -32,9 +32,9 @@ use arrow_array::{
 use arrow_schema::Schema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{
-    AdmissionError, Cancellation, CpuSemaphore, ExecutionError, Executor, MemoryClass,
-};
+#[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+use nervix_execution::CpuSemaphore;
+use nervix_execution::{AdmissionError, Cancellation, ExecutionError, Executor, MemoryClass};
 use nervix_models::{
     DomainName, FieldName, GuestBatchRow, GuestRowPosition, ModelKind, ModelName, NodeRef,
     ParseAsType, ResourceId, ResourceName, SchemaField, StateTableBranchFailure,
@@ -121,18 +121,7 @@ impl Runtime {
             .wasm_state_generations
             .clone()
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
-        let unparametrized_recovery = match read.placed.wasm_state_recovery.as_ref() {
-            Some(budget) => match budget.attempt() {
-                Some(attempt) => Some(WasmRecoveryInspection {
-                    generation: attempt.generation(),
-                    rejection: attempt.rejection(),
-                    request: attempt.request().clone(),
-                    outcome: attempt.outcome(),
-                }),
-                None => None,
-            },
-            None => None,
-        };
+        let unparametrized_recovery = unparametrized_wasm_recovery(read.placed);
         let replica_count = u64::try_from(read.placed.replica_nodes().len())
             .assured("a unit's assigned replica count fits u64");
         let source = WasmHeaderTable {
@@ -279,12 +268,14 @@ impl Runtime {
             executor,
             read.bounds.reply,
             &read.layout,
-            page.runs,
-            StateTableRowPositions::GuestRows(page.positions),
-            reached,
-            page.batches,
-            page.branch_failures,
-            page.row_bytes,
+            super::page::GuestScanPageParts {
+                runs: page.runs,
+                positions: StateTableRowPositions::GuestRows(page.positions),
+                reached,
+                batches: page.batches,
+                branch_failures: page.branch_failures,
+                row_bytes: page.row_bytes,
+            },
         )
         .await
     }
@@ -335,6 +326,18 @@ struct WasmHeaderTable {
     unparametrized_recovery: Option<WasmRecoveryInspection>,
     generations: nervix_models::WasmStateGenerations,
     replica_count: u64,
+}
+
+fn unparametrized_wasm_recovery(
+    placed: &nervix_models::ScheduledUnit,
+) -> Option<WasmRecoveryInspection> {
+    let attempt = placed.wasm_state_recovery.as_ref()?.attempt()?;
+    Some(WasmRecoveryInspection {
+        generation: attempt.generation(),
+        rejection: attempt.rejection(),
+        request: attempt.request().clone(),
+        outcome: attempt.outcome(),
+    })
 }
 
 fn opt_str_len(value: Option<&str>) -> usize {
@@ -1089,11 +1092,11 @@ impl WasmScanJob {
                 output.stopped_early = true;
                 break;
             }
-            let default_max = remaining_rows.min(STATE_TABLE_FILTER_CHUNK_ROWS).max(1);
-            let requested_rows = attempt_max_rows
-                .unwrap_or(default_max)
-                .min(default_max)
-                .max(1);
+            let default_max = remaining_rows.clamp(1, STATE_TABLE_FILTER_CHUNK_ROWS);
+            let requested_rows = match attempt_max_rows {
+                Some(rows) => rows.clamp(1, default_max),
+                None => default_max,
+            };
             let (filtered, next_position) = match self
                 .scan_and_filter_batch(&mut guest, context, position.as_deref(), requested_rows)
                 .await
