@@ -1051,7 +1051,11 @@ impl std::fmt::Display for ConsensusCommand {
                 write!(f, "alter-cluster-parameters:{reference}")
             }
             Self::AdmitCommandExecution { execution, .. } => {
-                write!(f, "admit-command-execution:{}", execution.reference)
+                if let Some(CommandExecutionEffect::CreateUser { name, .. }) = execution.effect() {
+                    write!(f, "create-user:{}", name.as_str())
+                } else {
+                    write!(f, "admit-command-execution:{}", execution.reference)
+                }
             }
             Self::AcquireCommandDomainMutation {
                 reference, domain, ..

@@ -2587,8 +2587,10 @@ mod tests {
             .await
             .assured("the test upload is admitted by the single-node leader");
         probe.storage_fault().fail_next(
-            "publish-resource-upload:default.deferred_archive@1:default:deferred-upload"
-                .to_string(),
+            format!(
+                "publish-resource-upload:default.deferred_archive@1:{}:deferred-upload",
+                key.owner
+            ),
             StorageBoundary::BeforeCommit,
         );
         let execution_guard = recovery_execution(&service, &key).await;

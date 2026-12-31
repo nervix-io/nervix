@@ -983,86 +983,61 @@ impl SessionServiceImpl {
         request: &PersistentCommandRequest,
         authenticated_at: Option<CredentialRevision>,
     ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
-        let effect = match &request.body {
-            PersistentCommandRequestBody::Statement {
-                statement: Statement::RotateLicenseClusterKey(_),
-                ..
-            } => self.prepare_cluster_key_rotation().await?,
-            PersistentCommandRequestBody::Statement {
-                statement: Statement::ReleaseLicense(_),
-                ..
-            } => self.prepare_license_release().await?,
-            PersistentCommandRequestBody::Statement {
-                statement: Statement::ActivateLicense(activate),
-                ..
-            } => self.prepare_license_activation(reference, activate).await?,
-            PersistentCommandRequestBody::Statement {
-                statement: Statement::AlterCluster(alter),
-                ..
-            } => CommandExecutionEffect::AlterCluster {
+        match &request.body {
+            PersistentCommandRequestBody::Transaction(transaction) => Ok(
+                CommandExecutionEffect::TransactionRequest(Box::new(transaction.clone())),
+            ),
+            PersistentCommandRequestBody::Restore {
+                restore, archive, ..
+            } => Ok(CommandExecutionEffect::Restore(Box::new(
+                RestoreExecution::new(restore.clone(), *archive),
+            ))),
+            PersistentCommandRequestBody::Statement { source, statement } => {
+                self.prepare_persistent_statement(
+                    reference,
+                    request.domain.as_ref(),
+                    source,
+                    statement,
+                    authenticated_at,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn prepare_persistent_statement(
+        &self,
+        reference: &CommandExecutionReference,
+        domain: Option<&DomainName>,
+        source: &str,
+        statement: &Statement,
+        authenticated_at: Option<CredentialRevision>,
+    ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
+        if let Some(prepared) = self
+            .prepare_user_management_statement(statement, authenticated_at)
+            .await
+        {
+            return prepared;
+        }
+        let effect = match statement {
+            Statement::RotateLicenseClusterKey(_) => self.prepare_cluster_key_rotation().await?,
+            Statement::ReleaseLicense(_) => self.prepare_license_release().await?,
+            Statement::ActivateLicense(activate) => {
+                self.prepare_license_activation(reference, activate).await?
+            }
+            Statement::AlterCluster(alter) => CommandExecutionEffect::AlterCluster {
                 changes: alter.parameters.clone(),
                 applied: None,
             },
-            PersistentCommandRequestBody::Transaction(transaction) => {
-                CommandExecutionEffect::TransactionRequest(Box::new(transaction.clone()))
+            Statement::CreateDomain(create) => {
+                self.prepare_persistent_domain_creation(create).await?
             }
-            PersistentCommandRequestBody::Statement {
-                source: _,
-                statement: Statement::CreateDomain(create),
-            } => self.prepare_persistent_domain_creation(create).await?,
-            PersistentCommandRequestBody::Statement {
-                source: _,
-                statement: Statement::CreateUser(create),
-            } => self.prepare_user_creation(create, authenticated_at).await?,
-            PersistentCommandRequestBody::Statement {
-                statement: Statement::SetUserPassword(change),
-                ..
-            } => {
-                self.prepare_password_change(change, authenticated_at)
-                    .await?
+            Statement::DropNode(drop) => self.prepare_drop_node(&drop.node_id).await?,
+            Statement::RotateContinuationSecret(_) => {
+                CommandExecutionEffect::RotateContinuationSecret { rotated: None }
             }
-            PersistentCommandRequestBody::Statement {
-                statement: Statement::SetUserAccess(change),
-                ..
-            } => self.prepare_user_access_change(change, authenticated_at)?,
-            PersistentCommandRequestBody::Statement {
-                statement: Statement::DeleteUser(delete),
-                ..
-            } => self.prepare_user_deletion(delete, authenticated_at)?,
-            PersistentCommandRequestBody::Statement {
-                statement:
-                    Statement::MutateEntityLabels(MutateEntityLabels {
-                        entity: EntityLabelTarget::Administrative(target),
-                        mutation,
-                    }),
-                ..
-            } => self.prepare_administrative_label_edit(target, mutation, authenticated_at)?,
-            PersistentCommandRequestBody::Statement {
-                source: _,
-                statement: Statement::DropNode(drop),
-            } => {
-                let availability = self.inner.cluster.availability_state().await;
-                let Some(identity) = availability.latest_observed_identity(&drop.node_id) else {
-                    return Err(Box::new(command_error(format!(
-                        "cannot identify the current incarnation of raft member '{}'",
-                        drop.node_id
-                    ))));
-                };
-                let membership = self.inner.consensus.membership_nodes().await;
-                CommandExecutionEffect::DropNode {
-                    identity,
-                    member_at_admission: membership.contains_key(&drop.node_id),
-                }
-            }
-            PersistentCommandRequestBody::Statement {
-                source: _,
-                statement: Statement::RotateContinuationSecret(_),
-            } => CommandExecutionEffect::RotateContinuationSecret { rotated: None },
-            PersistentCommandRequestBody::Statement {
-                source: _,
-                statement: Statement::StartDomain(start),
-            } => {
-                request.domain.as_ref().ok_or_else(|| {
+            Statement::StartDomain(start) => {
+                domain.ok_or_else(|| {
                     Box::new(command_error("no active domain selected".to_string()))
                 })?;
                 CommandExecutionEffect::StartDomain {
@@ -1070,60 +1045,93 @@ impl SessionServiceImpl {
                     started_at: None,
                 }
             }
-            PersistentCommandRequestBody::Statement {
-                source,
-                statement: Statement::StopDomain(stop),
-            } => {
-                let domain = request.domain.as_ref().ok_or_else(|| {
-                    Box::new(command_error("no active domain selected".to_string()))
-                })?;
-                let Some(current) = self.inner.consensus.current_domain(domain).await else {
-                    return Err(Box::new(command_error(format!(
-                        "domain '{}' does not exist",
-                        domain.as_str()
-                    ))));
-                };
-                CommandExecutionEffect::StopDomain {
-                    source: source.clone(),
-                    stop: stop.clone(),
-                    start_version: current.start_version,
-                    withdrawn: None,
-                }
-            }
-            PersistentCommandRequestBody::Statement {
-                source: _,
-                statement: Statement::ResolveOperation(resolve),
-            } => CommandExecutionEffect::ResolveOperation {
+            Statement::StopDomain(stop) => self.prepare_stop_domain(domain, source, stop).await?,
+            Statement::ResolveOperation(resolve) => CommandExecutionEffect::ResolveOperation {
                 operation: resolve.operation.clone(),
                 resolution: resolve.resolution,
                 outcome: None,
             },
-            PersistentCommandRequestBody::Statement { source, statement }
-                if is_queueable_transaction_statement(statement) =>
-            {
-                request.domain.as_ref().ok_or_else(|| {
+            statement if is_queueable_transaction_statement(statement) => {
+                domain.ok_or_else(|| {
                     Box::new(command_error("no active domain selected".to_string()))
                 })?;
                 CommandExecutionEffect::Transaction {
                     transaction_id: format!("command.{}", reference.as_str()),
-                    source: source.clone(),
+                    source: source.to_owned(),
                     statement: Box::new(statement.clone()),
                 }
             }
-            PersistentCommandRequestBody::Statement { source, statement } => {
-                CommandExecutionEffect::Statement {
-                    source: source.clone(),
-                    statement: Box::new(statement.clone()),
-                }
-            }
-            PersistentCommandRequestBody::Restore {
-                restore, archive, ..
-            } => CommandExecutionEffect::Restore(Box::new(RestoreExecution::new(
-                restore.clone(),
-                *archive,
-            ))),
+            statement => CommandExecutionEffect::Statement {
+                source: source.to_owned(),
+                statement: Box::new(statement.clone()),
+            },
         };
         Ok(effect)
+    }
+
+    async fn prepare_user_management_statement(
+        &self,
+        statement: &Statement,
+        authenticated_at: Option<CredentialRevision>,
+    ) -> Option<Result<CommandExecutionEffect, Box<CommandResult>>> {
+        match statement {
+            Statement::CreateUser(create) => {
+                Some(self.prepare_user_creation(create, authenticated_at).await)
+            }
+            Statement::SetUserPassword(change) => {
+                Some(self.prepare_password_change(change, authenticated_at).await)
+            }
+            Statement::SetUserAccess(change) => {
+                Some(self.prepare_user_access_change(change, authenticated_at))
+            }
+            Statement::DeleteUser(delete) => {
+                Some(self.prepare_user_deletion(delete, authenticated_at))
+            }
+            Statement::MutateEntityLabels(MutateEntityLabels {
+                entity: EntityLabelTarget::Administrative(target),
+                mutation,
+            }) => Some(self.prepare_administrative_label_edit(target, mutation, authenticated_at)),
+            _ => None,
+        }
+    }
+
+    async fn prepare_drop_node(
+        &self,
+        node_id: &nervix_models::ClusterNodeName,
+    ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
+        let availability = self.inner.cluster.availability_state().await;
+        let Some(identity) = availability.latest_observed_identity(node_id) else {
+            return Err(Box::new(command_error(format!(
+                "cannot identify the current incarnation of raft member '{node_id}'"
+            ))));
+        };
+        let membership = self.inner.consensus.membership_nodes().await;
+        Ok(CommandExecutionEffect::DropNode {
+            identity,
+            member_at_admission: membership.contains_key(node_id),
+        })
+    }
+
+    async fn prepare_stop_domain(
+        &self,
+        domain: Option<&DomainName>,
+        source: &str,
+        stop: &nervix_models::StopDomain,
+    ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
+        let domain = domain
+            .ok_or_else(|| Box::new(command_error("no active domain selected".to_string())))?;
+        let Some(current) = self.inner.consensus.current_domain(domain).await else {
+            return Err(Box::new(command_error(format!(
+                "domain '{}' does not exist",
+                domain.as_str()
+            ))));
+        };
+        Ok(CommandExecutionEffect::StopDomain {
+            source: source.to_owned(),
+            stop: stop.clone(),
+            start_version: current.start_version,
+            withdrawn: None,
+        })
     }
 
     async fn prepare_password_change(

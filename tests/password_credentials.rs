@@ -1434,7 +1434,7 @@ async fn user_gets_owner_conflict_retrying_reference(
     password: String,
     ref_placeholder: String,
 ) -> anyhow::Result<()> {
-    let reference = nervix_models::CommandExecutionReference::parse(&expand_placeholders(
+    let reference = nervix_models::CommandExecutionReference::parse(expand_placeholders(
         world,
         &ref_placeholder,
     ))
@@ -1486,7 +1486,7 @@ async fn user_cannot_download_backup(
         .get(&format!("{raw_key}_summary"))
         .with_context(|| format!("missing backup summary for {raw_key}"))?;
     let summary: nervix_models::BackupArchiveSummary = serde_json::from_str(summary_json)?;
-    let reference = nervix_models::CommandExecutionReference::parse(&expand_placeholders(
+    let reference = nervix_models::CommandExecutionReference::parse(expand_placeholders(
         world,
         &ref_placeholder,
     ))

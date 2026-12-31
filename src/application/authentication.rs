@@ -814,7 +814,7 @@ mod tests {
         assert!(!rejected_retry.succeeded(), "{rejected_retry:?}");
 
         let if_not_exists = nervix_client_wire::CommandRequest {
-            query: "CREATE USER IF NOT EXISTS retained_user WITH PASSWORD 'different-user-secret'"
+            query: "CREATE IF NOT EXISTS USER retained_user WITH PASSWORD 'different-user-secret'"
                 .to_string(),
             domain: None,
             execution_reference: crate::application::test_fixtures::test_execution_reference(),
