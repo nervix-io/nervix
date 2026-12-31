@@ -19,12 +19,48 @@ use std::fmt;
 use nervix_connector_elasticsearch_declarations::admits_document_id_size;
 use serde::{Deserialize, de};
 
+use super::data_stream::StreamSnapshot;
+
 /// Reasons an upstream bulk answer could not settle every position it was expected to answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReplyShape {
     Complete,
     Incomplete,
     Invalid,
+    UnverifiedBackingIndex,
+}
+
+#[derive(Clone, Copy)]
+enum ReplyTarget<'a> {
+    Index(&'a str),
+    Stream {
+        verified_index: &'a str,
+        after_write: Option<&'a StreamSnapshot>,
+    },
+}
+
+impl ReplyTarget<'_> {
+    fn confirms(self, index: &str) -> bool {
+        match self {
+            Self::Index(expected) => index == expected,
+            Self::Stream {
+                verified_index,
+                after_write,
+            } => {
+                index == verified_index || after_write.is_some_and(|stream| stream.contains(index))
+            }
+        }
+    }
+
+    fn may_verify_backing(self) -> bool {
+        matches!(
+            self,
+            Self::Stream {
+                after_write: None,
+                ..
+            }
+        )
+    }
 }
 
 /// An item's independently confirmed fate. A shortfall still means its create was applied.
@@ -150,10 +186,7 @@ struct Shards {
 }
 
 impl CreateItem {
-    fn verify(self, index: &str, expected_id: Option<&str>) -> Option<ItemOutcome> {
-        if self.index != index {
-            return None;
-        }
+    fn verify(self, expected_id: Option<&str>) -> Option<ItemOutcome> {
         if let Some(expected) = expected_id
             && self.id.as_deref() != Some(expected)
         {
@@ -187,9 +220,10 @@ pub(super) struct BulkReply {
 }
 
 struct ReplyVisitor<'a, 'answer> {
-    index: &'a str,
+    target: ReplyTarget<'a>,
     ids: &'a [Option<&'a str>],
     items: &'answer mut Vec<ItemOutcome>,
+    unverified_backing: &'answer mut bool,
 }
 
 impl<'de> de::Visitor<'de> for ReplyVisitor<'_, '_> {
@@ -210,9 +244,10 @@ impl<'de> de::Visitor<'de> for ReplyVisitor<'_, '_> {
                     }
                     saw_items = true;
                     fields.next_value_seed(ItemParser {
-                        index: self.index,
+                        target: self.target,
                         ids: self.ids,
                         items: self.items,
+                        unverified_backing: self.unverified_backing,
                     })?;
                 }
                 ReplyField::Errors => {
@@ -243,9 +278,10 @@ enum ReplyField {
 }
 
 struct ItemParser<'a, 'answer> {
-    index: &'a str,
+    target: ReplyTarget<'a>,
     ids: &'a [Option<&'a str>],
     items: &'answer mut Vec<ItemOutcome>,
+    unverified_backing: &'answer mut bool,
 }
 
 impl<'de> de::DeserializeSeed<'de> for ItemParser<'_, '_> {
@@ -268,7 +304,11 @@ impl<'de> de::Visitor<'de> for ItemParser<'_, '_> {
             let Some(item) = sequence.next_element::<BulkItem>()? else {
                 return Ok(());
             };
-            let Some(outcome) = item.create.verify(self.index, *expected_id) else {
+            if !self.target.confirms(&item.create.index) {
+                *self.unverified_backing = self.target.may_verify_backing();
+                return Err(de::Error::custom("bulk item names an unverified index"));
+            }
+            let Some(outcome) = item.create.verify(*expected_id) else {
                 return Err(de::Error::custom("bulk item disagrees with its create"));
             };
             self.items.push(outcome);
@@ -282,14 +322,36 @@ impl<'de> de::Visitor<'de> for ItemParser<'_, '_> {
 
 impl BulkReply {
     pub(super) fn decode(index: &str, ids: &[Option<&str>], bytes: &[u8]) -> Self {
+        Self::decode_for(ReplyTarget::Index(index), ids, bytes)
+    }
+
+    pub(super) fn decode_stream(
+        verified_index: &str,
+        after_write: Option<&StreamSnapshot>,
+        ids: &[Option<&str>],
+        bytes: &[u8],
+    ) -> Self {
+        Self::decode_for(
+            ReplyTarget::Stream {
+                verified_index,
+                after_write,
+            },
+            ids,
+            bytes,
+        )
+    }
+
+    fn decode_for(target: ReplyTarget<'_>, ids: &[Option<&str>], bytes: &[u8]) -> Self {
         let mut items = Vec::with_capacity(ids.len());
+        let mut unverified_backing = false;
         let mut decoder = serde_json::Deserializer::from_slice(bytes);
         let parsed = de::Deserializer::deserialize_map(
             &mut decoder,
             ReplyVisitor {
-                index,
+                target,
                 ids,
                 items: &mut items,
+                unverified_backing: &mut unverified_backing,
             },
         );
         let shape = match parsed {
@@ -306,9 +368,81 @@ impl BulkReply {
                 Ok(()) | Err(_) => ReplyShape::Invalid,
             },
             Err(error) if error.is_eof() => ReplyShape::Incomplete,
+            Err(_) if unverified_backing => ReplyShape::UnverifiedBackingIndex,
             Err(_) => ReplyShape::Invalid,
         };
         Self { items, shape }
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "checks reply settlement across external rollover")
+)]
+mod shuttle_checks {
+    use meticulous::ResultExt as _;
+    use nervix_model_harness::shuttle::check_dfs;
+    use nervix_primitives::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread::spawn,
+    };
+
+    use super::*;
+
+    #[test]
+    fn shuttle_rollover_can_extend_but_never_withdraw_a_settled_prefix() {
+        check_dfs(
+            || {
+                let rolled = Arc::new(AtomicBool::new(false));
+                let operator = rolled.clone();
+                let rollover = spawn(move || operator.store(true, Ordering::Release));
+                // The first answer came from the old index. Depending on the schedule, the second
+                // answer can come from that index or the one that was created while writing.
+                let answer_index = if rolled.load(Ordering::Acquire) {
+                    ".new"
+                } else {
+                    ".old"
+                };
+                let bytes = serde_json::to_vec(&serde_json::json!({"errors": false, "items": [
+                {"create": {"_id": "first", "_index": ".old", "result": "created", "status": 201,
+                            "_shards": {"total": 1, "successful": 1, "failed": 0}}},
+                {"create": {"_id": "second", "_index": answer_index, "result": "created", "status": 201,
+                            "_shards": {"total": 1, "successful": 1, "failed": 0}}}
+            ]})).assured("the peer sends a successful create reply");
+                let ids = [Some("first"), Some("second")];
+                let initial = BulkReply::decode_stream(".old", None, &ids, &bytes);
+                assert_eq!(
+                    initial.items.len(),
+                    if answer_index == ".old" { 2 } else { 1 }
+                );
+                let confirmed = if initial.shape == ReplyShape::UnverifiedBackingIndex {
+                    assert!(rolled.load(Ordering::Acquire));
+                    let snapshot = StreamSnapshot::decode("events", br#"{"data_streams":[{"name":"events","timestamp_field":{"name":"@timestamp"},"indices":[{"index_name":".new"}]}]}"#)
+                    .assured("the refreshed metadata can already omit a retired index");
+                    let resolved = BulkReply::decode_stream(".old", Some(&snapshot), &ids, &bytes);
+                    assert!(resolved.items.starts_with(&initial.items));
+                    resolved
+                } else {
+                    initial
+                };
+                assert_eq!(confirmed.shape, ReplyShape::Complete);
+                assert_eq!(confirmed.items.len(), 2);
+                assert!(confirmed.items.iter().all(|item| matches!(
+                    item,
+                    ItemOutcome::Created {
+                        shard_shortfall: false
+                    }
+                )));
+                rollover
+                    .join()
+                    .assured("Elasticsearch completed the scheduled rollover");
+            },
+            None,
+        );
     }
 }
 
@@ -321,6 +455,34 @@ mod tests {
             "_id": id, "_index": "readings", "status": 201, "result": "created",
             "_shards": {"total": 2, "successful": 1, "failed": 0}
         }})
+    }
+
+    #[test]
+    fn rollover_preserves_the_previously_verified_index_and_requires_proof_of_new_ones() {
+        let mut first = created("a");
+        first["create"]["_index"] = serde_json::json!(".retired");
+        let mut second = created("b");
+        second["create"]["_index"] = serde_json::json!(".current");
+        let mut third = created("c");
+        third["create"]["_index"] = serde_json::json!(".ds-readings-unverified");
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "errors": false, "items": [first, second, third],
+        }))
+        .expect("the fixture serializes");
+        let ids = [Some("a"), Some("b"), Some("c")];
+        let before = BulkReply::decode_stream(".retired", None, &ids, &bytes);
+        assert_eq!(before.shape, ReplyShape::UnverifiedBackingIndex);
+        assert_eq!(before.items.len(), 1);
+
+        let metadata =
+            br#"{"data_streams":[{"name":"readings","timestamp_field":{"name":"@timestamp"},
+            "indices":[{"index_name":".current"}]}]}"#;
+        let snapshot =
+            StreamSnapshot::decode("readings", metadata).expect("the current index is proven");
+        let after = BulkReply::decode_stream(".retired", Some(&snapshot), &ids, &bytes);
+        assert_eq!(after.shape, ReplyShape::Invalid);
+        assert_eq!(after.items.len(), 2);
+        assert_eq!(after.items[0], before.items[0]);
     }
 
     #[test]
@@ -397,6 +559,27 @@ mod tests {
                     assert_eq!(checked.shape, ReplyShape::Invalid);
                     assert_eq!(checked.items.len(), stop);
                 }
+                let remote = StreamSnapshot::decode("readings", br#"{"data_streams":[{"name":"readings","timestamp_field":{"name":"@timestamp"},"indices":[{"index_name":".new"}]}]}"#)
+                    .expect("the new backing index is live");
+                let choices = bytes.first().copied().unwrap_or_default();
+                let mut stream_reply = valid.clone();
+                let mut proved_prefix = ids.len();
+                for (position, item) in stream_reply.iter_mut().enumerate() {
+                    let flags = (choices >> (position * 2)) & 3;
+                    item["create"]["_index"] = serde_json::json!(match flags {
+                        0 => ".old",
+                        1 | 2 => ".new",
+                        _ => {
+                            proved_prefix = proved_prefix.min(position);
+                            ".ds-readings-unverified"
+                        }
+                    });
+                }
+                let stream_reply = serde_json::to_vec(&serde_json::json!({"errors":false,"items":stream_reply}))
+                    .expect("the fixture answer serializes");
+                let checked = BulkReply::decode_stream(".old", Some(&remote), &ids, &stream_reply);
+                assert_eq!(checked.items.len(), proved_prefix);
+                assert!(checked.items.iter().all(|item| matches!(item, ItemOutcome::Created { shard_shortfall: true })));
                 let candidate = BulkReply::decode("readings", &ids, bytes);
                 if candidate
                     .items

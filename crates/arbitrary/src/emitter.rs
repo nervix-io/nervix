@@ -75,7 +75,8 @@ impl Arbitrary<'_> {
         // Plexus writes no batching clause where batching is unavailable, as for an HTTP emitter,
         // whose requests carry one record each. The vocabulary can still hold one, which a stored
         // form must carry back, so its domain may draw one.
-        let batch = match connector.batch_legality() {
+        let legality = connector.batch_legality();
+        let mut batch = match legality {
             EmitterBatchLegality::Required { .. } => Some(self.batch_policy()),
             EmitterBatchLegality::Unavailable { .. } if self.domain == Domain::Plexus => None,
             EmitterBatchLegality::Optional { .. } | EmitterBatchLegality::Unavailable { .. } => {
@@ -86,6 +87,18 @@ impl Arbitrary<'_> {
                 }
             }
         };
+        if self.domain == Domain::Plexus
+            && let Some(policy) = &mut batch
+            && let EmitterBatchLegality::Required {
+                maximum: Some(maximum),
+            }
+            | EmitterBatchLegality::Optional {
+                maximum: Some(maximum),
+            } = legality
+            && policy.max_size.bytes() > maximum.bytes()
+        {
+            policy.max_size = maximum;
+        }
         let envelope = self.emitter_envelope_of(kind);
         CreateEmitter {
             labels: Default::default(),
@@ -448,6 +461,46 @@ impl Arbitrary<'_> {
                             .then(|| ElasticsearchDocumentId::new(self.expression())),
                         mode: ElasticsearchIndexPublishingMode::Ack { retry_policy },
                         values: self.value_mappings(1),
+                    },
+                ))
+            }
+            EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::DataStream) => {
+                let mut retry_policy = self.emitter_retry_policy();
+                retry_policy.lost_in_flight = Some(self.entropy.pick([
+                    LostInFlightAction::Resend,
+                    LostInFlightAction::AssumeDelivered,
+                    LostInFlightAction::Fail,
+                ]));
+                let stream = self
+                    .entropy
+                    .pick(["device-events", "logs-readings", "série-events"]);
+                let mut values = self.value_mappings(0);
+                let timestamp = ELASTICSEARCH_DATA_STREAM_TIMESTAMP.key;
+                values.retain(|mapping| mapping.column != timestamp);
+                values.insert(
+                    0,
+                    EmitterValueMapping {
+                        column: timestamp.to_owned(),
+                        expression: Expression::Conversion {
+                            expression: Box::new(Expression::Literal(Literal::String(
+                                "2026-12-27T18:00:00.000000001Z".to_owned(),
+                            ))),
+                            function: ConversionFunction::Parse,
+                            target: Some(ParseAsType::Datetime),
+                        },
+                    },
+                );
+                EmitterEntity::Elasticsearch(ElasticsearchEmitter::DataStream(
+                    ElasticsearchDataStreamEmitter {
+                        client: self.name(),
+                        stream: ElasticsearchDataStreamName::try_from(stream)
+                            .verified("the generator supplies a literal Elasticsearch data stream"),
+                        document_id: self
+                            .entropy
+                            .flag()
+                            .then(|| ElasticsearchDocumentId::new(self.expression())),
+                        mode: ElasticsearchDataStreamPublishingMode::Ack { retry_policy },
+                        values,
                     },
                 ))
             }

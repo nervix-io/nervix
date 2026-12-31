@@ -147,7 +147,8 @@ publication_conversions! {
         postgres => PostgresTablePublishingMode,
         mysql => MySqlTablePublishingMode, mongodb => MongoDbCollectionPublishingMode,
         snowflake => SnowflakeTablePublishingMode, iceberg => IcebergTablePublishingMode,
-        elasticsearch => ElasticsearchIndexPublishingMode
+        elasticsearch => ElasticsearchIndexPublishingMode,
+        elasticsearch_data_stream => ElasticsearchDataStreamPublishingMode
     }
     no_ack {
         redis => RedisPubSubPublishingMode, nats_subject => NatsSubjectPublishingMode,
