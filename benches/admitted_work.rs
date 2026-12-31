@@ -10,7 +10,8 @@ use arch_into::ArchInto as _;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use nervix_server::runtime::admitted_work_benchmark::{
     ClientProducerAcknowledgementBenchmark, JaqDecodingBenchmark, JaqPayloadShape,
-    JsonNumberDecodingBenchmark, ParametrizedInputBenchmark, TransformedEncodingBenchmark,
+    JsonNumberDecodingBenchmark, ParametrizedInputBenchmark, SchemafulIngestGroupDecodingBenchmark,
+    TransformedEncodingBenchmark,
 };
 
 /// Rows of one input, and how many branch keys they are spread over.
@@ -80,6 +81,17 @@ fn admitted_work_benches(criterion: &mut Criterion) {
         });
     }
     numbers.finish();
+
+    let mut ingest_groups = criterion.benchmark_group("schemaful_ingest_group_decoding");
+    let group_bound = 1_024;
+    ingest_groups.throughput(Throughput::Elements(group_bound.arch_into()));
+    let ingest_benchmark = SchemafulIngestGroupDecodingBenchmark::new(group_bound);
+    for (name, group_rows) in [("full_group_1024", 1_024), ("small_groups_1_row", 1)] {
+        ingest_groups.bench_function(name, |bencher| {
+            bencher.iter(|| black_box(ingest_benchmark.decode_groups(group_rows)));
+        });
+    }
+    ingest_groups.finish();
 
     let producer = ClientProducerAcknowledgementBenchmark::default();
     let mut acknowledgements = criterion.benchmark_group("admitted_work/client_producer_ack");

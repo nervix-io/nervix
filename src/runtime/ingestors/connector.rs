@@ -695,11 +695,6 @@ impl RuntimeIngestorHost {
                 .ingestor_ack_root_trackers(&spec.domain, &spec.ingestor, spec.unit);
         let collector = IngestRouteCollector::new(
             spec.output_routes.metadata.clone(),
-            spec.runtime
-                .inner
-                .data_plane
-                .ingest_group_max_rows()
-                .arch_into(),
             spec.metrics.clone(),
             spec.runtime.inner.data_plane.ingest_group_idle_flush(),
         )
@@ -1143,7 +1138,6 @@ impl RuntimeIngestorHost {
             self.flush_replayed().await;
             let mut collector = IngestRouteCollector::new(
                 self.collector.projection.clone(),
-                messages.len(),
                 self.metrics.clone(),
                 self.runtime.inner.data_plane.ingest_group_idle_flush(),
             )
