@@ -16,7 +16,7 @@ use std::io::Write as _;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{CommandExecutionEffect, Consensus};
-use nervix_models::{Statement, UserName};
+use nervix_models::Statement;
 use nervix_primitives::{sync::Arc, time::timeout};
 use nervix_recovery::Discarded as _;
 
@@ -285,8 +285,8 @@ impl BackingNode {
         }
     }
 
-    fn user() -> UserName {
-        UserName::parse("alice").assured("the test user is a valid literal name")
+    fn user() -> nervix_models::UserAccountId {
+        nervix_models::UserAccountId::FIRST
     }
 
     /// The backup of the node's domain, without resource bytes.
@@ -360,7 +360,7 @@ impl BackingNode {
             .service
             .inner
             .retained_backups
-            .open(&reference, &Self::user(), current_timestamp())
+            .open(&reference, Self::user(), current_timestamp())
             .assured("the archive is retained for its download");
         let bytes = read_archive(lease.archive()).await;
         let length: u64 = bytes.len().arch_into();

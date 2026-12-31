@@ -143,6 +143,7 @@ name = "nervix-client-core"
 
 [[package]]
 checks = [
+  "buffer_owners::shuttle_checks::shuttle_replacing_buffer_owners_preserves_each_live_contribution",
   "client_places::shuttle_tests::shuttle_a_canceled_client_wait_leaves_the_place_for_the_next_request",
   "client_places::shuttle_tests::shuttle_client_places_grant_in_arrival_order",
   "confirmation_window::shuttle_tests::shuttle_a_failed_oldest_answer_settles_the_younger_answers_given_before_it",
@@ -844,7 +845,9 @@ checks = [
   "domain_pause_recovery::tests::shuttle_checks::shuttle_transaction_adoption_and_reconcile_fence_delayed_recovery",
   "credential_sessions::shuttle_tests::shuttle_sign_in_racing_a_credential_publication_cannot_keep_the_superseded_credential",
   "credential_sessions::shuttle_tests::shuttle_concurrent_administrators_disabling_each_other_always_leave_one_enabled",
+  "credential_sessions::shuttle_tests::shuttle_concurrent_delete_and_disable_always_leave_one_enabled_user",
   "credential_sessions::shuttle_tests::shuttle_skipped_disable_and_reenable_revokes_earlier_session_and_rejects_stale_bind",
+  "credential_sessions::shuttle_tests::shuttle_delete_and_recreate_revokes_former_account_session_and_rejects_stale_label_edit",
   "domain_stop_shuttle_tests::shuttle_a_cancel_an_enforce_and_completion_give_a_request_exactly_one_outcome",
   "domain_stop_shuttle_tests::shuttle_requests_whose_clauses_act_together_commit_exactly_one_ending",
   "domain_pause_recovery::tests::shuttle_checks::shuttle_a_new_lease_fences_a_delayed_recovery",

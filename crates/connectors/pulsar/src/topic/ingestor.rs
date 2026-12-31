@@ -30,14 +30,22 @@
     nervix::host_services(
         tls_policy,
         cancellation,
+        status,
         reason = "the Pulsar topic ingestor connects its client under its node's outward TLS \
-                  policy and stops its instance on a receive-limit refusal"
+                  policy, stops its instance on a receive-limit refusal and reports consumer \
+                  counts"
     )
 )]
 
 use std::{
-    borrow::Cow, collections::BTreeMap, convert::Infallible, fmt, future::Future, io,
-    num::NonZeroUsize, time::Duration,
+    borrow::Cow,
+    collections::BTreeMap,
+    convert::Infallible,
+    fmt,
+    future::{Future, poll_fn},
+    io,
+    num::NonZeroUsize,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -45,10 +53,11 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use meticulous::ResultExt as _;
 use nervix_connector::{
-    BrokerIngestorConnector, ClientConfigReader, ClientConfigReaderExt as _, IngestMessageHeaders,
-    IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
-    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
-    IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume,
+    BrokerIngestorConnector, BufferOwnerLease, BufferOwnerTally, ClientConfigReader,
+    ClientConfigReaderExt as _, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
+    IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector,
+    IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult,
+    IngestorResume,
 };
 use nervix_connector_pulsar_declarations::{ADDR, PULSAR_TLS_SCHEME, PulsarDeclarations};
 use nervix_models::{
@@ -1064,10 +1073,34 @@ pub struct PulsarTopicIngestor {
     connection: PulsarIngestorConnection,
     /// The subscription consumer. Suspending it leaves the client and its selected topics ready
     /// for the next join.
-    consumer: Option<PulsarConsumer<Vec<u8>, TokioExecutor>>,
+    consumer: Option<SubscribedConsumer>,
+    buffer_owners: Option<BufferOwnerTally>,
     /// Whether `return_positions` paused the consumer's flow permits until the next admitted read.
     paused_for_rate_limit: bool,
     pending_read_error: Option<Report<PulsarTopicIngestorError>>,
+}
+
+/// The driver's partition consumers and the host observation of their receive queues.
+struct SubscribedConsumer {
+    driver: PulsarConsumer<Vec<u8>, TokioExecutor>,
+    owners: Option<BufferOwnerLease>,
+}
+
+impl SubscribedConsumer {
+    fn count(driver: &PulsarConsumer<Vec<u8>, TokioExecutor>) -> u64 {
+        u64::try_from(driver.consumer_id().len()).verified("the driver's consumer count fits u64")
+    }
+
+    async fn next(&mut self) -> Option<Result<PulsarMessage<Vec<u8>>, PulsarError>> {
+        poll_fn(|context| {
+            let next = self.driver.poll_next_unpin(context);
+            if let Some(owners) = &mut self.owners {
+                owners.refresh(|| Self::count(&self.driver));
+            }
+            next
+        })
+        .await
+    }
 }
 
 /// A prepared client, a unit with no assigned topics, or a connected client that retains its
@@ -1165,6 +1198,7 @@ impl PulsarTopicIngestor {
                 assignment: plan.assignment,
             },
             consumer: None,
+            buffer_owners: None,
             paused_for_rate_limit: false,
             pending_read_error: None,
         })
@@ -1189,6 +1223,7 @@ impl PulsarTopicIngestor {
             nervix_primitives::task::consume_budget().await;
         }
         consumer
+            .driver
             .close()
             .await
             .change_context(PulsarTopicIngestorError::Close)
@@ -1237,13 +1272,17 @@ impl IngestorConnector for PulsarTopicIngestor {
         host: &IngestorHost,
         instance_index: u64,
     ) -> impl Future<Output = IngestorResult<Self>> + Send {
-        std::future::ready(Self::prepare(
+        let mut prepared = Self::prepare(
             plan,
             &host.tls_policy(),
             host.client_receive_stop(),
             instance_index,
             None,
-        ))
+        );
+        if let Ok(ingestor) = &mut prepared {
+            ingestor.buffer_owners = host.topic_partition_consumers();
+        }
+        std::future::ready(prepared)
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -1285,7 +1324,14 @@ impl IngestorConnector for PulsarTopicIngestor {
                 .consumer(client, assigned_topics.as_deref(), self.instance_index)
                 .await
                 .map_err(resume_failure)?;
-            self.consumer = Some(subscribed);
+            let owners = self
+                .buffer_owners
+                .as_ref()
+                .map(|owners| owners.lease(SubscribedConsumer::count(&subscribed)));
+            self.consumer = Some(SubscribedConsumer {
+                driver: subscribed,
+                owners,
+            });
         }
         Ok(IngestorResume::Ready)
     }
@@ -1341,7 +1387,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
                     gathered: Vec::new(),
                 });
             }
-            consumer.resume().await.map_err(|error| {
+            consumer.driver.resume().await.map_err(|error| {
                 Report::new(error)
                     .change_context(PulsarTopicIngestorError::ResumeFlow)
                     .change_context(IngestorError::Read { connector })
@@ -1431,6 +1477,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
         for (topic, message_ids) in by_topic {
             nervix_primitives::task::consume_budget().await;
             consumer
+                .driver
                 .ack_with_ids(topic, message_ids)
                 .await
                 .map_err(PulsarTopicIngestorError::unsettled_acknowledgement)
@@ -1452,6 +1499,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
         for position in positions {
             nervix_primitives::task::consume_budget().await;
             consumer
+                .driver
                 .nack_with_id(&position.topic, position.message_id.clone())
                 .await
                 .map_err(PulsarTopicIngestorError::unsent_redelivery_request)
@@ -1475,7 +1523,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
             return Err(Report::new(PulsarTopicIngestorError::ConsumerClosed)
                 .change_context(IngestorError::Return { connector }));
         };
-        consumer.pause().await.map_err(|error| {
+        consumer.driver.pause().await.map_err(|error| {
             Report::new(error)
                 .change_context(PulsarTopicIngestorError::PauseFlow)
                 .change_context(IngestorError::Return { connector })
@@ -1491,6 +1539,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
         for (topic, message_ids) in by_topic {
             nervix_primitives::task::consume_budget().await;
             consumer
+                .driver
                 .nack_with_ids(topic, message_ids)
                 .await
                 .map_err(PulsarTopicIngestorError::unsent_redelivery_request)

@@ -1,8 +1,10 @@
-//! Cluster user access suspension, re-enablement, and restore safety rules.
+//! Cluster user account identity, lifecycle safety decisions, and restore rules.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** The `ALTER USER <name> DISABLE | ENABLE` statement model and the pure synchronous
-//!   safety decisions for access-status changes and user-directory restores.
+//! - **Owns.** Immutable cluster account identities, one-time user directory bootstrap state,
+//!   the `ALTER USER <name> DISABLE | ENABLE` and `DELETE USER <name>` statement models, and the
+//!   pure synchronous safety decisions for password changes, access changes, deletions, and
+//!   user-directory restores.
 //! - **Depends on.** Validated user names, credential revisions, access status, and restore user
 //!   policies.
 //! - **Must not know.** Parsing, consensus storage, sessions, or runtime execution.
@@ -11,16 +13,112 @@
     nervix_lint,
     nervix::layer(
         vocabulary,
-        reason = "owns user access statement models and pure access-safety decisions"
+        reason = "owns user account identity, lifecycle statement models, and pure safety \
+                  decisions"
     )
 )]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt, num::NonZeroU64};
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::{CredentialRevision, ExistingUserPolicy, UserAccessStatus, UserName};
+
+/// Immutable identity of one committed cluster user account.
+///
+/// Distinct from the fixed login name (`UserName`), which may be reused after deletion, and from
+/// `CredentialRevision`, which advances whenever credentials or access state change.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct UserAccountId(NonZeroU64);
+
+/// All representable `UserAccountId` values have been allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("cluster user account identity space is exhausted")]
+pub struct UserAccountIdExhausted;
+
+impl UserAccountId {
+    /// The first account identity assigned by a fresh cluster directory.
+    pub const FIRST: Self = Self(NonZeroU64::MIN);
+
+    pub const fn new(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    /// Returns the strictly greater successor identity, or `UserAccountIdExhausted` at `u64::MAX`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::error_boundary(
+            outcome,
+            reason = "pure monotonic account identity exhaustion check without I/O"
+        )
+    )]
+    pub const fn next(self) -> Result<Self, UserAccountIdExhausted> {
+        let Some(next) = self.0.get().checked_add(1) else {
+            return Err(UserAccountIdExhausted);
+        };
+        let Some(nonzero) = NonZeroU64::new(next) else {
+            return Err(UserAccountIdExhausted);
+        };
+        Ok(Self(nonzero))
+    }
+}
+
+impl fmt::Display for UserAccountId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "account#{}", self.0)
+    }
+}
+
+/// Whether the cluster's persistent user directory has completed its single initial provisioning
+/// decision.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub enum UserDirectoryBootstrap {
+    /// No initial provisioning decision has committed yet.
+    #[default]
+    Uninitialized,
+    /// Initial provisioning has committed; startup settings may never recreate or reset accounts.
+    Initialized,
+}
+
+/// Pure decision for whether an initial-user bootstrap proposal may create the initial account.
+pub const fn decide_user_bootstrap(
+    state: UserDirectoryBootstrap,
+    existing_user_count: usize,
+) -> bool {
+    matches!(state, UserDirectoryBootstrap::Uninitialized) && existing_user_count == 0
+}
 
 /// Suspends or restores login access for one existing cluster account without altering its
 /// password or labels.
@@ -42,6 +140,59 @@ impl SetUserAccess {
     }
 }
 
+/// Permanently deletes one existing cluster user account, its credential, and its labels.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct DeleteUser {
+    pub name: UserName,
+}
+
+impl DeleteUser {
+    pub fn to_canonical_plexus(&self) -> String {
+        format!("DELETE USER {};", self.name.as_str())
+    }
+}
+
+/// The single ordered synchronous outcome for `ALTER USER <name> SET PASSWORD ...`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserPasswordChangeDecision {
+    /// Apply the password change to the target account.
+    Apply { is_self: bool },
+    /// The submitting account is missing, disabled, or no longer at the authenticated revision.
+    ActorSuperseded,
+    /// The target account does not exist or no longer matches its bound identity.
+    TargetMissing,
+}
+
+/// Decides a single `ALTER USER <name> SET PASSWORD ...` request in one ordered check.
+pub fn decide_user_password_change(
+    actor: Option<(UserAccountId, UserAccessStatus, CredentialRevision)>,
+    authenticated_at: CredentialRevision,
+    target: Option<UserAccountId>,
+    expected_target: Option<UserAccountId>,
+) -> UserPasswordChangeDecision {
+    let Some((actor_id, actor_status, actor_revision)) = actor else {
+        return UserPasswordChangeDecision::ActorSuperseded;
+    };
+    if !matches!(actor_status, UserAccessStatus::Enabled)
+        || !actor_revision.matches(Some(authenticated_at))
+    {
+        return UserPasswordChangeDecision::ActorSuperseded;
+    }
+    let Some(target_id) = target else {
+        return UserPasswordChangeDecision::TargetMissing;
+    };
+    if let Some(expected) = expected_target
+        && expected != target_id
+    {
+        return UserPasswordChangeDecision::TargetMissing;
+    }
+    UserPasswordChangeDecision::Apply {
+        is_self: actor_id == target_id,
+    }
+}
+
 /// The single ordered synchronous outcome for `ALTER USER <name> DISABLE | ENABLE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserAccessDecision {
@@ -51,7 +202,7 @@ pub enum UserAccessDecision {
     Unchanged,
     /// The submitting account is missing, disabled, or no longer at the authenticated revision.
     ActorSuperseded,
-    /// The target account does not exist in the committed directory.
+    /// The target account does not exist in the committed directory or changed identity.
     TargetMissing,
     /// The submitting account attempted to disable itself.
     SelfTarget,
@@ -62,19 +213,19 @@ pub enum UserAccessDecision {
 /// Decides a single `ALTER USER <name> DISABLE | ENABLE` request in one ordered check:
 ///
 /// 1. The actor is still present, enabled, and at `authenticated_at`.
-/// 2. The target exists.
+/// 2. The target exists and matches any bound `expected_target` identity.
 /// 3. Only a different authenticated account may disable a user.
 /// 4. A permitted request for the target's current status succeeds as `Unchanged`.
 /// 5. Disabling an enabled account must leave at least one enabled account.
 pub fn decide_user_access_change(
-    actor: Option<(UserAccessStatus, CredentialRevision)>,
+    actor: Option<(UserAccountId, UserAccessStatus, CredentialRevision)>,
     authenticated_at: CredentialRevision,
-    target: Option<UserAccessStatus>,
-    same_account: bool,
+    target: Option<(UserAccountId, UserAccessStatus)>,
+    expected_target: Option<UserAccountId>,
     desired: UserAccessStatus,
     enabled_count: usize,
 ) -> UserAccessDecision {
-    let Some((actor_status, actor_revision)) = actor else {
+    let Some((actor_id, actor_status, actor_revision)) = actor else {
         return UserAccessDecision::ActorSuperseded;
     };
     if !matches!(actor_status, UserAccessStatus::Enabled)
@@ -82,10 +233,15 @@ pub fn decide_user_access_change(
     {
         return UserAccessDecision::ActorSuperseded;
     }
-    let Some(current_status) = target else {
+    let Some((target_id, current_status)) = target else {
         return UserAccessDecision::TargetMissing;
     };
-    if matches!(desired, UserAccessStatus::Disabled) && same_account {
+    if let Some(expected) = expected_target
+        && expected != target_id
+    {
+        return UserAccessDecision::TargetMissing;
+    }
+    if matches!(desired, UserAccessStatus::Disabled) && actor_id == target_id {
         return UserAccessDecision::SelfTarget;
     }
     if matches!(
@@ -99,6 +255,60 @@ pub fn decide_user_access_change(
         return UserAccessDecision::LastEnabledUser;
     }
     UserAccessDecision::Apply(desired)
+}
+
+/// The single ordered synchronous outcome for `DELETE USER <name>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserDeletionDecision {
+    /// Permanently delete the target account.
+    Delete,
+    /// The submitting account is missing, disabled, or no longer at the authenticated revision.
+    ActorSuperseded,
+    /// The target account does not exist in the committed directory or changed identity.
+    TargetMissing,
+    /// The submitting account attempted to delete itself.
+    SelfTarget,
+    /// Deleting the target would leave zero enabled accounts.
+    LastEnabledUser,
+}
+
+/// Decides a single `DELETE USER <name>` request in one ordered check:
+///
+/// 1. The actor is still present, enabled, and at `authenticated_at`.
+/// 2. The target exists and matches any bound `expected_target` identity.
+/// 3. Only a different authenticated account may delete a user.
+/// 4. Deleting an enabled target must leave at least one enabled account (deleting a disabled
+///    target does not decrease `enabled_count`).
+pub fn decide_user_deletion(
+    actor: Option<(UserAccountId, UserAccessStatus, CredentialRevision)>,
+    authenticated_at: CredentialRevision,
+    target: Option<(UserAccountId, UserAccessStatus)>,
+    expected_target: Option<UserAccountId>,
+    enabled_count: usize,
+) -> UserDeletionDecision {
+    let Some((actor_id, actor_status, actor_revision)) = actor else {
+        return UserDeletionDecision::ActorSuperseded;
+    };
+    if !matches!(actor_status, UserAccessStatus::Enabled)
+        || !actor_revision.matches(Some(authenticated_at))
+    {
+        return UserDeletionDecision::ActorSuperseded;
+    }
+    let Some((target_id, target_status)) = target else {
+        return UserDeletionDecision::TargetMissing;
+    };
+    if let Some(expected) = expected_target
+        && expected != target_id
+    {
+        return UserDeletionDecision::TargetMissing;
+    }
+    if actor_id == target_id {
+        return UserDeletionDecision::SelfTarget;
+    }
+    if matches!(target_status, UserAccessStatus::Enabled) && enabled_count <= 1 {
+        return UserDeletionDecision::LastEnabledUser;
+    }
+    UserDeletionDecision::Delete
 }
 
 /// What importing one archived user does against its existing status under a restore policy.
@@ -143,24 +353,26 @@ pub enum RestoreUsersSafety {
 ///
 /// - `FAIL` refuses if any archived user already exists.
 /// - `SKIP` leaves existing users untouched and creates only absent archived users.
-/// - `REPLACE` rejects any replacement that would disable `initiating_user` (even if another user
-///   remains enabled), while permitting an enabled self-replacement.
+/// - `REPLACE` rejects any replacement that would disable `initiating_actor` (matched by immutable
+///   `UserAccountId`, even if another user remains enabled), while permitting an enabled
+///   self-replacement.
 /// - Every policy requires at least one enabled account to remain after applying the candidate set.
 pub fn decide_restore_users_safety<'a>(
-    existing: &BTreeMap<UserName, UserAccessStatus>,
+    existing: &BTreeMap<UserName, (UserAccountId, UserAccessStatus)>,
     archived: impl IntoIterator<Item = (&'a UserName, UserAccessStatus)>,
     policy: ExistingUserPolicy,
-    initiating_user: Option<&UserName>,
+    initiating_actor: Option<UserAccountId>,
 ) -> RestoreUsersSafety {
     let mut resulting: BTreeMap<&UserName, UserAccessStatus> = existing
         .iter()
-        .map(|(name, status)| (name, *status))
+        .map(|(name, (_, status))| (name, *status))
         .collect();
     let mut self_disable: Option<UserName> = None;
 
     for (name, archived_status) in archived {
         let current = existing.get(name).copied();
-        match restore_user_entry_action(current, archived_status, policy) {
+        match restore_user_entry_action(current.map(|(_, status)| status), archived_status, policy)
+        {
             RestoreUserEntryAction::ConflictExisting => {
                 return RestoreUsersSafety::UserExists(name.clone());
             }
@@ -169,7 +381,8 @@ pub fn decide_restore_users_safety<'a>(
             }
             RestoreUserEntryAction::Skip(_) => {}
             RestoreUserEntryAction::Replace { next, .. } => {
-                if initiating_user.is_some_and(|actor| actor == name)
+                if let Some((existing_id, _)) = current
+                    && initiating_actor == Some(existing_id)
                     && next == UserAccessStatus::Disabled
                     && self_disable.is_none()
                 {
@@ -195,7 +408,7 @@ pub fn decide_restore_users_safety<'a>(
 
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
 
     use super::*;
 
@@ -203,17 +416,54 @@ mod tests {
         UserName::parse(name).assured("the fixture names a valid user")
     }
 
+    fn account(id: u64) -> UserAccountId {
+        UserAccountId::new(NonZeroU64::new(id).verified("test account ids are non-zero"))
+    }
+
+    #[test]
+    fn account_id_allocation_advances_and_detects_exhaustion() {
+        let first = UserAccountId::FIRST;
+        assert_eq!(first.get(), 1);
+        let second = first.next().expect("second account id");
+        assert_eq!(second.get(), 2);
+        let max = UserAccountId::new(NonZeroU64::MAX);
+        assert_eq!(max.next(), Err(UserAccountIdExhausted));
+    }
+
+    #[test]
+    fn bootstrap_decision_allows_only_uninitialized_empty_directory() {
+        assert!(decide_user_bootstrap(
+            UserDirectoryBootstrap::Uninitialized,
+            0
+        ));
+        assert!(!decide_user_bootstrap(
+            UserDirectoryBootstrap::Uninitialized,
+            1
+        ));
+        assert!(!decide_user_bootstrap(
+            UserDirectoryBootstrap::Initialized,
+            0
+        ));
+        assert!(!decide_user_bootstrap(
+            UserDirectoryBootstrap::Initialized,
+            2
+        ));
+    }
+
     #[test]
     fn ordered_decision_enforces_actor_target_self_unchanged_and_last_enabled() {
         let rev = CredentialRevision::at_revision(5);
         let stale = CredentialRevision::at_revision(4);
+        let alice = account(1);
+        let bob = account(2);
+        let replaced_bob = account(3);
 
         assert_eq!(
             decide_user_access_change(
                 None,
                 rev,
-                Some(UserAccessStatus::Enabled),
-                false,
+                Some((bob, UserAccessStatus::Enabled)),
+                Some(bob),
                 UserAccessStatus::Disabled,
                 2,
             ),
@@ -221,10 +471,10 @@ mod tests {
         );
         assert_eq!(
             decide_user_access_change(
-                Some((UserAccessStatus::Disabled, rev)),
+                Some((alice, UserAccessStatus::Disabled, rev)),
                 rev,
-                Some(UserAccessStatus::Enabled),
-                false,
+                Some((bob, UserAccessStatus::Enabled)),
+                Some(bob),
                 UserAccessStatus::Disabled,
                 2,
             ),
@@ -232,10 +482,10 @@ mod tests {
         );
         assert_eq!(
             decide_user_access_change(
-                Some((UserAccessStatus::Enabled, rev)),
+                Some((alice, UserAccessStatus::Enabled, rev)),
                 stale,
-                Some(UserAccessStatus::Enabled),
-                false,
+                Some((bob, UserAccessStatus::Enabled)),
+                Some(bob),
                 UserAccessStatus::Disabled,
                 2,
             ),
@@ -243,10 +493,10 @@ mod tests {
         );
         assert_eq!(
             decide_user_access_change(
-                Some((UserAccessStatus::Enabled, rev)),
+                Some((alice, UserAccessStatus::Enabled, rev)),
                 rev,
                 None,
-                false,
+                None,
                 UserAccessStatus::Disabled,
                 2,
             ),
@@ -254,10 +504,21 @@ mod tests {
         );
         assert_eq!(
             decide_user_access_change(
-                Some((UserAccessStatus::Enabled, rev)),
+                Some((alice, UserAccessStatus::Enabled, rev)),
                 rev,
-                Some(UserAccessStatus::Enabled),
-                true,
+                Some((replaced_bob, UserAccessStatus::Enabled)),
+                Some(bob),
+                UserAccessStatus::Disabled,
+                2,
+            ),
+            UserAccessDecision::TargetMissing
+        );
+        assert_eq!(
+            decide_user_access_change(
+                Some((alice, UserAccessStatus::Enabled, rev)),
+                rev,
+                Some((alice, UserAccessStatus::Enabled)),
+                Some(alice),
                 UserAccessStatus::Disabled,
                 1,
             ),
@@ -265,10 +526,10 @@ mod tests {
         );
         assert_eq!(
             decide_user_access_change(
-                Some((UserAccessStatus::Enabled, rev)),
+                Some((alice, UserAccessStatus::Enabled, rev)),
                 rev,
-                Some(UserAccessStatus::Enabled),
-                true,
+                Some((alice, UserAccessStatus::Enabled)),
+                Some(alice),
                 UserAccessStatus::Enabled,
                 1,
             ),
@@ -276,10 +537,10 @@ mod tests {
         );
         assert_eq!(
             decide_user_access_change(
-                Some((UserAccessStatus::Enabled, rev)),
+                Some((alice, UserAccessStatus::Enabled, rev)),
                 rev,
-                Some(UserAccessStatus::Disabled),
-                false,
+                Some((bob, UserAccessStatus::Disabled)),
+                Some(bob),
                 UserAccessStatus::Disabled,
                 1,
             ),
@@ -287,10 +548,10 @@ mod tests {
         );
         assert_eq!(
             decide_user_access_change(
-                Some((UserAccessStatus::Enabled, rev)),
+                Some((alice, UserAccessStatus::Enabled, rev)),
                 rev,
-                Some(UserAccessStatus::Enabled),
-                false,
+                Some((bob, UserAccessStatus::Enabled)),
+                Some(bob),
                 UserAccessStatus::Disabled,
                 1,
             ),
@@ -298,10 +559,10 @@ mod tests {
         );
         assert_eq!(
             decide_user_access_change(
-                Some((UserAccessStatus::Enabled, rev)),
+                Some((alice, UserAccessStatus::Enabled, rev)),
                 rev,
-                Some(UserAccessStatus::Enabled),
-                false,
+                Some((bob, UserAccessStatus::Enabled)),
+                Some(bob),
                 UserAccessStatus::Disabled,
                 2,
             ),
@@ -309,10 +570,10 @@ mod tests {
         );
         assert_eq!(
             decide_user_access_change(
-                Some((UserAccessStatus::Enabled, rev)),
+                Some((alice, UserAccessStatus::Enabled, rev)),
                 rev,
-                Some(UserAccessStatus::Disabled),
-                false,
+                Some((bob, UserAccessStatus::Disabled)),
+                Some(bob),
                 UserAccessStatus::Enabled,
                 1,
             ),
@@ -321,13 +582,78 @@ mod tests {
     }
 
     #[test]
+    fn deletion_decision_enforces_actor_target_identity_self_and_last_enabled() {
+        let rev = CredentialRevision::at_revision(7);
+        let alice = account(1);
+        let bob = account(2);
+        let new_bob = account(3);
+
+        assert_eq!(
+            decide_user_deletion(None, rev, Some((bob, UserAccessStatus::Enabled)), None, 2),
+            UserDeletionDecision::ActorSuperseded
+        );
+        assert_eq!(
+            decide_user_deletion(
+                Some((alice, UserAccessStatus::Enabled, rev)),
+                rev,
+                Some((new_bob, UserAccessStatus::Enabled)),
+                Some(bob),
+                2,
+            ),
+            UserDeletionDecision::TargetMissing
+        );
+        assert_eq!(
+            decide_user_deletion(
+                Some((alice, UserAccessStatus::Enabled, rev)),
+                rev,
+                Some((alice, UserAccessStatus::Enabled)),
+                Some(alice),
+                2,
+            ),
+            UserDeletionDecision::SelfTarget
+        );
+        assert_eq!(
+            decide_user_deletion(
+                Some((alice, UserAccessStatus::Enabled, rev)),
+                rev,
+                Some((bob, UserAccessStatus::Enabled)),
+                Some(bob),
+                1,
+            ),
+            UserDeletionDecision::LastEnabledUser
+        );
+        assert_eq!(
+            decide_user_deletion(
+                Some((alice, UserAccessStatus::Enabled, rev)),
+                rev,
+                Some((bob, UserAccessStatus::Disabled)),
+                Some(bob),
+                1,
+            ),
+            UserDeletionDecision::Delete
+        );
+        assert_eq!(
+            decide_user_deletion(
+                Some((alice, UserAccessStatus::Enabled, rev)),
+                rev,
+                Some((bob, UserAccessStatus::Enabled)),
+                Some(bob),
+                2,
+            ),
+            UserDeletionDecision::Delete
+        );
+    }
+
+    #[test]
     fn restore_safety_checks_self_disable_last_enabled_and_policies() {
         let alice = user("alice");
         let bob = user("bob");
         let carol = user("carol");
+        let alice_id = account(1);
+        let bob_id = account(2);
         let existing = BTreeMap::from([
-            (alice.clone(), UserAccessStatus::Enabled),
-            (bob.clone(), UserAccessStatus::Enabled),
+            (alice.clone(), (alice_id, UserAccessStatus::Enabled)),
+            (bob.clone(), (bob_id, UserAccessStatus::Enabled)),
         ]);
 
         // Disabled self-replace is rejected even when another user stays enabled.
@@ -340,7 +666,7 @@ mod tests {
                 &existing,
                 self_disable_archive,
                 ExistingUserPolicy::Replace,
-                Some(&alice),
+                Some(alice_id),
             ),
             RestoreUsersSafety::SelfDisable(alice.clone())
         );
@@ -351,7 +677,7 @@ mod tests {
                 &existing,
                 self_disable_archive,
                 ExistingUserPolicy::Skip,
-                Some(&alice),
+                Some(alice_id),
             ),
             RestoreUsersSafety::Allowed
         );
@@ -365,7 +691,7 @@ mod tests {
                     (&bob, UserAccessStatus::Disabled)
                 ],
                 ExistingUserPolicy::Fail,
-                Some(&alice),
+                Some(alice_id),
             ),
             RestoreUsersSafety::UserExists(bob.clone())
         );
@@ -376,7 +702,7 @@ mod tests {
                 &existing,
                 [(&alice, UserAccessStatus::Enabled)],
                 ExistingUserPolicy::Replace,
-                Some(&alice),
+                Some(alice_id),
             ),
             RestoreUsersSafety::Allowed
         );
@@ -384,15 +710,15 @@ mod tests {
         // Concurrent disable of alice leaves only bob enabled; alice's restore disabling bob
         // would leave zero enabled accounts.
         let concurrent_existing = BTreeMap::from([
-            (alice.clone(), UserAccessStatus::Disabled),
-            (bob.clone(), UserAccessStatus::Enabled),
+            (alice.clone(), (alice_id, UserAccessStatus::Disabled)),
+            (bob.clone(), (bob_id, UserAccessStatus::Enabled)),
         ]);
         assert_eq!(
             decide_restore_users_safety(
                 &concurrent_existing,
                 [(&bob, UserAccessStatus::Disabled)],
                 ExistingUserPolicy::Replace,
-                Some(&alice),
+                Some(alice_id),
             ),
             RestoreUsersSafety::LastEnabledUser
         );
@@ -419,20 +745,52 @@ mod kani_proofs {
         }
     }
 
+    fn any_account_id() -> UserAccountId {
+        let raw: u64 = kani::any();
+        kani::assume(raw != 0);
+        UserAccountId::new(NonZeroU64::new(raw).unwrap())
+    }
+
+    #[kani::proof]
+    fn user_account_id_allocation_is_strictly_monotonic_and_reports_exhaustion() {
+        let current = any_account_id();
+        match current.next() {
+            Ok(next) => {
+                assert!(current.get() < u64::MAX);
+                assert_eq!(next.get(), current.get() + 1);
+                assert!(next > current);
+                assert!(next != current);
+                kani::cover!(current == UserAccountId::FIRST);
+            }
+            Err(UserAccountIdExhausted) => {
+                assert_eq!(current.get(), u64::MAX);
+                kani::cover!(true);
+            }
+        }
+    }
+
     #[kani::proof]
     fn user_access_decision_enforces_ordered_guards_and_never_disables_self_or_last_enabled() {
         let actor = if kani::any() {
-            Some((any_status(), CredentialRevision::at_revision(kani::any())))
+            Some((
+                any_account_id(),
+                any_status(),
+                CredentialRevision::at_revision(kani::any()),
+            ))
         } else {
             None
         };
         let authenticated_at = CredentialRevision::at_revision(kani::any());
         let target = if kani::any() {
-            Some(any_status())
+            Some((any_account_id(), any_status()))
         } else {
             None
         };
-        let same_account: bool = kani::any();
+        let expected_target = if kani::any() {
+            Some(any_account_id())
+        } else {
+            None
+        };
         let desired = any_status();
         let enabled_count: usize = kani::any();
 
@@ -440,7 +798,7 @@ mod kani_proofs {
             actor,
             authenticated_at,
             target,
-            same_account,
+            expected_target,
             desired,
             enabled_count,
         );
@@ -453,19 +811,25 @@ mod kani_proofs {
         kani::cover!(decision == UserAccessDecision::Apply(UserAccessStatus::Disabled));
         kani::cover!(decision == UserAccessDecision::Apply(UserAccessStatus::Enabled));
 
-        let actor_ok = matches!(
-            actor,
-            Some((UserAccessStatus::Enabled, rev)) if rev == authenticated_at
-        );
-        if !actor_ok {
+        let Some((actor_id, UserAccessStatus::Enabled, rev)) = actor else {
+            assert_eq!(decision, UserAccessDecision::ActorSuperseded);
+            return;
+        };
+        if rev != authenticated_at {
             assert_eq!(decision, UserAccessDecision::ActorSuperseded);
             return;
         }
-        let Some(current) = target else {
+        let Some((target_id, current)) = target else {
             assert_eq!(decision, UserAccessDecision::TargetMissing);
             return;
         };
-        if desired == UserAccessStatus::Disabled && same_account {
+        if let Some(expected) = expected_target
+            && expected != target_id
+        {
+            assert_eq!(decision, UserAccessDecision::TargetMissing);
+            return;
+        }
+        if desired == UserAccessStatus::Disabled && actor_id == target_id {
             assert_eq!(decision, UserAccessDecision::SelfTarget);
             return;
         }
@@ -488,6 +852,78 @@ mod kani_proofs {
                 decision,
                 UserAccessDecision::Apply(UserAccessStatus::Enabled)
             );
+        }
+    }
+
+    #[kani::proof]
+    fn user_deletion_decision_enforces_identity_target_binding_and_last_enabled_guard() {
+        let actor = if kani::any() {
+            Some((
+                any_account_id(),
+                any_status(),
+                CredentialRevision::at_revision(kani::any()),
+            ))
+        } else {
+            None
+        };
+        let authenticated_at = CredentialRevision::at_revision(kani::any());
+        let target = if kani::any() {
+            Some((any_account_id(), any_status()))
+        } else {
+            None
+        };
+        let expected_target = if kani::any() {
+            Some(any_account_id())
+        } else {
+            None
+        };
+        let enabled_count: usize = kani::any();
+
+        let decision = decide_user_deletion(
+            actor,
+            authenticated_at,
+            target,
+            expected_target,
+            enabled_count,
+        );
+
+        kani::cover!(decision == UserDeletionDecision::ActorSuperseded);
+        kani::cover!(decision == UserDeletionDecision::TargetMissing);
+        kani::cover!(decision == UserDeletionDecision::SelfTarget);
+        kani::cover!(decision == UserDeletionDecision::LastEnabledUser);
+        kani::cover!(decision == UserDeletionDecision::Delete);
+
+        let Some((actor_id, UserAccessStatus::Enabled, rev)) = actor else {
+            assert_eq!(decision, UserDeletionDecision::ActorSuperseded);
+            return;
+        };
+        if rev != authenticated_at {
+            assert_eq!(decision, UserDeletionDecision::ActorSuperseded);
+            return;
+        }
+        let Some((target_id, target_status)) = target else {
+            assert_eq!(decision, UserDeletionDecision::TargetMissing);
+            return;
+        };
+        if let Some(expected) = expected_target
+            && expected != target_id
+        {
+            assert_eq!(decision, UserDeletionDecision::TargetMissing);
+            return;
+        }
+        if actor_id == target_id {
+            assert_eq!(decision, UserDeletionDecision::SelfTarget);
+            return;
+        }
+        if target_status == UserAccessStatus::Enabled {
+            if enabled_count <= 1 {
+                assert_eq!(decision, UserDeletionDecision::LastEnabledUser);
+            } else {
+                assert_eq!(decision, UserDeletionDecision::Delete);
+                assert!(enabled_count - 1 >= 1);
+            }
+        } else {
+            assert_eq!(decision, UserDeletionDecision::Delete);
         }
     }
 

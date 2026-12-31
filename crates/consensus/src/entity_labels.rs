@@ -15,7 +15,7 @@ use nervix_models::{
     AdministrativeLabelTarget, CommandExecutionReference, DomainName, DomainState,
     EntityLabelError, EntityLabelLimits, EntityLabelMutation, EntityLabelOwner, EntityLabelPolicy,
     EntityLabelTarget, EntityLabelView, EntityLabels, EntityLabelsInspection, MutateEntityLabels,
-    ResourceCatalogKey, ResourceName, ResourceVersionStatus, Statement,
+    ResourceCatalogKey, ResourceName, ResourceVersionStatus, Statement, UserAccountId,
 };
 use nervix_primitives::sync::{Arc, blocking::RwLock};
 use thiserror::Error;
@@ -112,13 +112,20 @@ impl StateMachineData {
     fn named_labels_mut(
         &mut self,
         target: &AdministrativeLabelTarget,
+        target_account: Option<UserAccountId>,
     ) -> Option<&mut EntityLabels> {
         match target {
             AdministrativeLabelTarget::Domain(name) => {
                 self.domains.get_mut(name).map(|record| &mut record.labels)
             }
             AdministrativeLabelTarget::User(name) => {
-                self.users.get_mut(name).map(|user| &mut user.record.labels)
+                let user = self.users.get_mut(name)?;
+                if let Some(expected) = target_account
+                    && user.account_id != expected
+                {
+                    return None;
+                }
+                Some(&mut user.record.labels)
             }
         }
     }
@@ -126,14 +133,17 @@ impl StateMachineData {
     fn edit_administrative_labels(
         &mut self,
         target: &AdministrativeLabelTarget,
+        target_account: Option<UserAccountId>,
         mutation: &EntityLabelMutation,
     ) -> error_stack::Result<(), EntityLabelWriteError> {
         let limits = self.entity_label_limits()?;
-        let labels = self.named_labels_mut(target).ok_or_else(|| {
-            Report::new(EntityLabelWriteError::UnknownEntity {
-                target: target.clone(),
-            })
-        })?;
+        let labels = self
+            .named_labels_mut(target, target_account)
+            .ok_or_else(|| {
+                Report::new(EntityLabelWriteError::UnknownEntity {
+                    target: target.clone(),
+                })
+            })?;
         let updated = labels
             .updated(mutation, &limits)
             .map_err(EntityLabelWriteError::from_invalid_labels)?;
@@ -167,8 +177,10 @@ pub(super) fn apply_administrative_labels(
     };
     let CommandExecutionEffect::EditAdministrativeLabels {
         target,
+        target_account,
         mutation,
         outcome,
+        ..
     } = effect.as_mut()
     else {
         return write_conflict(EntityLabelWriteError::ExecutionMissing);
@@ -180,7 +192,7 @@ pub(super) fn apply_administrative_labels(
         };
     }
     let result = state
-        .edit_administrative_labels(target, mutation)
+        .edit_administrative_labels(target, *target_account, mutation)
         .map_err(|report| report.current_context().clone());
     // Apply the metadata and record the exact outcome in the same state-machine write. An
     // earlier request replay must leave any later edit in place.

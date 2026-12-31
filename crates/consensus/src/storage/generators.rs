@@ -26,7 +26,7 @@ use nervix_models::{
     ResourceName, ResourceReplicaKey, ResourceUploadKey, RestoreMode, RestoreStateAuthority,
     RestoreStep, Statement, Timestamp, TransactionImpactReport, TransactionLifecycle,
     TransactionOperationAdmission, TransactionOperationNumber, TransactionOperationRange,
-    TransactionPosition, TransactionPreviewIdentity, UserName,
+    TransactionPosition, TransactionPreviewIdentity, UserAccountId, UserName,
 };
 use openraft::{BasicNode, Membership, StoredMembership, vote::RaftLeaderId as _};
 use strum::IntoEnumIterator as _;
@@ -172,6 +172,11 @@ fn optional_tenure(arbitrary: &mut Arbitrary<'_>) -> Option<LeaderTenure> {
     }
 }
 
+/// A non-zero immutable user account identity.
+fn user_account_id(arbitrary: &mut Arbitrary<'_>) -> UserAccountId {
+    UserAccountId::new(arbitrary.positive_u64())
+}
+
 /// A user, its access status, and the password hash it signs in with.
 fn user_credentials(arbitrary: &mut Arbitrary<'_>) -> UserRecord {
     let name = arbitrary.rule_name::<UserName>();
@@ -261,7 +266,7 @@ fn resource_records(
     let mut assigned = BTreeSet::new();
     for _ in 0..arbitrary.entropy().count(RECORDS) {
         let key = ResourceUploadKey::new(
-            arbitrary.rule_name::<UserName>(),
+            user_account_id(arbitrary),
             arbitrary.rule_name(),
             arbitrary.rule_name(),
             arbitrary.upload_identity(),
@@ -892,7 +897,7 @@ fn finished_transaction(
 /// its life: open, committing, or finished.
 fn replicated_transaction(arbitrary: &mut Arbitrary<'_>) -> ReplicatedTransaction {
     let domain = arbitrary.rule_name::<DomainName>();
-    let owner = arbitrary.rule_name::<UserName>();
+    let owner = user_account_id(arbitrary);
     let activity = transaction_activity(arbitrary);
     let opened = if arbitrary.entropy().flag() {
         let command = arbitrary.retry_reference();
@@ -1239,25 +1244,19 @@ fn command_execution_effect(
                 statement: Box::new(statement),
             }
         }
-        4 => CommandExecutionEffect::CreateUser {
-            labels: arbitrary.entity_labels(),
-            if_not_exists: arbitrary.entropy().flag(),
-            name: arbitrary.rule_name(),
-            password_credential: arbitrary.password_credential(),
-        },
-        5 => CommandExecutionEffect::DropNode {
+        4 => CommandExecutionEffect::DropNode {
             identity: arbitrary.node_identity(),
             member_at_admission: arbitrary.entropy().flag(),
         },
-        9 => CommandExecutionEffect::RotateLicenseClusterKey {
+        5 => CommandExecutionEffect::RotateLicenseClusterKey {
             outcome: optional(arbitrary, licensing_command_outcome),
             identity: Box::new(crate::cluster_identity::tests::identity(arbitrary).public()),
         },
-        10 => CommandExecutionEffect::ReleaseLicense {
+        9 => CommandExecutionEffect::ReleaseLicense {
             outcome: optional(arbitrary, licensing_command_outcome),
             binding: Box::new(crate::licensing::tests::activation_binding(arbitrary)),
         },
-        8 => CommandExecutionEffect::ActivateLicense {
+        10 | 8 => CommandExecutionEffect::ActivateLicense {
             binding: Box::new(crate::licensing::tests::activation_binding(arbitrary)),
             decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
             outcome: arbitrary
@@ -1274,7 +1273,7 @@ fn command_execution_effect(
 /// and admission instant, and the effect it applies.
 fn admitted_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
     let reference = arbitrary.retry_reference();
-    let owner = arbitrary.rule_name::<UserName>();
+    let owner = user_account_id(arbitrary);
     let domain = optional(arbitrary, Arbitrary::rule_name::<DomainName>);
     let expected_transaction_position = optional(arbitrary, Arbitrary::transaction_position);
     let request_digest = arbitrary.digest();
@@ -1291,10 +1290,32 @@ fn admitted_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
     )
 }
 
+/// A newly proposed user creation is carried in the log. Its applied record is finished.
+fn create_user_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
+    let effect = CommandExecutionEffect::CreateUser {
+        if_not_exists: arbitrary.entropy().flag(),
+        name: arbitrary.rule_name(),
+        password_credential: arbitrary.password_credential(),
+        labels: arbitrary.entity_labels(),
+        authenticated_at: nervix_models::CredentialRevision::at_revision(
+            arbitrary.entropy().any_u64(),
+        ),
+    };
+    CommandExecution::applying(
+        arbitrary.retry_reference(),
+        user_account_id(arbitrary),
+        None,
+        arbitrary.digest(),
+        arbitrary.timestamp(),
+        effect,
+    )
+}
+
 /// A newly proposed credential replacement is carried in the log. Its applied record is finished.
 fn password_change_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
     let effect = CommandExecutionEffect::SetUserPassword {
         name: arbitrary.rule_name(),
+        expected_target: optional(arbitrary, user_account_id),
         password_credential: arbitrary.password_credential(),
         authenticated_at: nervix_models::CredentialRevision::at_revision(
             arbitrary.entropy().any_u64(),
@@ -1302,7 +1323,7 @@ fn password_change_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution 
     };
     CommandExecution::applying(
         arbitrary.retry_reference(),
-        arbitrary.rule_name(),
+        user_account_id(arbitrary),
         None,
         arbitrary.digest(),
         arbitrary.timestamp(),
@@ -1314,6 +1335,7 @@ fn password_change_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution 
 fn user_access_change_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
     let effect = CommandExecutionEffect::SetUserAccess {
         name: arbitrary.rule_name(),
+        expected_target: optional(arbitrary, user_account_id),
         status: arbitrary.entropy().pick([
             nervix_models::UserAccessStatus::Enabled,
             nervix_models::UserAccessStatus::Disabled,
@@ -1324,7 +1346,26 @@ fn user_access_change_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecuti
     };
     CommandExecution::applying(
         arbitrary.retry_reference(),
-        arbitrary.rule_name(),
+        user_account_id(arbitrary),
+        None,
+        arbitrary.digest(),
+        arbitrary.timestamp(),
+        effect,
+    )
+}
+
+/// A newly proposed user deletion is carried in the log. Its applied record is finished.
+fn delete_user_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
+    let effect = CommandExecutionEffect::DeleteUser {
+        name: arbitrary.rule_name(),
+        expected_target: optional(arbitrary, user_account_id),
+        authenticated_at: nervix_models::CredentialRevision::at_revision(
+            arbitrary.entropy().any_u64(),
+        ),
+    };
+    CommandExecution::applying(
+        arbitrary.retry_reference(),
+        user_account_id(arbitrary),
         None,
         arbitrary.digest(),
         arbitrary.timestamp(),
@@ -1503,6 +1544,7 @@ fn command_execution_result(
         | CommandExecutionEffect::CreateUser { .. }
         | CommandExecutionEffect::SetUserPassword { .. }
         | CommandExecutionEffect::SetUserAccess { .. }
+        | CommandExecutionEffect::DeleteUser { .. }
         | CommandExecutionEffect::RotateLicenseClusterKey { .. }
         | CommandExecutionEffect::ReleaseLicense { .. }
         | CommandExecutionEffect::ActivateLicense { .. }
@@ -1515,10 +1557,12 @@ fn command_execution_result(
 /// An admitted command that finished through the production transition, with the result its
 /// effect finished with. Finishing released whatever mutation leases the command held.
 fn finished_execution(arbitrary: &mut Arbitrary<'_>) -> CommandExecution {
-    let applying = match arbitrary.entropy().byte() % 3 {
-        0 => admitted_execution(arbitrary),
+    let applying = match arbitrary.entropy().byte() % 16 {
+        0 => create_user_execution(arbitrary),
         1 => password_change_execution(arbitrary),
-        _ => user_access_change_execution(arbitrary),
+        2 => user_access_change_execution(arbitrary),
+        3 => delete_user_execution(arbitrary),
+        _ => admitted_execution(arbitrary),
     };
     let effect = applying
         .effect()
@@ -1636,7 +1680,7 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
         }
         let name = user.name.clone();
         let replaced = state.credential_revision().revision().checked_sub(1);
-        state.install_user(user);
+        let _ = state.install_new_user(user);
         if let Some(replaced) = replaced
             && arbitrary.entropy().flag()
         {
@@ -1649,6 +1693,9 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
                 reference: arbitrary.retry_reference(),
             });
         }
+    }
+    if state.users.len() == 0 && arbitrary.entropy().flag() {
+        state.user_directory_bootstrap = nervix_models::UserDirectoryBootstrap::Initialized;
     }
     let cost = nervix_models::PasswordCost::try_from(
         state
@@ -1731,7 +1778,7 @@ fn optional_lease(arbitrary: &mut Arbitrary<'_>) -> Option<Box<DomainMutationLea
 /// The administrative identity of one resource upload attempt.
 fn upload_key(arbitrary: &mut Arbitrary<'_>) -> ResourceUploadKey {
     ResourceUploadKey::new(
-        arbitrary.rule_name::<UserName>(),
+        user_account_id(arbitrary),
         arbitrary.rule_name(),
         arbitrary.rule_name(),
         arbitrary.upload_identity(),
@@ -1847,23 +1894,29 @@ fn application_outcome(
 /// The proposal admitting a command: the command as admission records it, the domains whose
 /// mutation leases it asks for, and the policy it is admitted under.
 fn admit_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
-    if arbitrary.entropy().flag() {
-        return ConsensusCommand::AdmitCommandExecution {
-            execution: Box::new(password_change_execution(arbitrary)),
-            mutation_domains: BTreeSet::new(),
-            policy: admission_policy(arbitrary),
-        };
-    }
-    let execution = admitted_execution(arbitrary);
-    let mutation_domains = arbitrary
-        .records(Arbitrary::rule_name::<DomainName>)
-        .into_iter()
-        .collect();
-    let policy = admission_policy(arbitrary);
+    let execution = match arbitrary.entropy().byte() % 5 {
+        1 => create_user_execution(arbitrary),
+        2 => password_change_execution(arbitrary),
+        3 => user_access_change_execution(arbitrary),
+        4 => delete_user_execution(arbitrary),
+        _ => {
+            let execution = admitted_execution(arbitrary);
+            let mutation_domains = arbitrary
+                .records(Arbitrary::rule_name::<DomainName>)
+                .into_iter()
+                .collect();
+            let policy = admission_policy(arbitrary);
+            return ConsensusCommand::AdmitCommandExecution {
+                execution: Box::new(execution),
+                mutation_domains,
+                policy,
+            };
+        }
+    };
     ConsensusCommand::AdmitCommandExecution {
         execution: Box::new(execution),
-        mutation_domains,
-        policy,
+        mutation_domains: BTreeSet::new(),
+        policy: admission_policy(arbitrary),
     }
 }
 
@@ -1876,7 +1929,6 @@ fn finish_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
     let result = command_execution_result(arbitrary, effect);
     let owner = execution
         .owner()
-        .cloned()
         .verified("admission records a command with its owner");
     let request_digest = execution
         .request_digest()
@@ -1908,7 +1960,7 @@ fn restore_step_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
 fn open_transaction_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
     let id = arbitrary.transaction_id();
     let domain = arbitrary.rule_name::<DomainName>();
-    let owner = arbitrary.rule_name::<UserName>();
+    let owner = user_account_id(arbitrary);
     let activity = transaction_activity(arbitrary);
     let transaction = ReplicatedTransaction::open(id, domain, owner, activity);
     ConsensusCommand::OpenTransaction {
@@ -1921,7 +1973,7 @@ fn open_transaction_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
 /// planned and any queue limits.
 fn queue_statement_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
     let id = arbitrary.transaction_id();
-    let owner = arbitrary.rule_name::<UserName>();
+    let owner = user_account_id(arbitrary);
     let domain = arbitrary.rule_name::<DomainName>();
     let activity = transaction_activity(arbitrary);
     let request_reference = arbitrary.execution_reference();
@@ -1959,7 +2011,7 @@ fn start_commit_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
     } else {
         arbitrary.transaction_preview_identity()
     };
-    let owner = arbitrary.rule_name::<UserName>();
+    let owner = user_account_id(arbitrary);
     let activity = transaction_activity(arbitrary);
     ConsensusCommand::StartTransactionCommit {
         id,
@@ -1975,7 +2027,7 @@ fn start_commit_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
 /// from, the preview the committing client expected, and the inputs its planning read.
 fn fail_commit_admission_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
     let id = arbitrary.transaction_id();
-    let owner = arbitrary.rule_name::<UserName>();
+    let owner = user_account_id(arbitrary);
     let activity = transaction_activity(arbitrary);
     let domain = arbitrary.rule_name::<DomainName>();
     let report = arbitrary.transaction_impact_report(domain.clone());
@@ -2083,7 +2135,7 @@ enum CommandVariant {
     PauseDomain,
     ResumeDomain,
     ReconcileDomainClockAuthority,
-    CreateUser,
+    InitializeUserDirectory,
     CreateResourceCatalog,
     EditAdministrativeLabels,
     BeginResourceUpload,
@@ -2168,7 +2220,7 @@ impl CommandVariant {
             ConsensusCommand::ReconcileDomainClockAuthority { .. } => {
                 Self::ReconcileDomainClockAuthority
             }
-            ConsensusCommand::CreateUser { .. } => Self::CreateUser,
+            ConsensusCommand::InitializeUserDirectory { .. } => Self::InitializeUserDirectory,
             ConsensusCommand::CreateResourceCatalog { .. } => Self::CreateResourceCatalog,
             ConsensusCommand::EditAdministrativeLabels { .. } => Self::EditAdministrativeLabels,
             ConsensusCommand::BeginResourceUpload { .. } => Self::BeginResourceUpload,
@@ -2314,7 +2366,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
         CommandVariant::AcquireCommandDomainMutation => {
             ConsensusCommand::AcquireCommandDomainMutation {
                 reference: arbitrary.execution_reference(),
-                owner: arbitrary.rule_name(),
+                owner: user_account_id(arbitrary),
                 request_digest: arbitrary.digest(),
                 domain: arbitrary.rule_name(),
             }
@@ -2322,7 +2374,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
         CommandVariant::ReleaseCommandDomainMutation => {
             ConsensusCommand::ReleaseCommandDomainMutation {
                 reference: arbitrary.execution_reference(),
-                owner: arbitrary.rule_name(),
+                owner: user_account_id(arbitrary),
                 request_digest: arbitrary.digest(),
                 domain: arbitrary.rule_name(),
             }
@@ -2446,7 +2498,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
                 owner,
             }
         }
-        CommandVariant::CreateUser => ConsensusCommand::CreateUser {
+        CommandVariant::InitializeUserDirectory => ConsensusCommand::InitializeUserDirectory {
             user: Box::new(user_credentials(arbitrary)),
         },
         CommandVariant::CreateResourceCatalog => ConsensusCommand::CreateResourceCatalog {
@@ -2525,7 +2577,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
         CommandVariant::QueueTransactionStatement => queue_statement_command(arbitrary),
         CommandVariant::TouchTransaction => ConsensusCommand::TouchTransaction {
             id: arbitrary.transaction_id(),
-            owner: arbitrary.rule_name(),
+            owner: user_account_id(arbitrary),
             activity: transaction_activity(arbitrary),
         },
         CommandVariant::StartTransactionCommit => start_commit_command(arbitrary),
@@ -2540,7 +2592,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
         }
         CommandVariant::RevertTransaction => ConsensusCommand::RevertTransaction {
             id: arbitrary.transaction_id(),
-            owner: arbitrary.rule_name(),
+            owner: user_account_id(arbitrary),
             activity: transaction_activity(arbitrary),
         },
         CommandVariant::ExpireTransaction => ConsensusCommand::ExpireTransaction {
@@ -2583,8 +2635,19 @@ fn administrative_label_effect(arbitrary: &mut Arbitrary<'_>) -> CommandExecutio
             target: target.clone(),
         })),
     };
+    let (target_account, authenticated_at) = match &target {
+        AdministrativeLabelTarget::User(_) => (
+            optional(arbitrary, user_account_id),
+            Some(nervix_models::CredentialRevision::at_revision(
+                arbitrary.entropy().any_u64(),
+            )),
+        ),
+        AdministrativeLabelTarget::Domain(_) => (None, None),
+    };
     CommandExecutionEffect::EditAdministrativeLabels {
         target,
+        target_account,
+        authenticated_at,
         mutation: arbitrary.entity_label_mutation(),
         outcome,
     }

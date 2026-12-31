@@ -251,7 +251,7 @@ const METRIC: OptionDeclaration = OptionDeclaration {
 )]
 pub const OTEL_EXPORT_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// The buffer that holds one Export request while it is sent.
+/// The buffer that holds pending encoded Export requests.
 pub const OTEL_EXPORT_REQUEST: BufferName = BufferName::new("export_request");
 /// The buffer that holds the answer of an OTLP/HTTP Export.
 pub const OTEL_EXPORT_RESPONSE: BufferName = BufferName::new("export_response");
@@ -263,31 +263,40 @@ const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
             name: OTEL_EXPORT_REQUEST,
+            owner: crate::BufferOwner::Instance,
             counting: BufferCounting::Measured,
-            holds: "one Export request while it is sent: its converted records and their protobuf \
-                    encoding, at most BATCH MAX SIZE encoded bytes",
+            holds: "encoded requests waiting to be sent and the one being sent. BATCH MAX SIZE \
+                    bounds each request before compression",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("BATCH MAX SIZE"),
+                capacity: BufferCapacity::BatchBytes(crate::BufferLimitScope::PerRequest),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
             name: OTEL_EXPORT_RESPONSE,
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Measured,
             holds: "an OTLP/HTTP Export response, read as it arrives, including after \
                     decompression",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Bytes(OTEL_EXPORT_RESPONSE_BYTES),
+                capacity: BufferCapacity::Scoped {
+                    capacity: &BufferCapacity::Bytes(OTEL_EXPORT_RESPONSE_BYTES),
+                    scope: crate::BufferLimitScope::PerResponse,
+                },
                 overflow: BufferOverflow::FailExport,
             },
         },
         DeclaredBuffer {
             name: BufferName::new("grpc_response"),
+            owner: crate::BufferOwner::Operation,
             counting: BufferCounting::Unknown,
             holds: "a decoded OTLP/gRPC Export response, including after decompression",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Bytes(OTEL_EXPORT_RESPONSE_BYTES),
+                capacity: BufferCapacity::Scoped {
+                    capacity: &BufferCapacity::Bytes(OTEL_EXPORT_RESPONSE_BYTES),
+                    scope: crate::BufferLimitScope::PerResponse,
+                },
                 overflow: BufferOverflow::FailExport,
             },
         },

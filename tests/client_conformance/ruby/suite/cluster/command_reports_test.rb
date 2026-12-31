@@ -194,6 +194,18 @@ module RubySuite
             # What bounds a buffer is told only where nobody measures it.
             assert_equal buffer.held_bytes.nil?, !buffer.bounded_by.nil?, buffer.buffer
           end
+          request_body = buffers.fetch('request_body')
+          assert_instance_of NX::ConnectorBuffer, request_body
+          assert_equal 'unknown', request_body.accounting
+          assert_equal request_body.bounded_by, request_body.declared_bound
+          assert_equal 'operation', request_body.owner
+          assert_nil request_body.owner_count
+          assert_nil request_body.shared_client
+          assert_equal 1, request_body.limits.length
+          request_limit = request_body.limits.fetch(0)
+          assert_instance_of NX::ConnectorBufferLimit, request_limit
+          assert_equal [1, 'requests', 'per_owner'], [request_limit.amount, request_limit.unit, request_limit.scope]
+          assert_equal 'measured', buffers.fetch('response_body').accounting
           assert_operator memory.totals.fetch(0).held.bytes, :>=, kept.held.bytes
           assert_report_adds_up(memory)
           # The producer closes once its rows are answered, which the stop does.

@@ -49,6 +49,7 @@
 
 mod backoff_hint;
 mod bounded_body;
+mod buffer_owners;
 mod client_config;
 mod client_deadline;
 mod client_places;
@@ -80,6 +81,7 @@ mod websocket_signaling;
 
 pub use backoff_hint::{BackoffHint, BackoffHintSource};
 pub use bounded_body::{BodyChunk, BoundedBody, ReadBody};
+pub use buffer_owners::{BufferOwnerLease, BufferOwnerTally};
 pub use client_config::{
     ClientConfigError, ClientConfigReaderExt, ClientConfigResult, ClientResourceMounts,
     ClientTlsPaths, OfflineClientConfigError, ParsedRetryPolicy, ResolvedClientConfig, TlsFile,

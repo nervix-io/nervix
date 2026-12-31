@@ -80,12 +80,23 @@ A `CREATE USER` or `ALTER USER … SET PASSWORD` password needs at least 15 char
 code point counted once, and at most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
 Submit a password or access change on its own, outside a domain transaction. Any signed-in user can
 change their own password or reset one for another existing account. Another signed-in user can
-suspend (`ALTER USER <name> DISABLE;`) or restore (`ALTER USER <name> ENABLE;`) an existing account
-without changing its password, ownership, or labels; a user cannot disable themselves, and no
-operation may leave zero enabled accounts. Requesting the account's current access state succeeds
-with an unchanged outcome without ending sessions. The account keeps its labels and work.
-Each server ends the account's earlier sessions when it applies a password change or suspension, so
-a person or program using the account must sign in again after re-enablement or rotation. Repeating
+suspend (`ALTER USER <name> DISABLE;`), restore (`ALTER USER <name> ENABLE;`), or permanently
+delete (`DELETE USER <name>;`) an existing account; a user cannot disable or delete themselves,
+and no operation may leave zero enabled accounts (deleting a disabled target succeeds even when
+only one enabled account remains). Requesting the account's current access state succeeds with an
+unchanged outcome without ending sessions, and suspending or restoring an account preserves its
+password, ownership, and labels. Deleting an account removes the account, its password credential,
+and its labels together from the live directory and ends its active sessions on each server that
+applies the deletion. Ownership of cluster work (transactions, retained command executions, backup
+downloads, restores, and upload namespaces) is anchored to an immutable account identity rather
+than the login name, so creating a new user with the same spelling starts fresh with its own
+password, labels, and ownership and can never claim the former account's work. Repeating an exact
+`DELETE USER` execution reference returns its retained result and never deletes a replacement
+account created later under the same name. Existing immutable backups, retained command evidence,
+and logs keep their own retention lifetimes.
+Each server ends the account's earlier sessions when it applies a password change, suspension, or
+deletion, so a person or program using the account must sign in again after re-enablement or
+rotation. Repeating
 the same password still ends earlier sessions. Changing a disabled user's password or labels leaves
 it disabled.
 
@@ -116,8 +127,8 @@ SHOW CREATE USER <name> [FORMAT TEXT | JSON];
   is not a valid password literal, so a copied template must be given a new password before it can
   execute.
 - Completion derives existing user names from the same committed directory for `ALTER USER`,
-  `DESCRIBE USER`, `SHOW CREATE USER`, `SHOW USERS ... AFTER`, `SET LABELS ON USER`, and
-  `SHOW LABELS ON USER`.
+  `DELETE USER`, `DESCRIBE USER`, `SHOW CREATE USER`, `SHOW USERS ... AFTER`, `SET LABELS ON USER`,
+  and `SHOW LABELS ON USER`.
 - Every read defaults to `FORMAT TEXT` and never exposes password hashes, salts, PBKDF2 iteration
   counts, or authentication history.
 
@@ -130,6 +141,7 @@ unit rule.
 CREATE [IF NOT EXISTS] USER <name> WITH PASSWORD '<password>';
 ALTER USER <name> SET PASSWORD '<new password>';
 ALTER USER <name> DISABLE | ENABLE;
+DELETE USER <name>;
 
 CREATE [IF NOT EXISTS] SCHEMA <name> (<field> <type> [OPTIONAL], ...);
 CREATE [IF NOT EXISTS] WIRE JSON SCHEMA <name> MODE STRICT|LOOSE (<field> <json_type> [OPTIONAL], ...);
@@ -965,10 +977,10 @@ read files, such as TLS material.
 ```plexus,ignore
 CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>
   [MOUNT <resource> VERSION <n>|LATEST]
-  CONFIG { <key> = '<value>' [, ...] }
-  [INGESTOR { <key> = '<value>' [, ...] }]
-  [EMITTER { <key> = '<value>' [, ...] }]
-  [QUERY { <key> = '<value>' [, ...] }];
+  CONFIG { <key> = <value> [, ...] }
+  [INGESTOR { <key> = <value> [, ...] }]
+  [EMITTER { <key> = <value> [, ...] }]
+  [QUERY { <key> = <value> [, ...] }];
 ```
 
 Nervix-owned setting names that are Plexus words are written without quotes in exact lower case
@@ -977,7 +989,8 @@ properties, delegated driver namespaces (every `KAFKA` key; `s3.*`, `client.*`, 
 `adls.*`, `header.*`), `HTTP` `'secret.<name>'` keys, and non-word keys (`'oauth2-server-uri'`)
 stay quoted. Writing an unknown name, another letter case, a key in the wrong block, a repeated
 unquoted name, or a disallowed quoted key (including a quoted Nervix key) is a syntax error at
-that key.
+that key. Write each value in a form its setting accepts. See [Names inside option
+blocks](architecture.md#names-inside-option-blocks) for the rule shared with codecs and emitters.
 
 A Kafka client can give an ingestor a fetch size and an emitter a queue limit while both use
 the same broker address and reply size limit.

@@ -4329,6 +4329,19 @@ ENABLE;`), verifying a fresh sign-in succeeds with the original password and rep
 After the stopped leader returns, the shared ledger checks every accepted record and allows zero
 duplicates. Run the same scenario under the release and Deloxide diagnostic images.
 
+### User Deletion
+
+The `user-deletion` scenario creates a replacement administrator and a labeled operator account
+(`sam`) that follows a domain clock from a follower while another user's Kafka workload runs
+continuously, then stops the leader. On the elected successor, the replacement administrator deletes
+both the initial bootstrap user (`DELETE USER default;`) and `sam` (`DELETE USER sam;`), verifying
+the open clock ends with revoked authentication and deleted `sam` receives the generic
+authentication refusal. It then recreates `sam` with the same password and new labels, confirming a
+fresh sign-in succeeds without inheriting the former account's labels, and restarts the stopped
+leader with its bootstrap secret still set, verifying the returning node rejects the deleted initial
+user's credentials. After the returning node rejoins, the shared ledger checks every accepted record
+and allows zero duplicates. Run the same scenario under the release and Deloxide diagnostic images.
+
 ### Credential Renewal
 
 ```bash

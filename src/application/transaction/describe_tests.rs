@@ -308,6 +308,9 @@ async fn a_refused_inspection_names_why_nothing_was_read() {
     let transaction_id = two_operation_transaction(&service, &mut owner).await;
     let mut unbound = SessionSubscriptions::new();
     let mut intruder = SessionSubscriptions::for_user(
+        nervix_models::UserAccountId::FIRST
+            .next()
+            .assured("the second test account id does not overflow"),
         UserName::parse("intruder").assured("the fixture user name is an accepted literal"),
     );
 

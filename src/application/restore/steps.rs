@@ -34,7 +34,7 @@ use nervix_interconnect::{RuntimeState, StatePlacementEnvelope, backup::RestoreS
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, ClusterSchedule, DomainName, ModelKind, NodeRef,
     PlannedServerRoom, ResourceId, ResourceUploadIdentity, ResourceUploadKey, RestoreState,
-    RestoreStateAuthority, RestoreStep, SchemaFingerprint, UserName,
+    RestoreStateAuthority, RestoreStep, SchemaFingerprint, UserAccountId,
 };
 use nervix_primitives::sync::Arc;
 
@@ -268,17 +268,12 @@ impl ServerRestoreSteps<'_> {
 /// The upload identity a restore imports `id` under for `owner`. It is derived from the version's
 /// number alone, so every attempt of one restore imports a version under the same identity.
 pub(in crate::application) fn restored_upload_key(
-    owner: &UserName,
+    owner: UserAccountId,
     id: &ResourceId,
 ) -> ResourceUploadKey {
     let identity = ResourceUploadIdentity::parse(format!("restore-v{}", id.version))
         .assured("'restore-v' and decimal digits satisfy the upload identity grammar");
-    ResourceUploadKey::new(
-        owner.clone(),
-        id.domain.clone(),
-        id.identifier.clone(),
-        identity,
-    )
+    ResourceUploadKey::new(owner, id.domain.clone(), id.identifier.clone(), identity)
 }
 
 /// An archived branch key as the typed runtime fields a restored placement names.

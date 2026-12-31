@@ -57,9 +57,9 @@ use nervix_connector::{
 };
 use nervix_connector_bigquery_declarations::BigQueryDeclarations;
 use nervix_models::{
-    BIGQUERY_APPEND_REQUEST, BigQueryEmitterEntity, BigQueryTableName, ClientConfigEntry,
-    ConnectorKind, ConnectorOutcome, EmitterBatchPolicy, EmitterEntityKind, ExternalErrorCode,
-    FieldPath, Timestamp,
+    BIGQUERY_APPEND_REQUEST, BIGQUERY_MAX_APPEND_ROWS_BYTES, BigQueryEmitterEntity,
+    BigQueryTableName, ClientConfigEntry, ConnectorKind, ConnectorOutcome, EmitterBatchPolicy,
+    EmitterEntityKind, ExternalErrorCode, FieldPath, Timestamp,
 };
 use nervix_primitives::{sync::StdArc, time::Instant};
 use thiserror::Error;
@@ -67,7 +67,7 @@ use tracing::{debug, trace};
 
 use crate::{
     config::{AccessToken, BigQuerySettings, invalid_configuration, read_ca_pem_on_executor},
-    encode::{BIGQUERY_MAX_APPEND_ROWS_BYTES, EncodedBatchMemory, FirstRequestSizer, encode_row},
+    encode::{EncodedBatchMemory, FirstRequestSizer, encode_row},
     errors::{GrpcFailureClassification, validate_row_errors},
     schema::CompiledTableSchema,
     transport::{AppendOutcome, BigQueryTransport},

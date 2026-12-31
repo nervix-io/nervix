@@ -29,10 +29,6 @@ fn domain() -> DomainName {
     DomainName::parse("tenant").assured("the test domain is an identifier-shaped literal")
 }
 
-fn owner() -> UserName {
-    UserName::parse("app_user").assured("the test owner is an identifier-shaped literal")
-}
-
 fn activity(at: i64) -> TransactionActivity {
     TransactionActivity::from_timeout(Timestamp::from_unix_nanos(at), Duration::from_nanos(10))
 }
@@ -100,7 +96,7 @@ impl Planned {
         let plan = TransactionCommitAdmissionPlan::capture(self.decision.clone(), inputs, live, []);
         ConsensusCommand::StartTransactionCommit {
             id: TRANSACTION.to_string(),
-            owner: owner(),
+            owner: nervix_models::UserAccountId::FIRST,
             activity: activity(3),
             expected_preview: self.preview().clone(),
             report: Box::new(self.report.clone()),
@@ -112,8 +108,12 @@ impl Planned {
 /// A state whose open transaction holds one statement, queued by a plan that read no memory.
 fn queued() -> StateMachineData {
     let mut state = StateMachineData::default();
-    let transaction =
-        ReplicatedTransaction::open(TRANSACTION.to_string(), domain(), owner(), activity(1));
+    let transaction = ReplicatedTransaction::open(
+        TRANSACTION.to_string(),
+        domain(),
+        nervix_models::UserAccountId::FIRST,
+        activity(1),
+    );
     apply_consensus_command(
         &mut state,
         &ConsensusCommand::OpenTransaction {
@@ -125,7 +125,7 @@ fn queued() -> StateMachineData {
         &mut state,
         &ConsensusCommand::QueueTransactionStatement {
             id: TRANSACTION.to_string(),
-            owner: owner(),
+            owner: nervix_models::UserAccountId::FIRST,
             domain: domain(),
             activity: activity(2),
             statement: Box::new(TransactionStatement::test_admitted(

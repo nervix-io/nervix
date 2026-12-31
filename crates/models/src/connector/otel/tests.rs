@@ -316,7 +316,10 @@ fn every_otel_protocol_declares_a_required_export_deadline() {
 fn every_otel_emitter_reads_an_export_response_of_either_protocol_within_4_mib() {
     assert_eq!(OTEL_EXPORT_RESPONSE_BYTES, 4 * 1024 * 1024);
     let response_bound = BufferBound::Bounded {
-        capacity: BufferCapacity::Bytes(OTEL_EXPORT_RESPONSE_BYTES),
+        capacity: BufferCapacity::Scoped {
+            capacity: &BufferCapacity::Bytes(OTEL_EXPORT_RESPONSE_BYTES),
+            scope: crate::BufferLimitScope::PerResponse,
+        },
         overflow: BufferOverflow::FailExport,
     };
     for capabilities in [

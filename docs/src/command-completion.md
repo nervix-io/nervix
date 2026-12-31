@@ -638,6 +638,13 @@ and transaction-aware choices. [Visual Creation And Shared
 Completion](./visual-creation.md#text-completion) describes how the server resolves these
 expectations and the console's typed choices.
 
+Inside an option block, the composed grammar offers the declared names the current block can
+still accept. After `ALTER HTTP CLIENT orders SET CONFIG {`, it can offer `timeout_ms` in its
+exact lower-case spelling. Once that key is present, it offers the remaining keys instead.
+Declared quoted driver keys keep their quotes in suggestions. Delegated namespaces expose an
+expectation for a property name. Closed emitter mappings offer the names for the selected emitter
+and signal. See the [option-name contract](architecture.md#names-inside-option-blocks).
+
 These authoring requests remain available while an earlier administrative command is pending;
 they do not acknowledge or complete its effect. Command completion above retains its durable
 execution-reference and readiness contract.

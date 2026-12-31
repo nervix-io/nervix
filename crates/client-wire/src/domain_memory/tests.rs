@@ -61,6 +61,12 @@ fn buffer(
         entity: entity.to_owned(),
         buffer: raw.to_owned(),
         measurement,
+        bound: "declared by the connector".to_owned(),
+        owners: nervix_models::BufferOwners::Independent {
+            kind: nervix_models::BufferOwner::Instance,
+            count: Some(1),
+        },
+        limits: Vec::new(),
     }
 }
 
@@ -135,15 +141,22 @@ fn example_holdings() -> DomainHoldings {
                     shared_bytes: 2,
                     limited: Vec::new(),
                     buffers: vec![
-                        buffer(
-                            "PULSAR",
-                            "TOPIC",
-                            "receive_queue",
-                            BufferMeasurement::Unknown {
-                                bounded_by: "driver default, a receiver queue of 1000 messages"
-                                    .to_owned(),
+                        BufferMemory {
+                            connector: "PULSAR".to_owned(),
+                            entity: "TOPIC".to_owned(),
+                            buffer: "receive_queue".to_owned(),
+                            measurement: BufferMeasurement::Unknown,
+                            bound: "driver default, a receiver queue of 1000 messages".to_owned(),
+                            owners: nervix_models::BufferOwners::Independent {
+                                kind: nervix_models::BufferOwner::TopicPartitionConsumer,
+                                count: Some(2),
                             },
-                        ),
+                            limits: vec![nervix_models::BufferLimit {
+                                amount: 1000,
+                                unit: nervix_models::BufferLimitUnit::Messages,
+                                scope: nervix_models::BufferLimitScope::PerOwner,
+                            }],
+                        },
                         buffer(
                             "PULSAR",
                             "TOPIC",
@@ -372,7 +385,7 @@ fn figures_that_pass_64_bits_together_are_refused() {
         decoded.assured("figures that reach the last 64-bit number add up"),
         memory
     );
-    let changes: [&dyn Fn(&mut DomainHoldings); 7] = [
+    let changes: [&dyn Fn(&mut DomainHoldings); 8] = [
         &|held| held.memories[0].measured = MeasuredMemory::Exactly(1),
         &|held| held.memories[0].measured = MeasuredMemory::AtLeast(1),
         &|held| held.nodes[0].holdings.own_bytes = 1,
@@ -382,6 +395,16 @@ fn figures_that_pass_64_bits_together_are_refused() {
         &|held| {
             held.nodes[0].holdings.buffers[0].measurement =
                 BufferMeasurement::Measured { bytes: 1 };
+        },
+        &|held| {
+            let buffers = &mut held.nodes[0].holdings.buffers;
+            let mut more = buffers[0].clone();
+            more.buffer = "receive_frame".to_owned();
+            more.owners = BufferOwners::Independent {
+                kind: BufferOwner::Instance,
+                count: Some(u64::MAX),
+            };
+            buffers.push(more);
         },
     ];
     for (position, change) in changes.into_iter().enumerate() {
@@ -584,6 +607,9 @@ impl RawReport<'_> {
         let measured =
             wire::MeasuredBuffer::create(encoder.fbb(), &wire::MeasuredBufferArgs { bytes: 1 });
         let word = encoder.fbb().create_string("word");
+        let limits = encoder
+            .fbb()
+            .create_vector::<flatbuffers::WIPOffset<wire::BufferLimit<'_>>>(&[]);
         let buffer = wire::ConnectorBuffer::create(
             encoder.fbb(),
             &wire::ConnectorBufferArgs {
@@ -592,6 +618,10 @@ impl RawReport<'_> {
                 buffer: Some(word),
                 measurement_type: self.measurement,
                 measurement: Some(measured.as_union_value()),
+                bound: Some(word),
+                owner: Some(wire::BufferOwner::Instance),
+                limits: Some(limits),
+                ..wire::ConnectorBufferArgs::default()
             },
         );
         let buffers = encoder.fbb().create_vector(&[buffer]);
@@ -931,4 +961,23 @@ fn bolero_domain_memory_reports_keep_every_part() {
             read_everything(&memory);
             round_trip(memory);
         });
+}
+
+#[test]
+fn connector_buffer_owner_kinds_units_and_scopes_round_trip() {
+    for &owner in ALL_BUFFER_OWNERS {
+        let decoded = BufferOwner::try_from(wire::BufferOwner::from(owner))
+            .expect("a declared buffer owner decodes");
+        assert_eq!(decoded, owner);
+    }
+    for &unit in ALL_BUFFER_LIMIT_UNITS {
+        let decoded = BufferLimitUnit::try_from(wire::BufferLimitUnit::from(unit))
+            .expect("a declared buffer limit unit decodes");
+        assert_eq!(decoded, unit);
+    }
+    for &scope in ALL_BUFFER_LIMIT_SCOPES {
+        let decoded = BufferLimitScope::try_from(wire::BufferLimitScope::from(scope))
+            .expect("a declared buffer limit scope decodes");
+        assert_eq!(decoded, scope);
+    }
 }

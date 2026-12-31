@@ -39,7 +39,7 @@ use nervix_models::{
     BackupResources, DomainConfig, DomainName, DomainState, DomainStatus, EntityLabelLimits,
     EntityLabelOwner, ExistingUserPolicy, Model, ModelIndex, ModelName, RequestedResourceVersion,
     ResourceCatalogKey, ResourceId, ResourceName, ResourceVersion, Restore, RestoreLifecycle,
-    RestoreScope, RestoreStep, RestoredUsers, UserAccessStatus, UserName,
+    RestoreScope, RestoreStep, RestoredUsers, UserAccessStatus, UserAccountId, UserName,
 };
 use thiserror::Error;
 
@@ -157,8 +157,8 @@ pub(crate) struct ArchiveToRestore<'archive> {
 
 /// What the cluster already has, as a restore plans against it.
 pub(crate) struct ExistingState<'state> {
-    pub(crate) users: &'state BTreeMap<UserName, UserAccessStatus>,
-    pub(crate) initiating_user: Option<&'state UserName>,
+    pub(crate) users: &'state BTreeMap<UserName, (UserAccountId, UserAccessStatus)>,
+    pub(crate) initiating_user: Option<UserAccountId>,
     pub(crate) domains: &'state BTreeSet<DomainName>,
     /// The steps earlier attempts of the same restore recorded as applied. Empty for a restore not
     /// yet admitted.
@@ -865,8 +865,8 @@ mod tests {
     }
 
     struct Cluster {
-        users: BTreeMap<UserName, UserAccessStatus>,
-        initiating_user: Option<UserName>,
+        users: BTreeMap<UserName, (UserAccountId, UserAccessStatus)>,
+        initiating_user: Option<UserAccountId>,
         domains: BTreeSet<DomainName>,
         recorded: BTreeSet<RestoreStep>,
     }
@@ -881,10 +881,22 @@ mod tests {
             }
         }
 
+        fn insert_user(
+            &mut self,
+            name: UserName,
+            id: u64,
+            status: UserAccessStatus,
+        ) -> UserAccountId {
+            let account_id =
+                UserAccountId::new(NonZeroU64::new(id).assured("the test account id is non-zero"));
+            self.users.insert(name, (account_id, status));
+            account_id
+        }
+
         fn state(&self) -> ExistingState<'_> {
             ExistingState {
                 users: &self.users,
-                initiating_user: self.initiating_user.as_ref(),
+                initiating_user: self.initiating_user,
                 domains: &self.domains,
                 recorded: &self.recorded,
                 label_limits: nervix_models::EntityLabelLimits::from(
@@ -913,9 +925,7 @@ mod tests {
     #[test]
     fn a_cluster_restore_imports_users_then_recreates_each_domain_in_archive_order() {
         let mut cluster = Cluster::empty();
-        cluster
-            .users
-            .insert(user("alice"), UserAccessStatus::Enabled);
+        cluster.insert_user(user("alice"), 1, UserAccessStatus::Enabled);
         let planned = plan(
             &cluster_restore(ExistingUserPolicy::Skip),
             &cluster_archive(),
@@ -1122,7 +1132,7 @@ mod tests {
     #[test]
     fn each_user_policy_behaves_as_declared() {
         let mut cluster = Cluster::empty();
-        cluster.users.insert(user("bob"), UserAccessStatus::Enabled);
+        cluster.insert_user(user("bob"), 2, UserAccessStatus::Enabled);
         let refused = plan(
             &cluster_restore(ExistingUserPolicy::Fail),
             &cluster_archive(),
@@ -1309,11 +1319,9 @@ mod tests {
         }
 
         let mut cluster = Cluster::empty();
-        cluster
-            .users
-            .insert(user("alice"), UserAccessStatus::Enabled);
-        cluster.users.insert(user("bob"), UserAccessStatus::Enabled);
-        cluster.initiating_user = Some(user("alice"));
+        let alice_id = cluster.insert_user(user("alice"), 1, UserAccessStatus::Enabled);
+        let bob_id = cluster.insert_user(user("bob"), 2, UserAccessStatus::Enabled);
+        cluster.initiating_user = Some(alice_id);
 
         // REPLACE by alice rejects disabled self-replacement even though bob stays enabled.
         let self_refused = plan(
@@ -1346,7 +1354,7 @@ mod tests {
         );
 
         // REPLACE by bob succeeds when bob stays enabled and alice becomes disabled.
-        cluster.initiating_user = Some(user("bob"));
+        cluster.initiating_user = Some(bob_id);
         let allowed = plan(
             &cluster_restore(ExistingUserPolicy::Replace),
             &description,
