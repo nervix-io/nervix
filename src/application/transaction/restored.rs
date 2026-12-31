@@ -24,18 +24,15 @@ use std::collections::BTreeMap;
 
 use error_stack::Report;
 use nervix_models::{
-    CanonicalImpactSet, DomainState, EntityLabels, ImpactNodeCoverage, ModelIndex,
-    OwnershipMoveImpact, ResourceName, ResourceUploads, Statement,
+    ClusterNodeName, DomainState, EntityLabels, ModelIndex, PlannedServerRoom, ResourceName,
+    ResourceUploads, Statement,
 };
 
 use super::{TransactionPlanningBasisSource, transaction_planning_basis};
 use crate::{
-    application::{
-        ownership_handoff::planned_ownership_moves, session_service::SessionServiceImpl,
-    },
+    application::session_service::SessionServiceImpl,
     registry::{
         PlannedTransaction, Registry, TransactionPlanningError, TransactionPlanningSnapshot,
-        TransactionScheduleDecision,
     },
 };
 
@@ -52,11 +49,13 @@ pub(in crate::application) struct RestoredDomainInputs<'a> {
 
 impl SessionServiceImpl {
     /// Plans creating `statements`, in order, in the domain `inputs` describes, with the
-    /// transaction planner, and applies nothing.
+    /// transaction planner, and applies nothing. With the `rooms` of the servers, the plan reports
+    /// what the domain adds to their memory.
     pub(in crate::application) async fn plan_restored_model_run(
         &self,
         inputs: RestoredDomainInputs<'_>,
         statements: &[Statement],
+        rooms: Option<&BTreeMap<ClusterNodeName, PlannedServerRoom>>,
     ) -> Result<PlannedTransaction, Report<TransactionPlanningError>> {
         let domain = inputs.state.id.clone();
         let control = self
@@ -67,7 +66,7 @@ impl SessionServiceImpl {
         let planning_inputs = control
             .planning_inputs
             .after_domain_recreation(inputs.state.clone());
-        let schedule_inputs = self
+        let mut schedule_inputs = self
             .capture_domain_schedule_planning_snapshot(&planning_inputs)
             .await;
         let models = ModelIndex::new();
@@ -94,7 +93,10 @@ impl SessionServiceImpl {
             operation_references: Vec::new(),
             hostname_owners: control.hostname_owners,
         };
-        Registry::plan_transaction(
+        if let Some(rooms) = rooms {
+            schedule_inputs = schedule_inputs.with_server_rooms(rooms.clone());
+        }
+        let plan = Registry::plan_transaction(
             snapshot,
             statements,
             0,
@@ -107,21 +109,11 @@ impl SessionServiceImpl {
                     current,
                     inputs.partitions,
                 )?;
-                let ownership_moves = planned_ownership_moves(current, prepared.schedule.as_ref())
-                    .into_iter()
-                    .map(|moved| OwnershipMoveImpact {
-                        node: ImpactNodeCoverage::all_executions(moved.entity),
-                        unit: moved.unit,
-                        source: moved.former_owner,
-                        destination: moved.destination,
-                        attribution: attribution.clone(),
-                    });
-                Ok(TransactionScheduleDecision {
-                    schedule: prepared.schedule,
-                    ownership_moves: CanonicalImpactSet::new(ownership_moves),
-                    depends_on: prepared.depends_on,
-                })
+                Ok(prepared.into_step_decision(current, attribution))
             },
-        )
+        )?;
+        plan.with_assessed_memory(|graph, schedule| {
+            schedule_inputs.assess_memory(planning_inputs.scheduled(), graph, schedule)
+        })
     }
 }

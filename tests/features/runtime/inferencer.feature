@@ -36,7 +36,7 @@ Feature: Inferencer resources
       """
     And within "30s" node "{{inspection_leader}}" observability metric "nervix_execution_memory_reserved_bytes" with labels eventually equals 0
       """
-      class="bulk"
+      class="commands"
       """
 
     Examples:

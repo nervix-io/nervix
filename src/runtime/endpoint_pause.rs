@@ -466,7 +466,7 @@ pub(super) async fn await_acknowledgement(mut completion: AckCompletion) -> Endp
         match completion.wait_for_progress().await {
             AckProgress::Alive => {}
             AckProgress::Complete(AckOutcome::Ack) => return EndpointRequestOutcome::Completed,
-            AckProgress::Complete(AckOutcome::NoAck(_)) => {
+            AckProgress::Complete(AckOutcome::NoAck(_) | AckOutcome::Stopped) => {
                 return EndpointRequestOutcome::ProcessingFailed(ClientProcessingFailure::Rejected);
             }
         }
@@ -476,3 +476,19 @@ pub(super) async fn await_acknowledgement(mut completion: AckCompletion) -> Endp
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "endpoint_pause_shuttle_tests.rs"]
 mod shuttle_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_ack::AckSet;
+
+    #[nervix_primitives::test]
+    async fn await_acknowledgement_rejects_stopped_domain_outcome() {
+        let (acks, completion) = AckSet::root();
+        acks.stopped();
+        assert_eq!(
+            await_acknowledgement(completion).await,
+            EndpointRequestOutcome::ProcessingFailed(ClientProcessingFailure::Rejected)
+        );
+    }
+}

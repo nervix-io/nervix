@@ -140,9 +140,9 @@ Feature: Altering ingestors
       CREATE VHOST buffered_edge http-{{test_id}}-buffered-alter.example.com;
       CREATE HTTP ENDPOINT buffered_ingress ON buffered_edge PATH '/buffered-alter';
       CREATE ZEROMQ CLIENT buffered_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE HTTP ENDPOINT INGESTOR buffered_ingestor
         FROM buffered_ingress MODE NO ACK
@@ -278,9 +278,9 @@ Feature: Altering ingestors
 
       CREATE ZEROMQ CLIENT paced_sink
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
 
       CREATE VHOST paced_edge http-{{test_id}}-paced-alter.example.com;

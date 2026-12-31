@@ -55,7 +55,7 @@ Feature: WASM processor acknowledgements for a guest's own rows and the input it
         TO summaries
         SET total = total;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM summaries
         ATTACHED

@@ -18,7 +18,7 @@
     )
 )]
 
-use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, DataKind, Executor, Reservation};
 use nervix_interconnect::{
     IngestorUnitSelection, OwnershipHandoffCheckpoint, OwnershipHandoffInput, StateCheckpointRead,
 };
@@ -148,61 +148,62 @@ impl Runtime {
             .primary_node
             .as_ref()
             .ok_or_else(|| refuse(IngestorUnitLayoutError::SourceInventory))?;
-        // The read keeps every checkpoint it fetched while it projects and describes them, so it
-        // draws all of their restore metadata from one share it waits for while holding nothing,
-        // starting from the checkpoints' described lengths; a read that needs more is made again
-        // within the share it needed.
-        let share = checkpoint_lengths(&checkpoints)?;
-        let checkpoints = &checkpoints;
-        self.inner
+        // Read the inputs and project one at a time within one admission. Projection can reuse
+        // its scratch as each output is written to disk.
+        let largest = checkpoints
+            .iter()
+            .map(|checkpoint| checkpoint.snapshot.length)
+            .max()
+            .unwrap_or(0);
+        let share = checkpoint_lengths(&checkpoints)?
+            .checked_add(layout_working_bytes(largest)?)
+            .ok_or_else(|| refuse(IngestorUnitLayoutError::Bounds))?;
+        let working = self
+            .inner
             .executor
-            .within_allowance(MemoryClass::RestoreMetadata, share, |metadata| async move {
-                let (snapshots, _charges) = self
-                    .read_handoff_unit(
-                        &metadata,
-                        HandoffUnitSource {
-                            domain,
-                            entity,
-                            unit,
-                            source,
-                        },
-                        checkpoints.clone(),
-                        None,
-                    )
-                    .await?;
-                let store = self.inner.state_store.as_ref().ok_or_else(|| {
-                    OwnershipHandoffError::participant(
-                        "this node has no state store to project into",
-                    )
-                })?;
-                let mut projected = Vec::with_capacity(snapshots.len());
-                for (placement, snapshot) in snapshots {
-                    nervix_primitives::task::consume_budget().await;
-                    let slice = ProjectedIngestorUnitSlice::of(&placement, selection)
-                        .ok_or_else(|| refuse(IngestorUnitLayoutError::Scope))?;
-                    let (snapshot, charge) = self
-                        .project_ingestor_unit_checkpoint(&placement, snapshot, selection)
-                        .await?;
-                    // The slice goes to this node's store once, before it is described, and every
-                    // fetch of it reads it from there.
-                    let copy = store
-                        .write_held_copy(&placement, snapshot, charge)
-                        .await
-                        .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
-                    let snapshot =
-                        crate::runtime::state_checkpoint_transfer::envelope_of(copy.metadata());
-                    self.inner
-                        .projected_ingestor_unit_copies
-                        .insert(slice, copy);
-                    projected.push(OwnershipHandoffCheckpoint {
-                        placement: placement.to_remote(),
-                        snapshot,
-                    });
-                }
-                Ok(projected)
-            })
+            .reserve_allowance(DataKind::Source, share)
             .await
-            .change_context(OwnershipHandoffError::IngestorUnitLayout)?
+            .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
+        let (snapshots, charges) = self
+            .read_handoff_unit(
+                &working,
+                HandoffUnitSource {
+                    domain,
+                    entity,
+                    unit,
+                    source,
+                },
+                checkpoints,
+                None,
+            )
+            .await?;
+        let store = self.inner.state_store.as_ref().ok_or_else(|| {
+            OwnershipHandoffError::participant("this node has no state store to project into")
+        })?;
+        let mut projected = Vec::with_capacity(snapshots.len());
+        for ((placement, snapshot), input) in snapshots.into_iter().zip(charges) {
+            nervix_primitives::task::consume_budget().await;
+            let slice = ProjectedIngestorUnitSlice::of(&placement, selection)
+                .ok_or_else(|| refuse(IngestorUnitLayoutError::Scope))?;
+            let (snapshot, charge) = Self::project_ingestor_unit_checkpoint(
+                &working, &placement, snapshot, input, selection,
+            )
+            .await?;
+            // Every fetch reads the slice from this node's store after it is described.
+            let copy = store
+                .write_held_copy(&placement, snapshot, charge)
+                .await
+                .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
+            let snapshot = crate::runtime::state_checkpoint_transfer::envelope_of(copy.metadata());
+            self.inner
+                .projected_ingestor_unit_copies
+                .insert(slice, copy);
+            projected.push(OwnershipHandoffCheckpoint {
+                placement: placement.to_remote(),
+                snapshot,
+            });
+        }
+        Ok(projected)
     }
 
     /// The projected slice of `placement` for `selection` at revision `lsm` this node described,
@@ -241,33 +242,26 @@ impl Runtime {
         Ok(copy.clone())
     }
 
-    pub(in crate::runtime) async fn project_ingestor_unit_checkpoint(
-        &self,
+    async fn project_ingestor_unit_checkpoint(
+        executor: &Executor,
         placement: &RuntimeStatePlacement,
         snapshot: PersistedRuntimeStateEntry,
+        input: Reservation,
         selection: IngestorUnitSelection,
     ) -> OwnershipHandoffResult<(PersistedRuntimeStateEntry, Reservation)> {
         let length = u64::try_from(snapshot.payload.len())
             .map_err(|_| refuse(IngestorUnitLayoutError::Bounds))?;
-        let reservation = self
-            .inner
-            .executor
-            .reserve(
-                MemoryClass::Bulk,
-                length
-                    .checked_mul(3)
-                    .ok_or_else(|| refuse(IngestorUnitLayoutError::Bounds))?
-                    .max(1),
-            )
+        let reservation = executor
+            .reserve(DataKind::Source, layout_working_bytes(length)?)
             .await
             .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
         let placement = placement.clone();
-        self.inner
-            .executor
+        executor
             .run(
                 CpuForm::Behind(CpuSemaphore::DataPath),
                 reservation,
                 move |charge, cancellation| {
+                    let _input = input;
                     let projected =
                         project_checkpoint(&placement, snapshot, selection, cancellation)?;
                     // The working memory goes back; the projected slice keeps its own charge.
@@ -283,11 +277,10 @@ impl Runtime {
             .change_context(OwnershipHandoffError::IngestorUnitLayout)?
     }
 
-    /// Fetch one unit's checkpoints from its source, charging their restore metadata through
-    /// `executor`, which draws from its caller's allowance.
+    /// Fetch one unit's checkpoints from its source under the caller's admitted working set.
     async fn read_handoff_unit(
         &self,
-        executor: &nervix_execution::Executor,
+        executor: &Executor,
         target: HandoffUnitSource<'_>,
         checkpoints: Vec<OwnershipHandoffCheckpoint>,
         selection: Option<IngestorUnitSelection>,
@@ -520,27 +513,28 @@ impl Runtime {
                         .map_err(|_| refuse(IngestorUnitLayoutError::Bounds))?,
                 )
                 .ok_or_else(|| refuse(IngestorUnitLayoutError::SourceInventory))?;
-                // Every source is read at the same time: each read waits on its own node, and the
-                // merge needs all of them. The reads keep the sources' order, so the merge sees the
-                // same sequence as before. Their restore metadata comes from one share, which holds
-                // exactly what every fetch charges and which the reads wait for while holding
-                // nothing, so no read waits for room while the others hold part of the class.
-                let mut share = 0_u64;
+                // Pre-admit all source bytes and the merge's scratch together. Concurrent reads
+                // keep their sources' order and cannot hold each other up for Data.
+                let mut input = 0_u64;
                 for source in &sources {
-                    share = share
+                    input = input
                         .checked_add(checkpoint_lengths(&source.checkpoints)?)
                         .ok_or_else(|| refuse(IngestorUnitLayoutError::Bounds))?;
                 }
-                let metadata = self
+                let merge_bytes = layout_working_bytes(input)?;
+                let share = input
+                    .checked_add(merge_bytes)
+                    .ok_or_else(|| refuse(IngestorUnitLayoutError::Bounds))?;
+                let working = self
                     .inner
                     .executor
-                    .reserve_allowance(MemoryClass::RestoreMetadata, share)
+                    .reserve_allowance(DataKind::Source, share)
                     .await
                     .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
-                let metadata = &metadata;
+                let working = &working;
                 let reads = sources.into_iter().map(|source| async move {
                     self.read_handoff_unit(
-                        metadata,
+                        working,
                         HandoffUnitSource {
                             domain,
                             entity,
@@ -559,29 +553,13 @@ impl Runtime {
                     decoded.extend(snapshots);
                     charges.extend(admitted);
                 }
-                let length = decoded
-                    .iter()
-                    .try_fold(0_u64, |total, (_, snapshot)| {
-                        total.checked_add(u64::try_from(snapshot.payload.len()).ok()?)
-                    })
-                    .ok_or_else(|| refuse(IngestorUnitLayoutError::Bounds))?;
-                let reservation = self
-                    .inner
-                    .executor
-                    .reserve(
-                        MemoryClass::Bulk,
-                        length
-                            .checked_mul(3)
-                            .ok_or_else(|| refuse(IngestorUnitLayoutError::Bounds))?
-                            .max(1),
-                    )
+                let reservation = working
+                    .reserve(DataKind::Source, merge_bytes)
                     .await
                     .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
                 let merge_domain = domain.clone();
                 let target = NodeUnitRef::new(entity.clone(), unit);
-                let (merged, reservation) = self
-                    .inner
-                    .executor
+                let (merged, mut reservation) = working
                     .run(
                         CpuForm::Behind(CpuSemaphore::DataPath),
                         reservation,
@@ -611,17 +589,15 @@ impl Runtime {
                 let mut held = Vec::with_capacity(merged.len());
                 for (placement, snapshot) in merged {
                     nervix_primitives::task::consume_budget().await;
-                    self.refuse_unrestorable_copy(
-                        &placement,
-                        u64::try_from(snapshot.payload.len())
-                            .map_err(|_| refuse(IngestorUnitLayoutError::Bounds))?,
-                    )?;
+                    let length = u64::try_from(snapshot.payload.len())
+                        .map_err(|_| refuse(IngestorUnitLayoutError::Bounds))?;
+                    self.refuse_unrestorable_copy(&placement, length)?;
+                    let (output, remaining) = reservation
+                        .split(length)
+                        .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
+                    reservation = remaining;
                     let copy = store
-                        .write_held_copy(
-                            &placement,
-                            snapshot,
-                            self.inner.executor.charge_nothing(MemoryClass::Bulk),
-                        )
+                        .write_held_copy(&placement, snapshot, output)
                         .await
                         .change_context(OwnershipHandoffError::Persistence)?;
                     held.push((placement, copy));
@@ -757,8 +733,7 @@ struct HandoffUnitSource<'a> {
     source: &'a ClusterNodeName,
 }
 
-/// What a handoff read's checkpoints take of restore metadata: the sum of their described
-/// lengths, each at least one byte, as each fetch charges it.
+/// What a handoff read's checkpoints take of Data, as measured from their descriptions.
 fn checkpoint_lengths(checkpoints: &[OwnershipHandoffCheckpoint]) -> OwnershipHandoffResult<u64> {
     let mut total = 0_u64;
     for checkpoint in checkpoints {
@@ -767,4 +742,11 @@ fn checkpoint_lengths(checkpoints: &[OwnershipHandoffCheckpoint]) -> OwnershipHa
             .ok_or_else(|| refuse(IngestorUnitLayoutError::Bounds))?;
     }
     Ok(total)
+}
+
+fn layout_working_bytes(input: u64) -> OwnershipHandoffResult<u64> {
+    let bytes = input
+        .checked_mul(3)
+        .ok_or_else(|| refuse(IngestorUnitLayoutError::Bounds))?;
+    Ok(bytes.max(1))
 }

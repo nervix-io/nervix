@@ -270,6 +270,24 @@ impl PartitionHoldingsRegistry {
         }
     }
 
+    /// Re-registers a surviving owner's `published` handle for `unit` after a failed successor
+    /// replaced and withdrew it. Does not change the keys-pending gauge, because the surviving
+    /// publication was never dropped.
+    fn restore(&self, unit: DomainNodeUnitRef, published: &Arc<ArcSwap<UnitHoldings>>) {
+        if self
+            .units
+            .get(&unit)
+            .is_some_and(|registered| Arc::ptr_eq(registered.value(), published))
+        {
+            return;
+        }
+        let mut holdings = UnitHoldings::clone(&published.load());
+        holdings.revision = self.next_revision();
+        published.store(StdArc::new(holdings));
+        self.units.insert(unit, published.clone());
+        self.changes.send_replace(());
+    }
+
     /// What each unit of `asked` publishes for `parametrizer` in `epoch`, in `asked`'s order. A unit
     /// that publishes nothing in that epoch on this node is absent.
     fn reading(
@@ -514,6 +532,18 @@ impl UnitHoldingsPublication {
         self.publish(holdings);
     }
 
+    /// Re-registers this publication in the node's holdings registry if a failed successor replaced
+    /// and withdrew it while this owner survived rollback.
+    pub(super) fn restore(&self) {
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
+        runtime
+            .inner
+            .partition_holdings
+            .restore(self.unit.clone(), &self.published);
+    }
+
     /// Counts `keys` claimed into the unit in the node's claimed counter of its parametrizer.
     fn observe_claimed(&self, parametrizer: &ParametrizerName, keys: u64) {
         let Some(runtime) = self.runtime.upgrade() else {
@@ -745,6 +775,11 @@ impl HoldingsTracker {
     /// Whether the unit holds a key outside its partition.
     pub(super) fn holds_misplaced(&self) -> bool {
         !self.misplaced.is_empty()
+    }
+
+    /// Re-registers this tracker's publication after a failed successor was rolled back.
+    pub(super) fn restore_registration(&self) {
+        self.publication.restore();
     }
 
     /// Which start of the unit's part in the transition this is. A key the unit releases carries
@@ -1168,6 +1203,13 @@ impl Runtime {
             PartitionTransitionRequest::Forget { subject, keys } => {
                 self.answer_partition_forget(&subject, keys).await
             }
+            PartitionTransitionRequest::ClaimStatus {
+                subject,
+                fingerprint,
+            } => {
+                self.answer_partition_claim_status(&subject, fingerprint)
+                    .await
+            }
             PartitionTransitionRequest::Takeover { subject, key } => {
                 let key = claimed_key(&subject, key)?;
                 match (subject.entity.kind, key) {
@@ -1180,6 +1222,34 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    /// Asks the claimant processor unit `subject.claimant` through its non-blocking read channel
+    /// whether it holds or is claiming each key fingerprint.
+    async fn answer_partition_claim_status(
+        &self,
+        subject: &PartitionClaimSubject,
+        fingerprint: BranchKeyFingerprint,
+    ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
+        let reads = self.processor_unit(subject, subject.claimant, |task| task.reads.clone())?;
+        let (response, answer) = oneshot::channel();
+        if reads
+            .send(
+                super::processor_branch_task::ProcessorUnitRead::CheckTakenOver {
+                    epoch: subject.epoch,
+                    fingerprint,
+                    response,
+                },
+            )
+            .await
+            .is_err()
+        {
+            return Err(RemoteOperationFailure::not_ready(subject.operation()));
+        }
+        let Ok(result) = answer.await else {
+            return Err(RemoteOperationFailure::not_ready(subject.operation()));
+        };
+        Ok(PartitionTransitionAnswer::ClaimStatus(result?))
     }
 
     /// Hands the release of one key to the owner of the holding unit `subject` names: the partition

@@ -119,7 +119,7 @@ Feature: Plexus file formatting
     Given a Plexus file "pipeline.plexus" containing
       """
       create postgres client postgres_main pool size min 2 max 8 mount dev_tls version 1
-        config { 'addr' = 'postgresql://HOST:5432/DATABASE?sslmode=verify-full' };
+        config { addr = 'postgresql://HOST:5432/DATABASE?sslmode=verify-full' };
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"
     Then the formatter exits with code 0
@@ -129,7 +129,7 @@ Feature: Plexus file formatting
         POOL SIZE MIN 2 MAX 8
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'addr' = 'postgresql://HOST:5432/DATABASE?sslmode=verify-full'
+          addr = 'postgresql://HOST:5432/DATABASE?sslmode=verify-full'
         };
       """
 

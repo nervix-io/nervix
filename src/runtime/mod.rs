@@ -161,6 +161,7 @@ use crate::{
     ConfiguredFaultInjection, cluster,
     emitter_execution_plan::{EmitterExecutionPlan, EmitterOrderingGroupPlan, EmitterRoutePlan},
     emitter_start_plan::*,
+    memory_accounts::MemoryAccounts,
     metrics::{
         BatchMetricsHandle, BranchEvictionReason, ClientIngestorSeries, EmitterAttemptOperation,
         EmitterAttemptOutcome, EmitterFinishOutcome, EmitterInteractionMetrics, EmitterOpenOutcome,
@@ -241,6 +242,7 @@ mod described_copies;
 mod domain_clock;
 mod domain_drain;
 mod domain_execution;
+mod domain_holdings;
 mod domain_rebuild;
 mod domain_rest;
 mod domain_stop;
@@ -257,6 +259,7 @@ mod emitter_publishing;
 mod emitter_record_writes;
 mod emitter_remote_consumers;
 mod emitter_retry;
+mod emitter_row_writes;
 mod emitter_store_values;
 mod emitter_supervision;
 mod emitter_swap;
@@ -364,6 +367,7 @@ mod node_settings;
 mod observability;
 mod ownership_handoff_error;
 mod parametrizer_partition;
+pub(crate) use parametrizer_partition::BranchWasmLifetime;
 mod partition_claims;
 mod partition_holdings;
 mod partition_key_handover;
@@ -377,9 +381,11 @@ pub mod processor_branch_benchmark;
 mod processor_branch_events;
 mod processor_branch_restore;
 mod processor_branch_task;
+mod processor_creation;
 mod processor_key_columns;
 mod processor_output;
 mod processor_partition_moves;
+mod processor_parts;
 mod processor_plan_binding;
 mod processor_state_inspection;
 mod processor_template;
@@ -454,7 +460,7 @@ mod state_assignment;
 pub(crate) mod state_change;
 mod state_checkpoint_transfer;
 mod state_count;
-pub(crate) mod state_memory;
+mod state_memory;
 mod state_replication;
 mod state_snapshot_exchange;
 mod state_snapshot_transfer;
@@ -477,11 +483,11 @@ mod subscription_predicate;
 mod test_fixtures;
 
 pub(crate) use backup_state::{
-    BackupBranchLifecycleEntry, BackupCut, BackupKafkaPartitionOffset, CapturedBranchState,
-    CapturedBranchStateKind, CapturedDomainState, CapturedGuestSave, CapturedMaterializedRelay,
-    CapturedMaterializedState, CapturedNativeMetadata, CapturedStoredMaterializedRelay,
-    RESTORE_STATE_CHUNK_BYTES, RESTORE_STATE_WORKING_BYTES, RestoredRuntimeState,
-    write_restored_branch_lifecycle, write_restored_kafka_offsets,
+    BackupBranchLifecycleEntry, BackupCut, BackupKafkaPartitionOffset, BackupStateCaptureError,
+    CapturedBranchState, CapturedBranchStateKind, CapturedDomainState, CapturedGuestSave,
+    CapturedMaterializedRelay, CapturedMaterializedState, CapturedNativeMetadata,
+    CapturedStoredMaterializedRelay, RESTORE_STATE_CHUNK_BYTES, RESTORE_STATE_WORKING_BYTES,
+    RestoredRuntimeState, write_restored_branch_lifecycle, write_restored_kafka_offsets,
 };
 use branch_aggregated_state::{
     BranchAggregatedRuntimeStateSnapshot, ReplicatedBranchAggregatedState,
@@ -497,8 +503,8 @@ pub(crate) use branch_key_order::BranchKeyOrder;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_listing::{ContinuedCopy, ListConfirmation, ListedLifetime, UnitBranchLists};
 use branch_lru_state::{
-    BranchLruSnapshotError, ClaimedCopy, ListedBranch, StoredBranch, StoredLifecycle,
-    StoredTransition, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
+    BranchLifecycle, BranchLruSnapshotError, ClaimedCopy, ListedBranch, StoredBranch,
+    StoredLifecycle, StoredTransition, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
 };
 use branch_runtime::{
     BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedDomainHandles,
@@ -535,7 +541,6 @@ use deduplicator::{
 };
 pub(crate) use deduplicator_archive::{
     ArchivedDeduplicatorKeys, CapturedDeduplicatorKeyspace, DeduplicatorArchiveError,
-    restored_keyspace_bytes,
 };
 use domain_clock::{
     DomainCadenceOccurrence, DomainCadenceStart, DomainStopping, LogicalDeadline, PausedUnits,
@@ -577,6 +582,7 @@ use emitter_retry::{
     EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, EmitterRetryWait,
     emitter_retry_wait,
 };
+use emitter_row_writes::{MappedRowWriteEmitter, RowRefusalViolation, RowWriteStore};
 use emitter_supervision::{
     EmitterRetryKind, EmitterRetryStatus, EmitterStartError, EmitterTaskCommand,
     ScheduledEmitterTask, clear_emitter_stop_signal,
@@ -588,6 +594,7 @@ use emitter_task::{
 use emitter_task_programs::EmitterTaskPrograms;
 use emitter_values::{
     MappedRequestEmitter, MappedRowEmitter, MappedValuesProjection, MappedValuesProjectionInit,
+    ProjectedValueRows,
 };
 pub(crate) use endpoint::{
     EndpointDispatchOutcome, EndpointPayload, HttpEndpointRequestMetadata, ResolvedEndpointRoute,
@@ -600,7 +607,7 @@ pub(crate) use endpoint_pause::EndpointFramePause;
 pub(crate) use endpoint_route_table::EndpointResolution;
 use endpoint_route_table::{EndpointBinding, EndpointIntakeRoute, EndpointIntakeRoutes};
 use entity_gate::{
-    BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation, EntityGateTasks,
+    BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation, EntityGateTasks, HandOver,
     NodeQuiesceCounters, NodeQuiesceInputs, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
     OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopOutcome, TaskStopWait,
 };
@@ -649,11 +656,12 @@ pub(in crate::runtime) use ingestor_quiesce::{
 use ingestor_quiesce::{
     IngestorInstanceReadiness, IngestorRetryStatus, IngestorStatus, RuntimeReconnectStatus,
 };
-use ingestor_start::IngestorRuntime;
+use ingestor_start::{IngestorRuntime, IngestorUnitStop};
 use internal_batch_payloads::{PreparedPayload, PreparedWrite};
 use kafka_offset_state::{
     KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment, KafkaOffsetStateOriginator,
-    KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState, UnitOffsetOriginator,
+    KafkaOffsetStatePersistence, OffsetReplicaWaitEnd, ReplicatedKafkaOffsetState,
+    UnitOffsetOriginator,
 };
 pub(crate) use local_drain::LocalDomainDrainStatus;
 use local_drain::LocalIntake;
@@ -664,8 +672,7 @@ use lookup_hash_map::{
     compile_lookup_hash_map_calls, rewrite_lookup_hash_map_program,
 };
 pub(crate) use materialized_snapshot::{
-    MaterializedGeneration, MaterializedGenerationRecord, materialized_columns_frame,
-    materialized_container_header, materialized_identity_section,
+    IdentitySection, MaterializedGeneration, MaterializedGenerationRecord, SealedContainer,
 };
 use materialized_snapshot::{
     RestoredMaterializedSnapshot, SealedSource, empty_sealed_container, inspect_sealed_container,
@@ -705,19 +712,21 @@ use processor_branch_task::{
     PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchHandoff,
     ProcessorBranchLifetime, ProcessorBranchTask, ProcessorBranchTaskError,
     ProcessorCheckpointPurpose, ProcessorNodeCommand, ProcessorSnapshotRequest, ProcessorUnitRead,
-    SpawnedSnapshotTask,
+    SpawnedSnapshotTask, UnitCheckpointPurpose,
 };
 pub(in crate::runtime) use processor_branch_task::{
     ProcessorRuntimeContext, spawn_processor_node_runtime,
     spawn_processor_node_runtime_with_handoffs,
 };
+use processor_creation::{Followed, FollowedDecisions};
 use processor_output::{
     PendingProcessorOutputBatch, PendingProcessorOutputMessageError, ProcessorMaterializedState,
     ProcessorOutputBatchScope, ProcessorOutputDispatchContext, ProcessorOutputError,
     dispatch_processor_output, dispatch_processor_outputs, flush_all_processor_outputs,
     flush_due_processor_outputs, pending_output_batches_by_key,
 };
-use processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches};
+use processor_partition_moves::ProcessorBranchSlot;
+use processor_parts::{HeldBranch, ProcessorBranchesRead, ProcessorParts};
 pub(crate) use processor_state_inspection::{
     BranchStateReadError, ProcessorStatePageError, ProcessorStateTableFilter,
 };
@@ -726,8 +735,9 @@ use processor_state_inspection::{
     answer_branch_state,
 };
 use processor_template::{
-    MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
-    RetainedStateOpening, wasm_guest_call_schemas, wasm_instance_next_deadline,
+    BranchWasmGeneration, MaterializedDependencyResolution, ProcessorInputFilterKind,
+    ProcessorTemplateError, RetainedStateOpening, wasm_guest_call_schemas,
+    wasm_instance_next_deadline,
 };
 use processors::{
     BranchTemplate, CompiledCorrelatorKeyProgram, CompiledCorrelatorKeyPrograms,
@@ -784,10 +794,14 @@ use scheduled_node::{
     ScheduledNodePlacement, ScheduledNodeTask,
 };
 pub(in crate::runtime) use shared_clients::SharedClientError;
-use snapshot_staging::{SnapshotStaging, SnapshotStagingLimits};
 pub(crate) use snapshot_staging::{
-    SnapshotStagingError, StagedArtifact, StagedArtifactReader, StagedSnapshotWriter,
+    CountedOutput, EncodedPart, EncodingDestination, InOrder, LateParts, LatePartsOutput,
+    MeasuredOutput, Measuring, PieceOutput, SnapshotStaging, SnapshotStagingError, StagedArtifact,
+    StagedAssembly, StagedAssemblyBuilder, StagedAssemblyReader, StagedDestination,
+    StagedSnapshotWriter, StagedVolume, StagedVolumeWriter, StagingClaim, StagingNeed,
+    StagingReservation, VolumePart,
 };
+use snapshot_staging::{SnapshotStagingLimits, StagingAttempt};
 use state_replication::{
     ActivatedRuntimeStateHandoff, CheckpointWriter, PreparedForcedRuntimeStateRecovery,
     PreparedRuntimeStateHandoff, PreparedRuntimeStateSnapshot, PublishedBranchState,
@@ -798,8 +812,10 @@ pub(in crate::runtime) use state_store::{
     ForcedRuntimeStateRecoveryTransition, RuntimeState, RuntimeStateHandoffTransition,
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStateResult, RuntimeStateStore,
     ScheduledStateIdentity, StateAssignmentAuthority, StateAssignmentBinding, StateAssignmentToken,
-    StateAuthorityError, StateCapability, StateIdentityError, StateReplicationRoles,
-    StoredStateIssue, copies::HeldCopy, generation::CheckpointMetadata,
+    StateAuthorityError, StateCapability, StateIdentityError, StateRebinding,
+    StateReplicationRoles, StoredStateIssue,
+    copies::{CopySelection, HeldCopy},
+    generation::CheckpointMetadata,
 };
 #[cfg(test)]
 pub(in crate::runtime) use test_fixtures::STUPID_CHANNEL_CAPACITY_REMOVE_ME;
@@ -840,6 +856,8 @@ pub(crate) use test_fixtures::{RowHolder, let_the_raced_work_go_on, picked};
 pub(in crate::runtime) use unit_course::{
     BranchCourse, OwedResults, ProvisionalCourse, UnitCourse,
 };
+use unit_sync::{AskedUnitSave, UnitCopies, UnitSaves};
+pub(crate) use unit_sync::{SavedUnit, UnitSave, UnitSaveError};
 use unit_tenure::UnitTenure;
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
@@ -872,8 +890,8 @@ use wasm_checkpoint::{
 };
 pub(crate) use wasm_guest_state_reset::GuestWasmStateResetRequest;
 use wasm_guest_state_reset::{
-    PendingGuestWasmStateResets, WasmGuestStateResetContext, WasmGuestStateResetFence,
-    refuse_fenced_wasm_branch_input, request_wasm_guest_state_reset,
+    PendingGuestWasmStateResets, WaitingWasmRequest, WasmGuestStateResetContext,
+    WasmGuestStateResetFence, refuse_fenced_wasm_branch_input, request_wasm_guest_state_reset,
 };
 use wasm_output::{
     WasmCallbackOutput, WasmMaterializedOutput, WasmOutputContext, WasmOutputDispatch,
@@ -889,7 +907,6 @@ use wasm_state::{
 pub(crate) use wasm_state_description::{
     WasmDescriptionPlan, WasmDescriptionSize, WasmDescriptionSource,
 };
-use wasm_state_recovery::RaisedWasmStateRecoveries;
 pub(crate) use wasm_state_recovery::WasmStateRecoveryRequest;
 pub(crate) use wasm_state_reset::WasmStateResetPreparation;
 use wasm_state_reset::{
@@ -899,11 +916,11 @@ use window_accumulator::{
     RetainedWindowRows, WindowAccumulator, WindowAccumulatorPlan, WindowArgumentColumns, WindowRow,
 };
 pub(crate) use window_archive::{
-    ArchivedRows, ArchivedWindow, CapturedWindow, PendingArguments, WindowAccumulatorState,
-    WindowArchiveError, WindowCheckpointBuilder, WindowDelayedRemoval,
+    ArchivedRows, ArchivedWindow, CapturedWindow, WindowAccumulatorState, WindowArchiveError,
+    WindowArgumentsBuilder, WindowCheckpointBuilder, WindowConversion, WindowDelayedRemoval,
 };
 use window_processor::{
-    WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
+    LastWindowCopy, WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
     WindowRecoveries, evaluate_window_arguments, flush_ready_window_processor, message_timestamp,
     publish_window_processor_live_state, window_next_deadline,
 };
@@ -923,6 +940,7 @@ use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
 )]
 pub(crate) mod report_observer;
 mod unit_course;
+mod unit_sync;
 mod unit_tenure;
 mod units_taken_away;
 mod vm_compile;
@@ -934,6 +952,13 @@ pub mod wasm_checkpoint_benchmark;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub use state_replication::benchmark::{ReplicaCatchUpBenchmark, StateReplicationBenchmark};
+mod wasm_guest_save;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod wasm_guest_save_properties;
 mod wasm_guest_state_reset;
 mod wasm_output;
 mod wasm_processor;
@@ -1177,6 +1202,7 @@ pub mod subscription_predicate_capability_compile_tests {
 /// What the data plane exposes. Everything else this module and its submodules declare is
 /// `pub(in crate::runtime)` or narrower, so the layers above reach the runtime only through the
 /// names below.
+pub(crate) use domain_holdings::{HeldMemorySample, SampledDomains};
 pub(crate) use entity_gate::{
     DomainAlterGuard, DomainDrainStatus, EmitterPublishingDrainState, EmitterPublishingDrainStatus,
     EntityDrainStatus, EntityGateLease, EntityGateOperationError, HeldEntityDrain, OwnershipHold,
@@ -1218,7 +1244,9 @@ pub(crate) use state_replication::StateSyncAck;
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};
 pub(crate) use state_store::{
     CheckpointLineageHandle, PersistedRuntimeStateEntry, RuntimePersistenceError,
-    RuntimeStatePlacement, staging_signals::RestoreStagingWork,
+    RuntimeStatePlacement,
+    restored_uploads::{RestoredUploadIdentity, UploadStart},
+    staging_signals::RestoreStagingWork,
 };
 pub(crate) use subscription_interests::{
     AdvertisedSubscriptionInterest, SubscriptionInterestIndex,

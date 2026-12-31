@@ -24,7 +24,7 @@ use nervix_models::{
     AlterEmitter, AlterEmitterError, AlterEmitterOperation, CreateEmitter, DeclaredPublishing,
     EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind, EmitterInstances,
     EmitterPublishingModeKind, EmitterReferenceKind, EnvelopeClauseKind, EnvelopeDeclarationError,
-    Model, OptionDeclaration, OptionForm, OptionPresence, Statement, defined_names,
+    Model, OptionDeclaration, OptionForm, OptionPresence, OptionValue, Statement, defined_names,
 };
 use strum::IntoEnumIterator as _;
 
@@ -157,6 +157,16 @@ fn mode_beside(
 fn set_writes_each_declared_option_as_a_statement_writes_it() {
     for kind in EmitterEntityKind::all() {
         for option in EmitterEntityCapabilities::of(kind).options {
+            if matches!(
+                option.form,
+                OptionForm::Value {
+                    value: OptionValue::Marker,
+                    ..
+                }
+            ) {
+                assert_alter_refused(kind, &format!("SET {}", option.keywords));
+                continue;
+            }
             for example in option.examples() {
                 let mode = mode_beside(kind, option, example);
                 let created = Generated {

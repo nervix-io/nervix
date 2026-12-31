@@ -70,6 +70,7 @@ impl Arbitrary<'_> {
         CreateIngestor {
             error_arms: self.error_arms(),
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name: self.name(),
             output_routes: self.processor_outputs(
                 RouteShape::Transforming,

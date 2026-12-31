@@ -18,22 +18,22 @@ Feature: Typed ingestor metadata
       CREATE HTTP ENDPOINT http_ingress ON edge PATH '/events';
       CREATE WEBSOCKETS ENDPOINT ws_ingress ON edge PATH '/stream';
       CREATE HTTP CLIENT http_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:9/events',
-        'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:9/events',
+        timeout_ms = 5000
       };
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576 };
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' }
-        INGESTOR { 'max_message_size' = 1048576 };
-      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = 'redis://127.0.0.1:6379', 'max_message_size' = '1048576', 'idle_timeout_ms' = '30000' };
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
-      CREATE NATS CLIENT nats_main_stream CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 } INGESTOR { 'max_pull_bytes' = 1048576 };
-      CREATE PROMETHEUS CLIENT prom_main CONFIG { 'addr' = 'http://127.0.0.1:9090', 'timeout_ms' = 5000 };
-      CREATE ZEROMQ CLIENT zmq_main CONFIG { 'addr' = 'tcp://127.0.0.1:5555', 'bind' = 'false', 'max_message_size' = '16777216' };
-      CREATE SQS CLIENT sqs_main CONFIG { 'endpoint' = 'http://127.0.0.1:9324', 'region' = 'us-east-1', 'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret' };
-      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = 'ws://127.0.0.1:9/stream' };
-      CREATE SYSLOG CLIENT syslog_main CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:5514' };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { addr = 'pulsar://127.0.0.1:6650', max_message_size = 1048576 };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { addr = 'amqp://127.0.0.1:5672' }
+        INGESTOR { max_message_size = 1048576 };
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { addr = 'redis://127.0.0.1:6379', max_message_size = '1048576', idle_timeout_ms = '30000' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1883' };
+      CREATE NATS CLIENT nats_main CONFIG { addr = 'nats://127.0.0.1:4222', max_message_size = 1048576 };
+      CREATE NATS CLIENT nats_main_stream CONFIG { addr = 'nats://127.0.0.1:4222', max_message_size = 1048576 } INGESTOR { max_pull_bytes = 1048576 };
+      CREATE PROMETHEUS CLIENT prom_main CONFIG { addr = 'http://127.0.0.1:9090', timeout_ms = 5000 };
+      CREATE ZEROMQ CLIENT zmq_main CONFIG { addr = 'tcp://127.0.0.1:5555', bind = 'false', max_message_size = '16777216' };
+      CREATE SQS CLIENT sqs_main CONFIG { endpoint = 'http://127.0.0.1:9324', region = 'us-east-1', access_key_id = 'scenario-key', secret_access_key = 'scenario-secret' };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = 'ws://127.0.0.1:9/stream' };
+      CREATE SYSLOG CLIENT syslog_main CONFIG { protocol = 'udp', addr = '127.0.0.1:5514' };
       """
     When these Plexus statements fail with "ingestor 'http_request_ingestor' in domain '{{domain}}' reads metadata.missing in its route to 'events', but HTTP REQUEST ingestors declare only metadata.status and metadata.polled_at"
       """
@@ -172,17 +172,17 @@ Feature: Typed ingestor metadata
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT http_main CONFIG {
-        'endpoint' = 'http://127.0.0.1:9/events',
-        'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:9/events',
+        timeout_ms = 5000
       };
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = 'mqtt://127.0.0.1:1883' };
       """
     When these Plexus statements fail with "ingestor 'sqs_count_time' in domain '{{domain}}' takes its TIMESTAMP AT metadata.receive_count, but SQS QUEUE ingestors declare metadata.receive_count as U32, not DATETIME"
       """
       CREATE SQS CLIENT sqs_time CONFIG {
-        'endpoint' = 'http://127.0.0.1:9324', 'region' = 'us-east-1',
-        'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
+        endpoint = 'http://127.0.0.1:9324', region = 'us-east-1',
+        access_key_id = 'scenario-key', secret_access_key = 'scenario-secret'
       };
       CREATE SQS QUEUE INGESTOR sqs_count_time
         FROM sqs_time QUEUE 'Orders' MODE ACK SEQUENTIAL ACK TIMEOUT 30s
@@ -269,7 +269,7 @@ Feature: Typed ingestor metadata
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
-        'endpoint' = '{{mock_http_addr}}/http/{{test_id}}', 'timeout_ms' = 5000
+        endpoint = '{{mock_http_addr}}/http/{{test_id}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source
         METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec

@@ -9,7 +9,7 @@ Feature: OTEL declarations
       CREATE SCHEMA event (event_ts DATETIME, body STRING);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:1', protocol = 'grpc', timeout_ms = 5000
       };
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
@@ -43,7 +43,7 @@ Feature: OTEL declarations
       CREATE SCHEMA event (event_ts DATETIME, body STRING, value F64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:1', protocol = 'grpc', timeout_ms = 5000
       };
       """
     When these Plexus statements fail with "BATCH MAX MESSAGES, found FLUSH"
@@ -79,7 +79,7 @@ Feature: OTEL declarations
       CREATE SCHEMA event (event_ts DATETIME, body STRING);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:1', protocol = 'grpc', timeout_ms = 5000
       };
       """
     When these Plexus statements fail with "VALUES key 'severity_number' requires I32, found Int64"
@@ -104,8 +104,8 @@ Feature: OTEL declarations
     When these Plexus statements fail with "client config key 'tls_ca_file' requires 'endpoint' to use https"
       """
       CREATE OTEL CLIENT destination CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'protocol' = '<protocol>',
-        'timeout_ms' = 5000, 'tls_ca_file' = '/not-a-tls-file'
+        endpoint = 'http://127.0.0.1:1', protocol = '<protocol>',
+        timeout_ms = 5000, tls_ca_file = '/not-a-tls-file'
       };
       """
 
@@ -124,7 +124,7 @@ Feature: OTEL declarations
       CREATE SCHEMA event (event_ts DATETIME, body STRING, span_id STRING <fields>);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:1', protocol = 'grpc', timeout_ms = 5000
       };
       """
     When these Plexus statements fail with "OTEL <kind> VALUES requires key '<key>'"
@@ -156,7 +156,7 @@ Feature: OTEL declarations
       CREATE SCHEMA event (event_ts DATETIME, body STRING, raw BYTES);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:1', protocol = 'grpc', timeout_ms = 5000
       };
       """
     When these Plexus statements fail with "<diagnostic>"
@@ -185,7 +185,7 @@ Feature: OTEL declarations
       CREATE SCHEMA event (event_ts DATETIME, count U64, buckets <counts>, bounds <bounds>, signed I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:1', protocol = 'grpc', timeout_ms = 5000
       };
       """
     When these Plexus statements fail with "VALUES key '<key>' requires <type>, found Int64"
@@ -218,7 +218,7 @@ Feature: OTEL declarations
     When these Plexus statements fail with "missing required client config key 'timeout_ms'"
       """
       CREATE OTEL CLIENT destination CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'protocol' = '<protocol>'
+        endpoint = 'http://127.0.0.1:1', protocol = '<protocol>'
       };
       """
 
@@ -267,7 +267,7 @@ Feature: OTEL declarations
       );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG {
-        'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
+        endpoint = 'http://127.0.0.1:1', protocol = 'grpc', timeout_ms = 5000
       };
       """
     When these Plexus statements are executed on the leader node

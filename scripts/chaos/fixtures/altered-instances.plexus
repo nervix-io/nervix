@@ -28,7 +28,7 @@ CREATE RELAY chaos_altered_instances_relay SCHEMA chaos_altered_instances_record
 
 CREATE MQTT CLIENT chaos_altered_instances_mqtt
   CONFIG {
-    'addr' = 'mqtt://mqtt:1883'
+    addr = 'mqtt://mqtt:1883'
   };
 
 CREATE KAFKA CLIENT chaos_altered_instances_kafka

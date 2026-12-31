@@ -308,7 +308,7 @@ impl RequestIntake {
             self.metrics.clone(),
             runtime.inner.data_plane.ingest_group_idle_flush(),
         )
-        .held_in(runtime.executor())
+        .held_in(self.context.handles.executor())
     }
 
     /// Routes a codec's runs, and flushes their held work even if collecting a run failed.
@@ -863,6 +863,7 @@ impl IngestGroupRows {
 
 /// An ingestor-wide message error, with the row it came from.
 pub(super) struct IngestorMessageError<'a> {
+    pub(super) executor: &'a Executor,
     pub(super) routing: &'a DomainRoutingSnapshot,
     pub(super) domain: &'a DomainName,
     pub(super) ingestor: &'a IngestorName,
@@ -1634,7 +1635,7 @@ impl Runtime {
     /// round at most once per route change that happens while they travel.
     ///
     /// A delivery to another node encodes its body and stores its records through `executor`, the
-    /// executor of the unit that hands the batch on.
+    /// executor of the unit that hands the batch on, or the relay's for a batch it already accepted.
     ///
     /// The former owner can have admitted the first rows of `batch`, and it reports them alive to
     /// their sources only until it answers them. Whoever handed `batch` over keeps a share of every
@@ -2002,7 +2003,7 @@ impl Runtime {
                 .keep_alive_while_pending(
                     rows.acks.as_slice(),
                     evaluate_filter_map_on_batch(
-                        self.executor(),
+                        context.handles.executor(),
                         context.handles.remote_ack_timing(),
                         filter_where,
                         FilterMapOutcomeInputs {
@@ -2041,6 +2042,7 @@ impl Runtime {
                         let acks = std::mem::replace(&mut rows.acks[row], AckSet::empty());
                         collector.input_refused |= self
                             .handle_ingestor_message_error(IngestorMessageError {
+                                executor: context.handles.executor(),
                                 routing,
                                 domain,
                                 ingestor,
@@ -2119,6 +2121,7 @@ impl Runtime {
                 let acks = std::mem::replace(&mut rows.acks[row], AckSet::empty());
                 collector.input_refused |= self
                     .handle_ingestor_message_error(IngestorMessageError {
+                        executor: context.handles.executor(),
                         routing,
                         domain,
                         ingestor,
@@ -2197,7 +2200,7 @@ impl Runtime {
                 .keep_alive_while_pending(
                     rows.acks.as_slice(),
                     evaluate_filter_map_on_batch(
-                        self.executor(),
+                        context.handles.executor(),
                         context.handles.remote_ack_timing(),
                         &output.program,
                         FilterMapOutcomeInputs {
@@ -2301,7 +2304,7 @@ impl Runtime {
                             rows.acks.as_slice(),
                             evaluate_parametrization_program(
                                 ProgramRun {
-                                    executor: self.executor(),
+                                    executor: context.handles.executor(),
                                     now: execution_now,
                                     ack_timing: context.handles.remote_ack_timing(),
                                 },
@@ -2420,6 +2423,7 @@ impl Runtime {
                     .verified("the queue above was filled with one ACK entry per route");
                 let outcome = self
                     .handle_structured_message_error(MessageErrorHandling {
+                        executor: context.handles.executor(),
                         routing: Some(routing),
                         domain,
                         node_kind: ModelKind::Ingestor,
@@ -2491,6 +2495,7 @@ impl Runtime {
             let acks = std::mem::replace(&mut rows.acks[row], AckSet::empty());
             collector.input_refused |= self
                 .handle_ingestor_message_error(IngestorMessageError {
+                    executor: context.handles.executor(),
                     routing,
                     domain: &context.domain,
                     ingestor: &context.ingestor,
@@ -2514,6 +2519,7 @@ impl Runtime {
         handling: IngestorMessageError<'_>,
     ) -> bool {
         let IngestorMessageError {
+            executor,
             routing,
             domain,
             ingestor,
@@ -2528,6 +2534,7 @@ impl Runtime {
         // once.
         let outcome = self
             .handle_structured_message_error(MessageErrorHandling {
+                executor,
                 routing: Some(routing),
                 domain,
                 node_kind: ModelKind::Ingestor,

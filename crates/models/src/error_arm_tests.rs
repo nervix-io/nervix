@@ -209,7 +209,7 @@ fn an_arm_below_one_that_covers_it_without_a_condition_is_unreachable() {
 }
 
 #[test]
-fn arms_are_numbered_from_one_and_name_each_relay_they_send_to_once() {
+fn arms_are_numbered_from_one_and_name_the_relays_they_send_to() {
     let numbers = written()
         .numbered()
         .map(|(position, arm)| (position.get().get(), arm.class))
@@ -234,6 +234,14 @@ fn arms_are_numbered_from_one_and_name_each_relay_they_send_to_once() {
             .map(RelayName::as_str)
             .collect::<Vec<_>>(),
         ["errors", "outages"]
+    );
+    assert_eq!(
+        arms.sends()
+            .into_iter()
+            .map(RelayName::as_str)
+            .collect::<Vec<_>>(),
+        ["outages", "errors", "errors"],
+        "every SEND TO counts, in the order the list writes them"
     );
     assert!(ErrorArms::NONE.send_relays().is_empty());
 }

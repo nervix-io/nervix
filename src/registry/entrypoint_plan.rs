@@ -1020,6 +1020,7 @@ mod tests {
         let mut models = domain_models();
         models.push(Model::Reingestor(CreateReingestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("silent"),
             from: ProcessorInputs::single(named("events")),
             output_routes: with_inherit_all(ProcessorOutputs::new(Vec::new()))

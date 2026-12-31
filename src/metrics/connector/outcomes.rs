@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{LostInFlightAction, RejectedErrorClass, Timestamp};
 use nervix_primitives::{
     publication::ArcSwapOption,
@@ -31,6 +31,7 @@ use super::{
 const REJECTED: &str = "nervix_emitter_records_rejected_total";
 const FAILED: &str = "nervix_emitter_records_failed_total";
 const RETRIED: &str = "nervix_emitter_records_retried_total";
+const UNANSWERED: &str = "nervix_emitter_records_unanswered_total";
 const RETRIES: &str = "nervix_emitter_retries_total";
 const RETRY_WAIT: &str = "nervix_emitter_retry_wait_seconds_total";
 const GIVE_UPS: &str = "nervix_emitter_give_ups_total";
@@ -109,6 +110,7 @@ pub(super) struct OutcomeFamilies {
     rejected: IntCounterVec,
     failed: IntCounterVec,
     retried: IntCounterVec,
+    unanswered: IntCounterVec,
     retries: IntCounterVec,
     retry_wait: CounterVec,
     give_ups: IntCounterVec,
@@ -145,6 +147,13 @@ impl OutcomeFamilies {
                 registry,
                 RETRIED,
                 "Unresolved source records selected by retried host publish attempts.",
+                None,
+            ),
+            unanswered: Self::counter(
+                registry,
+                UNANSWERED,
+                "Source records of writes the emitter repeats unchanged, counted at every attempt \
+                 that ended without an answer for them.",
                 None,
             ),
             retries: Self::counter(
@@ -253,6 +262,7 @@ impl OutcomeFamilies {
                 .map(|class| Self::child(&self.rejected, values, class.as_ref())),
             failed: self.failed.with_label_values(values),
             retried: self.retried.with_label_values(values),
+            unanswered: self.unanswered.with_label_values(values),
             retries: EmitterRetryCause::ALL
                 .map(|cause| Self::child(&self.retries, values, cause.as_ref())),
             retry_wait: self.retry_wait.with_label_values(values),
@@ -289,6 +299,7 @@ pub(super) struct OutcomeMetrics {
     rejected: [IntCounter; RejectedErrorClass::ALL.len()],
     failed: IntCounter,
     retried: IntCounter,
+    unanswered: IntCounter,
     retries: [IntCounter; 3],
     retry_wait: Counter,
     give_ups: IntCounter,
@@ -372,6 +383,7 @@ impl OutcomeMetrics {
         for (name, counter) in [
             (FAILED, &self.failed),
             (RETRIED, &self.retried),
+            (UNANSWERED, &self.unanswered),
             (GIVE_UPS, &self.give_ups),
             (POOL_WAITS, &self.pool_waits),
             (CONFIRMATION_TIMEOUTS, &self.confirmation_timeouts),
@@ -410,6 +422,15 @@ impl EmitterInteractionMetrics {
     pub(crate) fn record_retried(&self, records: u64) {
         if records != 0 {
             self.series.outcomes.retried.inc_by(records);
+        }
+    }
+
+    /// Starts an attempt to make writes that carry `records` source records, each of which the
+    /// emitter repeats unchanged for as long as nobody knows whether its destination took it.
+    pub(crate) fn owe_answers(&self, records: u64) -> EmitterOwedAnswers<'_> {
+        EmitterOwedAnswers {
+            metrics: &self.series.outcomes,
+            records,
         }
     }
 
@@ -510,6 +531,32 @@ impl Drop for EmitterRecordOutcomes<'_> {
         }
         if self.failed != 0 {
             self.metrics.failed.inc_by(self.failed);
+        }
+    }
+}
+
+/// The source records of one attempt that have no answer yet. They count as unanswered when the
+/// attempt ends, a stop deadline that cuts it included.
+#[must_use]
+pub(crate) struct EmitterOwedAnswers<'a> {
+    metrics: &'a OutcomeMetrics,
+    records: u64,
+}
+
+impl EmitterOwedAnswers<'_> {
+    /// The destination answered for `records` of them, whatever it answered.
+    pub(crate) fn answered(&mut self, records: u64) {
+        self.records = self
+            .records
+            .checked_sub(records)
+            .verified("an attempt's checked answers cover only the records it carried");
+    }
+}
+
+impl Drop for EmitterOwedAnswers<'_> {
+    fn drop(&mut self) {
+        if self.records != 0 {
+            self.metrics.unanswered.inc_by(self.records);
         }
     }
 }

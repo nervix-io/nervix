@@ -46,6 +46,7 @@ h2 = { workspace = true }
 http = { workspace = true }
 imbl = { workspace = true }
 meticulous = { workspace = true }
+nervix-bounded-write = { workspace = true }
 nervix-crypto = { workspace = true }
 nervix-dns = { workspace = true }
 nervix-execution = { workspace = true }

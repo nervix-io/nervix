@@ -36,6 +36,7 @@ use super::{
         AssignmentDraft, FlushDraft, IngestRouteDraft, InheritDraft, InheritedFieldDraft,
         InvocationDraft, RouteParametrizationDraft,
     },
+    memory_request_field::tests::clauses_filled_for,
     processor_binding_draft::ProcessorBindingDraft,
     processor_correlator_draft::{SideKeyDraft, TimeoutDraft},
     processor_draft::{
@@ -665,14 +666,15 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
     }
 }
 
-/// Fills a draft from `value`, builds it back, and requires the complete Model and its canonical
-/// statement to survive unchanged.
+/// Fills a draft and the dialog's shared fields from `value`, builds it back, and requires the
+/// complete Model and its canonical statement to survive unchanged.
 fn round_trip(value: Model<RequestedResourceVersion>, conditional: bool) {
     let mut draft = filled(&value);
     draft.if_not_exists = conditional;
-    let actual = draft
+    let mut actual = draft
         .build()
         .assured("every complete current processor is representable by its visual form");
+    clauses_filled_for(&value).write_into(&mut actual);
     assert_eq!(actual, value);
     let statement = Statement::Create(CreateStatement::new(Box::new(actual), conditional));
     let source = statement

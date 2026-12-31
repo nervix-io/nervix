@@ -381,6 +381,7 @@ mod tests {
                     explicitly_unparametrized_relay("public_events", "public_event"),
                     Model::Reingestor(CreateReingestor {
                         labels: Default::default(),
+                        memory_request: None,
                         name: named("leak_events"),
                         from: ProcessorInputs::single(named("sensitive_events")),
                         output_routes: unparametrized_transforming_outputs("public_events"),

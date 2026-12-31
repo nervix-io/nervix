@@ -30,7 +30,7 @@ parameters = [
   "equal_work_parameters",
 ]
 reason = "A login must verify a password without revealing whether an account exists. NIST SP 800-63B-4 section 3.1.1.2 is the written basis for PBKDF2 at a verifier; see the Service Coverage For Sign-In section of docs/src/cryptography.md."
-scope = "Credential creation for CREATE USER and the default user, successful and failed login, and the equal-work dummy verification and padding, each within the module's approved PBKDF2 bounds."
+scope = "Credential creation for CREATE USER, ALTER USER SET PASSWORD and the default user, comparison with admitted credentials on replay, successful and failed login (including disabled accounts using the exact same dummy work and pacing as absent accounts), and the equal-work dummy verification and padding, each within the module's approved PBKDF2 bounds."
 service = "Key derivation with PBKDF"
 sources = [
   "src/application/authentication.rs",
@@ -44,9 +44,10 @@ id = "password-unsupported-profile"
 outcome = "refused"
 owner = "Nervix password authentication"
 reason = "Every refusal comes before any password calculation, so the module never receives parameters it does not approve."
-scope = "A password outside the password profile at user creation, at the default user's bootstrap and at sign-in; an iteration count below the module's minimum in ALTER CLUSTER, the bootstrap seed and a stored or restored credential."
+scope = "A password outside the password profile at user creation, password replacement, replay, bootstrap of the default user and sign-in. An iteration count below the module's minimum in ALTER CLUSTER, the bootstrap seed and a stored or restored credential."
 sources = [
   "src/application/authentication.rs",
+  "src/application/command_execution.rs",
   "src/application/cli/node.rs",
   "crates/crypto/src/password.rs",
   "crates/models/src/password_credential.rs",

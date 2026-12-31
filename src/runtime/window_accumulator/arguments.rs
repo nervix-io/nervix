@@ -1078,35 +1078,55 @@ impl WindowArgumentColumns {
         let mut bytes = 0_u128;
         for demand in &self.demands {
             for column in demand.iter() {
-                let actual = u128::try_from(column.array.get_array_memory_size())
-                    .assured("an addressable Arrow array allocation fits u128");
-                let logical = u128::try_from(
-                    column
-                        .array
-                        .to_data()
-                        .get_slice_memory_size()
-                        .assured("a validated Arrow argument has bounded slice memory"),
-                )
-                .assured("an addressable Arrow slice fits u128");
-                let rows = u128::try_from(column.array.len())
-                    .assured("an addressable Arrow array length fits u128");
-                let payload = logical
-                    .checked_mul(2)
-                    .assured("an addressable Arrow slice's doubled size fits u128");
-                let headers = rows
-                    .checked_mul(32)
-                    .assured("an addressable Arrow array's row headers fit u128");
-                let charge = actual.max(
-                    payload
-                        .checked_add(headers)
-                        .assured("an addressable Arrow array and row headers fit u128"),
-                );
                 bytes = bytes
-                    .checked_add(charge)
+                    .checked_add(Self::column_bytes(&column.array))
                     .assured("addressable argument arrays fit a u128 byte allowance");
             }
         }
         bytes
+    }
+
+    /// [`Self::allocated_bytes`] of the arguments a window published as `batch`, which holds their
+    /// columns in the order of the demands.
+    pub(in crate::runtime) fn published_bytes(batch: &RuntimeRecordBatch) -> u128 {
+        let mut bytes = 0_u128;
+        for column in batch.batch().columns() {
+            bytes = bytes
+                .checked_add(Self::column_bytes(column))
+                .assured("addressable argument arrays fit a u128 byte allowance");
+        }
+        bytes
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "an immutable Arrow array supplies its own allocation and slice sizes"
+        )
+    )]
+    fn column_bytes(column: &ArrayRef) -> u128 {
+        let actual = u128::try_from(column.get_array_memory_size())
+            .assured("an addressable Arrow array allocation fits u128");
+        let logical = u128::try_from(
+            column
+                .to_data()
+                .get_slice_memory_size()
+                .assured("a validated Arrow argument has bounded slice memory"),
+        )
+        .assured("an addressable Arrow slice fits u128");
+        let rows =
+            u128::try_from(column.len()).assured("an addressable Arrow array length fits u128");
+        let payload = logical
+            .checked_mul(2)
+            .assured("an addressable Arrow slice's doubled size fits u128");
+        let headers = rows
+            .checked_mul(32)
+            .assured("an addressable Arrow array's row headers fit u128");
+        actual.max(
+            payload
+                .checked_add(headers)
+                .assured("an addressable Arrow array and row headers fit u128"),
+        )
     }
 
     /// Check the arrays one batch of `rows` rows evaluated to, one entry per demand of `plan` in

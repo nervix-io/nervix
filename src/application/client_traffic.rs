@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 
 use meticulous::OptionExt as _;
 use nervix_client_wire::{CancellationStage, ClientRequestKind, ReplyBody, RequestRejection};
-use nervix_models::UserName;
+use nervix_consensus::UserAuthentication;
 use prometheus::{IntCounter, IntGauge};
 use strum::IntoEnumIterator as _;
 use tracing::{debug, warn};
@@ -44,7 +44,7 @@ enum AuthenticationOutcome {
 }
 
 impl AuthenticationOutcome {
-    fn of(authenticated: &Result<UserName, AuthenticationRefusal>) -> Self {
+    fn of(authenticated: Result<(), AuthenticationRefusal>) -> Self {
         match authenticated {
             Ok(_) => Self::Authenticated,
             Err(AuthenticationRefusal::Missing) => Self::Missing,
@@ -218,11 +218,7 @@ impl ClientTraffic {
         self.listener(transport).transfer_parts.inc();
     }
 
-    fn authentication(
-        &self,
-        call: ClientCall,
-        authenticated: &Result<UserName, AuthenticationRefusal>,
-    ) {
+    fn authentication(&self, call: ClientCall, authenticated: Result<(), AuthenticationRefusal>) {
         let outcome = AuthenticationOutcome::of(authenticated);
         self.listener(call.transport)
             .authentications
@@ -243,9 +239,18 @@ impl SessionServiceImpl {
         &self,
         call: ClientCall,
         credentials: Option<&BasicAuthCredentials>,
-    ) -> Result<UserName, AuthenticationRefusal> {
-        let authenticated = self.authenticate(credentials).await;
-        self.inner.traffic.authentication(call, &authenticated);
+        expected: Option<nervix_models::CredentialRevision>,
+    ) -> Result<UserAuthentication, AuthenticationRefusal> {
+        let authenticated = match self.authenticate(credentials).await {
+            Ok(authentication) if authentication.revision().matches(expected) => Ok(authentication),
+            Ok(_) => Err(AuthenticationRefusal::Rejected),
+            Err(refusal) => Err(refusal),
+        };
+        let outcome = match &authenticated {
+            Ok(_) => Ok(()),
+            Err(refusal) => Err(*refusal),
+        };
+        self.inner.traffic.authentication(call, outcome);
         let transport: &'static str = call.transport.into();
         // A record leaves out a field whose value is `None`, so a call whose transport knows no
         // peer address is recorded without one.
@@ -437,12 +442,14 @@ mod tests {
         // `#[nervix_primitives::test]` runs the whole future on the calling thread, so the
         // thread-local default the guard installs stays in force across the awaits.
         let guard = tracing::subscriber::set_default(logs.subscriber());
-        let refused = service.authenticate_client(call, Some(&presented)).await;
-        let missing = service.authenticate_client(call, None).await;
+        let refused = service
+            .authenticate_client(call, Some(&presented), None)
+            .await;
+        let missing = service.authenticate_client(call, None, None).await;
         drop(guard);
 
-        assert_eq!(refused, Err(AuthenticationRefusal::Rejected));
-        assert_eq!(missing, Err(AuthenticationRefusal::Missing));
+        assert_eq!(refused.map(|_| ()), Err(AuthenticationRefusal::Rejected));
+        assert_eq!(missing.map(|_| ()), Err(AuthenticationRefusal::Missing));
         let logs = logs.contents();
         assert_eq!(
             logs.matches("client authentication failed").count(),
@@ -479,13 +486,11 @@ mod tests {
             transport: SessionTransport::Console,
             peer: None,
         };
-        let user = UserName::parse("default").expect("the test user name is an identifier");
-
-        traffic.authentication(call, &Ok(user));
-        traffic.authentication(call, &Err(AuthenticationRefusal::Rejected));
-        traffic.authentication(call, &Err(AuthenticationRefusal::Rejected));
-        traffic.authentication(call, &Err(AuthenticationRefusal::Missing));
-        traffic.authentication(call, &Err(AuthenticationRefusal::Unavailable));
+        traffic.authentication(call, Ok(()));
+        traffic.authentication(call, Err(AuthenticationRefusal::Rejected));
+        traffic.authentication(call, Err(AuthenticationRefusal::Rejected));
+        traffic.authentication(call, Err(AuthenticationRefusal::Missing));
+        traffic.authentication(call, Err(AuthenticationRefusal::Unavailable));
 
         for (outcome, value) in [
             ("authenticated", 1.0),

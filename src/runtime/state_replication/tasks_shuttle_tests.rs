@@ -28,7 +28,7 @@ use nervix_primitives::{
     task::JoinHandle,
 };
 
-use super::{CheckpointWriter, StateSnapshotTasks};
+use super::{CheckpointWriter, RuntimeStateKind, StateSnapshotTasks, UnitSaves};
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
@@ -210,11 +210,16 @@ fn checkpoint_writer(
     domain: &DomainName,
     written: StdArc<AtomicUsize>,
 ) -> CheckpointWriter {
-    tasks.spawn_checkpoint_writer(domain, move |last_write| async move {
-        last_write.arrived().await;
-        nervix_primitives::task::yield_now().await;
-        written.fetch_add(1, Ordering::SeqCst);
-    })
+    tasks.spawn_checkpoint_writer(
+        domain,
+        RuntimeStateKind::KafkaOffset,
+        UnitSaves::default(),
+        move |last_write, _asked| async move {
+            last_write.arrived().await;
+            nervix_primitives::task::yield_now().await;
+            written.fetch_add(1, Ordering::SeqCst);
+        },
+    )
 }
 
 /// A domain stops while one of its placements' checkpoint writers is told to write by the stop,

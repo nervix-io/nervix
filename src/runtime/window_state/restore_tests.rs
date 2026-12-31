@@ -96,6 +96,7 @@ impl StoredWindow {
         }
         let snapshot = WindowProcessorStateSnapshot {
             live_private_bytes: 0,
+            charge: None,
             retained: None,
             private: None,
             entries,
@@ -307,16 +308,19 @@ async fn a_restore_tells_its_task_while_its_window_waits_for_room() {
     timeout(PROGRESS, waits.began())
         .await
         .assured("the restore tells its task that it waits for the window's room");
-    let bulk = executor.memory(MemoryClass::Bulk).capacity_bytes;
-    let whole_bulk_class = timeout(PROGRESS, executor.reserve(MemoryClass::Bulk, bulk))
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "a restore that waits for state-read room holds {} bytes of bulk memory",
-                executor.memory(MemoryClass::Bulk).reserved_bytes
-            )
-        })
-        .assured("the executor grants its whole bulk class");
+    let bulk = executor.budget_capacity(nervix_execution::DataKind::Quiesce);
+    let whole_bulk_class = timeout(
+        PROGRESS,
+        executor.reserve(nervix_execution::DataKind::Quiesce, bulk),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "a restore that waits for state-read room holds {} bytes of bulk memory",
+            executor.reserved(nervix_execution::DataKind::Quiesce)
+        )
+    })
+    .assured("the executor grants its whole bulk class");
     drop(whole_bulk_class);
     drop(held);
     timeout(PROGRESS, waits.ended())
@@ -366,7 +370,7 @@ mod shuttle_checks {
                 assert_eq!(rows, window.rows, "the window restores every row it kept");
             }
             assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
-            assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+            assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
         });
     }
 

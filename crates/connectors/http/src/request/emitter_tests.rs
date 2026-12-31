@@ -14,15 +14,15 @@
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 
-use std::net::SocketAddr;
+use std::{collections::BTreeSet, net::SocketAddr};
 
 use base64::Engine as _;
 use error_stack::{AttachmentKind, FrameKind};
 use meticulous::ResultExt as _;
 use nervix_connector::{BackoffHint, BackoffHintSource};
 use nervix_models::{
-    HttpBodyMode, HttpOrigin, HttpRequestHeaderValue, MessageErrorOperation, RejectedErrorClass,
-    Timestamp,
+    EmitterEntityCapabilities, HttpBodyMode, HttpOrigin, HttpRequestHeaderValue,
+    MessageErrorOperation, RejectedErrorClass, Timestamp,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -1729,6 +1729,35 @@ async fn a_body_that_never_completes_keeps_its_record_within_the_clients_deadlin
         assert!(text.starts_with(described), "{text}");
         assert_eq!(failure.downcast_ref::<ExternalErrorCode>(), None);
     }
+}
+
+/// The emitter counts exactly the buffers its entity declares as measured, so a memory report shows
+/// each of them by itself.
+#[nervix_primitives::test]
+async fn the_emitter_counts_the_buffers_its_entity_declares_as_measured() {
+    let dns = DnsResolver::load(
+        nervix_dns::DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
+    .await
+    .assured("the host resolver configuration loads in tests");
+    let host = nervix_connector_fake::FakeEmitterHost::on(Executor::default()).with_dns(dns);
+    let _emitter = HttpRequestEmitter::prepare(
+        HttpRequestEmitterConfig {
+            config: vec![ClientConfigEntry {
+                key: "timeout_ms".to_string(),
+                value: "10000".to_string(),
+            }],
+            head: post_to("http://127.0.0.1:9", "/events"),
+            responses: body_rules(),
+            header_limits: HttpHeaderLimits::default(),
+        },
+        host.host(),
+    )
+    .assured("the client declares its deadline");
+    let counted: BTreeSet<_> = host.observations().counted_buffers.into_keys().collect();
+    let entity = EmitterEntityCapabilities::of(HttpRequestEmitter::KIND);
+    assert_eq!(counted, entity.bounds.measured_buffers());
 }
 
 /// What the emitter holds of a body is counted on its held-memory line from the first bytes until

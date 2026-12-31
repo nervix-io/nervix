@@ -458,34 +458,6 @@ impl TransactionCommitPlanRecords {
         Ok(())
     }
 
-    pub(crate) fn matches_admission(&self, plan: &TransactionCommitAdmissionPlan) -> bool {
-        let decision = plan.decision();
-        let transaction_id = &decision.preview.transaction_id;
-        let header = TransactionCommitPlanRecordHeader {
-            preview: decision.preview.clone(),
-            step_count: decision.steps.len(),
-            eligibility: plan.eligibility().clone(),
-        };
-        if self.headers.get(transaction_id) != Some(&header)
-            || decision.steps.len() != plan.reads().len()
-        {
-            return false;
-        }
-        decision
-            .steps
-            .iter()
-            .zip(plan.reads())
-            .enumerate()
-            .all(|(index, (decision, reads))| {
-                self.steps
-                    .get(&TransactionCommitPlanStepKey::new(transaction_id, index))
-                    == Some(&TransactionCommitPlanRecordStep {
-                        decision: decision.clone(),
-                        reads: reads.clone(),
-                    })
-            })
-    }
-
     pub(crate) fn step(
         &self,
         transaction_id: &str,

@@ -75,7 +75,7 @@ const MANAGEMENT_EVENT_BYTES: ByteUnit = ByteUnit::Kibibyte(68);
 const CREDENTIAL_WORKING_BYTES: ByteUnit = ByteUnit::Byte(64);
 
 /// A reserved transient-memory budget. A class cannot borrow beyond its own ceiling, so a
-/// saturated bulk transfer leaves management and command capacity untouched. Work in motion is not
+/// saturated state-read class leaves management and command capacity available. Work in motion is not
 /// charged to a class: it reserves in the node's total, within Data ([`crate::DataKind`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryClass {
@@ -92,17 +92,6 @@ pub enum MemoryClass {
     /// cached view cannot hold up work in motion. Retention never waits for this pool: a reader
     /// without room keeps only its current uncached read.
     StateReadCache,
-    Bulk,
-    /// The receive window every open bulk stream grants its sender: what the transport may hold
-    /// for that stream before its reader takes it. A stream holds its window from before its
-    /// request leaves until the stream ends, and the chunks its reader takes are charged to `Bulk`.
-    /// Kept apart from `Bulk`, a stream waiting for a window never takes the room an open stream's
-    /// next chunk needs, and an open stream needs nothing more from this class to finish.
-    BulkWindow,
-    /// Retained archive descriptions, restore planning, native conversion and serializer scratch.
-    /// This reservation follows the description until its last reader exits; bounded I/O and
-    /// generation publication use Bulk independently.
-    RestoreMetadata,
     Credentials,
 }
 
@@ -113,9 +102,6 @@ impl MemoryClass {
             Self::Commands => "commands",
             Self::StateRead => "state_read",
             Self::StateReadCache => "state_read_cache",
-            Self::Bulk => "bulk",
-            Self::BulkWindow => "bulk_window",
-            Self::RestoreMetadata => "restore_metadata",
             Self::Credentials => "credentials",
         }
     }
@@ -155,10 +141,7 @@ pub struct MemoryBudgets {
     pub commands: ByteUnit,
     pub state_read: ByteUnit,
     pub state_read_cache: ByteUnit,
-    pub bulk: ByteUnit,
-    /// The receive windows of the bulk streams a node has open at once.
-    pub bulk_window: ByteUnit,
-    pub restore_metadata: ByteUnit,
+
     /// Shared capacity for password operations and mounted credentials files.
     pub credentials: ByteUnit,
 }
@@ -316,9 +299,7 @@ pub(crate) struct ValidatedBudgets {
     pub(crate) commands: u32,
     pub(crate) state_read: u32,
     pub(crate) state_read_cache: u32,
-    pub(crate) bulk: u32,
-    pub(crate) bulk_window: u32,
-    pub(crate) restore_metadata: u32,
+
     pub(crate) credentials: u32,
 }
 
@@ -413,13 +394,11 @@ impl ExecutionConfig {
                 ));
             }
         };
-        // A bulk transfer holds one sealed section and the chunk it is moving at the same time, so
-        // the bulk budget is validated against that pair rather than against the chunk alone.
-        let Some(bulk_required) = self.limits.snapshot_section_operation_bytes() else {
+        if self.limits.snapshot_section_operation_bytes().is_none() {
             return Err(Report::new(
                 ExecutionConfigError::UnaddressableSnapshotSection,
             ));
-        };
+        }
         // A replication batch gathers entries up to one command's worth and then admits the next
         // whole command, so it has to hold that pair. The command budget holds one batch being
         // encoded beside one being decoded.
@@ -523,26 +502,6 @@ impl ExecutionConfig {
                     self.budgets.state_read_cache,
                     "pair of relay operations",
                     relay_required,
-                )?,
-                bulk: permits(
-                    MemoryClass::Bulk.as_str(),
-                    self.budgets.bulk,
-                    "sealed snapshot section beside one body chunk",
-                    bulk_required,
-                )?,
-                // The window each bulk stream backs is the transport's setting, so the transport
-                // checks that this budget holds one when it binds.
-                bulk_window: permits(
-                    MemoryClass::BulkWindow.as_str(),
-                    self.budgets.bulk_window,
-                    "bulk stream receive window",
-                    1,
-                )?,
-                restore_metadata: permits(
-                    MemoryClass::RestoreMetadata.as_str(),
-                    self.budgets.restore_metadata,
-                    "retained archive metadata",
-                    1,
                 )?,
                 credentials: permits(
                     MemoryClass::Credentials.as_str(),

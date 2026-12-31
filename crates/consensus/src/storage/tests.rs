@@ -8,8 +8,10 @@ mod licensing_tests;
 mod local_database_tests;
 mod log_read_charge_tests;
 mod management_working_set_tests;
+mod password_credentials_tests;
 mod placement_tests;
 mod schedule_record_tests;
+mod wasm_state_generation_tests;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,8 +24,8 @@ use nervix_models::{
     AckMode, BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
     CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState,
     DomainStatus, DomainWrites, Model, NodeParametrization, NodeSchedule, PasswordCredential,
-    PasswordIterations, ProcessorInputs, ProcessorOutputs, RelayName, ResourceName,
-    ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey, ScheduledDomain, SchemaFingerprint,
+    ProcessorInputs, ProcessorOutputs, RelayName, ResourceName, ResourceNodeState,
+    ResourceNodeStatus, ResourceReplicaKey, ScheduledDomain, SchemaFingerprint,
     WasmProcessorLimits, WasmProcessorName, WasmStateGeneration,
 };
 use openraft::{
@@ -40,66 +42,6 @@ use crate::{
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-#[nervix_primitives::test]
-async fn password_work_and_complete_credentials_survive_recovery() -> TestResult {
-    let mut harness = Harness::new().await?;
-    let parameters = nervix_models::ClusterParameterValues::resolve(
-        nervix_models::ClusterParameterSeedValues {
-            password_iterations: Some(PasswordIterations::MINIMUM),
-            ..Default::default()
-        },
-    )?;
-    harness
-        .apply(
-            1,
-            ConsensusCommand::SeedClusterParameters {
-                values: Box::new(parameters),
-            },
-        )
-        .await?;
-    let mut expected = BTreeMap::new();
-    for (index, name, iterations, seed) in [(2, "first", 1000, 1), (3, "second", 2000, 2)] {
-        let user = crate::UserRecord {
-            labels: nervix_models::EntityLabels::default(),
-            name: nervix_models::UserName::parse(name)?,
-            password_credential: PasswordCredential::from_parts(
-                iterations, [seed; 16], [seed; 64],
-            )?,
-        };
-        expected.insert(user.name.clone(), user.clone());
-        harness
-            .apply(
-                index,
-                ConsensusCommand::CreateUser {
-                    user: Box::new(user),
-                },
-            )
-            .await?;
-    }
-    let unchanged = crate::UserRecord {
-        labels: nervix_models::EntityLabels::default(),
-        name: nervix_models::UserName::parse("first")?,
-        password_credential: PasswordCredential::from_parts(3000, [3; 16], [3; 64])?,
-    };
-    harness
-        .apply(
-            4,
-            ConsensusCommand::CreateUser {
-                user: Box::new(unchanged),
-            },
-        )
-        .await?;
-    let harness = harness.reopen().await?;
-    let state = harness.store.inner.state();
-    assert_eq!(state.password_work.map(|cost| cost.get().get()), Some(2000));
-    assert_eq!(BTreeMap::from(&state.users), expected);
-    assert_eq!(
-        state.parameters.map(|record| record.values),
-        Some(parameters)
-    );
-    Ok(())
-}
 
 #[nervix_primitives::test]
 async fn restore_installation_authority_and_start_gate_survive_restart() -> TestResult {
@@ -519,164 +461,6 @@ async fn node_admission_fence_recovers_after_reopen() -> TestResult {
             .get(identity.node_id()),
         Some(&identity.incarnation())
     );
-    Ok(())
-}
-
-/// A WASM processor's guest-state generations are committed control-plane state. The transitions a
-/// domain mutation publishes, for one branch and then for every branch, are exactly what the
-/// store recovers after a restart, and a publication that does not hold the domain mutation lease
-/// changes neither the stored generations nor anything else.
-#[nervix_primitives::test]
-async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutation_lease()
--> TestResult {
-    let mut harness = Harness::with_committed_parameters().await?;
-    let domain = Harness::domain("tenant");
-    let processor = NodeSchedule::new(
-        Model::WasmProcessor(CreateWasmProcessor {
-            labels: Default::default(),
-            name: WasmProcessorName::parse("guest")?,
-            from: ProcessorInputs::single(RelayName::parse("input")?),
-            output_routes: ProcessorOutputs::single(RelayName::parse("output")?),
-            parametrized_by: NodeParametrization::unparametrized(),
-            resource: ResourceName::parse("guest_bundle")?,
-            resource_version: 1,
-            file: "processors/guest.wasm".to_string(),
-            limits: WasmProcessorLimits {
-                max_fuel: NonZeroU64::MIN,
-                max_memory_bytes: NonZeroU64::MIN,
-                max_table_elements: 4_096,
-            },
-            error_arms: nervix_models::ErrorArms::NONE,
-            rejected_state_policy: Default::default(),
-            mode: AckMode::Attached,
-            filter_where: None,
-            materialized_state: Vec::new(),
-        }),
-        SchemaFingerprint::from_digest([1; 32]),
-    );
-    let created = ScheduledDomain::new(domain.id.clone(), [processor.clone()], vec![]);
-    harness
-        .apply(
-            2,
-            ConsensusCommand::PutDomain {
-                domain: Box::new(domain.clone()),
-                mutation: None,
-            },
-        )
-        .await?;
-    let creation = harness.schedule_change(&domain.id, Some(&created));
-    harness
-        .apply(
-            3,
-            ConsensusCommand::ChangeDomainSchedule {
-                tenure: None,
-                change: creation,
-                mutation: None,
-            },
-        )
-        .await?;
-    let owner = nervix_models::UserName::parse("operator")?;
-    let reference = Harness::command_reference(1);
-    harness
-        .apply(
-            4,
-            ConsensusCommand::AdmitCommandExecution {
-                execution: Box::new(crate::CommandExecution::applying(
-                    reference.clone(),
-                    owner.clone(),
-                    Some(domain.id.clone()),
-                    [7; 32],
-                    nervix_models::Timestamp::from_unix_nanos(1_700_000_010_000_000_000),
-                    crate::CommandExecutionEffect::CreateUser {
-                        labels: nervix_models::EntityLabels::default(),
-                        if_not_exists: false,
-                        name: owner,
-                        password_credential: PasswordCredential::from_parts(
-                            210000, [51; 16], [51; 64],
-                        )
-                        .assured("the fixed credential has a bounded iteration count"),
-                    },
-                )),
-                mutation_domains: BTreeSet::from([domain.id.clone()]),
-                policy: Harness::command_policy(),
-            },
-        )
-        .await?;
-    let lease = {
-        let state = harness.store.inner.state();
-        let Some(execution) = state.command_executions.get(&reference) else {
-            return Err("the admitted command must be recorded".into());
-        };
-        let Some(lease) = execution.domain_mutation(&domain.id) else {
-            return Err("the admitted command must own the domain mutation".into());
-        };
-        lease.clone()
-    };
-
-    let branch = BranchKeyFingerprint::new([3; 32]);
-    let mut transitioned = processor;
-    transitioned
-        .placement
-        .begin_wasm_branch_state_generation(branch, None);
-    let branch_schedule = ScheduledDomain::new(domain.id.clone(), [transitioned.clone()], vec![]);
-    transitioned.placement.begin_wasm_state_generation();
-    let every_branch_schedule =
-        ScheduledDomain::new(domain.id.clone(), [transitioned.clone()], vec![]);
-    let branch_transition = harness.schedule_change(&domain.id, Some(&branch_schedule));
-    harness
-        .apply(
-            5,
-            ConsensusCommand::ChangeDomainSchedule {
-                tenure: None,
-                change: branch_transition,
-                mutation: Some(Box::new(lease.clone())),
-            },
-        )
-        .await?;
-    let rejected_transition = harness.schedule_change(&domain.id, Some(&every_branch_schedule));
-    harness
-        .apply(
-            6,
-            ConsensusCommand::ChangeDomainSchedule {
-                tenure: None,
-                change: rejected_transition,
-                mutation: None,
-            },
-        )
-        .await?;
-    assert_eq!(
-        harness.store.inner.state().schedule.scheduled(&domain.id),
-        Some(branch_schedule),
-        "a generation transition published without the domain mutation lease must not apply"
-    );
-    let every_branch_transition = harness.schedule_change(&domain.id, Some(&every_branch_schedule));
-    harness
-        .apply(
-            7,
-            ConsensusCommand::ChangeDomainSchedule {
-                tenure: None,
-                change: every_branch_transition,
-                mutation: Some(Box::new(lease)),
-            },
-        )
-        .await?;
-
-    let harness = harness.reopen().await?;
-    let recovered = harness.store.inner.state();
-    let recovered_schedule = recovered
-        .schedule
-        .scheduled(&domain.id)
-        .ok_or("the committed schedule must recover")?;
-    assert_eq!(recovered_schedule, every_branch_schedule);
-    let Some(recovered_processor) = recovered_schedule.nodes().next() else {
-        return Err("the recovered schedule must carry the WASM processor".into());
-    };
-    let Some(generations) = recovered_processor.placement.wasm_state_generations() else {
-        return Err("the recovered WASM processor must carry its generations".into());
-    };
-    let third = WasmStateGeneration::try_from(3)?;
-    assert_eq!(generations.of_branch(None), third);
-    assert_eq!(generations.of_branch(Some(&branch)), third);
     Ok(())
 }
 
@@ -1278,8 +1062,8 @@ async fn a_busy_consensus_storage_worker_holds_an_append_back_instead_of_failing
 async fn commands_progress_independently_of_a_waiting_bulk_working_set() -> TestResult {
     let executor = Executor::default();
     let admission = WorkingSetAdmission::new(&executor)?;
-    let held = admission.admit(&executor, StorageCharge::Bulk).await?;
-    let waiting = admission.admit(&executor, StorageCharge::Bulk);
+    let held = admission.admit(&executor, StorageCharge::Snapshot).await?;
+    let waiting = admission.admit(&executor, StorageCharge::Snapshot);
     let mut waiting = std::pin::pin!(waiting);
     assert!(waiting.as_mut().now_or_never().is_none());
     let commands = admission
@@ -1290,7 +1074,7 @@ async fn commands_progress_independently_of_a_waiting_bulk_working_set() -> Test
     drop(held);
     drop(waiting.await?);
     assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
     Ok(())
 }
 
@@ -1298,18 +1082,18 @@ async fn commands_progress_independently_of_a_waiting_bulk_working_set() -> Test
 async fn a_bulk_working_set_waiter_leaves_room_for_snapshot_progress() -> TestResult {
     let executor = Executor::default();
     let admission = WorkingSetAdmission::new(&executor)?;
-    let held = admission.admit(&executor, StorageCharge::Bulk).await?;
-    let waiting = admission.admit(&executor, StorageCharge::Bulk);
+    let held = admission.admit(&executor, StorageCharge::Snapshot).await?;
+    let waiting = admission.admit(&executor, StorageCharge::Snapshot);
     let mut waiting = std::pin::pin!(waiting);
     assert!(waiting.as_mut().now_or_never().is_none());
     let progress = executor
-        .try_reserve(MemoryClass::Bulk, 4096)
+        .try_reserve(nervix_execution::DataKind::Quiesce, 4096)
         .assured("a waiting storage working set leaves room for a snapshot chunk");
     drop(progress);
     drop(held);
     let next = waiting.await?;
     drop(next);
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(executor.reserved(nervix_execution::DataKind::Quiesce), 0);
     Ok(())
 }
 
@@ -1663,6 +1447,7 @@ async fn snapshots_recover_state_and_snapshot_metadata_atomically() -> TestResul
         name: nervix_models::UserName::parse("operator")?,
         password_credential: PasswordCredential::from_parts(1000, [11; 16], [17; 64])?,
         labels: labels.clone(),
+        status: nervix_models::UserAccessStatus::Enabled,
     };
     let commands = [
         ConsensusCommand::SeedClusterParameters {
@@ -1872,9 +1657,9 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
         ..OperationLimits::default()
     };
     let executor = Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            bulk: ByteUnit::Kibibyte(320),
-            ..MemoryBudgets::default()
+        data: nervix_execution::DataLimits {
+            quiesce_extra: ByteUnit::Kibibyte(320),
+            ..ExecutionConfig::default().data
         },
         limits,
         ..ExecutionConfig::default()
@@ -1882,7 +1667,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
     let section_working_bytes = limits
         .snapshot_section_working_bytes()
         .ok_or("the fixture's snapshot working set must fit in u64")?;
-    let bulk_capacity = executor.snapshot().bulk_memory.capacity_bytes;
+    let bulk_capacity = executor.data_limits().quiesce_extra.as_u64();
     let mut source = Harness::with_executor(executor.clone()).await?;
     for index in 1..=RECORDS {
         source
@@ -1918,7 +1703,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
     .await
     .map_err(|_| "snapshot build did not reach its first storage boundary within 10 seconds")??;
     assert_eq!(
-        executor.snapshot().bulk_memory.reserved_bytes,
+        executor.data_memory().total_bytes,
         section_working_bytes,
         "one section write must hold exactly its configured working set"
     );
@@ -2020,7 +1805,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
         concurrent_log_bytes,
         "entries appended while the generation seals must count toward the next snapshot"
     );
-    assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
     Ok(())
 }
 
@@ -2524,6 +2309,7 @@ async fn reclaimed_command_retry_fence_survives_snapshot_installation() -> TestR
                     restore: None,
                     drop_report: None,
                     stop_report: None,
+                    memory_warnings: None,
                 }),
             },
         )

@@ -614,15 +614,14 @@ Feature: State reads in key order
       | 1            |
       | 3            |
 
-  # An owner whose memory others hold cannot look at a row. It cannot even read what another node asks
-  # of it, and a node whose own memory others hold cannot ask. The reply ends at the time limit of the
-  # read all the same and says where to go on, and the read goes on once there is memory again.
-  Scenario Outline: A state read that finds no memory ends its reply in time and goes on later on <cluster_size> nodes
+  # The request and its reply still need Commands room to cross the interconnect. The reader
+  # keeps its position when either node holds its request up until the deadline.
+  Scenario: A remote state read whose request has no room returns a continuation
     Given node-1 starts with state-inspection-read-timeout = 2s
     And node-2 starts with state-inspection-read-timeout = 2s
     And node-3 starts with state-inspection-read-timeout = 2s
     And runtime replication is configured with replica count 0 and snapshot interval "1h"
-    And a <cluster_size> node nervix cluster is started
+    And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -640,7 +639,11 @@ Feature: State reads in key order
         FLUSH IMMEDIATE;
       START;
       """
-    When http payload is posted to node "node-1" with host "read-without-memory-{{test_id}}.example.com" path "/events"
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY events ONTO NODE node-1 IGNORE PREFERENCES;
+      """
+    And http payload is posted to node "node-1" with host "read-without-memory-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","seq":1}
       """
@@ -649,33 +652,28 @@ Feature: State reads in key order
       {"tenant":"acme","seq":2}
       """
     Then within "30s" a client of every node sees relay "events" hold 2 materialized rows
-    When bulk memory on the owner of the last read relay keeps only "1" bytes free
-    Then within "60s" the reply to this state read ends without a row on every node and can go on
+    When commands memory on node "node-1" keeps only "1" bytes free
+    Then within "60s" the reply to this state read ends without a row on every reader away from "node-1" and can go on
       """
       SHOW RELAY events MATERIALIZED STATE record LIMIT 10
       """
-    When bulk memory on every node is released
+    When commands memory on every node is released
     Then within "60s" each of those reads goes on and returns the rows of these branches in this order
       """
       {"tenant":"acme"}
       {"tenant":"beta"}
       """
-    When bulk memory on every node keeps only "1" bytes free
-    Then within "60s" the reply to this state read ends without a row on every node and can go on
+    When commands memory on every node keeps only "1" bytes free
+    Then within "60s" the reply to this state read ends without a row on every reader away from "node-1" and can go on
       """
       SHOW RELAY events MATERIALIZED STATE record LIMIT 10
       """
-    When bulk memory on every node is released
+    When commands memory on every node is released
     Then within "60s" each of those reads goes on and returns the rows of these branches in this order
       """
       {"tenant":"acme"}
       {"tenant":"beta"}
       """
-
-    Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
 
   # A reply asks one partition after the other, so a partition can move to another node before the
   # reply comes to it. The former owner may know of the move earlier than the node that puts the reply

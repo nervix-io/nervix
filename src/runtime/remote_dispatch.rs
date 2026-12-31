@@ -31,9 +31,7 @@ use nervix_interconnect::{
 
 use super::{
     relay_batch_delivery::{BatchDelivery, DeliveryEnd},
-    relay_boundary::{
-        RelayDeliveryChannel, SubscriptionChannels, UnusedRelayPosition, payload_branch,
-    },
+    relay_boundary::{RelayDeliveryChannel, SubscribedNodes, UnusedRelayPosition, payload_branch},
     relay_delivery_charge::{DeliveryCourse, OutboundQuestion, PreparationStep},
     relay_held_messages::RelayHeldMessages,
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
@@ -393,6 +391,8 @@ pub(super) struct RemoteAckWatch {
     pub(super) completion: AckCompletion,
     pub(super) registration: RemoteAckRegistration,
     pub(super) registrar: RegistrarPresence,
+    /// Last `parked` flag reported to the registrar (new registrations start unparked).
+    pub(super) last_parked: bool,
 }
 
 /// What one look at a receiver's acknowledgement watch sends to its registrar.
@@ -418,17 +418,20 @@ impl RemoteAckWatch {
                 Instant::now(),
                 timing.remote_relay_total_timeout,
             ),
+            last_parked: false,
         }
     }
 
     /// What the watch sends after its root reported `progress` since the last look, when the
-    /// live view shows `live` for the registrar's node and membership `keeps_node` or no longer
-    /// lists it, at `now`.
+    /// live view shows `live` for the registrar's node, membership `keeps_node` or no longer
+    /// lists it, and `domain_stopped` says whether the delivery's domain generation has stopped on
+    /// this node, at `now`.
     pub(super) fn next_report(
         &mut self,
         progress: Option<AckProgress>,
         live: Option<ClusterNodeIncarnation>,
         keeps_node: bool,
+        domain_stopped: bool,
         now: Instant,
     ) -> RemoteAckWatchReport {
         let look = self.registrar.look(
@@ -442,6 +445,10 @@ impl RemoteAckWatch {
         }
         let outcome = match progress {
             Some(AckProgress::Complete(AckOutcome::Ack)) => RemoteAckOutcome::Ack,
+            Some(AckProgress::Complete(AckOutcome::Stopped)) => RemoteAckOutcome::Stopped,
+            Some(AckProgress::Complete(AckOutcome::NoAck(_))) if domain_stopped => {
+                RemoteAckOutcome::Stopped
+            }
             Some(AckProgress::Complete(AckOutcome::NoAck(error))) => RemoteAckOutcome::NoAck(error),
             Some(AckProgress::Alive) | None => remote_ack_progress(&self.completion),
         };
@@ -790,6 +797,27 @@ impl RemoteDispatcher {
         M: nervix_interconnect::InterconnectStreamRequest,
     {
         self.interconnect.request_stream(node_id, message).await
+    }
+
+    /// Opens a stream with the reader's buffer admitted alongside its receive window.
+    pub(super) async fn request_stream_with_buffer<M>(
+        &self,
+        node_id: &ClusterNodeName,
+        message: M,
+        buffer_bytes: u64,
+    ) -> error_stack::Result<
+        (
+            nervix_interconnect::IncomingByteStream,
+            nervix_execution::Reservation,
+        ),
+        nervix_interconnect::RequestError,
+    >
+    where
+        M: nervix_interconnect::InterconnectStreamRequest,
+    {
+        self.interconnect
+            .request_stream_with_buffer(node_id, message, buffer_bytes)
+            .await
     }
 
     /// Send `payload` to `node_id` and wait for its runtime admission there, and return the
@@ -1508,8 +1536,8 @@ impl RemoteDispatcher {
         StdArc::clone(&self.cluster.subscription_interest_index())
     }
 
-    /// Hands `batch`, which answers nothing and keeps no branch alive, to every node that
-    /// `channels` lead to for its sessions.
+    /// Hands `batch`, which answers nothing and keeps no branch alive, to every node that the
+    /// channels of `nodes` lead to for its sessions.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1522,13 +1550,14 @@ impl RemoteDispatcher {
     )]
     pub(super) async fn dispatch_subscription_fanout(
         &self,
-        channels: &SubscriptionChannels,
-        domain: &DomainName,
-        relay: &RelayName,
+        nodes: &SubscribedNodes<'_>,
         unit: Unit,
         batch: &RelayRecordBatch,
         excluded_nodes: &BTreeSet<ClusterNodeName>,
     ) {
+        let domain = nodes.domain;
+        let relay = nodes.relay;
+        let channels = &nodes.channels;
         let local_node_id = self.local_node_id();
         // One encode for the whole fanout. Every interested node carries this same allocation,
         // and the first one serializes it inside its own outbound slot: the slot is what orders
@@ -1553,7 +1582,7 @@ impl RemoteDispatcher {
             let deadline = self.delivery_deadline(timing);
             let course = DeliveryCourse {
                 node: node_id,
-                channel: RelayDeliveryChannel::new(&outbound_slot, None, self.executor()),
+                channel: RelayDeliveryChannel::new(&outbound_slot, None, nodes.executor),
                 deadline,
                 timing,
                 parts_memory: None,
@@ -2294,9 +2323,11 @@ impl Runtime {
     /// The grant the body arrived under charged room to decode it. Once it is decoded, the body's
     /// charge keeps the body and the decoded columns, which the runtime holds until it has taken
     /// the batch in, and returns the decode room they did not need, so a delivery waiting for its
-    /// relay's buffer holds no more memory in the node's total than its data.
+    /// relay's buffer holds no more memory in the node's total than its data. The decoding runs
+    /// through `executor`, which counts for the relay the delivery reached.
     async fn decode_remote_rows(
         &self,
+        executor: &Executor,
         schema: &CompiledSchema,
         remote: &mut RelayPayload,
     ) -> error_stack::Result<DecodedRemoteRows, RemoteRelayDecodeError> {
@@ -2314,7 +2345,7 @@ impl Runtime {
             None => self.executor().limits().relay_decoded_bytes.as_u64(),
         };
         let batch = schema
-            .decode_arrow_body(self.executor(), &mut remote.batch_ipc, decoded_limit)
+            .decode_arrow_body(executor, &mut remote.batch_ipc, decoded_limit)
             .await
             .change_context(RemoteRelayDecodeError::Body)?;
         remote
@@ -2433,6 +2464,11 @@ impl Runtime {
         else {
             return Ok(());
         };
+        // The delivery reached its relay: its body, the rows it decodes into and the watches of
+        // those rows count for the relay from here on. Until now they counted for the node alone.
+        let executor = services.executor_for_relay(self.executor());
+        remote.batch_ipc = remote.batch_ipc.counted_for(&executor);
+        let ack_watches = ack_watches.map(|watches| watches.counted_for(&executor));
         let dispatcher = self.inner.remote_dispatcher.load_full();
         if let Some(dispatcher) = &dispatcher
             && ack_watches.is_some()
@@ -2446,7 +2482,7 @@ impl Runtime {
         }
         let row_decode = trace_relay_admission_step(
             "relay row decode",
-            self.decode_remote_rows(&schema, &mut remote),
+            self.decode_remote_rows(&executor, &schema, &mut remote),
         )
         .await;
         let decoded = match row_decode {
@@ -2562,6 +2598,7 @@ impl Runtime {
                 .assured("a grant charges the watches of every row its delivery registers");
             self.spawn_remote_ack_watchers(
                 remote.domain.clone(),
+                services.domain_clock.clone(),
                 dispatcher,
                 watches,
                 charge,
@@ -2598,7 +2635,7 @@ impl Runtime {
                     &remote.relay,
                     &services,
                     &batch,
-                    self.executor(),
+                    &executor,
                     OwnerEntry::Accepted,
                 ),
             )
@@ -2649,7 +2686,12 @@ impl Runtime {
             );
             return Err(error);
         }
-        let decoded = match self.decode_remote_rows(&schema, &mut remote).await {
+        let executor = services.executor_for_relay(self.executor());
+        remote.batch_ipc = remote.batch_ipc.counted_for(&executor);
+        let decoded = match self
+            .decode_remote_rows(&executor, &schema, &mut remote)
+            .await
+        {
             Ok(decoded) => decoded,
             Err(report) => {
                 return Err(report.change_context(RuntimeError::decode_remote_relay(
@@ -2761,6 +2803,9 @@ impl Runtime {
                 .inner
                 .remote_dispatch
                 .progress_ack(ack_id, sequence, parked),
+            RemoteAckOutcome::DeliveryAlive => {
+                self.inner.remote_dispatch.report_delivery_alive(ack_id)
+            }
             RemoteAckOutcome::Ack => self
                 .inner
                 .remote_dispatch
@@ -2769,6 +2814,10 @@ impl Runtime {
                 .inner
                 .remote_dispatch
                 .resolve_ack(ack_id, AckOutcome::NoAck(error)),
+            RemoteAckOutcome::Stopped => self
+                .inner
+                .remote_dispatch
+                .resolve_ack(ack_id, AckOutcome::Stopped),
         };
         if !found {
             debug!(
@@ -2783,6 +2832,7 @@ impl Runtime {
     pub(super) fn spawn_remote_ack_watchers(
         &self,
         domain: DomainName,
+        domain_clock: Option<DomainClock>,
         dispatcher: StdArc<RemoteDispatcher>,
         watches: Vec<RemoteAckWatch>,
         charge: RemoteAckWatchCharge,
@@ -2790,6 +2840,7 @@ impl Runtime {
     ) {
         let watcher = RemoteAckWatcher {
             domain,
+            domain_clock,
             dispatcher,
             timing,
         };

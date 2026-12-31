@@ -17,7 +17,16 @@ use cucumber::{then, when};
 use futures_util::{SinkExt, StreamExt};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{net::TcpStream, time::timeout};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{
+        Message,
+        protocol::frame::{
+            Frame,
+            coding::{Data, OpCode},
+        },
+    },
+};
 
 use crate::{ScenarioWorld, docstring, expand_placeholders};
 
@@ -62,6 +71,42 @@ async fn send_to(world: &mut ScenarioWorld, name: String, #[step] step: &cucumbe
         .send(Message::Text(payload))
         .await
         .assured("the endpoint connection remains open until intake");
+}
+
+#[when(
+    expr = "endpoint websocket {string} sends the {word} text fragment with {int} padding bytes"
+)]
+async fn send_text_fragment(
+    world: &mut ScenarioWorld,
+    name: String,
+    fragment: String,
+    padding: usize,
+    #[step] step: &cucumber::gherkin::Step,
+) {
+    let (opcode, is_final) = match fragment.as_str() {
+        "first" => (Data::Text, false),
+        "final" => (Data::Continue, true),
+        _ => panic!("the fragment must be first or final, received {fragment:?}"),
+    };
+    let mut payload = expand_placeholders(world, docstring(step)).into_bytes();
+    if is_final {
+        payload.extend(std::iter::repeat_n(b' ', padding));
+    } else {
+        let mut leading = vec![b' '; padding];
+        leading.append(&mut payload);
+        payload = leading;
+    }
+    world
+        .endpoint_websockets
+        .get_mut(&name)
+        .assured("the scenario opened its endpoint websocket")
+        .send(Message::Frame(Frame::message(
+            payload,
+            OpCode::Data(opcode),
+            is_final,
+        )))
+        .await
+        .assured("the WebSocket transport accepts the fragment");
 }
 
 #[then("the endpoint websocket closes with retry code 1013")]

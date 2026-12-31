@@ -102,7 +102,7 @@ Feature: Ingestor read interactions
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT receiver_api CONFIG {
-        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.api}}/poll', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM receiver_api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec

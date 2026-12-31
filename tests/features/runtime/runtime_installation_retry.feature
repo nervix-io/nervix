@@ -28,13 +28,13 @@ Feature: Committed runtime installation recovers without another configuration c
       CREATE RELAY retry_events SCHEMA retry_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT retry_listener
         CONFIG {
-          'protocol' = 'udp',
-          'addr' = '{{syslog_ingest_addr}}'
+          protocol = 'udp',
+          addr = '{{syslog_ingest_addr}}'
         };
       CREATE SYSLOG CLIENT retry_forwarder
         CONFIG {
-          'protocol' = 'udp',
-          'addr' = '{{syslog_emit_addr}}'
+          protocol = 'udp',
+          addr = '{{syslog_emit_addr}}'
         };
       CREATE SYSLOG LISTENER INGESTOR retry_intake
         FROM retry_listener MODE NO ACK

@@ -25,8 +25,8 @@ Feature: Physical infrastructure deadlines under domain pacing
       CREATE RELAY physical_poll_records SCHEMA physical_poll_record UNPARAMETRIZED;
       CREATE HTTP CLIENT physical_poll_source
         CONFIG {
-          'endpoint' = '{{mock_http_addr}}/clock-source/{{test_id}}?delay_ms=10000',
-          'timeout_ms' = 30000
+          endpoint = '{{mock_http_addr}}/clock-source/{{test_id}}?delay_ms=10000',
+          timeout_ms = 30000
         };
       CREATE HTTP REQUEST INGESTOR physical_poll_reader
         FROM physical_poll_source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
@@ -83,8 +83,8 @@ Feature: Physical infrastructure deadlines under domain pacing
         SCHEMA physical_prometheus_sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT physical_prometheus_source
         CONFIG {
-          'addr' = '{{mock_http_addr}}/prometheus-clock-source/{{test_id}}/10000',
-          'timeout_ms' = 30000
+          addr = '{{mock_http_addr}}/prometheus-clock-source/{{test_id}}/10000',
+          timeout_ms = 30000
         };
       CREATE PROMETHEUS QUERY INGESTOR physical_prometheus_reader
         FROM physical_prometheus_source QUERY 'vector(42.5)' EVERY 1s
@@ -131,8 +131,8 @@ Feature: Physical infrastructure deadlines under domain pacing
       CREATE RELAY physical_timeout_records SCHEMA physical_timeout_record UNPARAMETRIZED;
       CREATE HTTP CLIENT physical_timeout_source
         CONFIG {
-          'endpoint' = '{{mock_http_addr}}/clock-source/{{test_id}}?delay_ms=10000',
-          'timeout_ms' = 250
+          endpoint = '{{mock_http_addr}}/clock-source/{{test_id}}?delay_ms=10000',
+          timeout_ms = 250
         };
       CREATE HTTP REQUEST INGESTOR physical_timeout_reader
         FROM physical_timeout_source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s

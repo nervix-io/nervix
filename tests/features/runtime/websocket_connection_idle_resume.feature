@@ -10,7 +10,7 @@ Feature: Outbound WebSocket activity after a delayed payload handoff
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE RELAY received SCHEMA event UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT socket CONFIG {
-        'endpoint' = '{{websocket_peer}}', 'ping_interval_ms' = '1000' {{websocket_idle_config}}
+        endpoint = '{{websocket_peer}}', ping_interval_ms = '1000' {{websocket_idle_config}}
       };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec

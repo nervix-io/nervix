@@ -292,7 +292,9 @@ fn shuttle_a_route_drops_a_branch_when_owner_replacement_races_former_removal() 
             let former_remove = nervix_primitives::task::spawn({
                 let acme_key = acme_key.clone();
                 async move {
-                    former.publish(2, [(acme_key, 1, BranchDecisionKind::Remove)]);
+                    // When `replace_owner` installs the successor first, `former`'s view is
+                    // already given up and ignores stale publications, as in production.
+                    let _ = former.try_publish(2, [(acme_key, 1, BranchDecisionKind::Remove)]);
                 }
             });
             let replace_owner = nervix_primitives::task::spawn({

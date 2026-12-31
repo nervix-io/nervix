@@ -52,9 +52,12 @@ use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
     cluster::ClusterHandle,
     registry::PlannedClusterRevision,
-    runtime::test_fixtures::{
-        domain, install_unpaced_test_domain, named, scheduled_model, start_loopback_member,
-        test_schema,
+    runtime::{
+        UnitCopies,
+        test_fixtures::{
+            domain, install_unpaced_test_domain, named, scheduled_model, start_loopback_member,
+            test_schema,
+        },
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -562,7 +565,11 @@ async fn a_waiting_kafka_commit_ends_once_its_continuing_owner_offers_the_positi
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let replica_task = pair
         .replica_runtime
-        .spawn_kafka_offset_replica_poll_task(&shutdown_tx, replica_state.clone())
+        .spawn_kafka_offset_replica_poll_task(
+            &shutdown_tx,
+            replica_state.clone(),
+            UnitCopies::default(),
+        )
         .assured("replica poll task starts");
 
     // Let initial startup sync complete at (FIRST_HISTORY, 0) so the replica is idle waiting for offers.
@@ -696,7 +703,11 @@ async fn a_replica_ready_again_after_a_later_history_is_offered_the_newest_kafka
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let replica_task = pair
         .replica_runtime
-        .spawn_kafka_offset_replica_poll_task(&shutdown_tx, replica_state.clone())
+        .spawn_kafka_offset_replica_poll_task(
+            &shutdown_tx,
+            replica_state.clone(),
+            UnitCopies::default(),
+        )
         .assured("replica poll task starts");
 
     timeout(PATIENCE, async {
@@ -808,7 +819,11 @@ async fn a_continuing_owner_offers_materialized_relay_rows_again_in_the_later_hi
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let replica_task = pair
         .replica_runtime
-        .spawn_materialized_stream_replica_poll_task(&shutdown_tx, installer.clone())
+        .spawn_materialized_stream_replica_poll_task(
+            &shutdown_tx,
+            installer.clone(),
+            UnitCopies::default(),
+        )
         .assured("replica relay poll task starts");
 
     // Apply and sync one initial row at (FIRST_HISTORY, 1); an empty relay (lsm 0) sends no ack.
@@ -1057,7 +1072,11 @@ async fn a_continuing_owner_offers_metric_totals_again_in_the_later_history() {
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let replica_task = pair
         .replica_runtime
-        .spawn_branch_aggregated_replica_poll_task(&shutdown_tx, replica_totals.clone())
+        .spawn_branch_aggregated_replica_poll_task(
+            &shutdown_tx,
+            replica_totals.clone(),
+            UnitCopies::default(),
+        )
         .assured("replica metrics poll task starts");
 
     // Let initial sync complete at (FIRST_HISTORY, 0) so replica settles waiting for offers.

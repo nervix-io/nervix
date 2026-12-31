@@ -71,6 +71,9 @@ impl Error {
                 jni_str!("io/nervix/client/Nervix$ReopenRequiredException")
             }
             FailureKind::Fatal => jni_str!("io/nervix/client/Nervix$FatalException"),
+            FailureKind::AuthenticationRevoked => {
+                jni_str!("io/nervix/client/Nervix$AuthenticationRevokedException")
+            }
         }
     }
 

@@ -40,8 +40,8 @@ CREATE KAFKA TOPIC INGESTOR moved_order_ingestor
 CREATE HTTP CLIENT moved_order_target
   MAX REQUESTS 1
   CONFIG {
-    'endpoint' = 'http://moved-relay-order-target:8080',
-    'timeout_ms' = '120000'
+    endpoint = 'http://moved-relay-order-target:8080',
+    timeout_ms = '120000'
   };
 
 CREATE HTTP REQUEST EMITTER moved_order_emitter

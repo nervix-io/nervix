@@ -120,11 +120,8 @@ impl AttemptAnswers {
     }
 }
 
-/// What a prepared payload hands the role on every attempt, prepared once and written unchanged.
-pub(super) trait PreparedContent {
-    /// The value one attempt uses for the payload.
-    type Written;
-
+/// What a payload keeps between attempts, and how much of it each attempt copies.
+pub(super) trait RetainedContent {
     /// Content bytes retained for another write, before driver framing or compression.
     #[cfg_attr(
         nervix_lint,
@@ -135,6 +132,26 @@ pub(super) trait PreparedContent {
         )
     )]
     fn prepared_bytes(&self) -> usize;
+
+    /// The bytes one attempt copies of the content and nobody else counts, which the attempt holds
+    /// beside the retained content. Content the attempt shares or only reads copies nothing.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each attempt adds up the lengths of what it copies without allocation or \
+                      synchronization"
+        )
+    )]
+    fn copied_bytes(&self) -> usize {
+        self.prepared_bytes()
+    }
+}
+
+/// What a prepared payload hands the role on every attempt, prepared once and written unchanged.
+pub(super) trait PreparedContent: RetainedContent {
+    /// The value one attempt uses for the payload.
+    type Written;
 
     /// Builds the attempt's value for this payload under its attempt-local `index`, retaining
     /// the original content until the role settles it.
@@ -160,7 +177,7 @@ pub(super) struct PreparedPayload<Content> {
     pub(super) content: Content,
 }
 
-impl<Content: PreparedContent> PreparedPayload<Content> {
+impl<Content: RetainedContent> PreparedPayload<Content> {
     fn observe_retained(&self, work: &mut impl PayloadObservation) {
         work.retained(
             self.members.len().arch_into(),
@@ -186,7 +203,9 @@ impl<Content: PreparedContent> PreparedPayload<Content> {
             .first()
             .assured("a payload is prepared only from a candidate with at least one member")
     }
+}
 
+impl<Content: PreparedContent> PreparedPayload<Content> {
     /// The value one attempt uses for this payload.
     #[cfg_attr(
         nervix_lint,
@@ -237,9 +256,12 @@ pub(super) struct WrittenPayloads<Work> {
     first_members: Vec<MemberPosition>,
     /// This write owns its in-flight contribution through answers, errors and cancellation.
     _in_flight: Option<Work>,
+    /// What the write's records copied from the retained payloads. The copies count until the write
+    /// is answered, because nothing tells the host when a driver gives a record's bytes back.
+    _copied: Option<nervix_execution::HeldBytes>,
 }
 
-impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Content, Work> {
+impl<Content: RetainedContent, Work: PayloadObservation> RetainedPayloads<Content, Work> {
     pub(super) fn with_observations(work: Work) -> Self {
         Self {
             retained: BTreeMap::new(),
@@ -399,15 +421,31 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
         Ok(())
     }
 
-    /// One record for every retained payload, in packing order, each carrying what its payload
-    /// was prepared with.
-    pub(super) fn next_write(&self) -> PreparedWrite<Content::Written, Work> {
-        let mut records = Vec::with_capacity(self.retained.len());
-        let mut first_members = Vec::with_capacity(self.retained.len());
+    /// An attempt of the first `limit` retained payloads, in packing order, each handed on as the
+    /// value `write` builds for it under its attempt-local index.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "a role builds its own value from each retained payload; \
+                                   local callback bodies remain checked")
+    )]
+    pub(super) fn attempt<'a, Written>(
+        &'a self,
+        limit: NonZeroUsize,
+        mut write: impl FnMut(usize, &'a PreparedPayload<Content>) -> Written,
+    ) -> PreparedWrite<Written, Work> {
+        let payloads = self.retained.len().min(limit.get());
+        let mut records = Vec::with_capacity(payloads);
+        let mut first_members = Vec::with_capacity(payloads);
         let mut messages = 0_u64;
-        for (first_member, payload) in &self.retained {
-            records.push(payload.written(records.len()));
+        let mut copied = 0_u64;
+        for (first_member, payload) in self.retained.iter().take(payloads) {
+            records.push(write(records.len(), payload));
             first_members.push(*first_member);
+            copied = copied
+                .checked_add(payload.content.copied_bytes().arch_into())
+                .assured(
+                    "the payloads one write copies are retained in memory, so they fit in u64",
+                );
             messages = messages
                 .checked_add(payload.members.len().arch_into())
                 .assured("one write counts source memberships already retained in memory");
@@ -417,21 +455,15 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
             payloads: WrittenPayloads {
                 first_members,
                 _in_flight: self.in_flight(messages),
+                _copied: self.copied(copied),
             },
         }
     }
 
-    /// An attempt containing the first retained payload alone, for a role settling each answer
-    /// before sending the next payload. Absent when no payload is retained.
-    pub(super) fn next_payload_write(&self) -> Option<PreparedWrite<Content::Written, Work>> {
-        let (first_member, payload) = self.retained.first_key_value()?;
-        Some(PreparedWrite {
-            records: vec![payload.written(0)],
-            payloads: WrittenPayloads {
-                first_members: vec![*first_member],
-                _in_flight: self.in_flight(payload.members.len().arch_into()),
-            },
-        })
+    /// Counts the `bytes` an attempt copied from the retained payloads where the payloads count.
+    fn copied(&self, bytes: u64) -> Option<nervix_execution::HeldBytes> {
+        let retained = self.held.as_ref()?;
+        Some(retained.line().hold(bytes))
     }
 
     /// The contribution of an attempt carrying `messages` source rows.
@@ -553,17 +585,36 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
     }
 }
 
+impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Content, Work> {
+    /// One record for every retained payload, in packing order, each carrying what its payload
+    /// was prepared with.
+    pub(super) fn next_write(&self) -> PreparedWrite<Content::Written, Work> {
+        self.attempt(NonZeroUsize::MAX, |index, payload| payload.written(index))
+    }
+
+    /// An attempt containing the first retained payload alone, for a role settling each answer
+    /// before sending the next payload. Absent when no payload is retained.
+    pub(super) fn next_payload_write(&self) -> Option<PreparedWrite<Content::Written, Work>> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(self.attempt(NonZeroUsize::MIN, |index, payload| payload.written(index)))
+    }
+}
+
 impl<Work> WrittenPayloads<Work> {
     pub(super) fn record_count(&self) -> usize {
         self.first_members.len()
     }
 
     /// A prefix checked and settled while the caller still needs to identify the request that
-    /// ended the write. The original write continues to own its in-flight observation.
+    /// ended the write. The original write continues to own its in-flight observation and to count
+    /// what its records copied.
     pub(super) fn prefix(&self, record: usize) -> Self {
         Self {
             first_members: self.first_members[..record].to_vec(),
             _in_flight: None,
+            _copied: None,
         }
     }
 
@@ -577,7 +628,7 @@ impl<Work> WrittenPayloads<Work> {
 
 impl<Content, Work> RetainedBatchPayloads for RetainedPayloads<Content, Work>
 where
-    Content: PreparedContent + Send,
+    Content: RetainedContent + Send,
     Work: PayloadObservation + Send,
 {
     fn spread_over_members(&self, taken: &mut [bool]) -> bool {

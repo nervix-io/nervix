@@ -74,15 +74,15 @@ Feature: Database emitter batches
       """
 
     Examples:
-      | cluster_size | connector_body | tags_type     | second_tags      | fifth_tags | client                                                                                                                                   | target        | emitter_kind       | lost_in_flight           |
-      | 1            | ClickHouse     | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | ON LOST IN FLIGHT RESEND |
-      | 3            | ClickHouse     | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | ON LOST IN FLIGHT RESEND |
-      | 1            | Postgres       | VEC<VEC<I64>> | [[2,22],[20,21]] | [[5],[50]] | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     |                          |
-      | 3            | Postgres       | VEC<VEC<I64>> | [[2,22],[20,21]] | [[5],[50]] | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     |                          |
-      | 1            | MySQL          | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        |                          |
-      | 3            | MySQL          | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        |                          |
-      | 1            | MongoDB        | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION |                          |
-      | 3            | MongoDB        | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION |                          |
+      | cluster_size | connector_body | tags_type     | second_tags      | fifth_tags | client                                                                                                                           | target        | emitter_kind       | lost_in_flight           |
+      | 1            | ClickHouse     | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE CLICKHOUSE CLIENT db CONFIG { addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | ON LOST IN FLIGHT RESEND |
+      | 3            | ClickHouse     | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE CLICKHOUSE CLIENT db CONFIG { addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | ON LOST IN FLIGHT RESEND |
+      | 1            | Postgres       | VEC<VEC<I64>> | [[2,22],[20,21]] | [[5],[50]] | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };                                           | db TABLE      | POSTGRES TABLE     |                          |
+      | 3            | Postgres       | VEC<VEC<I64>> | [[2,22],[20,21]] | [[5],[50]] | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };                                           | db TABLE      | POSTGRES TABLE     |                          |
+      | 1            | MySQL          | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };                                                 | db TABLE      | MYSQL TABLE        |                          |
+      | 3            | MySQL          | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };                                                 | db TABLE      | MYSQL TABLE        |                          |
+      | 1            | MongoDB        | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' };                        | db COLLECTION | MONGODB COLLECTION |                          |
+      | 3            | MongoDB        | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' };                        | db COLLECTION | MONGODB COLLECTION |                          |
 
   @emitter_batch_databases @database_batch_size @emitter_payload_observations
   Scenario Outline: MAX SIZE bounds the exact bytes of every <connector_body> write
@@ -172,15 +172,15 @@ Feature: Database emitter batches
       """
 
     Examples:
-      | cluster_size | connector_body | three_rows | one_byte_less | client                                                                                                                                   | target        | emitter_kind       | container                         | lost_in_flight           |
-      | 1            | ClickHouse     | 59B        | 58B           | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | RowBinaryWithNamesAndTypes insert | ON LOST IN FLIGHT RESEND |
-      | 3            | ClickHouse     | 59B        | 58B           | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | RowBinaryWithNamesAndTypes insert | ON LOST IN FLIGHT RESEND |
-      | 1            | Postgres       | 1036B      | 1035B         | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | binary-array insert               |                          |
-      | 3            | Postgres       | 1036B      | 1035B         | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | binary-array insert               |                          |
-      | 1            | MySQL          | 137B       | 136B          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | parameterized insert              |                          |
-      | 3            | MySQL          | 137B       | 136B          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | parameterized insert              |                          |
-      | 1            | MongoDB        | 147B       | 146B          | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | BSON bulk write                   |                          |
-      | 3            | MongoDB        | 147B       | 146B          | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | BSON bulk write                   |                          |
+      | cluster_size | connector_body | three_rows | one_byte_less | client                                                                                                                           | target        | emitter_kind       | container                         | lost_in_flight           |
+      | 1            | ClickHouse     | 59B        | 58B           | CREATE CLICKHOUSE CLIENT db CONFIG { addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | RowBinaryWithNamesAndTypes insert | ON LOST IN FLIGHT RESEND |
+      | 3            | ClickHouse     | 59B        | 58B           | CREATE CLICKHOUSE CLIENT db CONFIG { addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | RowBinaryWithNamesAndTypes insert | ON LOST IN FLIGHT RESEND |
+      | 1            | Postgres       | 1036B      | 1035B         | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };                                           | db TABLE      | POSTGRES TABLE     | binary-array insert               |                          |
+      | 3            | Postgres       | 1036B      | 1035B         | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };                                           | db TABLE      | POSTGRES TABLE     | binary-array insert               |                          |
+      | 1            | MySQL          | 137B       | 136B          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };                                                 | db TABLE      | MYSQL TABLE        | parameterized insert              |                          |
+      | 3            | MySQL          | 137B       | 136B          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };                                                 | db TABLE      | MYSQL TABLE        | parameterized insert              |                          |
+      | 1            | MongoDB        | 147B       | 146B          | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' };                        | db COLLECTION | MONGODB COLLECTION | BSON bulk write                   |                          |
+      | 3            | MongoDB        | 147B       | 146B          | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' };                        | db COLLECTION | MONGODB COLLECTION | BSON bulk write                   |                          |
 
   @emitter_batch_databases @database_batch_rejections @emitter_outcomes
   Scenario Outline: Rows <connector_body> or MAX SIZE rejects reach the error arms and the rest of their batch is written
@@ -273,20 +273,20 @@ Feature: Database emitter batches
       """
 
     Examples:
-      | cluster_size | connector_body | max_size | client                                                                                                                                   | target        | emitter_kind       | external_code       | measured_request                                 | conflict_clause | lost_in_flight           |
-      | 1            | ClickHouse     | 600B     | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | VIOLATED_CONSTRAINT | CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body |                 | ON LOST IN FLIGHT RESEND |
-      | 3            | ClickHouse     | 600B     | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | VIOLATED_CONSTRAINT | CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body |                 | ON LOST IN FLIGHT RESEND |
-      | 1            | Postgres       | 1200B    | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | 23514               | POSTGRES TABLE insert                            |                 |                          |
-      | 3            | Postgres       | 1200B    | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | 23514               | POSTGRES TABLE insert                            |                 |                          |
-      | 1            | MySQL          | 600B     | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | 3819 (HY000)        | MYSQL TABLE insert                               |                 |                          |
-      | 3            | MySQL          | 600B     | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | 3819 (HY000)        | MYSQL TABLE insert                               |                 |                          |
-      | 1            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | 121                 | MONGODB write                                    |                 |                          |
-      | 3            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | 121                 | MONGODB write                                    |                 |                          |
+      | cluster_size | connector_body | max_size | client                                                                                                                           | target        | emitter_kind       | external_code       | measured_request                                 | conflict_clause | lost_in_flight           |
+      | 1            | ClickHouse     | 600B     | CREATE CLICKHOUSE CLIENT db CONFIG { addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | VIOLATED_CONSTRAINT | CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body |                 | ON LOST IN FLIGHT RESEND |
+      | 3            | ClickHouse     | 600B     | CREATE CLICKHOUSE CLIENT db CONFIG { addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | VIOLATED_CONSTRAINT | CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body |                 | ON LOST IN FLIGHT RESEND |
+      | 1            | Postgres       | 1200B    | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };                                           | db TABLE      | POSTGRES TABLE     | 23514               | POSTGRES TABLE insert                            |                 |                          |
+      | 3            | Postgres       | 1200B    | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };                                           | db TABLE      | POSTGRES TABLE     | 23514               | POSTGRES TABLE insert                            |                 |                          |
+      | 1            | MySQL          | 600B     | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };                                                 | db TABLE      | MYSQL TABLE        | 3819 (HY000)        | MYSQL TABLE insert                               |                 |                          |
+      | 3            | MySQL          | 600B     | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };                                                 | db TABLE      | MYSQL TABLE        | 3819 (HY000)        | MYSQL TABLE insert                               |                 |                          |
+      | 1            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' };                        | db COLLECTION | MONGODB COLLECTION | 121                 | MONGODB write                                    |                 |                          |
+      | 3            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' };                        | db COLLECTION | MONGODB COLLECTION | 121                 | MONGODB write                                    |                 |                          |
 
     Examples: MongoDB upserts
-      | cluster_size | connector_body | max_size | client                                                                                                        | target        | emitter_kind       | external_code | measured_request | conflict_clause               | lost_in_flight |
-      | 1            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' }; | db COLLECTION | MONGODB COLLECTION | 121           | MONGODB write    | ON CONFLICT ("seq") DO UPDATE |                |
-      | 3            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' }; | db COLLECTION | MONGODB COLLECTION | 121           | MONGODB write    | ON CONFLICT ("seq") DO UPDATE |                |
+      | cluster_size | connector_body | max_size | client                                                                                                    | target        | emitter_kind       | external_code | measured_request | conflict_clause               | lost_in_flight |
+      | 1            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' }; | db COLLECTION | MONGODB COLLECTION | 121           | MONGODB write    | ON CONFLICT ("seq") DO UPDATE |                |
+      | 3            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' }; | db COLLECTION | MONGODB COLLECTION | 121           | MONGODB write    | ON CONFLICT ("seq") DO UPDATE |                |
 
   @emitter_batch_databases @database_batch_conflicts
   Scenario Outline: A <connector_body> conflict policy resolves a key repeated inside one batch
@@ -347,13 +347,13 @@ Feature: Database emitter batches
       """
 
     Examples:
-      | cluster_size | connector_body | update_policy                 | keep_policy                    | client                                                                                                        | target        | emitter_kind       |
-      | 1            | Postgres       | ON CONFLICT ("seq") DO UPDATE | ON CONFLICT ("seq") DO NOTHING | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                      | db TABLE      | POSTGRES TABLE     |
-      | 3            | Postgres       | ON CONFLICT ("seq") DO UPDATE | ON CONFLICT ("seq") DO NOTHING | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                      | db TABLE      | POSTGRES TABLE     |
-      | 1            | MySQL          | ON CONFLICT DO UPDATE         | ON CONFLICT DO NOTHING         | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                            | db TABLE      | MYSQL TABLE        |
-      | 3            | MySQL          | ON CONFLICT DO UPDATE         | ON CONFLICT DO NOTHING         | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                            | db TABLE      | MYSQL TABLE        |
-      | 1            | MongoDB        | ON CONFLICT ("seq") DO UPDATE | ON CONFLICT ("seq") DO NOTHING | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' }; | db COLLECTION | MONGODB COLLECTION |
-      | 3            | MongoDB        | ON CONFLICT ("seq") DO UPDATE | ON CONFLICT ("seq") DO NOTHING | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' }; | db COLLECTION | MONGODB COLLECTION |
+      | cluster_size | connector_body | update_policy                 | keep_policy                    | client                                                                                                    | target        | emitter_kind       |
+      | 1            | Postgres       | ON CONFLICT ("seq") DO UPDATE | ON CONFLICT ("seq") DO NOTHING | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };                    | db TABLE      | POSTGRES TABLE     |
+      | 3            | Postgres       | ON CONFLICT ("seq") DO UPDATE | ON CONFLICT ("seq") DO NOTHING | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };                    | db TABLE      | POSTGRES TABLE     |
+      | 1            | MySQL          | ON CONFLICT DO UPDATE         | ON CONFLICT DO NOTHING         | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };                          | db TABLE      | MYSQL TABLE        |
+      | 3            | MySQL          | ON CONFLICT DO UPDATE         | ON CONFLICT DO NOTHING         | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };                          | db TABLE      | MYSQL TABLE        |
+      | 1            | MongoDB        | ON CONFLICT ("seq") DO UPDATE | ON CONFLICT ("seq") DO NOTHING | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' }; | db COLLECTION | MONGODB COLLECTION |
+      | 3            | MongoDB        | ON CONFLICT ("seq") DO UPDATE | ON CONFLICT ("seq") DO NOTHING | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' }; | db COLLECTION | MONGODB COLLECTION |
 
   @emitter_batch_databases @database_batch_retries
   Scenario Outline: An ambiguous <connector_body> write is retried with exactly the rows it carried
@@ -411,15 +411,15 @@ Feature: Database emitter batches
       """
 
     Examples:
-      | cluster_size | connector_body | client                                                                                                                                   | target        | emitter_kind       | lost_in_flight           |
-      | 1            | ClickHouse     | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | ON LOST IN FLIGHT RESEND |
-      | 3            | ClickHouse     | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | ON LOST IN FLIGHT RESEND |
-      | 1            | Postgres       | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     |                          |
-      | 3            | Postgres       | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     |                          |
-      | 1            | MySQL          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        |                          |
-      | 3            | MySQL          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        |                          |
-      | 1            | MongoDB        | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION |                          |
-      | 3            | MongoDB        | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION |                          |
+      | cluster_size | connector_body | client                                                                                                                           | target        | emitter_kind       | lost_in_flight           |
+      | 1            | ClickHouse     | CREATE CLICKHOUSE CLIENT db CONFIG { addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | ON LOST IN FLIGHT RESEND |
+      | 3            | ClickHouse     | CREATE CLICKHOUSE CLIENT db CONFIG { addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | ON LOST IN FLIGHT RESEND |
+      | 1            | Postgres       | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };                                           | db TABLE      | POSTGRES TABLE     |                          |
+      | 3            | Postgres       | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{postgres_addr}}' };                                           | db TABLE      | POSTGRES TABLE     |                          |
+      | 1            | MySQL          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };                                                 | db TABLE      | MYSQL TABLE        |                          |
+      | 3            | MySQL          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };                                                 | db TABLE      | MYSQL TABLE        |                          |
+      | 1            | MongoDB        | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' };                        | db COLLECTION | MONGODB COLLECTION |                          |
+      | 3            | MongoDB        | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mongodb_addr}}', database = 'nervix' };                        | db COLLECTION | MONGODB COLLECTION |                          |
 
   @emitter_batch_databases @mysql_batch_placeholders
   Scenario Outline: A MySQL write never binds more placeholders than one statement accepts
@@ -443,7 +443,7 @@ Feature: Database emitter batches
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
+      CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { addr = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER batched FROM events
         TO db TABLE 'placeholders_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {
@@ -497,7 +497,7 @@ Feature: Database emitter batches
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = '{{mongodb_addr}}', 'database' = 'nervix'
+        addr = '{{mongodb_addr}}', database = 'nervix'
       };
       CREATE MONGODB COLLECTION EMITTER batched FROM events
         TO db COLLECTION 'documents_{{test_id}}'

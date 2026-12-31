@@ -118,6 +118,43 @@ async fn a_high_watermark_above_the_memory_limit_refuses_the_node_naming_both() 
 }
 
 #[nervix_primitives::test]
+async fn a_node_refuses_to_start_when_one_state_copy_cannot_fit_past_data() {
+    use nervix_interconnect::{PeerReceiveSettings, PeerReceiveSettingsError};
+
+    let scratch = scratch();
+    let transfer_extra = ByteUnit::Kibibyte(512);
+    let limits = nervix_execution::OperationLimits::default();
+    let receive = PeerReceiveSettings::default();
+    let settings = NodeSettings {
+        capacity: CapacitySettings::resolve(Some(ByteUnit::Gibibyte(4)), None, None)
+            .assured("four GiB is a memory limit"),
+        execution: nervix_execution::ExecutionOverrides {
+            transfer_extra_bytes: Some(transfer_extra),
+            ..Default::default()
+        },
+        ..NodeSettings::default()
+    };
+
+    let refused = refusal(&settings, &scratch.path().join("db"), scratch.path()).await;
+    assert!(matches!(
+        refused.current_context(),
+        PreflightError::PeerReceiveLimits
+    ));
+    assert_eq!(
+        refused.downcast_ref::<PeerReceiveSettingsError>(),
+        Some(&PeerReceiveSettingsError::TransferWorkingSet {
+            allowance: transfer_extra,
+            window: *receive.bulk_window_bytes.value(),
+            chunk: *receive.bulk_chunk_bytes.value(),
+            buffer: u64::try_from(crate::runtime::RESTORE_STATE_CHUNK_BYTES)
+                .assured("the persisted chunk fits u64"),
+            send: limits.bulk_chunk_bytes,
+        }),
+        "the startup refusal names the allowance and every part of the working set: {refused:?}"
+    );
+}
+
+#[nervix_primitives::test]
 async fn a_database_directory_that_cannot_be_created_refuses_the_node_naming_it() {
     let scratch = scratch();
     let file = scratch.path().join("file");

@@ -3,7 +3,7 @@
 //!
 //! Layer: data plane.
 //! Owns: which loaded session a branch runs, the load of a session on the thread its admitted job
-//! runs on, and that session's count in the node's held memory.
+//! runs on, and that session's count in the held memory of its domain.
 //! Depends on: the shared loads, ONNX Runtime, the session options every Nervix session takes and
 //! the count of what a session holds.
 //! Must not know: branches, a branch's ports or runs, Models or how the counts are shown.
@@ -12,8 +12,9 @@
 //! runs the model, of any inferencer, runs the same session: ONNX Runtime runs one session for
 //! several callers at once, each run with its own inputs, outputs and temporary tensors, so a
 //! branch's runs stay its own. Sessions that keep different working memory are configured apart,
-//! so each kind has a session of its own. A session lives as long as a branch that runs it, and
-//! leaves the node's held memory with the last of them.
+//! so each kind has a session of its own. A model belongs to a resource of one domain, and its
+//! sessions count for that domain rather than for one of the inferencers that share them. A session
+//! lives as long as a branch that runs it, and leaves the held memory with the last of them.
 
 #![cfg_attr(
     nervix_lint,
@@ -26,8 +27,8 @@
 use std::path::Path;
 
 use error_stack::ResultExt as _;
-use nervix_execution::{Cancellation, HeldLine, HeldMemory};
-use nervix_models::{HeldMemoryHolder, InferencerWorkingMemory, ResourceId};
+use nervix_execution::{Cancellation, HeldMemory};
+use nervix_models::{InferencerWorkingMemory, ResourceId};
 use nervix_primitives::sync::StdArc;
 use ort::session::Session;
 
@@ -77,11 +78,11 @@ pub(in crate::runtime) type SharedModel = Shared<SessionKey, LoadedModel>;
 impl LoadedModel {
     /// Loads the session of the model at `path` on the calling thread, keeping `working_memory`,
     /// with the options [`OnnxSessionOptions`] sets on every session, and counts what the load left
-    /// on the node's `sessions` line.
+    /// on the `sessions` line of `held`.
     pub(super) fn load(
         path: &Path,
         working_memory: InferencerWorkingMemory,
-        sessions: &HeldLine,
+        held: &HeldMemory,
         cancellation: &Cancellation,
     ) -> error_stack::Result<Self, InferencerError> {
         cancellation
@@ -90,7 +91,7 @@ impl LoadedModel {
         let environment = onnx_environment().change_context(InferencerError::InitializeSession)?;
         let measure = LoadMeasure::begin(working_memory);
         let session = Self::commit(path, environment, working_memory)?;
-        let memory = measure.end(&session, sessions);
+        let memory = measure.end(&session, held);
         Ok(Self { session, memory })
     }
 
@@ -118,19 +119,28 @@ impl LoadedModel {
     }
 }
 
-/// The sessions this node has loaded, at most one of each key.
+/// The sessions this node has loaded, at most one of each key, and where a session loaded through
+/// this handle counts.
 #[derive(Clone)]
 pub(crate) struct LoadedModels {
     loads: SharedLoads<SessionKey, LoadedModel>,
-    sessions: HeldLine,
+    held: HeldMemory,
 }
 
 impl LoadedModels {
-    /// No session loaded yet, counting the sessions it loads on the line for sessions of `held`.
+    /// No session loaded yet, counting the sessions it loads in `held`.
     pub(crate) fn new(held: &HeldMemory) -> Self {
         Self {
             loads: SharedLoads::default(),
-            sessions: held.line(HeldMemoryHolder::Sessions),
+            held: held.clone(),
+        }
+    }
+
+    /// The same sessions, counting the ones it loads in `held`.
+    pub(in crate::runtime) fn counting_in(&self, held: &HeldMemory) -> Self {
+        Self {
+            loads: self.loads.clone(),
+            held: held.clone(),
         }
     }
 
@@ -140,9 +150,9 @@ impl LoadedModels {
         self.loads.acquire(key).await
     }
 
-    /// The line a loaded session counts on.
-    pub(super) fn sessions(&self) -> &HeldLine {
-        &self.sessions
+    /// Where a loaded session counts.
+    pub(super) fn held(&self) -> &HeldMemory {
+        &self.held
     }
 
     /// Publishes the session a load left as the node's session of its key.

@@ -321,6 +321,9 @@ impl Arbitrary<'_> {
             EmitterEntity::ClickHouse(ClickHouseEmitter::Table(entity)) => {
                 self.clickhouse_table_emitter_change(entity)
             }
+            EmitterEntity::BigQuery(BigQueryEmitter::Table(entity)) => {
+                self.bigquery_table_emitter_change(entity)
+            }
             EmitterEntity::Postgres(PostgresEmitter::Table(entity)) => {
                 self.postgres_table_emitter_change(entity)
             }
@@ -330,8 +333,35 @@ impl Arbitrary<'_> {
             EmitterEntity::MongoDb(MongoDbEmitter::Collection(entity)) => {
                 self.mongodb_collection_emitter_change(entity)
             }
+            EmitterEntity::Snowflake(SnowflakeEmitter::Table(entity)) => {
+                self.snowflake_table_emitter_change(entity)
+            }
             EmitterEntity::Iceberg(IcebergEmitter::Table(entity)) => {
                 self.iceberg_table_emitter_change(entity)
+            }
+            EmitterEntity::Elasticsearch(ElasticsearchEmitter::Index(entity)) => {
+                use ElasticsearchIndexEmitterChange as Change;
+                let document_id = ElasticsearchDocumentId::new(self.expression());
+                self.entropy
+                    .pick([
+                        Change::Index(entity.index),
+                        Change::DocumentId(document_id),
+                        Change::DropDocumentId,
+                        Change::Mode(entity.mode),
+                    ])
+                    .into()
+            }
+            EmitterEntity::Elasticsearch(ElasticsearchEmitter::DataStream(entity)) => {
+                use ElasticsearchDataStreamEmitterChange as Change;
+                let document_id = ElasticsearchDocumentId::new(self.expression());
+                self.entropy
+                    .pick([
+                        Change::DataStream(entity.stream),
+                        Change::DocumentId(document_id),
+                        Change::DropDocumentId,
+                        Change::Mode(entity.mode),
+                    ])
+                    .into()
             }
             EmitterEntity::Prometheus(PrometheusEmitter::Exposition(entity)) => {
                 self.prometheus_exposition_emitter_change(entity)
@@ -454,6 +484,16 @@ impl Arbitrary<'_> {
         change.into()
     }
 
+    /// A change to the body of `entity`, a `BIGQUERY TABLE` emitter.
+    fn bigquery_table_emitter_change(&mut self, entity: BigQueryTableEmitter) -> EmitterChange {
+        let change = if self.entropy.flag() {
+            BigQueryTableEmitterChange::Table(entity.table)
+        } else {
+            BigQueryTableEmitterChange::Mode(entity.mode)
+        };
+        change.into()
+    }
+
     /// A change to the body of `entity`, a `POSTGRES TABLE` emitter.
     fn postgres_table_emitter_change(&mut self, entity: PostgresTableEmitter) -> EmitterChange {
         let change = match self.entropy.byte() % 3 {
@@ -483,6 +523,16 @@ impl Arbitrary<'_> {
             0 => MongoDbCollectionEmitterChange::Collection(entity.collection),
             1 => MongoDbCollectionEmitterChange::OnConflict(entity.conflict_action),
             _ => MongoDbCollectionEmitterChange::Mode(entity.mode),
+        };
+        change.into()
+    }
+
+    /// A change to the body of `entity`, a `SNOWFLAKE TABLE` emitter.
+    fn snowflake_table_emitter_change(&mut self, entity: SnowflakeTableEmitter) -> EmitterChange {
+        let change = if self.entropy.flag() {
+            SnowflakeTableEmitterChange::Table(entity.table)
+        } else {
+            SnowflakeTableEmitterChange::Mode(entity.mode)
         };
         change.into()
     }

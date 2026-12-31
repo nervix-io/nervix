@@ -1,0 +1,7 @@
+{
+  "server": {
+    "repository": "docker.elastic.co/elasticsearch/elasticsearch",
+    "tag": "9.6.0",
+    "digest": "sha256:af6b869f3145a0f58406a780a6a212e50f54ab52f7eee94b402790d45858cb17"
+  }
+}

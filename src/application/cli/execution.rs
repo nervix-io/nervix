@@ -13,11 +13,10 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use nervix_execution::{
-    BulkChunkBytes, BulkMemory, BulkWindowMemory, CommandsMemory, CompletionExtra,
-    ConnectorBlockingPermits, ControlPermits, CredentialsMemory, DataMemory, DataPathPermits,
-    EmittingExtra, ExecutionOverrides, GraphMemory, ManagementMemory, PasswordPermits,
-    QuiesceExtra, RelayDecodedBytes, RelayEncodedBytes, RelayScratchBytes,
-    ResidentReplicationBatches, RestoreMetadataMemory, StateReadCacheMemory, StateReadMemory,
+    BulkChunkBytes, CommandsMemory, CompletionExtra, ConnectorBlockingPermits, ControlPermits,
+    CredentialsMemory, DataMemory, DataPathPermits, EmittingExtra, ExecutionOverrides, GraphMemory,
+    ManagementMemory, PasswordPermits, QuiesceExtra, RelayDecodedBytes, RelayEncodedBytes,
+    RelayScratchBytes, ResidentReplicationBatches, StateReadCacheMemory, StateReadMemory,
     TransferExtra,
 };
 use nervix_models::SettingDefinition;
@@ -62,12 +61,6 @@ pub struct ExecutionArgs {
     pub state_read_memory_bytes: Option<HumanBytes>,
     #[arg(value_name = super::value_kind::BYTES, id = StateReadCacheMemory::NAME, long = StateReadCacheMemory::NAME, env = "NERVIX_EXECUTION_STATE_READ_CACHE_MEMORY_BYTES", help = "Reserved state read cache capacity; omitted values derive from node memory")]
     pub state_read_cache_memory_bytes: Option<HumanBytes>,
-    #[arg(value_name = super::value_kind::BYTES, id = BulkMemory::NAME, long = BulkMemory::NAME, env = "NERVIX_EXECUTION_BULK_MEMORY_BYTES", help = "Reserved bulk capacity; omitted values derive from node memory")]
-    pub bulk_memory_bytes: Option<HumanBytes>,
-    #[arg(value_name = super::value_kind::BYTES, id = BulkWindowMemory::NAME, long = BulkWindowMemory::NAME, env = "NERVIX_EXECUTION_BULK_WINDOW_MEMORY_BYTES", help = "Reserved bulk window capacity; omitted values derive from node memory")]
-    pub bulk_window_memory_bytes: Option<HumanBytes>,
-    #[arg(value_name = super::value_kind::BYTES, id = RestoreMetadataMemory::NAME, long = RestoreMetadataMemory::NAME, env = "NERVIX_EXECUTION_RESTORE_METADATA_MEMORY_BYTES", help = "Reserved restore metadata capacity; omitted values derive from node memory")]
-    pub restore_metadata_memory_bytes: Option<HumanBytes>,
     #[arg(value_name = super::value_kind::BYTES, id = CredentialsMemory::NAME, long = CredentialsMemory::NAME, env = "NERVIX_EXECUTION_CREDENTIALS_MEMORY_BYTES", help = "Reserved credentials capacity; omitted values derive from node memory")]
     pub credentials_memory_bytes: Option<HumanBytes>,
     #[arg(value_name = super::value_kind::BYTES, id = RelayEncodedBytes::NAME, long = RelayEncodedBytes::NAME, env = "NERVIX_EXECUTION_RELAY_ENCODED_BYTES", help = "Local relay encoded bytes bound; omitted values derive from node memory")]
@@ -105,9 +98,6 @@ impl ExecutionArgs {
             quiesce_extra_bytes: self.quiesce_extra_bytes.map(|bytes| bytes.0),
             state_read_memory_bytes: self.state_read_memory_bytes.map(|bytes| bytes.0),
             state_read_cache_memory_bytes: self.state_read_cache_memory_bytes.map(|bytes| bytes.0),
-            bulk_memory_bytes: self.bulk_memory_bytes.map(|bytes| bytes.0),
-            bulk_window_memory_bytes: self.bulk_window_memory_bytes.map(|bytes| bytes.0),
-            restore_metadata_memory_bytes: self.restore_metadata_memory_bytes.map(|bytes| bytes.0),
             credentials_memory_bytes: self.credentials_memory_bytes.map(|bytes| bytes.0),
             relay_encoded_bytes: self.relay_encoded_bytes.map(|bytes| bytes.0),
             relay_decoded_bytes: self.relay_decoded_bytes.map(|bytes| bytes.0),
@@ -138,9 +128,6 @@ impl ExecutionArgs {
             quiesce_extra_bytes: settings.quiesce_extra_bytes.map(HumanBytes),
             state_read_memory_bytes: settings.state_read_memory_bytes.map(HumanBytes),
             state_read_cache_memory_bytes: settings.state_read_cache_memory_bytes.map(HumanBytes),
-            bulk_memory_bytes: settings.bulk_memory_bytes.map(HumanBytes),
-            bulk_window_memory_bytes: settings.bulk_window_memory_bytes.map(HumanBytes),
-            restore_metadata_memory_bytes: settings.restore_metadata_memory_bytes.map(HumanBytes),
             credentials_memory_bytes: settings.credentials_memory_bytes.map(HumanBytes),
             relay_encoded_bytes: settings.relay_encoded_bytes.map(HumanBytes),
             relay_decoded_bytes: settings.relay_decoded_bytes.map(HumanBytes),
@@ -172,12 +159,6 @@ impl ExecutionArgs {
         command_line.optional(
             StateReadCacheMemory::NAME,
             self.state_read_cache_memory_bytes,
-        );
-        command_line.optional(BulkMemory::NAME, self.bulk_memory_bytes);
-        command_line.optional(BulkWindowMemory::NAME, self.bulk_window_memory_bytes);
-        command_line.optional(
-            RestoreMetadataMemory::NAME,
-            self.restore_metadata_memory_bytes,
         );
         command_line.optional(CredentialsMemory::NAME, self.credentials_memory_bytes);
         command_line.optional(RelayEncodedBytes::NAME, self.relay_encoded_bytes);

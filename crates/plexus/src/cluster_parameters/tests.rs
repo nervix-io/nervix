@@ -14,6 +14,20 @@ use crate::{
     statement::{parse_statement, suggest_statement},
 };
 
+#[test]
+fn endpoint_websocket_limits_are_cluster_byte_parameters() {
+    let source = "ALTER CLUSTER SET ENDPOINT_WEBSOCKET_MAX_FRAME_BYTES = 16KiB, \
+                  ENDPOINT_WEBSOCKET_MAX_MESSAGE_BYTES = 64KiB;";
+    let statement = parse_statement(source).assured("the cluster controls both receive limits");
+    let canonical = statement
+        .to_canonical_plexus()
+        .assured("the limits render in Plexus");
+    assert_eq!(
+        parse_statement(&canonical).assured("both byte limits round trip"),
+        statement
+    );
+}
+
 /// A literal of the family `parameter` accepts.
 fn literal(parameter: ClusterParameterKey) -> &'static str {
     match parameter.value_kind() {

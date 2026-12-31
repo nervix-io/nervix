@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use error_stack::ResultExt as _;
 use nervix_connector::{
     EmitterHost, EmitterStartResult, PooledClient, RecordEmitter, RowEmitter, RowRequestEmitter,
+    RowWriteEmitter,
 };
 use nervix_models::EmitterBodyForm;
 
@@ -291,6 +292,35 @@ where
         _unit: &EmitterUnit<'_>,
     ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
         Ok(Box::new(MappedRequestEmitter::new(
+            Box::new(connector),
+            self.projection,
+        )))
+    }
+}
+
+/// The mapped columns a connector plans whole writes from, each repeated unchanged until it is
+/// answered for.
+pub(super) struct MappedRowWrites {
+    pub(super) projection: MappedValuesProjection,
+}
+
+impl<P> EmitterInput<P> for MappedRowWrites
+where
+    P: EmitterComposition + MappedEmitter,
+    P::Connector: RowWriteEmitter + 'static,
+{
+    fn prepare(plan: &P, unit: &EmitterUnit<'_>) -> EmitterRuntimeResult<Self> {
+        Ok(Self {
+            projection: projection(plan, unit)?,
+        })
+    }
+
+    fn pair(
+        self,
+        connector: P::Connector,
+        _unit: &EmitterUnit<'_>,
+    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
+        Ok(Box::new(MappedRowWriteEmitter::new(
             Box::new(connector),
             self.projection,
         )))

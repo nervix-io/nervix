@@ -4,7 +4,8 @@
 //! - **Owns.** Following the committed schedule for as long as the run lasts: whether the
 //!   statement's target still stands, whether this node still runs the unit, and under which of the
 //!   unit's tasks the next page is carried out. It also keeps which of the unit's branches the run
-//!   still has to visit and what it counted, and adds the rows it changed to this node's metrics.
+//!   still has to visit, which branch tables the statement had confirmed for that and what the run
+//!   counted, and adds the rows it changed to this node's metrics.
 //! - **Depends on.** The committed runtime state, the revision this node applied, the compiled
 //!   change, and the data plane's handle of a running unit.
 //! - **Must not know.** How a page finds or changes rows, who asked for the run, how its end
@@ -25,7 +26,10 @@ use meticulous::OptionExt as _;
 use nervix_consensus::ConsensusRuntimeState;
 use nervix_interconnect::{
     RemoteOperationFailure, RemoteOperationSubject,
-    state_change::{StateChangeRunEnd, StateChangeRunEnding, StateChangeScope, StateTableChange},
+    state_change::{
+        ConfirmedBranchTables, StateChangeRunEnd, StateChangeRunEnding, StateChangeScope,
+        StateTableChange,
+    },
 };
 use nervix_models::{
     BranchKeyPosition, FailedBranchChanges, OwnershipTransition, StateChangeCounts, Unit,
@@ -42,7 +46,7 @@ use crate::{
     metrics::{ChangedRows, ChangedRowsOutcome},
     runtime::state_change::{
         ChangedTable, KeyRange, NextPage, NextVisit, RangeVisits, SelectedRows, StateChangeUnit,
-        UnitStateChange,
+        TablesConfirmation, UnitStateChange,
     },
 };
 
@@ -71,6 +75,7 @@ impl SessionServiceImpl {
         StateChangeRunEnd {
             counts: run.counts,
             failed: run.failed,
+            confirmed: run.branches.confirmed(),
             ending,
         }
     }
@@ -116,6 +121,9 @@ enum RunBranches {
     Placed {
         range: KeyRange,
         visits: Arc<RangeVisits>,
+        /// The branch tables that the statement had confirmed in the unit last, in this run or an
+        /// earlier one.
+        confirmed: Option<ConfirmedBranchTables>,
     },
     /// The next page of the keys the unit holds outside their partition, behind `after`.
     Misplaced { after: Option<BranchKeyPosition> },
@@ -128,9 +136,11 @@ impl RunBranches {
                 after,
                 through,
                 visits,
+                confirmed,
             } => Self::Placed {
                 range: KeyRange { after, through },
                 visits: Arc::new(RangeVisits::of(&visits)),
+                confirmed,
             },
             StateChangeScope::Misplaced { after } => Self::Misplaced { after },
         }
@@ -141,6 +151,14 @@ impl RunBranches {
         match self {
             Self::Placed { range, .. } => range.after.clone(),
             Self::Misplaced { after } => after.clone(),
+        }
+    }
+
+    /// The branch tables that the statement's next run in the unit can go by.
+    fn confirmed(&self) -> Option<ConfirmedBranchTables> {
+        match self {
+            Self::Placed { confirmed, .. } => *confirmed,
+            Self::Misplaced { .. } => None,
         }
     }
 }
@@ -345,13 +363,26 @@ impl UnitRun<'_> {
                 return None;
             }
             match &mut self.branches {
-                RunBranches::Placed { range, visits } => {
+                RunBranches::Placed {
+                    range,
+                    visits,
+                    confirmed,
+                } => {
                     let page = task
-                        .change_placed_page(rows, range, visits, self.stop)
+                        .change_placed_page(rows, range, visits, confirmed.as_ref(), self.stop)
                         .await;
                     self.counts.add(page.counts);
                     self.failed.merge(&page.failed);
                     match page.next {
+                        NextPage::Unconfirmed => {
+                            match task.confirm_branch_tables(self.stop).await {
+                                TablesConfirmation::Confirmed(tables) => *confirmed = Some(tables),
+                                TablesConfirmation::Stopped => {
+                                    return Some(StateChangeRunEnding::Stopped);
+                                }
+                                TablesConfirmation::UnitEnded => return None,
+                            }
+                        }
                         NextPage::After(after) => range.after = Some(after),
                         NextPage::Finished => return Some(StateChangeRunEnding::Finished),
                         NextPage::Stopped => return Some(StateChangeRunEnding::Stopped),

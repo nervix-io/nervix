@@ -14,13 +14,14 @@ use bytes::Bytes;
 use error_stack::Report;
 use flatbuffers::WIPOffset;
 use nervix_models::{
-    ClusterStatus, EntityLabelsInspection, NodeInspection, ResourceDescription,
+    ClusterStatus, DomainMemory, EntityLabelsInspection, NodeInspection, ResourceDescription,
     TransactionInspection, UserInspection,
 };
 
 use crate::{
     CommandOutcome, SessionLimits, StateInspection, cluster_status,
     codec::{Decoder, Encoder, WireDecodeError, WireEncodeError},
+    domain_memory::{decode_domain_memory, encode_domain_memory},
     entity_labels::{decode_entity_labels, encode_entity_labels},
     node_inspection,
     resource::{decode_resource_description, encode_resource_description},
@@ -34,6 +35,7 @@ pub(crate) struct EncodedCommandReads<'fbb> {
     pub(crate) inspection: Option<WIPOffset<wire::TransactionInspected<'fbb>>>,
     pub(crate) entity_labels: Option<WIPOffset<wire::EntityLabelsInspection<'fbb>>>,
     pub(crate) node_inspection: Option<WIPOffset<wire::NodeInspection<'fbb>>>,
+    pub(crate) domain_memory: Option<WIPOffset<wire::DomainMemory<'fbb>>>,
     pub(crate) state: Option<WIPOffset<wire::StateInspection<'fbb>>>,
     pub(crate) resource: Option<WIPOffset<wire::ResourceDescription<'fbb>>>,
     pub(crate) cluster_status: Option<WIPOffset<wire::ClusterStatus<'fbb>>>,
@@ -57,6 +59,10 @@ pub(crate) fn encode_command_reads<'fbb>(
         Some(inspection) => Some(node_inspection::encode(inspection, encoder)?),
         None => None,
     };
+    let domain_memory = match &outcome.domain_memory {
+        Some(memory) => Some(encode_domain_memory(encoder, memory)?),
+        None => None,
+    };
     let state = match &outcome.state {
         Some(state) => Some(state.encode(encoder)?),
         None => None,
@@ -77,6 +83,7 @@ pub(crate) fn encode_command_reads<'fbb>(
         inspection,
         entity_labels,
         node_inspection,
+        domain_memory,
         state,
         resource,
         cluster_status,
@@ -89,6 +96,7 @@ pub(crate) struct DecodedCommandReads {
     pub(crate) inspection: Option<Box<TransactionInspection>>,
     pub(crate) entity_labels: Option<Box<EntityLabelsInspection>>,
     pub(crate) node_inspection: Option<Box<NodeInspection>>,
+    pub(crate) domain_memory: Option<Box<DomainMemory>>,
     pub(crate) state: Option<Box<StateInspection>>,
     pub(crate) resource: Option<Box<ResourceDescription>>,
     pub(crate) cluster_status: Option<Box<ClusterStatus>>,
@@ -114,6 +122,10 @@ pub(crate) fn decode_command_reads(
         Some(inspection) => Some(Box::new(node_inspection::decode(decoder, inspection)?)),
         None => None,
     };
+    let domain_memory = match outcome.domain_memory() {
+        Some(memory) => Some(Box::new(decode_domain_memory(decoder, memory)?)),
+        None => None,
+    };
     let state = match outcome.state() {
         Some(state) => Some(Box::new(StateInspection::decode(
             decoder, state, backing, limits,
@@ -136,6 +148,7 @@ pub(crate) fn decode_command_reads(
         inspection,
         entity_labels,
         node_inspection,
+        domain_memory,
         state,
         resource,
         cluster_status,

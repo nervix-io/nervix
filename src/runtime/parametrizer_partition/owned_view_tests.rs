@@ -80,9 +80,10 @@ fn a_node_shows_the_table_it_owns_without_a_removal_that_is_not_durable() {
 
     service.replace_from_owner(owner, &former);
     let view = service.view.load_full();
-    assert!(
-        view.branches.shares_order_with(&owner.table.branches),
-        "replacing from the owner shares the table's sorted key index"
+    assert_eq!(
+        view.keys().collect::<Vec<_>>(),
+        owner.table.branches.keys().collect::<Vec<_>>(),
+        "replacing from the owner keeps the table's key order"
     );
     assert!(view.entry(&tenant("A")).is_none());
     assert!(view.entry(&tenant("B")).is_some());

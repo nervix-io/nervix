@@ -6,7 +6,9 @@
 //! benchmark operations instead of Nervix runtime carriers, placements or stores.
 
 use nervix_interconnect::BranchCheckpointCursor;
-use nervix_models::{ClusterNodeName, DomainName, DomainNodeRef, ModelKind, ModelName, Timestamp};
+use nervix_models::{
+    BranchWasmStates, ClusterNodeName, DomainName, DomainNodeRef, ModelKind, ModelName, Timestamp,
+};
 use nervix_primitives::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use super::{
@@ -152,6 +154,7 @@ impl StateReplicationBenchmark {
                 key: Some(key),
                 last_ingestion: Timestamp::from_unix_nanos(1),
                 incarnation: 1,
+                wasm: BranchWasmStates::none(),
                 claimed_in: None,
             });
         }
@@ -218,14 +221,14 @@ impl StateReplicationBenchmark {
     }
 
     /// Decide, for each branch checkpoint of the deduplicator, whether this replica's branch
-    /// lifecycle names its branch, as installing each of those checkpoints does. Returns how many
-    /// it names.
+    /// lifecycle holds its branch's state, as installing each of those checkpoints does. Returns how
+    /// many it holds.
     pub fn check_every_branch_checkpoint(&self) -> usize {
         let mut named = 0_usize;
         for placement in &self.branch_checkpoints {
             let current = self
                 .lifecycle
-                .names(placement.branch_key.as_ref())
+                .holds(placement)
                 .assured("the benchmark branch lifecycle decodes");
             if current {
                 named = named
@@ -251,15 +254,20 @@ pub struct ReplicaCatchUpBenchmark {
 /// An owner runtime that a replica reaches in the same process, counting the requests it answers.
 struct InProcessStateOwner {
     runtime: Runtime,
+    node: ClusterNodeName,
     /// The replica whose store a fetched checkpoint is received into.
     replica: Runtime,
-    node: ClusterNodeName,
+    replica_node: ClusterNodeName,
     requests: AtomicUsize,
 }
 
 impl StateOwner for InProcessStateOwner {
     fn node(&self) -> &ClusterNodeName {
         &self.node
+    }
+
+    fn replica(&self) -> &ClusterNodeName {
+        &self.replica_node
     }
 
     async fn checkpoint_after(
@@ -331,6 +339,8 @@ impl ReplicaCatchUpBenchmark {
         let domain = DomainName::parse("benchmark").assured("the benchmark domain name is valid");
         let owner_node =
             ClusterNodeName::parse("node-1").assured("the benchmark node name is valid");
+        let replica_node =
+            ClusterNodeName::parse("node-2").assured("the benchmark node name is valid");
         let deduplicator =
             ModelName::parse("dedup").assured("the benchmark deduplicator name is valid");
         let owner = Runtime::new();
@@ -394,6 +404,7 @@ impl ReplicaCatchUpBenchmark {
                 key: Some(key),
                 last_ingestion: Timestamp::from_unix_nanos(1),
                 incarnation: 1,
+                wasm: BranchWasmStates::none(),
                 claimed_in: None,
             });
         }
@@ -412,9 +423,10 @@ impl ReplicaCatchUpBenchmark {
         Self {
             replica: replica.clone(),
             owner: InProcessStateOwner {
-                replica,
                 runtime: owner,
                 node: owner_node,
+                replica,
+                replica_node,
                 requests: AtomicUsize::new(0),
             },
             branch_lru,

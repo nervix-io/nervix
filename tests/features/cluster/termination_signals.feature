@@ -40,7 +40,7 @@ Feature: Process termination signals
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT stalled_api CONFIG {
-        'endpoint' = 'http://{{stalled_api}}', 'timeout_ms' = 600000
+        endpoint = 'http://{{stalled_api}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER held_output FROM held_events
         TO stalled_api METHOD 'POST' PATH '/events'

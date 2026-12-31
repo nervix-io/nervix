@@ -174,6 +174,81 @@ fn units_hold_the_share_of_the_partition_their_layout_schedules_them_for() {
     assert_eq!(single_inherited.of_unit(Unit::SINGLE), Some(total(7)));
 }
 
+/// What the partitions `instance` serves hold, added up one by one.
+fn served_one_by_one(shares: BranchShares, instance: u64, instances: NonZeroU64) -> u64 {
+    let mut branches = 0;
+    for unit in shares.partitions().units_served_by(instance, instances) {
+        let share = shares
+            .of_unit(unit)
+            .assured("a layout holds a share for each unit it deals out");
+        branches += share.get();
+    }
+    branches
+}
+
+/// An instance serves the branches of the partitions that are dealt to it, for even and uneven
+/// shares, for more instances than partitions and for more partitions than branches.
+#[test]
+fn an_emitter_instance_serves_the_shares_of_the_partitions_dealt_to_it() {
+    for declared in [1, 2, 7, 10, 16, 33] {
+        for partitions in 1..=20 {
+            let layout = ResolvedParametrizerPartitions::Inherited(count(partitions));
+            let shares = BranchShares::new(total(declared), layout);
+            for instances in 1..=24 {
+                let instances = total(instances);
+                let mut together = 0;
+                for instance in 0..instances.get() {
+                    let served = shares.of_instance(instance, instances);
+                    assert_eq!(
+                        served,
+                        served_one_by_one(shares, instance, instances),
+                        "{declared} branches, {partitions} partitions, instance {instance} of \
+                         {instances}"
+                    );
+                    let dealt = layout.units_served_by(instance, instances).len();
+                    assert_eq!(
+                        shares.partitions_of_instance(instance, instances),
+                        u64::try_from(dealt).assured("a layout has fewer partitions than 2^64"),
+                        "{partitions} partitions, instance {instance} of {instances}"
+                    );
+                    together += served;
+                }
+                assert_eq!(together, shares.effective_total().get());
+            }
+        }
+    }
+}
+
+/// Five partitions of seven branches hold 2, 2, 1, 1 and 1. Of two instances, one serves
+/// partitions 0, 2 and 4 and the other partitions 1 and 3. A sixth instance serves nothing.
+#[test]
+fn an_instance_no_partition_is_dealt_to_serves_no_branch() {
+    let layout = ResolvedParametrizerPartitions::Direct(count(5));
+    let shares = BranchShares::new(total(7), layout);
+    let served = |instance, instances| {
+        let instances = total(instances);
+        (
+            shares.partitions_of_instance(instance, instances),
+            shares.of_instance(instance, instances),
+        )
+    };
+    assert_eq!(served(0, 2), (3, 4));
+    assert_eq!(served(1, 2), (2, 3));
+    assert_eq!(served(4, 6), (1, 1));
+    assert_eq!(served(5, 6), (0, 0));
+    assert_eq!(served(6, 6), (0, 0));
+}
+
+#[test]
+fn one_instance_serves_the_largest_total_without_overflow() {
+    for partitions in [1, 2, u16::MAX] {
+        let layout = ResolvedParametrizerPartitions::Direct(count(partitions));
+        let shares = BranchShares::new(NonZeroU64::MAX, layout);
+        assert_eq!(shares.of_instance(0, NonZeroU64::MIN), u64::MAX);
+        assert_eq!(shares.of_instance(u64::MAX, NonZeroU64::MAX), 0);
+    }
+}
+
 #[test]
 fn the_largest_total_over_the_largest_count_divides_without_overflow() {
     let shares = BranchShares::new(

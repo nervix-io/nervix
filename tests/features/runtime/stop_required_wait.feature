@@ -54,7 +54,7 @@ Feature: A STOP and a node shutdown end by themselves while an emitter or a rein
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -178,7 +178,7 @@ Feature: A STOP and a node shutdown end by themselves while an emitter or a rein
         USING MATERIALIZED STATE settings REQUIRED WAIT
         TO regrouped INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM regrouped
         ATTACHED
@@ -299,7 +299,7 @@ Feature: A STOP and a node shutdown end by themselves while an emitter or a rein
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -406,7 +406,7 @@ Feature: A STOP and a node shutdown end by themselves while an emitter or a rein
         USING MATERIALIZED STATE settings REQUIRED WAIT
         TO regrouped INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM regrouped
         ATTACHED
@@ -506,7 +506,7 @@ Feature: A STOP and a node shutdown end by themselves while an emitter or a rein
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
-        'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.down}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -620,7 +620,7 @@ Feature: A STOP and a node shutdown end by themselves while an emitter or a rein
         TO settings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -742,7 +742,7 @@ Feature: A STOP and a node shutdown end by themselves while an emitter or a rein
         USING MATERIALIZED STATE settings REQUIRED WAIT
         TO regrouped INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM regrouped
         ATTACHED
@@ -866,10 +866,10 @@ Feature: A STOP and a node shutdown end by themselves while an emitter or a rein
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING ingest_codec
         TO side INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 5000
       };
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -1021,10 +1021,10 @@ Feature: A STOP and a node shutdown end by themselves while an emitter or a rein
         USING MATERIALIZED STATE settings REQUIRED WAIT
         TO regrouped INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT destination_api CONFIG {
-        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.destination}}', timeout_ms = 5000
       };
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM regrouped
         ATTACHED

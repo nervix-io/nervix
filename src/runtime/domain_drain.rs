@@ -56,6 +56,23 @@ use crate::runtime_drain_count::{DrainCount, DrainCountObserver};
 
 mod rehearsal;
 
+/// One emitter's buffered message count paired with its retry status, when registered.
+struct EmitterDrainBuffer {
+    messages: Arc<EmitterHeldMessages>,
+    status: Option<Arc<TaskStatus<EmitterRetryStatus>>>,
+}
+
+impl EmitterDrainBuffer {
+    fn is_retrying(&self) -> bool {
+        match &self.status {
+            Some(status) => status
+                .snapshot()
+                .is_some_and(|failure| failure.retry.is_some()),
+            None => false,
+        }
+    }
+}
+
 /// Every owner whose count a domain drain view reads, as this node holds them now.
 #[derive(Default)]
 struct DomainDrainOwners {
@@ -68,7 +85,7 @@ struct DomainDrainOwners {
     acks: Option<Arc<AckRootTracker>>,
     relays: Vec<RelayBoundaryFanout>,
     generators: Option<Arc<DrainCount>>,
-    emitter_messages: Vec<Arc<EmitterHeldMessages>>,
+    emitter_messages: Vec<EmitterDrainBuffer>,
     emitter_confirmations: Vec<Arc<DrainCount>>,
     emitter_statuses: Vec<Arc<TaskStatus<EmitterRetryStatus>>>,
     ingestors: Vec<Arc<IngestorQuiesceControl>>,
@@ -108,6 +125,11 @@ pub(in crate::runtime) enum FlushDemand {
     /// running, and another once work moved since the previous one, so a flush that finds nothing
     /// to move is not repeated until something does.
     WhileHolding,
+    /// As [`Self::WhileHolding`], for a stopping domain: starts a force-flush generation only
+    /// while the node holds work in motion, ignoring relay batches held for a consumer that takes
+    /// nothing now and records held by a retrying emitter, which a stop's flush generation does
+    /// not move.
+    WhileMoving,
     /// As [`Self::WhileHolding`], while the domain's units rest. The question then also waits for what
     /// a window or a guest collected, whose rows can carry no acknowledgement. So while a participant
     /// that has yet to finish the running generation keeps the next one from starting, those of them
@@ -172,8 +194,24 @@ impl DomainMotion {
     }
 }
 
+/// Which held work counts as flushable motion when deciding whether a drain starts another
+/// force-flush generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MotionScope {
+    /// Every relay batch and emitter message the node holds, for paused-domain and backup-cut
+    /// drains whose flushes move retrying emitters too.
+    AllHeld,
+    /// Only work in motion of a stopping domain or node save: excludes relay batches held for a
+    /// consumer that takes nothing now and records held by a retrying emitter.
+    StoppingInMotion,
+}
+
 impl DomainDrainOwners {
-    fn motion(&self, acknowledgements: Option<DomainAcknowledgements>) -> DomainMotion {
+    fn motion(
+        &self,
+        acknowledgements: Option<DomainAcknowledgements>,
+        scope: MotionScope,
+    ) -> DomainMotion {
         let mut motion = DomainMotion {
             relay_batches: 0,
             node_work: 0,
@@ -185,9 +223,13 @@ impl DomainDrainOwners {
             emitter_admissions: 0,
         };
         for relay in &self.relays {
+            let batches = match scope {
+                MotionScope::AllHeld => relay.outstanding_work_len(),
+                MotionScope::StoppingInMotion => relay.outstanding_work_for_stop().0,
+            };
             motion.relay_batches = motion
                 .relay_batches
-                .checked_add(relay.outstanding_work_len())
+                .checked_add(batches)
                 .assured(COUNTS_IN_MEMORY);
             motion.relay_transit.push(relay.transit().drain_progress());
         }
@@ -211,14 +253,19 @@ impl DomainDrainOwners {
                 Some(DomainAcknowledgements::OnTheirWay) | None => 0,
             };
         }
-        for messages in &self.emitter_messages {
+        for emitter in &self.emitter_messages {
+            let held = match scope {
+                MotionScope::AllHeld => emitter.messages.held(),
+                MotionScope::StoppingInMotion if emitter.is_retrying() => 0,
+                MotionScope::StoppingInMotion => emitter.messages.held(),
+            };
             motion.emitter_messages = motion
                 .emitter_messages
-                .checked_add(messages.held())
+                .checked_add(held)
                 .assured(COUNTS_IN_MEMORY);
             motion.emitter_admissions = motion
                 .emitter_admissions
-                .checked_add(messages.admissions())
+                .checked_add(emitter.messages.admissions())
                 .assured(ADMISSIONS_WITHIN_A_RUN);
         }
         if let Some(generators) = &self.generators {
@@ -307,8 +354,8 @@ impl DomainDrainOwners {
         if let Some(generators) = &self.generators {
             counts.push(generators.observe());
         }
-        for messages in &self.emitter_messages {
-            counts.push(messages.drain_count().observe());
+        for emitter in &self.emitter_messages {
+            counts.push(emitter.messages.drain_count().observe());
         }
         for confirmations in &self.emitter_confirmations {
             counts.push(confirmations.observe());
@@ -622,12 +669,19 @@ impl Runtime {
                 if flush != FlushDemand::None
                     && let Some(flushes) = &owners.flushes
                 {
-                    let motion = owners.motion(acknowledgements);
+                    let scope = match flush {
+                        FlushDemand::WhileMoving => MotionScope::StoppingInMotion,
+                        FlushDemand::WhileHolding
+                        | FlushDemand::WhileResting
+                        | FlushDemand::WhileAsked
+                        | FlushDemand::None => MotionScope::AllHeld,
+                    };
+                    let motion = owners.motion(acknowledgements, scope);
                     let moved = last_flush
                         .as_ref()
                         .is_none_or(|before| motion.progressed_since(before));
                     let requested = match flush {
-                        FlushDemand::WhileHolding => {
+                        FlushDemand::WhileHolding | FlushDemand::WhileMoving => {
                             moved && motion.holds_work() && flushes.request_for_drain()
                         }
                         FlushDemand::WhileResting => {
@@ -713,11 +767,11 @@ impl Runtime {
         }
     }
 
-    /// The work of `domain` this node holds that a force flush could move on, which a drain that
-    /// releases work compares with the motion of its previous flush.
+    /// The work in motion of `domain` this node holds that a stop or save force flush could move
+    /// on, which a drain that releases work compares with the motion of its previous flush.
     pub(in crate::runtime) fn domain_motion(&self, domain: &DomainName) -> DomainMotion {
         self.domain_drain_owners(domain, DrainReach::Domain)
-            .motion(None)
+            .motion(None, MotionScope::StoppingInMotion)
     }
 
     /// Requests a force-flush generation of `domain` for a drain unless one is running, and tells
@@ -794,7 +848,15 @@ impl Runtime {
         }
         for messages in self.inner.emitter_buffers.iter() {
             if covers(&messages.key().entity) {
-                owners.emitter_messages.push(messages.value().clone());
+                let status = self
+                    .inner
+                    .emitter_statuses
+                    .get(messages.key())
+                    .map(|entry| entry.value().clone());
+                owners.emitter_messages.push(EmitterDrainBuffer {
+                    messages: messages.value().clone(),
+                    status,
+                });
             }
         }
         for confirmations in self.inner.emitter_confirmation_waits.iter() {

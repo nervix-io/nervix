@@ -343,7 +343,7 @@ impl Runtime {
         // limits bound, so the compilation takes only the admission token behind the control
         // semaphore.
         let reservation = executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(MemoryClass::Commands)
             .await
             .change_context_lazy(not_completed)?;
         let descriptor_id = id.clone();

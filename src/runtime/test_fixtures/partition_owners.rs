@@ -14,12 +14,13 @@
 )]
 
 use nervix_interconnect::{
-    BranchExchangeRefusal, BranchOwnershipAnswer, BranchOwnershipResponse, BranchTableEntryWire,
-    BranchTableStanding,
+    BranchClaimRequest, BranchExchangeRefusal, BranchOwnershipAnswer, BranchOwnershipResponse,
+    BranchTableEntryWire, BranchTableStanding,
 };
+use nervix_models::Unit;
 
 use super::{
-    owner_questions::{LateAnswer, OwnerQuestions},
+    owner_questions::{ClaimAnswers, LateAnswer, OwnerQuestions},
     *,
 };
 
@@ -36,6 +37,8 @@ pub(in crate::runtime) struct SilentOwner {
     pub(super) late_answer: watch::Sender<Option<LateAnswer>>,
     /// The whole table, as every question for it is answered.
     table: watch::Sender<Option<BranchOwnershipAnswer>>,
+    /// Catalog shards and takeover answers this owner serves during a partition transition.
+    claims: watch::Sender<ClaimAnswers>,
 }
 
 impl SilentOwner {
@@ -47,8 +50,16 @@ impl SilentOwner {
         let transport = authority.interconnect("test", &node).await;
         let (asking, asked) = watch::channel(OwnerQuestions::default());
         let asking_for_table = asking.clone();
+        let asking_for_claims = asking.clone();
         let (late_answer, answers) = watch::channel(None);
         let refusals = answers.clone();
+        let (claims, claim_answers) = watch::channel(ClaimAnswers::default());
+        transport
+            .register_handler::<BranchClaimRequest, _, _>(move |_context, request| {
+                asking_for_claims.send_modify(|asked| asked.note_claim(&request));
+                ClaimAnswers::to(request, claim_answers.clone())
+            })
+            .expect("the owner registers its handler for partition claims once");
         transport
             .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
                 move |_context, request| {
@@ -97,6 +108,7 @@ impl SilentOwner {
             asked,
             late_answer,
             table,
+            claims,
         }
     }
 
@@ -113,6 +125,7 @@ impl SilentOwner {
                 key: BranchKey::to_remote_key(&Some(key)),
                 incarnation,
                 standing: BranchTableStanding::Living,
+                wasm: nervix_models::BranchWasmStates::none(),
             });
         }
         let total = u64::try_from(entries.len()).expect("a test table has few branches");
@@ -195,6 +208,60 @@ impl SilentOwner {
 
     pub(in crate::runtime) fn was_asked_about_its_table(&self) -> bool {
         self.times_asked_about_its_table() > 0
+    }
+
+    /// Sets the keys that `holder`'s claim catalog reports as given to `claimant`.
+    pub(in crate::runtime) fn catalog_holds(
+        &self,
+        holder: Unit,
+        claimant: Unit,
+        keys: &[BranchKey],
+    ) {
+        self.claims.send_modify(|claims| {
+            claims.catalogs.insert((holder, claimant), keys.to_vec());
+        });
+    }
+
+    /// Marks `keys` as settled on the claimant so takeover questions answer `Settled`.
+    pub(in crate::runtime) fn settle_takeover(&self, keys: &[BranchKey]) {
+        self.claims.send_modify(|claims| {
+            claims.settled.extend(keys.iter().cloned());
+        });
+    }
+
+    /// Holds catalog and takeover answers until [`Self::answer_claims`] is called.
+    pub(in crate::runtime) fn silence_claims(&self) {
+        self.claims.send_modify(|claims| {
+            claims.silent = true;
+        });
+    }
+
+    /// Lets catalog and takeover requests answer according to the configured state.
+    pub(in crate::runtime) fn answer_claims(&self) {
+        self.claims.send_modify(|claims| {
+            claims.silent = false;
+        });
+    }
+
+    /// How many times a partition claim catalog shard was requested.
+    pub(in crate::runtime) fn times_asked_about_catalogs(&self) -> u64 {
+        self.asked.borrow().about_catalogs
+    }
+
+    /// How many times a takeover question was asked.
+    pub(in crate::runtime) fn times_asked_about_takeovers(&self) -> u64 {
+        self.asked.borrow().about_takeovers
+    }
+
+    /// Waits until this owner was asked whether a claimant has taken over a given-away key.
+    pub(in crate::runtime) async fn until_asked_about_takeover(&mut self) {
+        timeout(
+            Duration::from_secs(30),
+            self.asked.wait_for(|asked| asked.about_takeovers > 0),
+        )
+        .await
+        .expect("the partition's owner is asked to settle a takeover")
+        .expect("the owner keeps its handler");
     }
 }
 

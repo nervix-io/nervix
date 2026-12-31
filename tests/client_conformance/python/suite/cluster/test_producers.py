@@ -257,3 +257,85 @@ def test_a_changed_contract_requires_the_producer_to_open_again(
     assert producer.policy.ack_timeout_nanos == 30_000_000_000
     producer.close(cancel=deadline())
     assert producer.state == nx.EndpointState.CLOSED
+
+
+def test_rate_limit_skip_pause_and_not_taken(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    skip_name = f"rl_skip_{unique}"
+    completed(
+        session,
+        f"CREATE CLIENT PRODUCER INGESTOR {skip_name} FROM SCHEMA suite_row "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+        "RATE LIMIT 1 PER 1h BURST 1 SKIP ON QUIESCE SUSPEND TIMESTAMP NOW "
+        "TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+        "FLUSH IMMEDIATE;",
+    )
+    with session.open_ingestor(
+        cluster.domain, skip_name, input_fields(), batches=2, bytes=1 << 20, cancel=deadline()
+    ) as producer:
+        outcome = producer.rejoin(
+            producer.submit(build(producer.schema, [Row(171), Row(172)]), cancel=deadline()),
+            cancel=deadline(),
+        )
+        assert outcome.result == nx.SubmissionResult.ROW_OUTCOMES
+        assert outcome.row_count == 2
+        assert len(outcome.incomplete) == 1
+        throttled = outcome.incomplete[0]
+        assert throttled.row == 1
+        assert throttled.result == nx.SubmissionRowResult.THROTTLED
+        assert throttled.message == ""
+        assert throttled.retry_after_nanos is not None and throttled.retry_after_nanos > 0
+
+    pause_name = f"rl_pause_{unique}"
+    completed(
+        session,
+        f"CREATE CLIENT PRODUCER INGESTOR {pause_name} FROM SCHEMA suite_row "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+        "RATE LIMIT 1 PER 200ms BURST 1 PAUSE ON QUIESCE SUSPEND TIMESTAMP NOW "
+        "TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+        "FLUSH IMMEDIATE;",
+    )
+    with session.open_ingestor(
+        cluster.domain, pause_name, input_fields(), batches=2, bytes=1 << 20, cancel=deadline()
+    ) as producer:
+        outcome = producer.rejoin(
+            producer.submit(build(producer.schema, [Row(181), Row(182)]), cancel=deadline()),
+            cancel=deadline(),
+        )
+        assert outcome.result == nx.SubmissionResult.COMPLETED
+
+    held_name = f"rl_held_{unique}"
+    completed(
+        session,
+        f"CREATE CLIENT PRODUCER INGESTOR {held_name} FROM SCHEMA suite_row "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+        "RATE LIMIT 1 PER 1h BURST 1 PAUSE ON QUIESCE SUSPEND TIMESTAMP NOW "
+        "TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+        "FLUSH IMMEDIATE;",
+    )
+    with session.open_ingestor(
+        cluster.domain, held_name, input_fields(), batches=2, bytes=1 << 20, cancel=deadline()
+    ) as producer:
+        submission = producer.submit(
+            build(producer.schema, [Row(191), Row(192)]), cancel=deadline()
+        )
+        wait_until(
+            lambda: producer.admission == nx.Admission.SUSPENDED,
+            "the rate-limit pause suspending admission",
+        )
+        completed(
+            session,
+            f"ALTER CLIENT PRODUCER INGESTOR {held_name} SET FROM SCHEMA suite_row "
+            "MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s "
+            "RATE LIMIT 1 PER 1h BURST 1 PAUSE ON QUIESCE SUSPEND;",
+        )
+        outcome = producer.rejoin(submission, cancel=deadline())
+        assert outcome.result == nx.SubmissionResult.ROW_OUTCOMES
+        assert outcome.row_count == 2
+        assert len(outcome.incomplete) == 1
+        not_taken = outcome.incomplete[0]
+        assert not_taken.row == 1
+        assert not_taken.result == nx.SubmissionRowResult.NOT_TAKEN
+        assert not_taken.message == ""
+        assert not_taken.retry_after_nanos is None

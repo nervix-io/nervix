@@ -25,8 +25,8 @@ Feature: RabbitMQ emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingress-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingress-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -38,7 +38,7 @@ Feature: RabbitMQ emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
-          'addr' = '{{rabbitmq_addr}}'
+          addr = '{{rabbitmq_addr}}'
         };
         CREATE RABBITMQ QUEUE EMITTER rabbit_notifications FROM notifications TO rabbit_main QUEUE 'notifications_out_{{test_id}}' MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
@@ -108,7 +108,7 @@ Feature: RabbitMQ emission
           SET user_id = message.user_id
           FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT rabbitmq_sink CONFIG {
-        'addr' = '{{rabbitmq_stallable_addr}}'
+        addr = '{{rabbitmq_stallable_addr}}'
       };
       CREATE RABBITMQ QUEUE EMITTER rabbitmq_boundary FROM notifications
         ATTACHED
@@ -178,7 +178,7 @@ Feature: RabbitMQ emission
       CREATE HTTP ENDPOINT INGESTOR incoming FROM incoming MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{envelope_broker_addr}}' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{envelope_broker_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER outgoing FROM events
         TO broker QUEUE 'publisher_recovery_{{test_id}}'
         MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -265,7 +265,7 @@ Feature: RabbitMQ emission
           FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT rabbit_main
       CONFIG {
-        'addr' = '{{rabbitmq_addr}}'
+        addr = '{{rabbitmq_addr}}'
       };
       CREATE RABBITMQ QUEUE EMITTER returned_output FROM returned_events
         TO rabbit_main QUEUE 'returned_{{test_id}}'
@@ -319,7 +319,7 @@ Feature: RabbitMQ emission
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
         TO broker QUEUE 'unprovisioned_{{test_id}}'
           MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s <lost_in_flight>
@@ -383,7 +383,7 @@ Feature: RabbitMQ emission
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_writer_addr}}' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{rabbitmq_writer_addr}}' };
       CREATE RABBITMQ <entity> EMITTER guarded FROM events
         TO broker <destination>
           MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s <lost_in_flight>
@@ -451,7 +451,7 @@ Feature: RabbitMQ emission
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_writer_addr}}' };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{rabbitmq_writer_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER abandoned FROM events
         TO broker QUEUE 'abandoned_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s

@@ -103,6 +103,11 @@ fn the_menu_lists_and_the_dialog_opens_every_family_form() {
                 html.contains(&format!("Create {}", kind.label())),
                 "the dialog opens the {kind:?} form"
             );
+            assert_eq!(
+                html.contains("create-memory-request"),
+                kind.takes_memory_request(),
+                "the {kind:?} form offers MEMORY REQUEST exactly when its statement takes one"
+            );
         }
     });
 }

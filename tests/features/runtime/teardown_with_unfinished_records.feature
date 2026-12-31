@@ -43,8 +43,8 @@ Feature: A processor that still has records to take ends with its server
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY passed_readings SCHEMA reading PARAMETRIZED BY by_tenant;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' }
-        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ CLIENT broker CONFIG { addr = '{{rabbitmq_addr}}' }
+        INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR reader
         FROM broker QUEUE 'readings_{{test_id}}' INSTANCES 5
         MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s

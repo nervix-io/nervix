@@ -90,11 +90,11 @@ Feature: The records an ingestor keeps during a pause reach its next copy
     And the relay subscription does not receive a payload within "2s"
 
     Examples:
-      | nodes | broker | source       | client                                                                                          | input                                                                                                                     | message            | address |
-      | 1     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }            | SUBJECT 'kept_{{test_id}}' QUEUE GROUP 'kept_{{test_id}}' INSTANCES 1 MODE NO ACK                                         | One NATS message   | subject |
-      | 3     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }            | SUBJECT 'kept_{{test_id}}' QUEUE GROUP 'kept_{{test_id}}' INSTANCES 1 MODE NO ACK                                         | One NATS message   | subject |
-      | 1     | MQTT   | MQTT TOPIC   | MQTT CLIENT broker CONFIG { 'addr' = '{{mqtt_addr}}', 'client_id' = 'nervix-kept-{{test_id}}' } | TOPIC 'kept_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms | MQTT QoS 1 message | topic   |
-      | 3     | MQTT   | MQTT TOPIC   | MQTT CLIENT broker CONFIG { 'addr' = '{{mqtt_addr}}', 'client_id' = 'nervix-kept-{{test_id}}' } | TOPIC 'kept_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms | MQTT QoS 1 message | topic   |
+      | nodes | broker | source       | client                                                                                      | input                                                                                                                     | message            | address |
+      | 1     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }            | SUBJECT 'kept_{{test_id}}' QUEUE GROUP 'kept_{{test_id}}' INSTANCES 1 MODE NO ACK                                         | One NATS message   | subject |
+      | 3     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { addr = '{{nats_addr}}', max_message_size = 1048576 }            | SUBJECT 'kept_{{test_id}}' QUEUE GROUP 'kept_{{test_id}}' INSTANCES 1 MODE NO ACK                                         | One NATS message   | subject |
+      | 1     | MQTT   | MQTT TOPIC   | MQTT CLIENT broker CONFIG { addr = '{{mqtt_addr}}', client_id = 'nervix-kept-{{test_id}}' } | TOPIC 'kept_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms | MQTT QoS 1 message | topic   |
+      | 3     | MQTT   | MQTT TOPIC   | MQTT CLIENT broker CONFIG { addr = '{{mqtt_addr}}', client_id = 'nervix-kept-{{test_id}}' } | TOPIC 'kept_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms | MQTT QoS 1 message | topic   |
 
   # An ingestor that polls goes on polling during a pause and keeps the answers. The server gives
   # each scripted answer once, so an answer the ingestor lost would be gone.
@@ -113,7 +113,7 @@ Feature: The records an ingestor keeps during a pause reach its next copy
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE HTTP CLIENT readings_api CONFIG {
-        'endpoint' = '{{http_receiver.readings}}/readings', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.readings}}/readings', timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR source FROM readings_api METHOD 'GET'
         ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 200ms
@@ -196,8 +196,8 @@ Feature: The records an ingestor keeps during a pause reach its next copy
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE NATS CLIENT broker CONFIG {
-        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
-      } INGESTOR { 'max_pull_bytes' = 1048576 };
+        addr = '{{nats_addr}}', max_message_size = 1048576
+      } INGESTOR { max_pull_bytes = 1048576 };
       CREATE NATS STREAM INGESTOR source
         FROM broker STREAM 'kept_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s

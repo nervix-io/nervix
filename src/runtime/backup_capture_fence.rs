@@ -233,7 +233,7 @@ mod tests {
 
     use futures_util::FutureExt as _;
     use meticulous::ResultExt as _;
-    use nervix_execution::{Cancellation, Cancelled, ExecutionConfig, Executor, MemoryClass};
+    use nervix_execution::{Cancellation, Cancelled, ExecutionConfig, Executor};
     use nervix_primitives::sync::{Arc, oneshot};
 
     use super::BackupCaptureFence;
@@ -247,17 +247,20 @@ mod tests {
         let publication = BackupCaptureFence::publication(&fence);
         let (began, begun) = oneshot::channel();
         let (ended, end) = oneshot::channel();
-        let cut = executor.run_blocking(executor.charge_nothing(MemoryClass::Bulk), {
-            let fence = fence.clone();
-            move |_charge, cancellation| {
-                began
-                    .send(())
-                    .assured("the test waits for the cut to begin");
-                ended
-                    .send(BackupCaptureFence::close(&fence, cancellation).map(drop))
-                    .assured("the test waits for the cut to end");
-            }
-        });
+        let cut = executor.run_blocking(
+            executor.charge_nothing(nervix_execution::DataKind::Quiesce),
+            {
+                let fence = fence.clone();
+                move |_charge, cancellation| {
+                    began
+                        .send(())
+                        .assured("the test waits for the cut to begin");
+                    ended
+                        .send(BackupCaptureFence::close(&fence, cancellation).map(drop))
+                        .assured("the test waits for the cut to end");
+                }
+            },
+        );
         nervix_primitives::select! {
             biased;
             _ = cut => panic!("a cut waits for the publisher that registered before it"),

@@ -288,7 +288,7 @@ mod tests {
         let fields = state_fields();
         for (sensitive, expected) in [(false, [false, true, false]), (true, [true, true, true])] {
             let memory = executor
-                .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
+                .try_reserve(MemoryClass::Commands, ADMISSION_TOKEN_BYTES)
                 .assured("fixture admission");
             let declared = fields.clone();
             let result = executor
@@ -355,12 +355,12 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_full_bulk_class_holds_the_layout_back_instead_of_refusing_it() {
         let executor = Executor::default();
-        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+        let capacity = executor.memory(MemoryClass::Commands).capacity_bytes;
         let memory = executor
-            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
+            .try_reserve(MemoryClass::Commands, ADMISSION_TOKEN_BYTES)
             .assured("fixture admission");
         let _held = executor
-            .try_reserve(MemoryClass::Bulk, capacity - ADMISSION_TOKEN_BYTES)
+            .try_reserve(MemoryClass::Commands, capacity - ADMISSION_TOKEN_BYTES)
             .assured("the test holds the rest of the bulk class");
         let result = executor
             .run(CpuForm::Inline, memory, move |memory, cancellation| {

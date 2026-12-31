@@ -45,6 +45,7 @@ use super::{
     grpc_response::{CollectorStatus, ExportChannel},
     http_retry_after,
     refusal::{OtlpAnswer, OtlpStatus},
+    request_memory::ExportMemory,
 };
 
 const OTLP_PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
@@ -124,7 +125,7 @@ impl OtelClient {
         &self,
         service: OtelExportService,
         body: Bytes,
-        buffer_memory: Option<&HeldLine>,
+        buffer_memory: &ExportMemory,
     ) -> OtelTransportOutcome {
         self.transport.export(service, body, buffer_memory).await
     }
@@ -137,7 +138,7 @@ impl OtelTransport {
         &self,
         service: OtelExportService,
         body: Bytes,
-        buffer_memory: Option<&HeldLine>,
+        buffer_memory: &ExportMemory,
     ) -> OtelTransportOutcome {
         match self {
             Self::Grpc {
@@ -256,9 +257,10 @@ impl OtelTransport {
         compression: OtelCompression,
         service: OtelExportService,
         body: Bytes,
-        buffer_memory: Option<&HeldLine>,
+        buffer_memory: &ExportMemory,
     ) -> OtelTransportOutcome {
-        let body = match Self::http_body(body, compression, buffer_memory) {
+        let request_memory = buffer_memory.request.as_ref();
+        let body = match Self::http_body(body, compression, request_memory) {
             Ok(body) => body,
             Err(error) => return OtelTransportOutcome::Failed(error),
         };
@@ -288,7 +290,8 @@ impl OtelTransport {
                 hint: http_retry_after(response.headers()),
             });
         }
-        let answer = match Self::http_answer(response, buffer_memory).await {
+        let response_memory = buffer_memory.response.as_ref();
+        let answer = match Self::http_answer(response, response_memory).await {
             Ok(answer) => answer,
             Err(error) => return Self::unread_http_answer(error),
         };
@@ -312,7 +315,7 @@ impl OtelTransport {
     /// The client's `timeout_ms` still bounds the whole read.
     async fn http_answer(
         mut response: HttpResponse,
-        buffer_memory: Option<&HeldLine>,
+        response_memory: Option<&HeldLine>,
     ) -> error_stack::Result<BoundedBody, HttpAnswerError> {
         let limit = OTEL_EXPORT_RESPONSE_BYTES;
         if let Some(declared) = response.content_length()
@@ -320,7 +323,7 @@ impl OtelTransport {
         {
             return Err(Report::new(HttpAnswerError::Oversized { limit }));
         }
-        let mut answer = BoundedBody::empty(limit, buffer_memory);
+        let mut answer = BoundedBody::empty(limit, response_memory);
         loop {
             nervix_primitives::task::consume_budget().await;
             let chunk = match response.chunk().await {
@@ -362,7 +365,7 @@ impl OtelTransport {
     fn http_body(
         body: Bytes,
         compression: OtelCompression,
-        buffer_memory: Option<&HeldLine>,
+        request_memory: Option<&HeldLine>,
     ) -> EmitterWriteResult<Bytes> {
         if compression == OtelCompression::None {
             return Ok(body);
@@ -376,7 +379,7 @@ impl OtelTransport {
         })?;
         let bytes = u64::try_from(compressed.capacity())
             .assured("the compressed request allocation fits u64");
-        let held = buffer_memory.map(|line| line.hold(bytes));
+        let held = request_memory.map(|line| line.hold(bytes));
         Ok(TransportBody::into_bytes(compressed, held))
     }
 }

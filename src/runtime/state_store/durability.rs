@@ -18,7 +18,6 @@
 use error_stack::{Report, ResultExt as _};
 use fjall::PersistMode;
 use meticulous::OptionExt as _;
-use nervix_execution::MemoryClass;
 use nervix_models::LocalDatabaseOperation;
 use nervix_primitives::sync::{
     Arc, Notify,
@@ -261,7 +260,7 @@ impl RuntimeStateStore {
         let failures = self.failures.clone();
         let reservation = self
             .executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(nervix_execution::DataKind::Quiesce)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         self.executor
@@ -315,7 +314,7 @@ mod tests {
             let (release, released) = oneshot::channel::<()>();
             let holder = executor.clone();
             let charge = executor
-                .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
+                .try_reserve(nervix_execution::DataKind::Quiesce, ADMISSION_TOKEN_BYTES)
                 .expect("the holding job's charge fits the bulk budget");
             let holding = nervix_primitives::task::spawn(async move {
                 holder

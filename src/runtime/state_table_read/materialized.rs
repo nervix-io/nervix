@@ -16,7 +16,7 @@
 mod tests;
 
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, Reservation};
 use nervix_models::{ModelKind, RelayName, Timestamp};
 use nervix_primitives::sync::Arc;
 use nervix_vm::TypedArray;
@@ -145,13 +145,16 @@ impl Runtime {
                 return Ok(StoredRecords {
                     snapshot,
                     branches: Arc::new(StoredBranches::unordered()),
-                    _memory: executor.charge_nothing(MemoryClass::Bulk),
+                    _memory: executor.charge_nothing(nervix_execution::DataKind::Completion),
                 });
             }
         };
         let rows = snapshot.records.len();
         let memory = executor
-            .reserve(MemoryClass::Bulk, StoredBranches::slot_bytes(rows)?.max(1))
+            .reserve(
+                nervix_execution::DataKind::Completion,
+                StoredBranches::slot_bytes(rows)?.max(1),
+            )
             .await
             .change_context(ProcessorStatePageError::Admission)?;
         // Ordering millions of branches takes seconds, which no async worker may spend on it.

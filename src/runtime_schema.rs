@@ -133,7 +133,7 @@ pub(crate) use batch_container::{
 pub use cbor::CborValueKind;
 pub use client_batch::{ClientBatchError, ClientBatchLimits, ClientSchemaDifference};
 use held_claims::HeldMeasure;
-pub(crate) use held_claims::{ArrowBackings, HeldArrowPool};
+pub(crate) use held_claims::{ArrowBackings, DistinctBackings, HeldArrowPool};
 pub use ipc_stream::UnsupportedFieldKind;
 pub(crate) use ipc_stream::{IpcMessages, IpcStreamError, StreamEnding};
 pub(crate) use payload_decoding::{

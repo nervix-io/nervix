@@ -134,7 +134,7 @@ async fn a_shared_payload_is_stored_exactly_at_every_size() {
 #[nervix_primitives::test]
 async fn a_payload_larger_than_bulk_memory_is_written() {
     let mut config = nervix_execution::ExecutionConfig::default();
-    config.budgets.bulk = ubyte::ByteUnit::Mebibyte(3);
+    config.data.quiesce_extra = ubyte::ByteUnit::Mebibyte(3);
     config.limits.snapshot_section_bytes = ubyte::ByteUnit::Kibibyte(64);
     config.limits.bulk_chunk_bytes = ubyte::ByteUnit::Kibibyte(16);
     let executor = Executor::new(config).assured("the small bulk budget is valid");
@@ -150,7 +150,7 @@ async fn a_payload_larger_than_bulk_memory_is_written() {
     );
 
     assert_eq!(stored(&store).map(|snapshot| snapshot.payload), Some(bytes));
-    assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
 }
 
 /// A write of an older payload that runs after a newer one changes nothing, in either form.

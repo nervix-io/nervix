@@ -698,17 +698,19 @@ async fn input_memory_returned(world: &ScenarioWorld, node: &str, baseline: f64,
 /// instead of being refused, and completes once the other request ends and gives its charge
 /// back.
 ///
-/// In the scenario's 5 MiB Data, each request holds its read scratch of four 408 KiB read
-/// buffers and its 16 KiB head, about 1.61 MiB, and the first request also the 900 KiB its
-/// declared body is admitted with: about 4.1 MiB together, so less than 1 MiB is left. The second
-/// request's undeclared 1 MiB body needs a 1 MiB copy at once, whatever the network's packets, so
-/// it waits for the room the first request holds. Once that request ends, the second request's
-/// whole input fits: its scratch, its read allocations and its copy while it moves, below 4.8 MiB.
+/// A stalled 900 KiB upload holds its declared body and its read scratch in the node's 5 MiB
+/// Data. The second request has no length, so it asks for scratch and two 1 MiB buffers up
+/// front. The two admission requests cannot fit together, but the second can run once the
+/// first connection closes and releases its memory.
 #[then(
-    expr = "node {string} holds retained HTTP input growth for host {string} until other input \
+    expr = "node {string} holds back a streamed HTTP body for host {string} until other input \
             frees room"
 )]
-async fn held_input_growth(world: &mut ScenarioWorld, node: String, host: String) {
+async fn streamed_input_waits_before_reading(
+    world: &mut ScenarioWorld,
+    node: String,
+    host: String,
+) {
     let host = expand_placeholders(world, &host);
     let address = address(world, &node, "http");
     // The two requests' input counts in the total beyond what the node held before them.
@@ -737,8 +739,6 @@ async fn held_input_growth(world: &mut ScenarioWorld, node: String, host: String
             .send()
             .await
     }));
-    // Both requests are admitted: more than 4 MiB of the 5 MiB Data is held.
-    input_memory_above(world, &node, baseline, 4_194_304.0).await;
     payloads
         .send(Ok(vec![b'x'; 1_048_575]))
         .await
@@ -747,9 +747,9 @@ async fn held_input_growth(world: &mut ScenarioWorld, node: String, host: String
     nervix_primitives::time::sleep(Duration::from_secs(2)).await;
     assert!(
         !request.is_finished(),
-        "a full Data holds the growing request back instead of refusing it"
+        "a full Data holds the request back until it can afford the whole body"
     );
-    // The first request ends and gives its charge back, which the waiting growth takes.
+    // The first request ends and gives its charge back to the waiting request.
     drop(held);
     let response = timeout(WAIT, request)
         .await

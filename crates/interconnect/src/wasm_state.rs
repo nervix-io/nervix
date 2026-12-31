@@ -32,7 +32,6 @@ pub enum WasmStateResetRuntimeAction {
     Prepare {
         branch_key: nervix_models::RemoteBranchKey,
         published: bool,
-        reason: WasmStateResetReason,
     },
     /// Apply the currently committed schedule while the reset gate remains held. Replicas install
     /// the new generation before the execution owner saves its fresh guests' first state. The

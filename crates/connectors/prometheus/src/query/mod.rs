@@ -58,7 +58,8 @@ use nervix_connector_prometheus_declarations as prometheus_decl;
 use nervix_dns::DnsResolver;
 use nervix_models::{
     ClientConfigEntry, ConnectorOutcome, ExternalOutcomeDeclaration, ExternalResponseCode,
-    PayloadSizeLimit, PrometheusApiRoot, PrometheusUnsupportedResult, Timestamp, string_literal,
+    PROMETHEUS_QUERY_RESPONSE, PayloadSizeLimit, PrometheusApiRoot, PrometheusUnsupportedResult,
+    Timestamp, string_literal,
 };
 use reqwest::{Client as HttpClient, StatusCode};
 use thiserror::Error;
@@ -207,7 +208,7 @@ impl IngestorConnector for PrometheusQueryIngestor {
         let client = Self::open_client(&plan.client_config, host)?;
         Ok(Self {
             client,
-            buffer_memory: host.held_buffer_line(),
+            buffer_memory: host.held_buffer_line(PROMETHEUS_QUERY_RESPONSE),
             query: plan.query,
         })
     }
@@ -466,10 +467,10 @@ impl PrometheusQueryIngestor {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::{num::NonZeroU64, time::Duration};
+    use std::{collections::BTreeSet, num::NonZeroU64, time::Duration};
 
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_models::ConnectorKind;
+    use nervix_models::{ConnectorKind, IngestorEntityCapabilities};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
@@ -784,20 +785,21 @@ mod tests {
     }
 
     /// An ingestor of `up`, bounded by `max_body_size`, that queries `address`, opened on a host
-    /// whose ingest line counts what the ingestor holds, and that host.
+    /// that counts what the ingestor holds, and that host.
     async fn opened_with_held_memory(
         address: std::net::SocketAddr,
         max_body_size: PayloadSizeLimit,
-    ) -> (PrometheusQueryIngestor, nervix_connector::IngestorHost) {
+    ) -> (
+        PrometheusQueryIngestor,
+        nervix_connector_fake::FakeIngestorHost,
+    ) {
         let dns = DnsResolver::load(
             nervix_dns::DnsConfiguration::system(),
             nervix_dns::DnsSettings::default(),
         )
         .await
         .assured("the test host has its resolver");
-        let host = nervix_connector_fake::FakeIngestorHost::on(Default::default())
-            .with_dns(dns)
-            .host();
+        let host = nervix_connector_fake::FakeIngestorHost::on(Default::default()).with_dns(dns);
         let plan = PrometheusQueryIngestorPlan::from_rendered_config(
             vec![
                 entry("addr", &format!("http://{address}")),
@@ -807,10 +809,22 @@ mod tests {
             max_body_size,
         )
         .assured("the local endpoint and number of milliseconds form a query plan");
-        let ingestor = PrometheusQueryIngestor::open(plan, &host, 0)
+        let ingestor = PrometheusQueryIngestor::open(plan, &host.host(), 0)
             .await
             .assured("the fixture provides the services the ingestor opens with");
         (ingestor, host)
+    }
+
+    /// The ingestor counts exactly the buffers its entity declares as measured, so a memory report
+    /// shows each of them by itself.
+    #[nervix_primitives::test]
+    async fn the_ingestor_counts_the_buffers_its_entity_declares_as_measured() {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+        let (_ingestor, host) =
+            opened_with_held_memory(address, nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE).await;
+        let counted: BTreeSet<_> = host.observations().counted_buffers.into_keys().collect();
+        let entity = IngestorEntityCapabilities::of(PrometheusQueryIngestor::KIND);
+        assert_eq!(counted, entity.bounds.measured_buffers());
     }
 
     #[nervix_primitives::test]
@@ -825,7 +839,7 @@ mod tests {
         let server = answer_once(listener, Framing::Announced.response("200 OK", &[], body));
         let (ingestor, host) =
             opened_with_held_memory(address, nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE).await;
-        let executor = host.executor();
+        let executor = host.host().executor();
         let answer = ingestor
             .query_at(Timestamp::from_unix_nanos(0))
             .await
@@ -863,7 +877,7 @@ mod tests {
             .assured("the listener has its address");
         let server = answer_once(listener, Framing::Chunked.response("200 OK", &[], &body));
         let (ingestor, host) = opened_with_held_memory(address, max_body_size).await;
-        let executor = host.executor();
+        let executor = host.host().executor();
 
         let answer = ingestor
             .query_at(Timestamp::from_unix_nanos(0))

@@ -67,7 +67,9 @@ mod drain_exchange;
 mod hold_endings;
 mod move_settlement;
 mod record_delivery;
-pub(super) use drain_exchange::{AskAgain, AskedPeer, DrainAskError, DrainPeers, UnansweredDrain};
+pub(super) use drain_exchange::{
+    AskAgain, AskedDrain, AskedPeer, DrainAskError, DrainPeers, UnansweredDrain,
+};
 pub(super) use hold_endings::HoldEndings;
 use record_delivery::WaitingParticipants;
 

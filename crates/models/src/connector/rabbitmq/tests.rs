@@ -313,7 +313,7 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
             overflow: BufferOverflow::Backpressure,
         }
     );
-    assert_eq!(declaration.bounds.waits.len(), 3);
+    assert_eq!(declaration.bounds.waits.len(), 4);
     assert_eq!(
         declaration.bounds.waits[0].bound,
         WaitBound::Clause("BATCH TIMEOUT")
@@ -327,6 +327,13 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
     );
     assert_eq!(
         declaration.bounds.waits[2].bound,
+        WaitBound::Key {
+            key: ClientConfigKey::CONNECT_TIMEOUT,
+            omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
+        }
+    );
+    assert_eq!(
+        declaration.bounds.waits[3].bound,
         WaitBound::Driver("twice the negotiated heartbeat")
     );
     assert_eq!(

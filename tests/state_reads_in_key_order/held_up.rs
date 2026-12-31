@@ -32,18 +32,26 @@ fn nodes_hear_of_branches_again(world: &mut ScenarioWorld) {
     world.fault_injection.take_branch_news_again();
 }
 
-/// Asks every node in turn for the read of the docstring. Nothing can be looked at meanwhile, so
+/// Asks every remote reader in turn for the read of the docstring. The request cannot reach its page, so
 /// each reply ends at the time limit of its node, without a row and with the place to go on from.
 #[then(
-    expr = "within {string} the reply to this state read ends without a row on every node and can \
-            go on"
+    expr = "within {string} the reply to this state read ends without a row on every reader away \
+            from {string} and can go on"
 )]
-async fn replies_end_without_a_row(world: &mut ScenarioWorld, within: String, #[step] step: &Step) {
+async fn replies_end_without_a_row(
+    world: &mut ScenarioWorld,
+    within: String,
+    owner: String,
+    #[step] step: &Step,
+) {
     let deadline = deadline_in(&within);
     let statement = expand_placeholders(world, docstring(step))
         .trim()
         .to_owned();
     for node in world.cluster().node_ids() {
+        if node.as_str() == owner {
+            continue;
+        }
         let client = client_of(world, &node).await;
         let state = state_read(&client, format!("{statement} FORMAT JSON;")).await;
         assert!(

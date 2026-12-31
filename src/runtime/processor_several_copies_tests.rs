@@ -58,7 +58,7 @@ impl<'unit> DrivenClaims<'unit> {
     /// `key` arrived and a lookup found the key's `copies`.
     fn of_located(
         unit: &'unit RepartitionedUnit,
-        instances: ProcessorBranches,
+        instances: ProcessorParts,
         key: &BranchKey,
         copies: LocatedKey,
     ) -> Self {
@@ -87,8 +87,7 @@ async fn every_copy_of_a_claimed_key_stays_until_the_replica_has_it_and_the_olde
     let mut newest = AskedHolder::beside(&unit);
     let mut older = AskedHolder::at(&unit, EARLIER_HOLDER);
     let beta = beta();
-    let mut claims =
-        DrivenClaims::of_located(&unit, ProcessorBranches::new(), &beta, in_both_holders());
+    let mut claims = DrivenClaims::of_located(&unit, unit.parts(), &beta, in_both_holders());
     unit.store_claimed_window(&beta).await;
     claims.install_from(&beta, 4, in_both_holders()).await;
     claims.record(&[&beta]).await;
@@ -116,8 +115,7 @@ async fn a_copy_that_cannot_be_forgotten_keeps_the_newer_one_beside_it() {
     let mut newest = AskedHolder::beside(&unit);
     let mut older = AskedHolder::at(&unit, EARLIER_HOLDER);
     let beta = beta();
-    let mut claims =
-        DrivenClaims::of_located(&unit, ProcessorBranches::new(), &beta, in_both_holders());
+    let mut claims = DrivenClaims::of_located(&unit, unit.parts(), &beta, in_both_holders());
     claims.install_from(&beta, 4, in_both_holders()).await;
     claims.record(&[&beta]).await;
 
@@ -183,8 +181,7 @@ async fn a_key_whose_newest_copy_is_gone_goes_on_from_the_next_newest() {
     unit.decide_inherited_partitions();
     let mut older = AskedHolder::at(&unit, EARLIER_HOLDER);
     let beta = beta();
-    let mut claims =
-        DrivenClaims::of_located(&unit, ProcessorBranches::new(), &beta, in_both_holders());
+    let mut claims = DrivenClaims::of_located(&unit, unit.parts(), &beta, in_both_holders());
 
     let next = claims.progress(newest_is_gone(&beta, in_both_holders()));
     assert!(next.released.is_empty(), "the row waits for the older copy");

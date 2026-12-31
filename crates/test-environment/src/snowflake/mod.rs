@@ -3,8 +3,8 @@
 //!
 //! - **Owns.** The pinned Fakesnow and nginx TLS images, unbuffered proxy configuration, lazy
 //!   `DependencyEnvironment::start_snowflake`, authenticated `SELECT 1` readiness, isolated
-//!   per-run database/schema scopes, public SQL API v2 test client, owned encodings and scripted
-//!   HTTPS peer.
+//!   per-run database/schema scopes, public SQL API v2 test client, owned encodings, scripted
+//!   HTTPS peer and the recording front the product reaches the service through.
 //! - **Depends on.** The test environment's container lifecycle, test CA materials, Testcontainers,
 //!   `reqwest`, `hyper`, `tokio-rustls` and `nervix-primitives`.
 //! - **Must not know.** Nervix Snowflake connector plans, graph construction or live Snowflake
@@ -12,6 +12,7 @@
 
 pub mod client;
 pub mod encoding;
+pub mod front;
 pub mod readiness;
 pub mod scope;
 pub mod scripted;
@@ -29,6 +30,9 @@ pub use encoding::{
     SnowflakeEncodingError, SnowflakeIdentifier, SnowflakeTimestampNanos, timestamp_from_unix_parts,
 };
 use error_stack::Result as StackResult;
+pub use front::{
+    FrontAnswer, FrontRequest, InsertIntervention, SnowflakeFront, SnowflakeOperation,
+};
 pub use readiness::SnowflakeReadiness;
 pub use scope::SnowflakeScope;
 pub use scripted::{

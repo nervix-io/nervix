@@ -34,10 +34,10 @@ Feature: Redis TLS resource mounts
         POOL SIZE MIN 1 MAX 4
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'addr' = '{{redis_tls_addr}}',
-          'tls_ca_file' = '{{dev_tls}}/ca.pem',
-          'max_message_size' = '1048576',
-          'idle_timeout_ms' = '30000'
+          addr = '{{redis_tls_addr}}',
+          tls_ca_file = '{{dev_tls}}/ca.pem',
+          max_message_size = '1048576',
+          idle_timeout_ms = '30000'
         };
         CREATE REDIS PUBSUB INGESTOR redis_notifications
         FROM redis_tls CHANNEL 'notifications_{{test_id}}' MODE NO ACK
@@ -87,10 +87,10 @@ Feature: Redis TLS resource mounts
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_tls POOL SIZE MIN 0 MAX 1 MOUNT dev_tls VERSION 1 CONFIG {
-        'addr' = '{{secure_addr}}',
-        'tls_ca_file' = '{{dev_tls}}/ca.pem',
-        'max_message_size' = '1048576',
-        'idle_timeout_ms' = '30000'
+        addr = '{{secure_addr}}',
+        tls_ca_file = '{{dev_tls}}/ca.pem',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_in
         FROM redis_tls CHANNEL 'tls_in_{{test_id}}' MODE NO ACK

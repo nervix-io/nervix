@@ -176,6 +176,11 @@ impl Client {
                     });
                     if let Err(UploadSendFailure::Transport(status)) = &sent {
                         admission_possible |= upload_status_is_retryable(status);
+                        if self.inner.connector.authentication.refused(status) {
+                            admission_possible |=
+                                nervix_client_wire::grpc::authentication::is_revoked(status);
+                            return Err(Report::new(ClientError::AuthenticationRevoked));
+                        }
                     }
                     let response = match sent {
                         Ok(response) => response,
@@ -628,7 +633,9 @@ impl UploadAttempt {
                 UploadSendFailure::Transport(Box::new(Status::from_error(Box::new(error))))
             })?;
         let mut request = Request::new(ReceiverStream::new(outbound));
-        connector.authorize(&mut request);
+        connector
+            .authorize(&mut request)
+            .map_err(|status| UploadSendFailure::Transport(Box::new(status)))?;
         let start = start.encode(&limits).map_err(UploadSendFailure::Encode)?;
         poison.spawn("a resource upload's feeder", async move {
             if frames.send(start).await.is_err() {

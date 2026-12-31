@@ -24,11 +24,12 @@ use nervix_recovery::NoReceiver as _;
 
 use super::moves::VisitedKeys;
 use crate::runtime::{
-    BranchKey, BranchTemplate, MaterializedRelayStateOriginator, Runtime, RuntimeStateKind,
+    BranchKey, BranchTemplate, MaterializedRelayStateOriginator, ProcessorParts, Runtime,
+    RuntimeStateKind,
     branch_listing::{ListConfirmation, ListedLifetime, UnitBranchLists},
     materialized_partition_moves::MaterializedPartitionMoves,
     materialized_state::{PublishedMaterializedRow, RecordMove},
-    processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves},
+    processor_partition_moves::{ProcessorBranchSlot, ProcessorPartitionMoves},
 };
 
 /// The task that keeps a unit's state, as a lookup reads it between two of the task's events.
@@ -199,7 +200,7 @@ pub(in crate::runtime) struct UnitBranches<'a> {
     pub(in crate::runtime) runtime: &'a Runtime,
     pub(in crate::runtime) domain: &'a DomainName,
     pub(in crate::runtime) template: &'a BranchTemplate,
-    pub(in crate::runtime) instances: &'a ProcessorBranches,
+    pub(in crate::runtime) parts: &'a ProcessorParts,
     /// Whether the unit has yet to restore its branches, so a branch it lacks may still appear.
     pub(in crate::runtime) restoring: bool,
     /// The key whose first branch the unit is building.
@@ -327,7 +328,7 @@ impl StateKeeper for UnitBranches<'_> {
         {
             return KeyHold::Moving;
         }
-        let Some(slot) = self.instances.get(key) else {
+        let Some(slot) = self.parts.get(key) else {
             if !self.left_state_behind(key) {
                 return KeyHold::NotHeld;
             }
@@ -347,7 +348,7 @@ impl StateKeeper for UnitBranches<'_> {
         };
         // Unparametrized work has one branch, which no partition ends, and so no lifetime.
         let incarnation = if key.is_some() {
-            self.instances.incarnation_of(key)
+            self.parts.incarnation_of(key)
         } else {
             None
         };

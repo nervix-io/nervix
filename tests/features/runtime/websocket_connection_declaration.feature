@@ -10,7 +10,7 @@ Feature: WebSockets connection declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY received SCHEMA received_event UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT socket CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CLIENT socket CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket HEADERS { 'authorization' = 'Bearer fixture' }
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
@@ -51,7 +51,7 @@ Feature: WebSockets connection declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE WIRE JSON CODEC next_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY received SCHEMA received_event UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT socket CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CLIENT socket CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket HEADERS { 'authorization' = 'Bearer fixture' }
         MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST DECODE USING event_codec
@@ -105,7 +105,7 @@ Feature: WebSockets connection declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY received SCHEMA event UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT unsignaled CONFIG { 'endpoint' = 'ws://127.0.0.1:9' };
+      CREATE WEBSOCKETS CLIENT unsignaled CONFIG { endpoint = 'ws://127.0.0.1:9' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM unsignaled MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST DECODE USING event_codec
@@ -119,7 +119,7 @@ Feature: WebSockets connection declarations
         SEND JAQ '{op: "subscribe"}'
         WAIT JAQ '.ready' TIMEOUT 30s;
       CREATE WEBSOCKETS CLIENT signaled WITH SIGNALING PROTOCOL subscribing
-        CONFIG { 'endpoint' = '{{websocket_peer}}' };
+        CONFIG { endpoint = '{{websocket_peer}}' };
       ALTER WEBSOCKETS CONNECTION INGESTOR socket_events SET CLIENT signaled;
       """
     Then within "60s" the relay subscription receives payloads in order
@@ -147,7 +147,7 @@ Feature: WebSockets connection declarations
       CREATE SIGNALING PROTOCOL subscribing FORMAT JSON ON CONNECT
         SEND JAQ '{op: "subscribe"}'
         WAIT JAQ '.answered_by_no_peer' TIMEOUT 30s;
-      CREATE WEBSOCKETS CLIENT unsignaled CONFIG { 'endpoint' = 'ws://127.0.0.1:9' };
+      CREATE WEBSOCKETS CLIENT unsignaled CONFIG { endpoint = 'ws://127.0.0.1:9' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM unsignaled MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST DECODE USING event_codec
@@ -162,7 +162,7 @@ Feature: WebSockets connection declarations
         SEND JAQ '{op: "subscribe"}'
         WAIT JAQ '.ready' TIMEOUT 30s;
       CREATE WEBSOCKETS CLIENT signaled WITH SIGNALING PROTOCOL subscribing
-        CONFIG { 'endpoint' = '{{websocket_peer}}' };
+        CONFIG { endpoint = '{{websocket_peer}}' };
       ALTER WEBSOCKETS CONNECTION INGESTOR socket_events SET CLIENT signaled;
       """
     Then within "60s" the relay subscription receives payloads in order
@@ -186,7 +186,7 @@ Feature: WebSockets connection declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY received SCHEMA received_event UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT socket CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CLIENT socket CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket HEADERS { 'Sec-WebSocket-Protocol' = 'v2.events, v1.events', 'authorization' = 'Bearer fixture' }
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
@@ -217,7 +217,7 @@ Feature: WebSockets connection declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY received SCHEMA event UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT socket CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CLIENT socket CONFIG { endpoint = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket <headers>
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
@@ -244,44 +244,44 @@ Feature: WebSockets connection declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus statements fail with "client 'socket' configuration is invalid in domain '{{domain}}': unknown client config key 'unexpected'"
+    When these Plexus statements fail with "unknown client config key 'unexpected'"
       """
       CREATE WEBSOCKETS CLIENT socket CONFIG {
-        'endpoint' = 'ws://websocket.nervix.test/events',
-        'unexpected' = 'value'
+        endpoint = 'ws://websocket.nervix.test/events',
+        unexpected = 'value'
       };
       """
     When these Plexus statements fail with "client 'socket' configuration is invalid in domain '{{domain}}': client config key 'tls_ca_file' requires 'endpoint' to use wss"
       """
       CREATE WEBSOCKETS CLIENT socket CONFIG {
-        'endpoint' = 'ws://websocket.nervix.test/events',
-        'tls_ca_file' = '/etc/nervix/ca.pem'
+        endpoint = 'ws://websocket.nervix.test/events',
+        tls_ca_file = '/etc/nervix/ca.pem'
       };
       """
     When these Plexus statements fail with "WEBSOCKETS client 'socket' in domain '{{domain}}' cannot use its CONFIG: 'endpoint' must not have a fragment"
       """
       CREATE WEBSOCKETS CLIENT socket CONFIG {
-        'endpoint' = 'ws://websocket.nervix.test/events#latest'
+        endpoint = 'ws://websocket.nervix.test/events#latest'
       };
       """
     When these Plexus statements fail with "WEBSOCKETS client 'socket' in domain '{{domain}}' cannot use its CONFIG: 'handshake_buffer_capacity' must be at most 65535"
       """
       CREATE WEBSOCKETS CLIENT socket CONFIG {
-        'endpoint' = 'ws://websocket.nervix.test/events',
-        'handshake_buffer_capacity' = '65536'
+        endpoint = 'ws://websocket.nervix.test/events',
+        handshake_buffer_capacity = '65536'
       };
       """
     When these Plexus statements fail with "WEBSOCKETS client 'socket' in domain '{{domain}}' cannot use its CONFIG: 'write_buffer_size' must be at most 4294967295"
       """
       CREATE WEBSOCKETS CLIENT socket CONFIG {
-        'endpoint' = 'ws://websocket.nervix.test/events',
-        'write_buffer_size' = '4294967296'
+        endpoint = 'ws://websocket.nervix.test/events',
+        write_buffer_size = '4294967296'
       };
       """
     When these Plexus statements fail with "WEBSOCKETS client 'socket' in domain '{{domain}}' cannot use its CONFIG: 'endpoint' must not carry user information"
       """
       CREATE WEBSOCKETS CLIENT socket CONFIG {
-        'endpoint' = 'wss://operator:private-endpoint-password@websocket.nervix.test/events'
+        endpoint = 'wss://operator:private-endpoint-password@websocket.nervix.test/events'
       };
       """
     Then the last command error does not contain
@@ -305,8 +305,8 @@ Feature: WebSockets connection declarations
     When these Plexus statements fail with "invalid client 'socket' in domain '{{domain}}': 'endpoint' must not carry user information"
       """
       CREATE WEBSOCKETS CLIENT socket MOUNT socket_trust VERSION 1 CONFIG {
-        'endpoint' = 'wss://operator:private-endpoint-password@websocket.nervix.test/events',
-        'tls_ca_file' = '{{ socket_trust }}/prose.pem'
+        endpoint = 'wss://operator:private-endpoint-password@websocket.nervix.test/events',
+        tls_ca_file = '{{ socket_trust }}/prose.pem'
       };
       """
     Then the last command error does not contain
@@ -316,15 +316,15 @@ Feature: WebSockets connection declarations
     When these Plexus statements fail with "invalid client 'socket' in domain '{{domain}}': client config key 'tls_ca_file' holds no certificate"
       """
       CREATE WEBSOCKETS CLIENT socket MOUNT socket_trust VERSION 1 CONFIG {
-        'endpoint' = 'wss://websocket.nervix.test/events',
-        'tls_ca_file' = '{{ socket_trust }}/empty.pem'
+        endpoint = 'wss://websocket.nervix.test/events',
+        tls_ca_file = '{{ socket_trust }}/empty.pem'
       };
       """
     When these Plexus statements fail with "invalid client 'socket' in domain '{{domain}}': client config key 'tls_ca_file' holds no certificate"
       """
       CREATE WEBSOCKETS CLIENT socket MOUNT socket_trust VERSION 1 CONFIG {
-        'endpoint' = 'wss://websocket.nervix.test/events',
-        'tls_ca_file' = '{{ socket_trust }}/prose.pem'
+        endpoint = 'wss://websocket.nervix.test/events',
+        tls_ca_file = '{{ socket_trust }}/prose.pem'
       };
       """
 
@@ -334,7 +334,7 @@ Feature: WebSockets connection declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY received SCHEMA event UNPARAMETRIZED;
-      CREATE WEBSOCKETS CLIENT socket CONFIG { 'endpoint' = 'ws://websocket.nervix.test/events' };
+      CREATE WEBSOCKETS CLIENT socket CONFIG { endpoint = 'ws://websocket.nervix.test/events' };
       """
     When these Plexus commands are executed
       """
@@ -418,8 +418,8 @@ Feature: WebSockets connection declarations
     And these Plexus commands are executed
       """
       CREATE WEBSOCKETS CLIENT socket MOUNT socket_trust VERSION 1 CONFIG {
-        'endpoint' = 'wss://websocket.nervix.test/events',
-        'tls_ca_file' = '{{ socket_trust }}/ca.pem'
+        endpoint = 'wss://websocket.nervix.test/events',
+        tls_ca_file = '{{ socket_trust }}/ca.pem'
       };
       """
     When these Plexus statements fail with "invalid client 'socket' in domain '{{domain}}': client config key 'tls_ca_file' holds no certificate"

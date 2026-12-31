@@ -133,6 +133,7 @@ mod tests {
         };
         let relay = Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: nervix_models::RelayName::parse("events").assured("the test names a valid relay"),
             schema: nervix_models::SchemaName::parse("event")
                 .assured("the test names a valid schema"),

@@ -22,13 +22,16 @@ use std::{borrow::Cow, future::ready};
 
 use bytes::Bytes;
 use error_stack::Report;
-use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _, stream};
+use futures_util::{FutureExt as _, Sink, SinkExt as _, Stream, StreamExt as _, stream};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
-    FrameRoot, SessionLimits, VerifiedFrame,
-    websocket::{ServerWebSocketCodec, WebSocketCodec, WebSocketData, WebSocketError},
+    EncodedFrame, FrameRoot, ServerFrame, SessionLimits, VerifiedFrame,
+    websocket::{
+        AUTHENTICATION_REVOKED_CLOSE_CODE, ServerWebSocketCodec, WebSocketCodec, WebSocketData,
+        WebSocketError,
+    },
 };
-use nervix_models::UserName;
+use nervix_consensus::UserAuthentication;
 use nervix_primitives::sync::{CancellationToken, oneshot};
 use nervix_recovery::{Discarded as _, Reported as _};
 use tokio_tungstenite::tungstenite::{
@@ -184,7 +187,7 @@ impl SessionServiceImpl {
     /// connection.
     pub(in crate::application) async fn serve_console_session<S, E>(
         &self,
-        user: UserName,
+        authentication: UserAuthentication,
         opening: nervix_client_wire::SessionOpened,
         connection: S,
     ) where
@@ -208,18 +211,24 @@ impl SessionServiceImpl {
             .filter_map(move |message| ready(violations.inbound_frame(&reader_codec, message)))
             .chain(stream::once(ready(InboundFrame::Failed)));
         let inbound = Box::pin(inbound);
-        let (outbound, frames) =
-            outbound::channel(CancellationToken::new(), &self.inner.operational.session);
+        let user = authentication.user().clone();
+        let (outbound, frames) = outbound::authenticated_channel(
+            CancellationToken::new(),
+            &self.inner.operational.session,
+            authentication.clone(),
+            limits,
+        );
         let opening = opening
             .encode()
             .assured("the fixed opening holds the checked bounds and pacing scalars");
-        if outbound.send(opening).await.is_err() {
-            return;
-        }
-        let writer = self
-            .inner
-            .service_tasks
-            .spawn(write_frames(connector, codec, frames, violation));
+        let writer = self.inner.service_tasks.spawn(write_frames(
+            connector,
+            codec,
+            opening,
+            frames,
+            violation,
+            authentication,
+        ));
         let write_ready = self.inner.leadership.follow_write_readiness();
         self.run_session(
             user,
@@ -241,22 +250,90 @@ impl SessionServiceImpl {
 async fn write_frames<S, E>(
     mut connector: S,
     codec: ServerWebSocketCodec,
+    opening: EncodedFrame<ServerFrame>,
     mut frames: SessionFrames,
     violation: oneshot::Receiver<Violation>,
+    authentication: UserAuthentication,
 ) where
     S: Sink<Message, Error = E> + Unpin,
     E: std::fmt::Display,
 {
+    let mut revoked = std::pin::pin!(authentication.revoked());
+    let initial = Message::Binary(Vec::from(codec.encode(opening)));
+    let opened = nervix_primitives::select! {
+        biased;
+        _ = revoked.as_mut() => None,
+        opened = send_authenticated(&mut connector, initial, &authentication) => opened,
+    };
+    let Some(opened) = opened else {
+        return;
+    };
+    if let Err(error) = opened {
+        debug!(error = %error, "a console connection ended before its opening");
+        return;
+    }
     while let Some(frame) = frames.next().await {
         nervix_primitives::task::consume_budget().await;
         let payload = Vec::from(codec.encode(frame));
-        if let Err(error) = connector.send(Message::Binary(payload)).await {
+        let message = Message::Binary(payload);
+        let sent = if frames.delivering_revocation() {
+            let Some(sent) = connector.send(message).now_or_never() else {
+                return;
+            };
+            sent
+        } else {
+            let sent = nervix_primitives::select! {
+                biased;
+                _ = revoked.as_mut() => None,
+                sent = send_authenticated(&mut connector, message, &authentication) => sent,
+            };
+            let Some(sent) = sent else {
+                continue;
+            };
+            sent
+        };
+        if let Err(error) = sent {
             debug!(error = %error, "a console session connection stopped taking frames");
             return;
         }
     }
+    if frames.delivering_revocation() {
+        let close = Message::Close(Some(authentication_revoked_close()));
+        connector
+            .send(close)
+            .now_or_never()
+            .discarded("a revoked call closes even when its client cannot take a close frame");
+        return;
+    }
     let close = close_frame(violation.await.ok());
     if let Err(error) = connector.send(Message::Close(Some(close))).await {
         debug!(error = %error, "a console session connection closed before its close frame");
+    }
+}
+
+/// Hands a frame to the transport only while its credential is current. A pending write never
+/// keeps the credential's read guard between polls.
+pub(super) async fn send_authenticated<S, E>(
+    connector: &mut S,
+    message: Message,
+    authentication: &UserAuthentication,
+) -> Option<Result<(), E>>
+where
+    S: Sink<Message, Error = E> + Unpin,
+{
+    let mut sending = std::pin::pin!(connector.send(message));
+    std::future::poll_fn(|context| {
+        match authentication.while_current(|| sending.as_mut().poll(context)) {
+            Some(polled) => polled.map(Some),
+            None => std::task::Poll::Ready(None),
+        }
+    })
+    .await
+}
+
+pub(super) fn authentication_revoked_close() -> CloseFrame<'static> {
+    CloseFrame {
+        code: CloseCode::from(AUTHENTICATION_REVOKED_CLOSE_CODE),
+        reason: Cow::Borrowed("authentication has ended. Sign in again."),
     }
 }

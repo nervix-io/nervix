@@ -55,11 +55,11 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT encoded_client CONFIG {
-        'endpoint' = '{{http_receiver.encoded_api}}', 'timeout_ms' = 60000,
+        endpoint = '{{http_receiver.encoded_api}}', timeout_ms = 60000,
         'secret.api_token' = 's3cr3t-token'
       };
       CREATE HTTP CLIENT empty_client CONFIG {
-        'endpoint' = '{{http_receiver.empty_api}}', 'timeout_ms' = 60000,
+        endpoint = '{{http_receiver.empty_api}}', timeout_ms = 60000,
         'secret.api_token' = 's3cr3t-token'
       };
       CREATE HTTP REQUEST EMITTER encoded FROM outgoing
@@ -288,7 +288,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED

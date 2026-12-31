@@ -81,8 +81,8 @@ Here `outgoing` and `event_body_codec` are already declared in the domain. The c
 
 ```plexus
 CREATE HTTP CLIENT api CONFIG {
-  'endpoint' = 'https://api.example.com',
-  'timeout_ms' = 5000,
+  endpoint = 'https://api.example.com',
+  timeout_ms = 5000,
   'secret.api_token' = 'Bearer example-token'
 };
 
@@ -217,11 +217,11 @@ client can, for example, bind already uploaded TLS files as follows:
 CREATE HTTP CLIENT secure_api
   MOUNT api_tls VERSION 3
   CONFIG {
-    'endpoint' = 'https://api.example.com',
-    'timeout_ms' = 5000,
-    'tls_ca_file' = '{{ api_tls }}/ca.pem',
-    'tls_cert_file' = '{{ api_tls }}/client.pem',
-    'tls_key_file' = '{{ api_tls }}/client.key'
+    endpoint = 'https://api.example.com',
+    timeout_ms = 5000,
+    tls_ca_file = '{{ api_tls }}/ca.pem',
+    tls_cert_file = '{{ api_tls }}/client.pem',
+    tls_key_file = '{{ api_tls }}/client.key'
   };
 ```
 

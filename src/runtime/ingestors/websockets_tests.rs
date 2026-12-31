@@ -67,6 +67,7 @@ fn planned_connection(
             }),
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
+                memory_request: None,
                 name: named("source"),
                 output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                     .with_flush_policy(FlushPolicy::Immediate)

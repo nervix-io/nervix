@@ -14,14 +14,14 @@ Feature: Altering emitters
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter_a CONFIG {
-        'addr' = 'tcp://127.0.0.1:63001',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:63001',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ CLIENT emitter_b CONFIG {
-        'addr' = 'tcp://127.0.0.1:63002',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = 'tcp://127.0.0.1:63002',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter_a MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
@@ -74,9 +74,9 @@ Feature: Altering emitters
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT emitter CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
@@ -128,7 +128,7 @@ Feature: Altering emitters
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.api}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
@@ -219,14 +219,14 @@ Feature: Altering emitters
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT emitter_a CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ CLIENT emitter_b CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter_a MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
@@ -288,14 +288,14 @@ Feature: Altering emitters
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         TO replacement INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT emitter_a CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ CLIENT emitter_b CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter_a MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL

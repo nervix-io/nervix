@@ -960,7 +960,7 @@ fn runtime() -> nervix_primitives::runtime::Runtime {
 fn assert_no_charge(executor: &Executor) {
     let snapshot = executor.snapshot();
     assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
-    assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+    assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
 }
 
 #[test]

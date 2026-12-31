@@ -606,6 +606,7 @@ fn revision_with(processors: Vec<NodeSchedule>) -> Arc<ExecutionRevision> {
     for relay in ["incoming", "outgoing"] {
         nodes.push(scheduled_model(Model::Relay(CreateRelay {
             labels: Default::default(),
+            memory_request: None,
             name: named(relay),
             schema: parcel.name.clone(),
             buffer: nonzero!(1usize),
@@ -643,6 +644,7 @@ fn scheduled_by(model: Model, parametrizer: &str, placed: [&str; 2]) -> NodeSche
 fn reorderer_model(name: &str) -> Model {
     Model::Reorderer(CreateReorderer {
         labels: Default::default(),
+        memory_request: None,
         name: named(name),
         from: ProcessorInputs::single(named("incoming")),
         output_routes: ProcessorOutputs::single(named("outgoing")),
@@ -659,6 +661,7 @@ fn reorderer_model(name: &str) -> Model {
 fn deduplicator_model(name: &str) -> Model {
     Model::Deduplicator(CreateDeduplicator {
         labels: Default::default(),
+        memory_request: None,
         name: named(name),
         from: ProcessorInputs::single(named("incoming")),
         output_routes: ProcessorOutputs::single(named("outgoing")),
@@ -679,6 +682,7 @@ fn window_model(name: &str) -> Model {
     };
     Model::WindowProcessor(CreateWindowProcessor {
         labels: Default::default(),
+        memory_request: None,
         name: named(name),
         from: ProcessorInputs::single(named("incoming")),
         output_routes: window_outputs("outgoing", "SET rank = SUM(input.rank)"),

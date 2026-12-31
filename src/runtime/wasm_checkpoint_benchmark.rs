@@ -25,7 +25,7 @@ use crate::{node_files::NodeFiles, runtime_schema::RuntimeValue};
 /// Branch guest states of one WASM processor, saved in memory and written to a state store of their
 /// own.
 pub struct WasmCheckpointBenchmark {
-    store: RuntimeStateStore,
+    store: Arc<RuntimeStateStore>,
     executor: Executor,
     staging: SnapshotStaging,
     branches: Vec<ReplicatedWasmProcessorState>,
@@ -46,13 +46,15 @@ impl WasmCheckpointBenchmark {
             .open()
             .assured("a fresh benchmark directory opens as a database");
         let executor = Executor::default();
-        let store = RuntimeStateStore::from_database(
-            database,
-            executor.clone(),
-            RestoreStagingMaxBytes::default_value(&()).as_u64(),
-            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
-        )
-        .assured("a fresh database opens as a runtime state store");
+        let store = Arc::new(
+            RuntimeStateStore::from_database(
+                database,
+                executor.clone(),
+                RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
+            )
+            .assured("a fresh database opens as a runtime state store"),
+        );
         let staging = SnapshotStaging::new_for_node(
             directory.path().join("staging"),
             executor.clone(),
@@ -86,6 +88,7 @@ impl WasmCheckpointBenchmark {
                     None,
                     Arc::new(nervix_primitives::publication::ArcSwapOption::empty()),
                 )
+                .assured("a branch without a save opens")
             })
             .collect();
         Self {
@@ -98,11 +101,23 @@ impl WasmCheckpointBenchmark {
         }
     }
 
+    /// The bytes a guest's save returns, with the spare capacity the engine leaves after them.
+    fn guest_save(&self) -> Vec<u8> {
+        let mut guest = Vec::with_capacity(
+            self.state_bytes + super::wasm_guest_save::SealedGuestSave::SEAL_CAPACITY,
+        );
+        guest.resize(self.state_bytes, 7);
+        guest
+    }
+
     /// Save every branch's guest state in memory once, as a branch's task does after each callback
     /// before it answers the callback's inputs.
     pub fn save_every_branch(&self) {
         for branch in &self.branches {
-            branch.save(vec![7; self.state_bytes]);
+            branch.save(
+                self.guest_save(),
+                nervix_branches::BranchLifetime::new(Some(1)),
+            );
         }
     }
 
@@ -110,7 +125,10 @@ impl WasmCheckpointBenchmark {
     /// time, as their snapshot tasks do at each snapshot interval.
     pub async fn write_every_branch(&self) {
         let writes = self.branches.iter().map(|branch| async move {
-            branch.save(vec![7; self.state_bytes]);
+            branch.save(
+                self.guest_save(),
+                nervix_branches::BranchLifetime::new(Some(1)),
+            );
             branch
                 .saves
                 .persist_published(&self.store, &self.executor, &self.staging)

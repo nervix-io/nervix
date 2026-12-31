@@ -91,7 +91,7 @@ impl NodeObservations {
         let executor = service.inner.runtime.executor();
         let reservation = executor
             .reserve(
-                MemoryClass::Bulk,
+                MemoryClass::Commands,
                 executor.limits().bulk_chunk_bytes.as_u64(),
             )
             .await

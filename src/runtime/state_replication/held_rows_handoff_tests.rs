@@ -2,7 +2,7 @@
 //!
 //! Layer: harness.
 //! - **Owns.** A node that keeps one reorderer branch in a store of its own, and what a replica, a
-//!   planned move and a forced recovery take from it.
+//!   planned move and a forced recovery take from it, also while the node's staging area is full.
 //! - **Depends on.** The replicated held rows, the replication routing, a state store in a
 //!   temporary directory and numbered held rows.
 //! - **Must not know.** How a copy is encoded, or how it crosses the interconnect.
@@ -39,12 +39,19 @@ pub(super) struct KeepingNode {
 impl KeepingNode {
     /// A node whose branch has published nothing, and whose routing doesn't know the branch.
     pub(super) fn new() -> Self {
+        Self::opened_with(|database| {
+            Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
+                .assured("an empty database opens as a state store")
+        })
+    }
+
+    /// The node `open` starts on an empty database.
+    fn opened_with(open: impl FnOnce(Database) -> Runtime) -> Self {
         let directory = tempfile::tempdir().assured("the state directory opens");
         let database = Database::builder(directory.path())
             .open()
             .assured("the state database opens");
-        let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
-            .assured("an empty database opens as a state store");
+        let runtime = open(database);
         let placement = RuntimeStatePlacement {
             checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain("default"),
@@ -71,15 +78,24 @@ impl KeepingNode {
 
     /// A node that runs the branch, so its routing leads to what the branch publishes.
     pub(super) fn running() -> Self {
-        let node = Self::new();
-        node.runtime.publish_state_replication_route(
-            &node.placement,
-            ReplicatedState::Reorderer(Arc::clone(&node.state)),
-        );
-        node
+        Self::new().with_its_branch()
     }
 
-    fn store(&self) -> &RuntimeStateStore {
+    /// A node that runs the branch and has a staging area of `mebibytes`.
+    fn running_within(mebibytes: u64) -> Self {
+        Self::opened_with(|database| Runtime::with_staging_area(mebibytes, Some(database)))
+            .with_its_branch()
+    }
+
+    fn with_its_branch(self) -> Self {
+        self.runtime.publish_state_replication_route(
+            &self.placement,
+            ReplicatedState::Reorderer(Arc::clone(&self.state)),
+        );
+        self
+    }
+
+    fn store(&self) -> &Arc<RuntimeStateStore> {
         self.runtime
             .inner
             .state_store
@@ -89,11 +105,16 @@ impl KeepingNode {
 
     /// Publishes that the branch holds `rows` rows.
     fn hold(&self, rows: u64) -> ReordererGeneration {
+        self.hold_with_notes(rows, 10)
+    }
+
+    /// Publishes that the branch holds `rows` rows, each with a note of `note_bytes`.
+    fn hold_with_notes(&self, rows: u64, note_bytes: usize) -> ReordererGeneration {
         let mut batches = Vec::new();
         for arrival in 0..rows {
             batches.push(HeldBatch {
                 received_at: Timestamp::from_unix_nanos(5),
-                rows: vec![HeldRowsFixture::numbered_row(rows, arrival, 10)],
+                rows: vec![HeldRowsFixture::numbered_row(rows, arrival, note_bytes)],
             });
         }
         let route = HeldRoute {
@@ -160,7 +181,10 @@ impl KeepingNode {
     async fn continued(&self, copy: PersistedRuntimeStateEntry) -> Option<ReordererGeneration> {
         let executor = self.runtime.executor();
         let charge = executor
-            .reserve(MemoryClass::Bulk, copy.payload.len().arch_into())
+            .reserve(
+                nervix_execution::DataKind::Quiesce,
+                copy.payload.len().arch_into(),
+            )
             .await
             .assured("a few rows fit the bulk class");
         let next = ReplicatedReordererState::new(
@@ -227,6 +251,29 @@ async fn a_replica_is_answered_with_the_newest_rows_once_they_are_saved() {
     let saved = node.stored().assured("the node saved what it offered");
     let continued = node.continued(saved).await.assured("the branch holds rows");
     assert_same_rows(&continued, &second);
+}
+
+/// While other files fill the node's staging area, a replica still gets the newest rows, however
+/// many there are: saving them before the answer waits for none of those files.
+#[nervix_primitives::test]
+async fn a_replica_is_answered_with_the_newest_rows_while_the_staging_area_is_full() {
+    let node = KeepingNode::running_within(1);
+    let other = node
+        .runtime
+        .snapshot_staging()
+        .stage(1)
+        .await
+        .assured("an empty area has room for one file");
+    // More than one snapshot section of rows, which are never encoded in memory together.
+    let held = node.hold_with_notes(4, 3 * 1024 * 1024);
+    assert_eq!(node.answered(None).await, Some(1));
+    let stored = node.stored().assured("the answer's copy was saved first");
+    let continued = node
+        .continued(stored)
+        .await
+        .assured("the branch holds rows");
+    assert_same_rows(&continued, &held);
+    drop(other);
 }
 
 /// A forced recovery that finds no copy of a branch reports the reset, and stages a copy that holds

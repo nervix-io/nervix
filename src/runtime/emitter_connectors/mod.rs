@@ -13,6 +13,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+mod bigquery;
 mod broker_publication;
 #[cfg(test)]
 #[cfg_attr(
@@ -23,6 +24,7 @@ mod broker_publication_properties;
 mod clickhouse;
 mod client;
 mod composition;
+mod elasticsearch;
 mod http;
 mod iceberg;
 mod kafka;
@@ -46,6 +48,7 @@ mod redis;
 #[cfg(feature = "testing")]
 mod scripted_topic;
 mod sentry;
+mod snowflake;
 mod sqs;
 mod syslog;
 mod zeromq;
@@ -80,9 +83,13 @@ impl EmitterConnectorStarter {
             EmitterConnectorPlan::Otel(OtelEmitterPlan::Traces(plan)) => plan,
             EmitterConnectorPlan::Otel(OtelEmitterPlan::Metrics(plan)) => plan,
             EmitterConnectorPlan::ClickHouse(ClickHouseEmitterPlan::Table(plan)) => plan,
+            EmitterConnectorPlan::BigQuery(BigQueryEmitterPlan::Table(plan)) => plan,
+            EmitterConnectorPlan::Elasticsearch(ElasticsearchEmitterPlan::Index(plan)) => plan,
+            EmitterConnectorPlan::Elasticsearch(ElasticsearchEmitterPlan::DataStream(plan)) => plan,
             EmitterConnectorPlan::Postgres(PostgresEmitterPlan::Table(plan)) => plan,
             EmitterConnectorPlan::MySql(MySqlEmitterPlan::Table(plan)) => plan,
             EmitterConnectorPlan::MongoDb(MongoDbEmitterPlan::Collection(plan)) => plan,
+            EmitterConnectorPlan::Snowflake(SnowflakeEmitterPlan::Table(plan)) => plan,
             EmitterConnectorPlan::Iceberg(IcebergEmitterPlan::Table(plan)) => plan.as_ref(),
             EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(plan)) => plan,
         }

@@ -664,3 +664,133 @@ async fn the_end_of_a_hold_leaves_a_partition_outside_its_topology_paused() {
          again"
     );
 }
+
+/// Returning excess records pauses fetching of the returned partition immediately, rewinds to the
+/// earliest returned offset, and resumes cleanly on the next read without counting a rejection.
+#[nervix_primitives::test]
+async fn return_positions_pauses_immediately_rewinds_and_resumes_on_next_read() {
+    let broker = broker_of(1);
+    for _ in 0..3 {
+        publish_to(&broker, 0).await;
+    }
+    let plan = plan(&broker, KafkaGroupCommit::EachAcknowledgedBatch);
+    let mut held = HeldIngestor::subscribe(plan, Executor::default()).await;
+    let batch_req = IngestorBatchRequest {
+        max_messages: NonZeroUsize::new(3).assured("three is nonzero"),
+        batch_timeout: Some(Duration::from_secs(2)),
+    };
+    let batch = timeout(
+        READ_DEADLINE,
+        held.ingestor
+            .next_batch(&held.host, batch_req, &IngestorReadCancellation::new()),
+    )
+    .await
+    .assured("read finishes in time")
+    .assured("read succeeds");
+    let IngestorBatch::Messages(messages) = batch else {
+        panic!("expected messages");
+    };
+    let positions: Vec<_> = messages.iter().map(|m| m.position.clone()).collect();
+    assert_eq!(positions, [position(0, 1), position(0, 2), position(0, 3)]);
+
+    // Settle only the first record and return the remaining two.
+    held.acknowledge(&positions[..1]).await;
+    held.ingestor
+        .return_positions(&positions[1..])
+        .await
+        .assured("return_positions pauses and seeks partition 0 back to offset 1");
+    assert!(
+        held.ingestor.needs_resume_fetches(),
+        "returned partitions are paused immediately before any maintenance poll"
+    );
+
+    // Next read resumes partition 0 and reads starting at offset 1 (position offset 2).
+    let next = held.read().await;
+    assert_eq!(next, [position(0, 2)]);
+    held.acknowledge(&next).await;
+    let last = held.read().await;
+    assert_eq!(last, [position(0, 3)]);
+}
+
+/// In MODE NO ACK (`DriverCadence`), offsets are stored only when acknowledged, never on receive,
+/// so leaving the group during a pause commits the exact stop offset and never passes returned
+/// records.
+#[nervix_primitives::test]
+async fn mode_no_ack_never_stores_or_commits_past_returned_positions() {
+    let broker = broker_of(1);
+    for _ in 0..3 {
+        publish_to(&broker, 0).await;
+    }
+    let plan = plan(&broker, KafkaGroupCommit::DriverCadence);
+    let mut held = HeldIngestor::subscribe(plan.clone(), Executor::default()).await;
+    let first = held.read().await;
+    assert_eq!(first, [position(0, 1)]);
+    held.acknowledge(&first).await;
+
+    let second = held.read().await;
+    assert_eq!(second, [position(0, 2)]);
+    // Return record 1 (next offset 2) without acknowledging it, then suspend (leave_group).
+    held.ingestor
+        .return_positions(&second)
+        .await
+        .assured("return_positions rewinds and pauses partition 0");
+    held.ingestor
+        .suspend()
+        .await
+        .assured("leaving the group commits stored offsets up to the stop");
+
+    // Rejoining in a fresh consumer starts at record 1 (next offset 2), never skipping it.
+    let mut rejoined = HeldIngestor::subscribe(plan, Executor::default()).await;
+    let resumed = rejoined.read().await;
+    assert_eq!(
+        resumed,
+        [position(0, 2)],
+        "MODE NO ACK committed only the accepted offset 1 and did not pass returned record 1"
+    );
+}
+
+/// When a partition is revoked and reassigned during a pause after `return_positions`, the
+/// consumer forgets its return pause on revoke and starts the partition at its returned record
+/// when reassigned.
+#[nervix_primitives::test]
+async fn rebalance_during_pause_forgets_return_pause_and_resumes_at_returned_record() {
+    let broker = broker_of(2);
+    publish_to(&broker, 0).await;
+    publish_to(&broker, 0).await;
+    let mut plan = plan(&broker, KafkaGroupCommit::EachAcknowledgedBatch);
+    plan.config.push(ClientConfigEntry {
+        key: "partition.assignment.strategy".to_owned(),
+        value: "cooperative-sticky".to_owned(),
+    });
+    let mut held = HeldIngestor::subscribe(plan, Executor::default()).await;
+    let first = held.read().await;
+    assert_eq!(first, [position(0, 1)]);
+    held.acknowledge(&first).await;
+
+    let second = held.read().await;
+    assert_eq!(second, [position(0, 2)]);
+    held.ingestor
+        .return_positions(&second)
+        .await
+        .assured("return_positions pauses and seeks partition 0 back to offset 1");
+
+    let consumer = held.ingestor.consumer.clone();
+    let executor = held.executor.clone();
+    let before = executor.connector_blocking().submitted;
+    held.hold_until(async {
+        connector_workers_reach(
+            &executor,
+            "maintenance pauses all assigned partitions",
+            |w| w.submitted > before,
+        )
+        .await;
+        let _ = join_and_leave(&broker, "cooperative-sticky").await;
+        assigned(&consumer, 2).await;
+    })
+    .await;
+    drop(consumer);
+
+    // After the pause ends, partition 0 resumes at record 1 (next offset 2).
+    let next = held.read().await;
+    assert_eq!(next, [position(0, 2)]);
+}

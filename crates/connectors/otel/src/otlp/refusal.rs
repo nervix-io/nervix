@@ -233,7 +233,7 @@ impl OtlpEncoder {
                 SettledExport::Divided(self.service.divide(
                     export.id,
                     export.body,
-                    self.buffer_memory.as_ref(),
+                    self.buffer_memory.request.as_ref(),
                 ))
             }
             ConnectorOutcome::Transient => {

@@ -32,6 +32,7 @@ fn local_node() -> ClusterNodeName {
 fn relay(name: &str, materialized_state: Option<MaterializedRelayState>) -> NodeSchedule {
     scheduled_model(nervix_models::Model::Relay(CreateRelay {
         labels: Default::default(),
+        memory_request: None,
         name: named(name),
         schema: named("payload"),
         buffer: nonzero!(4usize),
@@ -64,6 +65,7 @@ fn mixed_schedule(domain: &DomainName) -> ScheduledDomain {
         ),
         scheduled_model(nervix_models::Model::Deduplicator(CreateDeduplicator {
             labels: Default::default(),
+            memory_request: None,
             name: named("dedupe"),
             from: ProcessorInputs::single(named("incoming")),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("unique")))
@@ -78,6 +80,7 @@ fn mixed_schedule(domain: &DomainName) -> ScheduledDomain {
         })),
         scheduled_model(nervix_models::Model::Reingestor(CreateReingestor {
             labels: Default::default(),
+            memory_request: None,
             name: named("repartition"),
             from: ProcessorInputs::single(named("unique")),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("outgoing")))
@@ -90,6 +93,7 @@ fn mixed_schedule(domain: &DomainName) -> ScheduledDomain {
         })),
         scheduled_model(nervix_models::Model::Generator(CreateGenerator {
             labels: Default::default(),
+            memory_request: None,
             name: named("synth"),
             materialized_relay: named("notifications"),
             parametrized_by: NodeParametrization::unparametrized(),

@@ -797,3 +797,53 @@ async fn a_frame_another_holder_shares_sends_its_length_prefix_first() {
     drop(kept);
     assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
 }
+
+/// A small frame prepared with [`FrameWriter::prepare_frame`] keeps its length prefix inline even
+/// when cloned for resend after a stream break, so each send still crosses in one DATA frame
+/// instead of two.
+#[nervix_primitives::test]
+async fn a_prepared_frame_shared_for_resend_still_crosses_in_one_data_frame() {
+    let executor = Executor::default();
+    let prepared =
+        FrameWriter::prepare_frame(charged_frame(&executor, SMALLEST_DELIVERY_CHUNK_FRAME).await)
+            .expect("small frame prepares cleanly");
+    let kept = prepared.clone();
+
+    let (client_io, server_io) = tokio::io::duplex(PIPE_BYTES);
+    let reader = spawn(data_frame_lengths(server_io));
+    let (mut client, connection) = client::Builder::new()
+        .handshake::<_, Bytes>(client_io)
+        .await
+        .expect("the test HTTP/2 client handshakes");
+    let driver = spawn(connection);
+    client = client.ready().await.expect("the test client is ready");
+    let (_response, stream) = client
+        .send_request(frames_request(), false)
+        .expect("the test opens one frame stream");
+    let mut writer = FrameWriter::new(stream);
+    writer
+        .send_prepared(prepared, true)
+        .await
+        .expect("the reader takes the prepared frame");
+    let lengths = reader
+        .await
+        .expect("the reader task joins")
+        .expect("the reader takes every DATA frame");
+    drop(writer);
+    driver.abort();
+    driver
+        .await
+        .discarded("the test ended the connection it no longer drives");
+
+    assert_eq!(
+        lengths,
+        one_data_frame_each(&[SMALLEST_DELIVERY_CHUNK_FRAME])
+    );
+    assert_eq!(
+        executor.memory(MemoryClass::Commands).reserved_bytes,
+        u64::try_from(SMALLEST_DELIVERY_CHUNK_FRAME).assured("a test frame's size fits u64"),
+        "the retained resend handle keeps the frame's charge"
+    );
+    drop(kept);
+    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
+}

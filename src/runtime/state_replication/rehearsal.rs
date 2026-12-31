@@ -266,7 +266,7 @@ impl Runtime {
                 charge: self
                     .inner
                     .executor
-                    .charge_nothing(MemoryClass::RestoreMetadata),
+                    .charge_nothing(nervix_execution::DataKind::Quiesce),
             },
         };
         Ok(Some(lifecycle))
@@ -380,7 +380,7 @@ impl Runtime {
         let charge = self
             .inner
             .executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(nervix_execution::DataKind::Quiesce)
             .await
             .change_context(OwnershipHandoffError::Persistence)?;
         let written = store

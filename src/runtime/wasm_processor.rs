@@ -186,6 +186,8 @@ impl WasmInstanceError {
 pub(crate) struct WasmBranchModule {
     pub(super) processor: ModelName,
     pub(super) branch: Option<BranchKey>,
+    /// The lifetime of the branch the guest serves, which every save it makes names.
+    pub(super) lifetime: nervix_branches::BranchLifetime,
     pub(super) resource: ResourceId,
     pub(super) file: String,
 }
@@ -318,7 +320,7 @@ pub(super) struct WasmLiveInstance {
 impl WasmLiveInstance {
     /// Counts this branch's guest in `unit_guests`, its execution unit's figures, for as long as
     /// the guest lives.
-    fn counted_in(mut self, unit_guests: StdArc<SharedGuestTally>) -> Self {
+    pub(super) fn counted_in(mut self, unit_guests: StdArc<SharedGuestTally>) -> Self {
         self.guest.join_tally(StdArc::clone(unit_guests.value()));
         self._unit_guests = Some(unit_guests);
         self
@@ -486,6 +488,7 @@ async fn fail_messages_without_instance<C: error_stack::Context>(
         branch
             .runtime
             .handle_structured_message_error(MessageErrorHandling {
+                executor: &branch.executor,
                 routing: branch.routing_snapshot.as_deref(),
                 domain: &branch.domain,
                 node_kind,
@@ -533,6 +536,7 @@ pub(super) async fn flush_branch_wasm_processor(
         limits,
         rejected_state_policy,
         replicated_state,
+        lifetime,
         result_roots,
         execution_now,
     } = context;
@@ -632,6 +636,7 @@ pub(super) async fn flush_branch_wasm_processor(
             input_schema: &input_schema,
             output_schemas: &output_schemas,
             replicated_state,
+            lifetime,
             execution_now,
         },
         compiled,
@@ -750,6 +755,7 @@ pub(super) struct WasmInstanceContext<'a> {
     pub(super) input_schema: &'a Arc<CompiledSchema>,
     pub(super) output_schemas: &'a [(RelayName, Arc<CompiledSchema>)],
     pub(super) replicated_state: &'a ReplicatedWasmProcessorState,
+    pub(super) lifetime: nervix_branches::BranchLifetime,
     pub(super) execution_now: Timestamp,
 }
 
@@ -823,7 +829,7 @@ impl Runtime {
         let executor = self.executor();
         let wasm = executor
             .run_blocking(
-                executor.charge_nothing(nervix_execution::MemoryClass::Bulk),
+                executor.charge_nothing(nervix_execution::DataKind::Quiesce),
                 move |_charge, _cancellation| module.read_all(),
             )
             .await
@@ -923,6 +929,7 @@ pub(super) async fn ensure_wasm_processor_instance(
         input_schema,
         output_schemas,
         replicated_state,
+        lifetime,
         execution_now,
     } = context;
     let compiled_module = match compiled.as_ref() {
@@ -951,6 +958,7 @@ pub(super) async fn ensure_wasm_processor_instance(
         let module = WasmBranchModule {
             processor: processor.clone(),
             branch: branch.key.clone(),
+            lifetime,
             resource: ResourceId::new(branch.domain.clone(), resource.clone(), resource_version),
             file: file.to_string(),
         };
@@ -958,6 +966,13 @@ pub(super) async fn ensure_wasm_processor_instance(
         let saved = match replicated_state.newest_save() {
             Ok(saved) => saved,
             Err(error) => return Err(module.authority_failure(error)),
+        };
+        // A guest continues only from a save its own branch lifetime made. A save of an ended
+        // lifetime, which a copy kept after its branch was removed, or of a later one, is not this
+        // branch's, so the guest starts empty and its first save replaces it.
+        let restorable = match &saved {
+            Some(saved) => saved.restorable(lifetime.opening(saved.lifetime())),
+            None => None,
         };
         let unit_guests = branch
             .runtime
@@ -974,7 +989,7 @@ pub(super) async fn ensure_wasm_processor_instance(
                 limits,
                 init,
                 execution_now,
-                saved.as_ref().and_then(GuestSave::restorable),
+                restorable,
             )
             .await;
         let live = match instantiation {
@@ -986,7 +1001,7 @@ pub(super) async fn ensure_wasm_processor_instance(
                 {
                     branch
                         .runtime
-                        .raise_wasm_state_recovery(replicated_state.placement(), rejection);
+                        .raise_wasm_state_recovery(replicated_state, lifetime, rejection);
                 }
                 return Err(failure);
             }
@@ -1108,6 +1123,7 @@ mod tests {
     fn sessionizer_module(branch: Option<BranchKey>) -> WasmBranchModule {
         WasmBranchModule {
             processor: ModelName::parse("sessionizer").expect("valid identifier"),
+            lifetime: nervix_branches::BranchLifetime::new(branch.as_ref().map(|_| 1)),
             branch,
             resource: ResourceId::new(
                 DomainName::parse("events").expect("valid domain"),
@@ -1540,6 +1556,7 @@ mod tests {
         let scheduled = NodeSchedule::new(
             nervix_models::Model::WasmProcessor(nervix_models::CreateWasmProcessor {
                 labels: Default::default(),
+                memory_request: None,
                 name: nervix_models::WasmProcessorName::parse("sessionizer")
                     .expect("valid identifier"),
                 from: nervix_models::ProcessorInputs::single(
@@ -1581,6 +1598,7 @@ mod tests {
         let relay_node = |name: &str| {
             scheduled_model(nervix_models::Model::Relay(nervix_models::CreateRelay {
                 labels: Default::default(),
+                memory_request: None,
                 name: RelayName::parse(name).expect("valid relay name"),
                 schema: schema.clone(),
                 buffer: nonzero!(2usize),

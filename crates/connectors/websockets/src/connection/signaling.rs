@@ -48,7 +48,10 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{
     WebSocketStream,
-    tungstenite::{Error as WebSocketError, Message, protocol::frame::coding::CloseCode},
+    tungstenite::{
+        Error as WebSocketError, Message,
+        protocol::{ReceiveAllocation, frame::coding::CloseCode},
+    },
 };
 
 mod plan;
@@ -620,7 +623,7 @@ impl SessionState {
         websocket: &mut WebsocketSessionSocket<'_, S>,
     ) -> error_stack::Result<(), WebsocketSignalingError>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send,
+        S: WebsocketSessionTransport,
         D: for<'socket> WebsocketSignalingDelivery<
                 WebsocketSessionSocket<'socket, S>,
                 WebsocketSignalingError,
@@ -633,30 +636,77 @@ impl SessionState {
     }
 }
 
+/// One message and the memory reservation its receive path transferred with it.
+pub struct WebsocketSessionMessage {
+    pub message: Message,
+    pub allocation: Option<ReceiveAllocation>,
+}
+
+/// The socket operations the signaling protocol uses. A transport that waits for receive
+/// admission can pause the signaling deadline for that wait.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the session receives and sends messages throughout signaling and data delivery"
+    )
+)]
+pub trait WebsocketSessionTransport: Send {
+    fn receive(
+        &mut self,
+        deadline: Option<&time::PausableDeadline>,
+    ) -> impl Future<Output = Option<Result<WebsocketSessionMessage, WebSocketError>>> + Send;
+
+    fn write(
+        &mut self,
+        message: Message,
+    ) -> impl Future<Output = Result<(), WebSocketError>> + Send;
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> WebsocketSessionTransport for WebSocketStream<S> {
+    async fn receive(
+        &mut self,
+        _deadline: Option<&time::PausableDeadline>,
+    ) -> Option<Result<WebsocketSessionMessage, WebSocketError>> {
+        self.next().await.map(|result| {
+            result.map(|message| WebsocketSessionMessage {
+                message,
+                allocation: None,
+            })
+        })
+    }
+
+    async fn write(&mut self, message: Message) -> Result<(), WebSocketError> {
+        SinkExt::send(self, message).await
+    }
+}
+
 /// A connected peer that can keep one message already read at a response boundary. A handshake
 /// and the established session share it, so a control frame is still interpreted by its owner.
 pub struct WebsocketSessionSocket<'a, S> {
-    websocket: &'a mut WebSocketStream<S>,
-    next: Option<(Message, time::Instant)>,
+    websocket: &'a mut S,
+    next: Option<(WebsocketSessionMessage, time::Instant)>,
     deferred_arrival: Option<time::Instant>,
+    deadline: Option<time::PausableDeadline>,
 }
 
-impl<'a, S: AsyncRead + AsyncWrite + Unpin> WebsocketSessionSocket<'a, S> {
-    pub fn new(websocket: &'a mut WebSocketStream<S>) -> Self {
+impl<'a, S: WebsocketSessionTransport> WebsocketSessionSocket<'a, S> {
+    pub fn new(websocket: &'a mut S) -> Self {
         Self {
             websocket,
             next: None,
             deferred_arrival: None,
+            deadline: None,
         }
     }
 
-    pub async fn next(&mut self) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
+    pub async fn next(&mut self) -> Option<Result<WebsocketSessionMessage, WebSocketError>> {
         if let Some((message, received_at)) = self.next.take() {
             self.deferred_arrival = Some(received_at);
             return Some(Ok(message));
         }
         self.deferred_arrival = None;
-        self.websocket.next().await
+        self.websocket.receive(self.deadline.as_ref()).await
     }
 
     pub async fn send(
@@ -664,13 +714,13 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> WebsocketSessionSocket<'a, S> {
         message: Message,
     ) -> error_stack::Result<(), WebsocketSignalingError> {
         self.websocket
-            .send(message)
+            .write(message)
             .await
             .map_err(|error| Report::new(WebsocketSignalingError::Send(Box::new(error))))
     }
 
     /// Leaves a data message read during a response race for the next serial read to interpret.
-    pub fn put_back(&mut self, message: Message, received_at: time::Instant) {
+    pub fn put_back(&mut self, message: WebsocketSessionMessage, received_at: time::Instant) {
         assert!(
             self.next.is_none(),
             "the socket has just yielded the message to put back"
@@ -745,7 +795,7 @@ impl WebsocketSignalingSession {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
         D: for<'socket> WebsocketSignalingDelivery<
-                WebsocketSessionSocket<'socket, S>,
+                WebsocketSessionSocket<'socket, WebSocketStream<S>>,
                 WebsocketSignalingError,
             >,
     {
@@ -759,7 +809,7 @@ impl WebsocketSignalingSession {
         host: &WebsocketSignalingHost<'_, D>,
     ) -> error_stack::Result<(), WebsocketSignalingError>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send,
+        S: WebsocketSessionTransport,
         D: for<'socket> WebsocketSignalingDelivery<
                 WebsocketSessionSocket<'socket, S>,
                 WebsocketSignalingError,
@@ -771,15 +821,14 @@ impl WebsocketSignalingSession {
             state: JsonValue::Object(serde_json::Map::new()),
             accepting: self.protocol.accept_data,
         };
-        let outcome = nervix_primitives::declare_timer!(
-            deadline,
-            "Bounds the wait by the operation's deadline",
-            time::timeout(
-                self.protocol.timeout,
-                self.run_steps(websocket, &mut pending, &mut session, host),
-            )
-        )
-        .await;
+        let deadline = time::PausableDeadline::start(self.protocol.timeout);
+        websocket.deadline = Some(deadline.clone());
+        let outcome = nervix_primitives::select! {
+            biased;
+            result = self.run_steps(websocket, &mut pending, &mut session, host) => Ok(result),
+            elapsed = deadline.expired() => Err(elapsed),
+        };
+        websocket.deadline = None;
 
         match outcome {
             Ok(result) => result,
@@ -801,7 +850,7 @@ impl WebsocketSignalingSession {
         host: &WebsocketSignalingHost<'_, D>,
     ) -> error_stack::Result<(), WebsocketSignalingError>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send,
+        S: WebsocketSessionTransport,
         D: for<'socket> WebsocketSignalingDelivery<
                 WebsocketSessionSocket<'socket, S>,
                 WebsocketSignalingError,
@@ -853,7 +902,7 @@ impl WebsocketSignalingSession {
         host: &WebsocketSignalingHost<'_, D>,
     ) -> error_stack::Result<(), WebsocketSignalingError>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send,
+        S: WebsocketSessionTransport,
         D: for<'socket> WebsocketSignalingDelivery<
                 WebsocketSessionSocket<'socket, S>,
                 WebsocketSignalingError,
@@ -864,7 +913,10 @@ impl WebsocketSignalingSession {
             let Some(message) = websocket.next().await else {
                 return Err(Report::new(WebsocketSignalingError::Ended));
             };
-            let message = message
+            let WebsocketSessionMessage {
+                message,
+                allocation: _allocation,
+            } = message
                 .map_err(|error| Report::new(WebsocketSignalingError::Receive(Box::new(error))))?;
             let frame = match message {
                 Message::Text(text) => WebsocketDataFrame::Text(text),

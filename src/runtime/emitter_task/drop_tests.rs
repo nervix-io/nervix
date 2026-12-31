@@ -60,14 +60,14 @@ const DOMAIN: [&str; 10] = [
     "CREATE RELAY orders SCHEMA order UNPARAMETRIZED;",
     "CREATE RELAY settings SCHEMA setting UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY \
      TIMESTAMP;",
-    "CREATE HTTP CLIENT api CONFIG { 'endpoint' = 'http://destination.invalid', 'timeout_ms' = \
+    "CREATE HTTP CLIENT api CONFIG { endpoint = 'http://destination.invalid', timeout_ms = \
      1000 };",
-    "CREATE RABBITMQ CLIENT exchanges CONFIG { 'addr' = 'amqp://destination.invalid:5672' };",
-    "CREATE SQS CLIENT queues CONFIG { 'endpoint' = 'http://destination.invalid', 'region' = \
-     'us-east-1', 'access_key_id' = 'fixture', 'secret_access_key' = 'fixture', 'timeout_ms' = \
+    "CREATE RABBITMQ CLIENT exchanges CONFIG { addr = 'amqp://destination.invalid:5672' };",
+    "CREATE SQS CLIENT queues CONFIG { endpoint = 'http://destination.invalid', region = \
+     'us-east-1', access_key_id = 'fixture', secret_access_key = 'fixture', timeout_ms = \
      1000 };",
-    "CREATE CLICKHOUSE CLIENT warehouse MAX REQUESTS 1 CONFIG { 'addr' = \
-     'http://destination.invalid:8123', 'timeout_ms' = 1000 };",
+    "CREATE CLICKHOUSE CLIENT warehouse MAX REQUESTS 1 CONFIG { addr = \
+     'http://destination.invalid:8123', timeout_ms = 1000 };",
 ];
 
 /// A client emitter nobody reads, whose batches wait in its buffer for a flush cadence no test
@@ -741,7 +741,7 @@ fn assert_a_waiting_publish_releases_its_batch(statement: &'static str, start: P
         emitter
             .wait_until(
                 "a publish holds the batch's payload for a consumer",
-                |emitter| emitter.executor.snapshot().bulk_memory.reserved_bytes > 0,
+                |emitter| emitter.executor.data_memory().total_bytes > 0,
             )
             .await;
         let mut events = runtime.subscribe_events();
@@ -762,7 +762,7 @@ fn assert_a_waiting_publish_releases_its_batch(statement: &'static str, start: P
             );
         }
         let returned = async {
-            while executor.snapshot().bulk_memory.reserved_bytes > 0 {
+            while executor.data_memory().total_bytes > 0 {
                 nervix_primitives::task::consume_budget().await;
                 nervix_primitives::task::yield_now().await;
             }

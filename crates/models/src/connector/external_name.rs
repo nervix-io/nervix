@@ -39,8 +39,14 @@ pub enum ExternalNameError {
     Empty,
     #[error("is {actual} bytes long, longer than the {max} bytes allowed")]
     TooLong { max: usize, actual: usize },
-    #[error("holds '{ch}', which it may not hold")]
+    #[error("is {actual} characters long, longer than the {max} characters allowed")]
+    TooManyCharacters { max: usize, actual: usize },
+    /// The character is shown escaped where it has no visible form of its own, as a NUL has not.
+    #[error("holds {ch:?}, which it may not hold")]
     InvalidChar { ch: char },
+    /// The sequence is named in words, such as `two double quotes in a row`.
+    #[error("holds {sequence}, which it may not hold")]
+    InvalidSequence { sequence: &'static str },
     #[error("starts with '{ch}', which it may not start with")]
     InvalidFirstChar { ch: char },
     #[error("may not be '{name}'")]

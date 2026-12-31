@@ -68,6 +68,10 @@ Feature: A promoted replica continues an unparametrized processor from the copy 
     And runtime state replicas stop following their owners
     And node "{{failed_owner}}" is stopped
     Then node "{{promoted_replica}}" eventually observes a stable leader
+    And within "30s" these Plexus commands complete on node "{{promoted_replica}}"
+      """
+      CREATE SCHEMA failover_probe ( id I64 );
+      """
     And within "60s" node "{{promoted_replica}}" eventually reports scheduled "deduplicator" "dedup_txns" owner equals placeholder "promoted_replica"
     When these Plexus commands are executed on node "{{promoted_replica}}"
       """

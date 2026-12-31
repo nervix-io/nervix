@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use futures_util::poll;
 use meticulous::OptionExt as _;
-use nervix_interconnect::state_change::StateChangeScope;
+use nervix_interconnect::state_change::{
+    ConfirmedBranchTables, ConfirmedPartitions, StateChangeScope, UnitTaskId,
+};
 use nervix_models::{BranchKeyPosition, Unit};
 
 use super::*;
@@ -29,6 +31,7 @@ fn finished() -> StateChangeRunEnd {
     StateChangeRunEnd {
         counts: StateChangeCounts::of_branch(1, 0),
         failed: FailedBranchChanges::default(),
+        confirmed: None,
         ending: StateChangeRunEnding::Finished,
     }
 }
@@ -117,7 +120,7 @@ fn an_asker_that_is_gone_stops_every_run_it_asked_for() {
 }
 
 /// No task of the unit runs in a stopped domain, so its run waits, and says where the change goes
-/// on when its node turns off.
+/// on when its node turns off. It hands back the branch tables that an earlier run had confirmed.
 #[nervix_primitives::test]
 async fn a_run_without_a_unit_says_how_far_it_came_once_its_node_turns_off() {
     let shop = Shop::open().await;
@@ -125,17 +128,23 @@ async fn a_run_without_a_unit_says_how_far_it_came_once_its_node_turns_off() {
     let change = shop.planned(keys_of_seen_txns()).await;
     let unit = Unit::partition(2);
     let after = Some(BranchKeyPosition::new(vec![7; 32]));
+    let confirmed = Some(ConfirmedBranchTables {
+        task: UnitTaskId::new([3; 16]),
+        partitions: ConfirmedPartitions::Own,
+    });
     let placed = StateChangeScope::Placed {
         after: after.clone(),
         through: None,
         visits: Vec::new(),
+        confirmed,
     };
     let misplaced = StateChangeScope::Misplaced {
         after: after.clone(),
     };
-    let ended = |ending| StateChangeRunEnd {
+    let ended = |confirmed, ending| StateChangeRunEnd {
         counts: StateChangeCounts::default(),
         failed: FailedBranchChanges::default(),
+        confirmed,
         ending,
     };
 
@@ -147,11 +156,14 @@ async fn a_run_without_a_unit_says_how_far_it_came_once_its_node_turns_off() {
         tokio::pin!(stopped);
         assert!(poll!(stopped.as_mut()).is_pending());
         stop.cancel();
-        assert_eq!(stopped.await, ended(StateChangeRunEnding::Stopped));
+        assert_eq!(
+            stopped.await,
+            ended(confirmed, StateChangeRunEnding::Stopped)
+        );
     }
 
     let wanted = CancellationToken::new();
-    for scope in [placed, misplaced] {
+    for (scope, confirmed) in [(placed, confirmed), (misplaced, None)] {
         let run = shop.service.run_state_change(&change, unit, scope, &wanted);
         tokio::pin!(run);
         if !runs.units_ended.is_cancelled() {
@@ -159,12 +171,10 @@ async fn a_run_without_a_unit_says_how_far_it_came_once_its_node_turns_off() {
             runs.units_ended.cancel();
         }
         // A run that is asked for this late begins nothing, and ends the same way.
-        assert_eq!(
-            run.await,
-            ended(StateChangeRunEnding::NodeTurnsOff {
-                after: after.clone()
-            })
-        );
+        let turned_off = StateChangeRunEnding::NodeTurnsOff {
+            after: after.clone(),
+        };
+        assert_eq!(run.await, ended(confirmed, turned_off));
     }
 
     shop.close().await;

@@ -350,8 +350,9 @@ Feature: Accepted work waits for internal CPU room
       | cluster_size | kind         | processor     |
       | 1            | deduplicator | unique_events |
 
-    # A three-node attempt does about 116 CPU-seconds of work, 5.4 cores on an idle host, so it
-    # declares the 24-slot pool's largest weight.
+    # A three-node attempt does about 63 to 89 CPU-seconds of work (2.0 to 2.5 cores on a 12-core
+    # host) after delivery-level keepalives replaced per-row progress storms; keep the conservative
+    # three-node slot weight for parallel shard runs.
     @accepted_stateful_keys @slots_6
     Examples:
       | cluster_size | kind         | processor     |

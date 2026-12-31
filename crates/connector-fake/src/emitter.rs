@@ -1,4 +1,4 @@
-//! Scripted implementations of the four emitter boundaries.
+//! Scripted implementations of the five emitter boundaries.
 //!
 //! Layer: test harness.
 //! - **Owns.** Publish scripts, complete write observations, payload preparation and staged commits.
@@ -41,6 +41,24 @@ pub enum PublishAnswer {
     /// A row request emitter delivers every request handed over before the `at`-th, then divides
     /// that one into one part for each row it carries, which ends the write.
     DivideAt(usize),
+    /// A row write emitter answers each write it was handed, in order, and fails the call when one
+    /// of them was not written or has no answer.
+    Writes(Vec<WriteAnswer>),
+    /// A row write emitter never answers, so the call lasts until the host drops it.
+    NeverAnswer,
+}
+
+/// The answer to one write a row write emitter was handed.
+#[derive(Clone, Debug)]
+pub enum WriteAnswer {
+    Deliver,
+    /// The destination took no row, because of the rows at these places in the write.
+    RefuseRows(Vec<usize>),
+    /// The destination took no row, because of data its answer does not place in one.
+    Refuse,
+    NotWritten,
+    /// Nobody learns whether the destination took the write.
+    Unanswered,
 }
 
 /// A finite script refuses an unexpected extra publish; repetition is always explicit.
@@ -149,6 +167,9 @@ impl PublishScript {
             PublishAnswer::DivideAt(_) => {
                 panic!("only a row request emitter divides a request it was handed")
             }
+            PublishAnswer::Writes(_) | PublishAnswer::NeverAnswer => {
+                panic!("only a row write emitter answers for whole writes, or never answers")
+            }
         }
         outcome
     }
@@ -234,27 +255,70 @@ pub struct RecordedRows {
     pub carriers: Vec<RecordedCarrier>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarrierSelection {
     pub batch_index: usize,
     pub rows: Vec<usize>,
 }
 
+impl RecordedRows {
+    fn of(rows: &MappedEmitterRows<'_>) -> Self {
+        let mut carriers = Vec::with_capacity(rows.carriers.len());
+        for carrier in &rows.carriers {
+            carriers.push(RecordedCarrier {
+                batch_index: carrier.batch_index,
+                batch: carrier.batch.clone(),
+                rows: carrier.selected_rows.to_vec(),
+                occurred_at: carrier.occurred_at,
+            });
+        }
+        Self {
+            columns: rows.target_columns.to_vec(),
+            carriers,
+        }
+    }
+
+    /// The rows every carrier selects, without the columns that hold their values.
+    pub fn selection(&self) -> Vec<CarrierSelection> {
+        self.carriers
+            .iter()
+            .map(|carrier| CarrierSelection {
+                batch_index: carrier.batch_index,
+                rows: carrier.rows.clone(),
+            })
+            .collect()
+    }
+}
+
 impl EmitterObservations<RecordedRows> {
     pub fn selections(&self) -> Vec<Vec<CarrierSelection>> {
-        let mut writes = Vec::with_capacity(self.writes.len());
-        for write in &self.writes {
-            let carriers = write
-                .carriers
-                .iter()
-                .map(|carrier| CarrierSelection {
-                    batch_index: carrier.batch_index,
-                    rows: carrier.rows.clone(),
-                })
-                .collect();
-            writes.push(carriers);
+        self.writes.iter().map(RecordedRows::selection).collect()
+    }
+}
+
+/// One write of a row write emitter, with the key it was handed over under.
+pub struct RecordedRowWrite {
+    pub key: EmitterRowWriteKey,
+    pub rows: RecordedRows,
+}
+
+impl EmitterObservations<Vec<RecordedRowWrite>> {
+    /// The rows of every write of every call, in the order the host handed them over.
+    pub fn selections(&self) -> Vec<Vec<Vec<CarrierSelection>>> {
+        let mut calls = Vec::with_capacity(self.writes.len());
+        for call in &self.writes {
+            calls.push(call.iter().map(|write| write.rows.selection()).collect());
         }
-        writes
+        calls
+    }
+
+    /// The key of every write of every call, in the order the host handed them over.
+    pub fn keys(&self) -> Vec<Vec<EmitterRowWriteKey>> {
+        let mut calls = Vec::with_capacity(self.writes.len());
+        for call in &self.writes {
+            calls.push(call.iter().map(|write| write.key).collect());
+        }
+        calls
     }
 }
 
@@ -301,6 +365,7 @@ pub struct Records;
 pub struct HttpRequests;
 pub struct Rows;
 pub struct RowRequests;
+pub struct RowWrites;
 
 #[derive(Default)]
 pub enum PayloadPreparation {
@@ -318,6 +383,26 @@ pub enum RequestPreparation {
 impl Default for RequestPreparation {
     fn default() -> Self {
         Self::Pairs(NonZeroUsize::new(2).assured("two is positive"))
+    }
+}
+
+/// How a scripted row write emitter plans the rows it is handed, and takes the writes it planned.
+pub struct WritePlanning {
+    /// The most rows one write carries, whichever carriers they come from.
+    pub rows: NonZeroUsize,
+    /// The most writes one call is handed.
+    pub outstanding: NonZeroUsize,
+    /// Whether the last write also names a row nobody handed over.
+    pub foreign_row: bool,
+}
+
+impl Default for WritePlanning {
+    fn default() -> Self {
+        Self {
+            rows: NonZeroUsize::MAX,
+            outstanding: NonZeroUsize::MIN,
+            foreign_row: false,
+        }
     }
 }
 
@@ -343,6 +428,12 @@ impl EmitterFamily for RowRequests {
     const KIND: EmitterEntityKind = EmitterEntityKind::Otel(nervix_models::OtelEmitterEntity::Logs);
     type Write = Vec<EmitterRowRequest>;
     type Preparation = RequestPreparation;
+}
+impl EmitterFamily for RowWrites {
+    const KIND: EmitterEntityKind =
+        EmitterEntityKind::Snowflake(nervix_models::SnowflakeEmitterEntity::Table);
+    type Write = Vec<RecordedRowWrite>;
+    type Preparation = WritePlanning;
 }
 
 struct PendingStage {
@@ -776,26 +867,17 @@ impl RowEmitter for FakeEmitter<Rows> {
         } else {
             outcome
         };
-        let mut carriers = Vec::new();
-        for carrier in rows.carriers {
-            if stage_write {
+        let recorded = RecordedRows::of(&rows);
+        if stage_write {
+            for carrier in rows.carriers {
                 self.stage(
                     carrier.selected_rows.len(),
                     carrier.occurred_at,
                     carrier.acknowledgements,
                 );
             }
-            carriers.push(RecordedCarrier {
-                batch_index: carrier.batch_index,
-                batch: carrier.batch.clone(),
-                rows: carrier.selected_rows.to_vec(),
-                occurred_at: carrier.occurred_at,
-            });
         }
-        self.observations.lock().writes.push(RecordedRows {
-            columns: rows.target_columns.to_vec(),
-            carriers,
-        });
+        self.observations.lock().writes.push(recorded);
         outcome
     }
 }
@@ -922,6 +1004,145 @@ impl FakeEmitter<RowRequests> {
             id: divided.id,
             parts,
         });
+        outcome
+    }
+}
+
+#[async_trait]
+impl RowWriteEmitter for FakeEmitter<RowWrites> {
+    fn outstanding_writes(&self) -> NonZeroUsize {
+        self.preparation.outstanding
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "The test harness records one preparation before planning its writes",
+            key = "one scripted emitter observation log",
+            bound = "one synchronous preparation-counter update; guards end before any await"
+        )
+    )]
+    async fn prepare(
+        &mut self,
+        rows: MappedEmitterRows<'_>,
+    ) -> EmitterWriteResult<RowWritePreparation> {
+        {
+            let mut observations = self.observations.lock();
+            observations.preparations = observations
+                .preparations
+                .checked_add(1)
+                .assured("the fixture prepares a bounded set of runs");
+        }
+        let mut prepared = RowWritePreparation::default();
+        for write in rows.members().chunks(self.preparation.rows.get()) {
+            prepared.writes.push(PreparedRowWrite {
+                members: write.iter().map(|member| rows.position(*member)).collect(),
+            });
+        }
+        if self.preparation.foreign_row
+            && let Some(write) = prepared.writes.last_mut()
+            && let Some(last) = write.members.last().copied()
+        {
+            write.members.push(EmitterRecordPosition {
+                row_index: last
+                    .row_index
+                    .checked_add(1)
+                    .assured("the fixture's rows are held in memory"),
+                ..last
+            });
+        }
+        Ok(prepared)
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "The test harness publishes every received write to its assertion owner",
+            key = "one scripted emitter observation log",
+            bound = "one synchronous append of the writes of one call; guards end before any await"
+        )
+    )]
+    async fn publish(&mut self, writes: Vec<EmitterRowWrite<'_>>) -> RowWriteOutcome {
+        let recorded = writes
+            .iter()
+            .map(|write| RecordedRowWrite {
+                key: write.key,
+                rows: RecordedRows::of(&write.rows),
+            })
+            .collect();
+        self.observations.lock().writes.push(recorded);
+        match self.script.next() {
+            PublishAnswer::Writes(answers) => Self::answer_writes(&writes, answers),
+            PublishAnswer::NeverAnswer => std::future::pending().await,
+            answer => {
+                let members: Vec<_> = writes
+                    .iter()
+                    .map(|write| (write.id, Timestamp::from_unix_nanos(0)))
+                    .collect();
+                let parts = PublishScript::answer_with(answer, &members).into_parts();
+                let mut outcome = RowWriteOutcome::with_capacity(writes.len());
+                for id in parts.delivered {
+                    outcome.answer(id, RowWriteAnswer::Delivered);
+                }
+                for RejectedEmitterMember { id, error } in parts.rejected {
+                    outcome.answer(id, RowWriteAnswer::Refused(error));
+                }
+                if let Some(error) = parts.infrastructure_error {
+                    outcome.fail(error);
+                }
+                outcome
+            }
+        }
+    }
+}
+
+impl FakeEmitter<RowWrites> {
+    fn answer_writes(writes: &[EmitterRowWrite<'_>], answers: Vec<WriteAnswer>) -> RowWriteOutcome {
+        assert_eq!(
+            answers.len(),
+            writes.len(),
+            "the script answers each handed write"
+        );
+        let mut outcome = RowWriteOutcome::with_capacity(writes.len());
+        let mut failed = false;
+        for (write, answer) in writes.iter().zip(answers) {
+            let answer = match answer {
+                WriteAnswer::Deliver => RowWriteAnswer::Delivered,
+                WriteAnswer::RefuseRows(places) => {
+                    let members = write.rows.members();
+                    let mut refused = Vec::with_capacity(places.len());
+                    for place in places {
+                        let member = *members
+                            .get(place)
+                            .assured("the script refuses a row the write carries");
+                        refused.push(RejectedEmitterMember::external(
+                            write.rows.position(member),
+                            write.rows.occurred_at(member),
+                            "refused row".to_string(),
+                            None,
+                        ));
+                    }
+                    RowWriteAnswer::RowsRefused(refused)
+                }
+                WriteAnswer::Refuse => write.refused("refused write".to_string(), None),
+                WriteAnswer::NotWritten => {
+                    failed = true;
+                    RowWriteAnswer::NotWritten
+                }
+                WriteAnswer::Unanswered => {
+                    failed = true;
+                    continue;
+                }
+            };
+            outcome.answer(write.id, answer);
+        }
+        if failed {
+            outcome.fail(Report::new(EmitterWriteError::Publish {
+                connector: "scripted",
+            }));
+        }
         outcome
     }
 }

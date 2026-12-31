@@ -219,6 +219,7 @@ fn a_branch_keeps_the_copy_it_was_claimed_with_while_a_step_changes_it() {
     let slot = ProcessorBranchSlot::Released(ReleasedProcessorBranch {
         last_activity: Timestamp::from_unix_nanos(1_000),
         incarnation: 4,
+        wasm_generation: None,
         checkpoints: Vec::new(),
         claimed_copy: Some(Arc::new(claimed)),
         start: holder_start(1),

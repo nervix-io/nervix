@@ -19,7 +19,7 @@ Feature: Exact decimal writes to SQL tables
         FROM SCHEMA reading MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
         TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = '{{postgres_addr}}' };
+      CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 2 CONFIG { addr = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER readings_out FROM readings TO db TABLE 'decimal_orders_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'price_key' = input.price_key, 'id' = input.id, 'amount' = input.amount,
@@ -90,7 +90,7 @@ Feature: Exact decimal writes to SQL tables
         FROM SCHEMA reading MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
         TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = '{{<endpoint>}}' };
+      CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2 CONFIG { addr = '{{<endpoint>}}' };
       CREATE MYSQL TABLE EMITTER readings_out FROM readings TO db TABLE 'decimal_orders_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'price_key' = input.price_key, 'id' = input.id, 'amount' = input.amount,
@@ -151,7 +151,7 @@ Feature: Exact decimal writes to SQL tables
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA reading (amount DECIMAL< 76, 4 >);
       CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
-      CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = '{{mysql_addr}}' };
+      CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2 CONFIG { addr = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER readings_out FROM readings TO db TABLE 'native_json_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'amounts' = vec(input.amount) }

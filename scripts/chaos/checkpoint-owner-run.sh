@@ -114,7 +114,8 @@ run_checkpoint_owner_restart() {
     checkpoint_owner_input "${checkpoint_owner_dir}/saved" 0 4
     wait_for 'both branches contain the seeded window records' 30 \
         checkpoint_owner_window_rows "${cli_host}" "${checkpoint_owner_dir}/seeded-window" 2
-    sleep 5
+    stateful_sync 'DURABLE TO 1 REPLICAS' "${checkpoint_owner_dir}/sync-seed.txt" \
+        || recovery_fail product 'the original owner and its replica did not save the seed. See stateful/sync-seed.txt'
 
     phase 'checkpoint history: make two replica publications beyond the local save'
     cli_command 'ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 10m;' >"${checkpoint_owner_dir}/long-interval.txt"

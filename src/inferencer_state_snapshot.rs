@@ -267,7 +267,7 @@ impl Snapshot<'_> {
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::{CpuForm, CpuSemaphore, Executor, MemoryClass};
+    use nervix_execution::{CpuForm, CpuSemaphore, Executor};
 
     use super::*;
 
@@ -279,7 +279,7 @@ mod tests {
         let executor = Executor::default();
         runtime.block_on(async {
             let charge = executor
-                .reserve(MemoryClass::Bulk, 64 * 1024)
+                .reserve(nervix_execution::DataKind::Quiesce, 64 * 1024)
                 .await
                 .assured("the bounded case is admitted");
             executor
@@ -374,7 +374,7 @@ mod tests {
         let section = executor.limits().snapshot_section_bytes.as_u64();
         let charge = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 section
                     .checked_mul(2)
                     .expect("the configured section working set fits"),

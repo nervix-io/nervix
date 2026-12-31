@@ -194,6 +194,119 @@ Feature: Graceful shutdown
       key={"tenant":"globex"} | "counted_by":"side_window" | "samples":3 | "total":600
       """
 
+  @shutdown_bound_group_handoff
+  Scenario Outline: A stopping node moves its other work and reports NowhereToMove when a placement group is bound to it (replicas=<replicas>)
+    Given graceful shutdown drain is enabled
+    And shutdown timeout is configured as "30s"
+    And runtime replication is configured with replica count <replicas> and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And node-3 starts with node-tags = zone=eu
+    And a 3 node nervix cluster is started
+    When leadership is transferred to node "node-1"
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading ( tenant STRING, value I64 );
+      CREATE SCHEMA reading_total ( tenant STRING, counted_by STRING, samples I64, total I64 );
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, value integer );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY kept_readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY kept_totals SCHEMA reading_total PARAMETRIZED BY by_tenant;
+      CREATE RELAY eu_readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY eu_routed SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY eu_totals SCHEMA reading_total PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge bound-stop-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT kept_ingress ON edge PATH '/kept';
+      CREATE HTTP ENDPOINT eu_ingress ON edge PATH '/eu';
+      CREATE HTTP ENDPOINT INGESTOR kept_ingestor
+        FROM kept_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO kept_readings INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR eu_ingestor
+        FROM eu_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO eu_readings INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION eu_route FROM eu_readings PARAMETRIZED BY by_tenant
+        TO eu_routed INHERIT ALL FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR eu_window FROM eu_routed
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO eu_totals
+        SET tenant = FIRST(input.tenant), counted_by = 'eu_window',
+            samples = COUNT(input.value), total = SUM(input.value);
+      CREATE WINDOW PROCESSOR kept_window FROM kept_readings
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO kept_totals
+        SET tenant = FIRST(input.tenant), counted_by = 'kept_window',
+            samples = COUNT(input.value), total = SUM(input.value);
+      CREATE PLACEMENT eu_group FROM eu_route TO eu_window REQUIRE COLOCATION;
+      CREATE PLACEMENT eu_only FOR eu_route REQUIRE NODES WHERE tag('zone') = 'eu';
+      START;
+      RELOCATE RELAY kept_readings ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY kept_totals ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY eu_readings ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY eu_totals ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE WINDOW PROCESSOR kept_window ONTO NODE node-3 IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION kept_totals_seen TO kept_totals;
+      """
+    Then node "node-1" eventually reports status containing "kind=junction name=eu_route owner=node-3"
+    And node "node-1" eventually reports status containing "kind=window_processor name=eu_window owner=node-3"
+    And node "node-1" eventually reports status containing "kind=window_processor name=kept_window owner=node-3"
+    When http payloads are posted in order to node "node-1" with host "bound-stop-{{test_id}}.example.com" path "/kept"
+      """
+      {"tenant":"acme","value":10}
+      {"tenant":"globex","value":100}
+      {"tenant":"acme","value":20}
+      {"tenant":"globex","value":200}
+      """
+    And http payloads are posted in order to node "node-1" with host "bound-stop-{{test_id}}.example.com" path "/eu"
+      """
+      {"tenant":"acme","value":10}
+      {"tenant":"globex","value":100}
+      {"tenant":"acme","value":20}
+      {"tenant":"globex","value":200}
+      """
+    And node "node-3" is stopped
+    Then the last shutdown of node "node-3" reports its moves "NowhereToMove"
+    When http payloads are posted in order to node "node-1" with host "bound-stop-{{test_id}}.example.com" path "/kept"
+      """
+      {"tenant":"acme","value":30}
+      {"tenant":"globex","value":300}
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "counted_by":"kept_window" | "samples":3 | "total":60
+      key={"tenant":"globex"} | "counted_by":"kept_window" | "samples":3 | "total":600
+      """
+    When these Plexus commands are executed on the active session
+      """
+      DELETE SUBSCRIPTION kept_totals_seen;
+      CREATE SUBSCRIPTION eu_totals_seen TO eu_totals;
+      """
+    And node "node-3" is started
+    Then node "node-3" eventually observes a stable leader
+    And node "node-1" eventually reports status containing "kind=window_processor name=eu_window owner=node-3"
+    When http payloads are posted in order to node "node-1" with host "bound-stop-{{test_id}}.example.com" path "/eu"
+      """
+      {"tenant":"acme","value":30}
+      {"tenant":"globex","value":300}
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "counted_by":"eu_window" | "samples":3 | "total":60
+      key={"tenant":"globex"} | "counted_by":"eu_window" | "samples":3 | "total":600
+      """
+
+    Examples:
+      | replicas |
+      | 0        |
+      | 1        |
+
   @shutdown_handoff_busy_gossip
   Scenario: A stopping owner hands its work over within its drain budget while another task keeps taking the leader's gossip state
     Given graceful shutdown drain is enabled
@@ -611,9 +724,9 @@ Feature: Graceful shutdown
       CREATE JUNCTION shutdown_ack_route FROM shutdown_ack_input UNPARAMETRIZED
         TO shutdown_ack_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT shutdown_ack_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER shutdown_ack_output_emitter FROM shutdown_ack_output
         TO shutdown_ack_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -685,9 +798,9 @@ Feature: Graceful shutdown
       CREATE JUNCTION held_route FROM held_ingested UNPARAMETRIZED
         TO held_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT held_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER held_output FROM held_routed
         TO held_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -864,9 +977,9 @@ Feature: Graceful shutdown
           INHERIT ALL
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT shutdown_order_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER shutdown_order_output FROM shutdown_unique_orders
         TO shutdown_order_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1119,9 +1232,9 @@ Feature: Graceful shutdown
       CREATE JUNCTION handoff_route FROM handoff_input UNPARAMETRIZED
         TO handoff_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT eligible_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER eligible_output FROM eligible_routed
         TO eligible_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1193,9 +1306,9 @@ Feature: Graceful shutdown
       CREATE JUNCTION handoff_route FROM handoff_input UNPARAMETRIZED
         TO handoff_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT eligible_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER eligible_output FROM eligible_routed
         TO eligible_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1273,9 +1386,9 @@ Feature: Graceful shutdown
       CREATE JUNCTION everyone_route FROM everyone_ingested UNPARAMETRIZED
         TO everyone_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT everyone_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER everyone_output FROM everyone_routed
         TO everyone_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1577,9 +1690,9 @@ Feature: Graceful shutdown
               total = relay_state.tenant_amounts.amount
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT generated_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER generated_output FROM generated_totals
         TO generated_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1656,9 +1769,9 @@ Feature: Graceful shutdown
           SET source = relay_state.wait_state.source
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT wait_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER wait_output FROM waiting_output
         TO wait_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1724,9 +1837,9 @@ Feature: Graceful shutdown
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT stalled_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER stalled_output FROM stalled_events
         TO stalled_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -2018,9 +2131,9 @@ Feature: Graceful shutdown
       CREATE JUNCTION saved_route FROM saved_ingested UNPARAMETRIZED
         TO saved_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT saved_sink CONFIG {
-        'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_emit_addr}}',
+        bind = 'false',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER saved_output FROM saved_routed
         TO saved_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s

@@ -71,9 +71,9 @@ async fn a_stream_request_a_full_class_cannot_decode_now_waits_and_reaches_its_h
     .to_vec();
     let held = executor
         .try_reserve(
-            nervix_execution::MemoryClass::Bulk,
+            nervix_execution::MemoryClass::Commands,
             executor
-                .memory(nervix_execution::MemoryClass::Bulk)
+                .memory(nervix_execution::MemoryClass::Commands)
                 .capacity_bytes,
         )
         .assured("the fixture occupies the untouched bulk class");
@@ -88,7 +88,7 @@ async fn a_stream_request_a_full_class_cannot_decode_now_waits_and_reaches_its_h
                 reached.store(true, Ordering::Release);
                 reserved_in_handler.store(
                     executor
-                        .memory(nervix_execution::MemoryClass::Bulk)
+                        .memory(nervix_execution::MemoryClass::Commands)
                         .reserved_bytes,
                     Ordering::Release,
                 );
@@ -136,7 +136,7 @@ async fn a_stream_request_a_full_class_cannot_decode_now_waits_and_reaches_its_h
     );
     assert_eq!(
         executor
-            .memory(nervix_execution::MemoryClass::Bulk)
+            .memory(nervix_execution::MemoryClass::Commands)
             .reserved_bytes,
         0
     );
@@ -152,7 +152,7 @@ async fn a_stream_request_waits_for_its_decoding_no_longer_than_its_sender_allow
     })
     .assured("the current request serializes")
     .to_vec();
-    let class = nervix_execution::MemoryClass::Bulk;
+    let class = nervix_execution::MemoryClass::Commands;
     let _held = executor
         .try_reserve(class, executor.memory(class).capacity_bytes)
         .assured("the fixture occupies the untouched bulk class");

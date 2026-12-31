@@ -238,9 +238,6 @@ pub(crate) struct ScannedStream<'a> {
     stream: &'a [u8],
     /// How many record batch messages follow the schema message.
     pub(crate) record_batches: usize,
-    /// How many rows those record batches declare together, read from their headers before any of
-    /// them is decoded.
-    pub(crate) rows: u64,
     /// How many bytes follow the stream's end. Only a stream that may end before its bytes do has
     /// any.
     pub(crate) trailing: usize,
@@ -677,7 +674,6 @@ impl<'a> IpcMessages<'a> {
         Ok(ScannedStream {
             stream,
             record_batches,
-            rows,
             trailing: after.len(),
         })
     }

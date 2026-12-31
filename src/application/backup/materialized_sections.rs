@@ -2,7 +2,8 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Converting one generation into an archive descriptor, bounded scalar identity
-//!   records and exact-schema Arrow IPC, staging each section before converting the next.
+//!   records and exact-schema Arrow IPC, writing each section into the node's share before
+//!   converting the next.
 //! - **Depends on.** Runtime column views, the bounded executor and archive-owned contracts.
 //! - **Must not know.** Native database keys, consensus activation or client framing.
 
@@ -21,12 +22,12 @@ use nervix_backup::{
     MaterializedIdentitiesRecord, MaterializedRecordIdentity, MaterializedRelayDescriptor,
     SectionContent, SectionPath, StateField,
 };
-use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor};
 use nervix_interconnect::{RemoteOperationFailure, RuntimeState};
 use nervix_models::ScheduledDomain;
 
 use super::{
-    CaptureSectionKey, CapturedSection,
+    captured_sections::SectionCapture,
     interconnect::{CaptureDomainStateRequest, failed, failure_context},
     state_sections::primary_node,
 };
@@ -39,11 +40,11 @@ impl SessionServiceImpl {
     pub(super) async fn stage_materialized_sections(
         &self,
         executor: &Executor,
+        capture: &mut SectionCapture<'_>,
         captured: Vec<CapturedMaterializedRelay>,
         scheduled: Option<&ScheduledDomain>,
         request: &CaptureDomainStateRequest,
-    ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
-        let mut staged = Vec::new();
+    ) -> Result<(), Report<RemoteOperationFailure>> {
         for captured in captured {
             nervix_primitives::task::consume_budget().await;
             let placement = captured.placement;
@@ -71,7 +72,6 @@ impl SessionServiceImpl {
                 unit: placement.unit,
                 schema: node.node.schema_fingerprint,
                 revision: generation.revision(),
-                fence: generation.fence(),
                 branch_generation: generation.branch_generation(),
                 record_count: u64::try_from(generation.records().len())
                     .verified("record count fits"),
@@ -81,33 +81,31 @@ impl SessionServiceImpl {
             let bytes = descriptor.encode().change_context_lazy(|| {
                 failure_context(&request.domain, "backup state section operation failed")
             })?;
-            let artifact = self
-                .stage_captured_section(executor, bytes, &request.domain)
+            capture
+                .record(
+                    executor,
+                    SectionPath::materialized_descriptor(
+                        &request.domain,
+                        &placement.identifier,
+                        placement.unit,
+                    ),
+                    MaterializedRelayDescriptor::KIND,
+                    bytes,
+                )
                 .await?;
-            let key = |path: SectionPath| CaptureSectionKey {
-                coordination: request.coordination.clone(),
-                domain: request.domain.clone(),
-                path: path.to_string(),
-            };
-            staged.push(CapturedSection {
-                key: key(SectionPath::materialized_descriptor(
-                    &request.domain,
-                    &placement.identifier,
-                    placement.unit,
-                )),
-                content: SectionContent::Record(MaterializedRelayDescriptor::KIND),
-                artifact,
-            });
             for (index, group) in groups.into_iter().enumerate() {
                 nervix_primitives::task::consume_budget().await;
                 let index = u32::try_from(index).verified("group count was checked");
                 let reservation = executor
-                    .reserve(MemoryClass::Bulk, 4 * MATERIALIZED_IDENTITIES_BYTES)
+                    .reserve(
+                        nervix_execution::DataKind::Quiesce,
+                        4 * MATERIALIZED_IDENTITIES_BYTES,
+                    )
                     .await
                     .change_context_lazy(|| {
                         failure_context(&request.domain, "materialized identities admission failed")
                     })?;
-                let captured = generation.clone();
+                let records = generation.clone();
                 let range = group.clone();
                 let domain = request.domain.clone();
                 let entity = placement.identifier.clone();
@@ -121,7 +119,7 @@ impl SessionServiceImpl {
                                     kind: MaterializedIdentitiesRecord::KIND,
                                 },
                             )?;
-                            let identities = captured.records()[range]
+                            let identities = records.records()[range]
                                 .iter()
                                 .map(|record| MaterializedRecordIdentity {
                                     branch: BranchKey::to_remote_key(&record.branch)
@@ -149,32 +147,18 @@ impl SessionServiceImpl {
                     .change_context_lazy(|| {
                         failure_context(&request.domain, "backup state section operation failed")
                     })?;
-                let mut writer = self
-                    .inner
-                    .runtime
-                    .try_stage_artifact(
-                        u64::try_from(bytes.len()).verified("bounded identities fit"),
+                capture
+                    .bytes(
+                        SectionPath::materialized_identities(
+                            &request.domain,
+                            &placement.identifier,
+                            placement.unit,
+                            index,
+                        ),
+                        SectionContent::Record(MaterializedIdentitiesRecord::KIND),
+                        bytes,
                     )
-                    .await
-                    .change_context_lazy(|| {
-                        failure_context(&request.domain, "backup state section operation failed")
-                    })?;
-                writer.write_chunk(bytes).await.change_context_lazy(|| {
-                    failure_context(&request.domain, "backup state section operation failed")
-                })?;
-                let artifact = writer.finish_artifact().await.change_context_lazy(|| {
-                    failure_context(&request.domain, "backup state section operation failed")
-                })?;
-                staged.push(CapturedSection {
-                    key: key(SectionPath::materialized_identities(
-                        &request.domain,
-                        &placement.identifier,
-                        placement.unit,
-                        index,
-                    )),
-                    content: SectionContent::Record(MaterializedIdentitiesRecord::KIND),
-                    artifact,
-                });
+                    .await?;
                 let columns = generation
                     .encode_columns(executor, &group)
                     .await
@@ -188,32 +172,20 @@ impl SessionServiceImpl {
                         "materialized Arrow section exceeds its limit",
                     ));
                 }
-                let mut writer = self
-                    .inner
-                    .runtime
-                    .try_stage_artifact(length)
-                    .await
-                    .change_context_lazy(|| {
-                        failure_context(&request.domain, "backup state section operation failed")
-                    })?;
-                writer.write_chunk(columns).await.change_context_lazy(|| {
-                    failure_context(&request.domain, "backup state section operation failed")
-                })?;
-                let artifact = writer.finish_artifact().await.change_context_lazy(|| {
-                    failure_context(&request.domain, "backup state section operation failed")
-                })?;
-                staged.push(CapturedSection {
-                    key: key(SectionPath::materialized_columns(
-                        &request.domain,
-                        &placement.identifier,
-                        placement.unit,
-                        index,
-                    )),
-                    content: SectionContent::MaterializedColumns,
-                    artifact,
-                });
+                capture
+                    .bytes(
+                        SectionPath::materialized_columns(
+                            &request.domain,
+                            &placement.identifier,
+                            placement.unit,
+                            index,
+                        ),
+                        SectionContent::MaterializedColumns,
+                        columns,
+                    )
+                    .await?;
             }
         }
-        Ok(staged)
+        Ok(())
     }
 }

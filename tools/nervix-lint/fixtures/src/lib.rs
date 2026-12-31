@@ -235,6 +235,16 @@ pub mod branch_ownership {
     pub struct BranchTableView {
         pub branches: LinkedBranches,
     }
+
+    #[derive(Eq, Ord, PartialEq, PartialOrd)]
+    pub struct GraphNode(pub u32);
+    /// One graph node's part of a branch.
+    pub struct NodePart(pub u32);
+
+    /// The parts of one branch, which only its graph nodes key.
+    pub struct HeldParts {
+        pub by_node: BTreeMap<GraphNode, NodePart>,
+    }
 }
 
 /// The shape of the vocabulary's setting declarations: a definition owns its one default, and a

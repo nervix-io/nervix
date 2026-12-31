@@ -18,7 +18,8 @@ use super::{
 use crate::{
     CommandPurpose, ConsoleRequest,
     backup_dialog::{
-        BackupProgress, BackupSignals, RestoreProgress, transfer_done, transfer_total,
+        BackupProgress, BackupSignals, RestoreProgress, TransferPhase, transfer_done,
+        transfer_total,
     },
     request_handoff::request_handoff,
 };
@@ -66,14 +67,18 @@ fn every_progress_reports_its_status_and_its_transfer() {
 
     assert_eq!(
         RestoreProgress::Streaming {
-            mode: RestoreMode::DryRun
+            mode: RestoreMode::DryRun,
+            reference: reference(),
+            archive_handed_over: false,
         }
         .status(),
         "dry run: streaming the archive to the leader"
     );
     assert_eq!(
         RestoreProgress::Streaming {
-            mode: RestoreMode::Apply
+            mode: RestoreMode::Apply,
+            reference: reference(),
+            archive_handed_over: true,
         }
         .status(),
         "restoring: streaming the archive to the leader"
@@ -98,6 +103,25 @@ fn every_progress_reports_its_status_and_its_transfer() {
 }
 
 #[test]
+fn sign_out_keeps_the_reference_after_the_archive_was_handed_over() {
+    Owner::new().with(|| {
+        let backups = dialog_signals();
+        backups.restore.set(RestoreProgress::Streaming {
+            mode: RestoreMode::Apply,
+            reference: reference(),
+            archive_handed_over: false,
+        });
+        backups.transfer(0, TransferPhase::Reading, 12, 12);
+        backups.transfer(0, TransferPhase::Uploading, 3, 12);
+        assert_eq!(backups.unanswered_restore(), None);
+
+        backups.transfer(0, TransferPhase::Uploading, 12, 12);
+        backups.transfer(0, TransferPhase::Uploading, 3, 12);
+        assert_eq!(backups.unanswered_restore(), Some(reference()));
+    });
+}
+
+#[test]
 fn a_second_backup_or_restore_is_refused_while_one_runs() {
     Owner::new().with(|| {
         let backups = dialog_signals();
@@ -111,6 +135,8 @@ fn a_second_backup_or_restore_is_refused_while_one_runs() {
 
         let streaming = RestoreProgress::Streaming {
             mode: RestoreMode::Apply,
+            reference: reference(),
+            archive_handed_over: false,
         };
         backups.restore.set(streaming.clone());
         let Statement::Restore(restore) = parsed(DRY_RUN) else {

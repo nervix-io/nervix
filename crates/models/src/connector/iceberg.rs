@@ -26,8 +26,8 @@ use url::Url;
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
@@ -419,13 +419,27 @@ const OPENDAL_DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the connector of a ICEBERG TABLE holds and how long it waits.
 const ICEBERG_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "records staged on disk until a commit",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("COMMIT EACH ... MAX SIZE"),
-            overflow: BufferOverflow::Backpressure,
+    buffers: &[
+        DeclaredBuffer {
+            name: BufferName::new("staged_records"),
+            counting: BufferCounting::NoData,
+            holds: "records staged on disk until a commit",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("COMMIT EACH ... MAX SIZE"),
+                overflow: BufferOverflow::Backpressure,
+            },
         },
-    }],
+        DeclaredBuffer {
+            name: BufferName::new("data_file_writer"),
+            counting: BufferCounting::Unknown,
+            holds: "rows a commit has read back from disk, laid out as the table's columns and \
+                    encoded into the row group of the data file being written",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("a Parquet row group of 1048576 rows"),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "catalog requests",

@@ -17,7 +17,7 @@ use super::*;
 impl Runtime {
     /// The states `node` keeps that a replica keeps a copy of, each with the runtime state kind
     /// it is stored as, in component order.
-    pub(super) fn replicated_states(
+    pub(in crate::runtime) fn replicated_states(
         node: &ExecutionNode,
     ) -> Vec<(OwnershipStateComponent, RuntimeStateKind)> {
         let mut replicated = Vec::new();

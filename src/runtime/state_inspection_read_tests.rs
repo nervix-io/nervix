@@ -68,7 +68,7 @@ async fn a_count_covers_every_record_and_takes_no_memory_for_them() {
     // The one byte is the walk's place among the jobs.
     let _held = hold_all_but(
         relay.node.runtime.inspection_executor(),
-        MemoryClass::Bulk,
+        MemoryClass::Commands,
         1,
     );
     let counts = count(&relay.node, None)

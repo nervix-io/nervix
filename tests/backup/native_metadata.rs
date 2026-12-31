@@ -60,14 +60,14 @@ async fn when_cli_backs_up_with_memory_measurements(
     world.backup_memory = Some(sampled);
 }
 
-#[then("the measured backup kept every node within its bulk budget without a bulk refusal")]
+#[then("the measured backup kept every node within its graph memory limit without a Data refusal")]
 fn then_measured_backup_kept_the_bulk_budget(world: &mut ScenarioWorld) {
     let sampled = world
         .backup_memory
         .take()
         .assured("a preceding step measured a CLI backup");
-    sampled.assert_bulk_within_budget();
-    sampled.assert_no_bulk_refusal("backup capture is admitted within the bulk budget");
+    sampled.assert_within_graph_memory();
+    sampled.assert_no_data_refusal("backup capture waits for its working memory");
 }
 
 /// The branch lifecycle of one entity as an archive records it, apart from the domain and the

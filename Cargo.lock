@@ -7092,6 +7092,7 @@ dependencies = [
 name = "nervix-bounded-write"
 version = "0.1.0-dev"
 dependencies = [
+ "arch-into",
  "bolero",
  "meticulous",
  "thiserror 2.0.24",
@@ -7113,6 +7114,7 @@ name = "nervix-checkpoint-replication"
 version = "0.1.0-dev"
 dependencies = [
  "bolero",
+ "futures-util",
  "meticulous",
  "nervix-models",
  "nervix-primitives",
@@ -7298,6 +7300,7 @@ dependencies = [
  "cc",
  "magnus",
  "meticulous",
+ "nervix-arbitrary",
  "nervix-client-core",
  "nervix-client-host",
  "nervix-models",
@@ -7407,6 +7410,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-bigquery"
+version = "0.1.0-dev"
+dependencies = [
+ "arch-into",
+ "arrow-array",
+ "arrow-schema",
+ "async-trait",
+ "bolero",
+ "bytes",
+ "error-stack",
+ "futures-util",
+ "googleapis-tonic-google-cloud-bigquery-storage-v1",
+ "http",
+ "hyper",
+ "hyper-util",
+ "meticulous",
+ "nervix-connector",
+ "nervix-connector-bigquery-declarations",
+ "nervix-connector-fake",
+ "nervix-dns",
+ "nervix-execution",
+ "nervix-models",
+ "nervix-primitives",
+ "nervix-test-environment",
+ "percent-encoding",
+ "prost 0.14.6",
+ "prost-reflect",
+ "prost-types 0.14.6",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tonic",
+ "tonic-types",
+ "tracing",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "nervix-connector-bigquery-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "error-stack",
+ "nervix-connector-declarations",
+ "url",
+]
+
+[[package]]
 name = "nervix-connector-clickhouse"
 version = "0.1.0-dev"
 dependencies = [
@@ -7459,6 +7514,44 @@ dependencies = [
  "strum 0.28.0",
  "thiserror 2.0.24",
  "url",
+]
+
+[[package]]
+name = "nervix-connector-elasticsearch"
+version = "0.1.0-dev"
+dependencies = [
+ "arch-into",
+ "arrow-array",
+ "arrow-schema",
+ "async-trait",
+ "base64 0.23.1",
+ "bolero",
+ "bytes",
+ "chrono",
+ "error-stack",
+ "futures-util",
+ "http",
+ "meticulous",
+ "nervix-connector",
+ "nervix-connector-elasticsearch-declarations",
+ "nervix-execution",
+ "nervix-model-harness",
+ "nervix-models",
+ "nervix-primitives",
+ "reqwest 0.13.5",
+ "serde",
+ "serde-jsonlines",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "url",
+]
+
+[[package]]
+name = "nervix-connector-elasticsearch-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7544,6 +7637,7 @@ dependencies = [
  "iceberg",
  "iceberg-catalog-rest",
  "meticulous",
+ "nervix-bounded-write",
  "nervix-connector",
  "nervix-connector-fake",
  "nervix-connector-iceberg-declarations",
@@ -8025,6 +8119,64 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-snowflake"
+version = "0.1.0-dev"
+dependencies = [
+ "alloc_count",
+ "arch-into",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
+ "async-trait",
+ "bolero",
+ "bytes",
+ "data-encoding",
+ "error-stack",
+ "flate2",
+ "http",
+ "meticulous",
+ "nervix-arbitrary",
+ "nervix-bounded-write",
+ "nervix-connector",
+ "nervix-connector-fake",
+ "nervix-connector-snowflake-declarations",
+ "nervix-connector-snowflake-writes",
+ "nervix-dns",
+ "nervix-execution",
+ "nervix-models",
+ "nervix-primitives",
+ "nervix-recovery",
+ "nervix-test-environment",
+ "reqwest 0.13.5",
+ "ryu",
+ "serde",
+ "serde_json",
+ "sqlparser",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "ubyte",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "nervix-connector-snowflake-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
+name = "nervix-connector-snowflake-writes"
+version = "0.1.0-dev"
+dependencies = [
+ "meticulous",
+]
+
+[[package]]
 name = "nervix-connector-sqs"
 version = "0.1.0-dev"
 dependencies = [
@@ -8396,6 +8548,7 @@ dependencies = [
  "imbl",
  "meticulous",
  "nervix-arbitrary",
+ "nervix-bounded-write",
  "nervix-crypto",
  "nervix-dns",
  "nervix-execution",
@@ -8539,8 +8692,10 @@ dependencies = [
  "meticulous",
  "nervix-approx-into",
  "nervix-arbitrary",
+ "nervix-connector-bigquery-declarations",
  "nervix-connector-clickhouse-declarations",
  "nervix-connector-declarations",
+ "nervix-connector-elasticsearch-declarations",
  "nervix-connector-http-declarations",
  "nervix-connector-iceberg-declarations",
  "nervix-connector-kafka-declarations",
@@ -8555,6 +8710,7 @@ dependencies = [
  "nervix-connector-rabbitmq-declarations",
  "nervix-connector-redis-declarations",
  "nervix-connector-sentry-declarations",
+ "nervix-connector-snowflake-declarations",
  "nervix-connector-sqs-declarations",
  "nervix-connector-syslog-declarations",
  "nervix-connector-websockets-declarations",
@@ -8804,6 +8960,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "globwalk",
+ "googleapis-tonic-google-cloud-bigquery-storage-v1",
  "h2",
  "http",
  "http-body-util",
@@ -8852,6 +9009,7 @@ dependencies = [
  "playwright-rs",
  "prost 0.13.5",
  "prost 0.14.6",
+ "prost-types 0.14.6",
  "pulsar",
  "rcgen 0.13.2",
  "rcgen 0.14.12",
@@ -8874,6 +9032,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tonic",
+ "tonic-prost",
  "tonic-types",
  "tower-service",
  "tracing",
@@ -8949,7 +9108,9 @@ dependencies = [
  "nervix-client-wire",
  "nervix-columnar-json",
  "nervix-connector",
+ "nervix-connector-bigquery",
  "nervix-connector-clickhouse",
+ "nervix-connector-elasticsearch",
  "nervix-connector-fake",
  "nervix-connector-http",
  "nervix-connector-iceberg",
@@ -8965,6 +9126,7 @@ dependencies = [
  "nervix-connector-rabbitmq",
  "nervix-connector-redis",
  "nervix-connector-sentry",
+ "nervix-connector-snowflake",
  "nervix-connector-sqs",
  "nervix-connector-syslog",
  "nervix-connector-websockets",
@@ -8993,6 +9155,7 @@ dependencies = [
  "nervix-revision-installation",
  "nervix-roto",
  "nervix-simd-kernels",
+ "nervix-staging-room",
  "nervix-storage-keys",
  "nervix-test-environment",
  "nervix-tls",
@@ -9075,6 +9238,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-staging-room"
+version = "0.1.0-dev"
+dependencies = [
+ "bolero",
+ "error-stack",
+ "meticulous",
+ "nervix-model-harness",
+ "nervix-primitives",
+ "nervix-recovery",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "nervix-storage-keys"
 version = "0.1.0-dev"
 dependencies = [
@@ -9125,6 +9301,7 @@ name = "nervix-test-environment"
 version = "0.1.0-dev"
 dependencies = [
  "arch-into",
+ "arrow-array",
  "base64 0.23.1",
  "blake3",
  "bolero",
@@ -9141,7 +9318,13 @@ dependencies = [
  "hyper-util",
  "memchr",
  "meticulous",
+ "nervix-connector",
+ "nervix-connector-elasticsearch",
+ "nervix-connector-fake",
  "nervix-crypto",
+ "nervix-dns",
+ "nervix-execution",
+ "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
  "prost 0.14.6",
@@ -10973,7 +11156,7 @@ dependencies = [
 [[package]]
 name = "pulsar"
 version = "6.9.0"
-source = "git+https://github.com/nervix-io/pulsar-rs.git?rev=8e600fb8f26f7ea67d81107c3030a2871ddc1090#8e600fb8f26f7ea67d81107c3030a2871ddc1090"
+source = "git+https://github.com/nervix-io/pulsar-rs.git?rev=cdd7fb21ca9bca291a7f7f65a679694a1deb5fc3#cdd7fb21ca9bca291a7f7f65a679694a1deb5fc3"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -12604,6 +12787,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde-jsonlines"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "013e069239d98648ea43a9c01845b381445e88de08b5a895ef9302e3bffde03d"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "serde-value"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13334,6 +13527,15 @@ checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
  "der",
+]
+
+[[package]]
+name = "sqlparser"
+version = "0.64.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92e0d273b4f8ddd14a35ed36862acbc9cc96cec578e36ee1881a9d42e0e0f2c8"
+dependencies = [
+ "log",
 ]
 
 [[package]]
@@ -14575,8 +14777,7 @@ dependencies = [
 [[package]]
 name = "tungstenite"
 version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18e5b8366ee7a95b16d32197d0b2604b43a0be89dc5fac9f8e96ccafbaedda8a"
+source = "git+https://github.com/nervix-io/tungstenite-rs.git?rev=5c1755437f07fd05aa0b3acce5d7f7a79d0e3085#5c1755437f07fd05aa0b3acce5d7f7a79d0e3085"
 dependencies = [
  "byteorder",
  "bytes",

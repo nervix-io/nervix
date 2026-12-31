@@ -148,6 +148,16 @@ impl PartitionEpochs {
         }
     }
 
+    /// The partitions `parametrizer` had before its current ones, while a transition still moves
+    /// keys away from them.
+    pub(crate) fn previous_partitions(
+        &self,
+        parametrizer: &ParametrizerName,
+    ) -> Option<ResolvedParametrizerPartitions> {
+        let transition = self.epochs.get(parametrizer)?.transition.as_ref()?;
+        Some(transition.previous)
+    }
+
     /// Every unit `node` is scheduled as: the units of its current layout, then, for a node that
     /// keeps state per key, the units its parametrizer's transition keeps for keys placed under the
     /// previous count.

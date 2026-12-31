@@ -496,7 +496,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       | 3            |
 
   @processor_state_inspection
-  Scenario: A reorderer page read from another node waits for the owner's bulk memory to hold its first row
+  Scenario: A remote reorderer inspection builds its page while the owner's Commands memory is nearly full
     Given runtime replication is configured with replica count 0 and snapshot interval "1h"
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -536,27 +536,21 @@ Feature: Bounded typed reorderer and correlator state inspection
       SHOW REORDERER held STATE pending LIMIT 2 FORMAT JSON;
       """
     Then the last processor state counts 2 rows in 2 branches
-    # The owner keeps room for the reply's descriptor and its body's framing, but not for its first
-    # row's columns and body, which carry a 1 MiB message. The first row is what makes the read
-    # progress, so the owner waits for room for it, holding nothing, rather than refusing the read.
+    # The owner has room to receive the request. The rows exceed the Commands room left.
     When inspection client "reader" connects away from the last read processor's owner when possible
-    And bulk memory on the owner of the last read processor keeps only "524288" bytes free
+    And commands memory on the owner of the last read processor keeps only "524288" bytes free
     And client "reader" begins executing these Plexus commands in the background
       """
       SHOW REORDERER held STATE pending LIMIT 2 FORMAT JSON;
       """
-    Then the background Plexus execution is still running after "2s"
-    # Once the memory is released, the owner's page runs again within the share its first row
-    # needed and carries that row. The reply then asks the owner for the next page, with the other.
-    When bulk memory on every node is released
     Then within "30s" the background Plexus execution reaches a successful outcome
     And the background read answered 2 rows of 2 from a remote owner
+    When commands memory on every node is released
 
   @processor_state_inspection
-  Scenario Outline: A reorderer read the bulk memory cannot hold in one page pages through every held row
-    # A save of the held rows waits for more bulk memory than the scenario leaves free, and every read
-    # behind it waits as well, so none is due while the scenario runs.
-    Given runtime replication is configured with replica count 0 and snapshot interval "1h"
+  Scenario Outline: A reorderer read larger than the reply limit returns every held row across pages
+    Given every node starts with state-inspection-max-rows = 2
+    And runtime replication is configured with replica count 0 and snapshot interval "1h"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -592,17 +586,9 @@ Feature: Bounded typed reorderer and correlator state inspection
     And http payload for tenant "west" with value 4 and a 1048576 byte message is posted to host "paged-reorderer-{{test_id}}.example.com" path "/events"
     And http payload for tenant "east" with value 5 and a 1048576 byte message is posted to host "paged-reorderer-{{test_id}}.example.com" path "/events"
     And http payload for tenant "west" with value 6 and a 1048576 byte message is posted to host "paged-reorderer-{{test_id}}.example.com" path "/events"
-    Then within "30s" a client of every node sees reorderer "held" hold 6 rows
-    # Each held row carries a 1 MiB message. Gathering takes that value's bytes, the remaining
-    # columns, the selection indices and the branch runs. A page for another node also sets the
-    # row's bytes aside for the body that carries it. With 5 MiB left on the reorderer's owner, a page
-    # for a reader on its own node holds four rows and one for another node two. Each ends where the
-    # next row no longer fits, and the read goes on with the owner's next page. Every other node keeps
-    # the room it takes to receive those pages.
-    When bulk memory on the owner of the last read processor keeps only "5242880" bytes free
-    Then a client of every node reads reorderer "held" state at the default limit with every row once from more than one page of its owner
-    When bulk memory on every node is released
-    Then within "30s" every node reserves only the bulk memory the scenario holds
+    Then within "30s" DESCRIBE reorderer "held" reports 6 state rows
+    Then a client of every node reads reorderer "held" state at the default limit of 2 rows with every row once from more than one page of its owner
+    And within "30s" every node reserves only the commands memory the scenario holds
 
     Examples:
       | cluster_size |

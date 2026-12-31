@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //! - **Owns.** When a branch counts as held, as gone and as unknown while the partition count
 //!   changes: on a node that heard every step of a move, and on one that was out of reach for some.
-//!   Whom that node asks, and what ends its doubt.
+//!   Whom that node asks, what ends its doubt, and who waits there while one of its units takes over
+//!   a branch whose move it missed.
 //! - **Depends on.** The schedule a node applies, the look across its views, and the owner of two
 //!   partitions on another node, whose news and answers a test gives.
 //! - **Must not know.** How a partition takes a key over from another, or what a unit does with the
@@ -53,6 +54,45 @@ impl TestBranchPartition {
         let mut own_part = transition.clone();
         own_part.unit = self.service.subject.unit;
         runtime.note_departures(&self.service, own_part, None);
+    }
+
+    /// Same as [`Self::enter_transition`] for a service replacing `former` of the same partition
+    /// during `transition` (for example after an owner failover).
+    pub(in crate::runtime) fn enter_transition_replacing(
+        &self,
+        runtime: &Runtime,
+        transition: &UnitPartitionTransition,
+        former: &Self,
+    ) {
+        let mut own_part = transition.clone();
+        own_part.unit = self.service.subject.unit;
+        runtime.note_departures(&self.service, own_part, Some(&former.service));
+    }
+
+    /// The change that the partition took part in is over on this node.
+    pub(in crate::runtime) fn leave_transition(&self) {
+        self.service.leave_transition();
+    }
+}
+
+#[cfg(not(any(feature = "shuttle", feature = "turmoil", feature = "loom")))]
+impl BranchTableView {
+    /// This table on a node that heard in `transition` that the branches of `left` left the
+    /// partition, and not where they went.
+    pub(in crate::runtime) fn noting_that_left(
+        mut self,
+        transition: &UnitPartitionTransition,
+        left: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) -> Self {
+        let order = self.branches.order().clone();
+        let mut departures = Departures::begin(Arc::new(transition.clone()), order);
+        for (key, incarnation) in left {
+            let key = departures.departed.ordered(key);
+            let key = key.assured("a branch that left has the fields of the ones that stayed");
+            departures.note(key, incarnation);
+        }
+        self.departures = Some(departures);
+        self
     }
 }
 
@@ -210,6 +250,7 @@ impl FollowingNode {
                 key: BranchKey::to_remote_key(&Some(self.key.clone())),
                 incarnation: lifetime,
                 kind: decision,
+                wasm: BranchWasmStates::none(),
             }],
         });
         let held = self
@@ -704,7 +745,7 @@ async fn the_end_of_the_change_ends_the_question_where_its_branches_are() {
         let mut asking = pin!(runtime.locate_branches(&in_domain, &transition));
         nervix_primitives::select! {
             biased;
-            () = asking.as_mut() => panic!("the owner of one partition is away"),
+            _ = asking.as_mut() => panic!("the owner of one partition is away"),
             _ = away.confirmation.until_unanswered() => {}
         }
 
@@ -716,17 +757,18 @@ async fn the_end_of_the_change_ends_the_question_where_its_branches_are() {
         let mut asking_later = pin!(runtime.locate_branches(&in_domain, &transition));
         nervix_primitives::select! {
             biased;
-            () = asking.as_mut() => panic!("the partitions that stay are still in the change"),
-            () = asking_later.as_mut() => panic!("a partition of the change has no table here"),
+            _ = asking.as_mut() => panic!("the partitions that stay are still in the change"),
+            _ = asking_later.as_mut() => panic!("a partition of the change has no table here"),
             () = let_others_wait() => {}
         }
 
         let retired = elsewhere.with_partition_transition_retired(&by_tenant());
         following.node.apply(&retired).await;
         for question in [asking, asking_later] {
-            timeout(HANG_GUARD, question)
+            let ended = timeout(HANG_GUARD, question)
                 .await
                 .expect("no unit here takes a branch for ended by the change any more");
+            assert_eq!(ended, ChangeConfirmation::Over);
         }
         assert_eq!(following.look(), None);
     }
@@ -831,6 +873,327 @@ async fn a_branch_that_moves_between_two_answers_is_unknown_until_both_owners_an
         .await
         .expect("both owners answer again");
         assert_eq!(says(&confirmation), ListedLifetime::Named);
+    }
+}
+
+/// What a node heard of a branch before one of its units takes that branch over.
+#[derive(Debug, Clone, Copy)]
+enum Heard {
+    /// The branch began and moved while the node was out of reach.
+    Nothing,
+    /// Its former partition had it.
+    WhereItBegan,
+    /// Its former partition gave it away.
+    ThatItLeft,
+    /// Its next partition has it.
+    WhereItWent,
+}
+
+/// The next partition's owner takes a branch over and tells this node, before a unit here takes the
+/// branch's state. A node that was out of reach may have missed that. While no table here tells of
+/// the branch, nobody goes by the tables, for everybody would leave the branch out. One more table of
+/// each owner does not change that, since the branch can have moved between the two. Otherwise a read
+/// goes on, since it also goes by the former partition's table and by what that notes. So does a
+/// statement that changes state, where a key's fingerprint tells its partition. Where external
+/// partitions decide, the statement goes by the table of the unit's own partition alone, and waits
+/// while that one lacks the branch.
+#[nervix_primitives::test]
+async fn whoever_would_miss_a_branch_that_a_unit_takes_over_waits_for_the_owners() {
+    for change in CountChange::all() {
+        for heard in [
+            Heard::Nothing,
+            Heard::WhereItBegan,
+            Heard::ThatItLeft,
+            Heard::WhereItWent,
+        ] {
+            let case = format!("{change:?}, {heard:?}");
+            let following = FollowingNode::begin(change).await;
+            let knows_former = !matches!(heard, Heard::Nothing);
+            following.receive(change.former, 1, knows_former).await;
+            following.receive(change.next, 1, false).await;
+            match heard {
+                Heard::Nothing | Heard::WhereItBegan => {}
+                Heard::ThatItLeft => {
+                    following.hear_that_the_former_partition_forgot_it().await;
+                }
+                Heard::WhereItWent => {
+                    following
+                        .hear(change.next, BranchDecisionKind::Create)
+                        .await;
+                }
+            }
+
+            let runtime = &following.node.runtime;
+            let in_domain = domain("default");
+            let mut taking = following.transition();
+            taking.unit = change.next;
+            runtime.expect_taken_branch(&in_domain, &taking, &following.key);
+
+            let lists = |unit| {
+                runtime
+                    .settled_branch_table(&in_domain, &by_tenant(), unit)
+                    .is_ok()
+            };
+            let changes = |unit| {
+                runtime
+                    .moving_branch_table_to_change(&in_domain, &taking, unit)
+                    .is_some()
+            };
+            let everybody_misses_it = !knows_former;
+            let statement_misses_it = match heard {
+                Heard::Nothing => true,
+                Heard::WhereItBegan | Heard::ThatItLeft => change.to.is_inherited(),
+                Heard::WhereItWent => false,
+            };
+            for unit in [change.former, change.next] {
+                assert_eq!(lists(unit), !everybody_misses_it, "{case}");
+            }
+            assert_eq!(changes(change.former), !everybody_misses_it, "{case}");
+            assert_eq!(changes(change.next), !statement_misses_it, "{case}");
+
+            following.receive(change.former, 5, false).await;
+            following.receive(change.next, 5, true).await;
+            for unit in [change.former, change.next] {
+                assert_eq!(lists(unit), !everybody_misses_it, "{case}");
+                assert_eq!(changes(unit), !everybody_misses_it, "{case}");
+            }
+            assert!(!following.owner.was_asked_about_its_table(), "{case}");
+
+            following.owner.confirm_table();
+            for unit in [change.former, change.next] {
+                timeout(
+                    HANG_GUARD,
+                    runtime.until_branch_table_settles(&in_domain, &by_tenant(), unit),
+                )
+                .await
+                .expect("whoever waits has the owners asked")
+                .expect("the node keeps its services of both partitions");
+                assert!(changes(unit), "{case}");
+            }
+        }
+    }
+}
+
+/// The node was out of reach as the branch began and is so again as the branch moves, so no table
+/// there ever named it, and a unit of the node takes it over. The next partition's owner answers a
+/// page of that unit before it has the branch, and the former one's after it gave the branch away.
+/// Neither table tells of the branch then. So the page waits until both answered once more, by when
+/// the next partition has it.
+#[nervix_primitives::test]
+async fn a_page_does_not_leave_out_a_branch_that_moves_between_two_answers() {
+    for change in CountChange::shrinks() {
+        let following = FollowingNode::begin(change).await;
+        following.receive(change.former, 1, false).await;
+        following.receive(change.next, 1, false).await;
+        let runtime = &following.node.runtime;
+        let in_domain = domain("default");
+        let mut taking = following.transition();
+        taking.unit = change.next;
+        runtime.expect_taken_branch(&in_domain, &taking, &following.key);
+
+        let page = async {
+            for unit in [change.next, change.former] {
+                runtime
+                    .until_branch_table_settles(&in_domain, &by_tenant(), unit)
+                    .await
+                    .expect("the node keeps its services of both partitions");
+            }
+        };
+        let owners = async {
+            following.answer(change.next, 1, false).await;
+            following.answer(change.former, 3, false).await;
+            following.answer(change.next, 2, true).await;
+            following.answer(change.former, 3, false).await;
+            std::future::pending::<()>().await;
+        };
+        nervix_primitives::select! {
+            biased;
+            () = page => {}
+            () = owners => {}
+        }
+        let table = runtime
+            .settled_branch_table(&in_domain, &by_tenant(), change.next)
+            .expect("the page waited for the table");
+        assert!(
+            table.entry(&following.key).is_some(),
+            "{change:?}: the page leaves the branch out and would look complete"
+        );
+    }
+}
+
+/// A unit takes over a branch that no table on its node tells of, while the owner of a partition is
+/// out of reach that no branch of the unit's partition can come from. A page of the unit waits for
+/// the owners of its own partition and of the one before, and not for that one. Where external
+/// partitions decide where a key belongs, the branch can come from any partition, so there the page
+/// waits for all of them.
+#[nervix_primitives::test]
+async fn a_page_waits_only_for_owners_whose_partitions_its_branches_can_come_from() {
+    for change in CountChange::all() {
+        let following = FollowingNode::begin(change).await;
+        let elsewhere = Unit::partition(2);
+        let schedule = with_partition_on(following.schedule(), elsewhere, named("node-3"));
+        following.node.apply(&schedule).await;
+        following.receive(change.former, 1, false).await;
+        following.receive(change.next, 1, false).await;
+        let runtime = &following.node.runtime;
+        let in_domain = domain("default");
+        let mut taking = following.transition();
+        taking.unit = change.next;
+        runtime.expect_taken_branch(&in_domain, &taking, &following.key);
+        following.owner.confirm_table();
+
+        let mut page = pin!(async {
+            for unit in [change.former, change.next] {
+                runtime
+                    .until_branch_table_settles(&in_domain, &by_tenant(), unit)
+                    .await
+                    .expect("the node keeps its services of both partitions");
+            }
+        });
+        if change.to.is_inherited() {
+            let away = following.node.service(elsewhere);
+            nervix_primitives::select! {
+                biased;
+                () = page.as_mut() => panic!("{change:?}: a branch can come from any partition"),
+                _ = away.confirmation.until_unanswered() => {}
+            }
+            continue;
+        }
+        timeout(HANG_GUARD, page)
+            .await
+            .expect("the owners of both partitions answer");
+    }
+}
+
+/// Another node takes the next partition over while a unit here waits for the owners' word on a
+/// branch that no table on this node tells of. The service of that partition is a new one then, and
+/// the first table it gets tells no more than the one before. So whoever lists the unit's branches
+/// goes on waiting.
+#[nervix_primitives::test]
+async fn a_table_of_a_later_owner_does_not_settle_where_an_unknown_branch_is() {
+    for change in CountChange::all() {
+        let following = FollowingNode::begin(change).await;
+        following.receive(change.former, 1, false).await;
+        following.receive(change.next, 1, false).await;
+        let runtime = &following.node.runtime;
+        let in_domain = domain("default");
+        let mut taking = following.transition();
+        taking.unit = change.next;
+        runtime.expect_taken_branch(&in_domain, &taking, &following.key);
+
+        let replaced = with_partition_on(following.schedule(), change.next, named("node-3"));
+        following.node.apply(&replaced).await;
+        following.receive(change.next, 9, false).await;
+        assert!(
+            runtime
+                .settled_branch_table(&in_domain, &by_tenant(), change.next)
+                .is_err(),
+            "{change:?}: the table lacks the branch and would look complete"
+        );
+    }
+}
+
+/// Another node takes a partition over while the count changes, and no unit here has a branch that
+/// the tables may lack. Then a page goes by the first table of the new owner, as it does outside a
+/// change. It waits for the owner of no other partition.
+#[nervix_primitives::test]
+async fn a_table_of_a_later_owner_serves_a_page_where_no_branch_is_unknown() {
+    for change in CountChange::all() {
+        let following = FollowingNode::begin(change).await;
+        following.receive(change.former, 1, true).await;
+        following.receive(change.next, 1, false).await;
+        let runtime = &following.node.runtime;
+        let lists = || {
+            runtime
+                .settled_branch_table(&domain("default"), &by_tenant(), change.next)
+                .is_ok()
+        };
+        assert!(lists(), "{change:?}");
+
+        let replaced = with_partition_on(following.schedule(), change.next, named("node-3"));
+        following.node.apply(&replaced).await;
+        assert!(
+            !lists(),
+            "{change:?}: the new owner's table has yet to come"
+        );
+        following.receive(change.next, 9, false).await;
+        assert!(lists(), "{change:?}");
+    }
+}
+
+/// The count's change ends while this node knows of a branch only that it left its former partition.
+/// The notes end with the change, and the next partition's table here lacks the branch. So whoever
+/// lists that partition's branches waits for its owner, and for no other one.
+#[nervix_primitives::test]
+async fn a_branch_that_was_only_noted_is_not_left_out_once_the_change_ends() {
+    for change in CountChange::growths() {
+        let following = FollowingNode::start(change).await;
+        following.hear_that_the_former_partition_forgot_it().await;
+        let away = with_partition_on(following.schedule(), change.former, named("node-3"));
+        following.node.apply(&away).await;
+        let runtime = &following.node.runtime;
+        let in_domain = domain("default");
+        let parametrizer = by_tenant();
+        let lists = |unit| runtime.settled_branch_table(&in_domain, &parametrizer, unit);
+
+        let retired = away.with_partition_transition_retired(&parametrizer);
+        following.node.apply(&retired).await;
+        assert!(
+            lists(change.next).is_err(),
+            "{change:?}: the table lacks the branch and would look complete"
+        );
+
+        let owners = async {
+            following.answer(change.next, 2, true).await;
+            std::future::pending::<()>().await;
+        };
+        nervix_primitives::select! {
+            biased;
+            table = runtime.until_branch_table_settles(&in_domain, &parametrizer, change.next) => {
+                let table = table.expect("the node keeps its service of the partition");
+                assert!(table.entry(&following.key).is_some(), "{change:?}");
+            }
+            () = owners => {}
+        }
+
+        let node = NodeRef::new(ModelKind::Parametrizer, ModelName::from(&parametrizer));
+        let kept = following.transition().units();
+        runtime
+            .retire_partition_owner_transitions(&in_domain, &node, &kept)
+            .await;
+        assert!(
+            lists(change.next).is_ok(),
+            "{change:?}: a change that is over has no second end"
+        );
+    }
+}
+
+/// The owner of the former partition stays out of reach while a search for a branch waits for it.
+/// Then the change ends. The search ends too, although that partition stays: its owner says nothing
+/// more about the branches of another one.
+#[nervix_primitives::test]
+async fn a_search_ends_with_the_change_although_an_owner_stays_away() {
+    for change in CountChange::growths() {
+        let following = FollowingNode::start(change).await;
+        let runtime = &following.node.runtime;
+        let in_domain = domain("default");
+        let transition = following.transition();
+        let former = following.node.service(change.former);
+        let mut searching = pin!(runtime.locate_branches(&in_domain, &transition));
+        nervix_primitives::select! {
+            biased;
+            _ = searching.as_mut() => panic!("the owner of both partitions is silent"),
+            _ = former.confirmation.until_unanswered() => {}
+        }
+
+        let retired = following
+            .schedule()
+            .with_partition_transition_retired(&by_tenant());
+        following.node.apply(&retired).await;
+        let ended = timeout(HANG_GUARD, searching)
+            .await
+            .expect("the change is over, and with it the search");
+        assert_eq!(ended, ChangeConfirmation::Over);
     }
 }
 

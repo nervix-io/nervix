@@ -91,6 +91,11 @@ pub(crate) struct Script {
     /// Whether the stand-in ends the connection without a close once it delivered them, as a lost
     /// network does.
     pub(crate) hang_up_after_deliveries: bool,
+    /// How the stand-in answers `Connection.Close`.
+    pub(crate) close: Step,
+    /// Whether the stand-in waits for [`StandInBroker::release_close_ok`] before answering
+    /// `Connection.Close` with `Connection.Close-Ok`.
+    pub(crate) hold_close_ok: bool,
 }
 
 impl Script {
@@ -104,6 +109,8 @@ impl Script {
         unrouted_key: None,
         deliveries: &[],
         hang_up_after_deliveries: false,
+        close: Step::Accept,
+        hold_close_ok: false,
     };
 
     pub(crate) fn login(login: Step) -> Self {
@@ -157,6 +164,8 @@ pub(crate) struct Served {
     pub(crate) rejected: Vec<basic::Nack>,
     /// The `basic.reject`s the client wrote for its deliveries, in the order it wrote them.
     pub(crate) refused: Vec<basic::Reject>,
+    /// How many times the client asked for `Connection.Close`.
+    pub(crate) close_requests: usize,
 }
 
 impl Served {
@@ -169,6 +178,10 @@ impl Served {
             .qos_requests
             .checked_add(connection.qos_requests)
             .assured("a check asks for far fewer than usize::MAX round trips");
+        self.close_requests = self
+            .close_requests
+            .checked_add(connection.close_requests)
+            .assured("a check asks for far fewer than usize::MAX connection closes");
     }
 }
 
@@ -176,6 +189,8 @@ impl Served {
 pub(crate) struct StandInBroker {
     address: SocketAddr,
     unanswered: Arc<Notify>,
+    close_received: Arc<Notify>,
+    release_close_ok: Arc<Notify>,
     serving: JoinHandle<Served>,
 }
 
@@ -188,8 +203,12 @@ impl StandInBroker {
             .local_addr()
             .assured("a bound listener has an address");
         let unanswered = Arc::new(Notify::new());
+        let close_received = Arc::new(Notify::new());
+        let release_close_ok = Arc::new(Notify::new());
         let serving = nervix_primitives::task::spawn({
             let unanswered = unanswered.clone();
+            let close_received = close_received.clone();
+            let release_close_ok = release_close_ok.clone();
             async move {
                 let mut served = Served::default();
                 for script in scripts {
@@ -201,6 +220,8 @@ impl StandInBroker {
                         stream,
                         script,
                         unanswered: unanswered.clone(),
+                        close_received: close_received.clone(),
+                        release_close_ok: release_close_ok.clone(),
                         closing: BTreeSet::new(),
                         publication: None,
                         served: Served::default(),
@@ -213,6 +234,8 @@ impl StandInBroker {
         Self {
             address,
             unanswered,
+            close_received,
+            release_close_ok,
             serving,
         }
     }
@@ -230,6 +253,18 @@ impl StandInBroker {
         timeout(WAIT, self.unanswered.notified())
             .await
             .assured("the client asks for the step its test leaves unanswered");
+    }
+
+    /// Returns once the client sent `Connection.Close`.
+    pub(crate) async fn wait_for_close_request(&self) {
+        timeout(WAIT, self.close_received.notified())
+            .await
+            .assured("the client sends Connection.Close");
+    }
+
+    /// Allows a held `Connection.Close` to receive `Connection.Close-Ok`.
+    pub(crate) fn release_close_ok(&self) {
+        self.release_close_ok.notify_one();
     }
 
     /// What the stand-in served, once the client ended every scripted connection.
@@ -285,6 +320,8 @@ struct ServedConnection {
     stream: TcpStream,
     script: Script,
     unanswered: Arc<Notify>,
+    close_received: Arc<Notify>,
+    release_close_ok: Arc<Notify>,
     /// The channels the stand-in closed whose client has not confirmed the close yet: a broker
     /// discards what a client writes on them meanwhile.
     closing: BTreeSet<u16>,
@@ -347,10 +384,21 @@ impl ServedConnection {
                 Serving::Continues
             }
             AMQPClass::Connection(connection::AMQPMethod::Close(_)) => {
+                self.served.close_requests = self
+                    .served
+                    .close_requests
+                    .checked_add(1)
+                    .assured("a check asks for far fewer than usize::MAX connection closes");
+                self.close_received.notify_one();
+                if self.script.hold_close_ok {
+                    timeout(WAIT, self.release_close_ok.notified())
+                        .await
+                        .assured("the test releases the held Connection.Close-Ok");
+                }
                 let closed =
                     AMQPClass::Connection(connection::AMQPMethod::CloseOk(connection::CloseOk {}));
-                self.send(channel, closed).await;
-                Serving::Continues
+                self.step(self.script.close, Closes::Connection, channel, closed)
+                    .await
             }
             AMQPClass::Connection(
                 connection::AMQPMethod::TuneOk(_) | connection::AMQPMethod::CloseOk(_),

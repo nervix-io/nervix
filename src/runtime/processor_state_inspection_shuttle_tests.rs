@@ -396,7 +396,9 @@ impl ModelBranch {
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(None),
             continued_copy: None,
+            wasm_generation: None,
             claimed: None,
+            claim_rest: None,
             claimed_copy: None,
         });
         let (batches, batch_requests) = mpsc::channel(1);

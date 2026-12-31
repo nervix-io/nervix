@@ -28,8 +28,8 @@ Feature: MongoDB emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-mongodb-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-mongodb-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'mongodb_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -43,8 +43,8 @@ Feature: MongoDB emission
         CREATE MONGODB CLIENT mongodb_client
         POOL SIZE MIN 2 MAX 8
         CONFIG {
-          'addr' = '{{mongodb_addr}}',
-          'database' = 'nervix'
+          addr = '{{mongodb_addr}}',
+          database = 'nervix'
         };
         CREATE MONGODB COLLECTION EMITTER to_mongodb FROM notifications TO mongodb_client COLLECTION 'notifications_mongodb_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mongodb_user_id" = input.user_id, "mongodb_small" = CAST::< I32 >(42), "mongodb_date" = PARSE::< DATETIME >('2000-01-01T00:00:00Z'), "mongodb_now" = CAST::< STRING >(NOW()), "mongodb_action" = CASE WHEN NOW() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -108,8 +108,8 @@ Feature: MongoDB emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-mongodb-conflict-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-mongodb-conflict-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'mongodb_conflict_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -122,8 +122,8 @@ Feature: MongoDB emission
         CREATE MONGODB CLIENT mongodb_client
         POOL SIZE MIN 2 MAX 8
         CONFIG {
-          'addr' = '{{mongodb_addr}}',
-          'database' = 'nervix'
+          addr = '{{mongodb_addr}}',
+          database = 'nervix'
         };
         CREATE MONGODB COLLECTION EMITTER to_mongodb FROM notifications TO mongodb_client COLLECTION 'notifications_mongodb_conflict_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mongodb_user_id" = input.user_id, "mongodb_now" = CAST::< STRING >(NOW()), "mongodb_action" = LOWER(input.action) } ON CONFLICT ("mongodb_user_id") <conflict_action>
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
@@ -186,8 +186,8 @@ Feature: MongoDB emission
       CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-mongodb-poison-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-mongodb-poison-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'mongodb_poison_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -199,8 +199,8 @@ Feature: MongoDB emission
       CREATE MONGODB CLIENT mongodb_client
       POOL SIZE MIN 2 MAX 8
       CONFIG {
-        'addr' = '{{mongodb_addr}}',
-        'database' = 'nervix'
+        addr = '{{mongodb_addr}}',
+        database = 'nervix'
       };
       CREATE MONGODB COLLECTION EMITTER to_mongodb
       FROM notifications
@@ -264,8 +264,8 @@ Feature: MongoDB emission
       TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-mongodb-batch-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-mongodb-batch-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'mongodb_batch_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -275,8 +275,8 @@ Feature: MongoDB emission
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE MONGODB CLIENT mongodb_client POOL SIZE MIN 2 MAX 8 CONFIG {
-        'addr' = '{{mongodb_addr}}',
-        'database' = 'nervix'
+        addr = '{{mongodb_addr}}',
+        database = 'nervix'
       };
       CREATE MONGODB COLLECTION EMITTER to_mongodb
       FROM notifications
@@ -311,8 +311,8 @@ Feature: MongoDB emission
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = '{{mongodb_addr}}',
-        'database' = 'nervix'
+        addr = '{{mongodb_addr}}',
+        database = 'nervix'
       };
       CREATE MONGODB COLLECTION EMITTER checked FROM events TO db COLLECTION 'missing_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -368,8 +368,8 @@ Feature: MongoDB emission
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = '{{mongodb_read_only_addr}}',
-        'database' = 'nervix'
+        addr = '{{mongodb_read_only_addr}}',
+        database = 'nervix'
       };
       CREATE MONGODB COLLECTION EMITTER checked FROM events TO db COLLECTION 'read_only_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -404,8 +404,8 @@ Feature: MongoDB emission
       CREATE SCHEMA event (seq I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
-        'addr' = '{{mongodb_bad_password_addr}}',
-        'database' = 'nervix'
+        addr = '{{mongodb_bad_password_addr}}',
+        database = 'nervix'
       };
       CREATE MONGODB COLLECTION EMITTER checked FROM events TO db COLLECTION 'private_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -458,8 +458,8 @@ Feature: MongoDB emission
       CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-mongodb-range-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-mongodb-range-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'mongodb_range_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -471,8 +471,8 @@ Feature: MongoDB emission
       CREATE MONGODB CLIENT mongodb_client
       POOL SIZE MIN 2 MAX 8
       CONFIG {
-        'addr' = '{{mongodb_addr}}',
-        'database' = 'nervix'
+        addr = '{{mongodb_addr}}',
+        database = 'nervix'
       };
       CREATE MONGODB COLLECTION EMITTER to_mongodb
       FROM notifications
@@ -557,8 +557,8 @@ Feature: MongoDB emission
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-mongodb-write-concern-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-mongodb-write-concern-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'mongodb_write_concern_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -570,8 +570,8 @@ Feature: MongoDB emission
       CREATE MONGODB CLIENT mongodb_client
       POOL SIZE MIN 2 MAX 8
       CONFIG {
-        'addr' = '{{mongodb_replica_set_addr}}&w=2',
-        'database' = 'nervix'
+        addr = '{{mongodb_replica_set_addr}}&w=2',
+        database = 'nervix'
       };
       CREATE MONGODB COLLECTION EMITTER to_mongodb
       FROM notifications

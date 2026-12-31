@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 
 use nervix_branches::NodeWork;
 
-use super::{expiry::NamedBranch, linked_branches::LinkedBranches, *};
+use super::{expiry::NamedBranch, linked_branches::LinkedViewBranches, parts::BranchParts, *};
 use crate::runtime::{
     DomainClockLifecycle,
     branch_work::{BranchStanding, BranchWork, ViewGeneration},
@@ -45,7 +45,11 @@ pub(super) struct BranchViewEntry {
     /// such a branch, or a part of it, came to this node before a table that names it, or the view
     /// was just installed in place of another one and its table has not arrived. Or the table has
     /// passed the branch, which is over then, and a part of it is here all the same.
-    awaited: BTreeMap<u64, BranchWork>,
+    pub(super) awaited: BTreeMap<u64, BranchWork>,
+    /// The parts this node runs for the key's branch, also while a removed branch's parts are
+    /// still stopping or kept for a claimant. Present whenever `decided` is `Some`, and absent
+    /// for keys kept only as unnamed work counts.
+    pub(super) parts: Option<BranchParts>,
 }
 
 /// A branch the partition's table holds, and its count on this node.
@@ -60,27 +64,34 @@ impl BranchViewEntry {
         decision: BranchTableEntry,
         work: BranchWork,
         awaited: BTreeMap<u64, BranchWork>,
+        parts: BranchParts,
     ) -> Self {
         Self {
             decided: Some(DecidedBranch { decision, work }),
             awaited,
+            parts: Some(parts),
         }
     }
 
-    pub(super) fn awaiting(awaited: BTreeMap<u64, BranchWork>) -> Self {
+    pub(super) fn awaiting(awaited: BTreeMap<u64, BranchWork>, parts: Option<BranchParts>) -> Self {
         Self {
             decided: None,
             awaited,
+            parts,
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.decided.is_none() && self.awaited.is_empty()
+        self.decided.is_none() && self.awaited.is_empty() && self.parts.is_none()
     }
 
     pub(super) fn decision(&self) -> Option<BranchTableEntry> {
         let decided = self.decided.as_ref()?;
         Some(decided.decision.clone())
+    }
+
+    pub(super) fn decision_ref(&self) -> Option<&BranchTableEntry> {
+        Some(&self.decided.as_ref()?.decision)
     }
 
     /// The count of every lifetime of the key that this view knows.
@@ -110,6 +121,7 @@ impl BranchViewEntry {
         Self {
             decided: self.decided.clone(),
             awaited,
+            parts: self.parts.clone(),
         }
     }
 
@@ -120,13 +132,16 @@ impl BranchViewEntry {
         }
     }
 
-    /// The key in a view installed after this one, which has no table yet.
+    /// The key in a view installed after this one, which has no table yet. Any non-empty parts
+    /// container stays with the key so the replacement service keeps the node's running branch
+    /// parts across both owner and partition-epoch replacements.
     pub(super) fn awaiting_its_table(&self) -> Self {
         let mut awaited = self.awaited.clone();
         if let Some(DecidedBranch { decision, work }) = &self.decided {
             awaited.insert(decision.incarnation, work.clone());
         }
-        Self::awaiting(awaited)
+        let parts = self.parts.clone().filter(|parts| !parts.is_empty());
+        Self::awaiting(awaited, parts)
     }
 }
 
@@ -336,7 +351,8 @@ impl BranchTableView {
         // A map of its own. One that is changed in place copies the handles beside each changed
         // key, and a count with a second handle looks used.
         let mut swept = Self {
-            branches: LinkedBranches::with_order_of(&self.branches),
+            branches: LinkedViewBranches::with_sorted_of(&self.branches),
+            released: self.released,
             version: self.version,
             owner: self.owner.clone(),
             heard: self.heard,
@@ -399,7 +415,7 @@ impl ViewUpdates {
 
     /// Wait for the change in progress, and hold back the next one until the guard is dropped,
     /// whether or not this node still goes by the view.
-    fn hold(&self) -> blocking::MutexGuard<'_, ViewUse> {
+    pub(super) fn hold(&self) -> blocking::MutexGuard<'_, ViewUse> {
         self.0.lock()
     }
 
@@ -504,6 +520,8 @@ impl ParametrizerPartitionService {
     }
 
     /// Go by this view again, because the service `installed` after this one is being taken back.
+    /// Also adopts any branch parts `installed`'s view held so running parts stay with their
+    /// branches across rollback.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -512,10 +530,12 @@ impl ParametrizerPartitionService {
         )
     )]
     pub(super) fn resume(&self, installed: Option<&Arc<Self>>) {
+        let mut parts_adopted = false;
+        self.superseded.store(false, Ordering::Release);
         {
             let mut used = self.view_updates.0.lock();
             *used = ViewUse::Followed;
-            let view = self.view.load();
+            let view = self.view.load_full();
             for entry in view.branches.values() {
                 if let Some(installed) = installed {
                     // What this view knew of a branch without a table went to the one after it.
@@ -529,6 +549,17 @@ impl ParametrizerPartitionService {
                     self.tell_held(work, decision.standing);
                 }
             }
+            if let Some(installed) = installed {
+                let inherited = installed.view.load_full();
+                let mut next = BranchTableView::clone(&view);
+                if next.branches.adopt_parts(&inherited.branches) {
+                    self.view.store(StdArc::new(next));
+                    parts_adopted = true;
+                }
+            }
+        }
+        if parts_adopted {
+            self.announce_view();
         }
         self.repeat_finished_branches();
     }

@@ -39,14 +39,15 @@ use std::{
 };
 
 use arch_into::ArchInto as _;
-use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _, stream};
+use futures_util::{FutureExt as _, Sink, SinkExt as _, Stream, StreamExt as _, stream};
 use meticulous::ResultExt as _;
 use nervix_client_wire::{
     BackupDownloadFrame, EncodedFrame, FrameRoot, RestoreFrame, RestoreMessage, SessionOpened,
     VerifiedFrame,
     websocket::{ServerBackupDownloadWebSocketCodec, ServerRestoreWebSocketCodec},
 };
-use nervix_models::UserName;
+use nervix_consensus::UserAuthentication;
+use nervix_recovery::Discarded as _;
 use tokio_tungstenite::tungstenite::{
     self, Message,
     protocol::{CloseFrame, frame::coding::CloseCode},
@@ -55,7 +56,9 @@ use tracing::debug;
 
 use super::{
     download::DownloadFrameStream,
-    websocket::{ConsoleMessage, Violation, close_frame},
+    websocket::{
+        ConsoleMessage, Violation, authentication_revoked_close, close_frame, send_authenticated,
+    },
 };
 use crate::application::session_service::SessionServiceImpl;
 
@@ -67,9 +70,13 @@ pub(in crate::application) enum ConsoleCallEnd {
     /// The connection failed.
     Failed,
     /// The client broke the call's framing.
-    Violation { code: CloseCode, reason: String },
+    Violation {
+        code: CloseCode,
+        reason: String,
+    },
     /// The node began to stop.
     ShuttingDown,
+    AuthenticationRevoked,
 }
 
 impl ConsoleCallEnd {
@@ -105,6 +112,16 @@ impl ConsoleCallEnd {
                 return;
             }
             Self::Failed => return,
+            Self::AuthenticationRevoked => {
+                connector
+                    .send(Message::Close(Some(authentication_revoked_close())))
+                    .now_or_never()
+                    .discarded(
+                        "a revoked call drops its connection even if it cannot send the close \
+                         frame",
+                    );
+                return;
+            }
             Self::Violation { code, reason } => close_frame(Some(Violation { code, reason })),
             Self::ShuttingDown => CloseFrame {
                 code: CloseCode::Away,
@@ -128,7 +145,7 @@ impl SessionServiceImpl {
     /// connection.
     pub(in crate::application) async fn serve_console_download<S, E>(
         &self,
-        user: UserName,
+        authentication: UserAuthentication,
         opening: SessionOpened,
         connection: S,
     ) where
@@ -142,8 +159,13 @@ impl SessionServiceImpl {
         let limits = opening.limits;
         let codec = ServerBackupDownloadWebSocketCodec::new(limits);
         let (mut connector, mut messages) = connection.split();
-        if let Err(ending) =
-            send_opening(&mut connector, opening, &self.inner.admission_shutdown).await
+        if let Err(ending) = send_opening(
+            &mut connector,
+            opening,
+            &self.inner.admission_shutdown,
+            &authentication,
+        )
+        .await
         {
             ending.finish(&mut connector).await;
             return;
@@ -152,6 +174,10 @@ impl SessionServiceImpl {
             nervix_primitives::task::consume_budget().await;
             let message = nervix_primitives::select! {
                 biased;
+                _ = authentication.revoked() => {
+                    ConsoleCallEnd::AuthenticationRevoked.finish(&mut connector).await;
+                    return;
+                }
                 _ = self.inner.admission_shutdown.cancelled() => {
                     ConsoleCallEnd::ShuttingDown.finish(&mut connector).await;
                     return;
@@ -170,7 +196,16 @@ impl SessionServiceImpl {
                 }
             }
         };
-        let frames = match self.serve_backup_download(user, &request, limits).await {
+        let user = authentication.user().clone();
+        let served = nervix_primitives::select! {
+            biased;
+            _ = authentication.revoked() => {
+                ConsoleCallEnd::AuthenticationRevoked.finish(&mut connector).await;
+                return;
+            }
+            served = self.serve_backup_download(user, &request, limits) => served,
+        };
+        let frames = match served {
             Ok(frames) => frames.into_stream(),
             Err(error) => {
                 debug!(error = %format_args!("{error:#}"), "a console download's answer does not fit a frame");
@@ -183,7 +218,13 @@ impl SessionServiceImpl {
             }
         };
         let ended = self
-            .send_download_frames(&codec, &mut connector, &mut messages, frames)
+            .send_download_frames(
+                &codec,
+                &mut connector,
+                &mut messages,
+                frames,
+                &authentication,
+            )
             .await;
         match ended {
             Some(end) => end.finish(&mut connector).await,
@@ -199,18 +240,21 @@ impl SessionServiceImpl {
         connector: &mut S,
         messages: &mut M,
         mut frames: DownloadFrameStream,
+        authentication: &UserAuthentication,
     ) -> Option<ConsoleCallEnd>
     where
         S: Sink<Message, Error = E> + Unpin,
         M: Stream<Item = Result<Message, tungstenite::Error>> + Unpin,
         E: Display,
     {
+        let mut revoked = std::pin::pin!(authentication.revoked());
         loop {
             nervix_primitives::task::consume_budget().await;
             // What the client sent is heard before another frame goes out, so its close stops the
             // download while frames remain and the archive stays retained for the next one.
             let step = nervix_primitives::select! {
                 biased;
+                _ = revoked.as_mut() => return Some(ConsoleCallEnd::AuthenticationRevoked),
                 _ = self.inner.admission_shutdown.cancelled() => {
                     return Some(ConsoleCallEnd::ShuttingDown);
                 }
@@ -223,10 +267,14 @@ impl SessionServiceImpl {
                     // A client that stops reading holds the write, but never the node's stop.
                     let sent = nervix_primitives::select! {
                         biased;
+                        _ = revoked.as_mut() => return Some(ConsoleCallEnd::AuthenticationRevoked),
                         _ = self.inner.admission_shutdown.cancelled() => {
                             return Some(ConsoleCallEnd::ShuttingDown);
                         }
-                        sent = connector.send(Message::Binary(payload)) => sent,
+                        sent = send_authenticated(connector, Message::Binary(payload), authentication) => sent,
+                    };
+                    let Some(sent) = sent else {
+                        return Some(ConsoleCallEnd::AuthenticationRevoked);
                     };
                     if let Err(error) = sent {
                         debug!(error = %error, "a console download stopped taking frames");
@@ -255,7 +303,7 @@ impl SessionServiceImpl {
     /// its reply, then closes the connection.
     pub(in crate::application) async fn serve_console_restore<S, E>(
         &self,
-        user: UserName,
+        authentication: UserAuthentication,
         opening: SessionOpened,
         connection: S,
     ) where
@@ -269,8 +317,13 @@ impl SessionServiceImpl {
         let limits = opening.limits;
         let codec = ServerRestoreWebSocketCodec::new(limits);
         let (mut connector, messages) = connection.split();
-        if let Err(ending) =
-            send_opening(&mut connector, opening, &self.inner.admission_shutdown).await
+        if let Err(ending) = send_opening(
+            &mut connector,
+            opening,
+            &self.inner.admission_shutdown,
+            &authentication,
+        )
+        .await
         {
             ending.finish(&mut connector).await;
             return;
@@ -287,8 +340,9 @@ impl SessionServiceImpl {
         // released, and a restore admitted with its whole archive goes on without its call.
         let answered = nervix_primitives::select! {
             biased;
+            _ = authentication.revoked() => Err(ConsoleCallEnd::AuthenticationRevoked),
             _ = self.inner.admission_shutdown.cancelled() => Err(ConsoleCallEnd::ShuttingDown),
-            answered = self.serve_restore(user, frames) => answered,
+            answered = self.serve_restore(&authentication, frames, || ConsoleCallEnd::AuthenticationRevoked) => answered,
         };
         let reply = match answered {
             Ok(reply) => reply,
@@ -312,8 +366,18 @@ impl SessionServiceImpl {
         let payload = Vec::from(codec.encode(frame));
         let sent = nervix_primitives::select! {
             biased;
+            _ = authentication.revoked() => {
+                ConsoleCallEnd::AuthenticationRevoked.finish(&mut connector).await;
+                return;
+            }
             _ = self.inner.admission_shutdown.cancelled() => return,
-            sent = connector.send(Message::Binary(payload)) => sent,
+            sent = send_authenticated(&mut connector, Message::Binary(payload), &authentication) => sent,
+        };
+        let Some(sent) = sent else {
+            ConsoleCallEnd::AuthenticationRevoked
+                .finish(&mut connector)
+                .await;
+            return;
         };
         if let Err(error) = sent {
             debug!(error = %error, "a console restore's connection closed before its reply");
@@ -426,6 +490,7 @@ async fn send_opening<S>(
     connector: &mut S,
     opening: SessionOpened,
     admission: &nervix_primitives::sync::CancellationToken,
+    authentication: &UserAuthentication,
 ) -> Result<(), ConsoleCallEnd>
 where
     S: Sink<Message> + Unpin,
@@ -434,13 +499,16 @@ where
     let frame = opening
         .encode()
         .assured("the bounded numeric fields of the opening fit its fixed envelope");
+    let message = Message::Binary(frame.into_bytes().to_vec());
     nervix_primitives::select! {
         biased;
+        _ = authentication.revoked() => Err(ConsoleCallEnd::AuthenticationRevoked),
         _ = admission.cancelled() => Err(ConsoleCallEnd::ShuttingDown),
-        sent = connector.send(Message::Binary(frame.into_bytes().to_vec())) => {
+        sent = send_authenticated(connector, message, authentication) => {
             match sent {
-                Ok(()) => Ok(()),
-                Err(error) => {
+                Some(Ok(())) => Ok(()),
+                None => Err(ConsoleCallEnd::AuthenticationRevoked),
+                Some(Err(error)) => {
                     debug!(error = %error, "a console call failed while sending its opening");
                     Err(ConsoleCallEnd::Failed)
                 }

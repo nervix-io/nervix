@@ -222,7 +222,8 @@ impl StoredExecutionStepImpactReport {
         let mut actual = report.actual().clone();
         let actual_topology =
             StoredAffectedTopology::archive(std::mem::take(&mut actual.effects.topology), graphs)?;
-        let report = ExecutionStepImpactReport::new(report.operations(), planned, actual);
+        let report = ExecutionStepImpactReport::new(report.operations(), planned, actual)
+            .with_memory(report.memory().cloned());
         Ok(Self {
             report,
             planned_topology,
@@ -238,11 +239,19 @@ impl StoredExecutionStepImpactReport {
         planned.effects.topology = records.restore_topology(&self.planned_topology)?;
         let mut actual = self.report.actual().clone();
         actual.effects.topology = records.restore_topology(&self.actual_topology)?;
-        Ok(ExecutionStepImpactReport::new(
-            self.report.operations(),
-            planned,
-            actual,
-        ))
+        let report = ExecutionStepImpactReport::new(self.report.operations(), planned, actual);
+        Ok(report.with_memory(self.report.memory().cloned()))
+    }
+
+    /// Whether both are the same step of one planning basis. What the step adds to the memory of
+    /// the servers is assessed by the room they had when it was planned, which the basis does not
+    /// identify, so a later plan of the basis repeats everything but that.
+    fn repeats(&self, other: &Self) -> bool {
+        self.report.operations() == other.report.operations()
+            && self.report.planned() == other.report.planned()
+            && self.report.actual() == other.report.actual()
+            && self.planned_topology == other.planned_topology
+            && self.actual_topology == other.actual_topology
     }
 
     fn graph_ids(&self) -> [ImpactTopologyId; 4] {
@@ -583,6 +592,8 @@ impl TransactionReportRecords {
         )
     }
 
+    /// Retains `archive`. One that repeats a retained revision replaces what that revision assessed
+    /// of the servers' memory with its own, newer assessment.
     pub(crate) fn insert(
         &mut self,
         archive: TransactionReportArchive,
@@ -622,6 +633,8 @@ impl TransactionReportRecords {
         Ok(())
     }
 
+    /// Whether `archive` plans what the retained revision of its identity plans. The outcomes the
+    /// commit recorded since and the memory each of the two plans assessed are left out.
     pub(crate) fn matches_admitted_archive(&self, archive: &TransactionReportArchive) -> bool {
         let identity = &archive.header.identity;
         if archive.header.operation_count != archive.operations.len()
@@ -827,7 +840,8 @@ impl TransactionReportRecords {
             }
             for (index, step) in archive.execution_steps.iter().enumerate() {
                 let key = TransactionReportItemKey::new(&archive.header.identity, index);
-                if self.execution_steps.get(&key) != Some(step) {
+                let retained = self.execution_steps.get(&key);
+                if !retained.is_some_and(|retained| retained.repeats(step)) {
                     return Err(Report::new(TransactionReportStoreError::ConflictingArchive));
                 }
             }

@@ -522,6 +522,12 @@ macro_rules! connector_emitters {
                     $(Self::$Variant(connector) => $crate::EmitterEntityBody::chosen(connector, option),)+
                 }
             }
+
+            fn check_value_key(&self, key: &str) -> Result<(), $crate::ExternalNameError> {
+                match self {
+                    $(Self::$Variant(connector) => $crate::EmitterEntityBody::check_value_key(connector, key),)+
+                }
+            }
         }
 
         $(

@@ -40,7 +40,7 @@ Feature: Wire schema list fields
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING measurement_codec
         TO measurements INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT avro_lists CONFIG {
-        'endpoint' = '{{http_receiver.avro_lists}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.avro_lists}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER measurement_sink FROM measurements
         TO avro_lists METHOD 'POST' PATH '/measurements'
@@ -113,7 +113,7 @@ Feature: Wire schema list fields
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING capture_codec
         TO captures INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT json_lists CONFIG {
-        'endpoint' = '{{http_receiver.json_lists}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.json_lists}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER capture_sink FROM captures
         TO json_lists METHOD 'POST' PATH '/captures'
@@ -172,7 +172,7 @@ Feature: Wire schema list fields
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING capture_codec
         TO captures INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT cbor_lists CONFIG {
-        'endpoint' = '{{http_receiver.cbor_lists}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.cbor_lists}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER capture_sink FROM captures
         TO cbor_lists METHOD 'POST' PATH '/captures'

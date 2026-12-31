@@ -397,7 +397,7 @@ struct FaultInjectionState {
     /// their request class, with which of their replies overflow.
     wasm_state_page_faults: DashMap<DomainNodeRef, WasmStatePageFault, RandomState>,
     /// Holds, keyed by node, of that node's next materialized snapshot fetch on its first received
-    /// chunk until the node's restore checkpoint maintenance asks for bulk memory.
+    /// chunk until the node's restore checkpoint maintenance completes a sweep.
     materialized_snapshot_fetch_holds: DashMap<ClusterNodeName, Arc<TestPause>, RandomState>,
     /// One-shot installation failures, consumed by the next resource version a node installs.
     failed_resource_installations: DashMap<ClusterNodeName, (), RandomState>,

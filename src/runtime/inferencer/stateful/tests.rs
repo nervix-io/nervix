@@ -431,7 +431,7 @@ async fn restored_lifetime(
     executor: &Executor,
 ) -> Option<u64> {
     let reservation = executor
-        .reserve(MemoryClass::Bulk, 64 * 1024)
+        .reserve(nervix_execution::DataKind::Source, 64 * 1024)
         .await
         .expect("a copy of two values fits its grant");
     let restored = ReplicatedInferencerState::new(

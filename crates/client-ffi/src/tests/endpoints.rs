@@ -60,7 +60,8 @@ use crate::{
     nx_session_subscribe_emitter, nx_submission_outcome_defect, nx_submission_outcome_free,
     nx_submission_outcome_incomplete_count, nx_submission_outcome_message,
     nx_submission_outcome_refusal, nx_submission_outcome_result, nx_submission_outcome_row,
-    nx_submission_outcome_row_count, nx_submission_outcome_uncertainty,
+    nx_submission_outcome_row_count, nx_submission_outcome_row_retry_after,
+    nx_submission_outcome_uncertainty,
 };
 
 /// The type codes the header gives the types these tests name.
@@ -735,13 +736,23 @@ fn a_producer_reports_its_description_and_takes_every_outcome_class() {
     for (body, expected) in [
         (
             ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart {
-                row_count: NonZeroU32::new(2).assured("the fixture submitted two rows"),
-                total_results: NonZeroU32::MIN,
+                row_count: NonZeroU32::new(3).assured("the fixture submitted three rows"),
+                total_results: NonZeroU32::new(2).assured("two rows did not complete"),
                 offset: 0,
-                incomplete: vec![ClientRowOutcome {
-                    row: 1,
-                    result: ClientRowResult::failed(ClientProcessingFailure::Rejected),
-                }],
+                incomplete: vec![
+                    ClientRowOutcome {
+                        row: 1,
+                        result: ClientRowResult::failed(ClientProcessingFailure::Rejected),
+                    },
+                    ClientRowOutcome {
+                        row: 2,
+                        result: ClientRowResult::Throttled {
+                            retry_after: nervix_models::DurationValue::from_nanoseconds(
+                                250_000_000,
+                            ),
+                        },
+                    },
+                ],
             })),
             SubmissionResult::RowOutcomes,
         ),
@@ -772,8 +783,8 @@ fn a_producer_reports_its_description_and_takes_every_outcome_class() {
         unsafe {
             match expected {
                 SubmissionResult::RowOutcomes => {
-                    assert_eq!(nx_submission_outcome_row_count(taken.0), 2);
-                    assert_eq!(nx_submission_outcome_incomplete_count(taken.0), 1);
+                    assert_eq!(nx_submission_outcome_row_count(taken.0), 3);
+                    assert_eq!(nx_submission_outcome_incomplete_count(taken.0), 2);
                     succeeded(nx_submission_outcome_row(
                         taken.0,
                         0,
@@ -783,6 +794,30 @@ fn a_producer_reports_its_description_and_takes_every_outcome_class() {
                         ptr::null_mut(),
                     ));
                     assert_eq!((row, result), (1, SubmissionRowResult::Rejected));
+                    let mut retry_after_nanos = 0i64;
+                    assert_eq!(
+                        failure_kind(nx_submission_outcome_row_retry_after(
+                            taken.0,
+                            0,
+                            &mut retry_after_nanos,
+                        )),
+                        FailureKind::Type
+                    );
+                    succeeded(nx_submission_outcome_row(
+                        taken.0,
+                        1,
+                        &mut row,
+                        &mut result,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    ));
+                    assert_eq!((row, result), (2, SubmissionRowResult::Throttled));
+                    succeeded(nx_submission_outcome_row_retry_after(
+                        taken.0,
+                        1,
+                        &mut retry_after_nanos,
+                    ));
+                    assert_eq!(retry_after_nanos, 250_000_000);
                 }
                 _ => {
                     succeeded(nx_submission_outcome_uncertainty(taken.0, &mut uncertainty));

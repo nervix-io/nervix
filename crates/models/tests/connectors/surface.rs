@@ -12,21 +12,22 @@ use std::num::NonZeroUsize;
 use meticulous::OptionExt as _;
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::{
-    ChoiceRequirement, ClickHouseEmitterEntity, ClientConfigReaders, ClientDeclaration,
-    ClientEmitterEntity, ClientIngestorEntity, ClientPooling, ConnectorKind, EmitterBatchLegality,
-    EmitterBody, EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind,
-    EmitterPublishingModeKind, EmitterReferenceKind, EndpointType, EnvelopeClauseKind,
-    ExternalName, HttpEmitterEntity, HttpIngestorEntity, IcebergEmitterEntity,
-    IcebergStorageBackend, IngestDeliveryKind, IngestQuiesceKind, IngestorEntityCapabilities,
-    IngestorEntityKind, IngestorReferenceKind, KafkaConsumerGroupName, KafkaEmitterEntity,
-    KafkaIngestorEntity, KafkaTopicName, LocatorDeclaration, LocatorName, MongoDbEmitterEntity,
-    MqttEmitterEntity, MqttIngestorEntity, MqttTopicFilter, MySqlEmitterEntity, NatsConsumerName,
-    NatsEmitterEntity, NatsIngestorEntity, NatsQueueGroupName, NatsStreamName, NatsSubjectName,
-    OptionDeclaration, OptionForm, OptionPresence, OtelEmitterEntity, PostgresEmitterEntity,
-    PrometheusEmitterEntity, PrometheusIngestorEntity, PropertyType, PulsarEmitterEntity,
-    PulsarIngestorEntity, PulsarSubscriptionName, PulsarTopicName, RabbitMqEmitterEntity,
-    RabbitMqExchangeName, RabbitMqIngestorEntity, RabbitMqQueueName, RedisChannelName,
-    RedisEmitterEntity, RedisIngestorEntity, RuntimeCapability, SentryEmitterEntity,
+    BigQueryEmitterEntity, ChoiceRequirement, ClickHouseEmitterEntity, ClientConfigReaders,
+    ClientDeclaration, ClientEmitterEntity, ClientIngestorEntity, ClientPooling, ConnectorKind,
+    ElasticsearchEmitterEntity, ElasticsearchIndexName, EmitterBatchLegality, EmitterBody,
+    EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind, EmitterPublishingModeKind,
+    EmitterReferenceKind, EndpointType, EnvelopeClauseKind, ExternalName, HttpEmitterEntity,
+    HttpIngestorEntity, IcebergEmitterEntity, IcebergStorageBackend, IngestDeliveryKind,
+    IngestQuiesceKind, IngestorEntityCapabilities, IngestorEntityKind, IngestorReferenceKind,
+    KafkaConsumerGroupName, KafkaEmitterEntity, KafkaIngestorEntity, KafkaTopicName,
+    LocatorDeclaration, LocatorName, MongoDbEmitterEntity, MqttEmitterEntity, MqttIngestorEntity,
+    MqttTopicFilter, MySqlEmitterEntity, NatsConsumerName, NatsEmitterEntity, NatsIngestorEntity,
+    NatsQueueGroupName, NatsStreamName, NatsSubjectName, OptionDeclaration, OptionForm,
+    OptionPresence, OtelEmitterEntity, PostgresEmitterEntity, PrometheusEmitterEntity,
+    PrometheusIngestorEntity, PropertyType, PulsarEmitterEntity, PulsarIngestorEntity,
+    PulsarSubscriptionName, PulsarTopicName, RabbitMqEmitterEntity, RabbitMqExchangeName,
+    RabbitMqIngestorEntity, RabbitMqQueueName, RedisChannelName, RedisEmitterEntity,
+    RedisIngestorEntity, RuntimeCapability, SentryEmitterEntity, SnowflakeEmitterEntity,
     SqsEmitterEntity, SqsIngestorEntity, SqsQueueName, SyslogEmitterEntity, SyslogIngestorEntity,
     WebsocketsIngestorEntity, ZeroMqEmitterEntity, ZeroMqIngestorEntity, defined_names,
 };
@@ -360,6 +361,9 @@ fn emitter_surface(kind: EmitterEntityKind) -> EmitterSurface {
         EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table) => {
             located(ConnectorKind::ClickHouse, "TABLE", "clickhouse_table", &[])
         }
+        EmitterEntityKind::BigQuery(BigQueryEmitterEntity::Table) => {
+            located(ConnectorKind::BigQuery, "TABLE", "bigquery_table", &[])
+        }
         EmitterEntityKind::Postgres(PostgresEmitterEntity::Table) => {
             located(ConnectorKind::Postgres, "TABLE", "postgres_table", conflict)
         }
@@ -371,6 +375,21 @@ fn emitter_surface(kind: EmitterEntityKind) -> EmitterSurface {
             "COLLECTION",
             "mongodb_collection",
             conflict,
+        ),
+        EmitterEntityKind::Snowflake(SnowflakeEmitterEntity::Table) => {
+            located(ConnectorKind::Snowflake, "TABLE", "snowflake_table", &[])
+        }
+        EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::Index) => located(
+            ConnectorKind::Elasticsearch,
+            "INDEX",
+            "elasticsearch_index",
+            &[("PROVISIONED", true), ("DOCUMENT ID", false)],
+        ),
+        EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::DataStream) => located(
+            ConnectorKind::Elasticsearch,
+            "DATA STREAM",
+            "elasticsearch_data_stream",
+            &[("PROVISIONED", true), ("DOCUMENT ID", false)],
         ),
         EmitterEntityKind::Iceberg(IcebergEmitterEntity::Table) => EmitterSurface {
             reference: EmitterReferenceKind::StorageClient(&[
@@ -504,6 +523,10 @@ fn every_external_name_declares_its_label_and_an_example_its_rule_admits() {
     assert_declares_an_admitted_example::<NatsStreamName>("nats_stream");
     assert_declares_an_admitted_example::<NatsConsumerName>("nats_consumer");
     assert_declares_an_admitted_example::<MqttTopicFilter>("mqtt_topic_filter");
+    assert_declares_an_admitted_example::<ElasticsearchIndexName>("elasticsearch_index");
+    assert_declares_an_admitted_example::<nervix_models::ElasticsearchDataStreamName>(
+        "elasticsearch_data_stream",
+    );
 }
 
 /// Every option an entity of either side declares.
@@ -536,6 +559,16 @@ fn every_option_example_writes_its_keywords_and_defaults_are_declared_values_or_
         let examples = option.examples();
         assert!(!examples.is_empty(), "{entity} {}", option.keywords);
         for example in examples {
+            if matches!(
+                option.form,
+                OptionForm::Value {
+                    value: nervix_models::OptionValue::Marker,
+                    ..
+                }
+            ) {
+                assert_eq!(example, option.keywords, "{entity}");
+                continue;
+            }
             // Arms that test a body come after the clause that says how they read one: the one
             // value a statement opens before its option's keywords.
             let opening = match option.form {
@@ -694,6 +727,20 @@ fn every_client_declares_its_pooling_and_its_current_key_schema() {
         option_shapes(websockets.options),
         [("WITH SIGNALING PROTOCOL", false)]
     );
+    for (connector, required) in [
+        (ConnectorKind::Http, false),
+        (ConnectorKind::ClickHouse, false),
+        (ConnectorKind::Elasticsearch, true),
+        (ConnectorKind::Snowflake, true),
+    ] {
+        let client = ClientDeclaration::of(connector).assured("the connector declares its client");
+        assert!(client.supports_request_limit(), "{connector}");
+        assert_eq!(
+            option_shapes(client.options),
+            [("MAX REQUESTS", required)],
+            "{connector}"
+        );
+    }
 }
 
 #[test]
@@ -752,6 +799,7 @@ fn the_runtime_capabilities_of_a_pair_are_its_modes_options_metadata_batching_an
             "MODE NO ACK",
             "MODE ACK SEQUENTIAL",
             "MODE ACK PARALLEL",
+            "RATE LIMIT PAUSE RETURN",
             "OFFSET BY DOMAIN",
             "OFFSET BY CONSUMER GROUP START AT EARLIEST",
             "OFFSET BY CONSUMER GROUP START AT LATEST",

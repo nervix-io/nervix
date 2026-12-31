@@ -22,11 +22,11 @@ Feature: ZeroMQ ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
-          'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true',
-          'handshake_timeout_ms' = '30000',
-          'max_connections' = '16',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_ingest_addr}}',
+          bind = 'true',
+          handshake_timeout_ms = '30000',
+          max_connections = '16',
+          max_message_size = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
@@ -80,11 +80,11 @@ Feature: ZeroMQ ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
-          'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true',
-          'handshake_timeout_ms' = '30000',
-          'max_connections' = '16',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_ingest_addr}}',
+          bind = 'true',
+          handshake_timeout_ms = '30000',
+          max_connections = '16',
+          max_message_size = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
@@ -161,11 +161,11 @@ Feature: ZeroMQ ingestion
         CREATE ZEROMQ CLIENT zeromq_main
         MOUNT zeromq_feed VERSION 1
         CONFIG {
-          'addr' = '{% if zeromq_feed %}{{zeromq_ingest_addr}}{% endif %}',
-          'bind' = 'true',
-          'handshake_timeout_ms' = '30000',
-          'max_connections' = '16',
-          'max_message_size' = '16777216'
+          addr = '{% if zeromq_feed %}{{zeromq_ingest_addr}}{% endif %}',
+          bind = 'true',
+          handshake_timeout_ms = '30000',
+          max_connections = '16',
+          max_message_size = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
@@ -233,11 +233,11 @@ Feature: ZeroMQ ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
-          'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true',
-          'handshake_timeout_ms' = '30000',
-          'max_connections' = '16',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_ingest_addr}}',
+          bind = 'true',
+          handshake_timeout_ms = '30000',
+          max_connections = '16',
+          max_message_size = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
@@ -286,11 +286,11 @@ Feature: ZeroMQ ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = 'ipc:///nonexistent-{{test_id}}/pull.sock',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '16',
-        'max_message_size' = '16777216'
+        addr = 'ipc:///nonexistent-{{test_id}}/pull.sock',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '16',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
@@ -326,11 +326,11 @@ Feature: ZeroMQ ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_ingest_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '16',
-        'max_message_size' = '1024'
+        addr = '{{zeromq_ingest_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '16',
+        max_message_size = '1024'
       };
       CREATE ZEROMQ PULL INGESTOR zeromq_notifications FROM zeromq_main MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -371,11 +371,11 @@ Feature: ZeroMQ ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_ingest_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '16',
-        'max_message_size' = '262144'
+        addr = '{{zeromq_ingest_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '16',
+        max_message_size = '262144'
       };
       CREATE ZEROMQ PULL INGESTOR zeromq_notifications FROM zeromq_main MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -418,11 +418,11 @@ Feature: ZeroMQ ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_ingest_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '30000',
-        'max_connections' = '2',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_ingest_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '30000',
+        max_connections = '2',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
@@ -474,11 +474,11 @@ Feature: ZeroMQ ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
-        'addr' = '{{zeromq_ingest_addr}}',
-        'bind' = 'true',
-        'handshake_timeout_ms' = '2000',
-        'max_connections' = '2',
-        'max_message_size' = '16777216'
+        addr = '{{zeromq_ingest_addr}}',
+        bind = 'true',
+        handshake_timeout_ms = '2000',
+        max_connections = '2',
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK

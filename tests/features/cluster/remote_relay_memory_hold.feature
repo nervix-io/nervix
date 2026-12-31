@@ -77,6 +77,8 @@ Feature: Remote relay delivery while the room for transfers is full
     Given Kafka is running
     And the production sticky scheduler is configured
     And node-2 starts with execution-data-memory-bytes = 1MiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
     And node-2 starts with execution-relay-encoded-bytes = 192KiB
     And node-2 starts with execution-relay-decoded-bytes = 192KiB
     And node-2 starts with execution-relay-scratch-bytes = 96KiB
@@ -278,7 +280,11 @@ Feature: Remote relay delivery while the room for transfers is full
     Given Kafka is running
     And the production sticky scheduler is configured
     And node-1 starts with execution-data-memory-bytes = 1MiB
-    And node-1 starts with execution-transfer-extra-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
+    And node-1 starts with execution-transfer-extra-bytes = 192KiB
+    And node-1 starts with interconnect-bulk-receive-window = 16KiB
+    And node-1 starts with interconnect-bulk-chunk-bytes = 16KiB
     And node-1 starts with execution-relay-encoded-bytes = 384KiB
     And node-1 starts with execution-relay-decoded-bytes = 64KiB
     And node-1 starts with execution-relay-scratch-bytes = 64KiB
@@ -357,16 +363,28 @@ Feature: Remote relay delivery while the room for transfers is full
   # of the rows they are made of, and the pairs of one part need more room there than those records
   # leave. Those records come back only once the pairs are through, so node-1 asks for fewer pairs
   # at once instead of waiting for them.
+  #
+  # A batch goes in parts only when all of it at once would never fit into node-1's 1 MiB. Half of
+  # the messages would fit, and then node-1 doesn't ask for fewer pairs. It holds them back until
+  # their deliveries fail, and no pair comes through. So all messages wait in Kafka before the domain
+  # starts, and one ingest group takes up to 11,000 of them. The route's 10 seconds begin with its
+  # first group, which leaves time for the last 1,000 to join the batch.
   Scenario: A batch in parts whose rows wait for rows behind them holds up its route no longer than a delivery may take
     Given Kafka is running
     And the production sticky scheduler is configured
     And node-1 starts with execution-data-memory-bytes = 1MiB
-    And node-1 starts with execution-transfer-extra-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-frame-bytes = 64KiB
+    And node-1 starts with endpoint-websocket-max-message-bytes = 64KiB
+    And node-1 starts with execution-transfer-extra-bytes = 192KiB
+    And node-1 starts with interconnect-bulk-receive-window = 16KiB
+    And node-1 starts with interconnect-bulk-chunk-bytes = 16KiB
     And node-1 starts with execution-relay-encoded-bytes = 384KiB
     And node-1 starts with execution-relay-decoded-bytes = 64KiB
     And node-1 starts with execution-relay-scratch-bytes = 64KiB
     And node-1 starts with endpoint-http-max-request-body-bytes = 64KiB
     And node-1 starts with public-listener-http1-buffer-bytes = 8KiB
+    And node-1 starts with runtime-ingest-group-max-rows = 11000
+    And node-1 starts with runtime-ingest-group-idle-flush = 5s
     And a 3 node nervix cluster is started
     And Kafka topic "paired_in_{{test_id}}" exists with 1 partitions
     And Kafka topic "paired_out_{{test_id}}" is observed
@@ -423,7 +441,6 @@ Feature: Remote relay delivery while the room for transfers is full
         TO paired_kafka TOPIC 'paired_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING paired_codec
         INHERIT ALL FLUSH IMMEDIATE;
-      START;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -462,7 +479,16 @@ Feature: Remote relay delivery while the room for transfers is full
       - domain={{domain}} kind=emitter name=paired_emitter owner=node-1
       """
     When 12000 Kafka messages with distinct tenants and sequence 1 are published to topic "paired_in_{{test_id}}"
-    Then within "60s" the observed broker receives payloads
+    And these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    Then within "120s" node "node-1" observability metric "nervix_ingestor_read_payloads_total" with labels eventually reaches at least 12000
+      """
+      domain="{{domain}}"
+      ingestor="paired_ingestor"
+      """
+    And within "60s" the observed broker receives payloads
       """
       {"tenant":"tenant-0000","seq":1}
       """

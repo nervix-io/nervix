@@ -27,6 +27,8 @@ client-consumer-session-bytes 33554432B
 udf-code-bytes 65536B
 connector-http-request-max-header-bytes 32768B
 connector-http-request-max-header-fields 128
+endpoint-websocket-max-message-bytes 67108864B
+endpoint-websocket-max-frame-bytes 16777216B
 client-batch-rows 65536
 VALUES
 )"

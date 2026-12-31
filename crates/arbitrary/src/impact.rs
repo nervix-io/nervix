@@ -100,8 +100,9 @@ const EXECUTION_FAMILIES: [ModelVariant; 13] = [
 
 /// Every aspect of a Model change, in declaration order. The vocabulary declares no iterator over
 /// the aspects, so the tests below read every archived aspect back to keep this list complete.
-const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
+const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
     ModelChangeAspect::EntityLabels,
+    ModelChangeAspect::MemoryRequest,
     ModelChangeAspect::RelayCapacity,
     ModelChangeAspect::RelaySchema,
     ModelChangeAspect::RelayParametrization,
@@ -820,11 +821,17 @@ impl Arbitrary<'_> {
             ReportStage::Any => self.actual_execution_step_impact_of(domain, operations),
             ReportStage::Admitted => ActualExecutionStepImpact::unattempted(),
         };
-        ExecutionStepImpactReport::new(operations, planned, actual)
+        let memory = if self.entropy.flag() {
+            Some(self.memory_assessment())
+        } else {
+            None
+        };
+        ExecutionStepImpactReport::new(operations, planned, actual).with_memory(memory)
     }
 
-    /// One step over `operations` of `domain`: any planned completeness, pause and effects, and
-    /// anything it actually did, every item attributed to operations of `operations`.
+    /// One step over `operations` of `domain`: any planned completeness, pause and effects,
+    /// anything it actually did, every item attributed to operations of `operations`, and any
+    /// memory it is planned to add.
     pub fn execution_step_impact_report(
         &mut self,
         domain: &DomainName,

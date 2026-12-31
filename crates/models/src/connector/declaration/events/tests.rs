@@ -52,6 +52,9 @@ fn assert_complete_projection(declared: DeclaredEvents) {
         .iter()
         .map(|event| match event {
             ConnectorEvent::PublishedWithoutSubscribers => "published_without_subscribers",
+            ConnectorEvent::ElasticsearchCreateWithShardShortfall => {
+                "elasticsearch_create_with_shard_shortfall"
+            }
         })
         .collect();
     let projected = serde_json::to_value(declared)

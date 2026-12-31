@@ -24,7 +24,8 @@ ALLOWED_HARNESS_ENVS = {
 ALLOWED_NON_METRIC_IDENTIFIERS = {
     "nervix_client",
     "nervix_server",
-    "nervix_execution_memory_reserved_bytes_bulk",
+    # Flattened JSON key produced by restore_samples_json for nervix_data_extra_used_bytes{extra="quiesce"}.
+    "nervix_data_extra_used_bytes_quiesce",
     "nervix_image_id",
     "nervix_interconnect",
 }

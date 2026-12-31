@@ -139,7 +139,7 @@ impl<'a> PlacedUnit<'a> {
             // host commits them while the guest works, and the flush of a try can cause one.
             wasm_state_generations: _,
             wasm_state_reset: _,
-            wasm_state_recoveries: _,
+            wasm_state_recovery: _,
         } = scheduled;
         Self {
             node,

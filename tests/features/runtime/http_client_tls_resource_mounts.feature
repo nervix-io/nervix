@@ -33,9 +33,9 @@ Feature: HTTP client TLS resource mounts
         CREATE HTTP CLIENT http_tls
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'endpoint' = '{{mock_https_addr}}/http/{{test_id}}',
-          'timeout_ms' = 5000,
-          'tls_ca_file' = '{{dev_tls}}/ca.pem'
+          endpoint = '{{mock_https_addr}}/http/{{test_id}}',
+          timeout_ms = 5000,
+          tls_ca_file = '{{dev_tls}}/ca.pem'
         };
         CREATE HTTP REQUEST INGESTOR http_notifications
         FROM http_tls METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s

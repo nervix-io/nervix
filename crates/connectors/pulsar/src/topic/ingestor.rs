@@ -204,6 +204,14 @@ pub enum PulsarTopicIngestorError {
     /// The consumer did not close; the client's error is the cause beneath.
     #[error("failed to close the {connector} consumer", connector = ConnectorKind::Pulsar)]
     Close,
+    /// Pausing the consumer's flow permits for a rate-limit wait failed; the client's error is the
+    /// cause beneath.
+    #[error("failed to pause the {connector} consumer", connector = ConnectorKind::Pulsar)]
+    PauseFlow,
+    /// Resuming the consumer's flow permits after a rate-limit wait failed; the client's error is
+    /// the cause beneath.
+    #[error("failed to resume the {connector} consumer", connector = ConnectorKind::Pulsar)]
+    ResumeFlow,
     #[error(
         "{connector} batch timeout exceeds the monotonic clock range",
         connector = ConnectorKind::Pulsar
@@ -1057,6 +1065,8 @@ pub struct PulsarTopicIngestor {
     /// The subscription consumer. Suspending it leaves the client and its selected topics ready
     /// for the next join.
     consumer: Option<PulsarConsumer<Vec<u8>, TokioExecutor>>,
+    /// Whether `return_positions` paused the consumer's flow permits until the next admitted read.
+    paused_for_rate_limit: bool,
     pending_read_error: Option<Report<PulsarTopicIngestorError>>,
 }
 
@@ -1155,6 +1165,7 @@ impl PulsarTopicIngestor {
                 assignment: plan.assignment,
             },
             consumer: None,
+            paused_for_rate_limit: false,
             pending_read_error: None,
         })
     }
@@ -1168,6 +1179,7 @@ impl PulsarTopicIngestor {
     /// them again to whoever reads it next. A close that fails keeps the client's error beneath
     /// it, and the ingestor holds no consumer either way, so the next resume joins again.
     async fn close_consumer(&mut self) -> PulsarTopicIngestorResult<()> {
+        self.paused_for_rate_limit = false;
         let Some(mut consumer) = self.consumer.take() else {
             return Ok(());
         };
@@ -1323,6 +1335,19 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
         let Some(consumer) = self.consumer.as_mut() else {
             return Ok(IngestorBatch::ResumeRequired);
         };
+        if self.paused_for_rate_limit {
+            if cancellation.is_cancelled() {
+                return Ok(IngestorBatch::Interrupted {
+                    gathered: Vec::new(),
+                });
+            }
+            consumer.resume().await.map_err(|error| {
+                Report::new(error)
+                    .change_context(PulsarTopicIngestorError::ResumeFlow)
+                    .change_context(IngestorError::Read { connector })
+            })?;
+            self.paused_for_rate_limit = false;
+        }
         let Some(first) = cancellation.unless_cancelled(consumer.next()).await else {
             return Ok(IngestorBatch::Interrupted {
                 gathered: Vec::new(),
@@ -1337,6 +1362,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
             }
             None => {
                 self.consumer = None;
+                self.paused_for_rate_limit = false;
                 return Err(Report::new(PulsarTopicIngestorError::ConsumerClosed)
                     .change_context(IngestorError::Read { connector }));
             }
@@ -1430,6 +1456,45 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
                 .await
                 .map_err(PulsarTopicIngestorError::unsent_redelivery_request)
                 .change_context(IngestorError::Reject { connector })?;
+        }
+        Ok(())
+    }
+
+    /// Returns read messages that a `RATE LIMIT … PAUSE` clause refused by pausing consumer flow
+    /// permits until the next read and asking the broker to redeliver the unacknowledged message
+    /// ids (one request per topic). On `FAILOVER` and `EXCLUSIVE` subscriptions, the driver
+    /// advances `consumer_epoch` and discards stale prefetched deliveries; the host settles and
+    /// acknowledges any accepted prefix before calling this method so accepted messages are not
+    /// repeated by the rewind.
+    async fn return_positions(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        if positions.is_empty() {
+            return Ok(());
+        }
+        let connector = PULSAR.keyword();
+        let Some(consumer) = self.consumer.as_mut() else {
+            return Err(Report::new(PulsarTopicIngestorError::ConsumerClosed)
+                .change_context(IngestorError::Return { connector }));
+        };
+        consumer.pause().await.map_err(|error| {
+            Report::new(error)
+                .change_context(PulsarTopicIngestorError::PauseFlow)
+                .change_context(IngestorError::Return { connector })
+        })?;
+        self.paused_for_rate_limit = true;
+        let mut by_topic: BTreeMap<&str, Vec<MessageIdData>> = BTreeMap::new();
+        for position in positions {
+            by_topic
+                .entry(position.topic.as_str())
+                .or_default()
+                .push(position.message_id.clone());
+        }
+        for (topic, message_ids) in by_topic {
+            nervix_primitives::task::consume_budget().await;
+            consumer
+                .nack_with_ids(topic, message_ids)
+                .await
+                .map_err(PulsarTopicIngestorError::unsent_redelivery_request)
+                .change_context(IngestorError::Return { connector })?;
         }
         Ok(())
     }

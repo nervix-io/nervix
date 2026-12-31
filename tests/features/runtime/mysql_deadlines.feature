@@ -20,7 +20,7 @@ Feature: MySQL operation deadlines
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = '{{mysql_addr}}', 'timeout_ms' = '3000'
+        addr = '{{mysql_addr}}', timeout_ms = '3000'
       };
       CREATE MYSQL TABLE EMITTER outgoing FROM notifications
         TO db TABLE 'deadline_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
@@ -73,8 +73,8 @@ Feature: MySQL operation deadlines
       CREATE SCHEMA notification ( user_id I64 );
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'mysql://{{mysql_peer}}/nervix',
-        'timeout_ms' = '1000'
+        addr = 'mysql://{{mysql_peer}}/nervix',
+        timeout_ms = '1000'
       };
       CREATE MYSQL TABLE EMITTER outgoing FROM notifications TO db TABLE 'notifications'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -105,8 +105,8 @@ Feature: MySQL operation deadlines
       CREATE SCHEMA notification ( user_id I64 );
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'mysql://{{mysql_peer}}/nervix',
-        'pool_acquire_timeout_ms' = '1000'
+        addr = 'mysql://{{mysql_peer}}/nervix',
+        pool_acquire_timeout_ms = '1000'
       };
       CREATE MYSQL TABLE EMITTER outgoing FROM notifications TO db TABLE 'notifications'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s

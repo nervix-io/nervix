@@ -2,18 +2,18 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The ingestor and emitter contracts, including the rule a row or row request emitter divides
-//!   mapped rows into requests by, the host handles a connector may call, the registration a host
-//!   service hands a connector for the next announcement of a fact the host keeps, and the value
-//!   types that cross the boundary: a client's resolved configuration entries and the resource
-//!   mounts they read files from, the deadline keys read from them with the one meaning every
-//!   connector gives them, the TLS material and HTTP client settings built from those entries,
-//!   service URL parsing, the parsed retry policy, the back-off hint an outside system states
-//!   with a transient answer and the one reading of an HTTP `Retry-After` field, physical
+//! - **Owns.** The ingestor and emitter contracts, including the rule a row, row request or row write
+//!   emitter divides mapped rows into requests by, the host handles a connector may call, the
+//!   registration a host service hands a connector for the next announcement of a fact the host
+//!   keeps, and the value types that cross the boundary: a client's resolved configuration entries
+//!   and the resource mounts they read files from, the deadline keys read from them with the one
+//!   meaning every connector gives them, the TLS material and HTTP client settings built from those
+//!   entries, service URL parsing, the parsed retry policy, the back-off hint an outside system
+//!   states with a transient answer and the one reading of an HTTP `Retry-After` field, physical
 //!   deadlines and the actual-UTC read an ingestor stamps arrival with, the transport-header and
-//!   declared-metadata traits an
-//!   ingestor message implements, the ingest metadata row with its retained copy and transport
-//!   position, and the confirmation window a brokered emitter awaits its broker's answers through.
+//!   declared-metadata traits an ingestor message implements, the ingest metadata row with its
+//!   retained copy and transport position, and the confirmation window a brokered emitter awaits
+//!   its broker's answers through.
 //! - **Depends on.** The vocabulary, Arrow, `error-stack` and Tokio, the node's bounded executor a
 //!   emitter host hands a connector, and the TLS, HTTP client, URL and template libraries a client
 //!   configuration is built with.
@@ -71,6 +71,7 @@ pub mod physical_time;
 mod pool_minimum;
 mod pooled_client;
 mod row_requests;
+mod row_writes;
 mod service_url;
 mod session_retirement;
 mod sql_decimal;
@@ -132,16 +133,17 @@ pub use ingest_metadata::{
     RetainedIngestMetadataValue,
 };
 pub use ingestor::{
-    ArrivingPollMessage, BrokerIngestorConnector, IngestorAckPolicy,
+    ArrivingPollMessage, BrokerIngestorConnector, IndividualIntakeOutcome, IngestorAckPolicy,
     IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport, IngestorBatch,
     IngestorBatchAcknowledgement, IngestorBatchAcknowledgementServices, IngestorBatchRequest,
     IngestorCapabilities, IngestorConnector, IngestorError, IngestorHost, IngestorHostServices,
     IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult, IngestorLoopHost,
     IngestorLoopServices, IngestorMessage, IngestorPlan, IngestorPoll, IngestorPollAnswer,
-    IngestorPollBody, IngestorPollMessage, IngestorReadBudget, IngestorReadCancellation,
-    IngestorReadHold, IngestorReadOutcome, IngestorResult, IngestorResume, IngestorResumeOutcome,
-    IngestorSettlement, IngestorSettlementOperation, IngestorSettlementOutcome,
-    IngestorSuspendCause, IngestorSuspendDrain, PacedIngestorConnector, RefusedPollAnswer,
+    IngestorPollBody, IngestorPollMessage, IngestorRateLimitSplit, IngestorReadBudget,
+    IngestorReadCancellation, IngestorReadHold, IngestorReadOutcome, IngestorResult,
+    IngestorResume, IngestorResumeOutcome, IngestorSettlement, IngestorSettlementOperation,
+    IngestorSettlementOutcome, IngestorSuspendCause, IngestorSuspendDrain, PacedIngestorConnector,
+    RefusedPollAnswer, SplitAcknowledgedIntake, SplitIndividualIntake,
 };
 pub use nervix_connector_declarations::{
     ClientConfigKey, ClientConfigReader, ClientConfigSchema, ConnectorDeclarations,
@@ -156,6 +158,10 @@ pub use pooled_client::{
 };
 pub use row_requests::{
     ExceededLimit, MeasuredRequest, RowOversize, RowRequest, RowRequestLimits, RowRequests,
+};
+pub use row_writes::{
+    AnsweredRowWrite, EmitterRowWrite, EmitterRowWriteKey, PreparedRowWrite, RowWriteAnswer,
+    RowWriteEmitter, RowWriteOutcome, RowWriteOutcomeParts, RowWritePreparation,
 };
 pub use service_url::{ServiceUrl, ServiceUrlError};
 pub use session_retirement::{

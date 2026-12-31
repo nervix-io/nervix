@@ -125,16 +125,32 @@ impl ShowCreateUser {
 }
 
 /// Effective access status of a committed cluster user account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum UserAccessStatus {
     Enabled,
+    Disabled,
 }
 
 impl UserAccessStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
         }
     }
 }

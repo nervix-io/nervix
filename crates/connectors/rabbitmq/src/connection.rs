@@ -369,6 +369,49 @@ impl OpeningConnection {
         socket.release();
         connection
     }
+
+    /// The connection, open, retaining a fallback socket handle and the client's
+    /// `connect_timeout_ms` deadline so the owner can run a bounded AMQP `Connection.Close` and
+    /// fall back to shutting down the socket if the broker does not answer.
+    pub(crate) fn opened_closable(self) -> OpenedConnection {
+        let Self {
+            connection,
+            socket,
+            budget,
+        } = self;
+        OpenedConnection {
+            connection,
+            socket: socket.into_close_socket(),
+            close_timeout: budget.connect_timeout,
+        }
+    }
+}
+
+/// An open AMQP connection with the fallback socket handle and deadline its owner uses to close it
+/// cleanly within a bounded wait.
+pub(crate) struct OpenedConnection {
+    pub(crate) connection: Connection,
+    pub(crate) socket: CloseSocket,
+    pub(crate) close_timeout: ConfiguredDeadline,
+}
+
+/// A second handle on the TCP socket of an open connection, used only as a fallback when AMQP
+/// `Connection.Close` fails or times out so Lapin's IO loop and socket still terminate.
+pub(crate) struct CloseSocket {
+    socket: Option<Socket>,
+}
+
+impl CloseSocket {
+    /// Shuts down both directions of the socket, ending Lapin's IO loop when a graceful AMQP
+    /// close did not complete.
+    pub(crate) fn shutdown(&mut self) {
+        if let Some(socket) = self.socket.take() {
+            socket.shutdown(Shutdown::Both).discarded(
+                "shutting a socket down fails only once it is no longer connected, and Lapin's \
+                 loop already sees that connection end",
+            );
+        }
+    }
 }
 
 /// A second handle on the TCP socket of a connection that is still opening, whose other handle
@@ -399,6 +442,14 @@ impl OpeningSocket {
     /// Lets the socket go without shutting it down, once its connection is open.
     fn release(mut self) {
         drop(self.socket.take());
+    }
+
+    /// Transfers the socket handle into a [`CloseSocket`] that shuts down the socket only when
+    /// explicitly asked on close fallback.
+    fn into_close_socket(mut self) -> CloseSocket {
+        CloseSocket {
+            socket: self.socket.take(),
+        }
     }
 }
 

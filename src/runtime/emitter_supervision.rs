@@ -748,6 +748,7 @@ mod tests {
     fn zero_mq_emitter_plan() -> EmitterExecutionPlan {
         let emitter = CreateEmitter {
             labels: Default::default(),
+            memory_request: None,
             instances: nervix_models::EmitterInstances::ONE,
             name: named("audit"),
             from: ProcessorInputs::new(vec![named("events")], Vec::new()),
@@ -807,6 +808,7 @@ mod tests {
                 )),
                 scheduled_model(nervix_models::Model::Relay(CreateRelay {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("events"),
                     schema: named("event"),
                     buffer: nonzero!(2usize),

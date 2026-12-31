@@ -24,7 +24,9 @@
 use strum::AsRefStr;
 
 use super::{
-    bounds::{BufferBound, BufferCapacity, BufferOverflow, DeclaredBuffer},
+    bounds::{
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBuffer,
+    },
     ingestor::{DeclaredQuiesce, IngestQuiesceKind},
 };
 
@@ -231,6 +233,8 @@ impl DeclaredIntakeBatch {
     /// graph to take it before the next batch of the same poll enters.
     pub const fn buffer(self) -> DeclaredBuffer {
         DeclaredBuffer {
+            name: BufferName::new("intake_batch"),
+            counting: BufferCounting::WithHolder,
             holds: self.holds,
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {

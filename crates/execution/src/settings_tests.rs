@@ -229,9 +229,6 @@ fn every_memory_fraction_and_operation_default_is_resolved_before_construction()
         (config.budgets.commands, 32),
         (config.budgets.state_read, 64),
         (config.budgets.state_read_cache, 64),
-        (config.budgets.bulk, 32),
-        (config.budgets.bulk_window, 16),
-        (config.budgets.restore_metadata, 128),
         (config.budgets.credentials, 19),
     ] {
         assert_eq!(actual, ByteUnit::Mebibyte(mebibytes));
@@ -257,10 +254,7 @@ fn every_memory_fraction_and_operation_default_is_resolved_before_construction()
     )
     .expect("derived pools cap at their permit representation")
     .config();
-    assert_eq!(
-        largest.budgets.restore_metadata.as_u64(),
-        u64::from(u32::MAX)
-    );
+    assert_eq!(largest.budgets.state_read.as_u64(), u64::from(u32::MAX));
 }
 
 #[test]

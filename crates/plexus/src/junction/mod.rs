@@ -20,7 +20,8 @@ use crate::{
         LexedInput, ParseError, ParseFromSourceError, ack_mode, alter_op_separator,
         alter_processor_operation, error_arms, filter_where_clause, flushed_processor_outputs,
         from_relay_clauses, if_not_exists_clause, into_parse_error, junction_name, junction_ref,
-        kw, lex_input, materialized_state_dependencies, node_parametrization, suggest_from, tok,
+        kw, lex_input, materialized_state_dependencies, memory_request, node_parametrization,
+        suggest_from, tok,
     },
 };
 
@@ -39,21 +40,26 @@ pub fn create_junction_parser<'src>()
             .boxed()
             .then(node_parametrization())
             .then(materialized_state_dependencies())
+            .then(memory_request())
             .then(error_arms().then(flushed_processor_outputs()))
             .map(
                 |(
                     (
                         (
-                            ((((if_not_exists, name), from_inputs), mode), filter_where),
-                            parametrized_by,
+                            (
+                                ((((if_not_exists, name), from_inputs), mode), filter_where),
+                                parametrized_by,
+                            ),
+                            materialized_state,
                         ),
-                        materialized_state,
+                        memory_request,
                     ),
                     (error_arms, outputs),
                 )| {
                     CreateStatement::new(
                         CreateJunction {
                             labels: Default::default(),
+                            memory_request,
                             name,
                             from: from_inputs,
                             output_routes: outputs,

@@ -1,0 +1,143 @@
+# The overlay of the snowflake-appends scenario.
+#
+# The run's Snowflake destination runs beside the cluster. The pinned Fakesnow keeps the tables and
+# carries out every statement, over plain HTTP. snowflake-front.py stands before it in the pinned
+# Python image, as the verified HTTPS address the nodes connect to: it knows the access tokens of the
+# run and breaks the answers of inserts on the runner's word. snowflake-tables.py creates and reads
+# the tables. The client posts each record once and waits for every answer.
+#
+# CHAOS_SNOWFLAKE_DIR holds the run's certificates, access tokens and control files. The runner
+# removes it when the run ends, so none of them reaches the evidence.
+x-run-labels: &run-labels
+  io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+
+# The front writes one line for every request, and the client one for every post.
+x-ledger-logging: &ledger-logging
+  driver: local
+  options:
+    max-file: "2"
+    max-size: 32m
+
+services:
+  # The service itself. Only the front and the runner's client of the tables speak to it.
+  snowflake-engine:
+    image: ${CHAOS_SNOWFLAKE_IMAGE:?CHAOS_SNOWFLAKE_IMAGE is required}
+    profiles:
+      - snowflake-appends
+    hostname: snowflake-engine
+    restart: "no"
+    command:
+      - fakesnow
+      - -s
+      - --host
+      - 0.0.0.0
+      - --port
+      - "64616"
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: destination
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 8m
+    networks:
+      - chaos
+
+  # The address the nodes connect to. The ledger of requests goes to its log.
+  snowflake:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - snowflake-appends
+    hostname: snowflake
+    restart: "no"
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/snowflake-front.py
+      - --listen-port
+      - "8443"
+      - --certificate
+      - /opt/chaos/snowflake/front.pem
+      - --key
+      - /opt/chaos/snowflake/front-key.pem
+      - --service-host
+      - snowflake-engine
+      - --service-port
+      - "64616"
+      - --database
+      - CHAOS
+      - --schema
+      - APPENDS
+      - --table
+      - Readings
+      - --table
+      - Archive
+      - --tokens
+      - /opt/chaos/snowflake/tokens
+      - --control
+      - /opt/chaos/snowflake/control
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: destination
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/snowflake-front.py:/opt/chaos/snowflake-front.py:ro
+      - ${CHAOS_SNOWFLAKE_DIR:?CHAOS_SNOWFLAKE_DIR is required}:/opt/chaos/snowflake:ro
+    logging: *ledger-logging
+    networks:
+      - chaos
+
+  snowflake-tables:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - snowflake-appends
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/snowflake-tables.py
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: observer
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/snowflake-tables.py:/opt/chaos/snowflake-tables.py:ro
+      - ${CHAOS_SNOWFLAKE_DIR:?CHAOS_SNOWFLAKE_DIR is required}:/opt/chaos/snowflake:ro
+    networks:
+      - chaos
+
+  # Posts every record once, from sixteen workers. A worker waits 50 ms after an answer before it posts
+  # its next record. The ledger of posts goes to its log.
+  snowflake-appends-load:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - snowflake-appends
+    restart: "no"
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/endpoint-client.py
+      - posts
+      - --host
+      - chaos-appends.example
+      - --path
+      - /records
+      - --targets
+      - ${CHAOS_ENDPOINT_TARGETS:-nervix-1:8080}
+      - --workers
+      - "16"
+      - --interval-ms
+      - "50"
+      - --attempt-timeout-seconds
+      - "600"
+      - --input
+      - /opt/chaos/endpoints/appends-input.ndjson
+      - --control
+      - /opt/chaos/endpoints/control
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/endpoint-client.py:/opt/chaos/endpoint-client.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging: *ledger-logging
+    networks:
+      - chaos

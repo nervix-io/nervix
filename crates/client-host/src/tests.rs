@@ -17,6 +17,8 @@
 
 mod arrow;
 mod command_reports;
+mod domain_memory;
 mod fields;
 mod inspection;
+mod memory_warnings;
 mod state_change;

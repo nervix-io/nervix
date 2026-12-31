@@ -181,7 +181,7 @@ impl Runtime {
         self.record_rejected_forced_recovery_round(&request.round);
         let runtime = self.clone();
         let executor = self.executor();
-        let charge = executor.charge_nothing(nervix_execution::MemoryClass::Bulk);
+        let charge = executor.charge_nothing(nervix_execution::DataKind::Quiesce);
         executor
             .run_blocking(charge, move |_charge, cancellation| {
                 cancellation

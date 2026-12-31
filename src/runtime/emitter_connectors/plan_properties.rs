@@ -25,7 +25,7 @@ use super::{
     super::*,
     broker_publication_properties::{Acknowledgement, BrokerCase, CASE_BYTES},
     composition::{
-        EmitterComposition, EmitterInput, EmitterUnit, MappedEmitter, MappedRowRequests,
+        EmitterComposition, EmitterInput, EmitterUnit, MappedEmitter, MappedRowRequests, MappedRows,
     },
 };
 use crate::runtime::test_fixtures::{emitter_context, expression, named, test_schema};
@@ -231,6 +231,212 @@ fn bolero_clickhouse_table_emitter_plan() {
             .connector_config();
             assert_eq!(opened.config, entries);
             assert_eq!(opened.table, table);
+            assert_eq!(opened.batch, batch);
+        });
+}
+
+#[test]
+fn bolero_bigquery_table_emitter_plan() {
+    let emitter: nervix_models::EmitterName = named("bigquery_rows");
+    let mapping = MappedValuesPlan::decide(
+        &emitter,
+        &crate::emitter_start_plan::EmitterPlanLabel::new(nervix_models::ConnectorKind::BigQuery),
+        &[nervix_models::EmitterValueMapping {
+            column: "id".to_string(),
+            expression: nervix_plexus::parse_expression("input.id")
+                .expect("input.id is a valid expression"),
+        }],
+        None,
+    )
+    .expect("one mapped column lowers");
+    let mapped_schema = nervix_primitives::sync::StdArc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+    ]));
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let entries = generator.config_entries();
+            let table = generator.bigquery_table_name();
+            let batch = generator.batch_policy();
+            let max_requests = generator.client_request_count();
+            let opened = BigQueryTableEmitterPlan {
+                max_requests,
+                client: EmitterClientSpec {
+                    name: named("bigquery_writer"),
+                    config: ResolvedClientConfig {
+                        entries: entries.clone(),
+                        mounts: None,
+                    },
+                },
+                table: table.clone(),
+                mapping: mapping.clone(),
+                batch,
+            }
+            .connector_config(mapped_schema.clone());
+            assert_eq!(opened.config, entries);
+            assert_eq!(opened.table, table);
+            assert_eq!(opened.batch, batch);
+            assert_eq!(opened.target_columns, vec!["id".to_string()]);
+        });
+}
+
+#[test]
+fn bolero_elasticsearch_data_stream_emitter_plan() {
+    use nervix_models::{
+        ConnectorKind, ELASTICSEARCH_DATA_STREAM_TIMESTAMP, ELASTICSEARCH_DOCUMENT_ID,
+        ElasticsearchDataStreamName,
+    };
+
+    let emitter = named("save_events");
+    let schema = test_schema(&[
+        ("observed_at", ParseAsType::Datetime),
+        ("reading", ParseAsType::I64),
+        ("id", ParseAsType::String),
+    ]);
+    let source = schema.arrow_schema();
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let entries = generator.config_entries();
+            let batch = generator.batch_policy();
+            let name = generator
+                .entropy()
+                .pick(["device-events", "readings", "série-events"]);
+            let timestamp = ELASTICSEARCH_DATA_STREAM_TIMESTAMP.key;
+            let mut fields = vec![(timestamp, "observed_at"), ("reading", "reading")];
+            if generator.entropy().flag() {
+                fields.reverse();
+            }
+            let document_id = generator.entropy().flag();
+            if document_id {
+                fields.push((ELASTICSEARCH_DOCUMENT_ID, "id"));
+            }
+            let mappings: Vec<_> = fields
+                .iter()
+                .map(|(target, origin)| EmitterValueMapping {
+                    column: (*target).to_owned(),
+                    expression: expression(&format!("input.{origin}")),
+                })
+                .collect();
+            let connector = ElasticsearchDataStreamEmitterPlan {
+                max_requests: std::num::NonZeroU32::MIN,
+                client: EmitterClientSpec {
+                    name: named("readings_writer"),
+                    config: ResolvedClientConfig {
+                        entries: entries.clone(),
+                        mounts: None,
+                    },
+                },
+                stream: ElasticsearchDataStreamName::parse(name)
+                    .assured("the generator names exact streams"),
+                mapping: MappedValuesPlan::decide(
+                    &emitter,
+                    &crate::emitter_start_plan::EmitterPlanLabel::new(ConnectorKind::Elasticsearch),
+                    &mappings,
+                    None,
+                )
+                .assured("the fixture's exact mappings lower"),
+                batch,
+                document_id,
+            };
+            let plan = super::tests::plan(EmitterConnectorPlan::Elasticsearch(
+                ElasticsearchEmitterPlan::DataStream(connector),
+            ));
+            let context = emitter_context();
+            let unit = EmitterUnit {
+                plan: &plan,
+                context: &context,
+                input_schema: &schema,
+                output_schema: &schema,
+                codec: None,
+            };
+            let EmitterConnectorPlan::Elasticsearch(ElasticsearchEmitterPlan::DataStream(
+                connector,
+            )) = &plan.connector
+            else {
+                panic!("the plan identifies a data stream");
+            };
+            let mapped = MappedRows::prepare(connector, &unit)
+                .assured("composition compiles the projected values");
+            let opened = connector
+                .connector_plan(&unit, &mapped)
+                .assured("the stream opens with these values");
+            assert_eq!(opened.stream.as_str(), name);
+            assert_eq!(opened.client.entries, entries);
+            assert!(opened.client.mounts.is_none());
+            assert_eq!(opened.document_id, document_id);
+            assert_eq!(opened.batch, batch);
+            assert_eq!(opened.projection.fields().len(), fields.len());
+            for (field, (target, origin)) in opened.projection.fields().iter().zip(fields) {
+                let origin_type = source
+                    .field_with_name(origin)
+                    .assured("the source field is declared");
+                assert_eq!(field.name(), target);
+                assert_eq!(field.data_type(), origin_type.data_type());
+                assert!(
+                    field.is_nullable(),
+                    "failed mappings have a null batch slot"
+                );
+            }
+            for field in mapped.projection.value_schema().fields() {
+                assert!(
+                    !field.is_nullable(),
+                    "successfully mapped values are required"
+                );
+            }
+        });
+}
+
+#[test]
+fn bolero_snowflake_table_emitter_plan() {
+    // The lowered mapping is the host's: the connector is told only the type of every column.
+    let emitter: nervix_models::EmitterName = named("archive_readings");
+    let mapping = MappedValuesPlan::decide(
+        &emitter,
+        &crate::emitter_start_plan::EmitterPlanLabel::new(nervix_models::ConnectorKind::Snowflake),
+        &[EmitterValueMapping {
+            column: "Id".to_string(),
+            expression: expression("input.id"),
+        }],
+        None,
+    )
+    .expect("one mapped column lowers");
+    let mapped: arrow_schema::SchemaRef =
+        arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "Id",
+            arrow_schema::DataType::Int64,
+            true,
+        )])
+        .into();
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let entries = generator.config_entries();
+            let table = generator.snowflake_table_name();
+            let batch = generator.batch_policy();
+            let opened = SnowflakeTableEmitterPlan {
+                max_requests: std::num::NonZeroU32::MIN,
+                client: EmitterClientSpec {
+                    name: named("readings_writer"),
+                    config: ResolvedClientConfig {
+                        entries: entries.clone(),
+                        mounts: None,
+                    },
+                },
+                table: table.clone(),
+                mapping: mapping.clone(),
+                batch,
+            }
+            .connector_config(mapped.clone());
+            assert_eq!(opened.config, entries);
+            assert_eq!(opened.table, table);
+            assert_eq!(opened.mapped, mapped);
             assert_eq!(opened.batch, batch);
         });
 }

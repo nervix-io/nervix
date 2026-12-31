@@ -14,7 +14,7 @@
 mod decoding;
 mod inspection;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{borrow::Borrow, collections::BTreeMap};
 

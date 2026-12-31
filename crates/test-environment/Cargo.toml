@@ -56,6 +56,13 @@ url = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
+arrow-array = { workspace = true }
 bolero = { workspace = true }
+nervix-connector = { workspace = true }
+nervix-connector-elasticsearch = { workspace = true }
+nervix-connector-fake = { workspace = true }
+nervix-dns = { workspace = true }
+nervix-execution = { workspace = true }
+nervix-models = { workspace = true }
 prost-reflect = { workspace = true }
 prost-types = { workspace = true }

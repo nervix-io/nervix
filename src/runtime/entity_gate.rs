@@ -1,5 +1,6 @@
 //! Layer: data plane.
-//! - **Owns.** Retained entity and partition dispatch gates, drain observation and branch freezes.
+//! - **Owns.** Retained entity and partition dispatch gates and drain observation. Its module
+//!   `freeze` owns the freezes of units.
 //! - **Depends on.** Typed execution revisions, relay boundaries and coordination identities.
 //! - **Must not know.** Plexus Models, consensus publication or placement decisions.
 
@@ -24,12 +25,16 @@ use crate::runtime_drain_count::DrainCount;
 
 mod drain;
 mod freeze;
+mod hand_over;
 mod move_relays;
 mod reset_gate;
 
 #[cfg(test)]
 use freeze::FrozenUnit;
-pub(in crate::runtime) use freeze::{OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch};
+pub(in crate::runtime) use freeze::{
+    OwnershipHandoffFreeze, OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch,
+};
+pub(in crate::runtime) use hand_over::HandOver;
 pub(in crate::runtime) use move_relays::NodeQuiesceInputs;
 use move_relays::{MoveRelays, QuiesceInputs};
 pub(in crate::runtime) use reset_gate::WasmStateResetGate;
@@ -2664,22 +2669,20 @@ impl Runtime {
         domain: &DomainName,
         member: NodeUnitRef,
     ) -> Arc<NodeQuiesceCounters> {
+        let unit = DomainNodeUnitRef::new(member.node.in_domain(domain), member.unit);
         self.inner
             .node_quiesce_counters
-            .entry(DomainNodeUnitRef::new(
-                member.node.in_domain(domain),
-                member.unit,
-            ))
+            .entry(unit.clone())
             .or_insert_with(|| {
-                Arc::new(NodeQuiesceCounters::with_scope(
-                    self.executor().quiesce_scope(),
-                ))
+                // The scope counts for the unit's account, so what the unit's executor runs does.
+                let counting = self.executor_for_unit(&unit);
+                Arc::new(NodeQuiesceCounters::with_scope(counting.quiesce_scope()))
             })
             .clone()
     }
 
     /// The executor the work of the unit `counters` count runs through: its charges against the
-    /// node's total belong to the unit's quiesce scope.
+    /// node's total belong to the unit's quiesce scope, and what it holds counts for the unit.
     pub(super) fn unit_executor(&self, counters: &NodeQuiesceCounters) -> Executor {
         self.executor()
             .within_quiesce_scope(counters.quiesce_scope())

@@ -277,6 +277,7 @@ impl Runtime {
             return Err(error);
         }
         self.retain_assigned_wasm_modules(local_node_id, revision_plan);
+        self.inner.memory_accounts.end_unused();
         // Every domain now runs its part of the revision. Their routes become current here in one
         // step, so a request finds the routes the previous revision left or the ones this revision
         // gives, never some of each.
@@ -691,13 +692,14 @@ impl Runtime {
     /// the schedule did not reassign are never touched.
     pub(super) async fn rebind_reassigned_nodes(
         &self,
-        domain: &DomainName,
         revision: &ExecutionRevision,
         reassignments: &[NodeRef],
         local_node_id: Option<&ClusterNodeName>,
         repartitioned: &BTreeSet<RelayName>,
         journal: &mut EntitySwapJournal,
+        deferred: &mut DeferredSwapWork,
     ) -> error_stack::Result<bool, RuntimeError> {
+        let domain = &revision.domain;
         let Some(local_node_id) = local_node_id else {
             return Ok(false);
         };
@@ -1065,42 +1067,23 @@ impl Runtime {
                         })
                         .change_context(build()));
                     };
-                    let (receiver, registered) = if desired_node.is_holding_unit(*unit) {
-                        (services.dormant_unit_fan_in(AckMode::Detached, *unit), None)
-                    } else {
-                        (
-                            services.add_local_unit_runtime_consumer(AckMode::Detached, *unit),
-                            Some(services.clone()),
-                        )
-                    };
-                    let task = self.spawn_relay_state_task(
-                        domain,
-                        RelayStateTaskSpec {
-                            relay: relay.clone(),
-                            unit: *unit,
-                            partitioning: services.partitioning,
-                            state,
-                            parametrizer: activation_plan
-                                .relays
-                                .get(&relay)
-                                .verified("the domain plan covers every scheduled relay")
-                                .parametrization
-                                .parametrizer()
-                                .cloned(),
-                            receiver,
-                            transition: UnitPartitionTransition::of(desired_node, *unit),
-                            parked_capacity: services.owner_capacity(),
-                        },
-                    );
-                    if let Some(mut execution) = self.inner.executions.get_mut(domain) {
-                        execution
-                            .relay_state_tasks
-                            .insert(RelayUnitRef::new(relay.clone(), *unit), task);
-                    }
-                    journal
-                        .step(step)
-                        .placement()
-                        .record_state_task_started(*unit, registered);
+                    let parametrizer = activation_plan
+                        .relays
+                        .get(&relay)
+                        .verified("the domain plan covers every scheduled relay")
+                        .parametrization
+                        .parametrizer()
+                        .cloned();
+                    deferred.start_relay_state_later(super::entity_swap::DeferredRelayStateTask {
+                        relay: relay.clone(),
+                        unit: *unit,
+                        services,
+                        holding: desired_node.is_holding_unit(*unit),
+                        state,
+                        parametrizer,
+                        transition: UnitPartitionTransition::of(desired_node, *unit),
+                        step: super::entity_swap::DeferredRelayStateStep::Rebound(step),
+                    });
                 }
                 if let Some(mut execution) = self.inner.executions.get_mut(domain) {
                     execution.materialized_stream_owner_nodes.insert(
@@ -1327,21 +1310,6 @@ impl Runtime {
                 .await);
             }
         };
-        if let Err(error) = self
-            .resolve_installed_forced_recovery_holds(&revision)
-            .change_context_lazy(build)
-        {
-            return Err(Box::pin(self.fail_swap(
-                domain,
-                journal,
-                told,
-                swap_handoffs,
-                fenced_routes,
-                holds,
-                error,
-            ))
-            .await);
-        }
         // Nothing of the swap can fail any more, so what this node holds for the units the revision
         // no longer names ends, and a unit whose identity the swap replaced is copied anew.
         self.withdraw_unscheduled_state_identities(&revision);
@@ -1350,6 +1318,7 @@ impl Runtime {
             entities,
             installed.as_deref(),
             &revision,
+            local_node_id,
         ))
         .await;
         // The inputs the swap replaced give up what they kept at their brokers for the same reason,
@@ -1433,6 +1402,8 @@ impl Runtime {
         error: Report<RuntimeError>,
     ) -> Report<RuntimeError> {
         let restored = Box::pin(self.restore_entity_swap(domain, journal)).await;
+        // The restore started tasks of its own, under the revision the swap was to replace.
+        self.announce_installed_revision(domain);
         if let Some(execution) = self.inner.executions.get(domain) {
             for (relay, units) in &fenced_routes {
                 if let Some(services) = execution.relay_services.get(relay) {
@@ -1453,7 +1424,7 @@ impl Runtime {
         })
     }
 
-    async fn install_parametrizer_partitions_for_swap(
+    pub(in crate::runtime) async fn install_parametrizer_partitions_for_swap(
         &self,
         domain: &DomainName,
         revision: &ExecutionRevision,
@@ -1487,7 +1458,7 @@ impl Runtime {
                 })
                 .change_context_lazy(build)?;
         }
-        self.install_parametrizer_partitions(domain, revision, local_node_id)
+        self.install_parametrizer_partitions_staged(domain, revision, local_node_id)
             .await
             .change_context_lazy(build)
     }
@@ -1544,13 +1515,14 @@ impl Runtime {
         let repartitioned =
             Box::pin(self.repartition_relays(domain, revision, local_node_id, journal)).await?;
         let registrations = InstalledRegistrations::new(installed, &repartitioned);
+        let mut deferred = DeferredSwapWork::default();
         let mut materialized_routing_changed = Box::pin(self.rebind_reassigned_nodes(
-            domain,
             revision,
             &placement_changes,
             local_node_id,
             &repartitioned,
             journal,
+            &mut deferred,
         ))
         .await?;
 
@@ -1560,7 +1532,6 @@ impl Runtime {
             registrations: &registrations,
             local_node_id,
         };
-        let mut deferred = DeferredSwapWork::default();
         for entity in entities {
             nervix_primitives::task::consume_budget().await;
             let replace_all = explicitly_replaced.contains(entity);
@@ -1669,9 +1640,16 @@ impl Runtime {
                 .change_context_lazy(build)?,
             )
         };
+        // Clear obsolete forced-recovery holds before committing deferred work: any failure here
+        // rolls back cleanly without having purged state, committed staged partition owners, or
+        // started replacement processor and materialized relay tasks.
+        self.resolve_installed_forced_recovery_holds(revision)
+            .change_context_lazy(build)?;
         // Last: the state only the previous execution reads is deleted once nothing else can fail,
-        // and the processor units the swap stopped start their replacements after it.
-        self.complete_deferred_swap_work(domain, &registrations, deferred, journal)?;
+        // staged parametrizer partitions commit, and deferred processor and materialized relay
+        // replacements start after them.
+        self.complete_deferred_swap_work(domain, &registrations, deferred, journal)
+            .await?;
         Ok(SwapPublication {
             processor_plans,
             error_arms,
@@ -2017,15 +1995,13 @@ impl Runtime {
                         ExecutionBuildError::MaterializedStateInstaller { relay },
                     ));
                 };
-                if let Some(task) =
-                    self.spawn_materialized_stream_replica_poll_task(shutdown_tx, installer)
-                {
-                    placement
-                        .tasks
-                        .entry(*unit)
-                        .or_default()
-                        .replication
-                        .push(task);
+                let tasks = placement.tasks.entry(*unit).or_default();
+                if let Some(task) = self.spawn_materialized_stream_replica_poll_task(
+                    shutdown_tx,
+                    installer,
+                    tasks.copies.clone(),
+                ) {
+                    tasks.replication.push(task);
                 }
             }
         }
@@ -2122,15 +2098,13 @@ impl Runtime {
                             ingestor: IngestorName::from(&node.identifier),
                         })
                     })?;
-                    if let Some(task) =
-                        self.spawn_kafka_offset_replica_poll_task(shutdown_tx, installer)
-                    {
-                        placement
-                            .tasks
-                            .entry(*unit)
-                            .or_default()
-                            .replication
-                            .push(task);
+                    let tasks = placement.tasks.entry(*unit).or_default();
+                    if let Some(task) = self.spawn_kafka_offset_replica_poll_task(
+                        shutdown_tx,
+                        installer,
+                        tasks.copies.clone(),
+                    ) {
+                        tasks.replication.push(task);
                     }
                 }
             }
@@ -2173,25 +2147,33 @@ impl Runtime {
                             .checkpoints
                             .push(writer);
                     }
-                } else if let Some(task) =
-                    self.spawn_branch_aggregated_replica_poll_task(shutdown_tx, aggregate)
-                {
-                    placement
-                        .tasks
-                        .entry(*unit)
-                        .or_default()
-                        .replication
-                        .push(task);
+                } else {
+                    let tasks = placement.tasks.entry(*unit).or_default();
+                    if let Some(task) = self.spawn_branch_aggregated_replica_poll_task(
+                        shutdown_tx,
+                        aggregate,
+                        tasks.copies.clone(),
+                    ) {
+                        tasks.replication.push(task);
+                    }
                 }
             }
             if !executes_locally {
+                let tasks = placement.tasks.entry(*unit).or_default();
                 if let Some(task) = self
-                    .spawn_branch_state_replica_poll_task(shutdown_tx, domain, node, *unit)
+                    .spawn_branch_state_replica_poll_task(
+                        shutdown_tx,
+                        domain,
+                        node,
+                        *unit,
+                        local_node_id,
+                        tasks.copies.clone(),
+                    )
                     .change_context_lazy(|| ExecutionBuildError::StartStateReplica {
                         node: node.identity(),
                     })?
                 {
-                    placement.tasks.entry(*unit).or_default().branch_copies = Some(task);
+                    tasks.branch_copies = Some(task);
                 }
             } else if node.keeps(OwnershipStateComponent::BranchAggregated) {
                 self.inner.metrics.register_global_node_unit(

@@ -41,8 +41,8 @@ Feature: Websocket client TLS resource mounts
         CREATE WEBSOCKETS CLIENT ws_tls
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'endpoint' = '{{mock_wss_dns_addr}}/ws/{{test_id}}',
-          'tls_ca_file' = '{{dev_tls}}/ca.pem'
+          endpoint = '{{mock_wss_dns_addr}}/ws/{{test_id}}',
+          tls_ca_file = '{{dev_tls}}/ca.pem'
         };
         CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_tls MODE NO ACK

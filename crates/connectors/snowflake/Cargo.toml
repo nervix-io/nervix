@@ -1,0 +1,66 @@
+[package]
+description = "The Snowflake emitter connector for Nervix"
+edition.workspace = true
+license-file.workspace = true
+name = "nervix-connector-snowflake"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+shuttle = [
+  "nervix-connector/shuttle",
+  "nervix-connector-fake/shuttle",
+  "nervix-execution/shuttle",
+  "nervix-primitives/shuttle",
+]
+
+[dependencies]
+arch-into = { workspace = true }
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+data-encoding = { workspace = true }
+error-stack = { workspace = true }
+http = { workspace = true }
+meticulous = { workspace = true }
+nervix-bounded-write = { workspace = true }
+nervix-connector = { workspace = true }
+nervix-connector-snowflake-declarations = { workspace = true }
+nervix-connector-snowflake-writes = { workspace = true }
+nervix-dns = { workspace = true }
+nervix-execution = { workspace = true }
+nervix-models = { workspace = true, features = ["arrow"] }
+nervix-primitives = { workspace = true, features = ["native"] }
+nervix-recovery = { workspace = true }
+reqwest = { workspace = true, features = ["gzip"] }
+ryu = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sqlparser = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+alloc_count = { workspace = true }
+bolero = { workspace = true }
+flate2 = { workspace = true }
+nervix-arbitrary = { workspace = true }
+nervix-connector-fake = { workspace = true }
+nervix-primitives = { workspace = true, features = ["test-util"] }
+nervix-test-environment = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+] }
+ubyte = { workspace = true }

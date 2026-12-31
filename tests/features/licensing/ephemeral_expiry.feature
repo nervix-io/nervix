@@ -513,7 +513,7 @@ Feature: Ephemeral activation expiry and the licensing stop gate
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT stuck_api CONFIG {
-        'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 300000
+        endpoint = '{{http_receiver.stuck}}', timeout_ms = 300000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED

@@ -1434,8 +1434,15 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
                     udfs,
                     runtime.inner.vm_settings,
                 )?;
+                // Later units and revisions reuse what is prepared here. It counts for the unit it
+                // was prepared for first, so once for the graph node.
+                let preparing = DomainNodeUnitRef::new(identity.in_domain(domain), unit);
                 template
-                    .prepare_inferencers(runtime.executor(), udfs, runtime.inner.vm_settings)
+                    .prepare_inferencers(
+                        &runtime.executor_for_unit(&preparing),
+                        udfs,
+                        runtime.inner.vm_settings,
+                    )
                     .await?;
                 template
                     .prepare_wasm_processors(runtime, domain)

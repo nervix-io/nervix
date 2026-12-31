@@ -1,5 +1,5 @@
 [package]
-description = "An output buffer that refuses every write that would take it past a byte limit"
+description = "Writers that hold an encoder to a byte limit or only count what it writes"
 edition.workspace = true
 license-file.workspace = true
 name = "nervix-bounded-write"
@@ -9,6 +9,7 @@ version.workspace = true
 workspace = true
 
 [dependencies]
+arch-into = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

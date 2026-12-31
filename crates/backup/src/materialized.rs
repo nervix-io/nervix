@@ -51,7 +51,6 @@ pub struct MaterializedRelayDescriptor {
     pub unit: Unit,
     pub schema: SchemaFingerprint,
     pub revision: u64,
-    pub fence: u64,
     pub branch_generation: u64,
     pub record_count: u64,
     pub groups: u32,
@@ -81,7 +80,6 @@ struct DescriptorWire {
     unit: crate::wire::UnitWire,
     schema: [u8; 32],
     revision: u64,
-    fence: u64,
     branch_generation: u64,
     record_count: u64,
     groups: u32,
@@ -106,7 +104,7 @@ impl ArchiveRecord for MaterializedRelayDescriptor {
                       shape"
         )
     )]
-    const VERSION: u16 = 4;
+    const VERSION: u16 = 5;
 
     fn encode(&self) -> Result<Vec<u8>, Report<ArchiveWriteError>> {
         encode_record(
@@ -118,7 +116,6 @@ impl ArchiveRecord for MaterializedRelayDescriptor {
                 unit: self.unit.into(),
                 schema: *self.schema.as_digest(),
                 revision: self.revision,
-                fence: self.fence,
                 branch_generation: self.branch_generation,
                 record_count: self.record_count,
                 groups: self.groups,
@@ -149,7 +146,6 @@ impl ArchiveRecord for MaterializedRelayDescriptor {
             unit: wire.unit.into(),
             schema: SchemaFingerprint::from_digest(wire.schema),
             revision: wire.revision,
-            fence: wire.fence,
             branch_generation: wire.branch_generation,
             record_count: wire.record_count,
             groups: wire.groups,
@@ -258,7 +254,6 @@ mod tests {
                         arbitrary.entropy().byte()
                     })),
                     revision: arbitrary.entropy().any_u64(),
-                    fence: arbitrary.entropy().any_u64(),
                     branch_generation: arbitrary.entropy().any_u64(),
                     record_count: 0,
                     groups: u32::try_from(groups).assured("at most four groups fit in u32"),
@@ -406,7 +401,6 @@ mod tests {
             entity: "state".into(),
             schema: [1; 32],
             revision: 5,
-            fence: 7,
             branch_generation: 2,
             record_count: 0,
             groups: 1,

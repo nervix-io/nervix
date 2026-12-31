@@ -40,6 +40,8 @@ use crate::{
 /// Why a backup's archive was not downloaded. The backup itself completed either way.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum DownloadError {
+    #[error("authentication has ended. Sign in again to recover the backup download.")]
+    AuthenticationRevoked,
     #[error("the server refused the download ({failure:?}): {message}")]
     Refused {
         failure: BackupDownloadFailure,
@@ -76,7 +78,8 @@ impl DownloadError {
         match self {
             Self::Refused { failure, .. } => *failure == BackupDownloadFailure::ReadFailed,
             Self::Transport | Self::Stalled { .. } | Self::Interrupted => true,
-            Self::NoLeader
+            Self::AuthenticationRevoked
+            | Self::NoLeader
             | Self::HolderUnreachable
             | Self::RedirectLoop
             | Self::OutOfOrder
@@ -225,6 +228,7 @@ pub(crate) struct ArchiveDownload {
     /// What the console's session learns about the leader while the download runs.
     pub(crate) leader: LeaderFollower,
     pub(crate) auth_token: String,
+    pub(crate) credential_revision: Option<nervix_models::CredentialRevision>,
     /// The name the browser saves the archive under.
     pub(crate) file_name: String,
     /// The pacing the download follows: the session's when it starts, and then that of the node
@@ -350,6 +354,9 @@ impl ArchiveDownload {
             Ok(opened) => opened,
             Err(report) => {
                 let context = match report.current_context() {
+                    super::browser::CallOpeningError::AuthenticationRevoked => {
+                        DownloadError::AuthenticationRevoked
+                    }
                     super::browser::CallOpeningError::Transport => DownloadError::Transport,
                     super::browser::CallOpeningError::TimedOut => DownloadError::Stalled {
                         timeout: opening_timeout,
@@ -359,6 +366,10 @@ impl ArchiveDownload {
                 return Err(report.change_context(context));
             }
         };
+        if !opened.credential_revision.matches(self.credential_revision) {
+            return Err(Report::new(DownloadError::AuthenticationRevoked));
+        }
+        self.credential_revision = Some(opened.credential_revision);
         // This attempt and the pauses after it follow the node its opening reached.
         self.pacing.adopt(opened.pacing);
         let limits = opened.limits;
@@ -433,6 +444,9 @@ async fn next_frame<B: Browser>(
         Received::Text => WebSocketData::Text,
         // A close before the completion, or a failed connection, ends the attempt early.
         Received::Ended => return Err(Report::new(DownloadError::Interrupted)),
+        Received::AuthenticationRevoked => {
+            return Err(Report::new(DownloadError::AuthenticationRevoked));
+        }
     };
     let frame = match codec.decode(data) {
         Ok(frame) => frame,

@@ -91,7 +91,7 @@ impl HeldRowsState {
     )]
     async fn store_newest(
         &self,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> RuntimeStateResult<nervix_models::CheckpointRevision> {
@@ -194,12 +194,12 @@ impl Runtime {
     /// Answer a replica that asks for the held rows of `state` after `after`, from this node's
     /// store, which holds the newest publication before another node is offered it.
     ///
-    /// The copy is saved as the snapshot task saves it, in pieces when it is large, so it never has
-    /// to fit one memory class for the sake of a replica.
+    /// The copy is saved as the snapshot task saves it, part by part when it is large, so it never
+    /// has to fit one memory class for the sake of a replica.
     pub(super) async fn answer_held_rows_request(
         &self,
         state: &HeldRowsState,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         after: Option<nervix_models::CheckpointRevision>,
     ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
         let placement = state.placement();
@@ -238,7 +238,7 @@ impl Runtime {
     pub(super) async fn held_rows_handoff_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
     ) -> OwnershipHandoffResult<Option<PersistedRuntimeStateEntry>> {
         if let Some(state) = self.routed_held_rows(placement) {
             state

@@ -574,22 +574,13 @@ impl BufferedIngestPayload {
         }
     }
 
+    /// The first payload this buffer holds.
+    #[cfg(test)]
     pub(in crate::runtime) fn payload(&self) -> &[u8] {
         self.payloads.first().verified(
             "both constructors take at least one payload with its metadata, and the batching \
              caller skips an empty set",
         )
-    }
-
-    /// The metadata of the first payload, for bindings that ingest one payload per buffer.
-    pub(super) fn first_metadata_row(&self) -> IngestMetadataRow<'_> {
-        self.metadata
-            .first()
-            .verified(
-                "both constructors take at least one payload with its metadata, and the batching \
-                 caller skips an empty set",
-            )
-            .row()
     }
 
     /// The payloads this buffer holds, in order, for a delivery that decodes them: the payload at
@@ -1416,8 +1407,7 @@ impl Runtime {
             metric_labels,
             Some(
                 &self
-                    .executor()
-                    .held_memory()
+                    .unit_memory(&key)
                     .line(nervix_models::HeldMemoryHolder::Ingest),
             ),
         ));

@@ -76,7 +76,7 @@ Feature: Positive count settings
       CREATE SCHEMA notification ( tenant STRING );
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE POSTGRES CLIENT postgres_main POOL SIZE MIN 2 MAX 8 CONFIG {
-        'addr' = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable'
+        addr = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable'
       };
       """
     And these Plexus commands fail with "BATCH MAX MESSAGES must be between 1 and 4294967295, found 0"

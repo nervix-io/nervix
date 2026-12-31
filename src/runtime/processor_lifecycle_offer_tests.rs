@@ -50,7 +50,7 @@ fn assign_replicas(
 
 /// The branches named by the lifecycle the processor last offered its replicas, or nothing before
 /// it offered one.
-fn offered_branches(
+pub(super) fn offered_branches(
     fixture: &OpenWindowFixture,
     runtime: &Runtime,
     domain: &DomainName,

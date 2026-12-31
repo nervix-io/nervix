@@ -124,7 +124,7 @@ Feature: Web console visual client, vhost and endpoint creation
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "POOL SIZE MIN 1 MAX 4"
     And selector ".terminal" contains "CREATE REDIS CLIENT visual_redis"
-    And selector ".terminal" contains "'addr' = '********'"
+    And selector ".terminal" contains "addr = '********'"
 
     Examples:
       | cluster_size |
@@ -236,14 +236,14 @@ Feature: Web console visual client, vhost and endpoint creation
     When selector ".create-client-config-add" is clicked
     And selector ".create-client-config-key" is filled with "endpoint"
     And selector ".create-client-config-value" is filled with "https://objects.example.com/?sig=visual-private-signature"
-    Then selector ".create-preview" contains "'endpoint' = '********'"
+    Then selector ".create-preview" contains "endpoint = '********'"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
     And selector ".prompt-row input" is filled with "SHOW CREATE CLIENT visual_cloud;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "CREATE S3 CLIENT visual_cloud"
-    And selector ".terminal" contains "'endpoint' = '********'"
+    And selector ".terminal" contains "endpoint = '********'"
 
     Examples:
       | cluster_size |

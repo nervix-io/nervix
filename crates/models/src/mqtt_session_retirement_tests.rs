@@ -42,6 +42,7 @@ fn persistent(topic: &str, instances: u64) -> MqttTopicIngestor {
 fn schedule(input: MqttTopicIngestor) -> DomainSchedule {
     let ingestor = Model::Ingestor(CreateIngestor {
         labels: Default::default(),
+        memory_request: None,
         name: "events".try_into().assured("a valid ingestor name"),
         output_routes: ProcessorOutputs::new(Vec::new()),
         input: crate::IngestorInput::Transport(crate::TransportIngestorInput {

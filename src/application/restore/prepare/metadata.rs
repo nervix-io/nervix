@@ -23,7 +23,7 @@ use nervix_backup::{
     ArchiveReadError, BackupManifest, SectionContent, SectionEntry, SectionReader, SectionVisitor,
     read_archive, read_manifest_header,
 };
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, Cancellation, DataKind, Executor, Reservation};
 use nervix_primitives::sync::Arc;
 
 use super::{CancellableRead, RestoreRefusal};
@@ -56,23 +56,55 @@ const MODEL_WORKING_MULTIPLIER: u64 = 64;
     nervix::constant(
         fixed,
         reason = "restore admission reserves two MiB for the conversion state no archived byte \
-                  count scales"
+                  count scales, the headers a checkpoint is written with last among it"
     )
 )]
 const FIXED_WORKING_BYTES: u64 = 2 * 1024 * 1024;
+
+/// What an archive's description, and everything planned from it, holds of Data for as
+/// long as the archive is open.
+#[derive(Debug)]
+pub(in crate::application::restore) struct DescriptionCharge {
+    bytes: u64,
+    /// Draws Data from the charge itself, and everything else as the node's executor
+    /// does.
+    share: Executor,
+}
+
+impl DescriptionCharge {
+    /// Keeps `charge`, which the description was read under.
+    pub(in crate::application::restore) fn new(executor: &Executor, charge: Reservation) -> Self {
+        Self {
+            bytes: charge.bytes(),
+            share: executor.allowance_of(charge),
+        }
+    }
+
+    /// What the description holds of Data.
+    pub(in crate::application::restore) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Room for the at most `bytes` that a conversion keeps from one of its runs for the next, such as
+    /// a header that counts what follows it.
+    ///
+    /// The restore holds this Data already, so it takes the room from the working state its
+    /// description's charge sets aside rather than wait for more Data. It converts one
+    /// checkpoint at a time, so the room is there.
+    pub(in crate::application::restore) async fn late_parts(
+        &self,
+        bytes: u64,
+    ) -> Result<Reservation, Report<AdmissionError>> {
+        self.share.reserve(DataKind::Source, bytes).await
+    }
+}
 
 pub(super) async fn reserve_metadata(
     executor: &Executor,
     artifact: Arc<StagedArtifact>,
 ) -> Result<Reservation, Report<RestoreRefusal>> {
     let header_artifact = artifact.clone();
-    let header_charge = executor
-        .reserve(
-            MemoryClass::Bulk,
-            executor.limits().snapshot_header_bytes.as_u64(),
-        )
-        .await
-        .change_context(RestoreRefusal::Unreadable)?;
+    let header_charge = executor.charge_nothing(nervix_execution::DataKind::Source);
     let manifest_length = executor
         .run_blocking(header_charge, move |_charge, cancellation| {
             let mut file = CancellableRead {
@@ -95,7 +127,7 @@ pub(super) async fn reserve_metadata(
         .checked_add(FIXED_WORKING_BYTES)
         .ok_or_else(|| Report::new(RestoreRefusal::MetadataAdmission))?;
     let charge = executor
-        .reserve(MemoryClass::RestoreMetadata, manifest_working)
+        .reserve(nervix_execution::DataKind::Source, manifest_working)
         .await
         .change_context(RestoreRefusal::MetadataAdmission)?;
     let bytes = executor
@@ -108,7 +140,7 @@ pub(super) async fn reserve_metadata(
     // The measuring job gave back its charge, so the restore holds nothing of the class while
     // it waits for the description's.
     executor
-        .reserve(MemoryClass::RestoreMetadata, bytes)
+        .reserve(nervix_execution::DataKind::Source, bytes)
         .await
         .change_context(RestoreRefusal::MetadataAdmission)
 }
@@ -201,5 +233,47 @@ impl SectionVisitor for MetadataMeasure<'_> {
         _content: &mut SectionReader<'_>,
     ) -> Result<(), Report<ArchiveReadError>> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use meticulous::ResultExt as _;
+
+    use super::*;
+    use crate::runtime::{SealedContainer, WindowConversion};
+
+    /// Whatever a conversion writes last fits into the working state every description's charge sets
+    /// aside, and taking it uses this reservation.
+    #[nervix_primitives::test]
+    async fn the_late_parts_of_a_conversion_lie_within_the_descriptions_charge() {
+        let executor = Executor::default();
+        let charge = executor
+            .reserve(DataKind::Source, FIXED_WORKING_BYTES)
+            .await
+            .assured("the smallest description's charge is admitted");
+        let description = DescriptionCharge::new(&executor, charge);
+        let held = executor.reserved(DataKind::Source);
+        for late in [
+            SealedContainer::header_bytes(),
+            WindowConversion::most_late_bytes(&executor),
+        ] {
+            let room = description
+                .late_parts(late)
+                .await
+                .assured("the working state has room for what is written last");
+            assert_eq!(room.bytes(), late);
+        }
+        assert_eq!(executor.reserved(DataKind::Source), held);
+        drop(description);
+        assert_eq!(
+            executor.reserved(DataKind::Source),
+            0,
+            "a closed archive gives back all of its charge"
+        );
     }
 }

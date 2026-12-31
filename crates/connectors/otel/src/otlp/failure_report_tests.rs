@@ -44,7 +44,11 @@ async fn an_http_export_without_an_answer_keeps_the_request_error_without_its_ur
         panic!("an unavailable endpoint must initialize for publish-time retry: {error:?}")
     });
     let outcome = transport
-        .export(OtelExportService::Logs, Bytes::new(), None)
+        .export(
+            OtelExportService::Logs,
+            Bytes::new(),
+            &ExportMemory::default(),
+        )
         .await;
     let OtelTransportOutcome::Failed(error) = outcome else {
         panic!("an unavailable endpoint must fail as infrastructure");

@@ -1,9 +1,9 @@
-Feature: Deduplicator keyspaces and windows larger than the bulk budget in backup archives
+Feature: Large deduplicator keyspaces and windows in backup archives
   A restore converts each archived keyspace and window into its native checkpoint one bounded
-  group at a time, and a restored window larger than the bulk budget persists again.
+  group at a time. A restored window can save itself again in bounded sections.
 
   @long_running
-  Scenario Outline: A keyspace and a window above the bulk budget resume exactly beside many small branches on <cluster_size> nodes
+  Scenario Outline: A keyspace and a window above 32 MiB resume exactly beside many small branches on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started

@@ -115,7 +115,7 @@ impl Runtime {
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?
             .load_full();
         let memory = executor
-            .reserve_admission(MemoryClass::Bulk)
+            .reserve_admission(MemoryClass::Commands)
             .await
             .change_context(ProcessorStatePageError::Admission)?;
         executor
@@ -475,7 +475,7 @@ impl PublishedWindows {
         };
         let charging = limits.charging;
         let memory = charging
-            .reserve(executor, MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
+            .reserve(executor, MemoryClass::Commands, ADMISSION_TOKEN_BYTES)
             .await?;
         let Some(memory) = memory else {
             return Ok(Opened::Full);

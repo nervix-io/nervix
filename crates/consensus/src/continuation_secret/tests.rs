@@ -228,6 +228,7 @@ fn a_rotation_whose_execution_finished_changes_nothing() {
             restore: None,
             drop_report: None,
             stop_report: None,
+            memory_warnings: None,
         }),
     };
     assert_eq!(

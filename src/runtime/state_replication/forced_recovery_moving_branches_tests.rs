@@ -161,6 +161,7 @@ impl TakeOver {
                 test_tenant_relay("unique_events", None),
                 nervix_models::Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
+                    memory_request: None,
                     name: named("deduplicate_events"),
                     from: ProcessorInputs::single(named("events")),
                     output_routes: with_inherit_all(ProcessorOutputs::single(named(
@@ -278,6 +279,7 @@ impl TakeOver {
                     key: Some((*tenant).clone()),
                     last_ingestion: Timestamp::from_unix_nanos(1),
                     incarnation: 1,
+                    wasm: nervix_models::BranchWasmStates::none(),
                     claimed_in: None,
                 },
                 claimed_copy: claimed_copy.map(Arc::new),

@@ -1,8 +1,8 @@
-Feature: Guest saves above the bulk budget
-  A public backup stages complete guest saves within every owner's bulk budget.
+Feature: Backups of large guest saves
+  Each owner streams its complete guest saves through a bounded buffer during backup.
 
   @restore_installation @deloxide_stress_restore @long_running
-  Scenario Outline: Guest saves above the bulk budget stream, retry and resume on <cluster_size> nodes with <replicas> replicas
+  Scenario Outline: Guest saves of 40 MiB stream, retry and resume on <cluster_size> nodes with <replicas> replicas
     Given Kafka is running
     And runtime replication is configured with replica count 1 and snapshot interval "10m"
     And the production sticky scheduler is configured
@@ -50,6 +50,7 @@ Feature: Guest saves above the bulk budget
         SET tenant = branch.tenant, note = coalesce(note, "even");
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
+      <spread>
       """
     When round 1 of Kafka messages for 2 restore tenants is published to topic "backup_guest_in_{{test_id}}"
     Then within "300s" DESCRIBE WASM PROCESSOR "filter_even_rows" on the leader node contains
@@ -72,7 +73,7 @@ Feature: Guest saves above the bulk budget
     And the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}} --timeout 120s" from node "{{leader}}" into "guest-first.nvxb" reporting JSON with memory measurements
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
-    And the measured backup kept every node within its bulk budget without a bulk refusal
+    And the measured backup kept every node within its graph memory limit without a Data refusal
     Given the next guest save capture of "filter_even_rows" in domain "{{domain}}" is interrupted after 2 chunks
     When the CLI backs up "domain {{domain}} --timeout 120s" from node "{{leader}}" into "guest-interrupted.nvxb" reporting JSON
     Then the CLI backup failed with JSON error code "BACKUP_REFUSED"
@@ -80,7 +81,7 @@ Feature: Guest saves above the bulk budget
     And backup archive "guest-interrupted.nvxb" does not exist
     When the CLI backs up "domain {{domain}} --timeout 120s" from node "{{leader}}" into "guest-retry.nvxb" reporting JSON with memory measurements
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
-    And the measured backup kept every node within its bulk budget without a bulk refusal
+    And the measured backup kept every node within its graph memory limit without a Data refusal
     And backup archives "guest-first.nvxb" and "guest-retry.nvxb" have identical guest saves above 32 MiB
     # A cut that asked a guest to save again would have published another revision.
     And within "30s" the 2 branches of WASM PROCESSOR "filter_even_rows" have published revision 3
@@ -99,12 +100,12 @@ Feature: Guest saves above the bulk budget
       """
     When the CLI backs up "domain {{domain}} --timeout 120s" from node "{{leader}}" into "guest-restored.nvxb" reporting JSON with memory measurements
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
-    And the measured backup kept every node within its bulk budget without a bulk refusal
+    And the measured backup kept every node within its graph memory limit without a Data refusal
     And backup archives "guest-retry.nvxb" and "guest-restored.nvxb" have identical guest saves above 32 MiB
     When round 4 of Kafka messages for 2 restore tenants is published to topic "backup_guest_in_{{test_id}}"
     Then within "300s" the restore subscription receives one isolated even row for each of 2 tenants
 
     Examples:
-      | cluster_size | owners | replicas |
-      | 1            | 1      | 0        |
-      | 3            | 2      | 1        |
+      | cluster_size | owners | replicas | spread                                                                        |
+      | 1            | 1      | 0        |                                                                               |
+      | 3            | 2      | 1        | RELOCATE WASM PROCESSOR filter_even_rows ONTO NODE node-2 IGNORE PREFERENCES; |

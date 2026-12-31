@@ -34,9 +34,9 @@ Feature: Emitter metrics
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
-          'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false',
-          'max_message_size' = '16777216'
+          addr = '{{zeromq_emit_addr}}',
+          bind = 'false',
+          max_message_size = '16777216'
         };
         CREATE ZEROMQ PUSH EMITTER emitter_metrics_node FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
@@ -146,7 +146,7 @@ Feature: Emitter metrics
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 2
-        CONFIG { 'addr' = '{{redis_addr}}' };
+        CONFIG { addr = '{{redis_addr}}' };
       CREATE REDIS PUBSUB EMITTER metrics_out FROM events
         TO redis_main CHANNEL 'metrics_{{test_id}}' MODE NO ACK
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
@@ -325,8 +325,8 @@ Feature: Emitter metrics
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE OTEL CLIENT collector CONFIG {
-        'endpoint' = '{{http_receiver.collector}}', 'protocol' = 'http/protobuf',
-        'timeout_ms' = 5000
+        endpoint = '{{http_receiver.collector}}', protocol = 'http/protobuf',
+        timeout_ms = 5000
       };
       CREATE OTEL LOGS EMITTER refused_logs FROM events TO collector
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP AFTER 0s
@@ -390,7 +390,7 @@ Feature: Emitter metrics
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE ZEROMQ CLIENT destination CONFIG { 'addr' = '{{zeromq_emit_addr}}', 'bind' = false, 'max_message_size' = '16777216' };
+      CREATE ZEROMQ CLIENT destination CONFIG { addr = '{{zeromq_emit_addr}}', bind = false, max_message_size = '16777216' };
       CREATE ZEROMQ PUSH EMITTER bad_answer FROM events TO destination
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE;
@@ -461,7 +461,7 @@ Feature: Emitter metrics
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.rejections}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.rejections}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER rejected_out FROM events
         TO api METHOD 'POST' PATH '/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -534,7 +534,7 @@ Feature: Emitter metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.retry_at_replace}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.retry_at_replace}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER retrying FROM events
         TO api METHOD 'POST' PATH '/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK RETRY POLICY BACKOFF 5m MAX 5m
@@ -596,8 +596,8 @@ Feature: Emitter metrics
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT destination CONFIG {
-        'addr' = 'tcp://{{opening_peer}}', 'connect_timeout_ms' = 1000,
-        'max_message_size' = '16777216'
+        addr = 'tcp://{{opening_peer}}', connect_timeout_ms = 1000,
+        max_message_size = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER opening FROM events TO destination
         MODE NO ACK RETRY POLICY BACKOFF 1s MAX 1s ENCODE USING event_codec

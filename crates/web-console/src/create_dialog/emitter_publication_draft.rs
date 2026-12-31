@@ -143,9 +143,12 @@ publication_conversions! {
         http => HttpRequestPublishingMode, sqs => SqsQueuePublishingMode,
         sentry => SentryEventPublishingMode, otel_logs => OtelLogsPublishingMode,
         otel_traces => OtelTracesPublishingMode, otel_metrics => OtelMetricsPublishingMode,
-        clickhouse => ClickHouseTablePublishingMode, postgres => PostgresTablePublishingMode,
+        clickhouse => ClickHouseTablePublishingMode, bigquery => BigQueryTablePublishingMode,
+        postgres => PostgresTablePublishingMode,
         mysql => MySqlTablePublishingMode, mongodb => MongoDbCollectionPublishingMode,
-        iceberg => IcebergTablePublishingMode
+        snowflake => SnowflakeTablePublishingMode, iceberg => IcebergTablePublishingMode,
+        elasticsearch => ElasticsearchIndexPublishingMode,
+        elasticsearch_data_stream => ElasticsearchDataStreamPublishingMode
     }
     no_ack {
         redis => RedisPubSubPublishingMode, nats_subject => NatsSubjectPublishingMode,

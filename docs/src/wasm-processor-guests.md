@@ -620,10 +620,10 @@ the instance it is handed to. The Rust SDK's snapshot envelope permits a restore
 change if the domain type, branch key, and input and output schemas match. Guests with their own
 snapshot format decide whether a domain name change is valid for their application state.
 
-A branch evicted for its `TTL` or the branch limit stops without a quiesce flush, but its
-state stays with its owner: when the same branch key appears again on that node, its new instance
-restores the newest save that branch made. A node that has taken the processor over since starts the
-key with a fresh guest.
+A branch evicted for its `TTL` or the branch limit stops without a quiesce flush, and its guest
+state ends with it: when the same branch key appears again, it begins a new branch whose instance
+starts without a `nervix_load_state` call, as a branch seen for the first time does. See [WASM State
+And Recovery](wasm-state.md).
 
 A zero-length `nervix_dump_state` result saves no state at all: the next instance is initialized
 without a `nervix_load_state` call. A guest whose computation state can be empty therefore wraps it
@@ -813,14 +813,11 @@ handles one callback at a time, in this order:
 6. Only then does the branch run its next callback.
 
 Nothing here waits for a disk or for another node. The copies of the newest save follow on their
-own, as those of a window or a deduplicator do. Nervix offers the newest save to the processor's
-replicas at most once per `--runtime-state-publication-interval`, one second by default. It writes
-the newest save to the owner's disk every `RUNTIME_STATE_SNAPSHOT_INTERVAL`, thirty seconds by
-default, before it describes a save to a replica, and once more when the branch stops. A slow
-disk, or a replica that is slow, failing or gone, therefore holds up no input and refuses none, and
-its copy catches up once it can be made. `SHOW CLUSTER STATUS` lists the replicas the schedule
-assigns. [Recovery, Replay And Duplicates](#recovery-replay-and-duplicates) says what the time
-between two copies means when an owner is lost.
+own, [like those of every other state](shutdown.md#saving-state). A slow disk, or a replica that is
+slow, failing or gone, therefore holds up no input and refuses none, and its copy catches up once it
+can be made. `SHOW CLUSTER STATUS` lists the replicas the schedule assigns. [Recovery, Replay And
+Duplicates](#recovery-replay-and-duplicates) says what the time between two copies means when an
+owner is lost.
 
 Declare the optional input mode after `FROM` and its optional `COLLECT FOR`, before
 `USING RESOURCE`; see [Shared Input And Parametrization Contracts](processors.md#shared-input-and-parametrization-contracts).

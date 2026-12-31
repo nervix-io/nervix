@@ -102,9 +102,11 @@ macro_rules! consumer_mode {
     };
 }
 
+mod bigquery;
 mod clickhouse;
 mod client;
 mod delivery;
+mod elasticsearch;
 mod envelope;
 mod http;
 mod iceberg;
@@ -120,6 +122,7 @@ mod pulsar;
 mod rabbitmq;
 mod redis;
 mod sentry;
+mod snowflake;
 mod sqs;
 mod syslog;
 mod zeromq;
@@ -532,6 +535,7 @@ struct DeclaredEmitter {
     instances: EmitterInstances,
     mode: AckMode,
     materialized_state: Vec<MaterializedStateDependency>,
+    memory_request: Option<MemoryRequest>,
     destination: ParsedDestination<EmitterEntity>,
 }
 
@@ -551,15 +555,20 @@ where
         .then(instances_clause::<S>())
         .then(ack_mode().or_not())
         .then(materialized_state_dependencies())
+        .then(memory_request())
         .then_ignore(kw(Identifier::To))
         .then(with_batch::<S, _>(definition))
         .map(
-            |(((((name, from), instances), mode), materialized_state), parsed)| DeclaredEmitter {
+            |(
+                (((((name, from), instances), mode), materialized_state), memory_request),
+                parsed,
+            )| DeclaredEmitter {
                 name,
                 from,
                 instances,
                 mode: mode.unwrap_or_default(),
                 materialized_state,
+                memory_request,
                 destination: ParsedDestination {
                     destination: parsed.destination.into(),
                     body: parsed.body,
@@ -586,6 +595,7 @@ pub fn create_emitter_parser<'src>()
                 CreateStatement::new(
                     CreateEmitter {
                         labels: Default::default(),
+                        memory_request: declared.memory_request,
                         instances: declared.instances,
                         name: declared.name,
                         from: declared.from,
@@ -710,8 +720,8 @@ fn input_operations<'src>() -> Vec<Operation<'src>> {
     vec![add_from.boxed(), drop_from.boxed(), alter_from.boxed()]
 }
 
-/// The operations every emitter accepts on how it collects, attaches and flushes, and on what it
-/// does with the errors of its rows.
+/// The operations every emitter accepts on how it collects, attaches and flushes, on what it does
+/// with the errors of its rows, and on the memory it is planned with.
 fn delivery_operations<'src>() -> Vec<Operation<'src>> {
     let set_collect = kw(Identifier::Set)
         .ignore_then(collect_for())
@@ -726,12 +736,15 @@ fn delivery_operations<'src>() -> Vec<Operation<'src>> {
         .map(|flush_policy| AlterEmitterOperation::SetFlush { flush_policy });
     let alter_error_arms = error_arms_alteration()
         .map(|alteration| AlterEmitterOperation::AlterErrorArms { alteration });
+    let alter_memory_request = memory_request_alteration()
+        .map(|alteration| AlterEmitterOperation::AlterMemoryRequest { alteration });
     vec![
         set_collect.boxed(),
         drop_collect.boxed(),
         set_attachment.boxed(),
         set_flush.boxed(),
         alter_error_arms.boxed(),
+        alter_memory_request.boxed(),
     ]
 }
 
@@ -864,9 +877,13 @@ fn declared_creation<'src>()
         creation::<OtelTracesEmitter, _>(otel::traces_body()),
         creation::<OtelMetricsEmitter, _>(otel::metrics_body()),
         creation::<ClickHouseTableEmitter, _>(clickhouse::table_body()),
+        creation::<BigQueryTableEmitter, _>(bigquery::table_body()),
+        creation::<ElasticsearchIndexEmitter, _>(elasticsearch::index_body()),
+        creation::<ElasticsearchDataStreamEmitter, _>(elasticsearch::data_stream_body()),
         creation::<PostgresTableEmitter, _>(postgres::table_body()),
         creation::<MySqlTableEmitter, _>(mysql::table_body()),
         creation::<MongoDbCollectionEmitter, _>(mongodb::collection_body()),
+        creation::<SnowflakeTableEmitter, _>(snowflake::table_body()),
         creation::<IcebergTableEmitter, _>(iceberg::table_body()),
         creation::<PrometheusExpositionEmitter, _>(prometheus::exposition_body())
     )
@@ -931,9 +948,19 @@ fn declared_alteration<'src>()
         alteration::<OtelTracesEmitter, _, _>(otel::traces_body(), otel::traces_change()),
         alteration::<OtelMetricsEmitter, _, _>(otel::metrics_body(), otel::metrics_change()),
         alteration::<ClickHouseTableEmitter, _, _>(clickhouse::table_body(), clickhouse::change()),
+        alteration::<BigQueryTableEmitter, _, _>(bigquery::table_body(), bigquery::change()),
+        alteration::<ElasticsearchIndexEmitter, _, _>(
+            elasticsearch::index_body(),
+            elasticsearch::change()
+        ),
+        alteration::<ElasticsearchDataStreamEmitter, _, _>(
+            elasticsearch::data_stream_body(),
+            elasticsearch::data_stream_change()
+        ),
         alteration::<PostgresTableEmitter, _, _>(postgres::table_body(), postgres::change()),
         alteration::<MySqlTableEmitter, _, _>(mysql::table_body(), mysql::change()),
         alteration::<MongoDbCollectionEmitter, _, _>(mongodb::collection_body(), mongodb::change()),
+        alteration::<SnowflakeTableEmitter, _, _>(snowflake::table_body(), snowflake::change()),
         alteration::<IcebergTableEmitter, _, _>(iceberg::table_body(), iceberg::change()),
         alteration::<PrometheusExpositionEmitter, _, _>(
             prometheus::exposition_body(),

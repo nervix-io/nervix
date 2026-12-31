@@ -336,10 +336,10 @@ Feature: Web console visual ingestor creation
         WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id, payload: "aligned"}';
       CREATE RELAY visual_http_relay SCHEMA visual_http_event UNPARAMETRIZED;
       CREATE HTTP CLIENT visual_http_client CONFIG {
-        'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-        'timeout_ms' = 5000,
+        endpoint = '{{mock_http_addr}}/http/{{test_id}}',
+        timeout_ms = 5000,
         'secret.visual_token' = 'Bearer visual-fixture-token',
-        'idle_timeout_ms' = 5000
+        idle_timeout_ms = 5000
       };
       """
     And the web console is opened on the leader node
@@ -411,7 +411,7 @@ Feature: Web console visual ingestor creation
       CREATE WIRE JSON SCHEMA visual_pulsar_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC visual_pulsar_codec FROM WIRE SCHEMA visual_pulsar_wire TO SCHEMA visual_pulsar_event;
       CREATE RELAY visual_pulsar_relay SCHEMA visual_pulsar_event UNPARAMETRIZED;
-      CREATE PULSAR CLIENT visual_pulsar_client CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
+      CREATE PULSAR CLIENT visual_pulsar_client CONFIG { addr = '{{pulsar_addr}}', max_message_size = 1048576 };
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists

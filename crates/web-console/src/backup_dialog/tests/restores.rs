@@ -104,6 +104,7 @@ fn upload_of_session(session: LeaderWatch, bytes: Vec<u8>) -> RestoreUpload<Memo
         base_url: Some(CONSOLE.to_string()),
         leader: session.follow(),
         auth_token: "token".to_string(),
+        credential_revision: None,
         pacing: ConsolePacing::default(),
     }
 }

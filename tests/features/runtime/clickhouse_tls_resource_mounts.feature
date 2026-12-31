@@ -36,8 +36,8 @@ Feature: ClickHouse TLS resource mounts
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-clickhouse-tls-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-clickhouse-tls-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'tls_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -50,13 +50,13 @@ Feature: ClickHouse TLS resource mounts
         CREATE CLICKHOUSE CLIENT clickhouse_client
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'addr' = '{{clickhouse_tls_addr}}',
-          'user' = 'default',
-          'password' = 'nervix',
-          'tls_ca_file' = '{{dev_tls}}/ca.pem',
-          'tcp_keepalive_ms' = '30000',
-          'pool_idle_timeout_ms' = '100',
-          'timeout_ms' = '5000'
+          addr = '{{clickhouse_tls_addr}}',
+          user = 'default',
+          password = 'nervix',
+          tls_ca_file = '{{dev_tls}}/ca.pem',
+          tcp_keepalive_ms = '30000',
+          pool_idle_timeout_ms = '100',
+          timeout_ms = '5000'
         };
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications TO clickhouse_client TABLE 'tls_notifications_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "clickhouse_user_id" = input.user_id, "clickhouse_now" = CAST::< STRING >(NOW()), "clickhouse_action" = LOWER(input.action) } BATCH MAX MESSAGES 500 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;

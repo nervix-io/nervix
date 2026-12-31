@@ -11,8 +11,8 @@
 //!   connector and runtime behavior.
 
 use ahash::HashMap;
-use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{CpuSemaphore, Executor, MemoryClass, Reservation};
+use meticulous::ResultExt as _;
+use nervix_execution::{Charge, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::sync::{
     Arc,
@@ -36,9 +36,8 @@ pub(super) struct NodeExecution {
     executor: Executor,
     /// Occupying jobs outlive the map guard while they run, so their release senders are shared.
     holders: Arc<Mutex<Vec<HeldWorker>>>,
-    /// The memory a scenario holds on the node, by its class: the classes it holds none of are
-    /// absent.
-    held_memory: HashMap<MemoryClass, Reservation>,
+    /// The memory a scenario holds on the node, keyed by its kind of reservation.
+    held_memory: HashMap<Charge, Reservation>,
 }
 
 impl FaultInjection {
@@ -83,11 +82,7 @@ impl FaultInjection {
         let places = snapshot.semaphore(semaphore).permits;
         let started = Arc::new(AtomicUsize::new(0));
         for _ in 0..places {
-            let reservation = executor
-                .try_reserve(MemoryClass::Bulk, 0)
-                .unwrap_or_else(|error| {
-                    panic!("bulk admission must accept a zero charge: {error}")
-                });
+            let reservation = executor.charge_nothing(MemoryClass::Commands);
             let (holder, held) = nervix_primitives::sync::blocking::mpsc::channel();
             holders.lock().push(HeldWorker {
                 semaphore,
@@ -157,24 +152,24 @@ impl FaultInjection {
     pub fn hold_memory_leaving_room_on(
         &self,
         node_id: &ClusterNodeName,
-        class: MemoryClass,
+        charge: impl Into<Charge>,
         room: u64,
     ) {
         let Some(mut node) = self.inner.executions.get_mut(node_id) else {
             panic!("node '{node_id}' has not registered its executor");
         };
         let executor = node.executor.clone();
-        loop {
-            let memory = executor.memory(class);
-            let free = memory
-                .capacity_bytes
-                .checked_sub(memory.reserved_bytes)
-                .assured("a budget never reserves more than its capacity");
+        let charge = charge.into();
+        for _ in 0..1024 {
+            let free = match charge {
+                Charge::Class(class) => executor.memory(class).available_bytes(),
+                Charge::Data(kind) => executor.data_memory().available_bytes(kind),
+            };
             let Some(excess) = free.checked_sub(room) else {
                 panic!(
                     "{} memory on '{node_id}' has {free} bytes free, fewer than the {room} the \
                      scenario leaves",
-                    class.as_str()
+                    charge.as_str()
                 );
             };
             if excess == 0 {
@@ -182,33 +177,34 @@ impl FaultInjection {
             }
             // Other work of the class can take memory between the read and the charge, so a charge
             // the class refuses reads what is free again.
-            let Ok(taken) = executor.try_reserve(class, excess) else {
+            let Ok(taken) = executor.try_reserve(charge, excess) else {
                 continue;
             };
-            let held = match node.held_memory.remove(&class) {
+            let held = match node.held_memory.remove(&charge) {
                 Some(held) => held
                     .merge(taken)
                     .assured("both charges come from the same class of the same node"),
                 None => taken,
             };
-            node.held_memory.insert(class, held);
+            node.held_memory.insert(charge, held);
         }
+        panic!("the workload kept changing the room available for {charge:?} on '{node_id}'");
     }
 
     /// Return all the memory of `class` a scenario held on `node_id`.
-    pub fn release_memory_on(&self, node_id: &ClusterNodeName, class: MemoryClass) {
+    pub fn release_memory_on(&self, node_id: &ClusterNodeName, charge: impl Into<Charge>) {
         let Some(mut node) = self.inner.executions.get_mut(node_id) else {
             panic!("node '{node_id}' has not registered its executor");
         };
-        node.held_memory.remove(&class);
+        node.held_memory.remove(&charge.into());
     }
 
     /// How many bytes of `node_id`'s memory of `class` the scenario holds.
-    pub fn held_memory_on(&self, node_id: &ClusterNodeName, class: MemoryClass) -> u64 {
+    pub fn held_memory_on(&self, node_id: &ClusterNodeName, charge: impl Into<Charge>) -> u64 {
         let Some(node) = self.inner.executions.get(node_id) else {
             panic!("node '{node_id}' has not registered its executor");
         };
-        match node.held_memory.get(&class) {
+        match node.held_memory.get(&charge.into()) {
             Some(held) => held.bytes(),
             None => 0,
         }

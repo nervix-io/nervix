@@ -856,7 +856,7 @@ pub(super) mod tests {
         );
         let executor = runtime.executor().clone();
         let charge = executor
-            .reserve(nervix_execution::MemoryClass::Bulk, 64 * 1024)
+            .reserve(nervix_execution::DataKind::Quiesce, 64 * 1024)
             .await
             .assured("capture working memory is admitted");
         // This node is the guest's primary, so the cut lists its save and only the scheduled

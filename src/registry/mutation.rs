@@ -417,8 +417,8 @@ impl PlannedMutations {
         })
     }
 
-    pub(crate) fn candidate_graph(&self) -> Option<ActiveGraph> {
-        self.runtime_changes.graph.clone()
+    pub(crate) fn candidate_graph(&self) -> Option<&ActiveGraph> {
+        self.runtime_changes.graph.as_ref()
     }
 
     pub(crate) fn base_graph(&self) -> &ActiveGraph {

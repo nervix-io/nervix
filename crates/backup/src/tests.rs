@@ -95,6 +95,7 @@ fn users() -> UsersRecord {
                     210000, [249; 16], [249; 64],
                 )
                 .assured("the fixed credential has a bounded iteration count"),
+                status: nervix_models::UserAccessStatus::Disabled,
             },
             UserRecord {
                 labels: labels(),
@@ -103,6 +104,7 @@ fn users() -> UsersRecord {
                     210000, [39; 16], [39; 64],
                 )
                 .assured("the fixed credential has a bounded iteration count"),
+                status: nervix_models::UserAccessStatus::Enabled,
             },
         ],
     }
@@ -630,7 +632,6 @@ fn materialized_sections(groups: u32) -> Vec<TestSection> {
         entity: entity.clone(),
         schema: SchemaFingerprint::from_digest([9; 32]),
         revision: 17,
-        fence: 23,
         branch_generation: 7,
         record_count: u64::from(groups),
         groups,
@@ -718,7 +719,6 @@ fn materialized_groups_are_described_in_row_order_with_columns_in_either_section
             panic!("the relay has a materialized descriptor");
         };
         assert_eq!(descriptor.revision, 17);
-        assert_eq!(descriptor.fence, 23);
         assert_eq!(descriptor.branch_generation, 7);
         assert_eq!(descriptor.schema, SchemaFingerprint::from_digest([9; 32]));
         assert_eq!(descriptor.record_count, 2);

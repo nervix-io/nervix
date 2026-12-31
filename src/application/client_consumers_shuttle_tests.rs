@@ -21,6 +21,7 @@
 use std::num::NonZeroU32;
 
 use bytes::Bytes;
+use nervix_execution::HeldMemory;
 use nervix_model_harness::shuttle::check_random_and_pct;
 
 use super::*;
@@ -203,7 +204,11 @@ async fn relay(deliveries: u8, reads: usize, end: StreamEnd) -> Relayed {
     let reader =
         nervix_primitives::task::spawn(client(received, reads, usize::from(deliveries), done));
     let owner = nervix_primitives::task::spawn(relay_owner(
-        DeliveryRelay::new(session, bounds()),
+        DeliveryRelay::new(
+            session,
+            bounds(),
+            HeldMemory::default().line(HeldMemoryHolder::Emitters),
+        ),
         asks,
         brought,
     ));

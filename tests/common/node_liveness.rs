@@ -53,7 +53,12 @@ impl ResponseKind {
             | CommandDisposition::OutcomeUnknown(_)
             | CommandDisposition::ExecutionReferenceConflict(_)
             | CommandDisposition::ExecutionReferenceExpired
-            | CommandDisposition::PreviewStale { .. } => Self::Other,
+            | CommandDisposition::PreviewStale { .. }
+            | CommandDisposition::UserNotFound(_)
+            | CommandDisposition::PasswordProfileRefused(_)
+            | CommandDisposition::Unchanged
+            | CommandDisposition::UserAccessSelfTarget(_)
+            | CommandDisposition::LastEnabledUser => Self::Other,
         }
     }
 }

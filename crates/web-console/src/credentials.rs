@@ -20,6 +20,7 @@
 )]
 
 use leptos::prelude::*;
+use nervix_models::CredentialRevision;
 
 use crate::announcement::{Announcement, Follower};
 
@@ -27,6 +28,7 @@ use crate::announcement::{Announcement, Follower};
 #[derive(Clone, Copy)]
 pub(crate) struct Credentials {
     token: RwSignal<Option<String>>,
+    revision: RwSignal<Option<CredentialRevision>>,
     changed: Announcement,
 }
 
@@ -34,6 +36,7 @@ impl Credentials {
     pub(crate) fn new(token: Option<String>) -> Self {
         Self {
             token: RwSignal::new(token),
+            revision: RwSignal::new(None),
             changed: Announcement::new(),
         }
     }
@@ -41,6 +44,19 @@ impl Credentials {
     /// The credentials as the page's views and its other requests read them.
     pub(crate) fn token(self) -> ReadSignal<Option<String>> {
         self.token.read_only()
+    }
+
+    pub(crate) fn revision(self) -> ReadSignal<Option<CredentialRevision>> {
+        self.revision.read_only()
+    }
+
+    /// Every connection opened with this sign-in must present the credential it first used.
+    pub(crate) fn accept(self, revision: CredentialRevision) -> bool {
+        if let Some(expected) = self.revision.get_untracked() {
+            return expected == revision;
+        }
+        self.revision.set(Some(revision));
+        true
     }
 
     pub(crate) fn sign_in(self, token: String) {
@@ -53,6 +69,9 @@ impl Credentials {
     }
 
     fn replace(self, token: Option<String>) {
+        if self.token.with_untracked(|current| *current != token) {
+            self.revision.set(None);
+        }
         self.token.set(token);
         self.changed.announce();
     }

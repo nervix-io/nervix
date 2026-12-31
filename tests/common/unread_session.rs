@@ -9,9 +9,12 @@
 
 use std::{io, net::SocketAddr, num::NonZeroU64};
 
-use bytes::{BufMut as _, Bytes, BytesMut};
+use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
 use nervix_client_wire::{
-    CancelRequest, ClientMessage, ClientRequest, RequestId, SessionLimits, grpc::EXCHANGE_PATH,
+    CancelRequest, ClientMessage, ClientRequest, RequestId, ServerEvent, ServerMessage,
+    SessionEndReason, SessionLimits,
+    grpc::EXCHANGE_PATH,
+    websocket::{ClientWebSocketCodec, WebSocketData},
 };
 use nervix_primitives::net::TcpStream;
 
@@ -32,6 +35,14 @@ pub(crate) struct UnreadSession {
 
 impl UnreadSession {
     pub(crate) async fn open(endpoint: &str) -> io::Result<Self> {
+        Self::open_with_window(endpoint, &test_basic_authorization(), 0).await
+    }
+
+    pub(crate) async fn open_with_window(
+        endpoint: &str,
+        authorization: &str,
+        window_bytes: u32,
+    ) -> io::Result<Self> {
         let endpoint = url::Url::parse(endpoint).map_err(io::Error::other)?;
         let host = match endpoint.host() {
             Some(url::Host::Ipv4(address)) => address,
@@ -51,7 +62,7 @@ impl UnreadSession {
             .ok_or_else(|| io::Error::other("the native test endpoint needs a port"))?;
         let socket = TcpStream::connect(SocketAddr::from((host, port))).await?;
         let (sender, connection) = h2::client::Builder::new()
-            .initial_window_size(0)
+            .initial_window_size(window_bytes)
             .max_send_buffer_size(REQUEST_BYTES)
             .handshake(socket)
             .await
@@ -68,7 +79,7 @@ impl UnreadSession {
             )
             .header(http::header::CONTENT_TYPE, "application/grpc")
             .header(http::header::TE, "trailers")
-            .header(http::header::AUTHORIZATION, test_basic_authorization())
+            .header(http::header::AUTHORIZATION, authorization)
             .body(())
             .map_err(io::Error::other)?;
         let (response, mut request) = sender
@@ -148,4 +159,62 @@ impl UnreadSession {
         drop(response);
         ended
     }
+
+    /// Drains a session whose positive receive window filled while it was unread. Releasing the
+    /// window capacity lets the transport finish the reply stream and show the typed last frame.
+    pub(crate) async fn ending_after_drain(mut self) -> io::Result<SessionEndReason> {
+        let limits = SessionLimits::DEFAULT;
+        let codec = ClientWebSocketCodec::new(limits);
+        let mut buffered = BytesMut::new();
+        while let Some(chunk) = self.response.data().await {
+            nervix_primitives::task::consume_budget().await;
+            let chunk = chunk.map_err(io::Error::other)?;
+            self.response
+                .flow_control()
+                .release_capacity(chunk.len())
+                .map_err(io::Error::other)?;
+            buffered.extend_from_slice(&chunk);
+            while let Some(payload) = take_grpc_message(&mut buffered, limits)? {
+                let frame = codec
+                    .decode(WebSocketData::Binary(payload))
+                    .map_err(io::Error::other)?;
+                let message = ServerMessage::decode(&frame).map_err(io::Error::other)?;
+                if let ServerMessage::Event(ServerEvent::SessionEnding(ending)) = message {
+                    return Ok(ending.reason);
+                }
+            }
+        }
+        Err(io::Error::other(
+            "the unread session closed without a typed ending",
+        ))
+    }
+}
+
+/// The test peer receives the unchanged gRPC message envelope, compression disabled.
+fn take_grpc_message(buffer: &mut BytesMut, limits: SessionLimits) -> io::Result<Option<Bytes>> {
+    const HEADER_BYTES: usize = 5;
+    let Some(header) = buffer.get(..HEADER_BYTES) else {
+        return Ok(None);
+    };
+    let mut header = header;
+    if header.get_u8() != 0 {
+        return Err(io::Error::other(
+            "the raw peer only accepts uncompressed messages",
+        ));
+    }
+    let length = usize::try_from(header.get_u32()).map_err(io::Error::other)?;
+    if length > limits.frame_bytes() {
+        return Err(io::Error::other(
+            "the server sent a frame beyond the announced bounds",
+        ));
+    }
+    let size = HEADER_BYTES
+        .checked_add(length)
+        .ok_or_else(|| io::Error::other("frame size overflow"))?;
+    if size > buffer.len() {
+        return Ok(None);
+    }
+    let mut frame = buffer.split_to(size);
+    frame.advance(HEADER_BYTES);
+    Ok(Some(frame.freeze()))
 }

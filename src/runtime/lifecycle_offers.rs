@@ -110,7 +110,7 @@ impl LifecycleOffers {
     }
 
     /// The owner resumed the lifecycle that names each of the `entered` branches it restored. Its
-    /// replicas read that lifecycle themselves when they start, so nothing is owed for it.
+    /// restore published that lifecycle to its replicas, so nothing is owed for it.
     pub(in crate::runtime) fn resumed(&mut self, entered: u64) {
         self.named = entered;
         self.owed = OwedOffer::Nothing;

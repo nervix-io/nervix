@@ -80,7 +80,7 @@ async fn charged_chunk() -> ChargedBytes {
     let executor = Executor::default();
     let reservation = executor
         .reserve(
-            MemoryClass::Bulk,
+            MemoryClass::Commands,
             u64::try_from(CHUNK_BYTES).expect("the bounded chunk fits in u64"),
         )
         .await

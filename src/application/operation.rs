@@ -4,8 +4,9 @@
 //! - **Owns.** Executing `CANCEL '<id>'` and `ENFORCE '<id>'`, what each answers, the refusal of an
 //!   id that does not wait, and the `SHOW OPERATIONS` observation.
 //! - **Depends on.** The committed resolution of a waiting operation, the committed domain and
-//!   command records, and the stop owner's waits and answers.
-//! - **Must not know.** How an operation drains, what its teardown cuts, or the session protocol.
+//!   command records, the stop owner's waits and answers, and the syncs this leader runs.
+//! - **Must not know.** How an operation drains, what its teardown cuts, how a sync asks a server,
+//!   or the session protocol.
 
 #![cfg_attr(
     nervix_lint,
@@ -15,14 +16,16 @@
     )
 )]
 
+use std::borrow::Cow;
+
 use arrow_array::{ArrayRef, RecordBatch, StringArray, TimestampNanosecondArray, UInt64Array};
 use meticulous::ResultExt as _;
 use nervix_client_wire::{StateInspectionEntity, StateInspectionResult};
 use nervix_consensus::{CommandExecution, OperationResolutionOutcome};
 use nervix_interconnect::domain_stop::StopWaitEntry;
 use nervix_models::{
-    CommandExecutionReference, DomainName, OperationResolution, StateInspectionRejection,
-    StateInspectionStage, WaitingOperation,
+    ClusterNodeName, CommandExecutionReference, DomainName, OperationResolution,
+    StateInspectionRejection, StateInspectionStage, WaitingOperation,
 };
 use nervix_primitives::sync::StdArc;
 
@@ -30,28 +33,35 @@ use super::{
     cluster_inspection::{ObservedSection, observed_answer, observed_page},
     command_result::CommandResult,
     domain_stop::{NodeStopWaits, StopWaits, answer},
+    domain_sync::{LEADERSHIP_WAIT, RunningSync},
     model_mutation::{command_error, command_ok},
     session_service::SessionServiceImpl,
 };
 
-/// What one entity of one waiting operation's domain still holds in motion on one node.
+/// What one entity of one waiting operation's domain still holds in motion on one node, or what it
+/// waits for there.
 struct ObservedWait {
+    /// The one operation that waits for it, or nothing for what every request of the domain's stop
+    /// waits for.
+    operation: Option<String>,
     domain: DomainName,
-    node: String,
+    /// The node it is on, or nothing while no node runs the entity.
+    node: Option<String>,
     entity_kind: Option<&'static str>,
     entity: Option<String>,
-    waits_for: &'static str,
+    waits_for: Cow<'static, str>,
     items: Option<u64>,
 }
 
 impl ObservedWait {
     fn unanswered(domain: &DomainName, node: String) -> Self {
         Self {
+            operation: None,
             domain: domain.clone(),
-            node,
+            node: Some(node),
             entity_kind: None,
             entity: None,
-            waits_for: "the node's answer",
+            waits_for: Cow::Borrowed("the node's answer"),
             items: None,
         }
     }
@@ -65,11 +75,12 @@ impl ObservedWait {
             None => (None, None),
         };
         Self {
+            operation: None,
             domain: domain.clone(),
-            node,
+            node: Some(node),
             entity_kind,
             entity,
-            waits_for: entry.kind.describe(),
+            waits_for: Cow::Borrowed(entry.kind.describe()),
             items: Some(entry.items),
         }
     }
@@ -77,7 +88,9 @@ impl ObservedWait {
 
 impl SessionServiceImpl {
     /// Executes an admitted `CANCEL '<id>'` or `ENFORCE '<id>'`. One committed entry decides it,
-    /// and an execution resumed after a leader change only answers with that decision.
+    /// and an execution resumed after a leader change only answers with that decision. A running
+    /// sync is the exception: it is this leader's alone, so it is ended here and nothing is
+    /// committed about it.
     pub(in crate::application) async fn execute_resolve_operation(
         &self,
         execution: &CommandExecution,
@@ -86,13 +99,18 @@ impl SessionServiceImpl {
     ) -> CommandResult {
         let outcome = match execution.operation_resolution() {
             Some(outcome) => outcome.clone(),
-            None => match self
-                .decide_operation(&execution.reference, &operation, resolution)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(result) => return *result,
-            },
+            None => {
+                if let Some(answer) = self.resolve_sync(&operation, resolution) {
+                    return answer;
+                }
+                match self
+                    .decide_operation(&execution.reference, &operation, resolution)
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(result) => return *result,
+                }
+            }
         };
         match outcome {
             OperationResolutionOutcome::NotWaiting => self.refuse_not_waiting(&operation).await,
@@ -173,7 +191,10 @@ impl SessionServiceImpl {
             .current_command_execution(operation)
             .await;
         let why = match known {
-            None => format!("no command with the id '{operation}' is known"),
+            None => format!(
+                "no command with the id '{operation}' is known, and a SYNC that ended leaves no \
+                 record"
+            ),
             Some(execution) if execution.is_applying() => {
                 format!("command '{operation}' is under way and waits for nothing")
             }
@@ -189,7 +210,7 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn show_operations(&self) -> CommandResult {
         let observer = self.inner.consensus.observer();
         let revision = *observer.subscribe_applied().borrow();
-        let operations = observer.waiting_operations();
+        let mut operations = observer.waiting_operations();
         let mut waits = Vec::new();
         let mut previous: Option<&DomainName> = None;
         for operation in &operations {
@@ -201,6 +222,12 @@ impl SessionServiceImpl {
             if let Some(found) = self.inner.domain_stops.waits(&operation.domain) {
                 observe_waits(&operation.domain, &found, &mut waits);
             }
+        }
+        // No record shows a sync, and this leader runs every one of them.
+        let leader = self.inner.consensus.local_node_id();
+        for sync in self.inner.domain_syncs.list() {
+            operations.push(sync.operation());
+            observe_sync_waits(&sync, leader, &mut waits);
         }
         let operations = operations_batch(&operations);
         let waits = waits_batch(&waits);
@@ -252,6 +279,35 @@ fn observe_waits(domain: &DomainName, found: &StopWaits, waits: &mut Vec<Observe
     }
 }
 
+/// What `sync` waits for, one entity and server at a time, with the number of the entity's partitions
+/// that wait for it. Once none waits, `leader` has its leadership confirmed.
+fn observe_sync_waits(sync: &RunningSync, leader: &ClusterNodeName, waits: &mut Vec<ObservedWait>) {
+    let found = sync.waits();
+    if found.is_empty() {
+        waits.push(ObservedWait {
+            operation: Some(sync.id.to_string()),
+            domain: sync.domain.clone(),
+            node: Some(leader.to_string()),
+            entity_kind: None,
+            entity: None,
+            waits_for: Cow::Borrowed(LEADERSHIP_WAIT),
+            items: None,
+        });
+        return;
+    }
+    for (wait, partitions) in found {
+        waits.push(ObservedWait {
+            operation: Some(sync.id.to_string()),
+            domain: sync.domain.clone(),
+            node: wait.owner.map(|owner| owner.to_string()),
+            entity_kind: Some(wait.entity.kind.keyword_phrase()),
+            entity: Some(wait.entity.identifier.as_str().to_string()),
+            waits_for: Cow::Owned(wait.waiting_for.to_string()),
+            items: Some(partitions),
+        });
+    }
+}
+
 /// One row per waiting request. A request Nervix made itself has no id.
 fn operations_batch(operations: &[WaitingOperation]) -> RecordBatch {
     let mut ids = Vec::with_capacity(operations.len());
@@ -276,8 +332,10 @@ fn operations_batch(operations: &[WaitingOperation]) -> RecordBatch {
     nullable_batch(columns, &["id", "clause"])
 }
 
-/// One row per entity and kind of work in motion that holds an operation of the domain open.
+/// One row per entity and kind of work in motion, or of a copy to be made, that holds an operation
+/// of the domain open.
 fn waits_batch(waits: &[ObservedWait]) -> RecordBatch {
+    let mut ids = Vec::with_capacity(waits.len());
     let mut domains = Vec::with_capacity(waits.len());
     let mut nodes = Vec::with_capacity(waits.len());
     let mut entity_kinds = Vec::with_capacity(waits.len());
@@ -285,14 +343,16 @@ fn waits_batch(waits: &[ObservedWait]) -> RecordBatch {
     let mut waits_for = Vec::with_capacity(waits.len());
     let mut items = Vec::with_capacity(waits.len());
     for wait in waits {
+        ids.push(wait.operation.as_deref());
         domains.push(wait.domain.as_str());
-        nodes.push(wait.node.as_str());
+        nodes.push(wait.node.as_deref());
         entity_kinds.push(wait.entity_kind);
         entities.push(wait.entity.as_deref());
-        waits_for.push(wait.waits_for);
+        waits_for.push(wait.waits_for.as_ref());
         items.push(wait.items);
     }
     let columns: Vec<(&str, ArrayRef)> = vec![
+        ("id", StdArc::new(StringArray::from(ids))),
         ("domain", StdArc::new(StringArray::from(domains))),
         ("node", StdArc::new(StringArray::from(nodes))),
         ("entity_kind", StdArc::new(StringArray::from(entity_kinds))),
@@ -300,7 +360,7 @@ fn waits_batch(waits: &[ObservedWait]) -> RecordBatch {
         ("waits_for", StdArc::new(StringArray::from(waits_for))),
         ("items", StdArc::new(UInt64Array::from(items))),
     ];
-    nullable_batch(columns, &["entity_kind", "entity", "items"])
+    nullable_batch(columns, &["id", "node", "entity_kind", "entity", "items"])
 }
 
 /// A batch whose columns named in `nullable` are optional whatever this read's cells hold, so the

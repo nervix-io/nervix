@@ -49,6 +49,7 @@ fn syslog_client(name: &str, config: &[(&str, &str)]) -> Model {
 fn syslog_listener(name: &str, client: &str) -> Model {
     Model::Ingestor(CreateIngestor {
         labels: Default::default(),
+        memory_request: None,
         name: named(name),
         output_routes: unparametrized_transforming_outputs("notifications"),
         input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {

@@ -37,7 +37,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -242,9 +242,9 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
       CREATE RELAY polled_events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT polled_http CONFIG {
-        'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-        'timeout_ms' = 5000,
-        'idle_timeout_ms' = 5000
+        endpoint = '{{mock_http_addr}}/http/{{test_id}}',
+        timeout_ms = 5000,
+        idle_timeout_ms = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled_source
         FROM polled_http METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
@@ -509,7 +509,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT stuck_api CONFIG {
-        'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.stuck}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -629,7 +629,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT stuck_api CONFIG {
-        'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.stuck}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -705,7 +705,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -801,7 +801,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -879,7 +879,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -985,8 +985,10 @@ Feature: A domain STOP lets the work already inside the domain finish
       [{"tenant":"acme","seq":2},{"tenant":"globex","seq":4},{"tenant":"acme","seq":1},{"tenant":"globex","seq":3}]
       """
     Then within "30s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 4
-    # The reorderer's node has saved a copy of the rows, for the case that the node is lost.
-    When physical time passes for "3s"
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     # The reorderer holds the rows for up to ten minutes. The stop does not wait for that timer:
     # it cannot save their acknowledgements yet, so it cuts them, and the answer names their holder.
     And these Plexus commands are executed on the leader node
@@ -1192,7 +1194,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
-        'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.down}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -1295,7 +1297,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
@@ -1357,7 +1359,7 @@ Feature: A domain STOP lets the work already inside the domain finish
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
-        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 120000
+        endpoint = '{{http_receiver.slow}}', timeout_ms = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED

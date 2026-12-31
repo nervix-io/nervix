@@ -30,6 +30,7 @@ use crate::{
     },
     common::{decode_node_ref, encode_node_ref},
     execution_unit::{decode_placement_unit, encode_placement_unit},
+    memory_plan::{decode_assessment, encode_assessment},
     transaction::{decode_operation_number, encode_operation_number},
     wire,
 };
@@ -157,6 +158,7 @@ wire_enum!(ALL_MODEL_CHANGE_ASPECTS: ModelChangeAspect => wire::ModelChangeAspec
     EntityDropped,
     ParametrizerPartitions,
     EntityLabels,
+    MemoryRequest,
 });
 
 /// Encodes a complete transaction impact report.
@@ -300,12 +302,17 @@ fn encode_execution_step<'fbb>(
     let operations = encode_operation_range(step.operations());
     let planned = encode_planned_step(encoder, step.planned())?;
     let actual = encode_actual_step(encoder, step.actual())?;
+    let memory = match step.memory() {
+        Some(assessment) => Some(encode_assessment(encoder, assessment)?),
+        None => None,
+    };
     Ok(wire::ExecutionStepReport::create(
         encoder.fbb(),
         &wire::ExecutionStepReportArgs {
             operations: Some(&operations),
             planned: Some(planned),
             actual: Some(actual),
+            memory,
         },
     ))
 }
@@ -318,7 +325,11 @@ fn decode_execution_step(
         decode_operation_range(decoder, "ExecutionStepReport.operations", step.operations())?;
     let planned = decode_planned_step(decoder, step.planned())?;
     let actual = decode_actual_step(decoder, step.actual())?;
-    Ok(ExecutionStepImpactReport::new(operations, planned, actual))
+    let memory = match step.memory() {
+        Some(assessment) => Some(decode_assessment(decoder, assessment)?),
+        None => None,
+    };
+    Ok(ExecutionStepImpactReport::new(operations, planned, actual).with_memory(memory))
 }
 
 fn encode_planned_step<'fbb>(

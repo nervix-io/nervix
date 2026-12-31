@@ -666,11 +666,12 @@ fn summary<'local>(
             let message = Auto::new(env.new_string(row.message)?);
             let value = Auto::new(env.new_object(
                 jni_str!("io/nervix/client/Nervix$SubmissionRow"),
-                jni_sig!("(JILjava/lang/String;)V"),
+                jni_sig!("(JILjava/lang/String;J)V"),
                 &[
                     JValue::Long(jlong::from(row.row)),
                     JValue::Int(marshal::submission_row_result(row.result)),
                     JValue::Object(message.as_ref()),
+                    JValue::Long(row.retry_after_nanos.unwrap_or(-1)),
                 ],
             )?);
             marshal::put(env, &rows, index, value.as_ref())?;

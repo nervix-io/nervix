@@ -2,10 +2,11 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Binding one emitter's lowered `VALUES` mapping once, evaluating it once per batch
-//!   into an Arrow batch of mapped columns, the rows each batch still has to write, handing a row
-//!   emitter every run of successive projected batches of one source relay and branch in one
-//!   write, and handing a row request emitter each projected batch to prepare requests from, whose
-//!   prepared requests the emitter retains and hands back until the emitter answers for them.
+//!   into an Arrow batch of mapped columns, the rows each batch still has to write, the runs of
+//!   successive projected batches of one source relay and branch that one write may carry, handing
+//!   a row emitter each such run in one write, and handing a row request emitter each projected
+//!   batch to prepare requests from, whose prepared requests the emitter retains and hands back
+//!   until the emitter answers for them.
 //! - **Depends on.** The VM's compile and execute API, Arrow batches, the connector contract's row
 //!   emitter, row request emitter and mapped-carrier value types, and the retained payloads and checked
 //!   answers a write is resolved through.
@@ -25,7 +26,7 @@ use nervix_connector::{
 };
 
 use super::{
-    emitter_store_values::StoreValueChecks, internal_batch_payloads::PreparedContent as _, *,
+    emitter_store_values::StoreValueChecks, internal_batch_payloads::RetainedContent as _, *,
 };
 
 /// Why an emitter's `VALUES` mapping did not compile. The VM's own failure is beneath, and the
@@ -105,56 +106,23 @@ impl EmitterConnector for MappedRowEmitter {
             true => DeliveredAcknowledgements::Connector,
             false => DeliveredAcknowledgements::Host,
         };
-        let mut open_run: Option<ProjectedRun> = None;
+        let mut runs = CarrierRuns::default();
         for batch_index in 0..batches.len() {
             nervix_primitives::task::consume_budget().await;
-            let (source, mut projected) = {
-                let batch = &batches[batch_index];
-                let pending_rows = batch.pending_record_rows();
-                // A batch whose rows a previous attempt already delivered has nothing left to map.
-                if pending_rows.is_empty() {
-                    continue;
-                }
-                let source = CarrierSource {
-                    relay: batch.source_relay().clone(),
-                    branch: batch.relay_batch().key.clone(),
-                };
-                let projected = self
-                    .projection
-                    .project(
-                        &context.executor,
-                        &context.remote_ack_timing,
-                        batch_index,
-                        batch.relay_batch(),
-                        batch.execution_now(),
-                        &pending_rows,
-                    )
-                    .await?;
-                (source, projected)
-            };
-            let rejected = projected.take_rejected();
-            finish_rejected_records(context, batches, rejected, MessageErrorOperation::Values)
-                .await?;
-            if projected.is_empty() {
+            let Some(projected) = self
+                .projection
+                .project_pending(context, batches, batch_index)
+                .await?
+            else {
                 continue;
-            }
-            // One write never spans source relays or branches, so a batch of another one writes
-            // what the open run holds first.
-            let run = match open_run.take() {
-                Some(mut run) if run.source == source => {
-                    run.carriers.push(projected);
-                    run
-                }
-                Some(run) => {
-                    self.publish_run(context, batches, run, acknowledgements)
-                        .await?;
-                    ProjectedRun::open(source, projected)
-                }
-                None => ProjectedRun::open(source, projected),
             };
-            open_run = Some(run);
+            let source = CarrierSource::of(&batches[batch_index]);
+            if let Some(run) = runs.take_in(source, projected) {
+                self.publish_run(context, batches, run, acknowledgements)
+                    .await?;
+            }
         }
-        match open_run {
+        match runs.finish() {
             Some(run) => {
                 self.publish_run(context, batches, run, acknowledgements)
                     .await
@@ -170,12 +138,12 @@ impl MappedRowEmitter {
         &mut self,
         context: &EmitterConnectorContext,
         batches: &mut [EmitterPublishBatch],
-        run: ProjectedRun,
+        run: Vec<ProjectedValueRows>,
         acknowledgements: DeliveredAcknowledgements,
     ) -> EmitterRuntimeResult<()> {
-        let mut carriers = Vec::with_capacity(run.carriers.len());
+        let mut carriers = Vec::with_capacity(run.len());
         let mut rows = 0_usize;
-        for projected in &run.carriers {
+        for projected in &run {
             // An emitter that resolves acknowledgements on its own commit boundary takes the ones its
             // write carries, so the host stops owning them the moment the write accepts the rows.
             let retained = match acknowledgements {
@@ -212,23 +180,60 @@ impl MappedRowEmitter {
 /// shares. A relay has one fixed named parametrization, so the relay and the concrete key
 /// together identify the exact branch.
 #[derive(PartialEq)]
-struct CarrierSource {
+pub(super) struct CarrierSource {
     relay: RelayName,
     branch: Option<BranchKey>,
 }
 
-/// Successive projected batches of one source relay and branch, which one write carries.
-struct ProjectedRun {
-    source: CarrierSource,
-    carriers: Vec<ProjectedValueRows>,
+impl CarrierSource {
+    pub(super) fn of(batch: &EmitterPublishBatch) -> Self {
+        Self {
+            relay: batch.source_relay().clone(),
+            branch: batch.relay_batch().key.clone(),
+        }
+    }
 }
 
-impl ProjectedRun {
-    fn open(source: CarrierSource, first: ProjectedValueRows) -> Self {
-        Self {
-            source,
-            carriers: vec![first],
+/// Collects projected batches, in order, into the runs of successive batches of one source relay
+/// and branch. One write never spans two of them, so a batch of another source ends the open run.
+pub(super) struct CarrierRuns<Carrier> {
+    open: Option<CarrierRun<Carrier>>,
+}
+
+struct CarrierRun<Carrier> {
+    source: CarrierSource,
+    carriers: Vec<Carrier>,
+}
+
+impl<Carrier> Default for CarrierRuns<Carrier> {
+    fn default() -> Self {
+        Self { open: None }
+    }
+}
+
+impl<Carrier> CarrierRuns<Carrier> {
+    /// Takes in the next batch, `carrier`, of `source`, and returns the run it ends, if any.
+    pub(super) fn take_in(
+        &mut self,
+        source: CarrierSource,
+        carrier: Carrier,
+    ) -> Option<Vec<Carrier>> {
+        if let Some(open) = &mut self.open
+            && open.source == source
+        {
+            open.carriers.push(carrier);
+            return None;
         }
+        let ended = self.open.replace(CarrierRun {
+            source,
+            carriers: vec![carrier],
+        });
+        ended.map(|run| run.carriers)
+    }
+
+    /// The run no later batch ended.
+    pub(super) fn finish(self) -> Option<Vec<Carrier>> {
+        self.open.map(|run| run.carriers)
     }
 }
 
@@ -282,31 +287,13 @@ impl EmitterConnector for MappedRequestEmitter {
         row_requests.report_unavailable(context, batches).await?;
         for batch_index in 0..batches.len() {
             nervix_primitives::task::consume_budget().await;
-            let mut projected = {
-                let batch = &batches[batch_index];
-                let pending_rows = batch.pending_record_rows();
-                // A batch whose rows retained requests carry, or an earlier attempt resolved, has
-                // nothing left to prepare.
-                if pending_rows.is_empty() {
-                    continue;
-                }
-                self.projection
-                    .project(
-                        &context.executor,
-                        &context.remote_ack_timing,
-                        batch_index,
-                        batch.relay_batch(),
-                        batch.execution_now(),
-                        &pending_rows,
-                    )
-                    .await?
-            };
-            let rejected = projected.take_rejected();
-            finish_rejected_records(context, batches, rejected, MessageErrorOperation::Values)
-                .await?;
-            if projected.is_empty() {
+            let Some(projected) = self
+                .projection
+                .project_pending(context, batches, batch_index)
+                .await?
+            else {
                 continue;
-            }
+            };
             // The host checks and retains what the emitter prepared batch by batch, so each
             // preparation is handed exactly one carrier.
             let carrier = projected.emitter_carrier(None);
@@ -623,6 +610,39 @@ impl MappedValuesProjection {
         StdArc::new(arrow_schema::Schema::new(fields))
     }
 
+    /// Evaluates the mapping for the rows of batch `batch_index` that nothing resolved yet and no
+    /// retained payload carries, and rejects those whose mapping failed. Absent when that leaves
+    /// the batch without a row to write.
+    pub(super) async fn project_pending(
+        &self,
+        context: &EmitterConnectorContext,
+        batches: &mut [EmitterPublishBatch],
+        batch_index: usize,
+    ) -> EmitterRuntimeResult<Option<ProjectedValueRows>> {
+        let mut projected = {
+            let batch = &batches[batch_index];
+            let pending_rows = batch.pending_record_rows();
+            if pending_rows.is_empty() {
+                return Ok(None);
+            }
+            self.project(
+                &context.executor,
+                &context.remote_ack_timing,
+                batch_index,
+                batch.relay_batch(),
+                batch.execution_now(),
+                &pending_rows,
+            )
+            .await?
+        };
+        let rejected = projected.take_rejected();
+        finish_rejected_records(context, batches, rejected, MessageErrorOperation::Values).await?;
+        if projected.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(projected))
+    }
+
     /// Evaluates the mapping once for `batch` and selects the rows the emitter still has to write.
     ///
     /// A row whose mapping failed carries a side error instead of a value, so it is rejected here
@@ -774,12 +794,13 @@ impl MappedValuesProjection {
 
 /// One batch of mapped columns, with the rows a row emitter writes and the rows it never sees.
 pub(in crate::runtime) struct ProjectedValueRows {
-    batch_index: usize,
-    batch: RecordBatch,
-    selected_rows: Vec<usize>,
+    pub(super) batch_index: usize,
+    pub(super) batch: RecordBatch,
+    /// The rows this write carries, ascending.
+    pub(super) selected_rows: Vec<usize>,
     /// The rows whose mapping failed, which the host reports instead of writing them.
     rejected: Vec<RejectedEmitterRecord>,
-    execution_now: Timestamp,
+    pub(super) execution_now: Timestamp,
 }
 
 impl ProjectedValueRows {
@@ -830,9 +851,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        runtime::test_fixtures::{
-            emitter_context, expression, input_schema, named,
-            node_worker_stack::on_a_node_worker_stack, test_schema,
+        runtime::{
+            emitter_buffer::EmitterPreparedPayloads,
+            test_fixtures::{
+                acknowledged_batch, emitter_context, expression, input_schema, named,
+                node_worker_stack::on_a_node_worker_stack, test_schema, values_projection,
+            },
         },
         runtime_schema::test_runtime_row,
     };
@@ -876,13 +900,7 @@ mod tests {
         connector
             .publish_batches(
                 &emitter_context(),
-                EmitterPublication {
-                    batches: &mut batches,
-                    payloads: &mut PreparedPayloads::default(),
-                    client_payloads: &mut PreparedPayloads::default(),
-                    requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut RowRequestStore::default(),
-                },
+                EmitterPreparedPayloads::default().publication(&mut batches),
             )
             .await
             .expect("every row is delivered");
@@ -904,44 +922,25 @@ mod tests {
         );
     }
 
-    fn mapping(column: &str, raw: &str) -> EmitterValueMapping {
-        EmitterValueMapping {
-            column: column.to_string(),
-            expression: expression(raw),
-        }
+    /// The rows of [`test_batch`]: a number and a name.
+    fn row_schema() -> Arc<CompiledSchema> {
+        test_schema(&[("value", ParseAsType::I64), ("name", ParseAsType::String)])
     }
 
     fn test_projection() -> MappedValuesProjection {
-        let emitter: EmitterName = named("test_emitter");
-        let schema = test_schema(&[("value", ParseAsType::I64), ("name", ParseAsType::String)]);
-        let values = vec![
-            mapping("id", "input.value"),
-            mapping("label", "input.name"),
-            mapping("doubled", "input.value * 2"),
-        ];
-        let mapping = MappedValuesPlan::decide(
-            &emitter,
-            &crate::emitter_start_plan::EmitterPlanLabel::new(
-                nervix_models::ConnectorKind::ClickHouse,
-            ),
-            &values,
-            None,
+        values_projection(
+            nervix_models::ConnectorKind::ClickHouse,
+            &row_schema(),
+            &[
+                ("id", "input.value"),
+                ("label", "input.name"),
+                ("doubled", "input.value * 2"),
+            ],
         )
-        .expect("the mapping should lower");
-
-        MappedValuesProjection::compile(MappedValuesProjectionInit {
-            vm_settings: nervix_vm::VmSettings::default(),
-            emitter: &emitter,
-            mapping: &mapping,
-            input_schema: schema.arrow_schema(),
-            input_sensitivity: schema.vm_sensitivity(),
-            udfs: None,
-        })
-        .expect("the test VALUES mapping should compile")
     }
 
     fn test_batch(rows: i64) -> RelayRecordBatch {
-        let schema = test_schema(&[("value", ParseAsType::I64), ("name", ParseAsType::String)]);
+        let schema = row_schema();
         let messages = (0..rows)
             .map(|row| RelayMessage {
                 key: None,
@@ -1026,31 +1025,15 @@ mod tests {
     /// column nullable for the rows whose mapping fails.
     #[test]
     fn value_columns_are_nullable_exactly_where_their_expression_can_produce_a_null() {
-        let emitter: EmitterName = named("test_emitter");
-        let schema = test_schema(&[("value", ParseAsType::I64), ("name", ParseAsType::String)]);
-        let values = vec![
-            mapping("label", "input.name"),
-            mapping("nonzero", "nullif(input.value, 0)"),
-            mapping("doubled", "input.value * 2"),
-        ];
-        let mapping = MappedValuesPlan::decide(
-            &emitter,
-            &crate::emitter_start_plan::EmitterPlanLabel::new(
-                nervix_models::ConnectorKind::Iceberg,
-            ),
-            &values,
-            None,
-        )
-        .expect("the mapping should lower");
-        let projection = MappedValuesProjection::compile(MappedValuesProjectionInit {
-            vm_settings: nervix_vm::VmSettings::default(),
-            emitter: &emitter,
-            mapping: &mapping,
-            input_schema: schema.arrow_schema(),
-            input_sensitivity: schema.vm_sensitivity(),
-            udfs: None,
-        })
-        .expect("the test VALUES mapping should compile");
+        let projection = values_projection(
+            nervix_models::ConnectorKind::Iceberg,
+            &row_schema(),
+            &[
+                ("label", "input.name"),
+                ("nonzero", "nullif(input.value, 0)"),
+                ("doubled", "input.value * 2"),
+            ],
+        );
 
         let value_schema = projection.value_schema();
 
@@ -1073,27 +1056,11 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn a_mapping_that_fails_rejects_its_row_instead_of_selecting_it() {
-        let emitter: EmitterName = named("test_emitter");
-        let schema = test_schema(&[("value", ParseAsType::I64), ("name", ParseAsType::String)]);
-        let values = vec![mapping("ratio", "100 / input.value")];
-        let mapping = MappedValuesPlan::decide(
-            &emitter,
-            &crate::emitter_start_plan::EmitterPlanLabel::new(
-                nervix_models::ConnectorKind::ClickHouse,
-            ),
-            &values,
-            None,
-        )
-        .expect("the mapping should lower");
-        let projection = MappedValuesProjection::compile(MappedValuesProjectionInit {
-            vm_settings: nervix_vm::VmSettings::default(),
-            emitter: &emitter,
-            mapping: &mapping,
-            input_schema: schema.arrow_schema(),
-            input_sensitivity: schema.vm_sensitivity(),
-            udfs: None,
-        })
-        .expect("the test VALUES mapping should compile");
+        let projection = values_projection(
+            nervix_models::ConnectorKind::ClickHouse,
+            &row_schema(),
+            &[("ratio", "100 / input.value")],
+        );
         let batch = test_batch(3);
 
         let mut projected = projection
@@ -1234,48 +1201,13 @@ mod tests {
         );
     }
 
-    /// One buffered batch whose rows each carry an acknowledgement root of their own, and the
-    /// completions of those roots in row order.
-    fn acknowledged_batch(values: &[i64]) -> (EmitterPublishBatch, Vec<AckCompletion>) {
-        let mut messages = Vec::with_capacity(values.len());
-        let mut completions = Vec::with_capacity(values.len());
-        for value in values {
-            let (acks, completion) = AckSet::root();
-            messages.push(RelayMessage {
-                key: None,
-                record: test_runtime_row([("value".to_string(), RuntimeValue::I64(*value))]),
-                acks,
-            });
-            completions.push(completion);
-        }
-        let batch = RelayRecordBatch::from_messages(input_schema(), messages)
-            .expect("the test rows match the emitter input schema");
-        (
-            EmitterPublishBatch::from_batch(batch, Timestamp::from_unix_nanos(10)),
-            completions,
-        )
-    }
-
     /// The projection an OTEL-like emitter maps its one input value through.
     fn value_projection() -> MappedValuesProjection {
-        let emitter: EmitterName = named("test_emitter");
-        let values = [mapping("value", "input.value")];
-        let mapping = MappedValuesPlan::decide(
-            &emitter,
-            &crate::emitter_start_plan::EmitterPlanLabel::new(nervix_models::ConnectorKind::Otel),
-            &values,
-            None,
+        values_projection(
+            nervix_models::ConnectorKind::Otel,
+            &input_schema(),
+            &[("value", "input.value")],
         )
-        .expect("the mapping should lower");
-        MappedValuesProjection::compile(MappedValuesProjectionInit {
-            vm_settings: nervix_vm::VmSettings::default(),
-            emitter: &emitter,
-            mapping: &mapping,
-            input_schema: input_schema().arrow_schema(),
-            input_sensitivity: input_schema().vm_sensitivity(),
-            udfs: None,
-        })
-        .expect("the test VALUES mapping should compile")
     }
 
     /// A scripted row request emitter paired with its projection, and what the test reads back from
@@ -1306,21 +1238,12 @@ mod tests {
             RequestAnswer::DeliverFirstThenFail,
             RequestAnswer::ConfirmAll,
         ]);
-        let (first, first_completions) = acknowledged_batch(&[1, 2, 3]);
+        let (first, first_completions) = acknowledged_batch(&[1, 2, 3], 10);
         let mut batches = vec![first];
-        let mut row_requests = RowRequestStore::default();
+        let mut retained = EmitterPreparedPayloads::default();
 
         let failed = connector
-            .publish_batches(
-                &context,
-                EmitterPublication {
-                    batches: &mut batches,
-                    payloads: &mut PreparedPayloads::default(),
-                    client_payloads: &mut PreparedPayloads::default(),
-                    requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut row_requests,
-                },
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect_err("the emitter failed before answering for its second request");
         assert!(emitter_publish_error_is_retryable(&failed));
@@ -1332,19 +1255,10 @@ mod tests {
 
         // A batch buffered after the failed attempt is prepared on its own, after the request the
         // emitter kept.
-        let (second, second_completions) = acknowledged_batch(&[4]);
+        let (second, second_completions) = acknowledged_batch(&[4], 10);
         batches.push(second);
         connector
-            .publish_batches(
-                &context,
-                EmitterPublication {
-                    batches: &mut batches,
-                    payloads: &mut PreparedPayloads::default(),
-                    client_payloads: &mut PreparedPayloads::default(),
-                    requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut row_requests,
-                },
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect("the retry is delivered");
 
@@ -1367,7 +1281,7 @@ mod tests {
             2,
             "each batch is prepared once"
         );
-        assert!(row_requests.is_empty());
+        assert!(retained.row_requests.is_empty());
         for completion in first_completions.into_iter().chain(second_completions) {
             assert_eq!(completion.wait().await, AckOutcome::Ack);
         }
@@ -1394,21 +1308,12 @@ mod tests {
                 MemberAnswer::Deliver,
             ]),
         ]);
-        let (batch, completions) = acknowledged_batch(&[1, 2, 3, 4, 5]);
+        let (batch, completions) = acknowledged_batch(&[1, 2, 3, 4, 5], 10);
         let mut batches = vec![batch];
-        let mut row_requests = RowRequestStore::default();
+        let mut retained = EmitterPreparedPayloads::default();
 
         connector
-            .publish_batches(
-                &context,
-                EmitterPublication {
-                    batches: &mut batches,
-                    payloads: &mut PreparedPayloads::default(),
-                    client_payloads: &mut PreparedPayloads::default(),
-                    requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut row_requests,
-                },
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect("the parts are answered in the write after the division");
 
@@ -1438,7 +1343,7 @@ mod tests {
             1,
             "nothing is prepared again"
         );
-        assert!(row_requests.is_empty());
+        assert!(retained.row_requests.is_empty());
         assert_eq!(batches[0].resolved_rows(), vec![true; 5]);
         let [first, second, third, fourth, fifth] =
             completions.try_into().expect("the batch has five rows");
@@ -1460,21 +1365,12 @@ mod tests {
             mut connector,
             observations: _,
         } = scripted_requests([RequestAnswer::DivideAt(2)]);
-        let (batch, _completions) = acknowledged_batch(&[1, 2, 3, 4, 5]);
+        let (batch, _completions) = acknowledged_batch(&[1, 2, 3, 4, 5], 10);
         let mut batches = vec![batch];
-        let mut row_requests = RowRequestStore::default();
+        let mut retained = EmitterPreparedPayloads::default();
 
         let error = connector
-            .publish_batches(
-                &context,
-                EmitterPublication {
-                    batches: &mut batches,
-                    payloads: &mut PreparedPayloads::default(),
-                    client_payloads: &mut PreparedPayloads::default(),
-                    requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut row_requests,
-                },
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect_err("a request of one row cannot be divided");
 
@@ -1487,7 +1383,7 @@ mod tests {
         );
         assert!(!emitter_publish_error_is_retryable(&error));
         assert_eq!(batches[0].resolved_rows(), vec![false; 5]);
-        assert_eq!(row_requests.next_write().records.len(), 3);
+        assert_eq!(retained.row_requests.next_write().records.len(), 3);
     }
 
     #[nervix_primitives::test]
@@ -1496,21 +1392,12 @@ mod tests {
         let mut publisher = FakeEmitter::<RowRequests>::new([]);
         publisher.preparation = RequestPreparation::ForeignRow;
         let mut connector = MappedRequestEmitter::new(Box::new(publisher), value_projection());
-        let (batch, _completions) = acknowledged_batch(&[1, 2]);
+        let (batch, _completions) = acknowledged_batch(&[1, 2], 10);
         let mut batches = vec![batch];
-        let mut row_requests = RowRequestStore::default();
+        let mut retained = EmitterPreparedPayloads::default();
 
         let error = connector
-            .publish_batches(
-                &context,
-                EmitterPublication {
-                    batches: &mut batches,
-                    payloads: &mut PreparedPayloads::default(),
-                    client_payloads: &mut PreparedPayloads::default(),
-                    requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut row_requests,
-                },
-            )
+            .publish_batches(&context, retained.publication(&mut batches))
             .await
             .expect_err("the preparation names a row the write did not hand over");
 
@@ -1522,7 +1409,7 @@ mod tests {
             }
         );
         assert!(!emitter_publish_error_is_retryable(&error));
-        assert!(row_requests.is_empty());
+        assert!(retained.row_requests.is_empty());
         assert_eq!(batches[0].pending_record_rows(), vec![0, 1]);
     }
 
@@ -1553,7 +1440,10 @@ mod tests {
     fn sql_value_type_failure_keeps_emitter_and_vm_compile_context() {
         let emitter: EmitterName = named("test_emitter");
         let schema = test_schema(&[("value", ParseAsType::I64)]);
-        let values = [mapping("external_id", "input.missing")];
+        let values = [EmitterValueMapping {
+            column: "external_id".to_string(),
+            expression: expression("input.missing"),
+        }];
         let mapping = MappedValuesPlan::decide(
             &emitter,
             &crate::emitter_start_plan::EmitterPlanLabel::new(

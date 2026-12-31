@@ -43,6 +43,8 @@ enum HandOn<'a> {
     ToCluster {
         domain: &'a DomainName,
         relay: &'a RelayName,
+        /// What the deliveries to other nodes' sessions reserve through.
+        executor: &'a Executor,
     },
     /// The owner on another node routed the batch here, for the readers of this node.
     ToThisNode,
@@ -56,11 +58,13 @@ struct SessionRows<'a> {
     elsewhere: Option<SubscribedNodes<'a>>,
 }
 
-/// The other nodes with sessions that read a relay.
-struct SubscribedNodes<'a> {
-    domain: &'a DomainName,
-    relay: &'a RelayName,
-    channels: StdArc<SubscriptionChannels>,
+/// The other nodes with sessions that read a relay, and how one batch goes to them.
+pub(in crate::runtime) struct SubscribedNodes<'a> {
+    pub(in crate::runtime) domain: &'a DomainName,
+    pub(in crate::runtime) relay: &'a RelayName,
+    pub(in crate::runtime) channels: StdArc<SubscriptionChannels>,
+    /// The executor the deliveries reserve through.
+    pub(in crate::runtime) executor: &'a Executor,
 }
 
 /// What a relay's owner is told while it runs. It asks again for each part of a batch, since the
@@ -73,6 +77,9 @@ pub(super) struct ToldOwner<'a> {
     pub(super) tenure: &'a watch::Receiver<UnitTenure>,
     /// The relay unit's executor, which deliveries to remote consumers reserve through.
     pub(super) executor: &'a Executor,
+    /// What deliveries to other nodes' sessions reserve through: it counts for the same unit,
+    /// outside whatever quiesce holds that unit.
+    pub(super) session_executor: &'a Executor,
 }
 
 /// Rows of one batch whose turn it is to be handed on.
@@ -431,8 +438,12 @@ impl RelayBoundaryServices {
             Some(rest) => &rest.acks,
             None => &[],
         };
-        let sessions =
-            self.rows_for_sessions(HandOn::ToCluster { domain, relay }, unit, &owned.rows);
+        let to_cluster = HandOn::ToCluster {
+            domain,
+            relay,
+            executor: told.session_executor,
+        };
+        let sessions = self.rows_for_sessions(to_cluster, unit, &owned.rows);
         let left_to_sessions = sessions.is_some();
         let mut sent = SentPart::default();
         let part = match sessions {
@@ -731,9 +742,11 @@ impl RelayBoundaryServices {
         batch: &RelayRecordBatch,
     ) -> Option<SessionRows<'a>> {
         let elsewhere = match to {
-            HandOn::ToCluster { domain, relay } => {
-                self.subscribed_nodes(domain, relay, unit, &batch.key)
-            }
+            HandOn::ToCluster {
+                domain,
+                relay,
+                executor,
+            } => self.subscribed_nodes(domain, relay, unit, &batch.key, executor),
             HandOn::ToThisNode => None,
         };
         if elsewhere.is_none() && self.fanout.subscriptions().receiver_count() == 0 {
@@ -753,6 +766,7 @@ impl RelayBoundaryServices {
         relay: &'a RelayName,
         unit: Unit,
         key: &Option<BranchKey>,
+        executor: &'a Executor,
     ) -> Option<SubscribedNodes<'a>> {
         let interests = self.remote_dispatcher.as_ref()?.subscription_interests();
         let channels = self.subscription_channels(key, unit, interests, domain, relay);
@@ -760,6 +774,7 @@ impl RelayBoundaryServices {
             domain,
             relay,
             channels,
+            executor,
         })
     }
 
@@ -776,14 +791,8 @@ impl RelayBoundaryServices {
         } else {
             self.fanout_local_subscriptions(&rows).await;
         }
-        if let Some(SubscribedNodes {
-            domain,
-            relay,
-            channels,
-        }) = elsewhere
-        {
-            self.fanout_remote_subscriptions(domain, relay, unit, &channels, &rows)
-                .await;
+        if let Some(nodes) = elsewhere {
+            self.fanout_remote_subscriptions(&nodes, unit, &rows).await;
         }
     }
 }
@@ -867,6 +876,7 @@ impl Runtime {
             orders: &branches.orders,
             tenure: &branches.tenure,
             executor: &branches.executor,
+            session_executor: &branches.session_executor,
         };
         let faults = &self.inner.fault_injection;
         let whole = RowsToHandOn::Batch(batch);

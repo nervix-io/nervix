@@ -416,21 +416,19 @@ Feature: Planned operations and the requests Nervix has in hand
     And batch "undecoded" is not admitted because "<cause>"
 
     Examples:
-      | step    | rate_limit                                                        | session                 | cause          | cluster_size |
-      | decoded |                                                                   | client "app"            | producer ended | 1            |
-      | decoded |                                                                   | WebSocket session "app" | suspended      | 3            |
-      | costed  | RATE LIMIT 8 OF payload.rows + CAST::<U64>(1) PER 1s BURST 8 SKIP | client "app"            | producer ended | 1            |
-      | costed  | RATE LIMIT 8 OF payload.rows + CAST::<U64>(1) PER 1s BURST 8 SKIP | WebSocket session "app" | suspended      | 3            |
+      | step    | rate_limit                                                                  | session                 | cause          | cluster_size |
+      | decoded |                                                                             | client "app"            | producer ended | 1            |
+      | decoded |                                                                             | WebSocket session "app" | suspended      | 3            |
+      | costed  | RATE LIMIT 8 OF (CAST::< U64 >(1)) + (CAST::< U64 >(1)) PER 1s BURST 8 SKIP | client "app"            | producer ended | 1            |
+      | costed  | RATE LIMIT 8 OF (CAST::< U64 >(1)) + (CAST::< U64 >(1)) PER 1s BURST 8 SKIP | WebSocket session "app" | suspended      | 3            |
 
-  # The batch costs more than its ingestor's allowance ever holds, so Nervix takes it in only to reject
-  # it, and the ingestor's own arm sends its error into the graph. The node has no place to compute what
-  # the arm sends. The producer hears of the rejection once the arm is done.
+  # Each row costs more than its ingestor's allowance ever holds, so Nervix takes the batch in only
+  # to reject its rows, and the ingestor's own arm sends their errors into the graph. The dispatch
+  # pause holds the error arm in hand until released. The producer hears of the rejection once the
+  # arm is done.
   @requests_in_hand_rejected_client_batch @client_ingestor
   Scenario Outline: A STOP waits for the error of a rejected client batch to reach the graph on <cluster_size> nodes
-    Given node-1 starts with vm-inline-row-limit = 0
-    And node-2 starts with vm-inline-row-limit = 0
-    And node-3 starts with vm-inline-row-limit = 0
-    And a <cluster_size> node nervix cluster is started
+    Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -441,7 +439,7 @@ Feature: Planned operations and the requests Nervix has in hand
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
-          RATE LIMIT 1 OF payload.rows PER 1s BURST 1 SKIP
+          RATE LIMIT 1 OF (CAST::< U64 >(2)) PER 1s BURST 1 SKIP
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         ON LIMIT ERROR SEND TO refusals SET reason = error.message
@@ -450,18 +448,13 @@ Feature: Planned operations and the requests Nervix has in hand
       START;
       """
     And <session> is connected to the leader node
+    And ingestor "orders_in" pauses inside dispatch
     When within "30s" <session> opens producer "source" on ingestor "orders_in" expecting fields "order_id STRING, amount I64"
-    And these Plexus commands are executed on the leader node
-      """
-      DESCRIBE INGESTOR orders_in;
-      """
-    Then the last command output owner is saved as placeholder "batch_owner"
-    When data-path execution is saturated on every node
     And producer "source" submits batch "oversized" with rows
       | order_id | amount |
       | o-1      | 1      |
       | o-2      | 2      |
-    Then within "30s" a data-path job waits for a place on node "{{batch_owner}}"
+    Then ingestor "orders_in" reaches the dispatch pause
     When these Plexus commands begin executing in the background
       """
       STOP;
@@ -471,7 +464,7 @@ Feature: Planned operations and the requests Nervix has in hand
       ingestor 'orders_in': work a node has in hand or still releases (1)
       """
     And batch "oversized" remains pending for "3s"
-    When data-path execution is released on every node
+    When ingestor "orders_in" leaves the dispatch pause
     Then batch "oversized" reports only rows "1, 2" rejected
     And the background Plexus execution succeeds
     And within "30s" the relay subscription receives a payload
@@ -488,10 +481,7 @@ Feature: Planned operations and the requests Nervix has in hand
   # hears of the rejection, not of an unknown outcome.
   @requests_in_hand_enforced_rejected_client_batch @client_ingestor
   Scenario Outline: STOP ENFORCE AFTER cuts the error of a rejected client batch on its way into the graph and lists it on <cluster_size> nodes
-    Given node-1 starts with vm-inline-row-limit = 0
-    And node-2 starts with vm-inline-row-limit = 0
-    And node-3 starts with vm-inline-row-limit = 0
-    And a <cluster_size> node nervix cluster is started
+    Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -502,7 +492,7 @@ Feature: Planned operations and the requests Nervix has in hand
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
-          RATE LIMIT 1 OF payload.rows PER 1s BURST 1 SKIP
+          RATE LIMIT 1 OF (CAST::< U64 >(2)) PER 1s BURST 1 SKIP
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         ON LIMIT ERROR SEND TO refusals SET reason = error.message
@@ -510,18 +500,13 @@ Feature: Planned operations and the requests Nervix has in hand
       START;
       """
     And <session> is connected to the leader node
+    And ingestor "orders_in" pauses inside dispatch
     When within "30s" <session> opens producer "source" on ingestor "orders_in" expecting fields "order_id STRING, amount I64"
-    And these Plexus commands are executed on the leader node
-      """
-      DESCRIBE INGESTOR orders_in;
-      """
-    Then the last command output owner is saved as placeholder "batch_owner"
-    When data-path execution is saturated on every node
     And producer "source" submits batch "oversized" with rows
       | order_id | amount |
       | o-1      | 1      |
       | o-2      | 2      |
-    Then within "30s" a data-path job waits for a place on node "{{batch_owner}}"
+    Then ingestor "orders_in" reaches the dispatch pause
     When these Plexus commands begin executing in the background
       """
       STOP ENFORCE AFTER 5s;

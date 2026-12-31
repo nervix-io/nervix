@@ -6,7 +6,7 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClientProcessingFailure, ClientRowOutcome, ClientRowResult, ClientSubmissionRows,
-    MAX_CLIENT_ROW_DETAIL_BYTES, SessionFrameBytes,
+    DurationValue, MAX_CLIENT_ROW_DETAIL_BYTES, SessionFrameBytes,
 };
 
 use crate::{
@@ -183,15 +183,21 @@ fn encode_row<'fbb>(
     row: &ClientRowOutcome,
     encoder: &mut Encoder<'fbb>,
 ) -> Result<flatbuffers::WIPOffset<wire::SubmissionRowOutcome<'fbb>>, Report<WireEncodeError>> {
-    let (result, message) = match &row.result {
+    let (result, message, retry_after_nanos) = match &row.result {
         ClientRowResult::Failed { failure, message } => {
             let result = match failure {
                 ClientProcessingFailure::AckTimedOut => wire::SubmissionRowResult::AckTimedOut,
                 ClientProcessingFailure::Rejected => wire::SubmissionRowResult::Rejected,
             };
-            (result, message.as_str())
+            (result, message.as_str(), None)
         }
-        ClientRowResult::Interrupted => (wire::SubmissionRowResult::Interrupted, ""),
+        ClientRowResult::Interrupted => (wire::SubmissionRowResult::Interrupted, "", None),
+        ClientRowResult::Throttled { retry_after } => (
+            wire::SubmissionRowResult::Throttled,
+            "",
+            Some(retry_after.nanoseconds()),
+        ),
+        ClientRowResult::NotTaken => (wire::SubmissionRowResult::NotTaken, "", None),
     };
     let message = encoder.text("SubmissionRowOutcome.message", message)?;
     Ok(wire::SubmissionRowOutcome::create(
@@ -200,6 +206,7 @@ fn encode_row<'fbb>(
             row: row.row,
             result: Some(result),
             message: Some(message),
+            retry_after_nanos,
         },
     ))
 }
@@ -211,22 +218,65 @@ fn decode_row(
     let field = "SubmissionRowOutcome.result";
     let result = decoder.required(field, row.result())?;
     let message = decoder.text("SubmissionRowOutcome.message", row.message())?;
+    let retry_after_nanos = row.retry_after_nanos();
     let result = match result {
-        wire::SubmissionRowResult::AckTimedOut => ClientRowResult::Failed {
-            failure: ClientProcessingFailure::AckTimedOut,
-            message,
-        },
-        wire::SubmissionRowResult::Rejected => ClientRowResult::Failed {
-            failure: ClientProcessingFailure::Rejected,
-            message,
-        },
-        wire::SubmissionRowResult::Interrupted if message.is_empty() => {
+        wire::SubmissionRowResult::AckTimedOut if retry_after_nanos.is_none() => {
+            ClientRowResult::Failed {
+                failure: ClientProcessingFailure::AckTimedOut,
+                message,
+            }
+        }
+        wire::SubmissionRowResult::Rejected if retry_after_nanos.is_none() => {
+            ClientRowResult::Failed {
+                failure: ClientProcessingFailure::Rejected,
+                message,
+            }
+        }
+        wire::SubmissionRowResult::Interrupted
+            if message.is_empty() && retry_after_nanos.is_none() =>
+        {
             ClientRowResult::Interrupted
         }
-        wire::SubmissionRowResult::Interrupted => {
+        wire::SubmissionRowResult::NotTaken
+            if message.is_empty() && retry_after_nanos.is_none() =>
+        {
+            ClientRowResult::NotTaken
+        }
+        wire::SubmissionRowResult::Throttled if message.is_empty() => {
+            let Some(nanos) = retry_after_nanos.filter(|nanos| *nanos >= 0) else {
+                return Err(Report::new(WireDecodeError::InvalidValue {
+                    field: "SubmissionRowOutcome.retry_after_nanos",
+                    kind: "non-negative nanoseconds for a throttled row",
+                }));
+            };
+            ClientRowResult::Throttled {
+                retry_after: DurationValue::from_nanoseconds(nanos),
+            }
+        }
+        wire::SubmissionRowResult::AckTimedOut | wire::SubmissionRowResult::Rejected => {
+            return Err(Report::new(WireDecodeError::InvalidValue {
+                field: "SubmissionRowOutcome.retry_after_nanos",
+                kind: "absent retry_after_nanos for a non-throttled row",
+            }));
+        }
+        wire::SubmissionRowResult::Interrupted | wire::SubmissionRowResult::NotTaken
+            if !message.is_empty() =>
+        {
             return Err(Report::new(WireDecodeError::InvalidValue {
                 field: "SubmissionRowOutcome.message",
-                kind: "empty description for an interrupted row",
+                kind: "empty description for a row without a failure message",
+            }));
+        }
+        wire::SubmissionRowResult::Interrupted | wire::SubmissionRowResult::NotTaken => {
+            return Err(Report::new(WireDecodeError::InvalidValue {
+                field: "SubmissionRowOutcome.retry_after_nanos",
+                kind: "absent retry_after_nanos for a non-throttled row",
+            }));
+        }
+        wire::SubmissionRowResult::Throttled => {
+            return Err(Report::new(WireDecodeError::InvalidValue {
+                field: "SubmissionRowOutcome.message",
+                kind: "empty description for a throttled row",
             }));
         }
         value => {
@@ -288,7 +338,9 @@ impl Iterator for SubmissionRowsParts {
                 ClientRowResult::Failed { message, .. } => {
                     message.len().min(self.limits.string_bytes())
                 }
-                ClientRowResult::Interrupted => 0,
+                ClientRowResult::Interrupted
+                | ClientRowResult::Throttled { .. }
+                | ClientRowResult::NotTaken => 0,
             };
             let Some(after) = remaining.checked_sub(ENTRY_OVERHEAD_BYTES + message_bytes) else {
                 break;

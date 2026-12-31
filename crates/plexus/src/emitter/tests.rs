@@ -112,7 +112,7 @@ fn input_acknowledgement_clause() {
     );
     crate::conformance_support::assert_offers_exactly(
         "CREATE CLIENT CONSUMER EMITTER tested FROM incoming DETACHED ",
-        &["USING MATERIALIZED STATE", "TO"],
+        &["USING MATERIALIZED STATE", "MEMORY REQUEST", "TO"],
     );
 }
 

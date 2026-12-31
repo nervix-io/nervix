@@ -23,8 +23,8 @@ Feature: MQTT ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main TOPIC 'notifications_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -82,8 +82,8 @@ Feature: MQTT ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-reconnect-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-reconnect-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main TOPIC 'notifications_reconnect_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -144,8 +144,8 @@ Feature: MQTT ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-noack-parallel-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-noack-parallel-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main TOPIC 'notifications_noack_parallel_{{test_id}}' SESSION CLEAN QOS 1 MODE NO ACK
@@ -201,7 +201,7 @@ Feature: MQTT ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = '{{mqtt_addr}}' };
+      CREATE MQTT CLIENT mqtt_main CONFIG { addr = '{{mqtt_addr}}' };
       CREATE MQTT TOPIC INGESTOR clean_qos0_no_ack
         FROM mqtt_main TOPIC 'pairing_clean_qos0_no_ack_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
@@ -328,8 +328,8 @@ Feature: MQTT ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-fixed-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-fixed-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main TOPIC 'notifications_client_conflict_{{test_id}}' INSTANCES 2 SESSION PERSISTENT QOS 1 MODE ACK PARALLEL MAX 2 BATCH TIMEOUT 100ms ACK TIMEOUT 2s RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -375,8 +375,8 @@ Feature: MQTT ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-template-{{test_id}}-{{instance}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-template-{{test_id}}-{{instance}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main TOPIC 'notifications_client_template_{{test_id}}' INSTANCES 2 SESSION PERSISTENT QOS 1 MODE ACK PARALLEL MAX 2 BATCH TIMEOUT 100ms ACK TIMEOUT 2s RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -431,7 +431,7 @@ Feature: MQTT ingestion
 
       CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = 'mqtt://127.0.0.1:1883'
+          addr = 'mqtt://127.0.0.1:1883'
         };
       """
     When these Plexus statements fail with "invalid ACK TIMEOUT duration 'oops'"
@@ -483,13 +483,13 @@ Feature: MQTT ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-ack-seq-in-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-ack-seq-in-{{test_id}}'
         };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-ack-seq-out-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-ack-seq-out-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'notifications_ack_seq_{{test_id}}' SESSION PERSISTENT QOS <qos> MODE ACK SEQUENTIAL ACK TIMEOUT 500ms RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -564,13 +564,13 @@ Feature: MQTT ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_short_keepalive_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-keepalive-in-{{test_id}}'
+          addr = '{{mqtt_short_keepalive_addr}}',
+          client_id = 'nervix-cucumber-ingestor-keepalive-in-{{test_id}}'
         };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-keepalive-out-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-keepalive-out-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'keepalive_ack_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -647,13 +647,13 @@ Feature: MQTT ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_short_keepalive_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-waiting-in-{{test_id}}'
+          addr = '{{mqtt_short_keepalive_addr}}',
+          client_id = 'nervix-cucumber-ingestor-waiting-in-{{test_id}}'
         };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-waiting-out-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-waiting-out-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'waiting_ack_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -743,13 +743,13 @@ Feature: MQTT ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_short_keepalive_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-keepalive-noack-in-{{test_id}}'
+          addr = '{{mqtt_short_keepalive_addr}}',
+          client_id = 'nervix-cucumber-ingestor-keepalive-noack-in-{{test_id}}'
         };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-keepalive-noack-out-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-keepalive-noack-out-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'keepalive_noack_{{test_id}}' SESSION PERSISTENT QOS 1 MODE NO ACK
@@ -834,8 +834,8 @@ Feature: MQTT ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_short_keepalive_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-parallel-in-{{test_id}}'
+          addr = '{{mqtt_short_keepalive_addr}}',
+          client_id = 'nervix-cucumber-ingestor-parallel-in-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'parallel_ack_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK PARALLEL MAX 2000 BATCH TIMEOUT 10s ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -893,8 +893,8 @@ Feature: MQTT ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-ack-parallel-{{test_id}}-{{instance}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-ack-parallel-{{test_id}}-{{instance}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main TOPIC 'notifications_ack_parallel_{{test_id}}' INSTANCES 2 SESSION PERSISTENT QOS 1 MODE ACK PARALLEL MAX 2 BATCH TIMEOUT 100ms ACK TIMEOUT 2s RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -961,8 +961,8 @@ Feature: MQTT ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-buffer-<mode_tag>-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-buffer-<mode_tag>-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main TOPIC 'notifications_buffer_<mode_tag>_{{test_id}}' <mode>
@@ -1052,8 +1052,8 @@ Feature: MQTT ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-gather-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-gather-{{test_id}}'
         };
       CREATE MQTT TOPIC INGESTOR mqtt_gather
         FROM mqtt_main TOPIC 'gather_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 10m ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -1137,8 +1137,8 @@ Feature: MQTT ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-poison-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-poison-{{test_id}}'
         };
       CREATE MQTT TOPIC INGESTOR mqtt_poison
         FROM mqtt_main TOPIC 'poison_{{test_id}}' SESSION CLEAN QOS 1 MODE NO ACK
@@ -1216,8 +1216,8 @@ Feature: MQTT ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-bounded-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingestor-bounded-{{test_id}}'
         };
       CREATE MQTT TOPIC INGESTOR mqtt_bounded
         FROM mqtt_main TOPIC 'bounded_{{test_id}}' SESSION PERSISTENT QOS 1
@@ -1267,7 +1267,7 @@ Feature: MQTT ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE MQTT CLIENT mqtt_capped CONFIG { 'addr' = '{{mqtt_qos<granted>_addr}}' };
+      CREATE MQTT CLIENT mqtt_capped CONFIG { addr = '{{mqtt_qos<granted>_addr}}' };
       CREATE MQTT TOPIC INGESTOR mqtt_downgraded
         FROM mqtt_capped TOPIC 'downgraded_{{test_id}}' SESSION PERSISTENT QOS <requested> MODE <mode>
         ON QUIESCE <quiesce> DECODE USING notification_codec

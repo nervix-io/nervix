@@ -51,7 +51,7 @@ module RubySuite
       completed("CREATE SYSLOG CODEC #{prefix}_codec TO SCHEMA #{prefix}_event;")
       # The emitter refuses the record before it sends anything, so nothing listens at the address.
       completed("CREATE SYSLOG CLIENT #{prefix}_collector " \
-                "CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:1' };")
+                "CONFIG { protocol = 'udp', addr = '127.0.0.1:1' };")
       # A datagram carries at most 65,507 bytes, and the message alone is longer than that.
       completed("CREATE SYSLOG COLLECTOR EMITTER #{emitter} FROM #{prefix}_rows TO #{prefix}_collector " \
                 "MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING #{prefix}_codec " \

@@ -36,6 +36,7 @@ futures-util = { workspace = true }
 iceberg = { workspace = true }
 iceberg-catalog-rest = { workspace = true }
 meticulous = { workspace = true }
+nervix-bounded-write = { workspace = true }
 nervix-connector = { workspace = true }
 nervix-connector-iceberg-declarations = { workspace = true }
 nervix-dns = { workspace = true }

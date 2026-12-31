@@ -382,6 +382,51 @@ impl BranchShares {
         ]
     }
 
+    /// The most branches instance `instance` of an emitter with `instances` instances serves: the
+    /// shares of the partitions it serves, which are every partition `p` with
+    /// `p mod instances = instance`, added up. An instance no partition is dealt to serves none.
+    pub fn of_instance(self, instance: u64, instances: NonZeroU64) -> u64 {
+        let mut branches = 0_u64;
+        for group in self.groups() {
+            let end = u64::from(group.last)
+                .checked_add(1)
+                .assured("a 32-bit partition index has a successor in 64 bits");
+            let dealt = Self::dealt_below(end, instance, instances)
+                .checked_sub(Self::dealt_below(
+                    u64::from(group.first),
+                    instance,
+                    instances,
+                ))
+                .assured("no fewer partitions lie below the end of a group than below its start");
+            let held = dealt
+                .checked_mul(group.share.get())
+                .assured("a group holds no more than the effective total, which fits 64 bits");
+            branches = branches
+                .checked_add(held)
+                .assured("the groups hold the effective total between them, which fits 64 bits");
+        }
+        branches
+    }
+
+    /// How many partitions instance `instance` of an emitter with `instances` instances serves:
+    /// every partition `p` with `p mod instances = instance`.
+    pub fn partitions_of_instance(self, instance: u64, instances: NonZeroU64) -> u64 {
+        let partitions = u64::from(self.partitions.count().get());
+        Self::dealt_below(partitions, instance, instances)
+    }
+
+    /// How many of the partitions numbered below `end` are dealt to `instance` when they are dealt
+    /// to `instances` in turn.
+    fn dealt_below(end: u64, instance: u64, instances: NonZeroU64) -> u64 {
+        if instance >= instances.get() {
+            return 0;
+        }
+        match end.checked_sub(instance) {
+            Some(from_its_first) => from_its_first.div_ceil(instances.get()),
+            None => 0,
+        }
+    }
+
     /// Euclidean division uses the declared total and the positive count without adjustment.
     fn division(total: NonZeroU64, count: NonZeroU16) -> BranchDivision {
         let total = total.get();

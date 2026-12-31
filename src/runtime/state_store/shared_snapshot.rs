@@ -24,7 +24,7 @@ impl RuntimeStateStore {
     ///
     /// The payload is never copied whole. One that fits a chunk is stored inside its header, and a
     /// larger one is hashed and written from the shared buffer one chunk at a time, so the write
-    /// takes a fixed allowance of bulk memory whatever the payload's size. `payload` lives until
+    /// uses a fixed working buffer whatever the payload's size. `payload` lives until
     /// the write ended, also when the caller left before that, so whatever it keeps for the length
     /// of the write covers the write. A caller that leaves ends the write at the next chunk.
     pub(in crate::runtime) async fn persist_shared_snapshot(
@@ -68,7 +68,7 @@ impl RuntimeStateStore {
         };
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, working_bytes)
+            .reserve(nervix_execution::DataKind::Quiesce, working_bytes)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         self.executor

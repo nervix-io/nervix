@@ -19,7 +19,7 @@ Feature: ClickHouse emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
-        'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
+        addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix', timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER readings_out FROM readings TO db TABLE 'binary_values_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -70,14 +70,14 @@ Feature: ClickHouse emission
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MQTT CLIENT ingress CONFIG {
-        'addr' = '{{mqtt_addr}}', 'client_id' = 'clickhouse-idle-{{test_id}}'
+        addr = '{{mqtt_addr}}', client_id = 'clickhouse-idle-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR incoming FROM ingress TOPIC 'clickhouse_idle_{{test_id}}'
         SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT outgoing CONFIG {
-        'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix',
-        'timeout_ms' = '5000', 'tcp_keepalive_ms' = '30000', 'pool_idle_timeout_ms' = '100'
+        addr = '{{clickhouse_addr}}', user = 'default', password = 'nervix',
+        timeout_ms = '5000', tcp_keepalive_ms = '30000', pool_idle_timeout_ms = '100'
       };
       CREATE CLICKHOUSE TABLE EMITTER to_ch FROM events TO outgoing TABLE 'idle_ch_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
@@ -138,8 +138,8 @@ Feature: ClickHouse emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingress-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-ingress-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -152,10 +152,10 @@ Feature: ClickHouse emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE CLICKHOUSE CLIENT clickhouse_client
         CONFIG {
-          'addr' = '{{clickhouse_addr}}',
-          'user' = 'default',
-          'password' = 'nervix',
-          'timeout_ms' = '5000'
+          addr = '{{clickhouse_addr}}',
+          user = 'default',
+          password = 'nervix',
+          timeout_ms = '5000'
         };
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications TO clickhouse_client TABLE 'notifications_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "clickhouse_user_id" = input.user_id, "clickhouse_now" = CAST::< STRING >(NOW()), "clickhouse_action" = CASE WHEN NOW() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 500 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -211,8 +211,8 @@ Feature: ClickHouse emission
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-cucumber-clickhouse-batch-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-cucumber-clickhouse-batch-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'clickhouse_batch_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -223,10 +223,10 @@ Feature: ClickHouse emission
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE CLICKHOUSE CLIENT clickhouse_client
       CONFIG {
-        'addr' = '{{clickhouse_addr}}',
-        'user' = 'default',
-        'password' = 'nervix',
-        'timeout_ms' = '5000'
+        addr = '{{clickhouse_addr}}',
+        user = 'default',
+        password = 'nervix',
+        timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER to_ch
       FROM notifications

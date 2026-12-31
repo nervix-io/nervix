@@ -23,7 +23,7 @@ use std::{
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, Reservation};
 use nervix_models::i256;
 use nervix_primitives::sync::Arc;
 use ordered_float::OrderedFloat;
@@ -73,7 +73,8 @@ impl StoredKeyspaceView {
         view: MappedArtifact,
         masked_widths: Vec<u64>,
     ) -> error_stack::Result<Self, DeduplicatorArchiveError> {
-        let working = executor.charge_nothing(MemoryClass::RestoreMetadata);
+        let kind = executor.working_data_kind(nervix_execution::DataKind::Completion);
+        let working = executor.charge_nothing(kind);
         let inspecting = executor.clone();
         let index = view
             .inspect(working, move |bytes, _working, cancellation| {
@@ -92,7 +93,7 @@ impl StoredKeyspaceView {
                     .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
                 let memory = inspecting
                     .try_reserve(
-                        MemoryClass::RestoreMetadata,
+                        kind,
                         u64::try_from(memory_bytes)
                             .map_err(|_| Report::new(DeduplicatorArchiveError::Admission))?,
                     )
@@ -227,7 +228,10 @@ impl StoredKeyspaceView {
             .checked_add(row_bytes)
             .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
         let working = executor
-            .reserve(MemoryClass::RestoreMetadata, memory_bytes.max(1))
+            .reserve(
+                executor.working_data_kind(nervix_execution::DataKind::Completion),
+                memory_bytes.max(1),
+            )
             .await
             .change_context(DeduplicatorArchiveError::Admission)?;
         self.view
@@ -439,13 +443,16 @@ mod tests {
             let mut bytes = SNAPSHOT_HEADER.to_vec();
             bytes.extend_from_slice(&archive);
             let mut writer = staging
-                .try_stage(u64::try_from(bytes.len()).assured("fixture fits"))
+                .stage(u64::try_from(bytes.len()).assured("fixture fits"))
                 .await
                 .assured("the fixture has disk quota");
             writer
                 .write_chunk(
                     executor
-                        .charge_owned(MemoryClass::Bulk, bytes)
+                        .charge_owned(
+                            executor.working_data_kind(nervix_execution::DataKind::Completion),
+                            bytes,
+                        )
                         .await
                         .assured("the bounded fixture is admitted"),
                 )
@@ -465,11 +472,8 @@ mod tests {
                 error.current_context(),
                 &DeduplicatorArchiveError::DuplicateKey
             );
-            assert_eq!(
-                executor.snapshot().restore_metadata_memory.reserved_bytes,
-                0
-            );
-            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+            assert_eq!(executor.data_memory().total_bytes, 0);
+            assert_eq!(executor.data_memory().total_bytes, 0);
         }
     }
 }

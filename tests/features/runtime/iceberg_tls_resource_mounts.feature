@@ -33,20 +33,20 @@ Feature: Iceberg TLS resource mounts
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main CONFIG {
-        'endpoint' = '{{rustfs_addr}}',
-        'region' = 'us-east-1',
-        'access_key_id' = 'rustfsadmin',
-        'secret_access_key' = 'rustfsadmin',
-        'path_style_access' = true
+        endpoint = '{{rustfs_addr}}',
+        region = 'us-east-1',
+        access_key_id = 'rustfsadmin',
+        secret_access_key = 'rustfsadmin',
+        path_style_access = true
       };
       CREATE ICEBERG_REST CLIENT catalog_tls
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'uri' = '{{iceberg_rest_tls_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse',
-          'tls_ca_file' = '{{dev_tls}}/ca.pem',
-          'tls_cert_file' = '{{dev_tls}}/node.pem',
-          'tls_key_file' = '{{dev_tls}}/node-key.pem'
+          uri = '{{iceberg_rest_tls_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse',
+          tls_ca_file = '{{dev_tls}}/ca.pem',
+          tls_cert_file = '{{dev_tls}}/node.pem',
+          tls_key_file = '{{dev_tls}}/node-key.pem'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_output FROM notifications
         TO s3_main TABLE 'tls_catalog_{{test_id}}' NAMESPACE '{{domain}}'
@@ -111,23 +111,23 @@ Feature: Iceberg TLS resource mounts
       CREATE S3 CLIENT s3_tls
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'endpoint' = '{{rustfs_tls_addr}}',
-          'region' = 'us-east-1',
-          'access_key_id' = 'rustfsadmin',
-          'secret_access_key' = 'rustfsadmin',
-          'path_style_access' = true,
-          'tls_ca_file' = '{{dev_tls}}/ca.pem',
-          'tls_cert_file' = '{{dev_tls}}/node.pem',
-          'tls_key_file' = '{{dev_tls}}/node-key.pem'
+          endpoint = '{{rustfs_tls_addr}}',
+          region = 'us-east-1',
+          access_key_id = 'rustfsadmin',
+          secret_access_key = 'rustfsadmin',
+          path_style_access = true,
+          tls_ca_file = '{{dev_tls}}/ca.pem',
+          tls_cert_file = '{{dev_tls}}/node.pem',
+          tls_key_file = '{{dev_tls}}/node-key.pem'
         };
       CREATE ICEBERG_REST CLIENT catalog_tls
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'uri' = '{{iceberg_rest_tls_addr}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse',
-          'tls_ca_file' = '{{dev_tls}}/ca.pem',
-          'tls_cert_file' = '{{dev_tls}}/node.pem',
-          'tls_key_file' = '{{dev_tls}}/node-key.pem'
+          uri = '{{iceberg_rest_tls_addr}}',
+          warehouse = 's3://nervix-iceberg/warehouse',
+          tls_ca_file = '{{dev_tls}}/ca.pem',
+          tls_cert_file = '{{dev_tls}}/node.pem',
+          tls_key_file = '{{dev_tls}}/node-key.pem'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_output FROM notifications
         TO s3_tls TABLE 'tls_objects_{{test_id}}' NAMESPACE '{{domain}}'

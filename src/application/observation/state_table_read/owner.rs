@@ -493,7 +493,13 @@ impl SessionServiceImpl {
         let state = self.inner.consensus.current_runtime_state().await;
         let entity = request.table.entity();
         let tables = self
-            .entity_tables(executor, MemoryClass::Bulk, state, &request.domain, &entity)
+            .entity_tables(
+                executor,
+                MemoryClass::Commands,
+                state,
+                &request.domain,
+                &entity,
+            )
             .await?;
         let columns = tables
             .referred(&request.table)

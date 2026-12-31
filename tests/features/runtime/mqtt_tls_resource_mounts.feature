@@ -33,9 +33,9 @@ Feature: MQTT TLS resource mounts
         CREATE MQTT CLIENT mqtt_tls
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'addr' = '{{mqtt_tls_addr}}',
-          'client_id' = 'nervix-cucumber-mqtt-tls-{{test_id}}',
-          'tls_ca_file' = '{{dev_tls}}/ca.pem'
+          addr = '{{mqtt_tls_addr}}',
+          client_id = 'nervix-cucumber-mqtt-tls-{{test_id}}',
+          tls_ca_file = '{{dev_tls}}/ca.pem'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_tls TOPIC 'notifications_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK

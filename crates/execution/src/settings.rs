@@ -41,9 +41,6 @@ pub struct ExecutionOverrides {
     pub quiesce_extra_bytes: Option<ByteUnit>,
     pub state_read_memory_bytes: Option<ByteUnit>,
     pub state_read_cache_memory_bytes: Option<ByteUnit>,
-    pub bulk_memory_bytes: Option<ByteUnit>,
-    pub bulk_window_memory_bytes: Option<ByteUnit>,
-    pub restore_metadata_memory_bytes: Option<ByteUnit>,
     pub credentials_memory_bytes: Option<ByteUnit>,
     pub relay_encoded_bytes: Option<ByteUnit>,
     pub relay_decoded_bytes: Option<ByteUnit>,
@@ -345,27 +342,6 @@ memory_setting!(
     1
 );
 memory_setting!(
-    BulkMemory,
-    "execution-bulk-memory-bytes",
-    32,
-    32,
-    32 * 1024 * 1024
-);
-memory_setting!(
-    BulkWindowMemory,
-    "execution-bulk-window-memory-bytes",
-    16,
-    64,
-    16 * 1024 * 1024
-);
-memory_setting!(
-    RestoreMetadataMemory,
-    "execution-restore-metadata-memory-bytes",
-    2048,
-    8,
-    1
-);
-memory_setting!(
     CredentialsMemory,
     "execution-credentials-memory-bytes",
     19,
@@ -460,22 +436,14 @@ pub struct BulkChunkBytes;
 impl SettingDefinition for BulkChunkBytes {
     type Class = NodeCapabilities;
     type Value = ByteUnit;
-    type Context = ByteUnit;
+    type Context = ();
     type Error = ExecutionConfigError;
     const NAME: &'static str = "execution-bulk-chunk-bytes";
-    const DERIVATION: Option<&'static str> =
-        Some("the bulk budget beside one sealed snapshot section");
-    fn default_value(budget: &ByteUnit) -> ByteUnit {
-        ByteUnit::Byte(
-            budget
-                .as_u64()
-                .checked_div(512)
-                .assured("the bulk fraction has a positive divisor")
-                .max(1)
-                .min(OperationLimits::default().bulk_chunk_bytes.as_u64()),
-        )
+    const DERIVATION: Option<&'static str> = None;
+    fn default_value(_: &()) -> ByteUnit {
+        OperationLimits::default().bulk_chunk_bytes
     }
-    fn validate(value: &ByteUnit, _: &ByteUnit) -> Result<(), Report<Self::Error>> {
+    fn validate(value: &ByteUnit, _: &()) -> Result<(), Report<Self::Error>> {
         validate_bytes(Self::NAME, *value)
     }
 }
@@ -546,9 +514,6 @@ pub struct ExecutionSettings {
     pub quiesce_extra_bytes: Setting<QuiesceExtra>,
     pub state_read_memory_bytes: Setting<StateReadMemory>,
     pub state_read_cache_memory_bytes: Setting<StateReadCacheMemory>,
-    pub bulk_memory_bytes: Setting<BulkMemory>,
-    pub bulk_window_memory_bytes: Setting<BulkWindowMemory>,
-    pub restore_metadata_memory_bytes: Setting<RestoreMetadataMemory>,
     pub credentials_memory_bytes: Setting<CredentialsMemory>,
     pub relay_encoded_bytes: Setting<RelayEncodedBytes>,
     pub relay_decoded_bytes: Setting<RelayDecodedBytes>,
@@ -586,14 +551,6 @@ impl ExecutionSettings {
             overrides.state_read_cache_memory_bytes,
             &memory,
         )?;
-        let bulk_memory_bytes =
-            Setting::<BulkMemory>::resolve(overrides.bulk_memory_bytes, &memory)?;
-        let bulk_window_memory_bytes =
-            Setting::<BulkWindowMemory>::resolve(overrides.bulk_window_memory_bytes, &memory)?;
-        let restore_metadata_memory_bytes = Setting::<RestoreMetadataMemory>::resolve(
-            overrides.restore_metadata_memory_bytes,
-            &memory,
-        )?;
         let credentials_memory_bytes =
             Setting::<CredentialsMemory>::resolve(overrides.credentials_memory_bytes, &memory)?;
         let settings = Self {
@@ -609,9 +566,6 @@ impl ExecutionSettings {
             quiesce_extra_bytes,
             state_read_memory_bytes,
             state_read_cache_memory_bytes,
-            bulk_memory_bytes,
-            bulk_window_memory_bytes,
-            restore_metadata_memory_bytes,
             credentials_memory_bytes,
             relay_encoded_bytes: Setting::resolve(overrides.relay_encoded_bytes, &memory)?,
             relay_decoded_bytes: Setting::resolve(overrides.relay_decoded_bytes, &memory)?,
@@ -620,10 +574,7 @@ impl ExecutionSettings {
                 overrides.resident_replication_batches,
                 commands_memory_bytes.value(),
             )?,
-            bulk_chunk_bytes: Setting::resolve(
-                overrides.bulk_chunk_bytes,
-                bulk_memory_bytes.value(),
-            )?,
+            bulk_chunk_bytes: Setting::resolve(overrides.bulk_chunk_bytes, &())?,
         };
         let config = settings.config();
         // Data and the extras share the one size for all five, so explicit values that add up to
@@ -666,9 +617,6 @@ impl ExecutionSettings {
                 commands: *self.commands_memory_bytes.value(),
                 state_read: *self.state_read_memory_bytes.value(),
                 state_read_cache: *self.state_read_cache_memory_bytes.value(),
-                bulk: *self.bulk_memory_bytes.value(),
-                bulk_window: *self.bulk_window_memory_bytes.value(),
-                restore_metadata: *self.restore_metadata_memory_bytes.value(),
                 credentials: *self.credentials_memory_bytes.value(),
             },
             data: DataLimits {
@@ -731,12 +679,6 @@ impl ExecutionOverrides {
             (
                 StateReadCacheMemory::NAME,
                 self.state_read_cache_memory_bytes,
-            ),
-            (BulkMemory::NAME, self.bulk_memory_bytes),
-            (BulkWindowMemory::NAME, self.bulk_window_memory_bytes),
-            (
-                RestoreMetadataMemory::NAME,
-                self.restore_metadata_memory_bytes,
             ),
             (CredentialsMemory::NAME, self.credentials_memory_bytes),
             (RelayEncodedBytes::NAME, self.relay_encoded_bytes),

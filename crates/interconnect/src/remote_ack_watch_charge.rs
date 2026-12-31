@@ -30,7 +30,7 @@ use std::num::NonZeroUsize;
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{AdmissionError, Reservation};
+use nervix_execution::{AdmissionError, Executor, Reservation};
 
 /// The relay memory one acknowledgement watch holds. A row that waits for its next report keeps the
 /// future of that wait and its queue node; a row whose report is under way keeps the report's place
@@ -103,6 +103,14 @@ impl RemoteAckWatchCharge {
         Ok((charge, rest))
     }
 
+    /// Count the watches for what `executor` counts for from now on: the relay their batch reached.
+    pub fn counted_for(self, executor: &Executor) -> Self {
+        Self {
+            reservation: self.reservation.counted_for(executor),
+            watches: self.watches,
+        }
+    }
+
     /// Return the share of one watch that ended. The task's share stays until the charge drops.
     pub fn release_watch(self) -> Self {
         let Self {
@@ -125,7 +133,7 @@ impl RemoteAckWatchCharge {
 
 #[cfg(test)]
 mod tests {
-    use nervix_execution::{DataKind, Executor};
+    use nervix_execution::DataKind;
 
     use super::*;
 

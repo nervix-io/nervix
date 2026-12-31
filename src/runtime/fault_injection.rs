@@ -179,6 +179,7 @@ impl ConfiguredFaultInjection {
     pub(in crate::runtime) async fn hold_materialized_snapshot_fetch_if_armed(
         &self,
         _node_id: &ClusterNodeName,
+        _request_maintenance: impl FnOnce(),
     ) {
     }
 

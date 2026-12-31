@@ -26,7 +26,7 @@ Feature: Declared endpoint surfaces
         DECODE USING event_codec
         TO candidate_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_listener
-        CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:5514' };
+        CONFIG { protocol = 'udp', addr = '127.0.0.1:5514' };
       CREATE SYSLOG LISTENER INGESTOR candidate_syslog
         FROM syslog_listener MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec

@@ -4,7 +4,7 @@ use std::{mem::size_of, num::NonZeroU32};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    ClientProcessingFailure, ClientRowOutcome, ClientRowResult, ClientSubmissionRows,
+    ClientProcessingFailure, ClientRowOutcome, ClientRowResult, ClientSubmissionRows, DurationValue,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -13,6 +13,8 @@ enum RowResult {
     AckTimedOut,
     Rejected,
     Interrupted,
+    Throttled { retry_after_nanos: i64 },
+    NotTaken,
 }
 
 /// A row travels as its index and a typed cause. The cause determines the same bounded message on
@@ -61,6 +63,10 @@ impl ForwardedProducerRowsPart {
                     failure: ClientProcessingFailure::Rejected,
                     ..
                 } => RowResult::Rejected,
+                ClientRowResult::Throttled { retry_after } => RowResult::Throttled {
+                    retry_after_nanos: retry_after.nanoseconds(),
+                },
+                ClientRowResult::NotTaken => RowResult::NotTaken,
             },
         });
         let mut offset = 0;
@@ -125,6 +131,14 @@ impl ForwardedProducerRows {
                 .entries
                 .last()
                 .is_some_and(|last| last.row >= part.first.index)
+            || std::iter::once(part.first)
+                .chain(part.rest.iter().copied())
+                .any(|entry| {
+                    matches!(
+                        entry.result,
+                        RowResult::Throttled { retry_after_nanos } if retry_after_nanos < 0
+                    )
+                })
         {
             return false;
         }
@@ -142,6 +156,12 @@ impl ForwardedProducerRows {
                                 ClientRowResult::failed(ClientProcessingFailure::Rejected)
                             }
                             RowResult::Interrupted => ClientRowResult::Interrupted,
+                            RowResult::Throttled { retry_after_nanos } => {
+                                ClientRowResult::Throttled {
+                                    retry_after: DurationValue::from_nanoseconds(retry_after_nanos),
+                                }
+                            }
+                            RowResult::NotTaken => ClientRowResult::NotTaken,
                         },
                     }),
             );

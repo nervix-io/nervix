@@ -232,8 +232,8 @@ created, with the field named:
 | `SYSLOG` codec | Refused when the codec is declared, with the decimal field named |
 | WASM processors | An Arrow column with the field's exact precision and scale, including list elements. An oversized value a guest generates fails its row on that output ([WASM Processor Guests](wasm-processor-guests.md#batch-envelope)) |
 | Roto UDFs | A `DecimalColumn` argument or result. A flat list uses `VecDecimalColumn` ([User-Defined Functions](udfs.md#decimal-columns)) |
-| `VALUES` of ClickHouse, MongoDB and Iceberg emitters | Native decimal values and lists, subject to [each store's precision and scale rules](emitters.md#decimal-columns) |
-| `VALUES` of PostgreSQL and MySQL emitters | Refused, alone and as a list element |
+| `VALUES` of ClickHouse, PostgreSQL, MySQL, MongoDB, Snowflake and Iceberg emitters | Exact decimal values and lists, subject to [each store's precision and scale rules](emitters.md#decimal-columns) |
+| `VALUES` of Elasticsearch emitters | Refused, alone and as a list element |
 | OTEL fields and attributes, header writes, and the envelope expressions and properties of an emitter | Refused: each takes its own exact type, and none takes a `DECIMAL` |
 | Inferencer tensors | Refused: a tensor takes `F32` values |
 | A state read's branch selection, `FOR BRANCH KEY { … }` | Refused, as a `DATETIME` key field is |

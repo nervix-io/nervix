@@ -150,7 +150,8 @@ impl FormerPartitionElsewhere {
                 PartitionTransitionAnswer::Claim(PartitionClaimOutcome::NotHeld)
             }
             PartitionTransitionRequest::Locate { .. } => PartitionTransitionAnswer::Located(None),
-            PartitionTransitionRequest::Takeover { .. } => {
+            PartitionTransitionRequest::Takeover { .. }
+            | PartitionTransitionRequest::ClaimStatus { .. } => {
                 unreachable!("a declared count asks no takeover question")
             }
         }

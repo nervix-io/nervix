@@ -439,7 +439,12 @@ async fn closing_commits_what_the_driver_delivered_since_its_last_commit() {
     let executor = Executor::default();
     let host = host_on(&executor);
     let mut ingestor = subscribed_ingestor(&cluster, &host, KafkaGroupCommit::DriverCadence).await;
-    read_positions(&mut ingestor, &host).await;
+    let positions = read_positions(&mut ingestor, &host).await;
+
+    ingestor
+        .acknowledge(&positions)
+        .await
+        .assured("acknowledging under the driver's cadence stores the accepted offset");
 
     ingestor
         .close()

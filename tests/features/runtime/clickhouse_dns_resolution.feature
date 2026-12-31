@@ -46,9 +46,9 @@ Feature: ClickHouse name resolution
           FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT clickhouse_client MOUNT dev_tls VERSION 1 CONFIG {
         <client_config>,
-        'user' = 'default',
-        'password' = 'nervix',
-        'timeout_ms' = '5000'
+        user = 'default',
+        password = 'nervix',
+        timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER to_clickhouse FROM notifications
         TO clickhouse_client TABLE 'clickhouse_dns_{{test_id}}'
@@ -71,11 +71,11 @@ Feature: ClickHouse name resolution
     And the DNS fixture eventually receives a question for "clickhouse.nervix.test"
 
     Examples:
-      | scheme | cluster_size | client_config                                                                |
-      | HTTP   | 1            | 'addr' = '{{clickhouse_dns_addr}}'                                           |
-      | HTTP   | 3            | 'addr' = '{{clickhouse_dns_addr}}'                                           |
-      | HTTPS  | 1            | 'addr' = '{{clickhouse_tls_dns_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem' |
-      | HTTPS  | 3            | 'addr' = '{{clickhouse_tls_dns_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem' |
+      | scheme | cluster_size | client_config                                                            |
+      | HTTP   | 1            | addr = '{{clickhouse_dns_addr}}'                                         |
+      | HTTP   | 3            | addr = '{{clickhouse_dns_addr}}'                                         |
+      | HTTPS  | 1            | addr = '{{clickhouse_tls_dns_addr}}', tls_ca_file = '{{dev_tls}}/ca.pem' |
+      | HTTPS  | 3            | addr = '{{clickhouse_tls_dns_addr}}', tls_ca_file = '{{dev_tls}}/ca.pem' |
 
   Scenario Outline: An HTTPS ClickHouse client rejects a certificate that does not name the host it resolved
     Given Kafka is running
@@ -117,11 +117,11 @@ Feature: ClickHouse name resolution
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT clickhouse_client MOUNT dev_tls VERSION 1 CONFIG {
-        'addr' = '{{clickhouse_tls_dns_addr}}',
-        'tls_ca_file' = '{{dev_tls}}/ca.pem',
-        'user' = 'default',
-        'password' = 'nervix',
-        'timeout_ms' = '5000'
+        addr = '{{clickhouse_tls_dns_addr}}',
+        tls_ca_file = '{{dev_tls}}/ca.pem',
+        user = 'default',
+        password = 'nervix',
+        timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER to_clickhouse FROM notifications
         TO clickhouse_client TABLE 'clickhouse_dns_{{test_id}}'
@@ -181,10 +181,10 @@ Feature: ClickHouse name resolution
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT clickhouse_client CONFIG {
-        'addr' = '{{clickhouse_forwarded_addr}}',
-        'user' = 'default',
-        'password' = 'nervix',
-        'timeout_ms' = '5000'
+        addr = '{{clickhouse_forwarded_addr}}',
+        user = 'default',
+        password = 'nervix',
+        timeout_ms = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER to_clickhouse FROM notifications
         TO clickhouse_client TABLE 'clickhouse_dns_{{test_id}}'

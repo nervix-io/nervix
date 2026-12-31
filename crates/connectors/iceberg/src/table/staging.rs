@@ -11,8 +11,8 @@
 //! - **Depends on.** Arrow IPC encoding and decoding, the filesystem, the executor's cancellation
 //!   outcome, which an append's caller checks between staged batches, `error-stack`, `meticulous`,
 //!   `thiserror` and `tracing`.
-//! - **Must not know.** Commits, acknowledgements, the catalog, the bulk memory class, the
-//!   executor's workers, or graph state.
+//! - **Must not know.** Commits, acknowledgements, the catalog, admission limits, the executor's
+//!   workers, or graph state.
 //!
 //! A staging file is an Arrow IPC stream without its end-of-stream marker, so it ends after its
 //! last staged batch. Every staged batch carries the dictionaries its columns need, so a read can

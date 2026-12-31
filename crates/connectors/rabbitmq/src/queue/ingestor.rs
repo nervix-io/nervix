@@ -54,11 +54,11 @@ use lapin::{
     types::{AMQPValue, FieldTable, ShortString},
 };
 use nervix_connector::{
-    BrokerIngestorConnector, ClientConfigReader, ClientConfigReaderExt as _, ConnectorDeclarations,
-    ConnectorDefinedNames, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
-    IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector,
-    IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult,
-    IngestorResume, MissingExternalEntity,
+    BrokerIngestorConnector, ClientConfigReader, ClientConfigReaderExt as _, ConfiguredDeadline,
+    ConnectorDeclarations, ConnectorDefinedNames, IngestMessageHeaders, IngestMessageMetadata,
+    IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest,
+    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
+    IngestorResult, IngestorResume, MissingExternalEntity,
 };
 use nervix_connector_rabbitmq_declarations::{
     MAX_MESSAGE_SIZE as MAX_MESSAGE_SIZE_KEY, NO_ACK_BUFFER_MESSAGES, RabbitMqDeclarations,
@@ -73,7 +73,7 @@ use thiserror::Error;
 
 use crate::{
     answer::BrokerAnswer,
-    connection::{OpeningStepFailure, RabbitMqBroker},
+    connection::{CloseSocket, OpenedConnection, OpeningStepFailure, RabbitMqBroker},
 };
 
 /// Why a RabbitMQ ingestor could not connect, consume, or settle a delivery.
@@ -229,9 +229,38 @@ pub struct RabbitMqQueueIngestorPlan {
 /// The AMQP session one instance consumes through, kept together because dropping the channel
 /// or the connection requeues every delivery it holds unacknowledged.
 struct RabbitMqConsumer {
-    _connection: Connection,
+    connection: Connection,
+    socket: CloseSocket,
+    close_timeout: ConfiguredDeadline,
     _channel: Channel,
     reader: RabbitMqBatchReader<Consumer>,
+}
+
+impl RabbitMqConsumer {
+    /// Closes the AMQP connection and awaits `Connection.Close-Ok` within the client's
+    /// `connect_timeout_ms`, before dropping the consumer and channel so no stray cancel or
+    /// channel-close frame races with `Connection.Close`. If the broker does not confirm the close
+    /// in time or the close fails, falls back to shutting down the TCP socket so Lapin's IO loop
+    /// terminates promptly.
+    async fn close(mut self) {
+        let closed = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait for RabbitMQ to confirm closing the consumer connection",
+            nervix_primitives::time::timeout(
+                self.close_timeout.bound(),
+                self.connection
+                    .close(lapin::protocol::constants::REPLY_SUCCESS, "OK".into()),
+            )
+        )
+        .await;
+        match closed {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => self.socket.shutdown(),
+        }
+        drop(self.reader);
+        drop(self._channel);
+        drop(self.connection);
+    }
 }
 
 impl RabbitMqQueueIngestorPlan {
@@ -320,8 +349,15 @@ impl RabbitMqQueueIngestorPlan {
             )
             .await
             .map_err(|failure| Self::consume_failure(&self.queue, failure))?;
+        let OpenedConnection {
+            connection,
+            socket,
+            close_timeout,
+        } = opening.opened_closable();
         Ok(RabbitMqConsumer {
-            _connection: opening.opened(),
+            connection,
+            socket,
+            close_timeout,
             _channel: channel,
             reader: RabbitMqBatchReader::new(consumer),
         })
@@ -554,6 +590,14 @@ pub struct RabbitMqQueueIngestor {
     consumer: Option<RabbitMqConsumer>,
 }
 
+impl RabbitMqQueueIngestor {
+    async fn close_consumer(&mut self) {
+        if let Some(consumer) = self.consumer.take() {
+            consumer.close().await;
+        }
+    }
+}
+
 impl ConnectorDeclarations for RabbitMqQueueIngestor {
     const DEFINED_NAMES: ConnectorDefinedNames = RabbitMqDeclarations::DEFINED_NAMES;
 }
@@ -589,10 +633,11 @@ impl IngestorConnector for RabbitMqQueueIngestor {
         self.consumer.is_none()
     }
 
-    /// Suspension cancels the consumer by closing its channel and connection, which requeues
-    /// every delivery still unacknowledged on them.
+    /// Suspension cancels the consumer by closing its AMQP connection and awaiting broker
+    /// confirmation within `connect_timeout_ms` (falling back to shutting down the socket), which
+    /// removes the consumer and requeues every delivery still unacknowledged on it.
     async fn suspend(&mut self) -> IngestorResult<()> {
-        self.consumer = None;
+        self.close_consumer().await;
         Ok(())
     }
 
@@ -621,7 +666,7 @@ impl IngestorConnector for RabbitMqQueueIngestor {
     }
 
     async fn close(&mut self) -> IngestorResult<()> {
-        self.consumer = None;
+        self.close_consumer().await;
         Ok(())
     }
 }
@@ -651,7 +696,7 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
         match read {
             Ok(batch) => Ok(batch),
             Err(failure) => {
-                self.consumer = None;
+                self.close_consumer().await;
                 Err(RabbitMqQueueIngestorError::beneath_operation(
                     failure,
                     IngestorError::Read {
@@ -1816,5 +1861,128 @@ mod tests {
         let mut visited = Vec::new();
         headers.visit(&mut |name, value| visited.push(format!("{name}={value}")));
         assert_eq!(visited, ["Tenant=x", "tenant=y", "trace=b"]);
+    }
+
+    /// Both `close()` and `suspend()` send AMQP `Connection.Close` and wait for the broker's
+    /// `Connection.Close-Ok` before returning, so RabbitMQ has removed the consumer and requeued
+    /// unacknowledged deliveries before Nervix reports the ingestor stopped or suspended.
+    #[nervix_primitives::test]
+    async fn close_and_suspend_wait_for_amqp_connection_close_confirmation() {
+        let resolver = LiteralAddressResolver::load().await;
+        for close_in_place in [true, false] {
+            let script = Script {
+                deliveries: &[b"unconfirmed"],
+                hold_close_ok: true,
+                ..Script::ACCEPTING
+            };
+            let broker = StandInBroker::start(vec![script]).await;
+            let host = nervix_connector_fake::FakeIngestorHost::default()
+                .with_dns(resolver.dns.clone())
+                .host();
+            let mut ingestor = ingestor_on(broker.client(), &host).await;
+            let resumed = ingestor.resume(&host).await;
+            assert!(matches!(resumed, Ok(IngestorResume::Ready)));
+            let request = IngestorBatchRequest {
+                max_messages: NonZeroUsize::MIN,
+                batch_timeout: None,
+            };
+            let cancellation = IngestorReadCancellation::new();
+            let Ok(IngestorBatch::Messages(delivered)) =
+                ingestor.next_batch(&host, request, &cancellation).await
+            else {
+                panic!("the consumer delivers the unconfirmed message");
+            };
+            assert_eq!(delivered.len(), 1);
+
+            let closing = nervix_primitives::task::spawn(async move {
+                if close_in_place {
+                    ingestor.close().await.expect("close succeeds");
+                } else {
+                    ingestor.suspend().await.expect("suspend succeeds");
+                }
+                ingestor
+            });
+            broker.wait_for_close_request().await;
+            for _ in 0..16 {
+                nervix_primitives::task::yield_now().await;
+            }
+            assert!(
+                !closing.is_finished(),
+                "close_in_place={close_in_place}: must wait for AMQP Connection.Close-Ok before \
+                 returning"
+            );
+            broker.release_close_ok();
+            let mut ingestor = closing.await.expect("closing task did not panic");
+            assert!(
+                ingestor.needs_resume(),
+                "closing or suspending releases the consumer"
+            );
+            drop(delivered);
+            let served = broker.every_connection_ended().await;
+            assert_eq!(served.close_requests, 1);
+            assert!(served.acknowledged.is_empty());
+            assert!(served.rejected.is_empty());
+        }
+    }
+
+    /// When a silent broker ignores `Connection.Close`, both `close()` and `suspend()` bound the
+    /// wait by the client's `connect_timeout_ms` and shut down the socket so Lapin's IO loop ends.
+    #[nervix_primitives::test]
+    async fn close_and_suspend_bound_wait_when_broker_ignores_connection_close() {
+        let resolver = LiteralAddressResolver::load().await;
+        for close_in_place in [true, false] {
+            let script = Script {
+                deliveries: &[b"unconfirmed"],
+                close: Step::Ignore,
+                ..Script::ACCEPTING
+            };
+            let broker = StandInBroker::start(vec![script]).await;
+            let mut config = broker.client();
+            config.push(ClientConfigEntry {
+                key: "connect_timeout_ms".to_string(),
+                value: "100".to_string(),
+            });
+            let host = nervix_connector_fake::FakeIngestorHost::default()
+                .with_dns(resolver.dns.clone())
+                .host();
+            let mut ingestor = ingestor_on(config, &host).await;
+            let resumed = ingestor.resume(&host).await;
+            assert!(matches!(resumed, Ok(IngestorResume::Ready)));
+            let request = IngestorBatchRequest {
+                max_messages: NonZeroUsize::MIN,
+                batch_timeout: None,
+            };
+            let cancellation = IngestorReadCancellation::new();
+            let Ok(IngestorBatch::Messages(delivered)) =
+                ingestor.next_batch(&host, request, &cancellation).await
+            else {
+                panic!("the consumer delivers the unconfirmed message");
+            };
+            assert_eq!(delivered.len(), 1);
+
+            let closing = nervix_primitives::task::spawn(async move {
+                if close_in_place {
+                    ingestor
+                        .close()
+                        .await
+                        .expect("close returns after fallback");
+                } else {
+                    ingestor
+                        .suspend()
+                        .await
+                        .expect("suspend returns after fallback");
+                }
+                ingestor
+            });
+            broker.left_unanswered().await;
+            let mut ingestor = nervix_primitives::time::timeout(Duration::from_secs(5), closing)
+                .await
+                .expect("close/suspend must bound the wait for Connection.Close-Ok")
+                .expect("closing task did not panic");
+            assert!(ingestor.needs_resume());
+            drop(delivered);
+            let served = broker.every_connection_ended().await;
+            assert_eq!(served.close_requests, 1);
+        }
     }
 }

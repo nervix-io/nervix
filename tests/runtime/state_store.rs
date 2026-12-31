@@ -787,9 +787,10 @@ fn an_earlier_generation_never_addresses_the_current_guest_state() {
 }
 
 /// Purging a domain against its committed identities removes exactly the guest state of the
-/// generations a transition replaced: a branch transition leaves every other branch in
-/// place, and a transition of every branch fences all of them at once, including branches that
-/// exist only as persisted state. The purge survives a restart of the store.
+/// generations every branch left: a generation one branch began leaves every generation still
+/// admitted in place, as the reset that began it ends the one it replaced itself, and a transition
+/// of every branch fences all of them at once, including branches that exist only as persisted
+/// state. The purge survives a restart of the store.
 #[test]
 fn purging_removes_only_guest_state_of_superseded_generations() {
     let dir = tempfile::tempdir().expect("temporary runtime state directory should open");
@@ -801,7 +802,7 @@ fn purging_removes_only_guest_state_of_superseded_generations() {
                 .persist_latest_snapshot(&wasm_guest_placement(tenant, value), 3, b"state")
                 .expect("first-generation guest state should persist");
         }
-        generations.begin_branch(tenant_branch("acme").fingerprint());
+        generations.begin_branch();
         store
             .persist_latest_snapshot(&wasm_guest_placement("acme", 2), 1, b"reset")
             .expect("the transitioned branch saves in its new generation");
@@ -820,7 +821,7 @@ fn purging_removes_only_guest_state_of_superseded_generations() {
             .expect("guest state should load")
             .map(|snapshot| snapshot.lsm)
     };
-    assert_eq!(loaded("acme", 1), None);
+    assert_eq!(loaded("acme", 1), Some(3));
     assert_eq!(loaded("acme", 2), Some(1));
     assert_eq!(loaded("beta", 1), Some(3));
 
@@ -832,6 +833,7 @@ fn purging_removes_only_guest_state_of_superseded_generations() {
         )
         .expect("stale guest state should purge");
     assert_eq!(every_branch, generation(3));
+    assert_eq!(loaded("acme", 1), None);
     assert_eq!(loaded("acme", 2), None);
     assert_eq!(loaded("beta", 1), None);
 }
@@ -1382,11 +1384,11 @@ fn a_malformed_key_segment_names_its_issue() {
 fn an_operation_under_a_replaced_assignment_is_refused() {
     let authority = StateAssignmentAuthority::default();
     let replaced = authority
-        .rebind(StateReplicationRoles::owned_by(None), None, 2)
+        .rebind(StateReplicationRoles::owned_by(None), None, 2, |_| {})
         .token_for(StateCapability::Originate)
         .assured("a state without roles is originated locally");
     let current = authority
-        .rebind(StateReplicationRoles::owned_by(None), None, 2)
+        .rebind(StateReplicationRoles::owned_by(None), None, 2, |_| {})
         .token_for(StateCapability::Originate)
         .assured("a state without roles is originated locally");
 
@@ -1442,7 +1444,7 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
         let store = open_store_on(&dir, executor.clone());
         let charge = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 RuntimeStateStore::bounded_snapshot_working_bytes(limit)
                     .expect("bounded storage buffers"),
             )
@@ -1456,7 +1458,7 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
         );
         let charge = executor
             .reserve(
-                MemoryClass::Bulk,
+                nervix_execution::DataKind::Quiesce,
                 RuntimeStateStore::bounded_snapshot_working_bytes(limit)
                     .expect("bounded storage buffers"),
             )

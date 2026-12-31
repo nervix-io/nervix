@@ -49,7 +49,7 @@ Feature: Codecs carry DURATION values
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timing_codec
         TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT json_durations CONFIG {
-        'endpoint' = '{{http_receiver.json_durations}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.json_durations}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER timing_sink FROM timings
         TO json_durations METHOD 'POST' PATH '/timings'
@@ -156,7 +156,7 @@ Feature: Codecs carry DURATION values
               whole_round = <value>
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT rounded_durations CONFIG {
-        'endpoint' = '{{http_receiver.rounded_durations}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.rounded_durations}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER rounding_sink FROM roundings
         TO rounded_durations METHOD 'POST' PATH '/roundings'
@@ -223,7 +223,7 @@ Feature: Codecs carry DURATION values
               wait = IF input.id = 'whole' THEN 2s ELSE 1.5s END
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT whole_durations CONFIG {
-        'endpoint' = '{{http_receiver.whole_durations}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.whole_durations}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER waiting_sink FROM waitings
         TO whole_durations METHOD 'POST' PATH '/waitings'
@@ -298,7 +298,7 @@ Feature: Codecs carry DURATION values
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO waitings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT listed_durations CONFIG {
-        'endpoint' = '{{http_receiver.listed_durations}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.listed_durations}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER waiting_sink FROM waitings
         TO listed_durations METHOD 'POST' PATH '/waitings'
@@ -488,7 +488,7 @@ Feature: Codecs carry DURATION values
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timing_codec
         TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT cbor_durations CONFIG {
-        'endpoint' = '{{http_receiver.cbor_durations}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.cbor_durations}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER timing_sink FROM timings
         TO cbor_durations METHOD 'POST' PATH '/timings'
@@ -566,7 +566,7 @@ Feature: Codecs carry DURATION values
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timing_codec
         TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT avro_durations CONFIG {
-        'endpoint' = '{{http_receiver.avro_durations}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.avro_durations}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER timing_sink FROM timings
         TO avro_durations METHOD 'POST' PATH '/timings'
@@ -624,7 +624,7 @@ Feature: Codecs carry DURATION values
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timed_codec
         TO timed_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT jaq_durations CONFIG {
-        'endpoint' = '{{http_receiver.jaq_durations}}', 'timeout_ms' = 5000
+        endpoint = '{{http_receiver.jaq_durations}}', timeout_ms = 5000
       };
       CREATE HTTP REQUEST EMITTER timed_sink FROM timed_events
         TO jaq_durations METHOD 'POST' PATH '/timed'

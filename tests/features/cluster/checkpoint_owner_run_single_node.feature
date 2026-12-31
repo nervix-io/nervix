@@ -55,7 +55,7 @@ Feature: A single server keeps both branches' payment keys after a whole-cluster
       CREATE JAQ JSON CODEC payment_body TO SCHEMA payment
         WITH JAQ TRANSFORMATIONS ON EMITTING '{tenant: .tenant, payment_id: .payment_id, attempt: .attempt}';
       CREATE HTTP CLIENT payment_api CONFIG {
-        'endpoint' = '{{http_receiver.payments}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.payments}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER payments_out FROM unique_payments
         ATTACHED
@@ -92,7 +92,10 @@ Feature: A single server keeps both branches' payment keys after a whole-cluster
       {"branch":{"tenant":"alpha"},"fields":{"total":[1.0,10.0]}}
       {"branch":{"tenant":"beta"},"fields":{"total":[100.0,1000.0]}}
       """
-    When physical time passes for "4s"
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO OWNER CANCEL AFTER 60s;
+      """
     And all server process cluster nodes are killed by SIGKILL
     And all server process cluster nodes restart from their existing databases
     And client "after-restart" is connected to server process node "{{owner}}"

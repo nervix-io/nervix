@@ -52,7 +52,7 @@ fn loom_an_operation_admitted_under_a_superseded_binding_never_outlives_its_rebi
     explore(ADMISSION_FENCE, || {
         let authority = Arc::new(StateAssignmentAuthority::default());
         let token = authority
-            .rebind(StateReplicationRoles::owned_by(None), None, 2)
+            .rebind(StateReplicationRoles::owned_by(None), None, 2, |_| {})
             .token_for(StateCapability::Originate)
             .assured("a state no node owns is originated where it lives");
         let witness = Arc::new(AtomicUsize::new(0));
@@ -66,7 +66,7 @@ fn loom_an_operation_admitted_under_a_superseded_binding_never_outlives_its_rebi
                 .is_ok()
         });
 
-        authority.rebind(StateReplicationRoles::owned_by(None), None, 2);
+        authority.rebind(StateReplicationRoles::owned_by(None), None, 2, |_| {});
         // Read the moment the rebind returns, before the join could order the threads.
         let observed = witness.load(Ordering::Relaxed);
         let ran = operation

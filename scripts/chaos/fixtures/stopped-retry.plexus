@@ -27,8 +27,8 @@ CREATE KAFKA CLIENT chaos_stop_retry_origin
 
 CREATE HTTP CLIENT chaos_stop_retry_destination
   CONFIG {
-    'endpoint' = 'http://retry-destination:8080',
-    'timeout_ms' = '5000'
+    endpoint = 'http://retry-destination:8080',
+    timeout_ms = '5000'
   };
 
 CREATE KAFKA TOPIC INGESTOR chaos_stop_retry_source

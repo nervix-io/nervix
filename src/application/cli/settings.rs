@@ -182,6 +182,14 @@ impl SettingsArgs {
                 .map(|bytes| bytes.0.as_u64()),
             client_batch_rows: self.cluster_parameters.client_batch_rows,
             http_header_fields: self.cluster_parameters.http_header_fields,
+            endpoint_websocket_max_message_bytes: self
+                .cluster_parameters
+                .endpoint_websocket_max_message_bytes
+                .map(|bytes| bytes.0.as_u64()),
+            endpoint_websocket_max_frame_bytes: self
+                .cluster_parameters
+                .endpoint_websocket_max_frame_bytes
+                .map(|bytes| bytes.0.as_u64()),
         }
     }
 }

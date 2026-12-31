@@ -40,8 +40,8 @@ pub(in crate::runtime) fn deduplicator() -> ModelName {
     named::<ModelName>("unique_users")
 }
 
-/// A deduplicator of `orders` by `input.user_id` without output routes. It is keyed by the batches
-/// a test hands it, without a scheduled parametrizer.
+/// A deduplicator of `orders` by `input.user_id` without output routes. Its unit holds its branches
+/// over a test partition, and the batches a test hands it start them.
 pub(in crate::runtime) fn unique_users() -> BranchTemplate {
     let processor = deduplicator();
     let mut template = junction_branch_template(processor.as_str(), "orders");
@@ -99,7 +99,7 @@ pub(in crate::runtime) struct DeduplicatorUnit {
     pub(in crate::runtime) context: ProcessorRuntimeContext,
     domain_clock: DomainClock,
     template: Arc<BranchTemplate>,
-    pub(in crate::runtime) instances: ProcessorBranches,
+    pub(in crate::runtime) instances: ProcessorParts,
     steps: UnitSteps,
 }
 
@@ -111,11 +111,13 @@ impl DeduplicatorUnit {
         let domain_clock = runtime
             .bind_domain_clock(&domain)
             .assured("the fixture installs a running unpaced clock");
+        let template = Arc::new(unique_users());
+        let instances = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
         Self {
             context: ProcessorRuntimeContext::new(runtime, domain),
             domain_clock,
-            template: Arc::new(unique_users()),
-            instances: ProcessorBranches::new(),
+            template,
+            instances,
             steps: UnitSteps::new(),
         }
     }
@@ -172,6 +174,7 @@ impl DeduplicatorUnit {
             template: &self.template,
             domain_clock: &self.domain_clock,
             course: &self.context.course,
+            saves: &self.context.saves,
             stop: &stop,
             tenure: &staying_unit(),
         };
@@ -270,6 +273,7 @@ impl DeduplicatorUnit {
             key.clone(),
             ProcessorBranchLifetime::Restored { claimed_copy: None },
             incarnation,
+            BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -279,12 +283,12 @@ impl DeduplicatorUnit {
             .snapshot()
             .assured("the test domain runs")
             .now();
-        drop(self.instances.insert_restored(
+        self.instances.restored(
             key.clone(),
             resumed_at,
             incarnation,
-            ProcessorBranchSlot::Live(prepared.start(VecDeque::new())),
-        ));
+            ProcessorBranchSlot::Live(prepared.start(VecDeque::new(), None)),
+        );
     }
 
     /// The state this node holds in memory for the branch of `key`.
@@ -526,18 +530,19 @@ async fn a_released_branch_its_partition_removes_leaves_no_keys() {
     let handed_over = handed_over
         .await
         .assured("a released branch hands its lifetime over");
-    drop(unit.instances.insert_restored(
+    unit.instances.restored(
         acme.clone(),
         handed_over.restored_at,
         handed_over.incarnation,
         ProcessorBranchSlot::Released(ReleasedProcessorBranch {
             last_activity: handed_over.restored_at,
             incarnation: handed_over.incarnation,
+            wasm_generation: None,
             checkpoints: Vec::new(),
             claimed_copy: None,
             start: holder_start(1),
         }),
-    ));
+    );
     assert!(
         unit.held(&acme).is_some(),
         "a released branch's state waits here for its claimant"

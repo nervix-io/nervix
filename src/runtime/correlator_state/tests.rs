@@ -19,7 +19,7 @@ use nervix_models::{CheckpointLineage, CorrelatorMatchPolicy, Timestamp};
 
 use super::{
     cases::{
-        ArrivingRecord, Branch, Correlator, Storage, Waiting, assert_nothing_reserved,
+        ArrivingRecord, Branch, Correlator, Storage, Waiting, assert_copy_room_returned,
         bounded_executor, copy_of,
     },
     *,
@@ -329,6 +329,7 @@ async fn a_branch_beyond_one_section_is_saved_in_pieces_and_stored_again_as_it_i
         .await
         .assured("a branch continues from a copy of several sections");
     Waiting::of(&mut restored).assert_restored(&saved);
+    let data_before = executor.data_memory().total_bytes;
     let again = store(&successor, None)
         .await
         .verified("the store held no copy of this run");
@@ -343,7 +344,7 @@ async fn a_branch_beyond_one_section_is_saved_in_pieces_and_stored_again_as_it_i
         .verified("it was stored above");
     assert_eq!(entry.revision(), again);
     assert_eq!(entry.payload, whole.payload);
-    assert_nothing_reserved(&executor);
+    assert_copy_room_returned(&executor, data_before);
 }
 
 /// A branch within one section is written as one value, which a later run of its owner takes over
@@ -371,6 +372,7 @@ async fn a_small_branch_is_saved_as_one_value() {
     let successor = correlator
         .publication(3, Some(entry), &executor)
         .assured("the stored copy opens under the next owner run");
+    let data_before = executor.data_memory().total_bytes;
     let again = successor
         .store_after(None, &storage.store, &executor, &storage.staging)
         .await
@@ -380,7 +382,7 @@ async fn a_small_branch_is_saved_as_one_value() {
         again,
         CheckpointRevision::new(CheckpointLineage::new(3), stored.lsm)
     );
-    assert_nothing_reserved(&executor);
+    assert_copy_room_returned(&executor, data_before);
 }
 
 /// A branch that holds no record publishes that once: at its first publication, so a server that
@@ -735,6 +737,7 @@ async fn a_record_of_another_shape_fails_the_save() {
     }
     branch.wait(arrival);
     branch.publish();
+    let data_before = executor.data_memory().total_bytes;
     let report = publication
         .snapshot_after(None, &executor)
         .await
@@ -746,6 +749,7 @@ async fn a_record_of_another_shape_fails_the_save() {
             found: 1
         }
     );
+    assert_copy_room_returned(&executor, data_before);
 
     let publication = correlator
         .publication(0, None, &executor)
@@ -761,12 +765,13 @@ async fn a_record_of_another_shape_fails_the_save() {
     );
     branch.wait(arrival);
     branch.publish();
+    let data_before = executor.data_memory().total_bytes;
     let report = publication
         .snapshot_after(None, &executor)
         .await
         .expect_err("no declared relay has the observed value");
     assert_eq!(refusal(&report), CorrelatorSnapshotError::UndeclaredValue);
-    assert_nothing_reserved(&executor);
+    assert_copy_room_returned(&executor, data_before);
 }
 
 /// A record that alone exceeds one section cannot be copied. The refusal says which part of the
@@ -795,6 +800,7 @@ async fn a_record_beyond_one_section_is_refused_by_the_part_that_is_too_large() 
         }
         branch.wait(arrival);
         branch.publish();
+        let data_before = executor.data_memory().total_bytes;
         let report = publication
             .store_after(None, &storage.store, &executor, &storage.staging)
             .await
@@ -818,6 +824,6 @@ async fn a_record_beyond_one_section_is_refused_by_the_part_that_is_too_large() 
                 .assured("the store reads")
                 .is_none()
         );
-        assert_nothing_reserved(&executor);
+        assert_copy_room_returned(&executor, data_before);
     }
 }

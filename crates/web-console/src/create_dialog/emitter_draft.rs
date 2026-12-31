@@ -431,6 +431,7 @@ impl EmitterDraft {
         }
         let emitter = CreateEmitter {
             labels: Default::default(),
+            memory_request: None,
             instances,
             name,
             from: self.build_inputs()?,

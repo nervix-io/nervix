@@ -28,8 +28,8 @@ pub use self::client::{
 };
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
-        OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferCounting, BufferName, BufferOverflow, DeclaredBounds,
+        DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -179,10 +179,19 @@ pub struct SyslogListenerIngestor {
     pub quiesce: IngestQuiesceMode,
 }
 
+/// The buffer that holds the datagrams a SYSLOG LISTENER receives over UDP.
+pub const SYSLOG_DATAGRAMS: BufferName = BufferName::new("datagrams");
+/// The buffers in which a SYSLOG LISTENER assembles the frame each TCP or TLS connection sends.
+pub const SYSLOG_FRAME_ASSEMBLY: BufferName = BufferName::new("frame_assembly");
+/// The frames a SYSLOG LISTENER read from its TCP or TLS connections and has yet to hand on.
+pub const SYSLOG_COMPLETED_FRAMES: BufferName = BufferName::new("completed_frames");
+
 /// What the connector of a SYSLOG LISTENER holds and how long it waits.
 const SYSLOG_LISTENER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            name: SYSLOG_DATAGRAMS,
+            counting: BufferCounting::Measured,
             holds: "UDP datagrams admitted after a fixed 65,535-byte receive scratch buffer",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("max_message_size"),
@@ -190,6 +199,8 @@ const SYSLOG_LISTENER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: BufferName::new("connections"),
+            counting: BufferCounting::NoData,
             holds: "TCP and TLS connections the listener holds; one beyond the ceiling is \
                     accepted and closed at once",
             bound: BufferBound::Bounded {
@@ -198,6 +209,8 @@ const SYSLOG_LISTENER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: SYSLOG_FRAME_ASSEMBLY,
+            counting: BufferCounting::Measured,
             holds: "TCP and TLS frame assembly (max_message_size + 11 bytes per connection, \
                     across at most max_connections connections)",
             bound: BufferBound::Bounded {
@@ -206,6 +219,8 @@ const SYSLOG_LISTENER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: SYSLOG_COMPLETED_FRAMES,
+            counting: BufferCounting::Measured,
             holds: "completed TCP and TLS frames waiting for the intake queue (one frame per \
                     connection, at most max_message_size bytes, across at most max_connections \
                     connections)",
@@ -215,6 +230,8 @@ const SYSLOG_LISTENER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            name: SYSLOG_COMPLETED_FRAMES,
+            counting: BufferCounting::Measured,
             holds: "frames read from TCP and TLS connections",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::NodeSetting("syslog-intake-queue-capacity"),

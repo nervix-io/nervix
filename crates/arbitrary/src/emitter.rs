@@ -75,7 +75,8 @@ impl Arbitrary<'_> {
         // Plexus writes no batching clause where batching is unavailable, as for an HTTP emitter,
         // whose requests carry one record each. The vocabulary can still hold one, which a stored
         // form must carry back, so its domain may draw one.
-        let batch = match connector.batch_legality() {
+        let legality = connector.batch_legality();
+        let mut batch = match legality {
             EmitterBatchLegality::Required { .. } => Some(self.batch_policy()),
             EmitterBatchLegality::Unavailable { .. } if self.domain == Domain::Plexus => None,
             EmitterBatchLegality::Optional { .. } | EmitterBatchLegality::Unavailable { .. } => {
@@ -86,9 +87,22 @@ impl Arbitrary<'_> {
                 }
             }
         };
+        if self.domain == Domain::Plexus
+            && let Some(policy) = &mut batch
+            && let EmitterBatchLegality::Required {
+                maximum: Some(maximum),
+            }
+            | EmitterBatchLegality::Optional {
+                maximum: Some(maximum),
+            } = legality
+            && policy.max_size.bytes() > maximum.bytes()
+        {
+            policy.max_size = maximum;
+        }
         let envelope = self.emitter_envelope_of(kind);
         CreateEmitter {
             labels: Default::default(),
+            memory_request: self.memory_request(),
             name: self.name(),
             from: self.processor_inputs(true),
             instances: self.emitter_instances_of(kind),
@@ -366,53 +380,20 @@ impl Arbitrary<'_> {
                     client: self.name(),
                 }))
             }
-            EmitterEntityKind::Otel(OtelEmitterEntity::Logs) => {
-                let fields = defined_names(ConnectorKind::Otel)
-                    .values_for(kind)
-                    .assured("OTEL LOGS declares its closed VALUES")
-                    .shapes[0]
-                    .fields;
-                EmitterEntity::from(OtelLogsEmitter {
-                    mode: self.otel_logs_publication(),
-                    client: self.name(),
-                    mappings: self.otel_mappings(fields, false),
-                })
-            }
-            EmitterEntityKind::Otel(OtelEmitterEntity::Traces) => {
-                let fields = defined_names(ConnectorKind::Otel)
-                    .values_for(kind)
-                    .assured("OTEL TRACES declares its closed VALUES")
-                    .shapes[0]
-                    .fields;
-                EmitterEntity::from(OtelTracesEmitter {
-                    mode: self.otel_traces_publication(),
-                    client: self.name(),
-                    mappings: self.otel_mappings(fields, false),
-                })
-            }
-            EmitterEntityKind::Otel(OtelEmitterEntity::Metrics) => {
-                let metric = self.otel_metric();
-                let shapes = defined_names(ConnectorKind::Otel)
-                    .values_for(kind)
-                    .assured("OTEL METRICS declares its closed VALUES")
-                    .shapes;
-                let fields = match metric.kind {
-                    OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => shapes[0].fields,
-                    OtelMetricKind::Histogram { .. } => shapes[1].fields,
-                };
-                let mappings = self.otel_mappings(fields, metric.kind.is_delta());
-                EmitterEntity::from(OtelMetricsEmitter {
-                    mode: self.otel_metrics_publication(),
-                    client: self.name(),
-                    metric,
-                    mappings,
-                })
-            }
+            EmitterEntityKind::Otel(entity) => self.otel_emitter(entity),
             EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table) => {
                 EmitterEntity::ClickHouse(ClickHouseEmitter::Table(ClickHouseTableEmitter {
                     mode: self.clickhouse_table_publication(),
                     client: self.name(),
                     table: self.clickhouse_table_name(),
+                    values: self.value_mappings(1),
+                }))
+            }
+            EmitterEntityKind::BigQuery(BigQueryEmitterEntity::Table) => {
+                EmitterEntity::BigQuery(BigQueryEmitter::Table(BigQueryTableEmitter {
+                    mode: self.bigquery_table_publication(),
+                    client: self.name(),
+                    table: self.bigquery_table_name(),
                     values: self.value_mappings(1),
                 }))
             }
@@ -452,6 +433,76 @@ impl Arbitrary<'_> {
                     values,
                     conflict_action,
                 }))
+            }
+            EmitterEntityKind::Snowflake(SnowflakeEmitterEntity::Table) => {
+                EmitterEntity::Snowflake(SnowflakeEmitter::Table(SnowflakeTableEmitter {
+                    mode: self.snowflake_table_publication(),
+                    client: self.name(),
+                    table: self.snowflake_table_name(),
+                    values: self.value_mappings(1),
+                }))
+            }
+            EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::Index) => {
+                let mut retry_policy = self.emitter_retry_policy();
+                retry_policy.lost_in_flight = Some(self.entropy.pick([
+                    LostInFlightAction::Resend,
+                    LostInFlightAction::AssumeDelivered,
+                    LostInFlightAction::Fail,
+                ]));
+                let index = self.entropy.pick(["readings", "iot-sensors_01", "série"]);
+                EmitterEntity::Elasticsearch(ElasticsearchEmitter::Index(
+                    ElasticsearchIndexEmitter {
+                        client: self.name(),
+                        index: ElasticsearchIndexName::try_from(index)
+                            .verified("the generator supplies a concrete Elasticsearch index name"),
+                        document_id: self
+                            .entropy
+                            .flag()
+                            .then(|| ElasticsearchDocumentId::new(self.expression())),
+                        mode: ElasticsearchIndexPublishingMode::Ack { retry_policy },
+                        values: self.value_mappings(1),
+                    },
+                ))
+            }
+            EmitterEntityKind::Elasticsearch(ElasticsearchEmitterEntity::DataStream) => {
+                let mut retry_policy = self.emitter_retry_policy();
+                retry_policy.lost_in_flight = Some(self.entropy.pick([
+                    LostInFlightAction::Resend,
+                    LostInFlightAction::AssumeDelivered,
+                    LostInFlightAction::Fail,
+                ]));
+                let stream = self
+                    .entropy
+                    .pick(["device-events", "logs-readings", "série-events"]);
+                let mut values = self.value_mappings(0);
+                let timestamp = ELASTICSEARCH_DATA_STREAM_TIMESTAMP.key;
+                values.retain(|mapping| mapping.column != timestamp);
+                values.insert(
+                    0,
+                    EmitterValueMapping {
+                        column: timestamp.to_owned(),
+                        expression: Expression::Conversion {
+                            expression: Box::new(Expression::Literal(Literal::String(
+                                "2026-12-27T18:00:00.000000001Z".to_owned(),
+                            ))),
+                            function: ConversionFunction::Parse,
+                            target: Some(ParseAsType::Datetime),
+                        },
+                    },
+                );
+                EmitterEntity::Elasticsearch(ElasticsearchEmitter::DataStream(
+                    ElasticsearchDataStreamEmitter {
+                        client: self.name(),
+                        stream: ElasticsearchDataStreamName::try_from(stream)
+                            .verified("the generator supplies a literal Elasticsearch data stream"),
+                        document_id: self
+                            .entropy
+                            .flag()
+                            .then(|| ElasticsearchDocumentId::new(self.expression())),
+                        mode: ElasticsearchDataStreamPublishingMode::Ack { retry_policy },
+                        values,
+                    },
+                ))
             }
             EmitterEntityKind::Client(ClientEmitterEntity::Consumer) => {
                 EmitterEntity::Client(ClientEmitter::Consumer(ClientConsumerEmitter {
@@ -563,6 +614,55 @@ impl Arbitrary<'_> {
             });
         }
         mappings
+    }
+
+    /// An OTEL emitter of the requested entity, with a mapping of the closed names it declares.
+    fn otel_emitter(&mut self, entity: OtelEmitterEntity) -> EmitterEntity {
+        let kind = EmitterEntityKind::Otel(entity);
+        match entity {
+            OtelEmitterEntity::Logs => {
+                let fields = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL LOGS declares its closed VALUES")
+                    .shapes[0]
+                    .fields;
+                EmitterEntity::from(OtelLogsEmitter {
+                    mode: self.otel_logs_publication(),
+                    client: self.name(),
+                    mappings: self.otel_mappings(fields, false),
+                })
+            }
+            OtelEmitterEntity::Traces => {
+                let fields = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL TRACES declares its closed VALUES")
+                    .shapes[0]
+                    .fields;
+                EmitterEntity::from(OtelTracesEmitter {
+                    mode: self.otel_traces_publication(),
+                    client: self.name(),
+                    mappings: self.otel_mappings(fields, false),
+                })
+            }
+            OtelEmitterEntity::Metrics => {
+                let metric = self.otel_metric();
+                let shapes = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL METRICS declares its closed VALUES")
+                    .shapes;
+                let fields = match metric.kind {
+                    OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => shapes[0].fields,
+                    OtelMetricKind::Histogram { .. } => shapes[1].fields,
+                };
+                let mappings = self.otel_mappings(fields, metric.kind.is_delta());
+                EmitterEntity::from(OtelMetricsEmitter {
+                    mode: self.otel_metrics_publication(),
+                    client: self.name(),
+                    metric,
+                    mappings,
+                })
+            }
+        }
     }
 
     /// The mappings every OTEL signal shares, with an optional instrumentation scope.
@@ -809,8 +909,10 @@ publication_generators! {
     otel_traces_publication(arbitrary) -> OtelTracesPublishingMode for OtelTracesEmitter = [OtelTracesPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     otel_metrics_publication(arbitrary) -> OtelMetricsPublishingMode for OtelMetricsEmitter = [OtelMetricsPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     clickhouse_table_publication(arbitrary) -> ClickHouseTablePublishingMode for ClickHouseTableEmitter = [ClickHouseTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    bigquery_table_publication(arbitrary) -> BigQueryTablePublishingMode for BigQueryTableEmitter = [BigQueryTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     postgres_table_publication(arbitrary) -> PostgresTablePublishingMode for PostgresTableEmitter = [PostgresTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     mysql_table_publication(arbitrary) -> MySqlTablePublishingMode for MySqlTableEmitter = [MySqlTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     mongodb_collection_publication(arbitrary) -> MongoDbCollectionPublishingMode for MongoDbCollectionEmitter = [MongoDbCollectionPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    snowflake_table_publication(arbitrary) -> SnowflakeTablePublishingMode for SnowflakeTableEmitter = [SnowflakeTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
     iceberg_table_publication(arbitrary) -> IcebergTablePublishingMode for IcebergTableEmitter = [IcebergTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
 }
