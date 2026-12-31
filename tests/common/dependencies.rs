@@ -192,7 +192,6 @@ impl TestDependencies {
         start_redis_that_requires_a_password => "redis-required-password",
         start_mqtt => "mqtt",
         start_clickhouse => "clickhouse",
-        start_bigquery => "bigquery",
         start_postgres => "postgres",
         start_mysql => "mysql",
         start_mariadb => "mariadb",
@@ -228,6 +227,26 @@ impl TestDependencies {
             self.refresh_from(&environment);
         }
         started
+    }
+
+    /// Starts the suite's local BigQuery service on a runtime worker. Testcontainers removes a
+    /// network or incomplete container via an inner `block_on` in `Drop`, which on the Cucumber
+    /// runner thread swallows wake-ups owed to other scenarios and stalls the suite.
+    pub(crate) async fn start_bigquery(&mut self, scope: &str) -> io::Result<()> {
+        let suite = suite_dependencies(scope);
+        let dependencies = observe_off_the_runner(async move {
+            let mut environment = suite.lock().await;
+            if let Err(error) = environment.start_bigquery().await {
+                environment.reset_dependency("bigquery");
+                return Err(error);
+            }
+            let mut dependencies = Self::default();
+            dependencies.refresh_from(&environment);
+            Ok(dependencies)
+        })
+        .await?;
+        *self = dependencies;
+        Ok(())
     }
 
     /// Share the suite's service and open a fault proxy for this scenario. Testcontainers can
